@@ -84,7 +84,7 @@ target, not the `Host:` header in the request text.
 `findings list`, `findings get --id <uuid>`, `findings count` and `event-log list`
 only read and need no `--yes`. Lists return the newest 100 entries by default, and
 `--session-id` reads another session without switching to it. `findings retest`
-sends requests and needs `--yes`.
+and `findings check-inputs` send requests and need `--yes`.
 
 For anything else, `sniper-cli manifest` lists every operation,
 `sniper-cli schema input <operation>` gives its JSON Schema and

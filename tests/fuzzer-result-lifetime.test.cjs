@@ -167,7 +167,7 @@ for (const boundary of ['reset', 'no-transaction', 'empty-results', 'hide-detail
 });
 for (const status of ['completed', 'failed']) test(`saved ${status} job keeps its terminal status and enabled controls`, () => {
   const f = fixture(); f.c.setFuzzerAttackRecord(job('saved-job-a', status)); f.c.renderFuzzer();
-  assert.equal(f.els.fuzzerMeta.textContent, `3 payloads · ${status === 'completed' ? '' : `${status} · `}2 sent, 1 failed`);
+  assert.equal(f.els.fuzzerMeta.textContent, `${status === 'completed' ? '' : `${status} · `}2 sent, 1 failed`);
   assert.equal(f.els.startFuzzerButton.disabled, false); assert.equal(f.els.resetFuzzerButton.disabled, false);
   assert.equal(f.requests.length, 0);
 });
@@ -179,7 +179,7 @@ test('switching tools keeps a selected saved result without revealing the hidden
 });
 test('current read errors stay visible and a later selection clears their pending state', async () => {
   const f = fixture(); f.click(0).resolve(response(null, 404)); await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Could not load the request: 404');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'This request is no longer in HTTP.');
   assert.equal(f.panes.get('fuzzerDetailRes'), '');
   f.click(0).resolve(response(record())); await tick(); assertCurrent(f);
 });

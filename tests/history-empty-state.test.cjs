@@ -72,6 +72,16 @@ test("the same mixed session without a filter still displays its captured HTTP r
   assert.equal(f.browserLaunchers, 0);
 });
 
+// Two sentences about older history stood there for a tenth of a second at each
+// change of the session, and then the rows.
+test("the list says nothing until its first page is here", () => {
+  const f = fixture();
+  f.state.items = [];
+  f.state.historyPaging = { querySignature: "", total: 0, filteredTotal: null, hiddenConnectTotal: null, fullyLoaded: false, loading: true, hasMore: true };
+  assert.equal(f.render(), "");
+  assert.equal(f.els.historyMeta.textContent, "Loading requests… · hiding browser requests, png, ico +8");
+});
+
 // It used to read "Filter settings: 1 loaded item visible | 1 CONNECT tunnel
 // hidden | 1/1 server-matched summaries loaded | 2 retained | sort: # desc".
 test("the filter summary is the match count and what the filter dialog hides", () => {
@@ -307,10 +317,26 @@ test("the line above the list says that the bodies are searched, then where the 
       assert.deepEqual([asked.q, asked.sort_key, asked.sort_direction, asked.limit], ["access_token", "index", "asc", "1"]);
       assert.equal(asked.body_hits, outcome.transactions.length ? "7" : undefined, "the rows of the list, and no others");
     }
-    f.state.query = "another";
+    f.state.query = "";
     f.c.renderHistoryFirst();
     assert.equal(first.textContent, "");
   }
+});
+
+// A list with some rows was taken for all of them.
+test("rows that were found offer a search of the bodies beside the count", () => {
+  const f = bodySearchFixture({ transactions: [], complete: true }), first = f.els.historyFirst;
+  f.c.getVisibleEntries = () => [{ item: http }];
+  f.render();
+  assert.deepEqual([first.textContent, first.disabled, first.classList.contains("hidden")], ["Search bodies", false, false]);
+  assert.equal(first.title, "Searched: hosts, paths and headers");
+  f.state.query = "";
+  f.render();
+  assert.equal(first.classList.contains("hidden"), true, "nothing is searched for");
+  f.state.query = "access_token";
+  f.c.getVisibleEntries = () => [];
+  f.render();
+  assert.equal(first.classList.contains("hidden"), true, "an empty list offers it in its middle");
 });
 
 test("a search of the bodies that fails leaves the list as it was", async () => {

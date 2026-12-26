@@ -43,7 +43,7 @@ function fixture() {
   const state = { activeTool: 'map', activeTargetView: 'service-map', replayTabs: [] };
   const els = Object.fromEntries(['dashboardShell', 'proxyShell', 'replayShell', 'toolsShell', 'fuzzerShell', 'sequenceShell', 'targetShell', 'mapShell', 'loggerShell', 'reconShell'].map(name => [name, node()]));
   const context = loadFunctions(['initializeTargetWorkspace', 'setActiveTargetView', 'retireFindingActionProgress', 'invalidateFindingNavigation', 'setActiveTool', 'renderToolPanels',
-    'loadTransactionRecordById', 'openTransactionRecordInReplay', 'openLikeRequestInReplay', 'appendUnsentReplayDraft'], {
+    'loadTransactionRecordById', 'openTransactionRecordInReplay', 'openLikeRequestInReplay', 'headerNameEquals', 'appendUnsentReplayDraft'], {
     MAX_REPLAY_TABS: 100, preserveActiveHttpReplayDraftBeforeSessionChange: () => true,
     window, document, URL, URLSearchParams, AbortController, state, els, mainTabs: [],
     packetViewerMarkup: null, mountServiceMapPacketViewer: null,
@@ -233,6 +233,21 @@ test('a request that nobody made has the headers of one to the same origin, with
   assert.deepEqual([method, target, body], ['POST', '/admin/{id}', '']);
   assert.equal(kept.map(({ name }) => name).join(' '), 'Host Cookie');
 });
+test('a described request has its own values, on a host that nothing was sent to too', async () => {
+  const f = fixture();
+  const described = { path: '/orders/7?page=2', headers: [{ name: 'Content-Type', value: 'application/json' }, { name: 'cookie', value: 'a=1' }], body: '{"a":1}' };
+  const change = { method: 'POST', path: '/orders/{id}', origin: 'http://new.example.com:8080', request: described };
+  await f.callbacks.sendToReplay(null, () => true, change);
+  f.navigate('map');
+  const sending = f.callbacks.sendToReplay(first, () => true, change);
+  const headers = [['Host', 'api.example.com'], ['Cookie', 'session=a'], ['Accept', '*/*']].map(([name, value]) => ({ name, value }));
+  f.requests.at(-1).resolve(response({ ...record(), request: { headers, body: '' } }));
+  await sending;
+  assert.deepEqual(f.toasts, []);
+  const shown = f.state.replayTabs.map(({ baseRequest: it }) => [it.scheme, it.host, it.method, it.path, it.body, it.headers.map(({ name, value }) => `${name}: ${value}`).join(', ')]);
+  assert.deepEqual(JSON.parse(JSON.stringify(shown[0])), ['http', 'new.example.com:8080', 'POST', '/orders/7?page=2', '{"a":1}', 'Host: new.example.com:8080, Content-Type: application/json, Cookie: a=1']);
+  assert.equal(shown[1].at(-1), 'Host: api.example.com, Accept: */*, Content-Type: application/json, Cookie: session=a; a=1');
+});
 
 function attachSettings(f) {
   const context = f.context;
@@ -260,3 +275,20 @@ for (const close of [false, true]) for (const stage of ['fetch', 'json']) for (c
     await tick(); assert.equal(f.state.activeTool, 'map'); assertNoReplay(f);
   });
 }
+// An API description can have a cookie with an example. In the place of those of
+// the session, it signed the request out.
+test('the cookie of a description goes beside those of the session', () => {
+  for (const [own, described, expected] of [
+    [['sid=s1; lang=ko'], ['tenant=acme; lang=en'], ['sid=s1; lang=ko; tenant=acme']],
+    [['sid=s1', 'lang=ko'], ['tenant=acme'], ['sid=s1; lang=ko; tenant=acme']],
+    [[], ['tenant=acme', 'debug=1'], ['tenant=acme; debug=1']],
+    [['sid=s1'], [], ['sid=s1']],
+  ]) {
+    const f = fixture();
+    const headers = values => values.map(value => ({ name: 'Cookie', value }));
+    const like = { ...record(), request: { headers: [{ name: 'Accept', value: '*/*' }, ...headers(own)] } };
+    f.context.openLikeRequestInReplay(like, { method: 'GET', path: '/orders', request: { path: '/orders', headers: headers(described) } }, () => true);
+    const sent = f.state.replayTabs[0].baseRequest.headers.filter(({ name }) => name === 'Cookie');
+    assert.equal(JSON.stringify(sent.map(({ value }) => value)), JSON.stringify(expected));
+  }
+});

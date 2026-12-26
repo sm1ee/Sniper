@@ -55,11 +55,19 @@ test("the tooltip holds the whole address, and who opened the tab", () => {
 });
 
 // The end of a path tells two tabs apart, and an ellipsis there would take it.
-test("a long path is cut in the middle on the strip alone", () => {
+test("a long path is cut at its start on the strip alone", () => {
   const { context } = labels([]);
   const tab = http(12, "GET /api/v2/customers/1001/orders/3/lines");
-  assert.equal(context.replayTabStripLabel(tab), "12. GET /api/v…rders/3/lines");
+  assert.equal(context.replayTabStripLabel(tab), "12. GET …1001/orders/3/lines");
   assert.equal(context.replayTabLabel(tab), "12. GET /api/v2/customers/1001/orders/3/lines");
   const named = "a name of the person's that is longer than the tab";
   assert.equal(context.replayTabStripLabel({ ...tab, customLabel: named }), named, "a name is cut by the tab's own width");
+});
+
+test("beside a host the strip shortens the host, and the path only when it is too long by itself", () => {
+  const tabs = [http(6, "GET /api/orders/7"), http(7, "GET /search?q=1"), http(8, "GET /", "api.example.com"),
+    http(9, "GET /api/v2/customers/1001/orders/3/lines"), http(10, "GET /api/v2/orders/100")];
+  const { context } = labels(tabs);
+  assert.deepEqual(tabs.map((tab) => context.replayTabStripLabel(tab)), ["6. GET shop.ex…/api/orders/7", "7. GET shop.example.…/search",
+    "8. GET api.example.com/", "9. GET …/1001/orders/3/lines", "10. GET s…/api/v2/orders/100"]);
 });

@@ -240,8 +240,8 @@
     // Whether traffic reaches the session on screen, and what to tell when a
     // listener change went through: it can have opened the session's port.
     receiving = () => true, changed = () => {} }) {
-    const replayController = createReplayController({ document, sessionId, writePath, request, onSent: async record => {
-      await refresh(); await select(record.id); interceptController?.showStream();
+    const replayController = createReplayController({ document, sessionId, writePath, request, onSent: async (record, typing) => {
+      await refresh(); await select(record.id); if (!typing) interceptController?.showStream();
     } });
     const interceptController = intercept ? createInterceptController({ document, sessionId, readPath, writePath, request, formatSize,
       onChanged: () => refresh(), onReplay: () => replayController.load(detail) }) : null;
@@ -292,6 +292,8 @@
         : full ? "History is full. New connections are relayed but not recorded; clear history to record them." : "";
       text("tcpSettingsError", actionError?.message || warning);
       el("tcpRetrySaving").hidden = !status?.persistence_error;
+      // Said here, as WebKit does not look again at :has(:empty) when a text comes.
+      el("tcpSettingsFooter").hidden = !(actionError?.message || warning || status?.persistence_error);
       el("tcpRetrySaving").disabled = unavailable;
       renderListeners(all, unavailable);
       el("tcpListenerForm").hidden = editing === null;
@@ -311,6 +313,7 @@
       ].filter(Boolean).join(" · "));
       // An empty list can still have records that were set aside unread.
       el("tcpClearHistory").disabled = unavailable || live > 0 && records.length === live;
+      if (el("tcpLiveOnly")) el("tcpLiveOnly").hidden = !records.length && !liveOnly;
     }
     const LISTENER_SORT = {
       local_port: listener => Number(listener.settings?.local_port) || 0,
@@ -1331,7 +1334,11 @@
       if (source) body.from = source;
       const stamp = { epoch, session: sessionId() };
       const owns = () => stamp.epoch === epoch && stamp.session === sessionId();
-      busy = true; showError(""); render();
+      const form = () => JSON.stringify([messages, ...["tcpReplayHost", "tcpReplayPort"].map(id => el(id).value), el("tcpReplayTls").checked]);
+      const submitted = form();
+      // The rows stay: one may be typed in when the answer comes.
+      const setBusy = value => { busy = value; el("tcpReplaySend").disabled = busy; };
+      setBusy(true); showError("");
       try {
         const response = await request(writePath("/api/tcp/replay", stamp.session), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
         if (!owns()) return;
@@ -1343,14 +1350,16 @@
         }
         const record = await response.json();
         if (!owns()) return;
-        // A refused one holds no bytes to show, so the form keeps its messages.
-        busy = false; dirty = record.status === "failed";
+        // What was typed meanwhile stays, with the new connection as well. A
+        // refused one holds no bytes to show, so the form keeps its messages.
+        const typing = dirty && form() !== submitted;
+        dirty = typing || record.status === "failed";
         if (dirty) source = record.id;
-        render();
-        await onSent(record);
+        setBusy(false);
+        await onSent(record, typing);
       } catch (error) {
         if (!owns()) return;
-        busy = false; showError(error.message); render();
+        setBusy(false); showError(error.message);
       }
     }
     el("tcpReplaySend").addEventListener("click", () => void send());

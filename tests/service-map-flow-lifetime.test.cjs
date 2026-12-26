@@ -24,7 +24,7 @@ function node() {
 }
 function fixture() {
   let session = 'session-one', filter = {};
-  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection', 'graphDiagnostics'].map(name => [name, node()]));
+  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection'].map(name => [name, node()]));
   const requests = [], copied = [], opened = [];
   const controller = context.SniperServiceMap.createController({ elements: els, getSessionId: () => session, getFilterQuery: () => filter,
     document: { activeElement: null, body: {}, querySelector: () => null }, copyText: value => copied.push(value), openInHistory: value => opened.push(value),
@@ -149,6 +149,6 @@ test('a flow whose returned requests are hidden points to the kind toggles and k
   const f = fixture(); await f.load(); const current = await f.flow(false);
   const value = payload(); value.phases[0].steps[0].request_kind = 'static';
   current.resolve(response(value)); await tick();
-  assert.match(f.els.canvas.innerHTML, /Turn more kinds on under Requests/);
+  assert.match(f.els.canvas.innerHTML, /Turn more kinds on below/);
   assert.match(f.els.graphBounds.textContent, /1 of the newest 1 requests/);
 });

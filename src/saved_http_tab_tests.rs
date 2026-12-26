@@ -348,6 +348,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         location: None,
         check: None,
         hidden: false,
+        also_at: Vec::new(),
     };
     let finding_id = finding.id;
     session.scanner.push(finding).await;
@@ -784,11 +785,25 @@ async fn saved_http_tab_active_guard_is_checked_again_after_a_queued_session_swi
         let mut switching = Box::pin(fixture.state.activate_session(other));
         // Polling the real activation future while holding the old session lock
         // deterministically queues the switch before the request in Tokio's FIFO mutex.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut switching)
-                .await
-                .is_err()
-        );
+        // It asks for that lock once it has saved the old session.
+        let saved = || {
+            fixture
+                .state
+                .sessions
+                .summary(session.id())
+                .unwrap()
+                .updated_at
+        };
+        let unsaved = saved();
+        let is_saved = async {
+            while saved() == unsaved {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut switching => panic!("the switch did not wait for the session"),
+            saved = tokio::time::timeout(Duration::from_secs(30), is_saved) => saved.unwrap(),
+        }
         let mut body = payload(session.id(), " legacy tab ", before.revision);
         body["expected_active_session_id"] = json!(session.id());
         let client = fixture.client.clone();

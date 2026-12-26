@@ -90,9 +90,17 @@ impl Conversation {
         let card = self.waiting.first().filter(|_| !over).and_then(|waiting| {
             let item = self.items.iter().find(|item| item.id == waiting.item)?;
             match &item.what {
-                What::Ask { method, url, .. } => Some(Card {
+                What::Ask {
+                    method,
+                    url,
+                    holds_another,
+                    ..
+                } => Some(Card {
                     title: "Send this request?".to_string(),
-                    detail: format!("{method} {url}"),
+                    detail: match holds_another {
+                        true => format!("{method} {url}\nIts body can hold a second request."),
+                        false => format!("{method} {url}"),
+                    },
                 }),
                 What::Allow { title, detail, .. } => Some(Card {
                     title: title.clone(),

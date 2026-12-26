@@ -6,7 +6,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
-const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
 const settings = fs.readFileSync(path.join(__dirname, "../src/ui_settings.rs"), "utf8");
 const plain = value => JSON.parse(JSON.stringify(value));
 const cellContext = () => loadFunctions(["renderHistoryCell", "escapeHtml"]);
@@ -17,6 +17,12 @@ for (const sequence of [0, 1, 9999, 10000, 999999]) {
       `<td class="history-index-cell" title="${sequence}">${sequence}</td>`);
   });
 }
+
+test("the URL cell names the operation of a GraphQL request", () => {
+  const cell = item => cellContext().renderHistoryCell("path", item, { index: 0 });
+  assert.equal(cell({ path: "/graphql", operation: "query GetOrder +3" }), '<td class="cell-url">/graphql · query GetOrder +3</td>');
+  assert.equal(cell({ path: "/orders" }), '<td class="cell-url">/orders</td>');
+});
 
 for (const sequence of [undefined, null]) {
   test(`${sequence} sequence keeps the one-based loaded-entry fallback`, () => {
@@ -57,9 +63,15 @@ test("only semantic index data cells gain horizontal room; headers and row heigh
   const rule = css.match(/\.history-table td\.history-index-cell\s*\{([^}]+)\}/);
   assert.ok(rule, "Missing scoped index data-cell padding");
   // The left edge is the one the other columns' text keeps to.
-  assert.equal(rule[1].trim(), "padding-inline: 12px 4px;");
+  assert.equal(rule[1].trim(), "position: relative;\n  padding-inline: 12px 14px;");
   assert.match(css, /\.history-table th,\s*\.history-table td\s*\{\s*padding: 6px 12px;/);
-  assert.equal((css.match(/history-index-cell/g) || []).length, 1);
+});
+
+test("a color tag is a dot in the # cell, and no row has a stripe at its left", () => {
+  assert.match(css, /\.history-row\[class\*="tagged-"\] > \.history-index-cell::after \{[^}]*border-radius: 50%;[^}]*background: var\(--row-tag\);/);
+  // What is left is the place where a dragged column lands.
+  assert.deepEqual(css.match(/^.*\{\n[^}]*inset 3px 0 0/gm).map((rule) => rule.split(" {")[0]), [".history-table thead th.column-drag-over-left"]);
+  assert.doesNotMatch(css, /border-left: [2-9]px/);
 });
 
 function eventTarget() {
@@ -98,7 +110,7 @@ test("frontend, CSS and backend index defaults and resize bounds remain unchange
   assert.equal(c.createDefaultHistoryColumnWidths().index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths(undefined).index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths({ host: 444 }).index, 48);
-  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 20px\)\)/);
+  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 28px\)\)/);
   const backendDefaults = settings.match(/fn default_history_column_widths\(\)[^]*?\n\}/)[0];
   assert.match(backendDefaults, /\("index"\.to_string\(\), 48\)/);
 });

@@ -304,11 +304,33 @@
   // encode_form_payload in src/fuzzer.rs.
   const encodeFormPayload = payload => encodeUrlPayload(payload).replace(/%(?![0-9A-Fa-f]{2})/g, "%25");
 
-  // `curl -d` calls JSON a form. Mirrors has_form_body in src/model.rs.
-  function hasFormBody(template) {
-    const type = template.headers.find(header => isHeader(header, "content-type"))?.value ?? "";
-    return type.split(";")[0].trim().toLowerCase() === "application/x-www-form-urlencoded"
-      && (template.body_encoding === "base64" || !/^\s*(?:\[|\{(?!\{))/.test(template.body));
+  // What the body is: `curl -d` calls JSON a form. Mirrors has_form_body and
+  // has_json_body in src/model.rs.
+  function bodyKind(template) {
+    const type = (template.headers.find(header => isHeader(header, "content-type"))?.value ?? "").toLowerCase();
+    let body = template.body;
+    try {
+      if (template.body_encoding === "base64") body = binaryBodyOriginals(body);
+    } catch (_) {
+      return ""; // Not Base64, which preflight says.
+    }
+    if (/^\s*(?:\[|\{(?!\{))/.test(body)) return "json";
+    if (type.split(";")[0].trim() === "application/x-www-form-urlencoded") return "form";
+    return type.includes("json") ? "json" : "";
+  }
+
+  // Tells whether what follows the text read so far is in a JSON string, as
+  // PlaceReader in src/sequence.rs does.
+  function jsonStringReader() {
+    let inString = false, escaped = false;
+    return text => {
+      for (const char of text) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = inString;
+        else if (char === '"') inString = !inString;
+      }
+      return inString;
+    };
   }
 
   // Sending order: Sniper takes each position in turn through every payload.
@@ -425,7 +447,16 @@
     const at = here => Array.isArray(payload) ? payload[here] : payload;
     const request = { ...template, headers: template.headers.map(header => ({ ...header })) };
     const hasHost = request.headers.some(header => isHeader(header, "host"));
-    const inBody = value => urlEncode && hasFormBody(template) ? encodeFormPayload(value) : value;
+    const kind = urlEncode ? bodyKind(template) : "", readJson = jsonStringReader();
+    // `before` is what the body has before this position. Its original is read
+    // also where a payload goes: the quote of one payload must not turn the
+    // next position inside out.
+    const inBody = (value, before, original) => {
+      if (kind !== "json") return kind === "form" ? encodeFormPayload(value) : value;
+      const inString = readJson(before);
+      readJson(original);
+      return inString ? JSON.stringify(value).slice(1, -1) : value;
+    };
     let next = 0;
     const fill = (value, encode = payload => payload) => value.replace(POSITION, (_match, original) => {
       const here = next++;
@@ -441,18 +472,24 @@
     }
     if (request.body_encoding === "base64" && positions(request.body).length) {
       // The payload goes into the bytes, and the whole body back to Base64.
-      let filled = "";
+      let filled = "", before = "";
       for (const part of binaryBodyParts(request.body)) {
         if (typeof part === "string") {
           filled += part;
+          before = part;
           continue;
         }
-        const here = next++;
-        filled += position === null || position === here ? latin1(encoder.encode(inBody(at(here)))) : part.original;
+        const here = next++, written = inBody(at(here), before, part.original);
+        filled += position === null || position === here ? latin1(encoder.encode(written)) : part.original;
       }
       request.body = btoa(filled);
     } else {
-      request.body = fill(request.body, inBody);
+      let read = 0;
+      request.body = request.body.replace(POSITION, (found, original = "", from) => {
+        const here = next++, written = inBody(at(here), template.body.slice(read, from), original);
+        read = from + found.length;
+        return position === null || position === here ? written : original;
+      });
     }
     const host = request.headers.find(header => isHeader(header, "host"));
     if (host) request.host = namesAServer(host.value.trim()) ? host.value.trim() : clearPositions(template.host);
@@ -474,9 +511,10 @@
     const fields = [[template.method, 1], [template.path, urlEncode ? 3 : 1]];
     if (!hasHost) fields.push([template.host, 1]);
     for (const header of template.headers) fields.push([header.name, 1], [header.value, 1]);
-    // Base64 sends 4 bytes for every 3 a payload puts in the body.
-    const encoded = urlEncode && hasFormBody(template);
-    fields.push([template.body, template.body_encoding === "base64" ? (encoded ? 4 : 2) : (encoded ? 3 : 1)]);
+    // A form writes `%01` for one byte, and JSON `\\u0001`. Base64 sends 4 bytes
+    // for every 3 a payload puts in the body.
+    const encoded = urlEncode ? { form: 3, json: 6 }[bodyKind(template)] ?? 1 : 1;
+    fields.push([template.body, template.body_encoding === "base64" ? Math.ceil(encoded * 4 / 3) : encoded]);
     let base = bytes(template.scheme) + (hasHost ? bytes(template.host) : 0), originals = 0;
     const markers = [];
     for (const [value, multiplier] of fields) {

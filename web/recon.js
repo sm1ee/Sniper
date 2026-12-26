@@ -413,8 +413,10 @@
         const card = element("article", "recon-job");
         const header = element("div", "recon-job-header");
         const title = element("strong", "recon-job-target", job.target_url || "Discovery job");
-        const status = element("span", `detail-chip ${ACTIVE_STATUSES.has(job.status) ? "info" : job.status === "completed" ? "ok" : "warn"}`, job.status || "unknown");
-        header.append(title, status);
+        title.title = title.textContent;
+        header.append(title);
+        // The counts say that a job is through; only another end is news.
+        if (job.status !== "completed") header.append(element("span", `detail-chip ${ACTIVE_STATUSES.has(job.status) ? "info" : "warn"}`, job.status || "unknown"));
         if (ACTIVE_STATUSES.has(job.status)) {
           const stop = element("button", "secondary-action", mutation?.id === job.id ? "Stopping…" : "Stop");
           stop.type = "button";
@@ -430,7 +432,8 @@
         for (const source of sources) {
           card.append(element("p", "recon-help", [SOURCE_NAMES[source.source] || source.source,
             source.status === job.status ? "" : source.status || "unknown",
-            plural(source.requests, "request"), plural(source.discovered, "endpoint"),
+            source.failed ? `${number(source.requests - source.failed)} of ${plural(source.requests, "request")} sent, ${number(source.failed)} failed`
+              : plural(source.requests, "request"), plural(source.discovered, "endpoint"),
             source.truncated ? "partial" : ""].filter(Boolean).join(" · ")));
           for (const warning of sourceWarnings(source)) card.append(element("p", "recon-warning", warning));
         }
@@ -518,7 +521,7 @@
       }
       if (!current.items.length) {
         const row = element("tr", "");
-        const cell = element("td", "recon-empty", !loaded ? "Loading endpoints…" : endpoints.length ? "No matching endpoints." : "No endpoints yet.");
+        const cell = element("td", "recon-empty", !loaded ? "Loading endpoints…" : endpoints.length ? "No matching endpoints" : "No endpoints yet");
         cell.colSpan = 4;
         row.append(cell);
         fragment.append(row);

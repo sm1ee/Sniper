@@ -6,19 +6,21 @@ use futures_util::{
     future::{AbortHandle, Abortable},
     SinkExt, StreamExt,
 };
-use http::{
-    header::{COOKIE, HOST},
-    HeaderMap, HeaderName, HeaderValue,
-};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Message as WsMessage};
+use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    model::{BodyEncoding, WebSocketFrameDirection, WebSocketFrameKind},
-    proxy::{open_upstream_websocket, UpstreamWebSocketConnectError},
+    as_written::settle_upgrade,
+    model::{BodyEncoding, HeaderRecord, WebSocketFrameDirection, WebSocketFrameKind},
+    proxy::{
+        connected_note, open_upstream_websocket, websocket_name_at_address,
+        UpstreamWebSocketConnectError,
+    },
+    session::SessionContext,
+    upstream_proxy::led_elsewhere,
 };
 
 const MAX_WS_REPLAY_FRAMES_PER_CONNECTION: usize = 10_000;
@@ -59,6 +61,8 @@ pub struct WsReplaySnapshot {
     pub status: WsReplayStatus,
     pub frames: Vec<WsReplayFrame>,
     pub error: Option<String>,
+    /// What went out otherwise than the tab has it.
+    pub notes: Vec<String>,
 }
 
 /// Incremental frame polling response for a WS replay connection.
@@ -66,6 +70,7 @@ pub struct WsReplaySnapshot {
 pub struct WsReplayFramesSince {
     pub status: WsReplayStatus,
     pub error: Option<String>,
+    pub notes: Vec<String>,
     pub frames: Vec<WsReplayFrame>,
     pub first_retained_index: Option<usize>,
     pub next_index: usize,
@@ -136,6 +141,7 @@ struct WsReplayConnection {
     writer_abort: Option<AbortHandle>,
     close_sent: bool,
     error: Option<String>,
+    notes: Vec<String>,
 }
 
 type WsReplayConnectionHandle = Arc<RwLock<WsReplayConnection>>;
@@ -148,6 +154,7 @@ impl WsReplayConnection {
             status: self.status.clone(),
             frames: replay_frame_tail(&self.frames),
             error: self.error.clone(),
+            notes: self.notes.clone(),
         }
     }
 
@@ -351,33 +358,29 @@ impl WsReplayStore {
             writer_abort: None,
             close_sent: false,
             error: None,
+            notes: Vec::new(),
         }));
         self.connections.write().await.insert(id, conn);
     }
 
-    /// Connect to a WebSocket server.
+    /// Connect to a WebSocket server with a handshake as it is written. `log_in`
+    /// is the session whose event log says why it did not open.
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
         id: Uuid,
         owner_session_id: Uuid,
         url: &str,
-        extra_headers: Vec<(String, String)>,
+        mut handshake: Vec<HeaderRecord>,
         upstream_insecure: bool,
         proxy: crate::upstream_proxy::UpstreamProxy,
+        log_in: Option<Arc<SessionContext>>,
     ) -> Result<()> {
-        // Build the tungstenite request with custom headers
-        let mut request = url.into_client_request().context("invalid WebSocket URL")?;
-        {
-            let headers = request.headers_mut();
-            for (name, value) in &extra_headers {
-                if let (Ok(n), Ok(v)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    insert_ws_replay_header(headers, n, v);
-                }
-            }
-        }
+        let server: http::Uri = url.parse().context("invalid WebSocket URL")?;
+        let authority = server
+            .authority()
+            .map_or("", |authority| authority.as_str());
+        let notes = settle_upgrade(&mut handshake, authority);
         self.prune_terminal_connections(Some(owner_session_id))
             .await;
 
@@ -395,6 +398,7 @@ impl WsReplayStore {
             writer_abort: None,
             close_sent: false,
             error: None,
+            notes,
         }));
         #[cfg(test)]
         {
@@ -413,11 +417,31 @@ impl WsReplayStore {
 
         // Connect in the background
         let connections = Arc::clone(&self.connections);
+        let url = url.to_string();
         tokio::spawn(Abortable::new(
             async move {
-                match open_upstream_websocket(request, upstream_insecure, &proxy, None).await {
+                let name = websocket_name_at_address(&server, &handshake);
+                let name = name.as_deref();
+                // No client sent it.
+                let came = Default::default();
+                let opened = open_upstream_websocket(
+                    &server,
+                    (&handshake, &[]),
+                    &came,
+                    upstream_insecure,
+                    &proxy,
+                    name,
+                );
+                let opened = opened.await;
+                if !matches!(opened, Err(UpstreamWebSocketConnectError::Other(_))) {
+                    let led = led_elsewhere(&proxy.connect_elsewhere, &server);
+                    let note = led.as_ref().and_then(connected_note);
+                    conn.write().await.notes.extend(note);
+                }
+                match opened {
                     Ok(connected) => {
-                        let mut ws_stream = connected.websocket;
+                        drop(log_in);
+                        let mut ws_stream = connected.websocket().await;
                         if !connection_is_current(&connections, id, &conn).await {
                             let _ = ws_stream.close(None).await;
                             return;
@@ -567,15 +591,15 @@ impl WsReplayStore {
                             return;
                         }
                         c.status = WsReplayStatus::Error;
-                        c.error = Some(match error {
-                            UpstreamWebSocketConnectError::Http { status, .. } => {
-                                format!("HTTP error: {status}")
-                            }
-                            UpstreamWebSocketConnectError::Other(error) => format!("{error:#}"),
-                        });
+                        c.error = Some(error.why(true));
                         c.sender = None;
                         c.task_abort = None;
                         c.writer_abort = None;
+                        drop(c);
+                        if let Some(session) = log_in {
+                            error.log(&session, "replay", &url, None).await;
+                            session.schedule_state_persist();
+                        }
                     }
                 }
             },
@@ -808,6 +832,7 @@ impl WsReplayStore {
         Some(WsReplayFramesSince {
             status: c.status.clone(),
             error: c.error.clone(),
+            notes: c.notes.clone(),
             frames,
             first_retained_index,
             next_index,
@@ -867,54 +892,6 @@ fn truncate_text_preview(text: &str) -> (String, bool) {
 fn preview_bytes(bytes: &[u8]) -> (&[u8], bool) {
     let end = bytes.len().min(MAX_WS_REPLAY_FRAME_PREVIEW_BYTES);
     (&bytes[..end], bytes.len() > end)
-}
-
-fn insert_ws_replay_header(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) {
-    if name == COOKIE {
-        if let (Some(existing), Ok(next)) = (
-            headers.get(COOKIE).and_then(|value| value.to_str().ok()),
-            value.to_str(),
-        ) {
-            let existing = existing.trim();
-            let next = next.trim();
-            let merged = match (existing.is_empty(), next.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => next.to_string(),
-                (false, true) => existing.to_string(),
-                (false, false) => format!("{existing}; {next}"),
-            };
-            if let Ok(merged) = HeaderValue::from_str(&merged) {
-                headers.insert(COOKIE, merged);
-                return;
-            }
-        }
-        headers.insert(COOKIE, value);
-    } else if name == http::header::SEC_WEBSOCKET_PROTOCOL {
-        if let (Some(existing), Ok(next)) = (
-            headers
-                .get(http::header::SEC_WEBSOCKET_PROTOCOL)
-                .and_then(|value| value.to_str().ok()),
-            value.to_str(),
-        ) {
-            let existing = existing.trim();
-            let next = next.trim();
-            let merged = match (existing.is_empty(), next.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => next.to_string(),
-                (false, true) => existing.to_string(),
-                (false, false) => format!("{existing}, {next}"),
-            };
-            if let Ok(merged) = HeaderValue::from_str(&merged) {
-                headers.insert(http::header::SEC_WEBSOCKET_PROTOCOL, merged);
-                return;
-            }
-        }
-        headers.insert(http::header::SEC_WEBSOCKET_PROTOCOL, value);
-    } else if name == HOST {
-        headers.insert(name, value);
-    } else {
-        headers.append(name, value);
-    }
 }
 
 async fn connection_is_current(
@@ -1004,6 +981,7 @@ mod tests {
             writer_abort: None,
             close_sent: false,
             error: None,
+            notes: Vec::new(),
         }
     }
 
@@ -1196,20 +1174,6 @@ mod tests {
             .decode(frame.body.as_bytes())
             .unwrap();
         assert_eq!(decoded.len(), MAX_WS_REPLAY_FRAME_PREVIEW_BYTES);
-    }
-
-    #[test]
-    fn replay_handshake_merges_cookie_headers() {
-        let mut headers = HeaderMap::new();
-        insert_ws_replay_header(
-            &mut headers,
-            COOKIE,
-            HeaderValue::from_static("session=abc"),
-        );
-        insert_ws_replay_header(&mut headers, COOKIE, HeaderValue::from_static("theme=dark"));
-
-        assert_eq!(headers.get_all(COOKIE).iter().count(), 1);
-        assert_eq!(headers.get(COOKIE).unwrap(), "session=abc; theme=dark");
     }
 
     #[test]
@@ -1412,7 +1376,7 @@ mod tests {
         let owner = Uuid::new_v4();
         let url = format!("ws://{addr}/");
         store
-            .connect(id, owner, &url, Vec::new(), false, Default::default())
+            .connect(id, owner, &url, Vec::new(), false, Default::default(), None)
             .await
             .unwrap();
 
@@ -1483,10 +1447,10 @@ mod tests {
         let store = WsReplayStore::new();
         let owner = Uuid::new_v4();
         let url = format!("ws://{addr}/");
-        for error in [None, Some("HTTP error: 403 Forbidden")] {
+        for error in [None, Some("the server answered 403 Forbidden")] {
             let id = Uuid::new_v4();
             store
-                .connect(id, owner, &url, Vec::new(), false, Default::default())
+                .connect(id, owner, &url, Vec::new(), false, Default::default(), None)
                 .await
                 .unwrap();
             let mut snapshot = store.snapshot(id).await.unwrap();
@@ -1523,6 +1487,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1559,6 +1524,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap_err();
@@ -1599,6 +1565,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1631,6 +1598,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1663,6 +1631,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap_err();

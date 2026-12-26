@@ -1,5 +1,7 @@
 # Service Map
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 Service Map is a read-only view of one Sniper session's retained traffic.
 The Map tool and `sniper-cli scope service-map` read the same inventory.
 Opening or refreshing the map sends nothing to a target: it does not probe,
@@ -27,15 +29,15 @@ inspector. Each card leads with what its origin serves:
   [Sites and hidden origins](#sites-and-hidden-origins)).
 
 A card's icon is the origin's captured favicon, or else a declared product's
-logo. Snapshot counts, coverage and the row window are under **Limits** below
-the map.
+logo. How many requests were read, from when to when, and what was left out are
+under **Limits** below the map.
 
 The graph shows at most 24 cards and 40 arrows. Cards are ordered by
 relationship and laid out left to right by link depth; polling never moves them.
 Relationship and source lists show at most 30 rows per pane, and API lists page
 50 entries at a time.
 
-- Minus, the percentage and plus zoom the graph from 10% to 200%. The percentage
+- Minus, the percentage and plus below the map zoom the graph from 10% to 200%. The percentage
   fits the cards, or returns to 100% once fitted. With the map focused, `+` and
   `-` zoom, `0` resets and `F` fits. A trackpad pinch or Ctrl with the wheel
   zooms around the pointer.
@@ -152,7 +154,7 @@ Referer header or a redirect. Each page load (a navigation) starts a card. The
 same request in one page load folds into one arrow with a count. A redirect is
 a dashed arrow back to the client. Each arrow shows the method, path, status and
 time since the flow's first request, and each lane shows its request count. The
-request kinds toggled under **Requests** and the Service Map filter apply. Click
+request kinds toggled below it and the Service Map filter apply. Click
 an arrow to open its newest row in HTTP history, or another lane to follow that
 origin. The lane headers stay at the top while the flow scrolls.
 
@@ -195,7 +197,7 @@ origins.
 
 A card shows up to two products declared in its response headers, with `+N` for
 the rest. The inspector gives each one's literal version, header, time and
-evidence. The **Products** toolbar filter narrows origins by exact
+evidence. **Filter by product…** in the toolbar's ⋯ narrows origins by exact
 product and version string (`1`, `01` and `1.0` differ), by **Multiple reported
 versions**, or by an unknown-version state. It also narrows the API catalog's
 origins, makes no reads, and is cleared by a session change.
@@ -211,10 +213,14 @@ running anything. It reads licence banners and runtime values in scripts
 hosts). An asset's products go to the page that loaded it (its Referer) when
 that page is in the map, so a CDN bundle names the page's framework.
 
-One map reads the bodies of at most 256 rows, 32 MiB in all, and later reads
-continue with the rest. Products can therefore keep appearing after
-`snapshot.complete` is true. The inspector lists them under **Front-end**, and
-the API and the CLI carry `front_technologies`, at most 32 per origin.
+One map reads bodies for up to a second, the GUI's first one for 0.1 seconds,
+and later reads continue with the rest. Products can therefore keep appearing
+after `snapshot.complete` is true. A read of every row says how many bodies are
+left in the `x-sniper-service-map-waiting` header. The GUI shows that number
+above the map and reads on until none is left. `sniper-cli` with `--all-rows`
+reads on too, for up to 30 seconds, and then says on stderr how many are left.
+The inspector lists products under **Front-end**, and the API and the CLI carry
+`front_technologies`, at most 32 per origin.
 
 ## Server technologies and exposures
 
@@ -281,7 +287,9 @@ The APIs tab and the API catalog list endpoints by method and path. Paths that
 differ only in an ID share one row under a template, carried as `path_group`
 (`/web/chats/{number}/posts/{hex}`). An ID is up to 18 digits, a UUID, or 16 to
 128 hex digits mixing digits and letters. Both lists filter the loaded snapshot
-by method and path substring, case-sensitive, without new reads.
+by method and path substring, case-sensitive, without new reads. The two filters show
+from 15 endpoints on, or while one is set. A path of GraphQL
+has a row for each operation, `/graphql · query GetOrder`, with its own parameters.
 
 A request that the Fuzzer or Active scan sent counts for its origin and for no
 endpoint, here and in the OpenAPI document: its path is a guess. A path is
@@ -309,16 +317,46 @@ them.
 
 **Not called** lists what the app names and no request went to: paths in captured
 scripts and in the scripts of pages, forms, and the operations of captured OpenAPI
-documents, for the hosts in Scope. `{id}` is where a script puts a value. A row
+documents, for the hosts in Scope, also for one that the Scope names and no request went
+to yet. Where the site had a GraphQL request, it lists the
+operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
+with its text, the fragments it uses and null for each variable. `{id}` is where a script puts a value. A row
 opens in Replay with the headers of the newest request to that origin; nothing is
-sent. A script names strings, not endpoints, so Sniper leaves out static files,
-other sites, routes such as `/orders/:id`, a path that is the end of a called one
-(`/me` of `/api/v2/me`) and one that called paths only start with (`/api/v2`). A
-page address of the app's own router, or the half of a path that a script puts
-together, can still be in the list.
+sent. Put a value in the place of `{id}` before you send it: a request that still has
+the braces does not count as a call. A script names strings, not endpoints, so Sniper
+leaves out static files, other sites, routes such as `/orders/:id`, a path that is the
+end of a called one (`/me` of `/api/v2/me`) and one that called paths only start with
+(`/api/v2`). A page address of the app's own router, or the half of a path that a
+script puts together, can still be in the list.
+
+An app loads the code of a screen when it is opened, so the endpoints of a screen that
+your account does not have are in a script that nobody requested. Where a captured
+script names such scripts, a line above the list says how many and at which host, and
+**Get them** requests them: a GET for each, at most two a second and 300 for one press,
+with the headers of the script or page that names it and to hosts in Scope alone (without a
+Scope, those of the page's own site). Another origin gets no sign-in, and no redirect is
+followed. The scripts become rows of HTTP, and what they name comes into the list. It
+ends at 429 or 503, when the first five answers are no scripts, with **Stop**, and with
+the window. Sniper reads the names as Vite, Next.js (`_buildManifest.js`) and webpack
+write them, in a script or in a page. It guesses none, so an app that names its scripts
+another way has no line.
+
+The endpoints of an API definition that you brought in with **Capture ▸ HTTP ▸ ⋯ ▸
+Import…** are in the list too, on any host, until a request went to them. They open in
+Replay with the example values, headers and body that the file has. What stands in
+another file (a remote `$ref`), HEAD, OPTIONS and TRACE operations and a Postman
+collection's **Authorization** tab are left out, and a `{{variable}}` that the
+collection has no value for stays as it is. Each file is named beside **Filter paths**;
+× there takes it away again. Each GraphQL operation of a collection has a row, until a
+request to that origin asked for it. Of other requests to one method and path the first
+has the row, and the message of the import counts the rest.
 
 ```bash
+sniper-cli capture http import openapi.yaml --base https://example.com/api --yes
 sniper-cli scope service-map not-called
+sniper-cli scope service-map get-scripts --dry-run
+sniper-cli scope service-map get-scripts --yes
+sniper-cli scope service-map remove-definition --id <definition-uuid> --yes
 ```
 
 ## OpenAPI
@@ -513,6 +551,9 @@ Entries are removed when their source can no longer be verified:
 - `GET /api/target/service-map/parameters?session_id=<active-uuid>&origin=<origin>&method=<method>&path=<path>`
 - `GET /api/target/service-map/openapi?session_id=<active-uuid>&origin=<origin>`
 - `GET /api/target/service-map/not-called?session_id=<uuid>`
+- `GET /api/target/service-map/get-scripts?session_id=<uuid>`, how many scripts are left while they are being fetched
+- `POST /api/target/service-map/get-scripts` with `{"session_id": "<uuid>"}`; it answers when it is done, and closing the connection stops it
+- `DELETE /api/import/<definition-uuid>?session_id=<uuid>`
 - `GET /api/target/service-map/favicon?session_id=<active-uuid>&evidence_id=<origin-favicon-token>`
 - `GET /api/target/service-map/evidence?session_id=<uuid>&evidence_id=<opaque-token>`
 - `GET /api/target/service-map/socket-peer-matches?session_id=<active-uuid>&evidence_id=<opaque-token>`
@@ -533,3 +574,5 @@ field. With it, that field names the revision used. Any other value returns HTTP
 400. A client that asked for 2 and gets no field must treat the result as
 revision 1. The Map tool and the CLI ask for 2; `--technology-catalog-version 1`
 asks for 1.
+
+<!-- {% endraw %} -->

@@ -14,6 +14,7 @@ function fixture(kind = "manual") {
     fuzzerSourceTransactionId: kind === "imported" ? "synthetic-source" : null,
     fuzzerTarget: kind === "imported" ? { scheme: "https", host: "connect.example.com", port: "8443" } : null,
     fuzzerTargetRequestText: kind === "imported" ? "https://example.com" : null,
+    _fuzzerOpenedServer: kind === "imported" ? { scheme: "https", host: "example.com", target: { scheme: "https", host: "connect.example.com", port: "8443" } } : null,
     fuzzerAttackType: "battering_ram", fuzzerUrlEncode: false, fuzzerConcurrency: 9,
     fuzzerDraftVersion: 3, fuzzerRunToken: 5, fuzzerRunning: false, fuzzerRunningAttackId: null,
     fuzzerAttackRecord: null, fuzzerAttackRecordId: null, _selectedFuzzerResultKey: null, _fuzzerDetailRecord: null };
@@ -24,10 +25,10 @@ function fixture(kind = "manual") {
   const names = ["resetFuzzer", "invalidateFuzzerRun", "updateFuzzerRequestText", "updateFuzzerPayloadsText", "markFuzzerDraftChanged",
     "fuzzerRequestTextForAction", "fuzzerResultsWorkflowState", "currentSessionId", "buildEditableRawRequest", "normalizedHeaders", "mergeHeaders", "headerNameEquals",
     "setFuzzerAttackRecord", "clearFuzzerAttackRecord", "normalizeFuzzerAttackRecord", "jsonArray", "hideFuzzerDetailPanel", "cancelPendingFuzzerComparison",
-    "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest", "workspaceSnapshotValueChanged", "finishFuzzerOptionChange"];
+    "keepFuzzerBase", "bodyCharset", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest", "workspaceSnapshotValueChanged", "finishFuzzerOptionChange"];
   if (appSource.includes("function confirmFuzzerReset(")) names.push("confirmFuzzerReset");
   const c = loadFunctions(names, {
-    state, els, workspaceLoaded: true, workspaceStateGeneration: 7,
+    state, els, workspaceLoaded: true, workspaceStateGeneration: 7, openedCharsets: new WeakMap(),
     _fuzzerAttackLoadGeneration: 2, _fuzzerDetailGeneration: 4, compareLoadGeneration: 0,
     getCMView: () => ({ getContent: () => visibleRaw }), document: { getElementById: () => null },
     showConfirmDialog(message, confirm, options) { confirmations.push({ message, confirm, options }); },
@@ -161,6 +162,13 @@ test("status-only keepShownRun adoption does not invalidate the current draft co
   const read = f.state.fuzzerResultsWorkflow.readGeneration;
   f.adopt(raw, "alpha\nbeta", "Updated status"); assert.equal(f.state.fuzzerResultsWorkflow.readGeneration, read);
   f.confirm(); assert.equal(f.state.fuzzerRequestText, ""); assert.equal(f.state.fuzzerPayloadsText, ""); assert.equal(f.saves.length, 1);
+});
+test("Reset asks first where the Host of an HTTP/2 request without the header is all that changed", () => {
+  const f = fixture("imported"); f.payload("");
+  f.state.fuzzerBaseRequest = { ...base(), http_version: "HTTP/2.0", headers: [], host: "other.example.com" };
+  f.state.fuzzerRequestText = f.expected(); f.visible(f.expected());
+  f.click(); assert.equal(f.confirmations.length, 1); f.confirm();
+  assert.match(f.state.fuzzerRequestText, /^host: example\.com$/m);
 });
 test("CodeMirror LF display preserves the captured CRLF request identity", () => {
   const f = fixture(); f.state.fuzzerRequestText = raw.replaceAll("\n", "\r\n"); f.visible(raw);

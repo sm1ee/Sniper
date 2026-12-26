@@ -60,7 +60,7 @@ test('every stacked breakpoint hides ineffective drag handles and keeps editor m
   assert.match(stacked, /\.fuzzer-top-row\s*\{[^}]*flex-direction: column;[^}]*height: auto !important;/);
   assert.match(stacked, /\.fuzzer-payloads-card\s*\{[^}]*flex: none !important;[^}]*min-height: 220px;/);
   assert.match(stacked, /\.fuzzer-col-resizer,\s*\.fuzzer-row-resizer\s*\{\s*display: none;/);
-  const narrow = css.slice(css.indexOf('@container workspace (max-width: 560px) {\n  .fuzzer-header-row'));
+  const narrow = css.slice(css.indexOf('@container workspace (max-width: 560px) {\n  .fuzzer-top-row >'));
   assert.match(narrow, /\.fuzzer-top-row > \.fuzzer-payloads-card\s*\{[^}]*min-width: 0;/);
 });
 

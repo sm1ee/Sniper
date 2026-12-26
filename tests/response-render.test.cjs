@@ -1,6 +1,8 @@
 // What the response Render view decides to show. No app startup, API, or DOM;
 // the sandboxing itself is checked in a browser.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
@@ -89,7 +91,7 @@ test("in the desktop app Download stays busy until the save ends, a cancel inclu
 // A quit the desktop app refuses left the window as it was and said nothing.
 test("the desktop app says why it did not quit", () => {
   const toasts = [];
-  const { reportDesktopCloseBlocked } = loadFunctions(["reportDesktopCloseBlocked"], { showToast: (...args) => toasts.push(args) });
+  const { reportDesktopCloseBlocked } = loadFunctions(["reportDesktopCloseBlocked"], { ASKED_BEFORE_QUIT: "asked", showToast: (...args) => toasts.push(args) });
   reportDesktopCloseBlocked("Finish or cancel the note edit before closing again.");
   assert.equal(toasts[0][0], "Did not quit. Finish or cancel the note edit before closing again.");
   assert.equal(toasts[0][1], "error");
@@ -151,13 +153,21 @@ test("text and elements that draw without scripts are found at any depth", () =>
 });
 
 test("the sandboxed document says whether it draws anything", () => {
+  const left = [];
   const c = withDrawnElements(loadFunctions(["sandboxedResponseDocument", "renderDocumentDraws"], {
-    DOMParser: class { parseFromString(html) { return { html, body: html === "shell" ? scriptShell() : element("body", [text("Hi")]) }; } },
+    DOMParser: class { parseFromString(html) {
+      return { html, body: html === "shell" ? scriptShell() : element("body", [text("Hi")]),
+        querySelectorAll: (of) => [{ remove: () => left.push(of) }] };
+    } },
     sanitizeRenderDocument() {},
     serializeRenderDocument: (doc) => `safe:${doc.html}`,
   }));
   assert.deepEqual({ ...c.sandboxedResponseDocument("shell") }, { html: "safe:shell", draws: false });
   assert.deepEqual({ ...c.sandboxedResponseDocument("page") }, { html: "safe:page", draws: true });
+  // Render can load the pictures of a page; a file has no page they are of.
+  assert.deepEqual(left, []);
+  c.sandboxedResponseDocument("page", { ownPicturesOnly: true });
+  assert.deepEqual(left, ['img:not([src^="data:" i])']);
 });
 
 // Render with a fake DOM: only what renderResponsePreview touches.
@@ -190,4 +200,99 @@ test("an empty page says its scripts draw it instead of pointing at resource loa
   }
   assert.match(renderFixture({ renderResources: false, draws: true }).banners[0], /not loaded/);
   assert.equal(renderFixture({ renderResources: true, draws: true }).resourcePasses.length, 1);
+});
+
+// The preview of a file of the agent, with the parts of a DOM it touches.
+function fileView(name, text, { shown = null, says, draws = true } = {}) {
+  const calls = [];
+  class Element {
+    constructor(tag) { Object.assign(this, { tag, children: [], attributes: {}, listeners: {}, parts: {} }); }
+    set innerHTML(markup) { this.markup = markup; }
+    // One node for each part of its markup.
+    querySelector(of) { assert.ok(of.startsWith(".") && this.markup.includes(of.slice(1)), of); return this.parts[of] ||= new Element(of); }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    addEventListener(kind, run) { this.listeners[kind] = run; }
+    focus() { calls.push("focus"); }
+  }
+  const { showFile } = loadFunctions(["showFile", "openAgentView"], {
+    document: { createElement: (tag) => new Element(tag) },
+    openOneUseDialog(backdrop) { calls.push(backdrop); return () => calls.push("close"); },
+    sandboxedResponseDocument: (html, { ownPicturesOnly }) => ({ html: ownPicturesOnly && `safe:${html}`, draws }),
+    copyTextToClipboard: async (words) => { calls.push("copy " + words); },
+    showToast: (words) => calls.push(words),
+    handleWorkspaceActionError: assert.fail,
+  });
+  showFile({ name, text, url: "/api/agent/file?file=f1", shown, says });
+  const [card] = calls[0].children;
+  return { calls, card, part: (of) => card.querySelector(of) };
+}
+
+test("a file is shown in a window with its name, and can be copied and saved there", async () => {
+  const shown = { of: "report" };
+  const { calls, card, part } = fileView("<b>.csv", "a,b", { shown, says: "3 rows" });
+  assert.deepEqual([card.attributes.role, card.attributes["aria-label"]], ["dialog", "<b>.csv"]);
+  assert.doesNotMatch(card.markup, /<b>/, "its name is text");
+  assert.equal(part(".file-name").textContent, "<b>.csv");
+  assert.equal(part(".file-says").textContent, "3 rows");
+  assert.deepEqual(part(".modal-body").children, [shown]);
+  assert.deepEqual([part(".file-save").href, part(".file-save").download], ["/api/agent/file?file=f1", "<b>.csv"]);
+  await part(".file-copy").listeners.click();
+  assert.deepEqual(calls.slice(1), ["focus", "copy a,b", "File copied."]);
+  part(".modal-close").listeners.click();
+  // A number of a request leads to it, which the window would hide.
+  card.listeners.click({ target: { closest: (of) => of === ".agent-number" } });
+  assert.deepEqual(calls.slice(-2), ["close", "close"]);
+});
+
+test("a page of the agent is drawn in a frame that can do nothing", () => {
+  const { part } = fileView("poc.html", "<form action=//example.com><script>", {});
+  const [frame] = part(".modal-body").children;
+  assert.equal(frame.tag, "iframe");
+  assert.equal(frame.attributes.sandbox, "", "no scripts, no forms, no windows, no origin");
+  assert.deepEqual([frame.srcdoc, frame.referrerPolicy], ["safe:<form action=//example.com><script>", "no-referrer"]);
+  assert.equal(part(".file-says").textContent, "");
+  const empty = fileView("poc.html", "<script>", { draws: false });
+  assert.match(empty.part(".file-says").textContent, /^Nothing to show: this page is drawn by its scripts/);
+});
+
+test("nothing in a drawn page makes a request", () => {
+  // Every part of a page that can ask for something without a script, as
+  // DOMParser gives it.
+  const part = (localName, attributes = {}) => ({
+    localName, attributes, remove() { page.splice(page.indexOf(this), 1); }, removeAttribute(name) { delete attributes[name]; },
+  });
+  const asks = "//example.com/a";
+  const page = [
+    part("img", { src: asks }), part("style", { text: `@import "${asks}"` }), part("meta", { "http-equiv": "refresh", content: `0;url=${asks}` }),
+    part("link", { rel: "preload", href: asks }), part("link", { rel: "stylesheet", href: asks }), part("a", { href: asks }),
+    part("area", { href: asks }), part("form", { action: asks }), part("base", { href: asks }), part("iframe", { src: asks }), part("script", { src: asks }),
+  ];
+  let policy;
+  const doc = {
+    // Of the selectors that are used here: names, and an attribute a part has.
+    querySelectorAll: (selectors) => page.filter(({ localName, attributes }) => selectors.split(",").some((each) => {
+      const [, name, attribute] = each.trim().match(/^([\w-]+)(?:\[([\w-]+)\])?$/);
+      return name === localName && (!attribute || attribute in attributes);
+    })),
+    createElement: () => ({}), head: { prepend: (meta) => { policy = meta; } }, documentElement: { outerHTML: "" },
+  };
+  const c = loadFunctions(["sanitizeRenderDocument", "serializeRenderDocument"]);
+  vm.runInContext(appSource.match(/^const RESPONSE_RENDER_CSP = .+;$/m)[0], c);
+  c.sanitizeRenderDocument(doc);
+  c.serializeRenderDocument(doc);
+  // What is left asks by a policy that loads data: alone, or as a form, which
+  // the frame's sandbox does not send.
+  assert.deepEqual(page.map(({ localName, attributes }) => [localName, Object.keys(attributes).join()]),
+    [["img", "src"], ["style", "text"], ["a", ""], ["area", ""], ["form", "action"]]);
+  assert.equal(policy.httpEquiv, "Content-Security-Policy");
+  const sources = policy.content.split(";").map((rule) => rule.trim().split(" "));
+  assert.deepEqual(sources[0], ["default-src", "'none'"]);
+  for (const [rule, ...from] of sources.slice(1)) assert.ok(from.every((source) => ["data:", "'unsafe-inline'"].includes(source)), rule);
+
+  // A link that a parser brings back, out of a template for one, leads nowhere
+  // either: the window keeps its frames from every address.
+  const index = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.match(index, /<meta http-equiv="Content-Security-Policy" content="frame-src 'none'"/);
 });

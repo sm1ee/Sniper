@@ -51,10 +51,14 @@ mod odd;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
-    event_log::{count_of, EventLevel},
-    model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
+    as_written,
+    event_log::{count_of, requests_sent, EventLevel},
+    model::{
+        percent_encode, BodyEncoding, EditableRequest, HeaderRecord, MessageRecord,
+        RequestTargetOverride,
+    },
     proxy,
-    sequence::{value_taken, ExtractionRule},
+    sequence::{value_taken, ExtractionRule, Place, PlaceReader},
     session::SessionContext,
     state::AppState,
     store::TransactionStore,
@@ -410,6 +414,10 @@ pub struct FuzzerAttackPayload {
     #[serde(default)]
     pub expected_workspace_revision: Option<u64>,
     pub template: EditableRequest,
+    /// The places of the template's headers that were typed without a space after
+    /// the colon.
+    #[serde(default)]
+    pub unspaced: Vec<usize>,
     #[serde(default)]
     pub payloads: Vec<String>,
     /// Pitchfork: a list for each position, in place of `payloads`.
@@ -468,6 +476,9 @@ pub struct FuzzerAttackOptions {
     pub stop_match: Option<FuzzerStopMatch>,
     /// Whether the agent started it, which may send only where it asked to.
     pub by_agent: bool,
+    /// The headers of the template that go out without a space after the colon,
+    /// by their place. A payload moves none: a line end in one is refused.
+    pub unspaced: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -676,7 +687,7 @@ impl FuzzerStore {
     }
 
     /// Stops the running attack (that one only, when `id` is given): requests
-    /// in flight are dropped, and one being stored is finished unless that
+    /// in flight are dropped and listed as such, and one being stored is finished unless that
     /// takes longer than the grace period. True when an attack was running.
     /// Not under the session's mutation guard: storing an exchange persists
     /// the session, which takes it.
@@ -824,13 +835,8 @@ impl FuzzerAttackRecord {
     /// "8 of 11 requests sent, 3 failed": a request that failed has a result
     /// too, so the number of results alone does not say what was sent.
     pub fn requests_sent(&self) -> String {
-        let (results, failed) = (self.results.len(), self.failed_count());
-        let planned = count_of(self.planned.max(results), "request");
-        let sent = format!("{} of {planned} sent", results - failed);
-        match failed {
-            0 => sent,
-            failed => format!("{sent}, {failed} failed"),
-        }
+        let failed = self.failed_count();
+        requests_sent(self.results.len() - failed, failed, self.planned)
     }
 
     /// Where it goes. The `Host` in the template can name another place.
@@ -874,6 +880,56 @@ pub(crate) struct AttackPlan {
     pub requests: Vec<(Option<usize>, usize)>,
     /// Which list of Pitchfork's ends the attack before the others do.
     pub shortest: Option<String>,
+}
+
+impl AttackPlan {
+    /// The template without a payload, and the first request, as they go out.
+    pub(crate) fn samples(
+        &self,
+        template: &EditableRequest,
+        url_encode: bool,
+        sets_length: bool,
+    ) -> Result<[EditableRequest; 2]> {
+        let (position, payload) = self.requests[0];
+        let payloads: Vec<_> = self.payloads[payload].iter().map(String::as_str).collect();
+        let build = |payloads: &[&str], position| {
+            build_request_with(template, payloads, position, url_encode, sets_length)
+        };
+        Ok([build(&[""], Some(usize::MAX))?, build(&payloads, position)?])
+    }
+
+    /// Whether the body of a request of this can hold another. A payload can be
+    /// its length, or the name of a header that says where it ends.
+    pub(crate) fn can_hold_another(&self, template: &EditableRequest, sets_length: bool) -> bool {
+        let says_the_end = |name: &str| {
+            ["content-length", "transfer-encoding"]
+                .iter()
+                .any(|it| name.trim().eq_ignore_ascii_case(it))
+        };
+        let names_the_end = |name: &str| {
+            let mut marks = MARKER_REGEX.find_iter(name);
+            let Some(mark) = marks.next() else {
+                return false;
+            };
+            let (before, after) = (&name[..mark.start()], &name[mark.end()..]);
+            let payloads = || self.payloads.iter().flatten();
+            marks.next().is_some()
+                || before.trim().len() + after.trim().len() <= "transfer-encoding".len()
+                    && payloads().any(|it| says_the_end(&format!("{before}{it}{after}")))
+        };
+        let is_filled_in = |header: &HeaderRecord| {
+            names_the_end(&header.name)
+                || says_the_end(&header.name) && MARKER_REGEX.is_match(&header.value)
+        };
+        let varies = MARKER_REGEX.is_match(&template.body);
+        let without_payload =
+            build_request_with(template, &[""], Some(usize::MAX), false, sets_length);
+        !template.body.is_empty() && template.headers.iter().any(is_filled_in)
+            || without_payload.is_ok_and(|mut request| {
+                request.body = template.body.clone();
+                as_written::can_hold_another_filled_in(&request, varies, sets_length)
+            })
+    }
 }
 
 pub(crate) fn plan_attack(
@@ -1084,6 +1140,7 @@ pub async fn start_attack(
         stop: cancel.clone(),
         unsaved: Notify::new(),
         by_agent: options.by_agent,
+        unspaced: options.unspaced,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -1143,6 +1200,7 @@ struct AttackRun {
     /// A result came that no save was asked for yet.
     unsaved: Notify,
     by_agent: bool,
+    unspaced: Vec<usize>,
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -1269,7 +1327,7 @@ impl AttackRun {
         })
     }
 
-    /// One request: its result, or none when the attack stopped first.
+    /// One request: its result, or none when the attack stopped before it went.
     async fn send(
         &self,
         index: usize,
@@ -1318,6 +1376,9 @@ impl AttackRun {
                 return Some(result);
             }
         };
+        if *cancel.borrow() {
+            return None;
+        }
         let sent = tokio::select! {
             sent = proxy::try_send_replay_request_for_session(
                 Arc::clone(&self.state),
@@ -1329,8 +1390,12 @@ impl AttackRun {
                 proxy::SentFrom::Fuzzer {
                     by_agent: self.by_agent,
                 },
+                &self.unspaced,
             ) => sent,
-            _ = cancel.wait_for(|stop| *stop) => return None,
+            _ = cancel.wait_for(|stop| *stop) => {
+                result.note = Some(STOPPED_BEFORE_ANSWER_NOTE.to_string());
+                return Some(result);
+            }
         };
         let record = match &sent {
             Ok(record) => {
@@ -1368,19 +1433,21 @@ impl AttackRun {
     }
 }
 
+/// On a request that was on its way when the attack stopped. The server may have
+/// acted on it, so it is listed, but it is no error of the attack.
+const STOPPED_BEFORE_ANSWER_NOTE: &str = "Stopped before the answer came.";
+
 /// Ends a running record: results in sending order, the first few distinct
-/// errors as its notes, and Failed if any request was not sent or failed.
+/// errors as its notes, and Failed if any request was not sent or failed. One
+/// that Stop cut off is neither.
 fn end_record(record: &mut FuzzerAttackRecord, stopped: bool) {
     record.results.sort_by_key(|result| result.index);
     record.running = false;
     record.stopped = stopped;
     record.completed_at = Utc::now();
     record.notes.clear();
-    for note in record
-        .results
-        .iter()
-        .filter_map(|result| result.note.as_ref())
-    {
+    let notes = record.results.iter().filter_map(|it| it.note.as_ref());
+    for note in notes.filter(|note| *note != STOPPED_BEFORE_ANSWER_NOTE) {
         if record.notes.len() >= MAX_FUZZER_NOTES {
             break;
         }
@@ -1388,10 +1455,9 @@ fn end_record(record: &mut FuzzerAttackRecord, stopped: bool) {
             record.notes.push(note.clone());
         }
     }
-    record.status = if record.results.iter().any(|result| result.note.is_some()) {
-        FuzzerAttackStatus::Failed
-    } else {
-        FuzzerAttackStatus::Completed
+    record.status = match record.notes.is_empty() {
+        true => FuzzerAttackStatus::Completed,
+        false => FuzzerAttackStatus::Failed,
     };
 }
 
@@ -1510,15 +1576,19 @@ impl RequestExpansionBudget {
             field(&header.name, 1);
             field(&header.value, 1);
         }
+        let encoded = match template {
+            _ if !url_encode => 1,
+            form if form.has_form_body() => 3,
+            // `\u0001` for one byte.
+            json if json.has_json_body() => 6,
+            _ => 1,
+        };
         // Base64 sends 4 bytes for every 3 a payload puts in the body.
-        let is_base64 = template.body_encoding == BodyEncoding::Base64;
         field(
             &template.body,
-            match (url_encode && template.has_form_body(), is_base64) {
-                (true, true) => 4,
-                (true, false) => 3,
-                (false, true) => 2,
-                (false, false) => 1,
+            match template.body_encoding {
+                BodyEncoding::Base64 => (encoded * 4usize).div_ceil(3),
+                BodyEncoding::Utf8 => encoded,
             },
         );
         if literal_host {
@@ -1618,46 +1688,62 @@ fn build_request_with(
     let as_it_is = encoded(str::to_string, false);
     let in_url = encoded(encode_url_payload, url_encode);
     let in_body = encoded(encode_form_payload, url_encode && template.has_form_body());
+    let body_place = match url_encode && !template.has_form_body() && template.has_json_body() {
+        true => Place::Json,
+        false => Place::AsItIs,
+    };
     fn at<'a>(payloads: &'a [Cow<'_, str>], position: usize) -> &'a str {
         payloads.get(position).unwrap_or(&payloads[0])
     }
     let mut next = 0usize;
-    let mut fill = |value: &str, payloads: &[Cow<'_, str>]| -> String {
+    let mut fill = |value: &str, payloads: &[Cow<'_, str>], place: Place| -> String {
+        let (mut reader, mut read) = (PlaceReader::new(place), 0);
         MARKER_REGEX
             .replace_all(value, |captures: &regex::Captures<'_>| {
                 let here = next;
                 next += 1;
-                if position.is_none_or(|position| position == here) {
-                    at(payloads, here).to_string()
-                } else {
-                    captures
-                        .get(1)
-                        .map_or_else(String::new, |original| original.as_str().to_string())
-                }
+                let whole = captures.get(0).unwrap();
+                let original = captures.get(1).map_or("", |original| original.as_str());
+                reader.read(value[read..whole.start()].as_bytes());
+                read = whole.end();
+                let filled = match position.is_none_or(|position| position == here) {
+                    true => reader.write(at(payloads, here), false).into_owned(),
+                    false => original.to_string(),
+                };
+                // The original, also where a payload went: the quote of one
+                // payload must not turn the next position inside out.
+                reader.read(original.as_bytes());
+                filled
             })
             .into_owned()
     };
     let mut request = template.clone();
-    request.method = fill(&request.method, &as_it_is);
-    request.path = fill(&request.path, &in_url);
+    request.method = fill(&request.method, &as_it_is, Place::AsItIs);
+    request.path = fill(&request.path, &in_url, Place::AsItIs);
     if !has_literal_host_header(&request) {
-        request.host = fill(&request.host, &as_it_is);
+        request.host = fill(&request.host, &as_it_is, Place::AsItIs);
     }
     for header in &mut request.headers {
-        header.name = fill(&header.name, &as_it_is);
-        header.value = fill(&header.value, &as_it_is);
+        header.name = fill(&header.name, &as_it_is, Place::AsItIs);
+        header.value = fill(&header.value, &as_it_is, Place::AsItIs);
     }
     request.body = if has_base64_body_positions(template) {
         // The payload goes into the bytes, and the whole body back to Base64.
         let mut bytes = Vec::new();
+        let mut reader = PlaceReader::new(body_place);
         for part in base64_body_parts(&template.body)? {
             match part {
-                BodyPart::Bytes(piece) => bytes.extend(piece),
+                BodyPart::Bytes(piece) => {
+                    reader.read(&piece);
+                    bytes.extend(piece);
+                }
                 BodyPart::Position(original) => {
                     let here = next;
                     next += 1;
+                    let payload = reader.write(at(&in_body, here), false);
+                    reader.read(&original);
                     if position.is_none_or(|position| position == here) {
-                        bytes.extend_from_slice(at(&in_body, here).as_bytes());
+                        bytes.extend_from_slice(payload.as_bytes());
                     } else {
                         bytes.extend(original);
                     }
@@ -1666,7 +1752,7 @@ fn build_request_with(
         }
         STANDARD.encode(bytes)
     } else {
-        fill(&request.body, &in_body)
+        fill(&request.body, &in_body, body_place)
     };
     if let Some(host) = request
         .headers
@@ -1738,11 +1824,7 @@ fn encode_form_payload(payload: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::AppConfig,
-        model::{BodyEncoding, HeaderRecord},
-        state::AppState,
-    };
+    use crate::{config::AppConfig, model::BodyEncoding, state::AppState};
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1875,14 +1957,14 @@ mod tests {
     }
 
     #[test]
-    fn url_encoding_keeps_a_payload_one_value_and_only_in_the_url() {
+    fn encoding_keeps_a_payload_one_value_where_it_goes() {
         let mut template = query_template("/p?q=§§&n=1");
         template.method = "POST".to_string();
         template.body = "{\"v\":\"§§\"}".to_string();
         let payload = "../a b&c=d%27\"<x>#";
         let built = build_request(&template, payload, None, true).unwrap();
         assert_eq!(built.path, "/p?q=../a%20b%26c%3Dd%27%22%3Cx%3E%23&n=1");
-        assert_eq!(built.body, format!("{{\"v\":\"{payload}\"}}"));
+        assert_eq!(built.body, r#"{"v":"../a b&c=d%27\"<x>#"}"#);
         assert_eq!(
             build_request(&template, "a b", None, false).unwrap().path,
             "/p?q=a b&n=1"
@@ -1946,6 +2028,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_payload_in_a_json_string_stays_one_value() {
+        let mut template = query_template("/login");
+        template.method = "POST".to_string();
+        let payload = "a\"b\\c\n\u{1}é/";
+        let escaped = r#"a\"b\\c\n\u0001é/"#;
+        let quote = r#"{"id":§1§,"it\"s":"§x§"}"#;
+        for (body, position, sent) in [
+            (quote, Some(1), format!(r#"{{"id":1,"it\"s":"{escaped}"}}"#)),
+            // A number, or a whole value, is not in a string. What goes in there
+            // does not change what the next position is in.
+            (quote, Some(0), format!(r#"{{"id":{payload},"it\"s":"x"}}"#)),
+            (
+                quote,
+                None,
+                format!(r#"{{"id":{payload},"it\"s":"{escaped}"}}"#),
+            ),
+            (
+                r#"[§"x"§,"$payload$"]"#,
+                Some(1),
+                format!(r#"["x","{escaped}"]"#),
+            ),
+            // `{{` begins a template, and this is no JSON.
+            (r#"{{"§x§"}}"#, None, format!(r#"{{{{"{payload}"}}}}"#)),
+            (r#"say "§x§""#, None, format!(r#"say "{payload}""#)),
+        ] {
+            template.body = body.to_string();
+            let built = |encodes| build_request(&template, payload, position, encodes).unwrap();
+            assert_eq!(built(true).body, sent, "{body}");
+            let budget = RequestExpansionBudget::new(&template, true);
+            assert!(budget.size(payload.len(), position) >= rendered_request_size(&built(true)));
+            assert_eq!(built(false).body, sent.replace(escaped, payload), "{body}");
+        }
+        // One whose bytes are not all text.
+        template.body = format!(
+            "{}§{}§{}",
+            STANDARD.encode(b"{\"n\":\"\xff"),
+            STANDARD.encode("x"),
+            STANDARD.encode("\"}"),
+        );
+        template.body_encoding = BodyEncoding::Base64;
+        let built = build_request(&template, payload, None, true).unwrap();
+        let expected = [b"{\"n\":\"\xff", escaped.as_bytes(), b"\"}"].concat();
+        assert_eq!(built.body_bytes(), expected);
+        let budget = RequestExpansionBudget::new(&template, true);
+        assert!(budget.size(payload.len(), None) >= rendered_request_size(&built));
+    }
+
     fn binary_template(body: String) -> EditableRequest {
         let mut template = query_template("/upload");
         template.method = "POST".to_string();
@@ -2000,6 +2130,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         for body in ["QUJD§not base64§", "QUJ§QQ==§", "QUJD§QQ==§x"] {
             let error = plan_attack(
@@ -2165,6 +2296,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let error = plan_attack(&request, vec!["demo".to_string()], &options)
             .err()
@@ -2219,6 +2351,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let started = start_attack(
             state,
@@ -2482,6 +2615,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .await
@@ -2560,6 +2694,7 @@ mod tests {
                 }),
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .await
@@ -2612,6 +2747,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let template = local_template(addr, "/login?user=§a§&password=$payload$&again=1");
         let lists = vec![list(&["ann", "ben", "zoe"]), list(&["p&w", ""])];
@@ -2743,6 +2879,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let started = start_attack(
             state,
@@ -2816,6 +2953,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let started = start_attack(
             state,
@@ -2957,6 +3095,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -2999,6 +3138,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The server has these, and may have done what they ask: the results left
+    // them out, so nobody could tell which payloads had run.
+    #[tokio::test]
+    async fn a_stopped_attack_lists_the_requests_that_waited_for_their_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (arrived, mut arrives) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buffer[..read]);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let _ = arrived.send(path.clone());
+                    if !["/p0", "/p1"].contains(&path.as_str()) {
+                        std::future::pending::<()>().await;
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(answer).await;
+                });
+            }
+        });
+        let (state, session, data_dir) = scratch_state("stop-in-flight").await;
+        let started = start_attack(
+            state,
+            Arc::clone(&session),
+            local_template(addr, "/$payload$"),
+            (0..20).map(|index| format!("p{index}")).collect::<Vec<_>>(),
+            None,
+            None,
+            None,
+            options_with(4, None, None),
+        )
+        .await
+        .unwrap();
+        let mut paths = Vec::new();
+        while paths.len() < 6 {
+            let next = tokio::time::timeout(Duration::from_secs(30), arrives.recv()).await;
+            paths.push(next.unwrap().unwrap());
+        }
+        paths.sort();
+
+        assert!(session.fuzzer.stop(Some(started.id)).await);
+
+        let attack = session.fuzzer.get(started.id).await.unwrap();
+        let listed: Vec<_> = attack
+            .results
+            .iter()
+            .map(|result| format!("/{}", result.payload))
+            .collect();
+        assert_eq!(listed, paths);
+        assert!(attack.results[2..]
+            .iter()
+            .all(|result| result.note.as_deref() == Some(STOPPED_BEFORE_ANSWER_NOTE)));
+        assert_eq!(attack.requests_sent(), "2 of 20 requests sent, 4 failed");
+        // Stop is no failure of the attack: `fuzzer run --stop-on-match` ends well.
+        assert!(attack.stopped);
+        assert_eq!(attack.status, FuzzerAttackStatus::Completed);
+        assert!(attack.notes.is_empty());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // A stop waits out its grace period for a worker that is writing its
     // record. A caller that goes away meanwhile takes the stop with it, and
     // the worker is cut off short of the end where it would close the record.
@@ -3013,6 +3216,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -3096,6 +3300,7 @@ mod tests {
             delay,
             stop_match,
             by_agent: false,
+            unspaced: Vec::new(),
         }
     }
 
@@ -3470,6 +3675,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let target = RequestTargetOverride {
             scheme: "http".to_string(),
@@ -3651,6 +3857,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let plan = plan_attack(&template, vec![payload.clone()], &options)
             .expect("each selected-position request fits the existing limit");
@@ -3728,6 +3935,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .unwrap();
@@ -3811,6 +4019,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         plan_attack(&template, vec!["x".to_string()], &options).unwrap();
         let rendered = build_request(&template, "x", Some(0), false).unwrap();
@@ -3834,6 +4043,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         assert!(plan_attack(&template, vec!["x".to_string()], &options).is_err());
         options.attack_type = FuzzerAttackType::BatteringRam;
@@ -3864,6 +4074,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .unwrap();
@@ -3893,6 +4104,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         plan_attack(&template, vec![payload.clone()], &options)
             .expect("legacy pre-normalization admission fits exactly");
@@ -3925,6 +4137,7 @@ mod tests {
             stop: cancel,
             unsaved: Notify::new(),
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let result = tokio::time::timeout(
             Duration::from_secs(30),
@@ -4005,6 +4218,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         );
         assert!(starting.now_or_never().is_none());

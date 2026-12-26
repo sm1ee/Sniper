@@ -41,7 +41,7 @@ function node() {
 }
 function fixture(options = {}, sniperMap = map) {
   const requests = [];
-  const els = Object.fromEntries(['panel', 'status', 'filterSummary', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn', 'linkKinds', 'siteControls', 'alert', 'detailsSummary'].map(name => [name, node()]));
+  const els = Object.fromEntries(['panel', 'status', 'filterSummary', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn', 'linkKinds', 'siteControls', 'alert', 'detailsSummary'].map(name => [name, node()]));
   els.viewport.clientWidth = 300; els.viewport.clientHeight = 300;
   const document = { activeElement: null, body: {}, documentElement: node(), querySelector: () => null };
   document.documentElement.style.setProperty('--ui-root-size', '12px');
@@ -704,13 +704,14 @@ test('an authentication server is Auth, and an origin serving pages and API data
   assert.deepEqual(roles(idp), ['auth']);
 });
 
-test('only an error or the first load shows above the map; counts sit under Limits', async () => {
+test('only an error shows above the map, and the first load says one line in it; counts sit under Limits', async () => {
   const f = fixture();
   const reading = f.controller.refresh();
-  assert.equal(f.els.alert.textContent, 'Loading retained HTTP metadata…');
+  assert.equal(f.els.alert.textContent, '', 'a bar that goes again moves the map');
+  assert.equal(f.els.canvas.innerHTML, '<div class="service-map-empty is-loading" role="status"><h3>Reading captured requests…</h3></div>');
   f.requests.at(-1).resolve(response(snapshot(relatedOrigins()))); await reading;
   assert.equal(f.els.alert.textContent, '');
-  assert.match(f.els.status.textContent, /requests considered/, 'the full status stays under Limits');
+  assert.match(f.els.status.textContent, /requests read/, 'the full status stays under Limits');
   assert.match(f.els.canvas.innerHTML, /service-map-card-role role-front"[^]*?>Front</, 'each card names its role');
   assert.equal(f.els.detailsSummary.textContent, 'Limits · 24 / 28 origins shown');
   const failing = f.controller.refresh({ force: true });
@@ -736,8 +737,8 @@ test('front-end technologies show on the card by what the site is built with, an
   assert.equal(f.state.snapshot.origins.find(item => item.origin === app).front_technologies.length, 4, 'unsafe entries are dropped');
   assert.match(f.els.canvas.innerHTML, /role-front"[^]*?service-map-mark[^>]*>N<[^]*?>Next\.js 14\.2\.3<[^]*?>React 18\.2\.0</, 'the meta-framework leads: its mark, then its chip, then the framework');
   f.controller.selectOrigin(app);
-  assert.match(f.els.detail.innerHTML, /<h4>Front-end<\/h4>[^]*?Next\.js<\/strong> · 14\.2\.3[^]*?2 retained requests from https:\/\/x-cdn\.example\.com/);
-  assert.match(f.els.detail.innerHTML, /Google Tag Manager<\/strong><p/, 'no version, no version text');
+  assert.match(f.els.detail.innerHTML, /<h4>Front-end<\/h4>[^]*?Next\.js<\/strong> · 14\.2\.3 <span class="service-map-muted">https:\/\/x-cdn\.example\.com<\/span><\/span><span>2 requests ›<\/span><\/button>/);
+  assert.match(f.els.detail.innerHTML, /<div [^>]*><span><strong>Google Tag Manager<\/strong> <span[^>]*>[^<]*<\/span><\/span><span>1 request<\/span><\/div>/, 'no version, no version text, and nothing to open without a request');
   assert.match(f.els.detail.innerHTML, /data-service-relation-origin="https:\/\/x-cdn\.example\.com" data-service-relation-evidence="evidence-react"/);
 });
 
@@ -843,7 +844,7 @@ test('the inspector folds away what no rule names, each with its source', async 
   f.controller.selectOrigin(api);
   const detail = f.els.detail.innerHTML;
   assert.match(detail, /<details class="service-map-technologies service-map-unnamed"><summary[^>]*>Unnamed signals · 2<\/summary>/, 'a control character drops one');
-  assert.match(detail, /data-service-relation-evidence="evidence-heray"[^>]*><span><code>server: HeRay<\/code> · 2 requests/);
+  assert.match(detail, /data-service-relation-evidence="evidence-heray"[^>]*><span><code>server: HeRay<\/code><\/span><span>2 requests ›/);
   assert.match(detail, /<code>&lt;b&gt;x-cdn-pop&lt;\/b&gt;<\/code>/, 'escaped');
 });
 
@@ -914,8 +915,8 @@ test('a card, the inspector and each endpoint name how requests authenticate', a
   const detail = f.els.detail.innerHTML;
   assert.ok(detail.indexOf('<h4>Authentication</h4>') < detail.indexOf('service-map-api-list'), 'it leads the APIs tab');
   // The line itself opens a request that carried it.
-  assert.match(detail, /<button class="service-map-auth-method"[^>]*data-service-relation-evidence="evidence-session_cookie"[^>]*><span><strong>Session cookie<\/strong> · <code>JSESSIONID<\/code><\/span><span>2 requests ›<\/span>/);
-  assert.match(detail, /\/v1\/me<\/span><\/span><span class="service-map-api-auth" title="Bearer JWT, Session cookie"><svg[^]*?<\/svg><span>JWT · Cookie<\/span><\/span>/);
+  assert.match(detail, /<button class="service-map-source-row" type="button" title="View a request that carried it"[^>]*data-service-relation-evidence="evidence-session_cookie"[^>]*><span><strong>Session cookie<\/strong> · <code>JSESSIONID<\/code><\/span><span>2 requests ›<\/span>/);
+  assert.match(detail, /\/<wbr>v1\/<wbr>me<\/span><\/span><span class="service-map-api-auth" title="Bearer JWT, Session cookie"><svg[^]*?<\/svg><span>JWT · Cookie<\/span><\/span>/);
   assert.doesNotMatch(detail.split('/v1/public')[1].split('</button>')[0], /service-map-api-auth/, 'an endpoint whose rows named none has no tag');
 });
 
@@ -970,7 +971,7 @@ test('server technologies show on the card after the backend, exposures first, a
   assert.match(card, /service-map-mark[^>]*>S</, "the backend's mark replaces the role icon");
   f.controller.selectOrigin(api);
   const detail = f.els.detail.innerHTML;
-  assert.match(detail, /<h4>Exposures<\/h4>[^]*?Java stack trace[^]*?<h4>Server<\/h4>[^]*?Cloudflare<\/strong> <span class="service-map-muted">Edge<\/span><p class="service-map-muted">1 request · header/);
+  assert.match(detail, /<h4>Exposures<\/h4>[^]*?Java stack trace[^]*?<h4>Server<\/h4><button class="service-map-source-row" type="button" title="header"[^>]*><span><strong>Cloudflare<\/strong> <span class="service-map-muted">Edge<\/span><\/span><span>1 request ›/);
   assert.match(detail, /data-service-relation-origin="https:\/\/x-api\.example\.com" data-service-relation-evidence="evidence-spring_boot"/);
   assert.ok(map.reportedProducts(f.state.snapshot.origins[0]).every(product => product.id !== 'java_stack_trace'), 'an exposure is not a product');
 });

@@ -28,9 +28,8 @@ use uuid::Uuid;
 
 use crate::{model::BodyEncoding, service_map::ServiceMapRow, session::BodyLocator};
 
-/// Retained rows read from disk per map; the rest are read on later maps.
-pub const MAX_READS: usize = 256;
-/// Bytes copied or read per map, resident and retained together.
+/// Bytes of bodies still in memory that one map copies to read them; the rest
+/// are read on later maps.
 pub const MAX_BYTES_PER_MAP: usize = 32 * 1024 * 1024;
 /// A serialized row larger than this is not read at all. Single-page apps
 /// ship bundles of several MiB; at 2 MiB a crawl left three sites'

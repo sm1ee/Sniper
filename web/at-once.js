@@ -8,22 +8,21 @@
   const list = (words) => words.join(" and ");
 
   // What went, by which way, and why the rest did not go with it.
-  function resultLine({ asked, together, answered_early: early, over, server_takes: takes }) {
-    if (!over.length) return "Nothing was sent.";
+  function resultLine({ asked, together, answered_early: early, over, server_takes: takes, not_sent: left }) {
+    if (!over.length) return left ? `The first request did not get through, so the other ${left} were not sent.` : "Nothing was sent.";
     const all = together === asked ? `${asked}` : `${together} of ${asked}`;
     return [
       `${all} sent at the same moment over ${list(over)}.`,
       takes && `The server takes ${takes} at a time.`,
+      left && `${left} ${left === 1 ? "was" : "were"} not sent.`,
       early && `${early} ${early === 1 ? "was" : "were"} answered before the end of the request went.`,
     ].filter(Boolean).join(" ");
   }
 
   const answerLabel = ({ count, status }) => `${count} × ${status ?? "no answer"}`;
 
-  // `requests` is what goes out, as /api/replay/at-once takes it, and
-  // `summary` is what the dialog says of it. One request has a number of times.
-  function open(app, { requests, summary }) {
-    const { document } = app, session = app.sessionId();
+  // An empty dialog of Replay, and what its parts are made with.
+  function frame(document, title) {
     const element = (tag, className, text) => {
       const node = document.createElement(tag);
       if (className) node.className = className;
@@ -39,24 +38,32 @@
     const backdrop = element("div", "modal-backdrop"), form = element("form", "modal-card access-form");
     form.setAttribute("role", "dialog");
     form.setAttribute("aria-modal", "true");
-    form.setAttribute("aria-label", "Send at once");
+    form.setAttribute("aria-label", title);
     form.noValidate = true;
     const header = element("header", "modal-header"), body = element("div", "modal-body"), footer = element("footer", "modal-footer");
-    header.append(element("h2", "", "Send at once"));
+    header.append(element("h2", "", title));
+    form.append(header, body, footer);
+    backdrop.append(form);
+    return { backdrop, form, body, footer, element, button };
+  }
+
+  // `requests` is what goes out, as /api/replay/at-once takes it, and
+  // `summary` is what the dialog says of it. One request has a number of times.
+  function open(app, { requests, summary }) {
+    const session = app.sessionId();
+    const { backdrop, form, body, footer, element, button } = frame(app.document, "Send at once");
     const field = element("label", "settings-field"), times = element("input");
     times.type = "number";
     times.min = 2;
     times.max = MOST;
     times.value = FIRST;
     field.append(element("span", "", "Requests"), times);
-    const says = element("p", "recon-help"), answers = element("div", "at-once-answers");
+    const says = element("p", "recon-help at-once-says"), answers = element("div", "at-once-answers");
     says.setAttribute("role", "status");
     body.append(element("p", "recon-help at-once-what", summary), ...(requests.length === 1 ? [field] : []), says, answers);
     const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => close());
     send.type = "submit";
     footer.append(cancel, send);
-    form.append(header, body, footer);
-    backdrop.append(form);
 
     let sending = null;
     const dismiss = app.openDialog(backdrop, () => sending?.abort());
@@ -76,7 +83,6 @@
         node.title = kind.error || "Open one in HTTP";
         return node;
       }));
-      answers.hidden = !kinds.length;
     }
 
     form.addEventListener("submit", async (event) => {
@@ -112,7 +118,7 @@
     if (requests.length === 1) times.select();
   }
 
-  const api = { MOST, answerLabel, open, resultLine };
+  const api = { MOST, answerLabel, frame, open, resultLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAtOnce = api;
 })(typeof window !== "undefined" ? window : globalThis);

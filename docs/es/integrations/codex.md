@@ -37,8 +37,8 @@ dirección:
 export SNIPER_API_ADDR=http://127.0.0.1:23001
 ```
 
-La CLI no recurre a la detección automática si ya fijaste una dirección. Si lo
-que escucha allí no es Sniper, el comando falla con `API_UNAVAILABLE` y código
+La CLI no recurre a la detección automática si ya fijaste una dirección. Si en
+esa dirección no hay un Sniper, el comando falla con `API_UNAVAILABLE` y código
 de salida `6`.
 
 Códigos de salida: `0` éxito, `1` error de CLI, `2` entrada inválida, `5` error
@@ -47,11 +47,12 @@ devolvió 5xx. El código `2` más frecuente para un agente es
 `CONFIRMATION_REQUIRED`, una escritura ejecutada sin `--dry-run` ni `--yes`.
 
 Cuando un subcomando como `session list` recibe un error HTTP, informa
-`HTTP_STATUS_ERROR` con el estado en `error.details.status`. Una lectura solo
-es `retryable` con un 5xx. `session create`, `rename`, `switch` y `delete`
-nunca son `retryable` e informan `outcome: "unknown"`. El código de estado no
-indica si el cambio se aplicó, así que revisa `session list` antes de volver a
-escribir.
+`HTTP_STATUS_ERROR` con el estado en `error.details.status`. Cuando Sniper
+rechaza una lectura, `error.message` termina con el motivo. Una lectura solo es
+`retryable` con un 5xx. `session create`, `rename`, `switch` y `delete` también
+dan el motivo, pero nunca son `retryable` e informan `outcome: "unknown"`. El
+código de estado no indica si el cambio se aplicó, así que revisa `session list`
+antes de volver a escribir.
 
 ## Qué puedes pedirle
 
@@ -81,15 +82,15 @@ a hacer. Con `--yes` devuelve el resumen actualizado del registro.
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-**«Abre esa petición en Replay y vuelve a enviarla.»** `replay open` devuelve
-un `id` de pestaña para `replay send`. Sobrescribir el destino solo cambia a
-dónde se conecta, no la cabecera `Host:` del texto de la petición, y se rechaza
-cuando el host capturado es una dirección IP.
+**«Abre esa petición en Replay y vuelve a enviarla.»** `replay open` devuelve un
+`id` de pestaña para `replay send`. Sobrescribir el destino solo cambia a dónde
+se conecta, no la cabecera `Host:` del texto de la petición.
 
 `findings list`, `findings get --id <uuid>`, `findings count` y `event-log list`
-solo leen y no requieren `--yes`. `findings retest` envía peticiones y requiere
-`--yes`. Las listas devuelven las 100 entradas más recientes por defecto, y
-`--session-id` lee otra sesión sin cambiar a ella.
+solo leen y no requieren `--yes`. Las listas devuelven las 100 entradas más
+recientes por defecto, y `--session-id` lee otra sesión sin cambiar a ella.
+`findings retest` y `findings check-inputs` envían peticiones y requieren
+`--yes`.
 
 Para todo lo demás, `sniper-cli manifest` lista cada operación,
 `sniper-cli schema input <operation>` muestra su JSON Schema y
@@ -147,7 +148,7 @@ cuerpo. `findings get` devuelve evidencia almacenada que puede contener los
 mismos valores; los metadatos de hallazgos y los mensajes del registro de
 eventos también pueden ser sensibles. `recon list` incluye URLs, grafías
 originales de URLs y ubicaciones de evidencia, lo que puede exponer rutas o
-parámetros de consulta incluso sin cuerpos capturados. Nada se redacta. Lo que
+parámetros de consulta incluso sin cuerpos capturados. Sniper no oculta nada de esto. Lo que
 lee Codex va al proveedor del modelo y puede acabar en una transcripción o en
 un archivo de sesión en disco. La skill le pide resumir respuestas sensibles en
 lugar de pegarlas, pero sigue leyéndolas.

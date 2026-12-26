@@ -46,10 +46,9 @@ function fixture(overrides = {}) {
   for (const key of ["displaySettingsModal", "filterModal", "curlImportModal", "wsFrameContextMenu"]) {
     els[key].classList.add("hidden");
   }
-  const row = element(), bubble = element();
+  const row = element();
   row.classList.add("frame-selected");
-  bubble.classList.add("ws-frame-bubble", "selected");
-  els.websocketFramesBody.children = [row, bubble];
+  els.websocketFramesBody.children = [row];
   document.activeElement = opener;
   document.querySelector = () => elsewhere;
   const state = {
@@ -115,14 +114,13 @@ function fixture(overrides = {}) {
     for (const handler of keydownHandlers) handler(event);
     return event;
   }
-  return { state, context, els, document, opener, elsewhere, element, row, bubble, calls, key };
+  return { state, context, els, document, opener, elsewhere, element, row, calls, key };
 }
 
 function assertFrameUnchanged(f) {
   assert.equal(f.state.selectedFrameIdx, 7);
   assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), false);
   assert.equal(f.row.classList.contains("frame-selected"), true);
-  assert.equal(f.bubble.classList.contains("selected"), true);
   assert.deepEqual(f.calls, []);
 }
 
@@ -132,7 +130,6 @@ function assertFrameClosed(f) {
   assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), true);
   assert.equal(f.els.frameDetailResizer.classList.contains("hidden"), true);
   assert.equal(f.row.classList.contains("frame-selected"), false);
-  assert.equal(f.bubble.classList.contains("selected"), false);
   assert.deepEqual(f.calls, []);
 }
 
@@ -281,42 +278,24 @@ function paneCloseFixture() {
       addEventListener(type, handler) { assert.equal(type, "click"); this.click = handler; },
     };
   }
-  const inspector = element(), closeInspectorButton = element(), inspectorChild = element();
-  inspector.children = [closeInspectorButton, inspectorChild];
-  closeInspectorButton.closest = selector => { assert.equal(selector, ".inspector-main"); return inspector; };
   const frameDetailPanel = element(), frameDetailClose = element(), frameChild = element();
   frameDetailPanel.children = [frameDetailClose, frameChild];
   const frames = element(-1, "-1"), fallback = element(), outside = element();
-  const inspectorRailButton = element();
-  const els = { closeInspectorButton, inspectorRailButton, frameDetailPanel, frameDetailClose, frameDetailResizer: element(), websocketFramesBody: element() };
-  const state = { inspectorCollapsed: false, selectedFrameIdx: 7, wsKeyboardFocus: "frames" };
+  const els = { frameDetailPanel, frameDetailClose, frameDetailResizer: element(), websocketFramesBody: element() };
+  const state = { selectedFrameIdx: 7, wsKeyboardFocus: "frames" };
   document.getElementById = id => { assert.equal(id, "websocketFramesColumn"); return frames; };
   document.querySelector = selector => { assert.equal(selector, ".main-tab.active"); return fallback; };
   const context = loadFunctions(["focusPaneCloseTarget", "restoreModalFocus", "hideFrameDetail"], {
     document, els, state,
     window: { getComputedStyle: target => ({ visibility: target.visibility }) },
-    renderInspectorPanels() { inspector.visible = false; },
   });
-  for (const marker of ['  els.closeInspectorButton?.addEventListener("click", () => {', '  els.frameDetailClose.addEventListener("click", () => {']) {
-    const start = appSource.indexOf(marker);
-    const end = appSource.indexOf("\n  });", start) + "\n  });".length;
-    assert.ok(start >= 0 && end > start);
-    vm.runInContext(appSource.slice(start, end), context);
-  }
-  return { document, context, els, state, inspector, inspectorChild, frameChild, frames, fallback, outside, element };
+  const start = appSource.indexOf('  els.frameDetailClose.addEventListener("click", () => {');
+  const end = appSource.indexOf("\n  });", start) + "\n  });".length;
+  assert.ok(start >= 0 && end > start);
+  vm.runInContext(appSource.slice(start, end), context);
+  return { document, context, els, state, frameChild, frames, fallback, outside, element };
 }
 
-for (const origin of ["button", "descendant", "outside"]) {
-  test(`explicit Inspector Close returns ${origin} focus only when owned, to the rail`, () => {
-    const f = paneCloseFixture();
-    const before = origin === "button" ? f.els.closeInspectorButton : origin === "descendant" ? f.inspectorChild : f.outside;
-    before.focus(); f.els.closeInspectorButton.click();
-    assert.equal(f.state.inspectorCollapsed, true);
-    const expected = origin === "outside" ? before : f.els.inspectorRailButton;
-    assert.equal(f.document.activeElement, expected);
-    if (origin !== "outside") assert.equal(expected.focusOptions.preventScroll, true);
-  });
-}
 for (const origin of ["button", "descendant", "outside"]) {
   test(`explicit frame Close restores ${origin} focus only when owned without changing navigation mode`, () => {
     const f = paneCloseFixture();
@@ -362,11 +341,12 @@ test("the rail opens and closes the Inspector, and is marked only while it is op
     assert.deepEqual([classes.has("inspector-collapsed"), button.active, button.attributes["aria-expanded"]], [!open, open, String(open)]);
   }
 });
-test("explicit pane Close controls are named and Frames is programmatic-only with inset focus styling", () => {
+test("the pane Close control is named and Frames is programmatic-only with inset focus styling", () => {
   const fs = require("node:fs"), path = require("node:path");
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
-  assert.match(html, /<button[^>]*id="closeInspectorButton"[^>]*aria-label="Close inspector"/);
+  // The rail beside it names the Inspector, and closes it.
+  assert.match(html, /<div class="inspector-main">\s*<div class="inspector-content" id="inspectorContent">/);
   assert.match(html, /<button[^>]*id="frameDetailClose"[^>]*aria-label="Close frame detail"/);
   assert.match(html, /<section[^>]*id="websocketFramesColumn"[^>]*tabindex="-1"[^>]*aria-label="WebSocket frames"/);
   assert.match(css, /#websocketFramesColumn:focus-visible\s*\{[^}]*outline: 2px solid var\(--point\);[^}]*outline-offset: -2px;/);

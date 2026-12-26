@@ -12,31 +12,31 @@ const runtime = (extras = {}) => ({ oast_enabled: true, oast_server_url: "https:
 
 // It read "Custom" alone, whether OAST was off, had no server, or was set up.
 test("the OAST status says whether it is off, has no server, or which server it uses", () => {
-  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_enabled: false })), { text: "Turn on OAST", registered: false });
-  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_server_url: "  " })), { text: "Custom · No server URL", registered: false });
-  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime()), { text: "Custom · oast.example.com", registered: false });
-  assert.deepEqual(oastStatusLine({ provider: "boast" }, runtime()), { text: "BOAST · Not registered", registered: false });
+  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_enabled: false })), { text: "Turn on OAST" });
+  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_server_url: "  " })), { text: "Custom · No server URL" });
+  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime()), { text: "Custom · oast.example.com" });
+  assert.deepEqual(oastStatusLine({ provider: "boast" }, runtime()), { text: "BOAST · Not registered" });
   assert.deepEqual(oastStatusLine({ provider: "interactsh", registered: true, payload_domain: "abc.oast.example.com" }, runtime()),
-    { text: "Interactsh · Registered (abc.oast.example.com)", registered: true });
-  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_server_url: "not a url" })), { text: "Custom · not a url", registered: false });
-  assert.deepEqual(oastStatusLine({}, null), { text: "Turn on OAST", registered: false });
+    { text: "Interactsh · oast.example.com", title: "Registered as abc.oast.example.com" });
+  assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_server_url: "not a url" })), { text: "Custom · not a url" });
+  assert.deepEqual(oastStatusLine({}, null), { text: "Turn on OAST" });
 });
 
 // It read "Registered" while every poll failed.
 test("the OAST status says why the last poll failed", () => {
   const last_failure = "Polling failed: the server answered 401 Unauthorized";
   assert.deepEqual(oastStatusLine({ provider: "interactsh", registered: true, payload_domain: "abc.oast.example.com", last_failure }, runtime()),
-    { text: `Interactsh · ${last_failure}`, registered: false });
-  assert.deepEqual(oastStatusLine({ provider: "custom", last_failure }, runtime({ oast_enabled: false })), { text: "Turn on OAST", registered: false });
+    { text: `Interactsh · ${last_failure}` });
+  assert.deepEqual(oastStatusLine({ provider: "custom", last_failure }, runtime({ oast_enabled: false })), { text: "Turn on OAST" });
 });
 
 test("the OAST status of a session the proxy does not record into says where callbacks are polled", () => {
   for (const kind of ["port", "none"]) {
     feed = kind;
     assert.deepEqual(oastStatusLine({ provider: "interactsh", registered: true, payload_domain: "abc.oast.example.com" }, runtime()),
-      { text: "Polled only in the session the proxy records into", registered: false });
+      { text: "Polled only in the session the proxy records into" });
     // Off is still what the session is set to.
-    assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_enabled: false })), { text: "Turn on OAST", registered: false });
+    assert.deepEqual(oastStatusLine({ provider: "custom" }, runtime({ oast_enabled: false })), { text: "Turn on OAST" });
   }
   feed = "main";
 });

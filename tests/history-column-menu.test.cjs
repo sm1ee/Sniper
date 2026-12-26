@@ -8,7 +8,7 @@ const constant = (name) => appSource.match(new RegExp(`^const ${name} = [\\[{][^
 
 function fixture(hidden = []) {
   const calls = [], menus = [];
-  const state = { historyHiddenColumns: hidden, historyColumnWidths: {} };
+  const state = { historyHiddenColumns: hidden, historyColumnWidths: {}, _historyColumnsGone: [] };
   const c = loadFunctions(["shownHistoryColumns", "toggleHistoryColumn", "showHistoryColumnMenu", "resetHistoryColumns",
     "sanitizeHistoryHiddenColumns", "redrawHistoryColumns"], {
     state,
@@ -19,7 +19,7 @@ function fixture(hidden = []) {
     renderHistory: () => calls.push("rows"),
     scheduleUiSettingsSave: () => calls.push("save"),
   });
-  for (const name of ["HISTORY_COLUMN_DEFS", "DEFAULT_HISTORY_COLUMN_ORDER"]) {
+  for (const name of ["HISTORY_COLUMN_RULES", "HISTORY_COLUMN_DEFS", "DEFAULT_HISTORY_COLUMN_ORDER"]) {
     vm.runInContext(`${constant(name)}\nglobalThis.${name} = ${name};`, c);
   }
   state.historyColumnOrder = [...c.DEFAULT_HISTORY_COLUMN_ORDER];
@@ -42,6 +42,17 @@ test("the menu hides a column and shows it again at its place", () => {
   tls().pick();
   assert.deepEqual([...c.shownHistoryColumns()], [...c.DEFAULT_HISTORY_COLUMN_ORDER]);
   assert.deepEqual([...state.historyHiddenColumns], []);
+});
+
+test("a column with no room has no mark, and one that is asked for stays", () => {
+  const { c, state, menus } = fixture();
+  state._historyColumnsGone = ["tls"];
+  c.showHistoryColumnMenu("header");
+  const tls = menus[0].sections()[0].rows.find((row) => row.label === "TLS");
+  assert.equal(tls.on, false);
+  tls.pick();
+  assert.deepEqual([...state.historyHiddenColumns], []);
+  assert.equal(state.historyColumnWidths.tls, c.HISTORY_COLUMN_RULES.tls.min, "a width that is set gives no way");
 });
 
 test("the last column stays", () => {

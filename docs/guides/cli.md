@@ -25,6 +25,8 @@ sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
 sniper-cli capture browser open --yes
+sniper-cli capture http import traffic.har --dry-run
+sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -33,6 +35,7 @@ sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
+sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings retest --id <finding-uuid> --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
@@ -56,8 +59,9 @@ path covers the whole host.
 - A blocked request is answered with 403 and the reason. The first one to a
   host is listed in HTTP.
 - A blocked tunnel, which has no request to list, is in the Logger.
-- Intercept and Replace rules come first, so a rule that sends a request
-  to a host in Scope still works.
+- What counts is the server a request goes to. A `Host` that Intercept, Replay
+  or a Replace rule changed does not move it, and is refused only for a host under
+  **Out of scope**.
 - Connections that were open when the switch turned on stay open.
 - An OAST server, Recon's public archives and template downloads are not
   targets, and the switch does not stop them.
@@ -88,8 +92,7 @@ sniper-cli session port close --id <session-uuid> --yes
   number. At most 16 are open at once.
 - The active session has the proxy listener and gets no port. A session with an
   open port is not switched to or deleted: close its port first. `session
-  switch` and `session delete` then answer 409, and the CLI reports only that
-  status, so check `session port list`.
+  switch` and `session delete` then answer 409 with that reason.
 - `capture browser open --session-id` opens a browser for the session: through
   its port, which it opens if it is closed, and on a browser profile no other
   session shares. Aside is not opened that way, because its command cannot be
@@ -120,10 +123,10 @@ sniper-cli session port close --id <session-uuid> --yes
 - The session list gathers sessions into groups: from a session's menu ("Move
   to …", "New group…"), from "New group" above the list, or by dragging a
   session onto a group. A group's `+` makes a session in it. A session in no
-  group is listed under "Default", which is the list's name for none and
-  nothing the CLI sets. For the CLI a group is the sessions that carry its
-  name, so the last one out ends it. The list also keeps a group that was
-  made or dragged there while no session is in it.
+  group is listed under "Default", which is the list's name for none; for the
+  CLI, too, a group of that name is none. For the CLI a group is the sessions
+  that carry its name, so the last one out ends it. The list also keeps a group
+  that was made or dragged there while no session is in it.
 - The order of sessions and of groups, the pinned sessions, the list's sort,
   what a row shows under its name and the list's width are kept for the UI
   and are nothing the CLI reads.
@@ -158,20 +161,36 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+The window and other commands save the workspace too, with its Replay tabs.
+`replay send` and `fuzzer run` try again when one of them did, and fail with
+`WORKSPACE_CONFLICT` only when their own tab or draft changed; nothing was sent then.
+When the request or the attack went out and the workspace could not be saved, the code
+is `PARTIAL_APPLY` and the answer is in `error.details.record` (`error.details.attack`
+with `--async`). Do not send it again for that.
+
 ## Findings and the event log
 
-The `findings` and `event-log` commands but `findings retest`, `hide` and `unhide`
-are reads and need no `--yes`. They read the active session, or another one with
+The `findings` and `event-log` commands but `findings retest`, `check-inputs`, `hide`
+and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
 before you give it to an agent or save it.
+
+`findings report` prints findings in Markdown, as **Copy report** in
+[Findings](http-debugging.md#findings-in-the-history) copies them. The values that
+sign in are replaced with `[hidden]`, and so are the secrets that were found.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,
 and `says` the same in words. It works for a finding the agent wrote with a
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
+
+`findings check-inputs --request <id or number>` is **Check inputs…** in the
+[menu of a request](http-debugging.md#checking-the-values-of-a-request). `says` is the
+result, and each of `values` has `came`: `reacts`, with the `finding` it wrote,
+`nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.

@@ -5,12 +5,13 @@
 //! the names of its headers.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -26,6 +27,7 @@ use crate::{
     service_map::request_kind,
     service_map_auth::{credentials, mask, names_a_session, signs_in},
     session::SessionContext,
+    state::AppState,
     store::TransactionStore,
 };
 
@@ -136,14 +138,19 @@ impl SignIns {
 
     /// Refuses a request that takes a saved value to a place it was not saved
     /// for, for what the agent sends. A value that a client of the session
-    /// sends there too is no secret at that place.
+    /// sends there too is no secret at that place. A short one is looked for in
+    /// the headers `short_in` alone: where nobody is asked and nothing goes
+    /// out, a refusal would tell the agent that a value it guessed is right.
     pub async fn check(
         &self,
         request: &EditableRequest,
+        short_in: &[HeaderRecord],
         place: &str,
         session: &SessionContext,
     ) -> Answer<()> {
-        let sent = Said::by(request);
+        let mut sent = Said::by(request);
+        sent.pairs.retain(|(pair, _)| !is_short(pair));
+        sent.pairs.extend(pairs(short_in));
         let strays: Vec<(Pair, String)> = {
             let saved = self.saved();
             let of = |(_, it)| {
@@ -205,6 +212,22 @@ impl SignIns {
             .last()
             .is_none_or(|(it, _)| *it < most)
             .then_some(name)
+    }
+
+    /// Whose request it is: the saved sign-in that it carries, or the one whose
+    /// account its tokens name. A request that was changed to try a token names
+    /// one too, so nothing may be renewed by this.
+    pub(crate) fn owner(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
+        self.carried(headers, place).or_else(|| {
+            let own = identity(headers);
+            let saved = self.saved();
+            let mut named = saved.values().flatten().filter(|sign_in| {
+                let mut hosts = sign_in.hosts.iter().filter(|host| host.host == place);
+                hosts.any(|host| names_the_account(&own, &identity(&host.headers)))
+            });
+            let first = named.next()?;
+            named.next().is_none().then(|| first.name.clone())
+        })
     }
 
     /// Saves what signs `record` in, for the place it was sent to.
@@ -572,10 +595,104 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
     }
 }
 
+/// The words that a token against forgery has in its name.
+const AGAINST_FORGERY: [&str; 4] = ["csrf", "xsrf", "authenticity_token", "verificationtoken"];
+
+/// Whether a text names such a token.
+pub(crate) fn is_against_forgery(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    AGAINST_FORGERY.iter().any(|word| name.contains(word))
+}
+
+/// Signs a request in as an account, or out without a name, and gives it the
+/// account's own header against forgery: a session has one of its own, and a
+/// saved sign-in has none. The header comes with all that signs in beside it,
+/// since a cookie often has to say the same. True when the request still has
+/// such a token of whoever sent it before, which a server can refuse it for:
+/// none asks for one before it gives something to read.
+pub(crate) async fn put_as(
+    state: &AppState,
+    session: &SessionContext,
+    request: &mut EditableRequest,
+    name: Option<&str>,
+    place: &str,
+) -> Answer<bool> {
+    let mut sign_in = match name {
+        Some(name) => state.sign_ins.headers(name, place)?,
+        None => Vec::new(),
+    };
+    // `X-CSRF: 1` is the same for everybody.
+    let tokens = request.headers.iter();
+    let tokens = tokens.filter(|it| is_against_forgery(&it.name) && it.value.trim().len() >= 8);
+    let tokens: Vec<String> = tokens.map(|it| it.name.trim().to_string()).collect();
+    let mut is_left = !tokens.is_empty();
+    if let Some(name) = name.filter(|_| is_left) {
+        if let Some(own) = newest_with(state, session, name, place, &tokens).await {
+            (sign_in, is_left) = (own, false);
+        }
+    }
+    put(&mut request.headers, &sign_in);
+    if matches!(&*request.method.to_ascii_uppercase(), "GET" | "HEAD") {
+        return Ok(false);
+    }
+    let body = request.body_bytes();
+    let rest = [&*request.path, &*String::from_utf8_lossy(&body)];
+    Ok(is_left || rest.into_iter().any(is_against_forgery))
+}
+
+/// What signs an account in, and its headers with these names, as its client
+/// sent them last: in this session, or in the one that it was saved from.
+async fn newest_with(
+    state: &AppState,
+    session: &SessionContext,
+    name: &str,
+    place: &str,
+    tokens: &[String],
+) -> Option<Vec<HeaderRecord>> {
+    let has = |headers: &[HeaderRecord], token: &String| {
+        let mut named = headers.iter();
+        named.any(|it| it.name.trim().eq_ignore_ascii_case(token) && !it.value.trim().is_empty())
+    };
+    // What Sniper sent as the account can have the token of another one.
+    let is_its_own = |record: &TransactionRecord| {
+        let headers = &by_client(record).headers;
+        tokens.iter().all(|token| has(headers, token))
+            && !record.is_sent_by_sniper()
+            && !looks_signed_out(record)
+            && place_of(record).is_ok_and(|it| it == place)
+            && state.sign_ins.carried(headers, place).as_deref() == Some(name)
+    };
+    let mut newest = session.store.newest(is_its_own).await;
+    let home = state.sign_ins.session_of(name).ok()?;
+    if home != session.id() {
+        if let Ok(home) = state.read_session_context_for_id(home).await {
+            let there = home.store.newest(is_its_own).await;
+            newest = newest
+                .into_iter()
+                .chain(there)
+                .max_by_key(|it| it.started_at);
+        }
+    }
+    let sent = &by_client(newest.as_ref()?).headers;
+    let mut own = of(sent);
+    let named = |it: &&HeaderRecord| {
+        let mut tokens = tokens.iter();
+        tokens.any(|token| it.name.trim().eq_ignore_ascii_case(token))
+    };
+    own.extend(sent.iter().filter(named).cloned());
+    Some(own)
+}
+
 /// Whether a request says who sent it. Nearly every one of a browser has a
 /// cookie, and one that counts visitors or keeps a theme says nobody.
 pub(crate) fn says_who(headers: &[HeaderRecord]) -> bool {
-    pairs(headers).iter().any(|(_, who)| *who)
+    !who(headers).is_empty()
+}
+
+/// The credentials of a request that say who sent it.
+pub(crate) fn who(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
+    let pairs = pairs(headers).into_iter().filter(|(_, who)| *who);
+    pairs.map(|(pair, _)| pair).collect()
 }
 
 /// Whether a header goes when a request is signed in with others: it signs in,
@@ -803,6 +920,28 @@ fn alone((name, value): &Pair) -> Option<&str> {
     (value.len() >= SHORTEST).then_some(value)
 }
 
+/// Whether who types many values can come upon this one. It is so for each that
+/// the agent sees with a number that says nothing.
+fn is_short((name, value): &Pair) -> bool {
+    let cookie = name.strip_prefix(COOKIE);
+    let cookie = cookie.map(|name| format!("{name}={value}"));
+    let short = Cell::new(true);
+    let measure = |hidden: &str| {
+        short.set(hidden.len() < SHORTEST);
+        String::new()
+    };
+    match cookie {
+        Some(cookie) => mask("cookie", &cookie, &measure),
+        None => mask(name, value, &measure),
+    };
+    short.get()
+}
+
+/// Whether headers sign in with a short value.
+pub fn have_a_short_one(headers: &[HeaderRecord]) -> bool {
+    identity(headers).iter().any(is_short)
+}
+
 /// What a request says: its credentials by their names, and all of it as text.
 struct Said {
     pairs: Vec<(Pair, bool)>,
@@ -859,6 +998,42 @@ fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
     let none = !pairs.iter().any(|(_, who)| *who);
     let these = pairs.into_iter().filter(|(_, who)| *who || none);
     these.map(|(pair, _)| pair).collect()
+}
+
+/// Whether a request is of a saved account though it lacks a value of it: a page
+/// has no `Authorization`, and one from before a refresh has the token before.
+/// Each token of it has to name that account, and the rest has to be the same.
+/// In doubt it is not: whoever is taken for the owner is not asked, and that
+/// would hide what they get of somebody else's.
+fn names_the_account(own: &BTreeSet<Pair>, saved: &BTreeSet<Pair>) -> bool {
+    let accounts: Vec<_> = saved.iter().filter_map(account).collect();
+    let (tokens, rest): (Vec<_>, Vec<_>) = own.iter().partition(|it| account(it).is_some());
+    !tokens.is_empty()
+        && rest.iter().all(|it| saved.contains(it))
+        && tokens
+            .into_iter()
+            .filter_map(account)
+            .all(|it| accounts.contains(&it))
+}
+
+/// What a JSON Web Token says of its account: all that a new one for the same
+/// account has too. None when it names none.
+fn account((_, value): &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let token = credentials(value).1.trim_matches('"');
+    let parts: Vec<_> = token.split('.').collect();
+    let [_, claims, _] = parts[..] else {
+        return None;
+    };
+    let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
+    let mut claims: serde_json::Map<_, _> = serde_json::from_slice(&claims).ok()?;
+    for name in ["iat", "exp", "nbf", "auth_time", "jti"] {
+        claims.remove(name);
+    }
+    let named = claims.get("sub").is_some_and(|sub| match sub {
+        serde_json::Value::String(sub) => !sub.is_empty(),
+        sub => sub.is_number(),
+    });
+    named.then_some(claims)
 }
 
 fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {

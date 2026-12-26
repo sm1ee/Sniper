@@ -42,10 +42,11 @@ test('result keyboard help is concise, read out and linked consistently to the f
 
 const buttons = ['resetFuzzerButton', 'stopFuzzerButton', 'startFuzzerButton', 'fuzzerMarkSelectionButton', 'fuzzerClearMarkersButton', 'fuzzerDetailClose',
   'fuzzerMarkCandidateButton', 'fuzzerImportPayloadButton', 'fuzzerApplyPresetButton', 'fuzzerGenerateRangeButton',
-  'fuzzerCompareButton', 'fuzzerShowRunningButton', 'fuzzerReuseRunButton'];
+  'fuzzerCompareButton', 'fuzzerShowRunningButton',
+  'fuzzerPreviewDisclosure', 'fuzzerOptionsButton', 'fuzzerResultFilterSummary', 'fuzzerSavedRunsButton'];
 const labeledControls = ['fuzzerCandidateSelect', 'fuzzerAttackType', 'fuzzerTransportSelect', 'fuzzerConcurrency', 'fuzzerUrlEncode', 'fuzzerPayloadPreset',
   'fuzzerRangeStart', 'fuzzerRangeEnd', 'fuzzerRangeStep', 'fuzzerPayloadsEditor', 'fuzzerResultStatus',
-  'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs', 'fuzzerSavedRunSelect'];
+  'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs'];
 
 test('Fuzzer controls retain unique IDs and keyboard-native button actions', () => {
   for (const id of buttons) {
@@ -72,11 +73,11 @@ test('payload controls have exact presets and an accessible file picker', () => 
 
 test('Transport is a labeled native HTTP/HTTPS selector beside the destination with visible contextual help', () => {
   assert.deepEqual(values('fuzzerTransportSelect'), ['https', 'http']);
-  assert.equal(byId('fuzzerTransportSelect').attrs['aria-describedby'], 'fuzzerTransportHelp fuzzerTargetSummary');
+  assert.equal(byId('fuzzerTransportSelect').attrs['aria-describedby'], 'fuzzerTransportHelp');
   assert.ok('disabled' in byId('fuzzerTransportSelect').attrs);
   assert.equal(disclosureDepthAt('fuzzerTransportSelect'), 0);
   assert.equal(disclosureDepthAt('fuzzerTransportHelp'), 0);
-  assert.ok(fuzzer.indexOf('id="fuzzerTransportSelect"') < fuzzer.indexOf('id="fuzzerTargetSummary"'));
+  assert.ok(fuzzer.indexOf('id="fuzzerTransportSelect"') < fuzzer.indexOf('id="fuzzerHostInput"'));
 });
 
 test('preflight names the ways payloads fill positions, one of them only with two positions, and a running attack can be stopped', () => {
@@ -87,11 +88,10 @@ test('preflight names the ways payloads fill positions, one of them only with tw
   assert.match(fuzzer, /<button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop<\/button>/);
   for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice']) assert.equal(byId(id).attrs.role, 'status');
   assert.equal(byId('fuzzerPreviewSamples').tag, 'div');
-  assert.match(fuzzer, /<details[^>]*fuzzer-preview-disclosure[^>]*>\s*<summary>Preview requests<\/summary>[\s\S]*?<div id="fuzzerPreviewSamples"/);
   assert.doesNotMatch(fuzzer, /<progress\b/i);
   // Status and next step share one line; what there is not yet to show waits.
   assert.match(css, /\.fuzzer-preflight \{[^}]*display: flex;[^}]*flex-wrap: wrap;/);
-  for (const id of ['fuzzerValueRow', 'fuzzerPreviewDisclosure']) assert.match(byId(id).attrs.class, /\bhidden\b/);
+  for (const id of ['fuzzerValueRow', 'fuzzerPreviewDisclosure', 'fuzzerPreviewBody']) assert.match(byId(id).attrs.class, /\bhidden\b/);
 });
 
 test('result filters, comparison and saved run controls match JS contracts', () => {
@@ -102,12 +102,22 @@ test('result filters, comparison and saved run controls match JS contracts', () 
     assert.equal(byId(id).attrs.type, 'number');
     assert.equal(byId(id).attrs.min, '0');
   }
-  assert.ok('disabled' in byId('fuzzerReuseRunButton').attrs);
   for (const id of ['fuzzerCompareButton', 'fuzzerShowRunningButton']) assert.match(byId(id).attrs.class, /\bhidden\b/);
   assert.match(html, /data-pane-action="compare-set-base"[\s\S]*?data-pane-action="compare-with-base"/);
   assert.equal(byId('fuzzerResultFilterCount').attrs.role, 'status');
   assert.equal(byId('fuzzerSavedRunNotice').attrs.role, 'status');
-  assert.match(fuzzer, /<summary>Saved runs<\/summary>/);
+  assert.equal(byId('fuzzerSavedRunsButton').attrs['aria-haspopup'], 'menu');
+});
+
+test('what a button in the rows of Run and Results opens is closed at first and stands under its row', () => {
+  for (const [button, part, row] of [['fuzzerPreviewDisclosure', 'fuzzerPreviewBody', 'fuzzer-header-row'],
+    ['fuzzerOptionsButton', 'fuzzerOptions', 'fuzzer-header-row'], ['fuzzerResultFilterSummary', 'fuzzerResultFilters', 'panel-toolbar']]) {
+    assert.deepEqual([byId(button).attrs['aria-expanded'], byId(button).attrs['aria-controls']], ['false', part]);
+    assert.ok('hidden' in byId(part).attrs);
+    assert.equal(ancestorNodesAt(button).some(node => node.attrs.includes(row)), true);
+    assert.ok(fuzzer.indexOf(`id="${button}"`) < fuzzer.indexOf(`id="${part}"`));
+    assert.equal(ancestorNodesAt(part).some(node => node.attrs.includes(row)), false);
+  }
 });
 
 test('helpers load before app and disclosures keep bounded responsive controls', () => {
@@ -121,8 +131,7 @@ test('helpers load before app and disclosures keep bounded responsive controls',
 });
 
 function disclosureDepthAt(id) {
-  const prefix = fuzzer.slice(0, fuzzer.indexOf(`id="${id}"`));
-  return [...prefix.matchAll(/<details\b[^>]*>|<\/details>/g)].reduce((depth, [tag]) => depth + (tag.startsWith('</') ? -1 : 1), 0);
+  return ancestorNodesAt(id).filter(node => node.tag === 'details' || /\shidden(?=\s|$)/.test(node.attrs.replace(/"[^"]*"/g, ''))).length;
 }
 test('common value and file actions and payload guidance are immediate while advanced tools stay collapsed', () => {
   for (const id of ['fuzzerMarkSelectionButton', 'fuzzerClearMarkersButton', 'fuzzerImportPayloadButton', 'startFuzzerButton']) {
@@ -135,8 +144,8 @@ test('common value and file actions and payload guidance are immediate while adv
   assert.match(fuzzer, /placeholder="One replacement value per line"/);
 });
 
-test('active-filter indication remains in summary and one-click clearing is outside closed details', () => {
-  assert.equal(byId('fuzzerResultFilterSummary').tag, 'summary');
+test('active-filter indication remains on the button and one-click clearing is outside what it opens', () => {
+  assert.equal(ancestorNodesAt('fuzzerResultFilterBadge').at(-1).attrs.includes('id="fuzzerResultFilterSummary"'), true);
   assert.equal(byId('fuzzerResultFilterBadge').tag, 'span');
   assert.match(byId('fuzzerResultFilterBadge').attrs.class, /\bhidden\b/);
   assert.equal(byId('fuzzerClearResultFiltersButton').tag, 'button');
@@ -246,7 +255,7 @@ test('setup follows request and payload inputs, then run controls, then results'
   const results = fuzzer.indexOf('fuzzer-results-card');
   assert.ok(request < payloads && payloads < run && run < results);
   assert.equal(inCard('fuzzerTransportSelect', 'fuzzer-template-card'), true);
-  assert.equal(inCard('fuzzerTargetSummary', 'fuzzer-template-card'), true);
+  assert.equal(inCard('fuzzerHostInput', 'fuzzer-template-card'), true);
   assert.equal(inCard('fuzzerTransportHelp', 'fuzzer-template-card'), true);
   assert.equal(ancestorNodesAt('startFuzzerButton').some(node => node.attrs.includes('fuzzer-layout')), true);
   assert.doesNotMatch(fuzzer, /A position is a value marked as|View results keeps your current draft/);

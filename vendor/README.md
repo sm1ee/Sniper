@@ -19,9 +19,10 @@ Changing escaping is not an equivalent fix.
 
 ## Local changes
 
-Four files differ from the published source, `src/as_written.rs` and
-`src/held.rs` are added, and each place is marked with `Sniper`: `src/async_impl/request.rs`,
-`src/async_impl/client.rs`, `src/connect.rs` and `src/lib.rs`.
+Five files differ from the published source, `src/answer.rs`,
+`src/as_written.rs` and `src/held.rs` are added, and each place is marked with
+`Sniper`: `src/async_impl/request.rs`, `src/async_impl/client.rs`,
+`src/connect.rs`, `src/error.rs` and `src/lib.rs`.
 
 ### The target
 
@@ -43,19 +44,38 @@ URI authority here. CONNECT handling is separate.
 
 `RequestBuilder::raw_authority` takes the URL's host with its port written out,
 where that is the scheme's own: a URL leaves `:443` out, and grpc-go sends it.
-Anything else, userinfo too, fails before dialing. Over HTTP/2 it goes out as
-`:authority`. The server that is dialed, its name in TLS and the `Host` that
-hyper writes over HTTP/1.1 stay as they were. Three things do change:
+Anything else, userinfo too, fails before dialing, unless the client has a server
+that it `connects_to` (below). Over HTTP/2 it goes out as `:authority`. The server
+that is dialed, its name in TLS and the `Host` that hyper writes over HTTP/1.1
+stay as they were. Three things do change:
 
 - A DNS override with a port of its own loses it, because hyper-util takes a
-  port in the URI first. Replay leads a request to another target that way, so
-  only the relay sets the authority.
+  port in the URI first. `dials` (below) does not.
 - An HTTP proxy that is asked for an `http` request itself would get the port
   in the request line. The relay leaves the authority alone there.
 - The pool keeps `host` and `host:443` apart, each with its own connections.
 
 Sniper opts in only in the two shared streaming/buffered HTTP send paths.
 Unrelated reqwest clients keep upstream behavior.
+
+`ClientBuilder::connects_to(server)` leads every connection of a client to
+`server`: the connector puts it in place of what hyper-util asks for, before a
+proxy, a lookup or TLS reads the name. hyper-util makes `:authority` and the
+connection of the same URI, so this is how an HTTP/2 request names another site
+to the server it goes to. The authority is set after the proxy's sign-in was
+added by the URL, which still has the server. The pool keeps the names apart.
+Only the relay and Replay's send path set it, where `Host` names another server
+than the one that the request goes to.
+
+`ClientBuilder::dials(dials)` is asked for each connection where it goes: to
+another server, or `None` for the one in the URI. Only that changes. TLS asks for
+the name in the URI and checks the certificate against it, and a proxy is chosen
+for the new server and asked for that one, for plain HTTP in a CONNECT too: a proxy
+that reads the request itself goes by the host in it. So the sign-in of the proxy
+goes with the CONNECT and stays out of the request. The pool goes by the URI, so a
+client is for one set of answers. `Client::dials(uri)` gives the answer again, for
+the row. Connect elsewhere sets it on each client of a session, and Replay and the
+relay set it where TLS is asked for the name in `Host`.
 
 ### The whole request
 
@@ -66,7 +86,7 @@ not valid. So the connector wraps an HTTP/1 connection in `AsWrittenConn`
 (`src/as_written.rs`), which drops the bytes hyper writes and sends `request`
 in their place. Everything before and after stays reqwest's: DNS overrides,
 proxies and their CONNECT, TLS, timeouts, and reading the answer. `answer` gets
-the first 256 bytes that come back, for an answer hyper refuses to read. A
+the first 16 KB that come back, for an answer hyper refuses to read. A
 connection that ALPN made HTTP/2 is not wrapped. A write that fails is no
 error, so that an answer sent before the end of the request is still read.
 
@@ -82,6 +102,17 @@ comes back. Sniper keeps the end of a request back with it, until the others tha
 are to arrive at the same moment are there (`src/at_once.rs`). An error from a
 `Holds` ends the connection. A write that fails does not, so that an answer sent
 before the end of the request is still read. Only Replay's Send at once sets it.
+
+### An answer that cannot be read
+
+hyper refuses an answer whose head is not clean, and drops what it read of it.
+Each HTTP/1 connection is wrapped in `AnswerConn` (`src/answer.rs`), which keeps
+the first 16 KB since the last request, and `Error::answer_began()` gives them
+for an answer whose head could not be read or did not end. Only Sniper's row
+shows them. A connection that ALPN made HTTP/2 is not wrapped.
+
+`ClientBuilder::http1_max_headers(max)` passes hyper's own setting on, which
+reqwest does not: hyper takes 100 headers.
 
 ### The case of header names
 
@@ -114,7 +145,7 @@ passes it on, so that the client knows whether it can send the request again.
    dependency changes. Update this provenance and review the complete upstream
    source diff, including redirect/retry ordering.
 4. Run `cargo test --release --test raw_request_target_transport --test
-   request_as_written --test at_once`, the normal
+   request_as_written --test at_once --test proxy_capture`, the normal
    release suite, and `python tests/raw_request_target_smoke.py target/release`
    against rebuilt binaries. The latter covers running-instance HTTP, HTTPS
    MITM, Replay, capture/wire equality, request bodies/headers, redirects and

@@ -1,0 +1,755 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::{body::Bytes, http::Uri, response::Html};
+use serde_json::json;
+use url::form_urlencoded;
+
+use super::{
+    super::tests::{App, ADA},
+    *,
+};
+use crate::{model::HeaderRecord, runtime::RuntimeSettingsUpdate};
+
+/// What a page answers to a value, and to which request in a row.
+type Page = fn(&str, usize) -> Response;
+
+fn page(body: String) -> Response {
+    Html(format!("<title>Shop</title><main>{body}</main>")).into_response()
+}
+
+fn status(status: u16, body: &str) -> Response {
+    let status = StatusCode::from_u16(status).unwrap();
+    (status, body.to_string()).into_response()
+}
+
+fn escaped(text: &str) -> String {
+    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+    text.replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+const SHOES: [&str; 4] = ["Red shoe", "Blue shoe", "Women boot", "Women's hat"];
+
+/// The shoes with this in their name, as every search shows them.
+fn results(name: &str) -> Response {
+    let is_it = |shoe: &&str| shoe.to_lowercase().contains(&name.to_lowercase());
+    let list = SHOES.into_iter().filter(is_it).map(escaped);
+    let list = list.collect::<Vec<_>>().join("</li><li>");
+    page(format!(
+        "<h1>Results for {}</h1><ul><li>{list}</li></ul>",
+        escaped(name)
+    ))
+}
+
+/// What a database reads between two quotes, or None when they do not end.
+fn between_quotes(text: &str, quote: char) -> Option<String> {
+    let two = String::from_iter([quote, quote]);
+    let is_closed = !text.replace(&two, "").contains(quote);
+    is_closed.then(|| text.replace(&two, &quote.to_string()))
+}
+
+fn sql_error() -> Response {
+    status(
+        500,
+        "SQLSTATE[42000]: Syntax error: unterminated quoted string",
+    )
+}
+
+/// `WHERE id = <text>`: None is an error, and Some(None) no row.
+fn worked_out(text: &str) -> Option<Option<u64>> {
+    let plain = |it: &str| it.parse::<u64>().ok();
+    let part = |it: &str| match it.strip_prefix('(').and_then(|it| it.strip_suffix(')')) {
+        Some(inner) => inner
+            .split_once('-')
+            .and_then(|(a, b)| Some(plain(a)? - plain(b)?)),
+        None => plain(it),
+    };
+    match text.split_once('/') {
+        Some((one, two)) => Some(plain(one)?.checked_div(part(two)?)),
+        None => plain(text).map(Some),
+    }
+}
+
+/// `ORDER BY <text>`: a name, or an error.
+fn sorted_by(text: &str) -> Response {
+    let comments = Regex::new(r"(?s)/\*.*?\*/|--.*?\n").unwrap();
+    match comments.replace_all(text, "").trim() {
+        "price" => results("shoe"),
+        _ => sql_error(),
+    }
+}
+
+/// `{{ }}` as Jinja reads it.
+fn jinja(text: &str) -> String {
+    let sum = Regex::new(r"\{\{(\d+)\*(\d+)\}\}").unwrap();
+    let product = |found: &regex::Captures| {
+        let number = |at: usize| found[at].parse::<u64>().unwrap();
+        (number(1) * number(2)).to_string()
+    };
+    sum.replace_all(text, product).into_owned()
+}
+
+/// An app that calls another one, whose server tidies up the path.
+fn other_app(id: &str) -> Response {
+    let mut parts = Vec::new();
+    let address = format!("/items/{id}");
+    for part in address.split('?').next().unwrap().split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part.to_string()),
+        }
+    }
+    match &*parts.join("/") {
+        "items/1002" => Json(json!({ "id": 1002, "name": "Red shoe" })).into_response(),
+        _ => status(404, "nothing"),
+    }
+}
+
+async fn serve(page: Page) -> App {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
+        let at = asked.fetch_add(1, Ordering::SeqCst);
+        let is_json = headers
+            .get("content-type")
+            .is_some_and(|it| it == "application/json");
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let text = match (uri.query(), is_json) {
+            (Some(query), _) => query.to_string(),
+            (_, true) => {
+                let body: Value = serde_json::from_str(&body).unwrap();
+                let q = body["filter"]["q"].as_str().unwrap().to_string();
+                form_urlencoded::Serializer::new(String::new())
+                    .append_pair("q", &q)
+                    .finish()
+            }
+            _ => body,
+        };
+        let q = form_urlencoded::parse(text.as_bytes()).find(|(name, _)| name == "q");
+        let q = q.map(|(_, value)| value.into_owned());
+        let id = uri.path().strip_prefix("/items/").map(percent_decode);
+        let q = q.or(id);
+        async move { q.map_or_else(|| status(404, "nothing"), |q| page(&q, at)) }
+    });
+    App::with(router).await
+}
+
+async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+    let mut asked = json!({ "session_id": app.session.id(), "request": request.to_string() });
+    let fields = asked.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    let asked = serde_json::from_value(asked).unwrap();
+    match checked(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+        Ok(answer) => Ok(answer),
+        Err(response) => {
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            let why = String::from_utf8_lossy(&body.unwrap()).into_owned();
+            Err(format!("{status} {why}"))
+        }
+    }
+}
+
+/// What a check of `path` says, and that it kept to what it counted.
+async fn says(app: &App, path: &str) -> (String, Vec<String>) {
+    let id = app.walk(path, &[("cookie", ADA)]).await;
+    let planned = run(app, id, json!({ "preview": true })).await.unwrap()["planned"].clone();
+    let before = app.sent().await.len();
+    let answer = run(app, id, json!({})).await.unwrap();
+    let sent = app.sent().await.len() - before;
+    assert_eq!(answer["sent"], sent, "{answer}");
+    assert!(sent as u64 <= planned.as_u64().unwrap(), "{answer}");
+    let values = answer["values"].as_array().unwrap().iter();
+    let reacted = values.filter(|it| it["came"] == "reacts");
+    let reacted = reacted.map(|it| it["says"].as_str().unwrap().to_string());
+    (
+        answer["says"].as_str().unwrap().to_string(),
+        reacted.collect(),
+    )
+}
+
+/// The findings of Check inputs, and those of the rule for a page.
+async fn listed(app: &App) -> Vec<ScannerFinding> {
+    let mut found = app.session.scanner.snapshot(None).await;
+    found.retain(|it| it.category == INPUTS || it.category == returned_input::CATEGORY);
+    found
+}
+
+#[test]
+fn the_values_of_a_request() {
+    let names = |method: &str, path: &str, kind: &str, body: &str, graphql: bool| {
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.into(),
+            value: value.into(),
+        };
+        let request = EditableRequest {
+            scheme: "http".into(),
+            host: "example.com".into(),
+            method: method.into(),
+            path: path.into(),
+            headers: vec![header("Content-Type", kind), header("Content-Length", "0")],
+            body: body.into(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let sent = AtOnceRequest {
+            request,
+            target: None,
+            source_transaction_id: None,
+            http_version: None,
+            unspaced: Vec::new(),
+        };
+        let found = inputs(&sent.request, graphql);
+        // What stands there is the value, and a sign goes in without a loss.
+        for input in &found {
+            let asks = input.put(&sent, "a/", "'\"\\ é").request;
+            let again = inputs(&asks, graphql);
+            let written = |it: &&Input| it.part == input.part && it.value.ends_with("'\"\\ é");
+            if input.part != Part::Path {
+                let again = again.iter().find(written).map(|it| it.value.clone());
+                assert_eq!(again, Some(format!("a/{}'\"\\ é", input.value)));
+            }
+            assert_eq!(asks.headers[1].value, asks.body.len().to_string());
+        }
+        found.into_iter().map(|it| it.name).collect::<Vec<_>>()
+    };
+    let get = |path: &str| names("GET", path, "", "", false);
+    assert_eq!(
+        get("/search?q=a+b&sort=&page=2&debug&q=c#x=1"),
+        ["q", "sort", "page"]
+    );
+    assert_eq!(
+        get("/orders/1002/items/64a7c3f29b1d0e8f5a6b7c8d?a%5Bb%5D=1"),
+        ["orders/{number}", "items/{hex}", "a[b]"]
+    );
+    assert_eq!(get("/7"), ["{number}"]);
+    let none = "/a?sid=1&access_token=2&csrf_token=3&password=4&new_pwd=5&s=eyJhbGciOiJIUzI1NiJ9.eyJhbGciOiJIUzI1NiJ9.eyJhbGciOiJIUzI1NiJ9";
+    assert!(get(none).is_empty(), "{:?}", get(none));
+
+    let form = "application/x-www-form-urlencoded";
+    assert_eq!(names("POST", "/a", form, "q=1&w=%C3%A9", false), ["q", "w"]);
+    let body = r#" {"a": "x\"y", "n": 5, "list": [{"b": "é"}, {"b": ""}], "in": {"c": "1"}} "#;
+    assert_eq!(
+        names("POST", "/a?z=1", "application/json", body, false),
+        ["z", "a", "list.b", "in.c"]
+    );
+    assert!(names("POST", "/a", "application/json", r#"{"a": "x""#, false).is_empty());
+    assert!(names("POST", "/a", "multipart/form-data", "q=1", false).is_empty());
+    // The stack of a thread has no room for each level of such a body.
+    let deep = format!("{}\"a\"{}", "[".repeat(100_000), "]".repeat(100_000));
+    assert!(names("POST", "/a", "application/json", &deep, false).is_empty());
+    let body = r#"{"query":"{ a }","operationName":"A","variables":{"id":"7"}}"#;
+    assert_eq!(
+        names("POST", "/graphql", "application/json", body, true),
+        ["variables.id"]
+    );
+}
+
+#[tokio::test]
+async fn a_value_that_reacts_is_told_with_its_proof() {
+    let cases: [(&str, Page, &str, &str); 12] = [
+        // `LIKE '%<q>%'`: with two quotes it looks for one, and has no result.
+        (
+            "/search?q=shoe",
+            |q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q)),
+            "q reacts to a quote",
+            "' gives 500, '' gives 200",
+        ),
+        // An app that keeps its errors to itself.
+        (
+            "/search?q=shoe",
+            |q, _| match between_quotes(q, '\'') {
+                Some(q) => results(&q),
+                None => page("<h1>Something went wrong</h1>".to_string()),
+            },
+            "q reacts to a quote",
+            "' gives another answer than ''",
+        ),
+        (
+            "/search?q=shoe",
+            |q, _| between_quotes(q, '"').map_or_else(sql_error, |q| results(&q)),
+            "q reacts to a double quote",
+            "\" gives 500, \"\" gives 200",
+        ),
+        (
+            "/search?q=shoe",
+            |q, _| between_quotes(q, '\\').map_or_else(sql_error, |q| results(&q)),
+            "q reacts to a backslash",
+            "\\ gives 500, \\\\ gives 200",
+        ),
+        // A column of numbers. MySQL has no row for `/0`, and PostgreSQL an
+        // error like any other.
+        (
+            "/list?q=1002",
+            |q, _| match worked_out(q) {
+                None => sql_error(),
+                Some(id) => page(id.map_or(String::new(), |id| format!("Order {id}"))),
+            },
+            "q is worked out",
+            "/0 gives another answer than /1",
+        ),
+        (
+            "/list?q=1002",
+            |q, _| match worked_out(q).flatten() {
+                None => sql_error(),
+                Some(id) => page(format!("Order {id}")),
+            },
+            "q is worked out",
+            "/0 gives 500, /1 gives 200",
+        ),
+        (
+            "/list?q=price",
+            |q, _| sorted_by(q),
+            "q reacts to a comment",
+            "/x*/ gives 500, /*x*/ gives 200",
+        ),
+        (
+            "/items/1002",
+            |id, _| other_app(id),
+            "items/{number} is read as a path",
+            "x/../1002 gives 200, x/../x1002 gives 404",
+        ),
+        (
+            "/item?q=1002",
+            |id, _| other_app(id),
+            "q is read as a path",
+            "x/../1002 gives 200, x/../x1002 gives 404",
+        ),
+        (
+            "/hello?q=ada",
+            |q, _| page(format!("Hello {}", escaped(&jinja(q)))),
+            "q is run as a template",
+            "",
+        ),
+        (
+            "/hello?q=ada",
+            |q, _| page(format!("Hello {q}")),
+            "q comes back unescaped",
+            "",
+        ),
+        (
+            "/hello?q=ada",
+            // As PHP did it for long.
+            |q, _| {
+                page(format!(
+                    "<input value='{}'>",
+                    escaped(q).replace("&#39;", "'")
+                ))
+            },
+            "q comes back unescaped",
+            "",
+        ),
+    ];
+    for (path, page, title, proof) in cases {
+        let app = serve(page).await;
+        let (told, reacted) = says(&app, path).await;
+        assert_eq!(told, "1 of 1 value reacted.", "{title}: {reacted:?}");
+        assert!(reacted[0].starts_with(title), "{reacted:?}");
+        assert!(reacted[0].ends_with(proof), "{reacted:?}");
+        let found = listed(&app).await;
+        let found: Vec<_> = found.iter().filter(|it| it.title == title).collect();
+        assert_eq!(found.len(), 1, "{title}");
+        assert_eq!(
+            found[0].check.is_some(),
+            proof.contains("gives 2") || proof.contains("gives 5") || title.ends_with("template"),
+            "{title}"
+        );
+        assert!(found[0].path == path || found[0].category == returned_input::CATEGORY);
+
+        // The second time it is the same finding.
+        let id = app.walk(path, &[]).await;
+        let again = run(&app, id, json!({})).await.unwrap();
+        assert_eq!(again["values"][0]["finding"], json!(found[0].id), "{again}");
+    }
+}
+
+// It said "Gone" of what a check had found a moment ago.
+#[tokio::test]
+async fn a_fault_that_is_found_again_is_still_there() {
+    let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;
+    let id = app.walk("/search?q=shoe", &[("cookie", ADA)]).await;
+    run(&app, id, json!({})).await.unwrap();
+    let found = listed(&app).await.remove(0);
+    // Nobody has checked it by then: that is what a check of its own does.
+    assert_eq!(found.check.as_ref().unwrap().last, None);
+    let gone = crate::recheck::Checked {
+        at: Utc::now() - chrono::Duration::hours(1),
+        result: crate::recheck::Outcome::Gone,
+        says: "Gone (200)".to_string(),
+        sent: 3,
+        reproduced: 0,
+        sign_in: None,
+        attack_id: id,
+        control_id: None,
+    };
+    let scanner = &app.session.scanner;
+    assert!(scanner.set_checked(&found, gone.clone()).await);
+
+    let again = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(again["values"][0]["finding"], json!(found.id), "{again}");
+    let last = scanner.get(found.id).await.unwrap().check.unwrap().last;
+    let last = last.unwrap();
+    assert_eq!(last.says, "Still there", "{last:?}");
+    assert_eq!(last.result, crate::recheck::Outcome::StillThere);
+    assert!(last.at > gone.at);
+    // The two that show it now, beside each other.
+    let sent = |id: Uuid| app.session.store.get(id);
+    let attack = sent(last.attack_id).await.unwrap();
+    let control = sent(last.control_id.unwrap()).await.unwrap();
+    assert_eq!((attack.status, control.status), (Some(500), Some(200)));
+    assert!(attack.sequence > found_sequence(&app, &found).await);
+}
+
+async fn found_sequence(app: &App, finding: &ScannerFinding) -> u64 {
+    app.session
+        .store
+        .get(finding.record_id)
+        .await
+        .unwrap()
+        .sequence
+}
+
+#[tokio::test]
+async fn nothing_is_written_in_doubt() {
+    fn clock(at: usize) -> String {
+        format!("<p>{} people look at this</p>", 1000 + at * 7)
+    }
+    let nothing = "Nothing reacted.";
+    let moves = "1 value unclear: the page changes by itself.";
+    let cases: [(&str, &str, Page, &str); 17] = [
+        (
+            "a search that echoes",
+            "/search?q=shoe",
+            |q, _| results(q),
+            nothing,
+        ),
+        // `women'` is in a name, and `women''` in none.
+        (
+            "a quote in the data",
+            "/search?q=women",
+            |q, _| results(q),
+            "1 value unclear: its answers do not agree.",
+        ),
+        (
+            "a filter in front",
+            "/search?q=shoe",
+            |q, _| match q.contains(['\'', '"', '\\', '{', '<']) {
+                true => status(403, "Blocked"),
+                false => results(q),
+            },
+            nothing,
+        ),
+        (
+            "a filter for quotes that do not end",
+            "/search?q=shoe",
+            |q, _| match between_quotes(q, '\'') {
+                Some(_) => results("shoe"),
+                None => status(406, "Blocked"),
+            },
+            nothing,
+        ),
+        (
+            "ignored",
+            "/a?q=shoe",
+            |_, _| page("Hello".to_string()),
+            nothing,
+        ),
+        (
+            "parseInt",
+            "/a?q=7",
+            |q, _| {
+                let digits: String = q.chars().take_while(char::is_ascii_digit).collect();
+                match digits.parse::<u64>() {
+                    Ok(id) => page(format!("Item {id}")),
+                    Err(_) => status(400, "No number"),
+                }
+            },
+            nothing,
+        ),
+        (
+            "a date",
+            "/a?q=12",
+            // As `new Date` of a browser reads the month, the day and the year.
+            |q, _| {
+                let parts: Vec<_> = q.split('/').map(str::parse::<u32>).collect();
+                match &parts[..] {
+                    [Ok(12)] | [Ok(12), Ok(1)] | [Ok(12), Ok(1), Ok(1)] => {
+                        page("1 December".into())
+                    }
+                    _ => status(400, "No date"),
+                }
+            },
+            "1 value unclear: its answers do not agree.",
+        ),
+        (
+            "a list of allowed values",
+            "/a?q=price",
+            |q, _| match q {
+                "price" => results("shoe"),
+                _ => status(400, &format!("{q} is not a field")),
+            },
+            nothing,
+        ),
+        (
+            "a counter",
+            "/search?q=shoe",
+            |_, at| page(clock(at)),
+            moves,
+        ),
+        (
+            "a list in another order",
+            "/search?q=shoe",
+            |_, at| page(format!("{} {}", SHOES[at % 3], SHOES[(at + 1) % 3])),
+            moves,
+        ),
+        (
+            "a 500 now and then",
+            "/search?q=shoe",
+            |_, at| match at % 5 {
+                3 => status(500, "Oops"),
+                _ => page("Shoes".to_string()),
+            },
+            "1 value unclear: its answers do not agree.",
+        ),
+        // The page as it is comes from a cache for the first two.
+        (
+            "each second request fails",
+            "/search?q=shoe",
+            |_, at| match at > 1 && at % 2 == 0 {
+                true => status(500, "Oops"),
+                false => page("Shoes".to_string()),
+            },
+            "1 value unclear: its answers do not agree.",
+        ),
+        (
+            "the last part of what it gets",
+            "/a?q=1002",
+            |q, _| match q.rsplit('/').next() {
+                Some("1002") => page("Order 1002".to_string()),
+                _ => status(404, "nothing"),
+            },
+            nothing,
+        ),
+        (
+            "an unknown id gets the first",
+            "/a?q=1002",
+            |_, _| page("Order 1".into()),
+            nothing,
+        ),
+        (
+            "a template that stays a text",
+            "/hello?q=ada",
+            |q, _| page(format!("Hello {}", escaped(q))),
+            nothing,
+        ),
+        (
+            "too long a value",
+            "/a?q=shoe",
+            |q, _| match q.len() > 5 {
+                true => status(400, "Too long"),
+                false => page("Shoe".to_string()),
+            },
+            nothing,
+        ),
+        (
+            "it signs out",
+            "/a?q=shoe",
+            |_, _| axum::response::Redirect::to("/login").into_response(),
+            "Stopped: Looks signed out.",
+        ),
+    ];
+    for (what, path, page, expected) in cases {
+        let app = serve(page).await;
+        let (told, reacted) = says(&app, path).await;
+        assert!(reacted.is_empty(), "{what}: {reacted:?}");
+        assert_eq!(told, expected, "{what}");
+        assert!(listed(&app).await.is_empty(), "{what}");
+    }
+}
+
+/// A request with a body, as a browser would have sent it.
+async fn post(app: &App, method: &str, kind: &'static str, body: &str) -> Uuid {
+    let id = app.walk("/search", &[("content-type", kind)]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+    record.request.body_preview = body.to_string();
+    record.request.body_size = body.len();
+    let id = record.id;
+    app.session.store.insert(record).await;
+    id
+}
+
+#[tokio::test]
+async fn what_can_change_data_needs_a_yes() {
+    let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;
+    for (method, kind, body, name) in [
+        (
+            "POST",
+            "application/x-www-form-urlencoded",
+            "q=shoe&n=1",
+            "q",
+        ),
+        (
+            "PATCH",
+            "application/json",
+            r#"{"filter": {"q": "shoe", "n": 1}}"#,
+            "filter.q",
+        ),
+    ] {
+        let id = post(&app, method, kind, body).await;
+        let before = app.sent().await.len();
+        let counts = run(&app, id, json!({ "preview": true })).await.unwrap();
+        assert_eq!(
+            (&counts["can_change"], &counts["values"][0]),
+            (&json!(true), &json!(name))
+        );
+        let why = format!("400 {method} can change data each time it is sent. Confirm that it goes out again and again.");
+        assert_eq!(run(&app, id, json!({})).await.unwrap_err(), why);
+        assert_eq!(app.sent().await.len(), before);
+
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        let says = format!("{name} reacts to a quote: ' gives 500, '' gives 200");
+        assert_eq!(answer["values"][0]["says"], says, "{answer}");
+    }
+    let asked: CheckInputs = serde_json::from_value(json!({
+        "session_id": app.session.id(), "request": "1", "can_change": true,
+    }))
+    .unwrap();
+    let by_agent = asked.plan(&app.session, &app.state).await;
+    // The first row is the GET that `post` made its request of.
+    assert_eq!(
+        by_agent.err().unwrap(),
+        "This request has no value to check."
+    );
+    let asked = CheckInputs {
+        request: "2".into(),
+        ..asked
+    };
+    let plan = asked.plan(&app.session, &app.state).await.unwrap();
+    let why = "POST can change data each time it is sent, so only the person checks its values.";
+    assert_eq!(plan.refuses(true, true).unwrap(), why);
+}
+
+#[tokio::test]
+async fn only_a_request_in_scope_with_a_value_goes_out() {
+    let app = serve(|q, _| results(q)).await;
+    let id = app.walk("/search?sid=1", &[]).await;
+    let none = "400 This request has no value to check.";
+    assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
+
+    // The most values, and what is counted for them.
+    let many: Vec<_> = (0..12).map(|at| format!("v{at}=x")).collect();
+    let id = app.walk(&format!("/a?{}", many.join("&")), &[]).await;
+    let counts = run(&app, id, json!({ "preview": true })).await.unwrap();
+    let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
+    assert_eq!(
+        (told, counts["values"].as_array().unwrap().len()),
+        ([2, 73, 163], 10)
+    );
+
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let scope = RuntimeSettingsUpdate {
+        scope_patterns: Some(vec!["other.example.com".to_string()]),
+        ..Default::default()
+    };
+    app.session.runtime.update(scope).await.unwrap();
+    let why = run(&app, id, json!({})).await.unwrap_err();
+    assert_eq!(why, format!("400 {} is outside Scope.", app.shop));
+    assert!(app.sent().await.is_empty());
+}
+
+// A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.
+#[tokio::test]
+async fn a_row_of_http_3_goes_out_over_what_the_server_speaks() {
+    let app = serve(|q, _| results(q)).await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    record.http_version = Some("HTTP/3".to_string());
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["sent"], app.sent().await.len(), "{answer}");
+    assert!(answer["sent"].as_u64().unwrap() > 0, "{answer}");
+}
+
+#[tokio::test]
+async fn it_ends_where_the_server_has_enough() {
+    let cases: [(Page, &str, usize); 3] = [
+        (
+            |q, at| match at < 12 {
+                true => between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q)),
+                false => status(429, "Slow down"),
+            },
+            "Stopped after 1 of 2 values: the server answers 429. 1 value unclear: the check ended before it was sure.",
+            13,
+        ),
+        (|_, _| status(503, "Down"), "Stopped: the server answers 503.", 1),
+        (|_, _| status(500, "Oops"), "Stopped: the request as it is answers 500.", 1),
+    ];
+    for (page, expected, sent) in cases {
+        let app = serve(page).await;
+        let (told, reacted) = says(&app, "/search?q=shoe&w=shoe").await;
+        assert_eq!((&*told, reacted.len()), (expected, 0));
+        assert_eq!(app.sent().await.len(), sent);
+        assert!(listed(&app).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn what_tidies_up_each_path_puts_the_id_in_no_other_one() {
+    // Nginx tidies up all of it, and a server of files what is below its own.
+    for is_below in [false, true] {
+        let router = axum::Router::new().fallback(move |uri: Uri| async move {
+            if is_below && !uri.path().starts_with("/items/") {
+                return status(404, "nothing");
+            }
+            let mut parts = Vec::new();
+            for part in percent_decode(uri.path()).split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => drop(parts.pop()),
+                    part => parts.push(part.to_string()),
+                }
+            }
+            match parts.join("/").strip_prefix("items/") {
+                Some("1002") => page("Order 1002".to_string()),
+                _ => status(404, "nothing"),
+            }
+        });
+        let app = App::with(router).await;
+        let (told, reacted) = says(&app, "/items/1002").await;
+        assert_eq!((&*told, reacted.len()), ("Nothing reacted.", 0));
+    }
+}
+
+/// A server that answers whatever takes the longest way through a check: each
+/// sign opens something and closes nothing, `../` leads back whatever stands in
+/// front, and one of two templates is worked out once.
+#[tokio::test]
+async fn no_value_takes_more_than_was_counted() {
+    for path in ["/items/1002", "/items?q=1002"] {
+        let sums = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new().fallback(move |uri: Uri| {
+            let asks = percent_decode(&uri.to_string());
+            let is_first = asks.contains("#{") && sums.fetch_add(1, Ordering::SeqCst) == 0;
+            let sign = asks.chars().filter(|it| "'\"\\".contains(*it)).count();
+            async move {
+                match () {
+                    () if is_first => page(jinja(&asks.replace("#{", "{{").replace('}', "}}"))),
+                    () if sign > 0 => status(500, &"no ".repeat(sign)),
+                    () if asks.ends_with("/1002") || asks == path => page(String::new()),
+                    () => status(404, "nothing"),
+                }
+            }
+        });
+        let app = App::with(router).await;
+        let id = app.walk(path, &[]).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        assert_eq!(answer["values"][0]["says"], DIFFER, "{answer}");
+        let sent = answer["sent"].as_u64().unwrap() as usize;
+        assert!(
+            (18..=AS_IT_IS + MOST_FOR_A_VALUE).contains(&sent),
+            "{answer}"
+        );
+    }
+}

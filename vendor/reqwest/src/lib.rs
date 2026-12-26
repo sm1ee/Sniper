@@ -367,6 +367,8 @@ if_hyper! {
     pub use self::async_impl::multipart;
 
 
+    // Sniper
+    mod answer;
     mod as_written;
     mod async_impl;
     #[cfg(feature = "blocking")]
@@ -374,6 +376,7 @@ if_hyper! {
     mod connect;
     // Sniper
     mod held;
+    pub use connect::Dials;
     pub use held::{Holds, HoldsEach};
     #[cfg(feature = "cookies")]
     pub mod cookie;

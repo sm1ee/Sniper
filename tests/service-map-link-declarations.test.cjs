@@ -44,7 +44,7 @@ function scan(token = TOKEN, id = SOURCE, sequence = SEQUENCE, targets = [TARGET
 function fixture() {
   let session = SESSION, streamReady = true;
   const requests = [], els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content',
-    'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus'].map(name => [name, element()]));
+    'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus'].map(name => [name, element()]));
   const controller = map.createController({ elements: els, getSessionId: () => session, getEventStreamReady: () => streamReady, document: { activeElement: null, body: {}, querySelector: () => null },
     request(url, options) { const wait = pending(); requests.push({ url, options, ...wait }); return wait.promise; } });
   controller.setVisible(true);
@@ -160,7 +160,7 @@ test('only explicit Link Inspect issues one exact GET without catalog headers; p
   assert.equal(f.controller.showLinkDeclarationsOnMap(), true); assert.equal(f.requests.length, count + 1);
   for (const type of LINK_TYPES) assert.match(f.els.canvas.innerHTML, new RegExp(`data-relationship="${type}"`));
   f.controller.selectOrigin(TARGET); assert.equal(f.state.anchorOrigin, SOURCE); assert.match(f.els.detail.innerHTML, /no service role or request count is established/);
-  assert.doesNotMatch(f.els.detail.innerHTML, /Header-reported technologies/); assert.equal(f.requests.length, count + 1);
+  assert.doesNotMatch(f.els.detail.innerHTML, /<h4>Technologies/); assert.equal(f.requests.length, count + 1);
 });
 
 for (const direction of ['body-link', 'link-body']) test(`${direction}: Inspect preserves entries and explicit Show accumulates independent immutable kinds`, async () => {
@@ -242,7 +242,7 @@ test('32 target observations obey 23-neighbor display cap and independent query 
   const f = await displayedLink(linkScan(Array.from({ length: 32 }, (_, i) => ({ target: `https://target-${i}.example.com` }))));
   assert.equal((f.els.canvas.innerHTML.match(/class="service-map-card /g) || []).length, 24);
   assert.match(f.els.graphBounds.textContent, /23 \/ 32 known direct neighbors shown/); assert.match(f.els.graphBounds.textContent, /9 omitted by 24-card cap/);
-  assert.match(f.els.graphDiagnostics.textContent, /Link declaration typed arrows: 23 \/ 32 shown · 9 outside displayed cards · 0 omitted by arrow cap/);
+  assert.match(f.els.graphBounds.textContent, /23 \/ 32 Link arrows shown/); assert.doesNotMatch(f.els.graphBounds.textContent, /arrow cap/);
   const count = f.requests.length, selected = f.state.selectedOrigin;
   const tab = { dataset: { serviceDetailTab: 'apis' } };
   const contains = f.els.panel.contains; f.els.panel.contains = element => element === tab;
@@ -277,9 +277,9 @@ test('all thirty-two Link observations and metadata keep distinct arrow cap omis
   source.header_links = targets.flatMap(source_origin => ['origin_header', 'referer_header'].map(relationship => ({ source_origin, relationship, source: 'request_header_declaration', evidence: [TOKEN] })));
   const f = await displayedLink(linkScan(targets.map(target => ({ target, relations: RELATIONS }))), snapshot([source]));
   assert.equal((f.els.canvas.innerHTML.match(/data-relationship=/g) || []).length, 40);
-  assert.match(f.els.graphDiagnostics.textContent, /Link declaration typed arrows: 32 \/ 32 shown · 0 outside displayed cards · 0 omitted by arrow cap/);
+  assert.match(f.els.graphBounds.textContent, /32 \/ 32 Link arrows shown/);
   // A redirect out and Origin and Referer back: two metadata arrows a target.
-  assert.match(f.els.graphDiagnostics.textContent, /Metadata arrows: 8 \/ 16 shown · 0 outside displayed cards · 8 omitted by arrow cap/);
+  assert.match(f.els.graphBounds.textContent, /8 arrows omitted by 40-arrow cap/);
 });
 
 test('Link eligibility requires fresh verified exact identity without depending on retained body availability', async () => {

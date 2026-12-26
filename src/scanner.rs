@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    cell::OnceCell,
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         LazyLock, Mutex,
@@ -20,17 +21,25 @@ use crate::{
     recheck::{Checked, FindingCheck, Outcome},
 };
 
+mod failures;
 pub(crate) mod jwt_secrets;
+mod leaks;
 pub(crate) mod returned_input;
 pub(crate) mod sent_links;
+mod served;
+mod sign_in_flow;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
+/// How many other addresses a finding keeps.
+const MAX_ADDRESSES: usize = 20;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
 pub const AGENT_CATEGORY: &str = "agent";
 /// Who wrote a finding of the person, in its rule and as its category. An older
 /// version takes the rule for an agent's, and so keeps it over a rescan.
 pub const YOU: &str = "you";
+/// The same of what Check inputs found.
+pub const INPUTS: &str = "inputs";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -294,6 +303,9 @@ pub struct ScannerFinding {
     /// does not list its issue again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Where else the same document, key or token was seen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_at: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -312,6 +324,8 @@ pub struct FindingSummary {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<FindingLocation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_at: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -332,6 +346,32 @@ impl ScannerFinding {
             .any(|prefix| self.rule_id.starts_with(prefix))
     }
 
+    /// Where the finding is, as `also_at` has it: the host, and for a document
+    /// its path.
+    fn address(&self) -> String {
+        let host = crate::store::host_without_default_port(&self.host, &self.scheme);
+        let path = match self.title.as_str() {
+            API_DESCRIPTION => plain_path(&self.path),
+            _ => String::new(),
+        };
+        format!("{}{path}", host.to_ascii_lowercase())
+    }
+
+    /// Adds the addresses of `other`, which has the same cause. False when it
+    /// has none that is new, or there are enough.
+    fn seen_also_at(&mut self, other: &ScannerFinding) -> bool {
+        let (own, before) = (self.address(), self.also_at.len());
+        for address in std::iter::once(&other.address()).chain(&other.also_at) {
+            if self.also_at.len() < MAX_ADDRESSES
+                && *address != own
+                && !self.also_at.contains(address)
+            {
+                self.also_at.push(address.clone());
+            }
+        }
+        self.also_at.len() > before
+    }
+
     pub fn summary(&self) -> FindingSummary {
         FindingSummary {
             id: self.id,
@@ -345,6 +385,7 @@ impl ScannerFinding {
             host: self.host.clone(),
             path: self.path.clone(),
             location: self.location.clone(),
+            also_at: self.also_at.clone(),
         }
     }
 }
@@ -433,10 +474,10 @@ impl ScannerStore {
     }
 
     async fn push_inner(&self, finding: ScannerFinding, generation: Option<u64>) -> bool {
-        let dedup_key = finding_dedup_key(&finding);
         let summary = finding.summary();
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
+        let dedup_key = listed_key(&seen, &finding);
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
@@ -463,7 +504,7 @@ impl ScannerStore {
         store: &crate::store::TransactionStore,
     ) -> bool {
         let seen = self.seen.blocking_read();
-        let request = seen.get(&finding_dedup_key(finding)).copied();
+        let request = seen.get(&listed_key(&seen, finding)).copied();
         drop(seen);
         request.is_some_and(|request| store.holds(request))
     }
@@ -471,7 +512,38 @@ impl ScannerStore {
     /// The request that the listed finding of the same issue points at.
     pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
         let seen = self.seen.read().await;
-        seen.get(&finding_dedup_key(finding)).copied()
+        seen.get(&listed_key(&seen, finding)).copied()
+    }
+
+    /// The listed finding of the same issue.
+    pub async fn listed_as(&self, finding: &ScannerFinding) -> Option<Uuid> {
+        let key = finding_dedup_key(finding);
+        let entries = self.entries.read().await;
+        let listed = entries.iter().find(|it| finding_dedup_key(it) == key);
+        listed.map(|it| it.id)
+    }
+
+    /// Notes on the listed finding of the same cause that `finding` is about
+    /// another address. False when that says nothing new.
+    pub async fn add_address(&self, finding: &ScannerFinding, generation: u64) -> bool {
+        if !is_one_cause_for_a_site(finding) {
+            return false;
+        }
+        let mut entries = self.entries.write().await;
+        let seen = self.seen.read().await;
+        let key = listed_key(&seen, finding);
+        let Some(listed) = seen.get(&key).copied() else {
+            return false;
+        };
+        let added = self.clear_generation() == generation
+            && entries
+                .iter_mut()
+                .find(|it| it.record_id == listed && finding_dedup_key(it) == key)
+                .is_some_and(|it| it.seen_also_at(finding));
+        if added {
+            self.revision.store(next_revision(), Ordering::Relaxed);
+        }
+        added
     }
 
     /// Puts `finding` in the place of the listed one of the same issue, whose
@@ -484,19 +556,21 @@ impl ScannerStore {
         gone: Uuid,
         generation: u64,
     ) -> Option<Uuid> {
-        let dedup_key = finding_dedup_key(&finding);
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
         if self.clear_generation() != generation {
             return None;
         }
+        let dedup_key = listed_key(&seen, &finding);
         let index = entries.iter().position(|listed| {
             listed.record_id == gone && finding_dedup_key(listed) == dedup_key
         })?;
         let listed = entries.remove(index)?;
         (finding.id, finding.hidden) = (listed.id, listed.hidden);
+        finding.seen_also_at(&listed);
         let id = finding.id;
-        seen.insert(dedup_key, finding.record_id);
+        seen.remove(&dedup_key);
+        seen.insert(finding_dedup_key(&finding), finding.record_id);
         entries.push_front(finding);
         self.revision.store(next_revision(), Ordering::Relaxed);
         Some(id)
@@ -709,17 +783,95 @@ struct FindingDedupKey {
     scope: String,
 }
 
+const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
+const INTERNAL_IP: &str = "Internal IP address detected in response";
+const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
+
+/// Whether the finding is about one thing that a site's hosts share: a token
+/// goes to each of them in a cookie, a script with a key in it is served by
+/// two, and an API is described by its test host as well.
+fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
+    finding.rule_id.is_empty()
+        && match (finding.category.as_str(), finding.title.as_str()) {
+            (
+                "disclosure",
+                INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
+            ) => false,
+            ("disclosure" | "jwt", _) | ("info", API_DESCRIPTION) => true,
+            _ => false,
+        }
+}
+
+/// A path as a server reads it: decoded, without parameters of a segment, `.`,
+/// `..` and empty segments. A person tries `//admin`, `/%61dmin` and `/x/../admin`,
+/// and each reaches the same endpoint.
+fn plain_path(path: &str) -> String {
+    let path = percent_decode(path.split(['?', '#']).next().unwrap_or(""));
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment.split(';').next().unwrap_or("") {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    format!("/{}", segments.join("/"))
+}
+
 fn finding_dedup_key(finding: &ScannerFinding) -> FindingDedupKey {
+    // A finding saved before it kept its scheme has none, and keeps its host as
+    // it is until a rescan.
+    let host = crate::store::host_without_default_port(&finding.host, &finding.scheme)
+        .to_ascii_lowercase();
     FindingDedupKey {
-        // A finding saved before it kept its scheme has none, and keeps its
-        // host as it is until a rescan.
-        host: crate::store::host_without_default_port(&finding.host, &finding.scheme)
-            .to_ascii_lowercase(),
+        host: match is_one_cause_for_a_site(finding) {
+            true => site_of(crate::scope::host_without_port(&host)).to_string(),
+            false => host,
+        },
         rule_id: finding.rule_id.clone(),
         category: finding.category.clone(),
         title: finding.title.clone(),
         scope: finding_scope(finding),
     }
+}
+
+/// In the evidence of a private key, on a line of its own behind its first
+/// letters: what tells it from others. Those letters say what kind of key it
+/// is, and most keys of a kind have the same.
+const KEY_DIGEST: &str = "\nsha256:";
+
+/// The digest of the private key that `body` has at `span`, however its lines
+/// are broken there. Nothing for what is no such key, or has no end.
+fn key_digest(body: &str, span: std::ops::Range<usize>) -> String {
+    use rsa::sha2::{Digest, Sha256};
+    let Some(key) = body[span.start..].strip_prefix("-----BEGIN ") else {
+        return String::new();
+    };
+    let mut parts = key.splitn(3, "-----").skip(1);
+    let (Some(key), Some(_)) = (parts.next(), parts.next()) else {
+        return String::new();
+    };
+    let mut key = key.replace("\\n", "").replace("\\r", "").into_bytes();
+    key.retain(|byte| is_base64_char(*byte));
+    let digest = Sha256::digest(&key);
+    let digest = digest[..4].iter().map(|byte| format!("{byte:02x}"));
+    KEY_DIGEST.to_string() + &digest.collect::<String>()
+}
+
+/// The key that `seen` has the issue of `finding` under. An earlier version saved
+/// a private key by its first letters alone. Such a one stands for each key
+/// that begins with them, or what a person hid would come back.
+fn listed_key<T>(seen: &HashMap<FindingDedupKey, T>, finding: &ScannerFinding) -> FindingDedupKey {
+    let mut key = finding_dedup_key(finding);
+    if let Some((letters, _)) = finding.evidence.rsplit_once(KEY_DIGEST) {
+        let digest = std::mem::replace(&mut key.scope, letters.to_string());
+        if !seen.contains_key(&key) {
+            key.scope = digest;
+        }
+    }
+    key
 }
 
 /// One finding per issue, not per request. A missing header or a cookie's
@@ -730,8 +882,8 @@ fn finding_dedup_key(finding: &ScannerFinding) -> FindingDedupKey {
 /// add a finding, on every path the host served.
 fn finding_scope(finding: &ScannerFinding) -> String {
     let endpoint = || {
-        let path = finding.path.split(['?', '#']).next().unwrap_or("");
-        crate::service_map::path_group(path).unwrap_or_else(|| path.to_string())
+        let path = plain_path(&finding.path);
+        crate::service_map::path_group(&path).unwrap_or(path)
     };
     // A scan's evidence can be a random value it sent and saw reflected; the
     // template and the endpoint it matched are the issue. An agent quotes
@@ -743,9 +895,21 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         return finding.evidence.clone();
     }
     match (finding.category.as_str(), finding.title.as_str()) {
-        ("disclosure" | "jwt", _) | ("info", "Email address in response") => {
-            finding.evidence.clone()
-        }
+        // Each page of a list has other values.
+        (
+            "disclosure",
+            INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
+        )
+        | ("info", "Email address in response") => endpoint(),
+        // Each sign-in makes another token; its detail names the claims.
+        ("jwt", NO_EXPIRATION | leaks::SECRET_CLAIM) => finding.detail.clone(),
+        ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
+            Some((_, digest)) => digest.to_string(),
+            None => finding.evidence.clone(),
+        },
+        // Its detail names the API and a path of it. The title alone can be the
+        // framework's own.
+        ("info", API_DESCRIPTION) => finding.detail.clone(),
         // A host may run more than one stack, one behind each path; a CORS
         // policy may trust more than one origin, and a site may leave more
         // than one comment.
@@ -757,6 +921,14 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // The page for a path the server does not have is one page, whichever
         // path was asked: a stack trace in it is the host's.
         ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
+        // One handler writes them all.
+        ("error", "Internal server error detail in error response") => String::new(),
+        ("error", title) if title.ends_with("debug page in response") => String::new(),
+        // Each file of a repository says the same: all of it is there.
+        ("info", served::REPOSITORY) => String::new(),
+        // One host signs people in to many apps.
+        ("auth", title) if sign_in_flow::TITLES.contains(&title) => finding.evidence.clone(),
+        ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
@@ -789,7 +961,7 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "Directory listing enabled",
     "Git commit metadata exposed",
     "GraphQL introspection enabled",
-    "Swagger/OpenAPI spec exposed",
+    "GraphQL suggests the names of fields",
     "WSDL service definition exposed",
     "PHP source code in response",
     "JSP source code in response",
@@ -797,6 +969,7 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "ColdFusion source code in response",
     "Database dump exposed",
     "Storage bucket listing exposed",
+    served::OPEN_BUCKET,
     "Password hash file exposed",
     "Log file exposed",
 ];
@@ -814,19 +987,28 @@ fn is_comment_finding(title: &str) -> bool {
 /// findings came from older ones. Keeps the first finding of each issue in the
 /// order the records come, oldest first, as live capture keeps the first it sees.
 pub struct Rescan {
-    config: ScannerConfig,
-    seen: HashSet<FindingDedupKey>,
+    rules: RescanRules,
+    /// Each issue, and where in `findings` it is. None for one listed before.
+    seen: HashMap<FindingDedupKey, Option<usize>>,
     findings: Vec<ScannerFinding>,
     scanned: HashSet<Uuid>,
-    templates: Option<RescanTemplates>,
-    known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     jwt_secrets: jwt_secrets::Tried,
     history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+}
+
+/// What a rescan asks of a record by itself, so that several are looked at at
+/// the same time.
+#[derive(Clone)]
+pub struct RescanRules {
+    config: ScannerConfig,
+    templates: Option<RescanTemplates>,
+    known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     scope: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// The passive Nuclei templates a rescan runs, with the scope they apply to,
 /// read once when it starts.
+#[derive(Clone)]
 pub struct RescanTemplates {
     pub set: std::sync::Arc<crate::templates::engine::PassiveSet>,
     pub include: Vec<String>,
@@ -836,26 +1018,29 @@ pub struct RescanTemplates {
 impl Rescan {
     pub fn new(config: ScannerConfig) -> Self {
         Self {
-            config,
-            seen: HashSet::new(),
+            rules: RescanRules {
+                config,
+                templates: None,
+                known: None,
+                scope: None,
+            },
+            seen: HashMap::new(),
             findings: Vec::new(),
             scanned: HashSet::new(),
-            templates: None,
-            known: None,
             jwt_secrets: Default::default(),
             history: None,
-            scope: None,
         }
     }
 
     /// Leaves out the issues that `listed` has.
     pub fn beside(mut self, listed: &[ScannerFinding]) -> Self {
-        self.seen.extend(listed.iter().map(finding_dedup_key));
+        self.seen
+            .extend(listed.iter().map(|it| (finding_dedup_key(it), None)));
         self
     }
 
     pub fn with_templates(mut self, templates: Option<RescanTemplates>) -> Self {
-        self.templates = templates;
+        self.rules.templates = templates;
         self
     }
 
@@ -865,7 +1050,7 @@ impl Rescan {
         mut self,
         index: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     ) -> Self {
-        self.known = index;
+        self.rules.known = index;
         self
     }
 
@@ -880,25 +1065,36 @@ impl Rescan {
 
     /// What is in Scope and what is excluded from it.
     pub fn with_scope(mut self, scope: (Vec<String>, Vec<String>)) -> Self {
-        self.scope = Some(scope);
+        self.rules.scope = Some(scope);
         self
     }
 
+    pub fn rules(&self) -> RescanRules {
+        self.rules.clone()
+    }
+
     pub fn scan(&mut self, record: &TransactionRecord) {
-        self.scanned.insert(record.id);
+        let found = self.rules.look(record);
+        self.add(record, found);
+    }
+}
+
+impl RescanRules {
+    /// What a record shows by itself; None for one that is not to be scanned.
+    pub fn look(&self, record: &TransactionRecord) -> Option<Vec<ScannerFinding>> {
         let own = match &self.scope {
             Some((include, exclude)) => record.is_the_browsers_own(include, exclude),
             None => record.is_a_browser_request(),
         };
         if own {
-            return;
+            return None;
         }
         // A rule that panics on one row must not end the rescan; that row just
         // gets no findings.
         let Ok(mut found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scan_transaction(record, &self.config)
         })) else {
-            return;
+            return None;
         };
         if let Some(templates) = self.templates.as_ref().filter(|_| self.config.enabled) {
             if crate::templates::passive_applies(record, &templates.include, &templates.exclude) {
@@ -919,7 +1115,20 @@ impl Rescan {
                 found.extend(more);
             }
         }
-        if self.config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
+        Some(found)
+    }
+}
+
+impl Rescan {
+    /// Takes what `RescanRules::look` found in a record, and looks for what
+    /// depends on the records before it. They come here oldest first.
+    pub fn add(&mut self, record: &TransactionRecord, found: Option<Vec<ScannerFinding>>) {
+        self.scanned.insert(record.id);
+        let Some(mut found) = found else {
+            return;
+        };
+        let config = &self.rules.config;
+        if config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.jwt_secrets.findings(record)
             })) {
@@ -927,20 +1136,19 @@ impl Rescan {
             }
         }
         if let Some(history) = self.history.as_ref().filter(|_| {
-            self.config.is_rule_enabled(returned_input::CATEGORY)
+            config.is_rule_enabled(returned_input::CATEGORY)
                 && returned_input::may_come_back(record)
         }) {
-            let listed = |finding: &ScannerFinding| self.seen.contains(&finding_dedup_key(finding));
+            let listed =
+                |finding: &ScannerFinding| self.seen.contains_key(&finding_dedup_key(finding));
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 returned_input::findings(history, record, listed)
             })) {
                 found.extend(more);
             }
         }
-        if let Some((include, exclude)) = self
-            .scope
-            .as_ref()
-            .filter(|_| self.config.is_rule_enabled("auth"))
+        if let Some((include, exclude)) =
+            (self.rules.scope.as_ref()).filter(|_| config.is_rule_enabled("auth"))
         {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 sent_links::finding(record, include, exclude)
@@ -949,8 +1157,17 @@ impl Rescan {
             }
         }
         for finding in found {
-            if self.seen.insert(finding_dedup_key(&finding)) {
-                self.findings.push(finding);
+            let key = listed_key(&self.seen, &finding);
+            match self.seen.entry(key) {
+                Entry::Vacant(new) => {
+                    new.insert(Some(self.findings.len()));
+                    self.findings.push(finding);
+                }
+                Entry::Occupied(listed) => {
+                    if let Some(at) = listed.get().filter(|_| is_one_cause_for_a_site(&finding)) {
+                        self.findings[at].seen_also_at(&finding);
+                    }
+                }
             }
         }
     }
@@ -966,11 +1183,31 @@ impl Rescan {
 /// Keeps the first of each issue, newest first, as a store built before
 /// findings were grouped by issue may hold one per request.
 pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
-    let mut seen = HashSet::new();
-    findings
-        .into_iter()
-        .filter(|finding| seen.insert(finding_dedup_key(finding)))
-        .collect()
+    let mut seen = HashMap::new();
+    let mut distinct: Vec<ScannerFinding> = Vec::new();
+    for finding in findings {
+        let key = listed_key(&seen, &finding);
+        // A private key of an earlier version that was found again.
+        let is_found_again = |it: &ScannerFinding| {
+            let rest = it.evidence.strip_prefix(&finding.evidence);
+            rest.is_some_and(|rest| rest.starts_with(KEY_DIGEST))
+                && finding_dedup_key(it).host == key.host
+        };
+        if finding.evidence.starts_with("-----BEGIN ") && distinct.iter().any(is_found_again) {
+            continue;
+        }
+        match seen.entry(key) {
+            Entry::Vacant(new) => {
+                new.insert(distinct.len());
+                distinct.push(finding);
+            }
+            Entry::Occupied(first) if is_one_cause_for_a_site(&finding) => {
+                distinct[*first.get()].seen_also_at(&finding);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    distinct
 }
 
 // ── Scanner engine ──
@@ -1021,19 +1258,18 @@ fn is_embedded_in_base64(body: &str, m: &regex::Match) -> bool {
 fn is_span_embedded_in_base64(body: &str, start: usize, end: usize) -> bool {
     let bytes = body.as_bytes();
 
-    // Count continuous base64 chars before the match
+    // With 20 Base64 chars on each side, the match is embedded in Base64 data.
+    // No more are read: the data can hold any number of matches.
     let pre = (0..start)
         .rev()
+        .take(20)
         .take_while(|&i| is_base64_char(bytes[i]))
         .count();
-
-    // Count continuous base64 chars after the match
     let post = (end..bytes.len())
+        .take(20)
         .take_while(|&i| is_base64_char(bytes[i]))
         .count();
-
-    // If 20+ base64 chars on each side, the match is embedded in base64 data
-    pre >= 20 && post >= 20
+    pre == 20 && post == 20
 }
 
 #[inline]
@@ -1065,7 +1301,8 @@ pub fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     {
         return false;
     }
-    let body = response.body_preview.trim();
+    let body = response.body_preview.split(crate::proxy::WHAT_CAME).next();
+    let body = body.unwrap_or_default().trim();
     if body.is_empty() {
         return false;
     }
@@ -1117,6 +1354,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     };
 
     let mut findings = Vec::new();
+    let json = OnceCell::new();
 
     if config.is_rule_enabled("jwt") {
         check_jwt(record, &mut findings);
@@ -1144,14 +1382,17 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_cross_domain_policy(record, &mut findings);
     }
     if config.is_rule_enabled("info") {
-        check_info_disclosure(record, &mut findings);
+        check_info_disclosure(record, &json, &mut findings);
         check_source_code_disclosure(record, &mut findings);
         check_exposed_data_files(record, &mut findings);
         check_exposures(record, &mut findings);
         check_actuator(record, &mut findings);
+        served::check(record, &mut findings);
     }
     if config.is_rule_enabled("auth") {
         check_auth_issues(record, &mut findings);
+        served::check_who_gets_it(record, &json, &mut findings);
+        findings.extend(sign_in_flow::finding(record));
     }
 
     // Run enabled custom rules
@@ -1168,6 +1409,25 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
 
     findings
+}
+
+/// The body of an answer as JSON, once a rule asked for it. Reading it is most of
+/// what a scan of an API's answer costs, so no rule reads it again.
+type AnswerAsJson = OnceCell<Option<serde_json::Value>>;
+
+fn answer_as_json<'a>(json: &'a AnswerAsJson, body: &str) -> Option<&'a serde_json::Value> {
+    json.get_or_init(|| {
+        #[cfg(test)]
+        ANSWERS_READ.with(|read| read.set(read.get() + 1));
+        serde_json::from_str(body.trim_start()).ok()
+    })
+    .as_ref()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many answers were read as JSON.
+    static ANSWERS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A custom rule's pattern, compiled the first time a record meets it. Rules
@@ -1305,6 +1565,7 @@ fn make_finding(
         location: None,
         check: None,
         hidden: false,
+        also_at: Vec::new(),
     }
 }
 
@@ -1504,7 +1765,7 @@ fn line_number_for_record_side(
     }
 }
 
-fn raw_request_text_for_finding(record: &TransactionRecord) -> String {
+pub(crate) fn raw_request_text_for_finding(record: &TransactionRecord) -> String {
     let start_line = if matches!(&record.kind, &crate::model::TrafficKind::Tunnel) {
         format!(
             "CONNECT {} {}",
@@ -1548,7 +1809,7 @@ fn request_finding_synthesizes_host(record: &TransactionRecord) -> bool {
             .any(|header| header.name.eq_ignore_ascii_case("host"))
 }
 
-fn raw_response_text_for_finding(record: &TransactionRecord) -> Option<String> {
+pub(crate) fn raw_response_text_for_finding(record: &TransactionRecord) -> Option<String> {
     let response = record.response.as_ref()?;
     let start_line = format!(
         "{} {}",
@@ -1600,6 +1861,16 @@ fn finding_evidence_query(evidence: &str, finding: &ScannerFinding) -> Option<St
         .or_else(|| evidence.lines().map(str::trim).find(|line| line.len() >= 3))?;
     let line = line.trim_end_matches("...").trim();
     (line.len() >= 3).then(|| line.to_string())
+}
+
+/// Where in its line a finding shows, or 0.
+pub(crate) fn column_of_finding(line: &str, finding: &ScannerFinding) -> usize {
+    let query = finding_evidence_query(&finding.evidence, finding);
+    let keywords = finding_location_keywords(finding);
+    let mut texts = query.as_deref().into_iter().chain(keywords);
+    texts
+        .find_map(|text| find_ascii_ci(line.as_bytes(), text.to_ascii_lowercase().as_bytes()))
+        .unwrap_or_default()
 }
 
 fn line_number_for_query(text: &str, query: &str) -> Option<usize> {
@@ -1880,18 +2151,33 @@ fn analyze_jwt(
         ));
     }
 
+    let claims = leaks::secret_claims(&payload);
+    if !claims.is_empty() {
+        findings.push(leaks::secret_claims_finding(record, token, &claims));
+    }
+
     // Check expiration
     if payload.get("exp").is_none() {
+        let mut claims: Vec<&str> = payload
+            .as_object()
+            .map(|claims| claims.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        claims.sort_unstable();
         findings.push(make_finding(
             record,
-            Severity::Medium,
+            Severity::Info,
             "jwt",
-            "JWT without expiration",
-            format!("The token in {source} has no exp claim. The server may still end it itself."),
+            NO_EXPIRATION,
+            format!(
+                "The token has no exp claim, only {}. The server may still end it itself.",
+                truncate_evidence(&claims.join(", "), 200)
+            ),
             truncate_evidence(token, 120),
         ));
     }
 }
+
+const NO_EXPIRATION: &str = "JWT without expiration";
 
 fn jwt_alg_from_header(header_json: &str) -> Option<String> {
     let header = serde_json::from_str::<serde_json::Value>(header_json).ok()?;
@@ -1917,17 +2203,7 @@ fn check_security_headers(record: &TransactionRecord, findings: &mut Vec<Scanner
             .map(|h| h.value.as_str())
     };
 
-    // Only documents a browser navigates to or frames: browsers act on these
-    // headers there, not on the scripts, images, API answers and fragments a
-    // page loads. Checking every HTTPS answer for HSTS listed every CDN, API
-    // and tracker host the pages used.
-    let document = match crate::service_map::request_kind(record) {
-        "navigation" | "frame" => true,
-        // Neither Sec-Fetch-Dest nor a type to go by.
-        "other" => is_html_page_response(response),
-        _ => false,
-    };
-    if !document {
+    if !is_a_document(record, response) {
         return;
     }
 
@@ -1941,7 +2217,7 @@ fn check_security_headers(record: &TransactionRecord, findings: &mut Vec<Scanner
     {
         findings.push(make_finding(
             record,
-            Severity::Low,
+            Severity::Info,
             "header",
             "Missing Strict-Transport-Security",
             "HTTPS response lacks HSTS header. Browsers may allow HTTP downgrade attacks.",
@@ -1957,7 +2233,7 @@ fn check_security_headers(record: &TransactionRecord, findings: &mut Vec<Scanner
     if header_value("content-security-policy").is_none_or(|value| value.trim().is_empty()) {
         findings.push(make_finding(
             record,
-            Severity::Low,
+            Severity::Info,
             "header",
             "Missing Content-Security-Policy",
             "No CSP header found. CSP helps prevent XSS and data injection attacks.",
@@ -1983,12 +2259,25 @@ fn check_security_headers(record: &TransactionRecord, findings: &mut Vec<Scanner
     {
         findings.push(make_finding(
             record,
-            Severity::Low,
+            Severity::Info,
             "header",
             "Missing X-Frame-Options",
             "No X-Frame-Options or CSP frame-ancestors. Page may be framed for clickjacking.",
             "",
         ));
+    }
+}
+
+/// Whether the answer is a document that a browser navigates to or frames.
+/// Browsers act on these headers there, not on the scripts, images, API answers
+/// and fragments a page loads. Checking every HTTPS answer for HSTS listed every
+/// CDN, API and tracker host the pages used.
+fn is_a_document(record: &TransactionRecord, response: &MessageRecord) -> bool {
+    match crate::service_map::request_kind(record) {
+        "navigation" | "frame" => true,
+        // Neither Sec-Fetch-Dest nor a type to go by.
+        "other" => is_html_page_response(response),
+        _ => false,
     }
 }
 
@@ -2096,7 +2385,7 @@ fn check_cookie_flags(record: &TransactionRecord, findings: &mut Vec<ScannerFind
         if !attributes.contains("httponly") {
             findings.push(make_finding(
                 record,
-                Severity::Medium,
+                Severity::Low,
                 "cookie",
                 format!("Cookie '{cookie_name}' missing HttpOnly flag"),
                 "Cookie accessible via JavaScript. If XSS exists, attacker can steal this cookie.",
@@ -2107,7 +2396,7 @@ fn check_cookie_flags(record: &TransactionRecord, findings: &mut Vec<ScannerFind
         if !attributes.contains("secure") && record.scheme == "https" {
             findings.push(make_finding(
                 record,
-                Severity::Medium,
+                Severity::Low,
                 "cookie",
                 format!("Cookie '{cookie_name}' missing Secure flag"),
                 "Cookie may be sent over unencrypted HTTP connections, exposing it to interception.",
@@ -2118,7 +2407,7 @@ fn check_cookie_flags(record: &TransactionRecord, findings: &mut Vec<ScannerFind
         if !attributes.contains("samesite") {
             findings.push(make_finding(
                 record,
-                Severity::Low,
+                Severity::Info,
                 "cookie",
                 format!("Cookie '{cookie_name}' missing SameSite attribute"),
                 "No SameSite attribute. Cookie may be sent in cross-site requests (CSRF risk).",
@@ -2251,7 +2540,7 @@ fn list_secret(
     };
     let body = &response.body_preview;
     let start = span.start;
-    let evidence = truncate_evidence(&body[span], 80);
+    let evidence = truncate_evidence(&body[span.clone()], 80) + &key_digest(body, span);
     if !findings[listed..]
         .iter()
         .any(|secret| secret.evidence == evidence)
@@ -2274,29 +2563,16 @@ fn list_secret(
     findings.len() - listed < MAX_SECRETS_OF_A_KIND
 }
 
-fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
-    let response = match &record.response {
-        Some(r) => r,
-        None => return,
-    };
+/// The secrets that a pattern tells: it, what it finds, and how bad that is.
+/// Where the pattern has a group, that is the secret.
+type SecretPattern = (&'static str, &'static str, Severity);
 
-    // Skip binary bodies — regex hits on base64-encoded images/fonts are false positives
-    if is_binary_body(response) {
-        return;
-    }
-
-    let body = &response.body_preview;
-    if body.is_empty() {
-        return;
-    }
-    let script = javascript_or_css_response(record, response);
-    let essence = response_mime_essence(response);
-    let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
-
-    static PATTERNS: &[(&str, &str, Severity)] = &[
+/// These, and each of them as it is looked for.
+fn secret_patterns() -> (&'static [SecretPattern], &'static [Option<Regex>]) {
+    static PATTERNS: &[SecretPattern] = &[
         // ── Cloud provider secrets ──
         (
-            r#"(?i)\b(aws_secret_access_key|aws_secret)\b["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}"#,
+            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})"#,
             "AWS Secret Access Key",
             Severity::High,
         ),
@@ -2418,6 +2694,67 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             "Slack Webhook URL",
             Severity::High,
         ),
+        (
+            r"xapp-\d-[A-Z0-9]{9,}-\d{10,}-[a-f0-9]{64}",
+            "Slack app token",
+            Severity::High,
+        ),
+        // ── Other keys with a form of their own ──
+        (
+            r"GOCSPX-[A-Za-z0-9_-]{28}",
+            "Google OAuth client secret",
+            Severity::High,
+        ),
+        (
+            r"\bwhsec_[A-Za-z0-9+/]{32,}",
+            "Stripe webhook secret",
+            Severity::High,
+        ),
+        (
+            r"\bsk-(?:admin-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20})T3BlbkFJ[A-Za-z0-9_-]{20,}",
+            "OpenAI API Key",
+            Severity::Critical,
+        ),
+        (
+            r"\bsk\.eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{22}",
+            "Mapbox secret token",
+            Severity::High,
+        ),
+        (
+            r"sntry(?:u_[a-f0-9]{64}|s_eyJ[A-Za-z0-9+/=_-]{60,})",
+            "Sentry auth token",
+            Severity::High,
+        ),
+        (
+            r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}",
+            "Postman API Key",
+            Severity::High,
+        ),
+        (
+            r"pat[A-Za-z0-9]{14}\.[a-f0-9]{64}",
+            "Airtable token",
+            Severity::High,
+        ),
+        (
+            r"xkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16}",
+            "Brevo API Key",
+            Severity::High,
+        ),
+        (
+            r"[0-9a-f]{32}-us[0-9]{1,2}",
+            "Mailchimp API Key",
+            Severity::High,
+        ),
+        (
+            r"[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_-]{60,}",
+            "Terraform Cloud token",
+            Severity::High,
+        ),
+        (
+            r"cloudinary://[0-9]{15}:[A-Za-z0-9_-]{27}@[a-z0-9_-]+",
+            "Cloudinary URL",
+            Severity::High,
+        ),
         // ── Generic secrets ──
         (
             r#"(?i)\b(?:api[_-]?key|apikey|api[_-]?secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_\-]{20,})"#,
@@ -2427,7 +2764,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         // Only with key material after the header, as the map reads it: a PEM
         // parser in a script carries the bare header as a constant.
         (
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----(?:\\[rn]|\s)*[A-Za-z0-9+/]{40}",
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----(?:\\[rn]|\s)*([A-Za-z0-9+/]{40})",
             "Private Key",
             Severity::High,
         ),
@@ -2539,17 +2876,22 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             "Redis connection string",
             Severity::High,
         ),
+        (
+            r#"amqps?://[^\s'"]{10,}"#,
+            "AMQP connection string",
+            Severity::High,
+        ),
         // ── Package registry tokens ──
         (r"npm_[A-Za-z0-9]{36}", "npm Access Token", Severity::High),
         (r"pypi-[A-Za-z0-9_-]{50,}", "PyPI API Token", Severity::High),
         // ── Cloud / Infrastructure ──
         (
-            r"(?i)heroku[a-z0-9_ .\-,]{0,25}[=:]\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            r"(?i)heroku[a-z0-9_ .\-,]{0,25}[=:]\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
             "Heroku API Key",
             Severity::High,
         ),
         (
-            r"(?i)(?:AccountKey|SharedAccessKey)\s*=\s*[A-Za-z0-9+/=]{40,}",
+            r"(?i)(?:AccountKey|SharedAccessKey)\s*=\s*([A-Za-z0-9+/=]{40,})",
             "Azure Storage/SAS Key",
             Severity::High,
         ),
@@ -2557,7 +2899,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         (
             r"(?i)/\.(?:env|git|svn|htpasswd|htaccess|DS_Store|aws/credentials|npmrc|dockerenv)\b",
             "Sensitive file path",
-            Severity::Medium,
+            Severity::Info,
         ),
         // ── Credit card patterns (basic) ──
         (
@@ -2572,17 +2914,101 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         ),
     ];
 
-    // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
-    // connection-string password + internal IP. Patterns whose required literal
-    // is not at depth 0 (Discord Bot Token, Visa, Mastercard, Password/API-Key/
-    // Connection-String/Internal-IP alternations) use exact fast byte/literal
-    // prechecks so clean 120KB bodies skip 66 full DFA scans in ~25 µs.
     static COMPILED: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
         PATTERNS
             .iter()
             .map(|&(pattern, _, _)| Regex::new(pattern).ok())
             .collect()
     });
+    (PATTERNS, &COMPILED)
+}
+
+/// Where a text has a secret, by its form, but for the first four letters, which
+/// tell its kind: for a report, whose reader has to know that it is there. One
+/// that only its name tells is among them where the finding with this `title` is
+/// about that kind. Whether a match can be a secret at all is not asked here.
+pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>> {
+    static JWT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"eyJ[A-Za-z0-9_-]{10,}(?:\.|%2[eE])[A-Za-z0-9_-]+(?:\.|%2[eE])[A-Za-z0-9_-]*")
+            .expect("valid JWT pattern")
+    });
+    static RESIDENT_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([0-9]{6})-([0-9]{7})\b").expect("valid resident number pattern")
+    });
+    let (mut found, mut whole) = (Vec::new(), Vec::new());
+    let (patterns, compiled) = secret_patterns();
+    for (&(_, label, _), pattern) in patterns.iter().zip(compiled) {
+        let by_name =
+            label == "Password" || is_generic_secret_label(label) || is_card_number_label(label);
+        if label == "Sensitive file path" || by_name && !title.starts_with(label) {
+            continue;
+        }
+        for captures in pattern.iter().flat_map(|it| it.captures_iter(text)) {
+            let mut groups = captures.iter().skip(1).flatten();
+            let secret = groups.next().or(captures.get(0)).expect("whole match");
+            let (start, rest) = (secret.start(), &text[secret.end()..]);
+            if label == "Private Key" {
+                let end = rest.find("-----END").unwrap_or(rest.len());
+                let key = text[start..secret.end() + end].trim_end();
+                let key = key.trim_end_matches("\\n").trim_end_matches("\\r");
+                whole.push(start..start + key.len());
+                continue;
+            }
+            let goes_on = |letter: char| letter.is_ascii_alphanumeric() || "_-+/=".contains(letter);
+            let more = rest.find(|letter| !goes_on(letter)).unwrap_or(rest.len());
+            // The beginning of a password tells no kind, and helps to guess it.
+            let to = if label == "Password" {
+                &mut whole
+            } else {
+                &mut found
+            };
+            to.push(start..secret.end() + more);
+        }
+    }
+    let passwords = CONNECTION_STRING_PASSWORD.captures_iter(text);
+    whole.extend(passwords.map(|it| it.name("value").expect("a password").range()));
+    found.extend(JWT.find_iter(text).map(|it| it.range()));
+    found.extend(leaks::aws_key(text).map(|(_, secret)| secret));
+    if title == leaks::RESIDENT_NUMBER {
+        let numbers = RESIDENT_NUMBER.captures_iter(text);
+        whole.extend(numbers.flat_map(|it| [1, 2].map(|half| it.get(half).expect("half").range())));
+    }
+    for secret in &mut found {
+        // The beginning of a short one is too much of it.
+        if secret.len() >= 16 {
+            let mut letters = text[secret.clone()].char_indices();
+            secret.start += letters.nth(4).map_or(0, |(at, _)| at);
+        }
+    }
+    found.extend(whole);
+    found
+}
+
+fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    let response = match &record.response {
+        Some(r) => r,
+        None => return,
+    };
+
+    // Skip binary bodies — regex hits on base64-encoded images/fonts are false positives
+    if is_binary_body(response) {
+        return;
+    }
+
+    let body = &response.body_preview;
+    if body.is_empty() {
+        return;
+    }
+    let script = javascript_or_css_response(record, response);
+    let essence = response_mime_essence(response);
+    let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
+
+    let (patterns, compiled) = secret_patterns();
+    // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
+    // connection-string password + internal IP. Patterns whose required literal
+    // is not at depth 0 (Discord Bot Token, Visa, Mastercard, Password/API-Key/
+    // Connection-String/Internal-IP alternations) use exact fast byte/literal
+    // prechecks so clean 120KB bodies skip 66 full DFA scans in ~25 µs.
     struct SensitivePrefilter {
         exact: (AhoCorasick, Vec<usize>),
         folded: (AhoCorasick, Vec<usize>),
@@ -2594,9 +3020,10 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         total: usize,
     }
     static SENSITIVE_PREFILTER: LazyLock<SensitivePrefilter> = LazyLock::new(|| {
-        let conn_idx = PATTERNS.len();
-        let ip_idx = PATTERNS.len() + 1;
-        let total = PATTERNS.len() + 2;
+        let (patterns, _) = secret_patterns();
+        let conn_idx = patterns.len();
+        let ip_idx = patterns.len() + 1;
+        let total = patterns.len() + 2;
         let mut exact_lits: Vec<String> = Vec::new();
         let mut exact_owners: Vec<usize> = Vec::new();
         let mut folded_lits: Vec<String> = Vec::new();
@@ -2607,7 +3034,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         let mut visa_idx = None;
         let mut mastercard_idx = None;
 
-        for (idx, &(pattern, label, _)) in PATTERNS.iter().enumerate() {
+        for (idx, &(pattern, label, _)) in patterns.iter().enumerate() {
             match label {
                 "Discord Bot Token" => {
                     discord_idx = Some(idx);
@@ -2622,7 +3049,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     continue;
                 }
                 "AWS Secret Access Key" => {
-                    for lit in ["aws_secret"] {
+                    for lit in ["aws_secret", "secretaccesskey"] {
                         folded_lits.push(lit.to_string());
                         folded_owners.push(idx);
                     }
@@ -2764,8 +3191,8 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     });
 
     let pf = &*SENSITIVE_PREFILTER;
-    let conn_idx = PATTERNS.len();
-    let ip_idx = PATTERNS.len() + 1;
+    let conn_idx = patterns.len();
+    let ip_idx = patterns.len() + 1;
     let mut candidate = vec![false; pf.total];
     if pf.exact.0.is_match(body) {
         for m in pf.exact.0.find_overlapping_iter(body) {
@@ -2840,24 +3267,33 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         }
     }
 
-    let mut target_repetitions = None;
+    let mut without_target = None;
     let mut token_grant = None;
+    let aws_key = leaks::aws_key(body);
     // A connection string's password is reported with the string it opens.
     let connections = if candidate[conn_idx] && body.as_bytes().contains(&b';') {
         connection_string_password_matches(body)
     } else {
         Vec::new()
     };
-    for (idx, &is_cand) in candidate[..PATTERNS.len()].iter().enumerate() {
+    for (idx, &is_cand) in candidate[..patterns.len()].iter().enumerate() {
         if !is_cand {
             continue;
         }
-        let &(_, label, ref severity) = &PATTERNS[idx];
+        let &(_, label, ref severity) = &patterns[idx];
         if script && is_card_number_label(label) {
             continue;
         }
-        if let Some(re) = &COMPILED[idx] {
+        if let Some(re) = &compiled[idx] {
             let listed = findings.len();
+            let of_an_account = label == "Private Key"
+                && re
+                    .find(body)
+                    .is_some_and(|m| leaks::is_a_service_account(body, m.start()));
+            let label = match of_an_account {
+                true => "Google Cloud service account key",
+                false => label,
+            };
             let title = format!("{label} detected in response");
             let detail = format!(
                 "{label} found in response body. This may expose sensitive information to clients."
@@ -2870,10 +3306,19 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 }
                 continue;
             }
+            let mut more = HashSet::new();
+            let mut granted = Vec::new();
             for captures in re.captures_iter(body) {
                 let Some(m) = captures.get(0) else {
                     continue;
                 };
+                // Reported with its ID.
+                if aws_key
+                    .as_ref()
+                    .is_some_and(|(_, secret)| m.range().contains(&secret.start))
+                {
+                    continue;
+                }
                 if is_generic_secret_label(label)
                     && !generic_secret_candidate_looks_like_secret(&captures)
                 {
@@ -2886,9 +3331,20 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     && ["access", "auth"]
                         .iter()
                         .any(|key| m.as_str().to_ascii_lowercase().starts_with(key))
-                    && *token_grant.get_or_insert_with(|| grants_a_token(body))
                 {
-                    continue;
+                    if *token_grant.get_or_insert_with(|| grants_a_token(body)) {
+                        continue;
+                    }
+                    // The one in a configuration is the service's.
+                    let before = previous_char_boundary(body, m.start().saturating_sub(40));
+                    let before = &body[before..m.start()];
+                    let of_a_config = ["config", "setting", "env"]
+                        .iter()
+                        .any(|name| contains_ascii_ci(before, name));
+                    if !script && !page && !of_a_config {
+                        granted.push(m);
+                        continue;
+                    }
                 }
                 // A page or a script hands its SDK keys to every visitor; there
                 // only a key named a secret is worth a finding.
@@ -2920,31 +3376,48 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 // A real token mixes cases and digits; a run of letters after
                 // `EAA` is a minified identifier or part of a blob.
                 if label == "Facebook Page Access Token"
-                    && !token_mixes_cases_and_digits(m.as_str())
+                    && (!token_mixes_cases_and_digits(m.as_str()) || has_a_long_run(m.as_str()))
                 {
+                    continue;
+                }
+                // As the documentation of AWS writes its samples.
+                if label == "AWS Secret Access Key" && m.as_str().contains("EXAMPLE") {
+                    continue;
+                }
+                if label.starts_with("GitHub ") && !github_checksum_holds(body, &m) {
                     continue;
                 }
                 if label == "Mailgun API Key" && !mailgun_key_match_has_context(body, &m) {
                     continue;
                 }
-                if label == "Replicate API Token" && !replicate_token_has_boundaries(body, &m) {
+                if matches!(
+                    label,
+                    "Replicate API Token" | "Airtable token" | "Mailchimp API Key"
+                ) && !token_has_boundaries(body, &m)
+                {
                     continue;
                 }
                 // A 404 that names the path it could not find repeats `/.svn`.
                 if label == "Sensitive file path"
                     && (sensitive_file_path_match_is_template(body, &m)
-                        || target_repetitions
+                        || without_target
                             .get_or_insert_with(|| {
-                                request_target_repetitions(record, &body.to_ascii_lowercase())
+                                without_request_target(record, body.to_ascii_lowercase())
                             })
-                            .iter()
-                            .any(|range| range.start <= m.start() && m.end() <= range.end))
+                            .as_bytes()[m.range()]
+                        .iter()
+                        .all(|byte| *byte == b' '))
                 {
                     continue;
                 }
                 // Skip matches embedded inside base64 strings (false positives from
                 // base64-encoded ad payloads, tracking pixels, etc. in JSON responses)
                 if is_embedded_in_base64(body, &m) {
+                    continue;
+                }
+                // A list with a key in each row is one thing to look at.
+                if is_generic_secret_label(label) && findings.len() > listed {
+                    more.insert(m.as_str());
                     continue;
                 }
                 if !list_secret(
@@ -2959,6 +3432,17 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     break;
                 }
             }
+            // One or two are the client's own, however the API names them.
+            // More are other clients'.
+            let distinct: HashSet<&str> = granted.iter().map(|m| m.as_str()).collect();
+            if distinct.len() > 2 {
+                if findings.len() == listed {
+                    let first = granted[0].range();
+                    list_secret(record, findings, listed, severity, &title, &detail, first);
+                }
+                more.extend(distinct);
+            }
+            count_the_others(&mut findings[listed..], more, "");
         }
     }
 
@@ -2979,6 +3463,52 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     if candidate[ip_idx] {
         check_internal_ip_disclosure(record, body, findings);
     }
+    if let Some((id, _)) = aws_key {
+        findings.push(leaks::aws_key_finding(record, body, id));
+    }
+    if !script {
+        findings.extend(leaks::resident_numbers(record, response));
+    }
+}
+
+/// Says in the finding that stands for them how many more values there are, with
+/// the word of `at_least` before the number.
+fn count_the_others(listed: &mut [ScannerFinding], mut values: HashSet<&str>, word: &str) {
+    let Some(finding) = listed.first_mut() else {
+        return;
+    };
+    values.retain(|value| truncate_evidence(value, 80) != finding.evidence);
+    if !values.is_empty() {
+        finding.detail += &format!(" The answer has {word}{} more.", values.len());
+    }
+}
+
+/// The last six characters of a token of GitHub's are the checksum of the
+/// thirty before them. A longer one is of another form.
+fn github_checksum_holds(body: &str, m: &regex::Match<'_>) -> bool {
+    let Some(token) = m.as_str().get(4..).filter(|token| token.len() == 36) else {
+        return true;
+    };
+    let goes_on = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    body.as_bytes().get(m.end()).is_some_and(goes_on)
+        || token[30..] == github_checksum(&token[..30])
+}
+
+/// CRC-32 in six digits of base 62.
+fn github_checksum(text: &str) -> String {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut crc = flate2::Crc::new();
+    crc.update(text.as_bytes());
+    let digit = |place: u32| DIGITS[(crc.sum() / 62u32.pow(place) % 62) as usize] as char;
+    (0..6).rev().map(digit).collect()
+}
+
+/// Ten times the same character: zero bytes in Base64, or a stand-in.
+fn has_a_long_run(token: &str) -> bool {
+    token
+        .as_bytes()
+        .chunk_by(|a, b| a == b)
+        .any(|run| run.len() >= 10)
 }
 
 const CONNECTION_STRING_PASSWORD_PATTERN: &str = r#"(?i)\b(?:data source|server|address|addr|network address|host)\s*=\s*[^;"'<>\r\n]{1,200};(?:[^"'<>\r\n;]{1,120};){0,12}\s*(?P<key>password|pwd)\s*=\s*(?P<value>[^;"'<>\s]{3,})"#;
@@ -3022,7 +3552,7 @@ fn connection_string_password_matches(body: &str) -> Vec<std::ops::Range<usize>>
 // Inspect adjacent bytes without consuming delimiters or slicing UTF-8. Unicode
 // prose remains a delimiter; ASCII hyphens conservatively count as continuation,
 // even when a genuine token happens to touch hyphen punctuation.
-fn replicate_token_has_boundaries(body: &str, m: &regex::Match<'_>) -> bool {
+fn token_has_boundaries(body: &str, m: &regex::Match<'_>) -> bool {
     let bytes = body.as_bytes();
     let adjacent = [
         m.start().checked_sub(1).and_then(|index| bytes.get(index)),
@@ -3041,25 +3571,67 @@ fn check_internal_ip_disclosure(
     body: &str,
     findings: &mut Vec<ScannerFinding>,
 ) {
-    static INTERNAL_IP: LazyLock<Regex> =
+    static INTERNAL_ADDRESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(INTERNAL_IP_PATTERN).unwrap());
+    // A server that is itself inside names its neighbours.
+    if INTERNAL_ADDRESS.is_match(&record.host) {
+        return;
+    }
     let listed = findings.len();
-    for m in INTERNAL_IP.find_iter(body) {
-        if is_embedded_in_base64(body, &m) || !internal_ip_match_has_network_context(body, &m) {
+    let (mut seen, mut left) = (HashSet::new(), MOST_SEARCHED);
+    let mut more = HashSet::new();
+    for m in INTERNAL_ADDRESS.find_iter(body) {
+        if is_embedded_in_base64(body, &m)
+            || !internal_ip_match_has_network_context(body, &m)
+            || !seen.insert(m.as_str())
+            || request_names(record, m.as_str(), &mut left)
+        {
             continue;
         }
-        if !list_secret(
+        if findings.len() > listed {
+            more.insert(m.as_str());
+            continue;
+        }
+        list_secret(
             record,
             findings,
             listed,
-            &Severity::Low,
-            "Internal IP address detected in response",
-            "Internal IP address found in response body. This may expose sensitive information to clients.",
+            &Severity::Info,
+            INTERNAL_IP,
+            "The answer names an address of the internal network.",
             m.range(),
-        ) {
-            break;
-        }
+        );
     }
+    count_the_others(&mut findings[listed..], more, at_least(left));
+}
+
+/// What stands before a number of values when nothing was `left` to look the
+/// rest of them up.
+fn at_least(left: usize) -> &'static str {
+    if left == 0 {
+        "at least "
+    } else {
+        ""
+    }
+}
+
+/// How much of a request one rule searches for the values of the answer, all of
+/// them together: 25 values in a request of 10 MB, 26,000 in one of 10 KB.
+const MOST_SEARCHED: usize = 1 << 28;
+
+/// Whether the client sent this itself, in the address, a header or the body.
+/// True too when nothing is `left` to look for it: a value that nobody looked
+/// up is no finding.
+fn request_names(record: &TransactionRecord, value: &str, left: &mut usize) -> bool {
+    let request = &record.request;
+    let headers = request.headers.iter().map(|header| &header.value);
+    let mut sent = [&record.path, &request.body_preview]
+        .into_iter()
+        .chain(headers);
+    sent.any(|text| {
+        *left = left.saturating_sub(text.len() + 1);
+        *left == 0 || text.contains(value)
+    })
 }
 
 fn internal_ip_match_has_network_context(body: &str, m: &regex::Match<'_>) -> bool {
@@ -3339,8 +3911,9 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     let lower = value.to_ascii_lowercase();
     let wrapped = |open: &str, close: &str| value.starts_with(open) && value.ends_with(close);
     if value.contains(char::is_whitespace)
-        || value.chars().any(|ch| ch.is_alphabetic() && !ch.is_ascii())
-        || spells_letters_of_another_script(value)
+        || has_letters_of_another_script(value)
+        // An escaped line break: the label ended its line.
+        || [r"\n", r"\r", r"\t"].iter().any(|escape| value.starts_with(escape))
         || wrapped("%", "%")
         || wrapped("{{", "}}")
         || wrapped("${", "}")
@@ -3441,6 +4014,31 @@ pub(crate) fn spells_letters_of_another_script(value: &str) -> bool {
                 .and_then(char::from_u32)
                 .is_some_and(|letter| !letter.is_ascii() && letter.is_alphabetic())
     })
+}
+
+/// Whether a value has letters of another script, as they are or as a page, a
+/// script or an address writes them: `&#48708;`, `\xEB\xB9\x84`, `%EB%B9%84`. A
+/// page in an unknown charset has U+FFFD where they were.
+fn has_letters_of_another_script(value: &str) -> bool {
+    let foreign = |text: &str| {
+        let of_a_script = |ch: char| !ch.is_ascii() && (ch.is_alphabetic() || ch == '\u{fffd}');
+        text.contains(of_a_script)
+    };
+    let entity = |part: &str| {
+        let digits = part.split_once(';')?.0;
+        let code = match digits.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => digits.parse().ok()?,
+        };
+        char::from_u32(code).map(|ch| ch.to_string())
+    };
+    foreign(value)
+        || spells_letters_of_another_script(value)
+        || (value.contains(['%', '\\']) && foreign(&percent_decode(&value.replace("\\x", "%"))))
+        || value
+            .split("&#")
+            .skip(1)
+            .any(|part| entity(part).is_some_and(|ch| foreign(&ch)))
 }
 
 /// Whether a body is an answer that grants a token, by a field OAuth 2 puts
@@ -3588,7 +4186,18 @@ fn secret_candidate_is_placeholder(value: &str) -> bool {
         "your_",
         "_here",
     ];
-    placeholder_exact.contains(&collapsed.as_str())
+    // `web_client_secret`: the name of a setting, not its value.
+    let names_a_key = [
+        "api_key",
+        "access_token",
+        "auth_token",
+        "client_secret",
+        "secret_key",
+    ]
+    .iter()
+    .any(|name| collapsed.ends_with(name));
+    names_a_key
+        || placeholder_exact.contains(&collapsed.as_str())
         || placeholder_fragments
             .iter()
             .any(|fragment| collapsed.contains(fragment))
@@ -3622,6 +4231,7 @@ fn is_database_connection_label(label: &str) -> bool {
             | "PostgreSQL connection string"
             | "MySQL connection string"
             | "Redis connection string"
+            | "AMQP connection string"
     )
 }
 
@@ -3733,6 +4343,15 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     if cors_single_header_value(response, "access-control-allow-credentials") != Some("true") {
         return;
     }
+    // The other site gets to read what the cookies fetched. A tracker that a
+    // page loads answers every site like this, with nothing of the user's.
+    let signed_in =
+        request_has_auth_cookie(record) || record.request.header_value("authorization").is_some();
+    if !(signed_in || record.request.header_value("cookie").is_some())
+        || !served_a_page_or_data(record, response)
+    {
+        return;
+    }
 
     if origin == "null" {
         findings.push(make_finding(
@@ -3751,7 +4370,11 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
             // the usual setup and is left out above.
             findings.push(make_finding(
                 record,
-                Severity::Low,
+                if signed_in {
+                    Severity::Low
+                } else {
+                    Severity::Info
+                },
                 "cors",
                 "CORS: another site allowed with credentials",
                 format!("{origin} may read this answer with credentials, if the browser agrees. Not tested from another site, and it may be allowed on purpose."),
@@ -3920,9 +4543,14 @@ fn header_discloses_stack_version(header_name: &str, value: &str) -> bool {
         window[0].is_ascii_digit() && window[1] == b'.' && window[2].is_ascii_digit()
     });
     dotted
+        // Windows' own HTTP listener has said 2.0 since 2003.
+        && !value.contains("Microsoft-HTTPAPI/")
         && !crate::service_map_servers::detect_header(header_name, value)
             .iter()
-            .any(|detection| [EDGE, GATEWAY, PLATFORM].contains(&detection.category))
+            .any(|detection| {
+                [EDGE, GATEWAY, PLATFORM].contains(&detection.category)
+                    || detection.product_id == "google_web_server"
+            })
 }
 
 // ── Rule 7: Error Messages ──
@@ -3939,8 +4567,12 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     // Only check 4xx/5xx responses
     let status = record.status.unwrap_or(0);
+    let shown = failures::finding(record, response);
     if status < 400 {
-        check_success_error_signatures(record, response, findings);
+        match shown {
+            Some(shown) => findings.push(shown),
+            None => check_success_error_signatures(record, response, findings),
+        }
         return;
     }
 
@@ -3949,6 +4581,21 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         return;
     }
 
+    // A health check that is down names what is down, and is a finding as that.
+    if ACTUATOR_ENDPOINTS
+        .iter()
+        .any(|(_, _, begins, _)| begins.is_match(body))
+    {
+        return;
+    }
+    // The errors below are of more databases, and say which.
+    let shown = match shown {
+        Some(shown) if shown.title != failures::DATABASE => {
+            findings.push(shown);
+            return;
+        }
+        shown => shown,
+    };
     // An error page that names the URL it could not serve repeats the words in
     // it: `/error_mysql` is the client's word, not the server's.
     let body_lower = without_request_target(record, body.to_ascii_lowercase());
@@ -4014,7 +4661,7 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         (
             "internal server error",
             "Internal server error detail",
-            Severity::Low,
+            Severity::Info,
         ),
         // ── Language-specific stack traces ──
         (
@@ -4145,9 +4792,10 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 finding.location = Some(location_for_line(record, "response", line));
             }
             findings.push(finding);
-            break; // One finding per response is enough
+            return; // One finding per response is enough
         }
     }
+    findings.extend(shown);
 }
 
 /// PHP printing a warning or an error into a page, in its own markup, with
@@ -4370,7 +5018,9 @@ fn error_pattern_is_too_generic(pattern: &str, body_lower: &str) -> bool {
                 || !database_error_pattern_has_context(pattern, body_lower)
         }
         "runtime error" | "fatal error" | "node_modules/" | "debug mode" | "django.core"
-        | "laravel" | "spring boot" => !framework_error_pattern_has_context(pattern, body_lower),
+        | "laravel" | "spring boot" | "parse error:" => {
+            !framework_error_pattern_has_context(pattern, body_lower)
+        }
         _ => false,
     }
 }
@@ -4420,8 +5070,6 @@ fn internal_server_error_has_details(body_lower: &str) -> bool {
         ".py:",
         ".rb:",
         ".java:",
-        "line ",
-        "file ",
     ]
     .iter()
     .any(|marker| body_lower.contains(marker))
@@ -4518,6 +5166,8 @@ fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool 
         ]
         .iter()
         .any(|marker| context.contains(marker)),
+        // `JSON parse error:` is a client's bad request.
+        "parse error:" => context.contains(".php"),
         "spring boot" => [
             "whitelabel error page",
             "exception",
@@ -4586,11 +5236,16 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
 
     // All enforced policies apply independently. A permissive policy cannot
     // override a restrictive one, and report-only headers impose no limit.
+    // They govern the scripts of a document: on an image or an API's answer a
+    // policy does nothing.
+    let document = is_a_document(record, response);
     let policies: Vec<_> = response
         .headers
         .iter()
         .enumerate()
-        .filter(|(_, header)| header.name.eq_ignore_ascii_case("content-security-policy"))
+        .filter(|(_, header)| {
+            document && header.name.eq_ignore_ascii_case("content-security-policy")
+        })
         .flat_map(|(index, header)| {
             header
                 .value
@@ -4604,7 +5259,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
     {
         let mut finding = make_finding(
             record,
-            Severity::Medium,
+            Severity::Info,
             "misconfig",
             "CSP allows unsafe-inline",
             "Content-Security-Policy contains 'unsafe-inline', which undermines XSS protection by allowing inline scripts.",
@@ -4616,7 +5271,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
     if let Some((evidence, location)) = csp_finding_evidence(&policies, CspScriptContext::Eval) {
         let mut finding = make_finding(
             record,
-            Severity::Medium,
+            Severity::Info,
             "misconfig",
             "CSP allows unsafe-eval",
             "Content-Security-Policy contains 'unsafe-eval', which allows eval() and similar dynamic code execution.",
@@ -4635,7 +5290,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
             "script" | "static"
         )
         && served_a_page_or_data(record, response);
-    if has_auth && !has_header("cache-control") {
+    if has_auth && !has_header("cache-control") && a_cache_would_guess(record, response) {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -4677,6 +5332,21 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
             ));
         }
     }
+}
+
+/// Whether a cache would keep an answer without Cache-Control. It needs to know
+/// for how long: Expires says it, and from Last-Modified it guesses.
+fn a_cache_would_guess(record: &TransactionRecord, response: &MessageRecord) -> bool {
+    let no_cache = response
+        .header_value("pragma")
+        .is_some_and(|value| contains_ascii_ci(value, "no-cache"));
+    !no_cache
+        && match response.header_value("expires") {
+            Some(until) => {
+                parse_cookie_expires(until).is_some_and(|until| until > record.started_at)
+            }
+            None => response.header_value("last-modified").is_some(),
+        }
 }
 
 /// Whether the answer is a page or data that was served: what a cache could
@@ -4990,7 +5660,11 @@ fn is_directory_listing(body: &str) -> bool {
         || WHOLE.is_match(body)
 }
 
-fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_info_disclosure(
+    record: &TransactionRecord,
+    json: &AnswerAsJson,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -5056,7 +5730,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         if let Some(m) = SOURCE_MAP.find(body) {
             findings.push(make_finding(
                 record,
-                Severity::Low,
+                Severity::Info,
                 "info",
                 "JavaScript source map reference",
                 "The answer names a source map, which can hold the original source code.",
@@ -5077,15 +5751,11 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     let maybe_openapi = looks_json
         && (has_unicode_escape || body.contains("\"openapi\"") || body.contains("\"swagger\""));
     let parsed_json = (maybe_graphql || maybe_email || maybe_git || maybe_openapi)
-        .then(|| serde_json::from_str::<serde_json::Value>(body).ok())
+        .then(|| answer_as_json(json, body))
         .flatten();
 
     // GraphQL Introspection enabled
-    if maybe_graphql
-        && parsed_json
-            .as_ref()
-            .is_some_and(graphql_introspection_value_detected)
-    {
+    if maybe_graphql && parsed_json.is_some_and(graphql_introspection_value_detected) {
         findings.push(make_finding(
             record,
             Severity::Medium,
@@ -5116,51 +5786,53 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     if maybe_email {
-        if let Some(email) = parsed_json
-            .as_ref()
-            .and_then(structured_email_disclosure_in_value)
-        {
+        let people = parsed_json.map(addresses_of_people).unwrap_or_default();
+        // One is most often the reader's own.
+        if let [first, _, ..] = people.as_slice() {
             findings.push(make_finding(
                 record,
                 Severity::Low,
                 "info",
                 "Email address in response",
-                "Email address found in a structured response field. This may expose user or account data.",
-                truncate_evidence(&email, 80),
+                format!(
+                    "The answer has the email addresses of {} people.",
+                    people.len()
+                ),
+                truncate_evidence(first, 80),
             ));
         }
     }
 
     // Version control metadata exposure
-    if maybe_git
-        && parsed_json
-            .as_ref()
-            .is_some_and(git_commit_metadata_value_detected)
-    {
+    if maybe_git && parsed_json.is_some_and(git_commit_metadata_value_detected) {
         findings.push(make_finding(
             record,
             Severity::Low,
             "info",
             "Git commit metadata exposed",
             "Response contains git commit metadata (sha, author). This may reveal internal development details.",
-            "",
+            parsed_json
+                .and_then(|json| {
+                    let sha = json.get("sha").or_else(|| json.pointer("/0/sha"))?;
+                    sha.as_str()
+                })
+                .unwrap_or_default(),
         ));
     }
 
     // Swagger/OpenAPI exposure
-    if maybe_openapi
-        && parsed_json
-            .as_ref()
-            .is_some_and(openapi_spec_value_detected)
-        || openapi_yaml_detected(body)
-    {
+    let described = match parsed_json.filter(|_| maybe_openapi) {
+        Some(json) => api_described(json),
+        None => api_described_in_yaml(body),
+    };
+    if let Some((name, path)) = described {
         findings.push(make_finding(
             record,
             Severity::Low,
             "info",
-            "Swagger/OpenAPI spec exposed",
-            "The server gives out its API description.",
-            "",
+            API_DESCRIPTION,
+            format!("The server gives out the description of its API “{name}”, with paths such as {path}."),
+            truncate_evidence(if name.is_empty() { &path } else { &name }, 80),
         ));
     }
 
@@ -5172,7 +5844,16 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             "info",
             "WSDL service definition exposed",
             "WSDL document found in response. This reveals web service endpoints and data types.",
-            "",
+            truncate_evidence(
+                body[body
+                    .find("<wsdl:definitions")
+                    .or(body.find("<definitions"))
+                    .unwrap_or(0)..]
+                    .split_inclusive('>')
+                    .next()
+                    .unwrap_or_default(),
+                120,
+            ),
         ));
     }
 }
@@ -5235,31 +5916,44 @@ fn json_value_looks_like_git_commit(value: &serde_json::Value) -> bool {
         && (object.get("author").is_some() || value.pointer("/commit/author").is_some())
 }
 
-/// A specification in YAML begins with its version, after comments at most; a
-/// manual that quotes one does not.
-fn openapi_yaml_detected(body: &str) -> bool {
+/// The name of the API that a specification in YAML describes, and its first
+/// path. One begins with its version, after comments at most; a manual that
+/// quotes one does not.
+fn api_described_in_yaml(body: &str) -> Option<(String, String)> {
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"\A(?:\s*(?:#|---)[^\n]*\n)*\s*(?:openapi|swagger)\s*:\s*["']?[23]\."#)
             .expect("valid specification pattern")
     });
-    VERSION.is_match(body) && body.contains("\ninfo:") && body.contains("\npaths:")
+    static TITLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\n[ \t]+title:[ \t]*["']?([^\n"']+)"#).unwrap());
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\A[^\n]*(?:\n[ \t]*(?:#[^\n]*)?)*\n[ \t]+["']?(/[^\n:"']*)"#).unwrap()
+    });
+    if !VERSION.is_match(body) {
+        return None;
+    }
+    let info = &body[body.find("\ninfo:")?..];
+    let paths = &body[body.find("\npaths:")? + 1..];
+    let path = PATH.captures(paths)?[1].to_string();
+    let title = TITLE.captures(info);
+    Some((
+        title.map_or(String::new(), |it| it[1].trim().to_string()),
+        path,
+    ))
 }
 
-fn openapi_spec_value_detected(value: &serde_json::Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    let has_version = object
-        .get("openapi")
-        .and_then(|value| value.as_str())
-        .is_some()
-        || object
-            .get("swagger")
-            .and_then(|value| value.as_str())
-            .is_some();
-    has_version
-        && object.get("paths").is_some_and(|value| value.is_object())
-        && object.get("info").is_some_and(|value| value.is_object())
+/// The same of one in JSON. One without a path describes nothing.
+fn api_described(json: &serde_json::Value) -> Option<(String, String)> {
+    let version = json.get("openapi").or_else(|| json.get("swagger"))?;
+    let (info, paths) = (json.get("info")?, json.get("paths")?.as_object()?);
+    if !version.is_string() || !info.is_object() {
+        return None;
+    }
+    let title = info.get("title").and_then(|title| title.as_str());
+    Some((
+        title.unwrap_or_default().trim().to_string(),
+        paths.keys().next()?.clone(),
+    ))
 }
 
 fn wsdl_definition_response_detected(body: &str) -> bool {
@@ -5268,47 +5962,38 @@ fn wsdl_definition_response_detected(body: &str) -> bool {
         && contains_ascii_ci(body, "wsdl")
 }
 
-fn structured_email_disclosure_in_value(json: &serde_json::Value) -> Option<String> {
+/// The addresses in the fields for one, each once, without those of a role.
+fn addresses_of_people(json: &serde_json::Value) -> Vec<String> {
     static EMAIL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap());
-    find_structured_email(json, None, &EMAIL)
-}
-
-fn find_structured_email(
-    value: &serde_json::Value,
-    parent_key: Option<&str>,
-    email_re: &Regex,
-) -> Option<String> {
-    match value {
-        serde_json::Value::String(text) => {
-            if !text.as_bytes().contains(&b'@')
-                || !parent_key.is_some_and(json_key_has_email_context)
-            {
-                return None;
-            }
-            email_re.find(text).and_then(|m| {
-                let email = m.as_str();
-                (!should_ignore_structured_email(email)).then(|| email.to_string())
-            })
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                if let Some(email) = find_structured_email(item, parent_key, email_re) {
-                    return Some(email);
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = vec![(None, json)];
+    while let Some((key, value)) = rest.pop() {
+        match value {
+            serde_json::Value::String(text) if text.contains('@') => {
+                let email = EMAIL.find(text).map(|m| m.as_str());
+                let email = email.filter(|email| {
+                    key.is_some_and(json_key_has_email_context)
+                        && !should_ignore_structured_email(email)
+                });
+                if let Some(email) = email {
+                    if seen.insert(email.to_ascii_lowercase()) {
+                        found.push(email.to_string());
+                    }
                 }
             }
-            None
-        }
-        serde_json::Value::Object(object) => {
-            for (key, child) in object {
-                if let Some(email) = find_structured_email(child, Some(key.as_str()), email_re) {
-                    return Some(email);
-                }
+            serde_json::Value::Array(items) => {
+                rest.extend(items.iter().rev().map(|item| (key, item)));
             }
-            None
+            serde_json::Value::Object(object) => {
+                let fields = object.iter().rev();
+                rest.extend(fields.map(|(key, child)| (Some(key.as_str()), child)));
+            }
+            _ => {}
         }
-        _ => None,
     }
+    found
 }
 
 fn json_key_has_email_context(key: &str) -> bool {
@@ -5388,7 +6073,7 @@ fn push_source_map_header_finding(
     {
         findings.push(make_finding(
             record,
-            Severity::Low,
+            Severity::Info,
             "info",
             "Source map header present",
             "SourceMap HTTP header found. Source maps can expose original source code.",
@@ -5709,10 +6394,12 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
     // and body are looked at as sent and as a server decodes them.
     let mut ignored_spans: Option<Vec<std::ops::Range<usize>>> = None;
     let mut sent: Option<String> = None;
+    let mut left = MOST_SEARCHED;
     let mut is_the_servers = |start: usize, code: &str| {
         let spans =
             ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
-        if spans.iter().any(|span| span.contains(&start)) {
+        let next = spans.partition_point(|span| span.end <= start);
+        if spans.get(next).is_some_and(|span| span.start <= start) {
             return false;
         }
         let sent = sent.get_or_insert_with(|| {
@@ -5726,7 +6413,8 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
             sent.push_str(&decoded);
             sent
         });
-        !sent.contains(code)
+        left = left.saturating_sub(sent.len());
+        left > 0 && !sent.contains(code)
     };
     // Every SOURCE_CODE pattern starts with one of the prefilter's literals
     // and every SERVER_SIDE_INCLUDE with `<!--`: a body without them skips
@@ -6189,7 +6877,7 @@ fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>
     let Some(response) = &record.response else {
         return;
     };
-    if record.status != Some(200) {
+    if !matches!(record.status, Some(200 | 503)) {
         return;
     }
     let body = &response.body_preview;
@@ -6219,6 +6907,10 @@ fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>
     let Some((name, severity, shown, shows)) = found else {
         return;
     };
+    // A health check that is down answers 503, and nothing else does.
+    if record.status == Some(503) && *name != "health" {
+        return;
+    }
     let title = format!("Spring Boot Actuator {name} exposed").replace("  ", " ");
     if findings.iter().any(|finding| finding.title == title) {
         return;
@@ -6287,6 +6979,8 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
         return;
     }
     let bytes = body.as_bytes();
+    // The form that is open, and up to where it was looked for.
+    let (mut open, mut from) = (None, 0);
     for input in PASSWORD_INPUT.find_iter(body) {
         if record.scheme == "http" {
             findings.push(make_finding(
@@ -6299,12 +6993,15 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
             ));
             return;
         }
-        let Some(form) = last_open_tag_before(bytes, input.start(), b"form") else {
+        open = last_open_tag_before(bytes, from, input.start(), b"form").or(open);
+        let since = open.map_or(from, |form| form.max(from));
+        if has_close_tag_between(bytes, since, input.start(), b"form") {
+            open = None;
+        }
+        from = input.start();
+        let Some(form) = open else {
             continue;
         };
-        if has_close_tag_between(bytes, form, input.start(), b"form") {
-            continue;
-        }
         if let Some(action) = FORM_ACTION_HTTP.find(&body[form..input.start()]) {
             findings.push(make_finding(
                 record,
@@ -6319,10 +7016,10 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
     }
 }
 
-fn last_open_tag_before(bytes: &[u8], limit: usize, tag: &[u8]) -> Option<usize> {
+fn last_open_tag_before(bytes: &[u8], from: usize, limit: usize, tag: &[u8]) -> Option<usize> {
     let mut pos = limit;
-    while pos > 0 {
-        let lt = bytes[..pos].iter().rposition(|&b| b == b'<')?;
+    while pos > from {
+        let lt = from + bytes[from..pos].iter().rposition(|&b| b == b'<')?;
         if matches_tag_at(bytes, lt + 1, tag) {
             return Some(lt);
         }
@@ -6433,6 +7130,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                 // Check if Location contains user-controlled input (common open redirect patterns)
                 if let Some((_, raw_query)) = record.path.split_once('?') {
                     let query = raw_query.split('#').next().unwrap_or(raw_query);
+                    // Without `_` and `-`, so that `returnUrl` is `return_url`.
                     let redirect_params = [
                         "redirect",
                         "url",
@@ -6440,17 +7138,29 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                         "return",
                         "goto",
                         "redir",
-                        "redirect_uri",
-                        "return_url",
+                        "redirecturi",
+                        "redirecturl",
+                        "redirectto",
+                        "returnurl",
+                        "returnuri",
+                        "returnto",
+                        "relaystate",
+                        "callback",
+                        "callbackurl",
                         "continue",
+                        "continueurl",
                         "dest",
                         "destination",
+                        "target",
+                        "forward",
+                        "to",
                     ];
                     let matched_param = query.split('&').find_map(|pair| {
                         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
                         let key = key.replace('+', " ");
                         let decoded_key = percent_decode(&key).to_ascii_lowercase();
-                        if !redirect_params.contains(&decoded_key.as_str()) {
+                        if !redirect_params.contains(&decoded_key.replace(['_', '-'], "").as_str())
+                        {
                             return None;
                         }
                         let value = value.replace('+', " ");
@@ -6464,8 +7174,10 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                         .then_some(decoded_key)
                     });
                     if let Some(param) = matched_param {
-                        // Check if Location points to an external origin.
-                        if is_external_redirect_location(loc, &record.scheme, &record.host) {
+                        // To another host of the site is how a sign-in goes back.
+                        if is_external_redirect_location(loc, &record.scheme, &record.host)
+                            && !redirect_stays_on_the_site(loc, record)
+                        {
                             findings.push(make_finding(
                                 record,
                                 Severity::Medium,
@@ -6529,6 +7241,12 @@ fn header_list_members(value: &str) -> Vec<&str> {
     }
     members.push(value[start..].trim());
     members
+}
+
+/// Over HTTPS at least where the request came so: a downgrade can be read.
+fn redirect_stays_on_the_site(location: &str, record: &TransactionRecord) -> bool {
+    origin_is_same_site(location, &record.scheme, &record.host)
+        || origin_is_same_site(location, "https", &record.host)
 }
 
 fn is_external_redirect_location(location: &str, request_scheme: &str, request_host: &str) -> bool {
@@ -6985,6 +7703,15 @@ mod tests {
         )
     }
 
+    /// Made of `part`, with the checksum that a real one has.
+    fn github_token(part: &str) -> String {
+        let text: String = part.chars().cycle().take(30).collect();
+        format!("ghp_{text}{}", github_checksum(&text))
+    }
+
+    // What a browser or a proxy guesses from how long it may keep an answer.
+    const MODIFIED: (&str, &str) = ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT");
+
     fn finding(title: &str) -> ScannerFinding {
         ScannerFinding {
             id: Uuid::new_v4(),
@@ -7002,6 +7729,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         }
     }
 
@@ -7781,7 +8509,7 @@ mod tests {
 
     #[test]
     fn replicate_token_boundary_does_not_suppress_other_provider_findings() {
-        let github = format!("ghp_{}", "Ab1Cd2".repeat(6));
+        let github = github_token("Ab1Cd2");
         let body = format!(
             "<script>window.challenge={{mdrd:'ABCDE{}WXYZ'}};const credential=\"{github}\";</script>",
             SYNTHETIC_REPLICATE_TOKEN
@@ -8081,17 +8809,6 @@ mod tests {
         let listed = secrets(&many, npm);
         assert_eq!(listed.len(), 20);
         assert_eq!(listed[19], (key(19), Some(23)));
-        // The second address is also the beginning of the first.
-        assert_eq!(
-            secrets(
-                "host: 10.0.0.12\nhost: 10.0.0.1\nhost: 10.0.0.12",
-                "Internal IP address detected in response"
-            ),
-            [
-                ("10.0.0.12".to_string(), Some(4)),
-                ("10.0.0.1".to_string(), Some(5))
-            ]
-        );
         assert_eq!(
             secrets(
                 "db.password=Xk29pLm7Qw\nx=1\nsmtp.password=\"Rt5\\\"8vBn2Zq\"\nftp.password=Xk29pLm7Qw",
@@ -8345,6 +9062,44 @@ mod tests {
                 .any(|finding| finding.title == "Possible open redirect"),
             "substring matches like curl should not be treated as url parameters"
         );
+    }
+
+    #[test]
+    fn open_redirect_detection_knows_the_usual_names_however_they_are_written() {
+        for (name, expected) in [
+            ("returnUrl", true),
+            ("return-url", true),
+            ("redirect_url", true),
+            ("redirectUrl", true),
+            ("redirect_to", true),
+            ("return_to", true),
+            ("RelayState", true),
+            ("callback", true),
+            ("callbackUrl", true),
+            ("continue_url", true),
+            ("target", true),
+            ("to", true),
+            ("curl", false),
+            ("photo", false),
+            ("my_url", false),
+            ("callback_id", false),
+        ] {
+            let mut record = make_record(
+                vec![],
+                vec![("location", "https://evil.example/landing")],
+                "",
+                302,
+            );
+            record.path = format!("/login?{name}=https://evil.example/landing");
+            let found = findings_for_rule(&record, "auth");
+            let titles: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            let expected = if expected {
+                vec!["Possible open redirect"]
+            } else {
+                vec![]
+            };
+            assert_eq!(titles, expected, "{name}");
+        }
     }
 
     #[test]
@@ -9229,7 +9984,7 @@ mod tests {
             ),
         ] {
             for public in [false, true] {
-                let mut response_headers = vec![("Content-Type", "text/html")];
+                let mut response_headers = vec![("Content-Type", "text/html"), MODIFIED];
                 response_headers.extend(session_headers.clone());
                 if public {
                     response_headers.push(("Cache-Control", "public, max-age=60"));
@@ -9321,7 +10076,7 @@ mod tests {
         // A missing policy is the host's; a public one is its endpoint's.
         for (response_headers, legacy_title, scope) in [
             (
-                vec![],
+                vec![MODIFIED],
                 "Missing Cache-Control on authenticated response",
                 "",
             ),
@@ -9374,7 +10129,8 @@ mod tests {
     #[test]
     fn the_cache_rules_judge_a_page_or_data_that_was_served() {
         let titles =
-            |response_headers: Vec<(&str, &str)>, body: &str, status: u16| -> Vec<String> {
+            |mut response_headers: Vec<(&str, &str)>, body: &str, status: u16| -> Vec<String> {
+                response_headers.push(MODIFIED);
                 // As a browser's script asks: `Sec-Fetch-Dest: empty`, signed in.
                 let record = make_record(
                     vec![
@@ -9462,7 +10218,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_cache_control_is_listed_once_for_a_host() {
         let at = |path: &str, cached: bool| {
-            let mut headers = vec![("Content-Type", "application/json")];
+            let mut headers = vec![("Content-Type", "application/json"), MODIFIED];
             if cached {
                 headers.push(("Cache-Control", "public, max-age=60"));
             }
@@ -9721,7 +10477,7 @@ mod tests {
     fn cache_control_check_treats_auth_cookies_as_authenticated() {
         let record = make_record(
             vec![("cookie", "session=abc123; theme=dark")],
-            vec![("content-type", "application/json")],
+            vec![("content-type", "application/json"), MODIFIED],
             r#"{"private":true}"#,
             200,
         );
@@ -9735,7 +10491,7 @@ mod tests {
     fn cache_control_check_treats_remember_token_cookie_as_authenticated() {
         let record = make_record(
             vec![("cookie", "remember_me=Ab3dEf6hIj9kLm2nOp5q; theme=dark")],
-            vec![("content-type", "application/json")],
+            vec![("content-type", "application/json"), MODIFIED],
             r#"{"private":true}"#,
             200,
         );
@@ -9753,7 +10509,7 @@ mod tests {
         );
         let record = make_record(
             vec![("cookie", &format!("identity={token}; theme=dark"))],
-            vec![("content-type", "application/json")],
+            vec![("content-type", "application/json"), MODIFIED],
             r#"{"private":true}"#,
             200,
         );
@@ -9777,6 +10533,7 @@ mod tests {
             vec![],
             vec![
                 ("content-type", "application/json"),
+                MODIFIED,
                 ("set-cookie", &format!("identity={token}; Path=/")),
             ],
             r#"{"private":true}"#,
@@ -9883,12 +10640,12 @@ mod tests {
     #[test]
     fn cors_null_origin_with_credentials_is_reported() {
         let record = make_record(
-            vec![("origin", "null")],
+            vec![("origin", "null"), ("cookie", "session=Ab19Cd28Ef37Gh46")],
             vec![
                 ("access-control-allow-origin", "null"),
                 ("access-control-allow-credentials", "true"),
             ],
-            "",
+            r#"{"name":"Kim"}"#,
             200,
         );
         let findings = scan_transaction(&record, &ScannerConfig::default());
@@ -9900,12 +10657,12 @@ mod tests {
 
     fn credentialed_cors_finding(origin: &str) -> Option<ScannerFinding> {
         let record = make_record(
-            vec![("origin", origin)],
+            vec![("origin", origin), ("cookie", "session=Ab19Cd28Ef37Gh46")],
             vec![
                 ("access-control-allow-origin", origin),
                 ("access-control-allow-credentials", "true"),
             ],
-            "",
+            r#"{"private":true}"#,
             200,
         );
         scan_transaction(&record, &ScannerConfig::default())
@@ -11056,6 +11813,47 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.title.contains("AWS Secret Access Key")));
+
+        // As the SDK for JavaScript takes it, with no key ID in sight.
+        for (kind, body) in [
+            (
+                "application/json",
+                format!(r#"{{"secretAccessKey":"{fake_secret}"}}"#),
+            ),
+            (
+                "application/javascript",
+                format!("AWS.config.update({{accessKeyId:e.id,secretAccessKey:'{fake_secret}'}})"),
+            ),
+        ] {
+            let titles = titles_for("/aws", kind, &body);
+            assert_eq!(
+                titles,
+                ["AWS Secret Access Key detected in response"],
+                "{body}"
+            );
+        }
+        for body in [
+            "AWS.config.update({secretAccessKey:process.env.AWS_SECRET})",
+            r#"{"secretAccessKey":"********"}"#,
+        ] {
+            assert!(
+                titles_for("/aws", "application/javascript", body).is_empty(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_ends_with_the_name_of_its_key_is_no_secret() {
+        for (value, expected) in [
+            ("web_client_secret", 0),
+            ("LOGIN-CLIENT-SECRET", 0),
+            ("web_Xk29pLm7QwRt58vB", 1),
+        ] {
+            let body = format!("var options = {{ client_secret: \"{value}\" }};");
+            let found = titles_for("/a.js", "application/javascript", &body);
+            assert_eq!(found.len(), expected, "{value}: {found:?}");
+        }
     }
 
     #[test]
@@ -11960,7 +12758,7 @@ mod tests {
         let record = make_record(
             vec![],
             vec![("content-type", "application/json")],
-            r#"{"user":{"id":12,"email":"alice.smith@corp.test"}}"#,
+            r#"{"user":{"id":12,"email":"alice.smith@corp.test"},"watcher":{"email":"bob@corp.test"}}"#,
             200,
         );
         let findings = scan_transaction(&record, &ScannerConfig::default());
@@ -12395,7 +13193,7 @@ mod tests {
     #[test]
     fn password_quotes_preserve_display_truncation_and_provider_findings() {
         let raw = format!(r#"password:"Ab12\"{}""#, "🔐".repeat(30));
-        let body = format!("{raw};const token='ghp_{}';", "Ab12".repeat(9));
+        let body = format!("{raw};const token='{}';", github_token("Ab12Cd"));
         let mut record = make_record(vec![], vec![], &body, 200);
         record.response.as_mut().unwrap().content_type = Some("application/javascript".into());
         let findings = scan_transaction(&record, &ScannerConfig::default());
@@ -12497,7 +13295,7 @@ mod tests {
         let missing = |dest: &str, content_type: &str| {
             let mut record = make_record(
                 vec![("cookie", "session=abc123"), ("sec-fetch-dest", dest)],
-                vec![],
+                vec![MODIFIED],
                 "x",
                 200,
             );
@@ -12697,13 +13495,24 @@ mod tests {
     fn exposures_the_map_names_are_findings() {
         let git = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
         let found = titles_for("/.git/config", "text/plain", git);
-        assert!(found.contains(&"Git repository config exposed".to_string()));
+        assert!(found.contains(&"Git repository exposed".to_string()));
         assert!(
             !titles_for("/docs/setup", "text/html", &format!("<pre>{git}</pre>"))
                 .iter()
-                .any(|title| title == "Git repository config exposed"),
+                .any(|title| title == "Git repository exposed"),
             "a page quoting the file is not the file"
         );
+        // Each file of it is open for the same reason.
+        let open = |path: &str, body: &str| {
+            let mut record = make_record(vec![], vec![("content-type", "text/plain")], body, 200);
+            record.path = path.to_string();
+            findings_for_rule(&record, "info")
+        };
+        let both = [
+            open("/.git/config", git),
+            open("/.git/HEAD", "ref: refs/heads/main\n"),
+        ];
+        assert_eq!(distinct_findings(both.concat()).len(), 1);
 
         let record = make_record(
             vec![],
@@ -12948,12 +13757,22 @@ mod tests {
             "session=\"\"",
             "everest_session_v2=Ab19Cd28Ef37Gh46",
         ] {
-            let record = make_record(vec![("cookie", cookie)], vec![], r#"{"ok":true}"#, 200);
+            let record = make_record(
+                vec![("cookie", cookie)],
+                vec![MODIFIED],
+                r#"{"ok":true}"#,
+                200,
+            );
             assert!(
                 findings_for_rule(&record, "misconfig").is_empty(),
                 "{cookie}"
             );
-            let record = make_record(vec![], vec![("set-cookie", cookie)], r#"{"ok":true}"#, 200);
+            let record = make_record(
+                vec![],
+                vec![("set-cookie", cookie), MODIFIED],
+                r#"{"ok":true}"#,
+                200,
+            );
             assert!(
                 findings_for_rule(&record, "misconfig").is_empty(),
                 "Set-Cookie: {cookie}"
@@ -12963,7 +13782,12 @@ mod tests {
             "session=Ab19Cd28Ef37Gh46",
             "session=Ab19Cd28Ef37Gh46; everest_session_v2=Ab19Cd28Ef37Gh46",
         ] {
-            let record = make_record(vec![("cookie", cookie)], vec![], r#"{"private":true}"#, 200);
+            let record = make_record(
+                vec![("cookie", cookie)],
+                vec![MODIFIED],
+                r#"{"private":true}"#,
+                200,
+            );
             assert!(
                 findings_for_rule(&record, "misconfig")
                     .iter()
@@ -12980,6 +13804,7 @@ mod tests {
             vec![
                 ("set-cookie", "everest_session_v2=Ab19Cd28Ef37Gh46"),
                 ("set-cookie", "session=Ab19Cd28Ef37Gh46"),
+                MODIFIED,
             ],
             r#"{"private":true}"#,
             200,
@@ -13024,7 +13849,7 @@ mod tests {
             let findings = findings_for_rule(&record, "misconfig");
             assert_eq!(findings.len(), 1);
             assert_eq!(findings[0].title, "CSP allows unsafe-inline");
-            assert_eq!(findings[0].severity, Severity::Medium);
+            assert_eq!(findings[0].severity, Severity::Info);
             assert_eq!(findings[0].evidence, "script-src-attr 'unsafe-inline'");
             assert_eq!(
                 findings[0].location,
@@ -13439,7 +14264,7 @@ mod tests {
                 "cookie",
                 "everest_session_v2=Ab19Cd28Ef37Gh46; session=Ab19Cd28Ef37Gh46",
             )],
-            vec![],
+            vec![MODIFIED],
             r#"{"private":true}"#,
             200,
         );
@@ -13517,7 +14342,7 @@ mod tests {
 
     fn cors_value_fixture(origin: &str, credentials: &str) -> TransactionRecord {
         let mut record = make_record(
-            vec![("origin", origin)],
+            vec![("origin", origin), ("cookie", "session=Ab19Cd28Ef37Gh46")],
             vec![
                 ("access-control-allow-origin", origin),
                 ("access-control-allow-credentials", credentials),
@@ -13626,7 +14451,7 @@ mod tests {
         // This is a policy observation, not proof the captured request passed CORS.
         for request_origin in [None, Some("https://example.com")] {
             let mut record = cors_value_fixture("null", "true");
-            record.request.headers.clear();
+            record.request.headers.remove(0);
             if let Some(value) = request_origin {
                 record.request.headers.push(HeaderRecord {
                     name: "origin".into(),
@@ -13941,7 +14766,7 @@ mod tests {
             .iter()
             .find(|f| f.title == "JWT without expiration")
             .unwrap();
-        assert_eq!(jwt.severity, Severity::Medium);
+        assert_eq!(jwt.severity, Severity::Info);
         assert!(jwt.detail.contains("may still end it"));
         assert!(!jwt.detail.contains("never expire"));
 
@@ -14896,7 +15721,7 @@ mod tests {
         // case-folding (U+017F 'ſ', U+212A 'K'), error/stack/PHP/WSDL gates,
         // credit card prefix gates, and Discord token structural precheck.
         let discord_token = format!("M{}.{}.{}", "A".repeat(23), "abc123", "B".repeat(27));
-        let github_pat = concat!("ghp_", "0123456789abcdef0123456789abcdef0123");
+        let github_pat = &github_token("0123ab");
         let stripe_live = concat!("sk", "_live_0123456789abcdefghijklmnop");
         let jwt = concat!(
             "Bearer eyJhbGciOiJIUzI1NiJ9.",
@@ -14954,6 +15779,796 @@ mod tests {
                     findings.iter().map(|f| &f.title).collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    fn at(host: &str, path: &str, mut record: TransactionRecord) -> TransactionRecord {
+        (record.host, record.path) = (host.into(), path.into());
+        record
+    }
+
+    fn json_answer(body: &str) -> TransactionRecord {
+        make_record(
+            vec![],
+            vec![("content-type", "application/json")],
+            body,
+            200,
+        )
+    }
+
+    fn found(records: &[TransactionRecord], title: &str) -> Vec<ScannerFinding> {
+        let mut rescan = Rescan::new(ScannerConfig::default());
+        for record in records {
+            rescan.scan(record);
+        }
+        let (mut findings, _) = rescan.finish();
+        findings.retain(|finding| finding.title == title);
+        findings
+    }
+
+    // The word for a password in Korean was a high finding wherever its letters
+    // came as something other than letters.
+    #[test]
+    fn a_label_is_no_password_however_its_letters_are_written() {
+        let title = "Password detected in response";
+        let word = "비밀번호";
+        let percent: String = word.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let hex: String = word.bytes().map(|byte| format!("\\x{byte:02X}")).collect();
+        let decimal: String = word.chars().map(|it| format!("&#{};", it as u32)).collect();
+        let entity: String = word
+            .chars()
+            .map(|it| format!("&#x{:X};", it as u32))
+            .collect();
+        for label in [
+            word.to_string(),
+            percent,
+            hex,
+            decimal,
+            entity,
+            // The label of a page in EUC-KR that was read as UTF-8.
+            "\u{fffd}\u{fffd}\u{23}\u{fffd}8\u{fffd}\u{fffd}".to_string(),
+            // An escaped line break after the label, and what follows it.
+            r"\n\n999a99".to_string(),
+        ] {
+            for body in [
+                format!(r#"{{"password":"{label}"}}"#),
+                format!(r#"{{"text":"password: {label}"}}"#),
+            ] {
+                assert!(found(&[json_answer(&body)], title).is_empty(), "{body}");
+            }
+        }
+        for value in [
+            "Tr0ub4dor9Horse",
+            "100%Tr0ub4dor",
+            r"Tr0ub4dor\nx",
+            "a&#b9Horse",
+        ] {
+            let body = format!(r#"{{"password":"{value}"}}"#);
+            assert_eq!(found(&[json_answer(&body)], title).len(), 1, "{body}");
+        }
+    }
+
+    // One endpoint asked for in five spellings was five findings.
+    #[test]
+    fn an_endpoint_has_one_finding_however_its_path_is_written() {
+        let title = "Spring Boot Actuator exposed";
+        let index = |path: &str| {
+            let body = format!(
+                r#"{{"_links":{{"self":{{"href":"https://example.com{path}","templated":false}},"health":{{"href":"https://example.com{path}/health","templated":false}}}}}}"#
+            );
+            at("example.com", path, json_answer(&body))
+        };
+        let same = [
+            "/shop/manage",
+            "//shop/manage/",
+            "/shop/%6danage",
+            "/x/../shop/./manage",
+            "/shop;v=1/manage;a=b",
+        ];
+        assert_eq!(found(&same.map(index), title).len(), 1);
+        assert_eq!(
+            found(&["/shop/manage", "/pay/manage"].map(index), title).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn an_api_description_is_one_finding_with_its_addresses() {
+        let title = "Swagger/OpenAPI spec exposed";
+        let spec = |host: &str, path: &str, name: &str, route: &str| {
+            let body = format!(
+                r#"{{"openapi":"3.0.1","info":{{"title":"{name}","version":"1.2"}},"servers":[{{"url":"https://{host}"}}],"paths":{{"{route}":{{}}}}}}"#
+            );
+            at(host, path, json_answer(&body))
+        };
+        let listed = found(
+            &[
+                spec("api.example.com", "/v3/api-docs", "Shop", "/orders/{id}"),
+                spec(
+                    "api.example.com",
+                    "/v3/api-docs?group=a",
+                    "Shop",
+                    "/orders/{id}",
+                ),
+                spec(
+                    "api.example.com",
+                    "/docs/openapi.json",
+                    "Shop",
+                    "/orders/{id}",
+                ),
+                spec(
+                    "api-dev.example.com",
+                    "/v3/api-docs",
+                    "Shop",
+                    "/orders/{id}",
+                ),
+            ],
+            title,
+        );
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].evidence, "Shop");
+        assert!(
+            listed[0].detail.contains("/orders/{id}"),
+            "{}",
+            listed[0].detail
+        );
+        assert_eq!(
+            listed[0].also_at,
+            [
+                "api.example.com/docs/openapi.json",
+                "api-dev.example.com/v3/api-docs"
+            ]
+        );
+        // Another API with the same default title, another site, and one that
+        // describes nothing.
+        let others = [
+            spec(
+                "api.example.com",
+                "/v3/api-docs",
+                "OpenAPI definition",
+                "/a",
+            ),
+            spec(
+                "api.example.com",
+                "/v3/api-docs",
+                "OpenAPI definition",
+                "/b",
+            ),
+            spec(
+                "api.example.org",
+                "/v3/api-docs",
+                "OpenAPI definition",
+                "/b",
+            ),
+        ];
+        assert_eq!(found(&others, title).len(), 3);
+        let empty = r#"{"openapi":"3.0.1","info":{"title":"Shop"},"paths":{}}"#;
+        assert!(found(&[json_answer(empty)], title).is_empty());
+        let yaml = "openapi: 3.0.0\ninfo:\n  title: Shop\npaths:\n  /orders:\n    get:\n";
+        let yaml = found(
+            &[make_record(
+                vec![],
+                vec![("content-type", "text/plain")],
+                yaml,
+                200,
+            )],
+            title,
+        );
+        assert_eq!(yaml[0].evidence, "Shop");
+    }
+
+    // The same cause on another host goes to the finding that is listed, live
+    // as in a rescan, and a load of an older list folds it.
+    #[tokio::test]
+    async fn a_listed_finding_takes_the_other_hosts_of_its_site() {
+        let key = |host: &str| {
+            let body = concat!(r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN"#, r#"8sYb"}"#);
+            let title = "Secret/Token pattern detected in response";
+            let mut it = found(&[at(host, "/config", json_answer(body))], title);
+            it.pop().expect("a secret")
+        };
+        let store = ScannerStore::new(100);
+        assert!(store.push(key("www.example.com")).await);
+        assert!(store.push(key("m.example.org")).await, "another site");
+        let generation = store.clear_generation();
+        assert!(store.add_address(&key("m.example.com"), generation).await);
+        assert!(!store.add_address(&key("m.example.com"), generation).await);
+        assert!(!store.add_address(&key("www.example.com"), generation).await);
+        assert!(
+            !store
+                .add_address(&key("api.example.com"), generation + 1)
+                .await
+        );
+        let list = store.snapshot(None).await;
+        assert_eq!(list[1].also_at, ["m.example.com"]);
+        assert_eq!(store.list(None).await[1].also_at, ["m.example.com"]);
+
+        let mut hidden = key("www.example.com");
+        hidden.hidden = true;
+        let older = vec![hidden, key("m.example.com"), key("api.example.com")];
+        let store = ScannerStore::from_findings(100, older);
+        let list = store.snapshot(None).await;
+        assert_eq!(list.len(), 1);
+        assert!(list[0].hidden);
+        assert_eq!(list[0].also_at, ["m.example.com", "api.example.com"]);
+        for number in 0..40 {
+            store
+                .add_address(&key(&format!("s{number}.example.com")), 0)
+                .await;
+        }
+        assert_eq!(store.snapshot(None).await[0].also_at.len(), MAX_ADDRESSES);
+    }
+
+    #[tokio::test]
+    async fn answers_of_two_hosts_that_come_at_once_are_one_finding_with_both() {
+        let key = |host: &str| {
+            let body = concat!(r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN"#, r#"8sYb"}"#);
+            let title = "Secret/Token pattern detected in response";
+            let mut it = found(&[at(host, "/config", json_answer(body))], title);
+            it.pop().expect("a secret")
+        };
+        let data_dir = std::env::temp_dir().join(format!("sniper-two-hosts-{}", Uuid::new_v4()));
+        let state = crate::state::AppState::new(crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let session = state.session().await;
+        let generation = session.scanner.clear_generation();
+        // Neither is listed when the other is looked for.
+        let held = session.scanner.entries.write().await;
+        let one = session.list_finding(key("www.example.com"), generation);
+        let two = session.list_finding(key("m.example.com"), generation);
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        let (one, two, ()) = tokio::join!(one, two, release);
+        assert!(one.is_some() && two.is_none());
+        let listed = session.scanner.list(None).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].also_at, ["m.example.com"]);
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // One cookie of a site goes to each of its hosts, and each sign-in makes
+    // another: that a kind of token does not expire is one thing.
+    #[test]
+    fn a_token_without_expiration_is_one_hint_for_a_site() {
+        let token = |claims: &str| {
+            let part = |text: &str| URL_SAFE_NO_PAD.encode(text);
+            format!("{}.{}.c2ln", part(r#"{"alg":"HS256"}"#), part(claims))
+        };
+        let sent = |host: &str, claims: &str| {
+            let cookie = format!("sid={}", token(claims));
+            at(
+                host,
+                "/",
+                make_record(vec![("cookie", &cookie)], vec![], "", 200),
+            )
+        };
+        let title = "JWT without expiration";
+        let same = [
+            sent("a.example.com", r#"{"uid":1,"iat":1}"#),
+            sent("b.example.com", r#"{"uid":1,"iat":1}"#),
+            sent("b.example.com", r#"{"uid":1,"iat":2}"#),
+        ];
+        let listed = found(&same, title);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].severity, Severity::Info);
+        let others = [
+            sent("a.example.com", r#"{"uid":1}"#),
+            sent("a.example.com", r#"{"uid":1,"role":"x"}"#),
+            sent("a.example.org", r#"{"uid":1}"#),
+        ];
+        assert_eq!(found(&others, title).len(), 3);
+    }
+
+    // A header that is not there is a hint; a list of them is no finding.
+    #[test]
+    fn missing_headers_and_weak_policies_are_hints() {
+        let page = make_record(
+            vec![("sec-fetch-dest", "document")],
+            vec![("set-cookie", "sessionid=Zk3vQ9pLx7Rt2WmN8sYb; Path=/")],
+            "<html><body>hello</body></html>",
+            200,
+        );
+        let severity: Vec<_> = scan_transaction(&page, &ScannerConfig::default())
+            .into_iter()
+            .map(|finding| (finding.title, finding.severity))
+            .collect();
+        for (title, expected) in [
+            ("Missing Content-Security-Policy", Severity::Info),
+            ("Missing Strict-Transport-Security", Severity::Info),
+            ("Missing X-Frame-Options", Severity::Info),
+            ("Cookie 'sessionid' missing HttpOnly flag", Severity::Low),
+            ("Cookie 'sessionid' missing Secure flag", Severity::Low),
+            (
+                "Cookie 'sessionid' missing SameSite attribute",
+                Severity::Info,
+            ),
+        ] {
+            let of = severity.iter().find(|(it, _)| it == title);
+            assert_eq!(of.map(|it| &it.1), Some(&expected), "{title}");
+        }
+
+        // A policy governs the scripts of a page, not of an image or an API.
+        let policy = "script-src 'self' 'unsafe-inline' 'unsafe-eval'";
+        for (sent_for, count) in [("document", 2), ("iframe", 2), ("empty", 0), ("image", 0)] {
+            let record = make_record(
+                vec![("sec-fetch-dest", sent_for)],
+                vec![("content-security-policy", policy)],
+                "<html></html>",
+                200,
+            );
+            let weak = findings_for_rule(&record, "misconfig");
+            assert_eq!(weak.len(), count, "{sent_for}: {weak:?}");
+            assert!(weak.iter().all(|it| it.severity == Severity::Info));
+        }
+    }
+
+    // Without Cache-Control a cache keeps what tells it for how long.
+    #[test]
+    fn a_missing_cache_policy_counts_where_a_cache_would_keep_the_answer() {
+        let listed = |more: &[(&str, &str)]| {
+            let mut headers = vec![("content-type", "application/json")];
+            headers.extend(more);
+            let request = vec![("cookie", "sessionid=Zk3vQ9pLx7Rt2WmN8sYb")];
+            let record = make_record(request, headers, r#"{"name":"Kim"}"#, 200);
+            let findings = findings_for_rule(&record, "misconfig");
+            findings
+                .iter()
+                .any(|it| it.title.starts_with("Missing Cache-Control"))
+        };
+        let (old, later) = (
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2099 07:28:00 GMT",
+        );
+        assert!(listed(&[("last-modified", old)]));
+        assert!(listed(&[("expires", later)]));
+        assert!(!listed(&[]));
+        assert!(!listed(&[("etag", "\"a\"")]));
+        assert!(!listed(&[("last-modified", old), ("pragma", "no-cache")]));
+        assert!(!listed(&[("last-modified", old), ("expires", "0")]));
+        assert!(!listed(&[("last-modified", old), ("expires", old)]));
+        assert!(!listed(&[
+            ("last-modified", old),
+            ("cache-control", "no-store")
+        ]));
+    }
+
+    // Most answers with one address had the reader's own.
+    #[test]
+    fn addresses_of_several_people_are_a_finding_and_one_is_not() {
+        let title = "Email address in response";
+        let list = |path: &str, mails: &[&str]| {
+            let users: Vec<_> = mails
+                .iter()
+                .map(|it| serde_json::json!({ "email": it }))
+                .collect();
+            at(
+                "example.com",
+                path,
+                json_answer(&serde_json::json!({ "users": users }).to_string()),
+            )
+        };
+        let (kim, lee) = ("kim@shop.test", "lee@shop.test");
+        assert!(found(&[list("/me", &[kim])], title).is_empty());
+        assert!(found(&[list("/me", &[kim, "KIM@shop.test", kim])], title).is_empty());
+        assert!(found(&[list("/me", &[kim, "support@shop.test"])], title).is_empty());
+        let pages = [
+            list("/users?page=1", &[kim, lee]),
+            list("/users?page=2", &["han@shop.test", "yoon@shop.test"]),
+        ];
+        let listed = found(&pages, title);
+        assert_eq!(listed.len(), 1, "one endpoint");
+        assert_eq!(listed[0].evidence, kim);
+        assert!(listed[0].detail.contains('2'), "{}", listed[0].detail);
+    }
+
+    // Another site may read an answer only as far as it holds something: the
+    // finding was on each tracker that a page used.
+    #[test]
+    fn a_cors_policy_counts_where_a_signed_in_answer_was_read() {
+        let listed = |cookie: &str, body: &str, origin: &str| {
+            let mut request = vec![("origin", origin)];
+            if !cookie.is_empty() {
+                request.push(("cookie", cookie));
+            }
+            let record = make_record(
+                request,
+                vec![
+                    ("content-type", "application/json"),
+                    ("access-control-allow-origin", origin),
+                    ("access-control-allow-credentials", "true"),
+                ],
+                body,
+                200,
+            );
+            findings_for_rule(&record, "cors")
+                .pop()
+                .map(|it| it.severity)
+        };
+        let (session, other) = (
+            "sessionid=Zk3vQ9pLx7Rt2WmN8sYb",
+            "https://partner.example.org",
+        );
+        let body = r#"{"name":"Kim"}"#;
+        assert_eq!(listed(session, body, other), Some(Severity::Low));
+        assert_eq!(listed("lang=ko", body, other), Some(Severity::Info));
+        assert_eq!(listed("", body, other), None);
+        assert_eq!(listed(session, "", other), None);
+        assert_eq!(listed(session, body, "https://www.example.com"), None);
+        // Any page can make a frame whose origin is null.
+        assert_eq!(listed(session, body, "null"), Some(Severity::Medium));
+        assert_eq!(listed("", body, "null"), None);
+    }
+
+    #[test]
+    fn internal_addresses_of_an_answer_are_one_hint() {
+        let title = "Internal IP address detected in response";
+        let hosts = |path: &str, from: u8| {
+            let nodes: Vec<_> = (from..from + 5)
+                .map(|it| serde_json::json!({ "ip": format!("10.1.2.{it}") }))
+                .collect();
+            at(
+                "example.com",
+                path,
+                json_answer(&serde_json::json!(nodes).to_string()),
+            )
+        };
+        let listed = found(
+            &[hosts("/nodes?page=1", 1), hosts("/nodes?page=2", 6)],
+            title,
+        );
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].severity, Severity::Info);
+        assert_eq!(listed[0].evidence, "10.1.2.1");
+        assert!(listed[0].detail.contains("4 more"), "{}", listed[0].detail);
+        // What the client named, and a server that is itself inside.
+        let mut asked = json_answer(r#"{"ip":"10.1.2.3"}"#);
+        asked.path = "/lookup?ip=10.1.2.3".into();
+        assert!(found(&[asked], title).is_empty());
+        let inside = at("10.1.2.4:8080", "/", json_answer(r#"{"ip":"10.1.2.3"}"#));
+        assert!(found(&[inside], title).is_empty());
+    }
+
+    // A list of monitors with a key each was forty findings.
+    #[test]
+    fn keys_of_one_kind_in_an_answer_are_one_finding() {
+        let title = "API Key/Secret pattern detected in response";
+        let keys: Vec<_> = (0..5)
+            .map(|it| serde_json::json!({ "apiKey": format!("3f9a1c7e5b2d8f4a6c0e1b3d5f7a9c{it:02x}") }))
+            .collect();
+        let record = json_answer(&serde_json::json!(keys).to_string());
+        let listed = found(&[record], title);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].detail.contains("4 more"), "{}", listed[0].detail);
+
+        // The token in an answer to an API call is the client's own; those of
+        // several clients are not, and a secret is nobody's.
+        let title = "Secret/Token pattern detected in response";
+        let token = |it: u32| format!(r#"{{"accessToken":"Zk3vQ9pLx7Rt2WmN8sY{it}"}}"#);
+        assert!(found(&[json_answer(&token(1))], title).is_empty());
+        let several = format!("[{},{},{}]", token(1), token(2), token(3));
+        assert_eq!(found(&[json_answer(&several)], title).len(), 1);
+        let secret = concat!(r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN"#, r#"8sYb"}"#);
+        assert_eq!(found(&[json_answer(secret)], title).len(), 1);
+    }
+
+    #[test]
+    fn a_token_must_be_whole() {
+        let titles = |body: &str| -> Vec<String> {
+            let mut listed = findings_for_rule(&json_answer(body), "disclosure");
+            listed.drain(..).map(|it| it.title).collect()
+        };
+        // The last six characters are the checksum of the thirty before them.
+        let pat = concat!("ghp_", "zQWBuTSOoRi4A9spHcVY5ncnsDkxkJ0mLq17");
+        assert_eq!(
+            titles(pat),
+            ["GitHub Personal Access Token detected in response"]
+        );
+        assert!(titles(&pat.replace("mLq17", "mLq18")).is_empty());
+        // A longer one is of a form that has no such checksum.
+        assert_eq!(titles(&format!("{pat}Ab")).len(), 1);
+        // A run of zero bytes in Base64.
+        let blob = format!("EAAC{}Zk3vQ9pLx7Rt2WmN8sYb", "A".repeat(100));
+        assert!(titles(&blob).is_empty());
+    }
+
+    #[test]
+    fn an_error_page_names_only_what_failed_there() {
+        let titles = |body: &str, status: u16| -> Vec<String> {
+            let mut record = json_answer(body);
+            record.status = Some(status);
+            let findings = scan_transaction(&record, &ScannerConfig::default());
+            findings.into_iter().map(|it| it.title).collect()
+        };
+        for body in [
+            r#"{"message":"JSON parse error: Unexpected character"}"#,
+            r#"{"error":"Internal Server Error","message":"Fill in each line of the file."}"#,
+        ] {
+            assert_eq!(titles(body, 500), Vec::<String>::new(), "{body}");
+        }
+        let php = "Parse error: syntax error, unexpected '}' in /var/www/a.php on line 3";
+        assert!(titles(php, 500)[0].contains("error"));
+        // A health check that says what is down is that, not a database's error.
+        let health = r#"{"status":"DOWN","components":{"redis":{"status":"DOWN","details":{"error":"RedisConnectionException"}}}}"#;
+        assert_eq!(titles(health, 503), ["Spring Boot Actuator health exposed"]);
+    }
+
+    #[test]
+    fn an_internal_error_with_its_exception_is_one_hint_for_a_host() {
+        let title = "Internal server error detail in error response";
+        let failed = |path: &str| {
+            let body =
+                r#"{"error":"Internal Server Error","exception":"java.lang.NullPointerException"}"#;
+            let mut record = at("example.com", path, json_answer(body));
+            record.status = Some(500);
+            record
+        };
+        let listed = found(&[failed("/a"), failed("/b")], title);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].severity, Severity::Info);
+    }
+
+    // Each has a mark that a rule looks at, at every few bytes, and none may
+    // make it read the rest of the exchange again.
+    #[test]
+    fn a_rule_reads_an_answer_in_a_time_that_grows_with_its_size() {
+        const CODE: &str = "<?php echo 1; ?>";
+        let sent = "x".repeat(4 << 20) + CODE;
+        let marks = |mark: &str| mark.repeat(100_000);
+        let cases = [
+            (
+                "a key in Base64",
+                "/",
+                "",
+                marks("LTAIabcdefghijklmnopqrst"),
+            ),
+            (
+                "the address that was asked for",
+                "/.git/",
+                "",
+                marks(" /.git/"),
+            ),
+            ("the code that was sent", "/", &sent, marks(CODE)),
+            (
+                "code in a script",
+                "/",
+                "",
+                marks(&format!("<script>{CODE}</script>")),
+            ),
+            (
+                "a password in no form",
+                "/",
+                "",
+                marks("<input type=password>"),
+            ),
+            (
+                "a password in a form",
+                "/",
+                "",
+                "<form action=/in>".to_string() + &marks("<input type=password>"),
+            ),
+        ];
+        let (send, came) = std::sync::mpsc::channel();
+        let mut late: HashSet<&str> = cases.iter().map(|it| it.0).collect();
+        for (why, path, sent, body) in cases {
+            let mut record = make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+            record.path = path.into();
+            record.request.body_preview = sent.into();
+            record.request.body_size = sent.len();
+            let send = send.clone();
+            std::thread::spawn(move || {
+                scan_transaction(&record, &ScannerConfig::default());
+                let _ = send.send(why);
+            });
+        }
+        drop(send);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Ok(why) =
+            came.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+        {
+            late.remove(why);
+        }
+        assert!(late.is_empty(), "these take too long: {late:?}");
+    }
+
+    #[test]
+    fn a_second_token_or_bucket_with_a_fault_of_its_own_is_a_second_finding() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let sent = |host: &str, claims: serde_json::Value| {
+            let part = |it: serde_json::Value| URL_SAFE_NO_PAD.encode(it.to_string());
+            let header = part(serde_json::json!({ "alg": "HS256", "typ": "JWT" }));
+            let token = format!(
+                "Bearer {header}.{}.c2lnbmF0dXJlLW9mLXNhbXBsZQ",
+                part(claims)
+            );
+            at(
+                host,
+                "/me",
+                make_record(vec![("authorization", &token)], vec![], "", 200),
+            )
+        };
+        let password = |id: u32| serde_json::json!({ "id": id, "password": "Rt58vBn2Zq" });
+        let listed = found(
+            &[
+                sent("www.example.com", password(1)),
+                sent(
+                    "api.example.com",
+                    serde_json::json!({ "apiKey": "Xk29pLm7Qw" }),
+                ),
+                // Another person's, with the same fault.
+                sent("m.example.com", password(2)),
+            ],
+            leaks::SECRET_CLAIM,
+        );
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].detail.ends_with("reads its apiKey."));
+        assert_eq!(listed[1].also_at, ["m.example.com"]);
+
+        let open = |path: &str| {
+            let list = r#"<AccessControlPolicy><Grant><Grantee><URI>http://acs.example.com/groups/global/AllUsers</URI></Grantee><Permission>WRITE</Permission></Grant></AccessControlPolicy>"#;
+            let kind = vec![("content-type", "application/xml")];
+            at("s3.example.com", path, make_record(vec![], kind, list, 200))
+        };
+        let buckets = [open("/one?acl"), open("/two?acl"), open("/two?acl=")];
+        assert_eq!(found(&buckets, served::OPEN_BUCKET).len(), 2);
+    }
+
+    // The first letters of a key in PKCS#8 say that it is one of RSA, and are
+    // the same in most of them.
+    fn private_key(rest: &str) -> String {
+        format!(
+            "{}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nAgEAAoIBAQ{rest}\n{}\n",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        )
+    }
+
+    #[test]
+    fn two_private_keys_are_two_findings() {
+        let title = "Private Key detected in response";
+        let (one, two) = (private_key("C7sample"), private_key("Dq9sample"));
+        let of = |host: &str, body: &str| {
+            at(
+                host,
+                "/backup",
+                make_record(vec![], vec![("content-type", "text/plain")], body, 200),
+            )
+        };
+        let both = of("www.example.com", &format!("{one}{two}"));
+        assert_eq!(found(&[both.clone()], title).len(), 2);
+        // The same key on another host, as text and in JSON.
+        let in_json = serde_json::json!({ "key": one }).to_string();
+        let listed = found(&[both, of("api.example.com", &in_json)], title);
+        assert_eq!(listed.len(), 2);
+        let also_at: Vec<_> = listed.iter().map(|it| it.also_at.len()).collect();
+        assert_eq!(also_at, [0, 1]);
+        // It is shown where the key begins, and not with a part of it that only
+        // this one has.
+        let line = one.lines().next().unwrap();
+        assert_eq!(listed[0].evidence.lines().next(), Some(line));
+        assert_eq!(column_of_finding(&format!("  {line}"), &listed[0]), 2);
+        assert!(!listed.iter().any(|it| it.evidence.contains("sample")));
+
+        let account = |key: &str| {
+            let account = serde_json::json!({ "type": "service_account", "private_key": key });
+            json_answer(&account.to_string())
+        };
+        let title = "Google Cloud service account key detected in response";
+        assert_eq!(found(&[account(&one), account(&two)], title).len(), 2);
+    }
+
+    // A session of an earlier version has it without what tells it from others.
+    #[tokio::test]
+    async fn a_private_key_that_was_listed_before_is_listed_once() {
+        let title = "Private Key detected in response";
+        let new = |rest: &str| {
+            let answer = vec![("content-type", "text/plain")];
+            let record = make_record(vec![], answer, &private_key(rest), 200);
+            found(&[record], title).remove(0)
+        };
+        let old = || {
+            let mut old = new("C7sample");
+            let evidence: Vec<_> = old.evidence.lines().take(2).collect();
+            old.evidence = evidence.join("\n");
+            old.id = Uuid::new_v4();
+            old
+        };
+        // One that is hidden stays so when it is found again.
+        let mut hidden = old();
+        hidden.hidden = true;
+        let store = ScannerStore::from_findings(10, vec![hidden.clone()]);
+        assert!(!store.push(new("C7sample")).await);
+        store
+            .replace_all(vec![hidden.clone(), new("C7sample")])
+            .await;
+        assert_eq!((store.count().await, store.hidden_count().await), (0, 1));
+        let mut again = Rescan::new(ScannerConfig::default()).beside(&[hidden]);
+        let answer = vec![("content-type", "text/plain")];
+        again.scan(&make_record(vec![], answer, &private_key("C7sample"), 200));
+        assert!(!again.finish().0.iter().any(|it| it.title == title));
+
+        // The one that is found again is the one that a rescan keeps.
+        let (found, listed) = (new("C7sample"), old());
+        store
+            .replace_all(vec![found.clone(), new("Dq9sample"), listed])
+            .await;
+        assert_eq!(store.count().await, 2);
+        assert_eq!(store.snapshot(None).await[0].id, found.id);
+
+        // It takes the place of one whose request is gone.
+        let listed = old();
+        let store = ScannerStore::from_findings(10, vec![listed.clone()]);
+        let found = new("C7sample");
+        assert_eq!(store.listed_request(&found).await, Some(listed.record_id));
+        let generation = store.clear_generation();
+        let id = store
+            .replace_listed(found.clone(), listed.record_id, generation)
+            .await;
+        assert_eq!(id, Some(listed.id));
+        assert_eq!(store.listed_request(&found).await, Some(found.record_id));
+        assert!(store.push(new("Dq9sample")).await);
+        assert!(!store.push(found).await);
+        assert_eq!(store.count().await, 2);
+    }
+
+    #[test]
+    fn a_redirect_within_the_site_is_not_open() {
+        let title = "Possible open redirect";
+        let sent = |host: &str, to: &str| {
+            let mut record = make_record(vec![], vec![("location", to)], "", 302);
+            record.path = format!("/go?continue={to}");
+            at(host, &record.path.clone(), record)
+        };
+        let within = sent("accounts.example.com", "https://mail.example.com/");
+        assert!(found(&[within], title).is_empty());
+        let out = sent("accounts.example.com", "https://example.org/");
+        assert_eq!(found(&[out], title).len(), 1);
+    }
+
+    #[test]
+    fn a_banner_of_a_vendor_or_one_that_never_changes_is_no_version() {
+        for (banner, count) in [
+            ("nginx/1.24.0", 1),
+            ("gvs 1.0", 0),
+            ("Microsoft-HTTPAPI/2.0", 0),
+            ("Microsoft-IIS/10.0", 1),
+        ] {
+            let record = make_record(vec![], vec![("server", banner)], "", 200);
+            assert_eq!(
+                findings_for_rule(&record, "server").len(),
+                count,
+                "{banner}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_that_is_exposed_shows_what_it_is() {
+        let commit = r#"{"sha":"3f9a1c7e5b2d8f4a6c0e1b3d5f7a9c0d1e2f3a4b","commit":{"author":{"name":"Kim"}},"author":{}}"#;
+        let wsdl = r#"<wsdl:definitions name="Orders" xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"></wsdl:definitions>"#;
+        for (body, title, evidence) in [
+            (
+                commit,
+                "Git commit metadata exposed",
+                "3f9a1c7e5b2d8f4a6c0e1b3d5f7a9c0d1e2f3a4b",
+            ),
+            (
+                wsdl,
+                "WSDL service definition exposed",
+                r#"<wsdl:definitions name="Orders""#,
+            ),
+        ] {
+            let listed = found(&[json_answer(body)], title);
+            assert!(listed[0].evidence.starts_with(evidence), "{:?}", listed[0]);
         }
     }
 }

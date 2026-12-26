@@ -114,6 +114,7 @@ fn sample_transaction(seq: u64, host: &str, ct: &str, body: String) -> Transacti
         observed_socket_peer: None,
         client_address: None,
         unread: None,
+        graphql: None,
     }
 }
 

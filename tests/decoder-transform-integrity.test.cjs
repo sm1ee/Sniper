@@ -130,6 +130,19 @@ test("all legacy CRC tools process UTF-8 bytes instead of UTF-16 code units", ()
   }
 });
 
+// CRC-8 and CRC-16 are families: the label says which of them this is.
+test("the CRC labels name what is calculated", () => {
+  const { elements } = fixture();
+  const crc = (bits, step) => {
+    const mask = 2 ** bits - 1;
+    return [..."123456789"].reduce((sum, char) => Array(8).fill().reduce((value) => step(value) & mask, sum ^ (bits === 16 ? char.charCodeAt(0) << 8 : char.charCodeAt(0))), 0);
+  };
+  const reflected8d = crc(8, (value) => (value >>> 1) ^ (value & 1 ? 0xb1 : 0));
+  const xmodem = crc(16, (value) => (value << 1) ^ (value & 0x8000 ? 0x1021 : 0));
+  assert.deepEqual([elements.c1.title, Number(elements.c1.calculate("123456789"))], ["CRC-8 (polynomial 0x8D, reflected)", reflected8d]);
+  assert.deepEqual([elements.c2.title, Number(elements.c2.calculate("123456789")), xmodem], ["CRC-16 (XMODEM)", 0x31c3, 0x31c3]);
+});
+
 test("legacy text digests reject lone surrogates consistently with MD5", () => {
   const { elements } = fixture();
   for (const input of ["\ud800", "\udfff", "a\ud800b"]) {

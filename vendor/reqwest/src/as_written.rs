@@ -12,9 +12,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 
-/// How much of an answer is kept as it came.
-const ANSWER_KEPT: usize = 256;
-
 #[derive(Clone)]
 pub(crate) struct AsWritten {
     pub(crate) request: Bytes,
@@ -51,9 +48,7 @@ impl<T: Read + Unpin> Read for AsWrittenConn<T> {
         let mut read = hyper::rt::ReadBuf::uninit(unsafe { buf.as_mut() });
         ready!(Pin::new(&mut self.inner).poll_read(cx, read.unfilled()))?;
         let came = read.filled();
-        let mut answer = self.sent.answer.lock().unwrap_or_else(|e| e.into_inner());
-        let room = ANSWER_KEPT.saturating_sub(answer.len()).min(came.len());
-        answer.extend_from_slice(&came[..room]);
+        crate::answer::keep(&self.sent.answer, came);
         let len = came.len();
         // SAFETY: The two cursors are for the same buffer, which `poll_read`
         // filled this far.

@@ -27,7 +27,7 @@ function node() {
 }
 function fixture() {
   let session = 'session-one', filter = {};
-  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'focusSelection', 'graphDiagnostics', 'siteControls'].map(name => [name, node()]));
+  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'focusSelection', 'siteControls'].map(name => [name, node()]));
   const requests = [], parameterRequests = [];
   const controller = context.SniperServiceMap.createController({ elements: els, getSessionId: () => session, getFilterQuery: () => filter,
     document: { activeElement: null, body: {}, querySelector: () => null }, request(url, options) {
@@ -54,7 +54,7 @@ function parametersHtml(f) {
   return f.els.detail.innerHTML;
 }
 const cards = f => [...f.els.canvas.innerHTML.matchAll(/data-service-origin="([^"]+)"/g)].map(match => match[1]);
-const bounds = f => `${f.els.graphBounds.textContent} ${f.els.graphDiagnostics.textContent}`;
+const bounds = f => f.els.graphBounds.textContent;
 async function open(f) { await f.load(); f.controller.selectOrigin(A, 0); }
 function historyActions(f) {
   const noop = () => {};

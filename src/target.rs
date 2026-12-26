@@ -27,6 +27,7 @@ fn default_captured() -> bool {
 
 /// A body-free inventory projection: the site map needs provenance names, not
 /// every raw URL, archive timestamp, or evidence location retained by Recon.
+#[derive(Hash)]
 pub struct ReconSiteMapEndpoint {
     pub url: String,
     pub method: String,

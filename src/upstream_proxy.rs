@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use http::{uri::Authority, Uri};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -14,11 +15,16 @@ use crate::model::ObservedSocketPeerRoute;
 pub(crate) struct UpstreamProxyRouteSnapshot {
     route: ObservedSocketPeerRoute,
     bypass_hosts: Vec<String>,
+    connect_elsewhere: Vec<ConnectElsewhere>,
 }
 
 impl UpstreamProxyRouteSnapshot {
     pub(crate) fn route_for(&self, destination: &url::Url) -> ObservedSocketPeerRoute {
-        if bypasses_destination(destination, &self.bypass_hosts) {
+        let host = destination.host_str().unwrap_or_default();
+        let port = destination.port_or_known_default().unwrap_or_default();
+        let led = elsewhere(&self.connect_elsewhere, host, port);
+        let server = led.as_ref().map_or(host, |(server, _)| server);
+        if crate::scope::host_matches_any(server, &self.bypass_hosts) {
             ObservedSocketPeerRoute::Direct
         } else {
             self.route
@@ -30,6 +36,77 @@ fn bypasses_destination(destination: &url::Url, bypass_hosts: &[String]) -> bool
     destination
         .host_str()
         .is_some_and(|host| crate::scope::host_matches_any(host, bypass_hosts))
+}
+
+/// An entry of Connect elsewhere: a host as Scope names it, and the server that
+/// connections for it go to, a name or an address with a port or without.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConnectElsewhere {
+    pub host: String,
+    pub server: String,
+}
+
+impl ConnectElsewhere {
+    /// The server, and its port where the entry says one. None where it is no
+    /// server: a URL, a pattern, a port that there is not.
+    pub(crate) fn server(&self) -> Option<(String, Option<u16>)> {
+        let server = self.server.trim();
+        if let Ok(address) = server.trim_matches(['[', ']']).parse::<IpAddr>() {
+            return Some((address.to_string(), None));
+        }
+        let named: Authority = server.parse().ok()?;
+        let port = named.port_u16().filter(|port| *port != 0);
+        let is_whole = named.host() == server || port.is_some();
+        let host = url::Host::parse(named.host()).ok()?.to_string();
+        let is_name = !host.contains('*') && host.parse::<Authority>().is_ok();
+        (is_whole && is_name && !server.contains('@'))
+            .then(|| (host.trim_matches(['[', ']']).to_string(), port))
+    }
+}
+
+/// Where a connection to `host` goes instead. The first entry for it decides, and
+/// the server that it names is not looked for in its turn: two hosts can change
+/// places, and one that leads to itself stays out of a pattern below it.
+fn elsewhere(entries: &[ConnectElsewhere], host: &str, port: u16) -> Option<(String, u16)> {
+    let fits = |entry: &&ConnectElsewhere| crate::scope::host_matches_pattern(host, &entry.host);
+    let (server, own_port) = entries.iter().find(fits)?.server()?;
+    let its_port = own_port.unwrap_or(port);
+    let is_itself = its_port == port && crate::scope::host_matches_pattern(host, &server);
+    (!is_itself).then_some((server, its_port))
+}
+
+/// The same for a URI: one of the other server.
+pub(crate) fn led_elsewhere(entries: &[ConnectElsewhere], uri: &Uri) -> Option<Uri> {
+    let is_tls = matches!(uri.scheme_str(), Some("https" | "wss"));
+    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+    let (server, port) = elsewhere(entries, uri.host()?, port)?;
+    at_server(uri, &authority_of(&server, port).parse().ok()?)
+}
+
+fn at_server(uri: &Uri, server: &Authority) -> Option<Uri> {
+    let uri = Uri::builder().scheme(uri.scheme()?.clone());
+    uri.authority(server.clone())
+        .path_and_query("/")
+        .build()
+        .ok()
+}
+
+/// A server with its port written out.
+pub(crate) fn authority_of(host: &str, port: u16) -> String {
+    match host.contains(':') {
+        true => format!("[{host}]:{port}"),
+        false => format!("{host}:{port}"),
+    }
+}
+
+/// Leads every connection of a client to `server`, whatever a URL names: TLS
+/// asks for that name.
+pub(crate) fn dial_only(
+    builder: reqwest::ClientBuilder,
+    server: &str,
+) -> Result<reqwest::ClientBuilder> {
+    let server: Authority = server.parse().context("invalid upstream server")?;
+    Ok(builder.dials(Arc::new(move |uri| at_server(uri, &server))))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -46,6 +123,11 @@ pub struct UpstreamProxy {
     /// `RuntimeSettings::upstream_proxy` attaches it.
     #[serde(skip)]
     pub bypass_hosts: Vec<String>,
+    /// The hosts that are connected to elsewhere, attached as the bypass list is
+    /// and stored beside the proxy for the same reasons. A chain and its bypass
+    /// list see the server that a host is led to.
+    #[serde(skip)]
+    pub connect_elsewhere: Vec<ConnectElsewhere>,
     /// Sniper's own listeners, attached with the bypass list. A chain whose
     /// address is one of them is refused when it is used: the setting is
     /// checked when it is saved, and a session port can open there afterwards.
@@ -117,6 +199,18 @@ impl UpstreamProxy {
     /// the same here as in scope and TLS passthrough.
     pub fn bypasses(&self, host: &str) -> bool {
         crate::scope::host_matches_any(host, &self.bypass_hosts)
+    }
+
+    /// Where Connect elsewhere leads a connection to `host`, if it does. `apply`
+    /// and `connect` do that themselves: this is for who has to know.
+    pub(crate) fn elsewhere(&self, host: &str, port: u16) -> Option<(String, u16)> {
+        elsewhere(&self.connect_elsewhere, host, port)
+    }
+
+    /// Whether a connection to `host` goes through the chain.
+    pub(crate) fn is_way_to(&self, host: &str, port: u16) -> bool {
+        let led = self.elsewhere(host, port);
+        self.enabled && !self.bypasses(led.as_ref().map_or(host, |(server, _)| server))
     }
 
     /// Refuses a host outside Scope while the session blocks those. Every way
@@ -214,7 +308,21 @@ impl UpstreamProxy {
         UpstreamProxyRouteSnapshot {
             route,
             bypass_hosts: self.bypass_hosts.clone(),
+            connect_elsewhere: self.connect_elsewhere.clone(),
         }
+    }
+
+    /// The same where every connection goes to `server`, whatever a URL names.
+    pub(crate) fn route_snapshot_to(&self, server: &str) -> UpstreamProxyRouteSnapshot {
+        let mut snapshot = UpstreamProxyRouteSnapshot {
+            bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
+            ..self.route_snapshot()
+        };
+        if self.bypasses(server) {
+            snapshot.route = ObservedSocketPeerRoute::Direct;
+        }
+        snapshot
     }
 
     /// Verifies an enabled upstream proxy is still well-formed and does not loop
@@ -229,7 +337,11 @@ impl UpstreamProxy {
     }
 
     pub fn apply(&self, builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
-        let builder = builder.no_proxy();
+        let mut builder = builder.no_proxy();
+        if !self.connect_elsewhere.is_empty() {
+            let entries = self.connect_elsewhere.clone();
+            builder = builder.dials(Arc::new(move |uri| led_elsewhere(&entries, uri)));
+        }
         if !self.enabled {
             return Ok(builder);
         }
@@ -263,12 +375,23 @@ impl UpstreamProxy {
 
     pub async fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
         self.check_destination(host)?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            self.connect_inner(host.trim_matches(['[', ']']), port),
-        )
-        .await
-        .context("Upstream proxy connection timed out")?
+        let led = self.elsewhere(host, port);
+        let (server, port) = led
+            .as_ref()
+            .map_or((host.trim_matches(['[', ']']), port), |(server, port)| {
+                (server, *port)
+            });
+        let connected =
+            tokio::time::timeout(Duration::from_secs(10), self.connect_inner(server, port))
+                .await
+                .context("Upstream proxy connection timed out")
+                .and_then(|connected| connected);
+        // Without its name, a server that is down reads as the host's own.
+        match led.is_some() {
+            true => connected
+                .with_context(|| format!("Cannot connect to {}", authority_of(server, port))),
+            false => connected,
+        }
     }
 
     async fn connect_inner(&self, host: &str, port: u16) -> Result<TcpStream> {
@@ -287,11 +410,7 @@ impl UpstreamProxy {
         .await
         .context("Cannot connect to upstream proxy")?;
         if url.scheme() == "http" {
-            let authority = if host.contains(':') {
-                format!("[{host}]:{port}")
-            } else {
-                format!("{host}:{port}")
-            };
+            let authority = authority_of(host, port);
             let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
             if !self.username.is_empty() {
                 request.push_str(&format!(
@@ -418,6 +537,62 @@ mod peer_route_tests {
             snapshot.route_for(&url::Url::parse("https://192.0.2.5/").unwrap()),
             ObservedSocketPeerRoute::HttpProxy
         );
+    }
+
+    #[test]
+    fn the_first_entry_for_a_host_leads_it_one_step() {
+        let entries = |pairs: &[(&str, &str)]| {
+            let entry = |(host, server): &(&str, &str)| ConnectElsewhere {
+                host: host.to_string(),
+                server: server.to_string(),
+            };
+            pairs.iter().map(entry).collect::<Vec<_>>()
+        };
+        let list = entries(&[
+            ("same.example.com", "same.example.com"),
+            ("a.example.com", "b.example.com"),
+            ("b.example.com", "a.example.com:8443"),
+            ("a.example.com", "192.0.2.1"),
+            ("*.example.com", "[2001:db8::1]:9443"),
+            ("192.0.2.5", "2001:db8::2"),
+            ("moved.example.org", "moved.example.org:8443"),
+        ]);
+        for (from, to) in [
+            // One that leads to itself is out of the pattern below it.
+            ("https://same.example.com/", None),
+            // Two change places, and nothing goes on from there.
+            ("https://a.example.com:444/x", Some("b.example.com:444")),
+            ("https://B.Example.com/", Some("a.example.com:8443")),
+            ("https://api.example.com/", Some("[2001:db8::1]:9443")),
+            ("https://192.0.2.5/", Some("[2001:db8::2]:443")),
+            ("http://192.0.2.5/", Some("[2001:db8::2]:80")),
+            ("https://moved.example.org/", Some("moved.example.org:8443")),
+            ("https://moved.example.org:8443/", None),
+            ("https://example.org/", None),
+        ] {
+            let uri = from.parse().unwrap();
+            let led = led_elsewhere(&list, &uri);
+            let led = led.as_ref().and_then(Uri::authority).map(Authority::as_str);
+            assert_eq!(led, to, "{from}");
+        }
+
+        // The hosts that a chain leaves out are looked for in where it goes.
+        let proxy = UpstreamProxy {
+            enabled: true,
+            url: "http://192.0.2.10:8080".into(),
+            bypass_hosts: vec!["b.example.com".into()],
+            connect_elsewhere: list,
+            ..Default::default()
+        };
+        assert!(!proxy.is_way_to("a.example.com", 443));
+        assert!(proxy.is_way_to("b.example.com", 443));
+        let route = |url: &str| {
+            let url = url::Url::parse(url).unwrap();
+            proxy.route_snapshot().route_for(&url)
+        };
+        use ObservedSocketPeerRoute::{Direct, HttpProxy};
+        assert_eq!(route("https://a.example.com/"), Direct);
+        assert_eq!(route("https://b.example.com/"), HttpProxy);
     }
 
     #[test]

@@ -42,7 +42,7 @@ function fixture() {
   const renders = { http: 0, saved: 0 };
   const els = {};
   for (const name of [
-    "detailTitle", "detailTags", "notesPanel", "summaryList", "requestHeaderCount",
+    "notesPanel", "summaryList", "requestHeaderCount",
     "responseHeaderCount", "requestHeadersBody", "responseHeadersBody", "notesCard", "requestMrToggle", "responseMrToggle",
   ]) els[name] = { classList: classes() };
   const document = {

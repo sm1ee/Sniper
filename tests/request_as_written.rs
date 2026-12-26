@@ -195,10 +195,10 @@ fn read(text: &str, host: &str) -> (EditableRequest, String) {
     let (line, version) = lines.next().unwrap().rsplit_once(' ').unwrap();
     let (method, path) = line.split_once(' ').unwrap();
     let headers = lines
-        .map(|line| line.split_once(": ").unwrap())
+        .map(|line| line.split_once(':').unwrap())
         .map(|(name, value)| HeaderRecord {
             name: name.into(),
-            value: value.into(),
+            value: value.strip_prefix(' ').unwrap_or(value).into(),
         })
         .collect();
     let request = EditableRequest {
@@ -308,7 +308,7 @@ async fn send_held_with(
     }
     let id = session.intercepts.list().await[0].id;
     let queue = &session.intercepts;
-    let edited = queue.forward_from(id, request.clone(), true, by_agent);
+    let edited = queue.forward_from(id, request.clone(), true, by_agent, Vec::new());
     edited.await.unwrap();
     client.await.unwrap()
 }
@@ -353,6 +353,252 @@ async fn an_edited_held_request_goes_out_as_written() {
 }
 
 const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+
+/// Replay's routes, as a window or `sniper-cli` calls them.
+async fn replay_api(state: &Arc<AppState>) -> (reqwest::Client, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api/replay", listener.local_addr().unwrap());
+    let app = sniper::api::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    (client, api)
+}
+
+// A header went out as `name: value` however it was typed, and nothing said so.
+// The space is not in the value, so whoever read the text counts those without.
+#[tokio::test]
+async fn a_header_goes_out_without_the_space_that_was_not_typed() {
+    let origin = Origin::start().await;
+    let state = state("written-space");
+    let session = state.session().await;
+    let (client, api) = replay_api(&state).await;
+    let host = origin.addr.to_string();
+    let typed =
+        format!("GET /x HTTP/1.1\r\nHost:{host}\r\nZ: a\r\nZ:a\r\nW:\tb\r\nX-Empty:\r\n\r\n");
+    let (request, _) = read(&typed, &host);
+    for (rules, wanted) in [(false, typed.clone()), (true, typed.replace('a', "c"))] {
+        if rules {
+            rule(&state, "header_value", "a", "c").await;
+        }
+        origin.expect(&wanted, OK);
+        let one = serde_json::json!({
+            "request": request, "http_version": "HTTP/1.1", "unspaced": [0, 2, 3, 4],
+        });
+        let mut send = one.clone();
+        send["session_id"] = serde_json::json!(session.id());
+        let sent = client.post(format!("{api}/send")).json(&send);
+        assert!(sent.send().await.unwrap().status().is_success());
+        assert_eq!(origin.came(), [wanted.clone()], "rules: {rules}");
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        let note = "Sent with no space after the colon: Host, Z, W, X-Empty.";
+        assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+
+        let sends =
+            serde_json::json!({ "session_id": session.id(), "requests": [one], "copies": 2 });
+        let sent = client.post(format!("{api}/at-once")).json(&sends);
+        assert!(sent.send().await.unwrap().status().is_success());
+        assert_eq!(origin.came(), [wanted.clone(), wanted], "rules: {rules}");
+    }
+}
+
+// HTTP/2 has no colon. Where nobody chose a version, a server that offers it got
+// such a header over that, and the row said that no space went out.
+#[tokio::test]
+async fn a_header_without_its_space_goes_over_http1_when_nobody_chose() {
+    let origin = Origin::over_tls(&["h2", "http/1.1"]).await;
+    let state = state("written-space-version");
+    let session = state.session().await;
+    let trusts = RuntimeSettingsUpdate {
+        upstream_insecure: Some(true),
+        ..Default::default()
+    };
+    session.runtime.update(trusts).await.unwrap();
+    let (client, api) = replay_api(&state).await;
+    let host = format!("localhost:{}", origin.addr.port());
+    let typed = format!("GET /x HTTP/1.1\r\nHost: {host}\r\nX-A:1\r\n\r\n");
+    let (mut request, _) = read(&typed, &host);
+    request.scheme = "https".into();
+    origin.expect(&typed, OK);
+    let one = serde_json::json!({ "request": request, "unspaced": [1] });
+    let mut send = one.clone();
+    send["session_id"] = serde_json::json!(session.id());
+    let sent = client.post(format!("{api}/send")).json(&send);
+    let sent = sent.send().await.unwrap().text().await.unwrap();
+    assert_eq!(origin.came(), [typed.clone()], "{sent}");
+
+    let sends = serde_json::json!({ "session_id": session.id(), "requests": [one], "copies": 2 });
+    let sent = client.post(format!("{api}/at-once")).json(&sends);
+    let sent = sent.send().await.unwrap().text().await.unwrap();
+    assert_eq!(origin.came(), [typed.clone(), typed], "{sent}");
+}
+
+// Only Replay had the places of such headers. The Fuzzer, a step of a Sequence
+// and an edit in Intercept wrote a space that nobody typed, and said nothing.
+#[tokio::test]
+async fn the_other_screens_send_a_header_without_the_space_that_was_not_typed() {
+    let origin = Origin::start().await;
+    let state = state("written-space-elsewhere");
+    let session = state.session().await;
+    let proxy = proxy_that_holds(&state).await;
+    let (client, api) = replay_api(&state).await;
+    let api = api.replace("/replay", "");
+    let host = origin.addr.to_string();
+    let typed =
+        format!("GET /x HTTP/1.1\r\nHost:{host}\r\nZ: a\r\nZ:a\r\nW:\tb\r\nX-Empty:\r\n\r\n");
+    let (request, _) = read(&typed, &host);
+    origin.expect(&typed, OK);
+    let note = "Sent with no space after the colon: Host, Z, W, X-Empty.";
+    let is_sent = async |wanted: &str| {
+        while session.store.is_empty().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        session.store.delete_all().await.unwrap();
+        assert_eq!(origin.came(), [wanted]);
+        assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+    };
+
+    let mut template = request.clone();
+    template.path = "/\u{a7}y\u{a7}".into();
+    template.headers[1].value = "\u{a7}a\u{a7}".into();
+    let attack = serde_json::json!({
+        "session_id": session.id(), "template": template, "unspaced": [0, 2, 3, 4],
+        "payload_lists": [["x", "x"], ["a", "a\r\nX-B: 1"]], "http_version": "HTTP/1.1",
+    });
+    let started = client.post(format!("{api}/fuzzer/attacks")).json(&attack);
+    let started = started.send().await.unwrap().text().await.unwrap();
+    let mut record: FuzzerAttackRecord = serde_json::from_str(&started).expect(&started);
+    while record.running {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        record = session.fuzzer.get(record.id).await.unwrap();
+    }
+    is_sent(&typed).await;
+    // So no payload moves the headers after it.
+    let split = record.results[1].note.as_deref().unwrap();
+    assert!(split.starts_with("Not sent: "), "{split}");
+
+    let step = SequenceStep {
+        id: Uuid::new_v4(),
+        label: "written".into(),
+        request: request.clone(),
+        source_transaction_id: None,
+        http_version: None,
+        target: None,
+        request_text: Some(typed.clone()),
+        request_parse_error: None,
+        extractions: Vec::new(),
+    };
+    let sequence = SequenceDefinition {
+        id: Uuid::new_v4(),
+        name: "written".into(),
+        steps: vec![step],
+    };
+    let run = run_sequence(state.clone(), session.clone(), sequence, None, None);
+    assert_eq!(run.await.unwrap().step_results[0].error, None);
+    is_sent(&typed).await;
+
+    // Sniper leaves the extension out, which moves the headers after it.
+    let extension = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+    let upgrade = typed.replace("Z:a", &format!("{extension}Z:a"));
+    let upgrade = upgrade.replace("\r\n\r\n", &format!("\r\n{UPGRADE}\r\n\r\n"));
+    for (headers, edited, unspaced) in [
+        ("Connection: close", typed, [0, 2, 3, 4]),
+        (UPGRADE, upgrade, [0, 3, 4, 5]),
+    ] {
+        let mut held = TcpStream::connect(proxy).await.unwrap();
+        let page = format!("GET http://{host}/held HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n\r\n");
+        held.write_all(page.as_bytes()).await.unwrap();
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = session.intercepts.list().await[0].id;
+        let wanted = edited.replace(extension, "");
+        origin.expect(&wanted, OK);
+        let edit = serde_json::json!({
+            "session_id": session.id(), "request": read(&edited, &host).0,
+            "edited": true, "unspaced": unspaced,
+        });
+        let edit = client
+            .post(format!("{api}/intercepts/{id}/forward"))
+            .json(&edit);
+        assert!(edit.send().await.unwrap().status().is_success());
+        is_sent(&wanted).await;
+    }
+}
+
+// A WebSocket tab sent another handshake than the one in it: the last `Host`
+// alone, names in lower case, two cookies as one, a key and a version of its
+// own. It said nothing of that.
+#[tokio::test]
+async fn a_websocket_tab_sends_its_handshake_as_written() {
+    let origin = Origin::start().await;
+    let state = state("written-websocket");
+    let session = state.session().await.id();
+    let (client, api) = replay_api(&state).await;
+    let host = origin.addr.to_string();
+
+    let odd = format!("x-b: 1\r\nHost: {host}\r\nHost: second.example.com\r\nX-Aa:  two\r\nCookie: a=1\r\nCookie: b=2\r\nX-Odd : 1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: short\r\n");
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(b"short");
+    let opens = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let own = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: <key>\r\n";
+    let named = "Sniper added Connection, Upgrade, Sec-WebSocket-Version, Sec-WebSocket-Key.";
+    for (what, written, sent, notes) in [
+        ("odd", odd.clone(), odd, vec![]),
+        (
+            "an extension",
+            format!("Host: {host}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n{UPGRADE}\r\n"),
+            format!("Host: {host}\r\n{UPGRADE}\r\n"),
+            vec!["Not sent: Sec-WebSocket-Extensions. Sniper reads frames that no extension changed."],
+        ),
+        (
+            NO_HOST,
+            "X-A: 1\r\n".to_string(),
+            format!("X-A: 1\r\n{own}"),
+            vec![named, "No Host header went out."],
+        ),
+        (
+            "nothing",
+            String::new(),
+            format!("Host: {host}\r\n{own}"),
+            vec!["Sniper added Host, Connection, Upgrade, Sec-WebSocket-Version, Sec-WebSocket-Key."],
+        ),
+    ] {
+        let wanted = format!("GET /live?x=1 HTTP/1.1\r\n{sent}\r\n");
+        origin.expect(&wanted, opens.as_bytes());
+        let id = Uuid::new_v4();
+        let headers = written.lines().map(|line| line.split_once(':').unwrap());
+        let headers = headers.map(|(name, value)| {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            HeaderRecord { name: name.into(), value: value.into() }
+        });
+        let tab = serde_json::json!({
+            "session_id": session, "id": id, "scheme": "ws", "host": "127.0.0.1",
+            "port": origin.addr.port(), "path": "/live?x=1",
+            "headers": headers.collect::<Vec<_>>(),
+        });
+        let asked = client.post(format!("{api}/ws-connect")).json(&tab).send();
+        let asked = asked.await.unwrap();
+        assert!(asked.status().is_success(), "{what}: {}", asked.text().await.unwrap());
+        // It ends with the connection, or with what the answer has to say.
+        let tab: serde_json::Value = loop {
+            let tab = client.get(format!("{api}/ws-snapshot/{id}?session_id={session}"));
+            let tab: serde_json::Value = tab.send().await.unwrap().json().await.unwrap();
+            if ["disconnected", "error"].contains(&tab["status"].as_str().unwrap()) {
+                break tab;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let mut came = origin.came().concat();
+        if sent.contains("<key>") {
+            let at = came.find("Sec-WebSocket-Key: ").expect("a key") + 19;
+            came.replace_range(at..at + 24, "<key>");
+        }
+        assert_eq!(came, wanted, "{what}");
+        assert_eq!(tab["notes"], serde_json::json!(notes), "{what}");
+        let opened = !tab["error"].to_string().contains("Accept");
+        assert_eq!(opened, what == "odd", "{what}: {tab}");
+    }
+}
 
 /// The one rule of the session, for what it sends.
 async fn rule(state: &AppState, target: &str, search: &str, replace: &str) {
@@ -413,7 +659,7 @@ async fn the_row_has_the_host_that_went_out_in_place_of_a_renamed_one() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     tokio::spawn(serve_proxy(listener, state.clone()));
-    rule(&state, "header_name", "host", "x-old").await;
+    rule(&state, "header_name", "Host", "x-old").await;
     let host = origin.addr.to_string();
     for headers in ["Connection: close", UPGRADE] {
         origin.expect("all of it", OK);
@@ -436,9 +682,10 @@ async fn the_row_has_the_host_that_went_out_in_place_of_a_renamed_one() {
     }
 }
 
-// The agent's edit of an upgrade goes where it was checked, or nowhere.
+// The agent's edit of an upgrade names the hosts that were checked, or is not
+// sent.
 #[tokio::test]
-async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
+async fn a_rule_changes_no_host_of_an_upgrade_that_the_agent_edited() {
     let origin = Origin::start().await;
     let state = state("written-rule-upgrade");
     let proxy = proxy_that_holds(&state).await;
@@ -451,7 +698,7 @@ async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
         origin.expect("", OK);
         let (request, _) = read(&text, &host);
         let answer = send_held_with(&state, proxy, UPGRADE, &request, true).await;
-        assert!(answer.contains("somewhere else"), "{kept}: {answer}");
+        assert!(answer.contains("would change the host"), "{kept}: {answer}");
         assert_eq!(origin.came(), [""; 0], "{kept}");
         let row = session.store.snapshot(None).await.pop().unwrap();
         assert_eq!(row.status, Some(400), "{kept}");
@@ -522,6 +769,7 @@ async fn attack(
         delay: None,
         stop_match: None,
         by_agent: false,
+        unspaced: Vec::new(),
     };
     let started = start_attack(
         state.clone(),
@@ -611,8 +859,21 @@ async fn a_body_without_a_length_gets_one_unless_lengths_are_kept() {
     let with_length = format!("POST /x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\n\r\nhello");
     origin.expect(&with_length, OK);
     let row = replay(&state, &request, None).await.unwrap();
-    assert_eq!(origin.came(), [with_length]);
+    assert_eq!(origin.came(), [with_length.clone()]);
     assert_eq!(row.request.headers.last().unwrap().value, "5");
+    let added = "Sniper added Content-Length: 5.".to_string();
+    assert!(row.notes.contains(&added), "{:?}", row.notes);
+
+    let proxy = proxy_that_holds(&state).await;
+    let session = state.session().await;
+    session.store.delete_all().await.unwrap();
+    send_held(&state, proxy, &request, false).await;
+    assert_eq!(origin.came(), [with_length]);
+    while session.store.is_empty().await {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let row = session.store.snapshot(None).await.pop().unwrap();
+    assert!(row.notes.contains(&added), "{:?}", row.notes);
 
     keep_lengths(&state).await;
     origin.expect(&bare, OK);
@@ -786,13 +1047,13 @@ async fn an_answer_ends_where_it_says_whatever_the_request_was() {
         assert_eq!(row.status, Some(200));
         assert_eq!(row.response.unwrap().body_preview, body);
     }
-    // One that is no HTTP: the row says how it began, and the log does not.
+    // One that is no HTTP: the row has what came, and the log does not.
     for (answer, began) in [
         (
             &b"HTTP/1.1 200 OK\r\nno header\r\n\r\n"[..],
-            "\"HTTP/1.1 200 OK\"",
+            "HTTP/1.1 200 OK",
         ),
-        (b"<b>hi</b>\n", "\"<b>hi</b>\""),
+        (b"<b>hi</b>\n", "<b>hi</b>"),
     ] {
         let text = format!("GET /x HTTP/1.1\r\nHost: {host}\r\n\r\n");
         let (request, _) = read(&text, &host);
@@ -800,11 +1061,11 @@ async fn an_answer_ends_where_it_says_whatever_the_request_was() {
         replay(&state, &request, None).await.unwrap_err();
         let session = state.session().await;
         let rows = session.store.snapshot(Some(5)).await;
-        let notes = rows.iter().map(|row| row.notes.join(" "));
-        assert!(
-            notes.into_iter().any(|notes| notes.contains(began)),
-            "{began}"
-        );
+        let came = String::from_utf8_lossy(answer);
+        let shows = |row: &sniper::model::TransactionRecord| {
+            (row.response.iter()).any(|it| it.body_preview.ends_with(&format!("\n\n{came}")))
+        };
+        assert!(rows.iter().any(shows), "{began}");
         let log = session.event_log.list(None).await;
         assert!(log.iter().all(|entry| !entry.message.contains(began)));
     }
@@ -942,6 +1203,7 @@ async fn send_each_way(
         None,
         version(),
         from,
+        &[],
     )
     .await
     .err()
@@ -956,6 +1218,7 @@ async fn send_each_way(
         delay: None,
         stop_match: None,
         by_agent,
+        unspaced: Vec::new(),
     };
     let payloads = vec![request.path.clone()];
     let started = start_attack(

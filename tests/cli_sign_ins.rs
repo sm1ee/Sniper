@@ -51,6 +51,10 @@ impl Fixture {
 
     /// A captured request to `host`, signed in with `cookie`.
     async fn capture(&self, host: &str, cookie: &str) -> Uuid {
+        self.capture_as(host, cookie, 200).await
+    }
+
+    async fn capture_as(&self, host: &str, cookie: &str, status: u16) -> Uuid {
         let mut headers = HeaderMap::new();
         headers.insert("host", host.parse().unwrap());
         headers.insert("cookie", format!("session={cookie}").parse().unwrap());
@@ -66,7 +70,7 @@ impl Fixture {
             scheme.into(),
             host.into(),
             "/me".into(),
-            Some(200),
+            Some(status),
             1,
             MessageRecord::from_headers_and_body(&headers, b"", 0),
             Some(MessageRecord::from_headers_and_body(
@@ -362,5 +366,251 @@ async fn a_check_of_access_is_counted_started_and_read() {
     assert!(ended
         .unwrap_err()
         .contains("No check with that id is running."));
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    let port = host.rsplit_once(':').unwrap().1.to_string();
+    // Changes it for whoever is signed in, and says that there is nothing.
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (read, write) = (Arc::clone(&writes), Arc::clone(&writes));
+    let me = axum::routing::get(move || {
+        let times = read.load(std::sync::atomic::Ordering::SeqCst);
+        async move { format!("{{\"name\":\"ada {times}\"}}") }
+    })
+    .patch(move |headers: HeaderMap| {
+        let signed_in = headers.contains_key("cookie");
+        write.fetch_add(usize::from(signed_in), std::sync::atomic::Ordering::SeqCst);
+        async move {
+            match signed_in {
+                true => axum::http::StatusCode::NOT_FOUND,
+                false => axum::http::StatusCode::UNAUTHORIZED,
+            }
+        }
+    });
+    let app = axum::Router::new().route("/me", me);
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    for (cookie, name, number) in [(COOKIE, "user A", "1"), (SECOND, "user B", "2")] {
+        fixture.capture(&host, cookie).await;
+        let save = ["sign-in", "save", "--request", number, "--name", name];
+        fixture.command(&save).await.unwrap();
+    }
+    let file = fixture.dir.join("request.txt");
+    let request = format!("PATCH /me HTTP/1.1\nHost: {host}\n\n{{\"name\":\"eve\"}}");
+    std::fs::write(&file, request).unwrap();
+    let opened = fixture
+        .command(&[
+            "replay",
+            "open",
+            "--request-file",
+            file.to_str().unwrap(),
+            "--scheme",
+            "http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--sign-in",
+            "user A",
+        ])
+        .await
+        .unwrap();
+    let tab = data(&opened)["id"].as_str().unwrap().to_string();
+    let change = |how: &[&'static str]| {
+        let args = [&["access", "change", "--tab-id", &*tab], how].concat();
+        let args: Vec<_> = args.into_iter().map(String::from).collect();
+        let fixture = &fixture;
+        async move {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            fixture.command(&args).await
+        }
+    };
+
+    let lists = change(&["--as", "user B", "--dry-run"]).await.unwrap();
+    let lists = data(&lists);
+    assert_eq!(lists["looks"][0]["number"], 1, "{lists}");
+    assert_eq!(lists["looks"].as_array().unwrap().len(), 1, "{lists}");
+    assert_eq!(lists["carries"], "user A", "{lists}");
+    let both = change(&["--as", "user B", "--signed-out"]).await;
+    assert!(both.unwrap_err().contains("cannot be used with"));
+    let nobody = change(&["--as", "user C"]).await.unwrap_err();
+    assert!(nobody.contains("user C"), "{nobody}");
+    let sent = || writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(sent(), 0);
+
+    let refused = change(&["--signed-out"]).await.unwrap();
+    assert_eq!(data(&refused)["verdict"], "refused", "{refused}");
+    let changed = change(&["--as", "user B", "--look", "1"]).await.unwrap();
+    let changed = data(&changed);
+    assert_eq!((&changed["verdict"], sent()), (&json!("changed"), 1));
+    assert_eq!(
+        changed["changes"],
+        json!([{ "at": "name", "old": "\"ada 0\"", "new": "\"ada 1\"" }])
+    );
+    assert_eq!(changed["sent"][2]["status"], 404, "{changed}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ways_around_a_refusal_are_counted_and_tried() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // A front that knows /me by its letters, and an app that takes // for /.
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        match uri.path() {
+            "/me" => (axum::http::StatusCode::FORBIDDEN, "No entry here."),
+            "//me" => (axum::http::StatusCode::OK, "{\"name\":\"ada\"}"),
+            _ => (axum::http::StatusCode::NOT_FOUND, ""),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    fixture.capture(&host, COOKIE).await;
+    let read = fixture
+        .command(&["access", "around", "--request", "1", "--dry-run"])
+        .await;
+    assert!(read.unwrap_err().contains("401 or 403"));
+
+    let id = fixture.capture_as(&host, COOKIE, 403).await.to_string();
+    let counts = ["access", "around", "--request", "2", "--dry-run"];
+    let counts = fixture.command(&counts).await.unwrap();
+    let counts = data(&counts);
+    // The path has one part, so it has no other last slash and last letter.
+    assert_eq!(
+        (&counts["ways"], &counts["planned"]),
+        (&json!(17), &json!(38)),
+        "{counts}"
+    );
+    let tried = fixture
+        .command(&["access", "around", "--request", &id])
+        .await
+        .unwrap();
+    let tried = data(&tried);
+    assert_eq!(tried["says"], "1 of 17 ways got through.", "{tried}");
+    assert_eq!(tried["answers"][0]["way"], "//me", "{tried}");
+    assert_eq!(tried["answers"][0]["came"], "got_through", "{tried}");
+    assert_eq!(tried["sent"], 1 + 8 + 17 + 1, "{tried}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_inputs_of_a_request_are_counted_and_checked() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Puts the word between two quotes of a query.
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        match uri.query().unwrap_or_default().matches("%27").count() % 2 {
+            0 => (axum::http::StatusCode::OK, "Shoes"),
+            _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Error"),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    for method in ["GET", "POST"] {
+        let id = fixture.capture(&host, COOKIE).await;
+        let session = fixture.state.session().await;
+        let mut record = session.store.get(id).await.unwrap();
+        (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+        record.path = "/search?q=shoe".to_string();
+        session.store.insert(record).await;
+    }
+    let check = ["findings", "check-inputs", "--request"];
+    let command = |more: &[&'static str]| {
+        let args = [&check[..], more].concat();
+        async { fixture.command(&{ args }).await }
+    };
+    let counts = command(&["2", "--dry-run"]).await.unwrap();
+    let counts = data(&counts);
+    assert_eq!(counts["values"], json!(["q"]), "{counts}");
+    assert_eq!(
+        (&counts["usual"], &counts["planned"]),
+        (&json!(10), &json!(19))
+    );
+
+    let checked = command(&["2"]).await.unwrap();
+    let checked = data(&checked);
+    assert_eq!(checked["says"], "1 of 1 value reacted.", "{checked}");
+    let reacted = &checked["values"][0];
+    let says = "q reacts to a quote: ' gives 500, '' gives 200";
+    assert_eq!(reacted["says"], says, "{checked}");
+    let finding = [
+        "findings",
+        "get",
+        "--id",
+        reacted["finding"].as_str().unwrap(),
+    ];
+    let finding = fixture.command(&finding).await.unwrap();
+    assert_eq!(data(&finding)["title"], "q reacts to a quote", "{finding}");
+
+    let refused = command(&["4"]).await.unwrap_err();
+    assert!(
+        refused.contains("Add --can-change to send it."),
+        "{refused}"
+    );
+    let checked = command(&["4", "--can-change"]).await.unwrap();
+    assert_eq!(data(&checked)["values"][0]["says"], says, "{checked}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_through_a_cache_is_signed_out_and_counted() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Reads a path up to its `;`, and keeps what ends as a style sheet.
+    let kept = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+        let path = uri.path().to_string();
+        let (plain, mut kept) = (path.split(';').next() == Some("/me"), kept.lock().unwrap());
+        let given = kept.contains(&path) || plain && headers.contains_key("cookie");
+        if given && path.ends_with(".css") {
+            kept.insert(path.clone());
+        }
+        let answer = match (given, plain) {
+            (true, _) => (axum::http::StatusCode::OK, "{\"name\":\"ada\"}"),
+            (_, true) => (axum::http::StatusCode::UNAUTHORIZED, ""),
+            _ => (axum::http::StatusCode::NOT_FOUND, ""),
+        };
+        async move { answer }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    let id = fixture.capture(&host, COOKIE).await;
+    let check = ["access", "check", "--request", "1", "--through-cache"];
+    let why = fixture.command(&check).await.unwrap_err();
+    assert!(why.contains("HTTP shows no cache before these"), "{why}");
+
+    let store = Arc::clone(&fixture.state.session().await.store);
+    let mut record = store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    let headers = HeaderMap::from_iter([(axum::http::header::AGE, "12".parse().unwrap())]);
+    record.response = Some(MessageRecord::from_headers_and_body(&headers, b"", 0));
+    store.insert(record).await;
+    let dry_run = [&check[..], &["--dry-run"]].concat();
+    let counts = fixture.command(&dry_run).await.unwrap();
+    let counts = data(&counts);
+    assert_eq!(
+        (&counts["planned"], &counts["cache_requests"]),
+        (&json!(3 + 15), &json!(15)),
+        "{counts}"
+    );
+    let check = fixture.command(&check).await.unwrap();
+    let show = data(&check)["id"].as_str().unwrap().to_string();
+    let show = ["access", "show", "--id", &show];
+    let shown = loop {
+        let shown = fixture.command(&show).await.unwrap();
+        if data(&shown)["running"] == false {
+            break data(&shown).clone();
+        }
+    };
+    let row = &shown["rows"][0];
+    assert_eq!(row["signed_out"]["verdict"], "refused", "{shown}");
+    assert_eq!(row["cache"]["verdict"], "same", "{shown}");
+    let why = row["cache"]["why"].as_str().unwrap();
+    assert!(why.starts_with("Anybody can read it at /me;k"), "{why}");
+    assert_eq!(row["stands_out"], true, "{shown}");
     shop.abort();
 }

@@ -48,11 +48,21 @@ flowchart LR
 - `src/session.rs`：会话元数据与活动工作区；将每个会话的设置、记录、WebSocket、规则和 Fuzzer 记录持久化在 `data_dir/sessions/<session-id>`。
 - `src/session_ports.rs`：按会话分配的回环代理端口，无论当前活动会话是谁都直接写入所属会话，从而支持多会话并行抓包。每个已开启端口持有该会话唯一的可写上下文，请求直接使用该上下文。端口号从 18081 起一次性分配，保存在 `session-ports.json` 中直至会话删除。该模块还维护 Sniper 自身监听器的唯一列表，所有防止连接回环回 Sniper 的守卫逻辑都读取此列表。设计细节见 [会话端口设计](../superpowers/specs/2026-11-19-session-proxy-ports-design.md)。
 - `src/model.rs`：代理、API 与其他工具共用的事务数据模型。
+- `src/unread.rs`：会话本应读取其 HTTPS 却未能读取的主机及原因。存储层在新记录到达时更新这些信息。
+- `src/graphql.rs`：GraphQL 请求中的操作，包括名称和类型。存储层在记录请求时读取一次；HTTP、Map、Check access 和 Not called 都使用保存下来的结果。
 - `src/scanner.rs`：被动漏洞扫描器。
 - `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与 Replace 规则。
-- `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。
-- `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP 与 UDP 中继。每个会话的监听器各自中继到一个目标，默认监听回环，在允许指定设备时可监听所有网卡，并可用 Sniper 的 CA 解密 TLS。代理会将非 TLS 且非 HTTP 的 CONNECT 隧道以及透传隧道交给它（`src/proxy.rs` 中的 `serve_connect_tunnel`）。它按有界预览记录双向读取、为 Intercept 暂留读取片段、支持对话重放，并在会话的 `tcp-history/` 下按连接各存一条记录。
-- `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：会话旁运行的代理程序。Sniper 运行已安装的 Claude Code 或 Codex，并关闭其自带工具；它只能凭该次运行的令牌通过 `sniper-cli mcp` 访问 Sniper。能否发送由服务端根据会话设置、Scope 和用户的答复决定，并在发送前再次检查，见 [Agent panel](../integrations/agent-panel.md)。
+- `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。`src/fuzzer/odd.rs` 找出响应与其他不同的结果。
+- `src/import.rs`、`src/import/`：用户导入会话的文件。HAR 文件或 Burp 的 Save items 中的请求像捕获的请求一样写入存储，API 定义中的端点列入未调用端点的列表。
+- `src/access.rs`、`src/access/`、`web/access.js`：Check access。`plan.rs` 为每个端点选择一个请求，`access.rs` 以各个账号发送，`verdict.rs` 借助 `response_changes.rs` 判定响应。`cache.rs` 先以所有者身份请求一个可能被缓存的随机地址，再以未登录状态请求同一地址和一个所有者从未请求过的地址。
+- `src/access/change.rs`、`web/check-change.js`：Replay 的 Check change。先以所有者身份查看两次，以另一个账号写入一次，再查看一次。写入是否生效，以所有者得到的内容为准，不看写请求的响应。
+- `src/access/around.rs`、`web/around.js`：Try ways around。把被拒绝的 GET 的路径换成其他写法发送，并用同样的写法请求一个不存在的路径。只有两者得到的内容不同，才算绕过。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。
+- `src/at_once.rs`、`web/at-once.js`：Replay 的 Send at once。每个请求都按 Replay 的方式发送，由内置 reqwest 副本中的钩子扣住末尾，直到其他请求都就位。
+- `src/report.rs`：把发现项写成 Markdown，供 Findings 菜单、`sniper-cli` 和 Agent 使用。
+- `src/response_changes.rs`、`web/replay-changes.js`：两个响应之间的差异。Replay 的 Changes 按钮、`sniper-cli` 和 Agent 调用同一个函数；窗口只负责在显示的文本中定位每处差异。
+- `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP 与 UDP 中继。每个会话的监听器各自中继到一个目标，默认监听回环，在允许指定设备时可监听所有网卡，并可用 Sniper 的 CA 解密 TLS。代理会把不承载 HTTP 的 CONNECT 隧道交给它，其中使用 TLS 的先解密；透传隧道也交给它（`src/proxy.rs` 中的 `serve_connect_tunnel`）。它按有界预览记录双向读取、为 Intercept 暂留读取片段、支持对话重放，并在会话的 `tcp-history/` 下按连接各存一条记录。
+- `src/agent.rs`、`src/agent/`、`web/agent.js`：会话旁运行的 Agent。Sniper 运行已安装的 Claude Code、Codex、OMP 或 OpenCode，并关闭其自带工具；它只能凭该次运行的令牌通过 `sniper-cli mcp` 访问 Sniper。能否发送由服务端根据会话设置、Scope 和用户的答复决定，并在发送前再次检查，见 [Agent panel](../integrations/agent-panel.md)。
 - `src/service_map*.rs`、`web/service-map.js`：Service Map，基于当前保留的历史记录按需生成的有界投影；不发起网络探测，也不维护持久化索引，见 [Service Map](../integrations/service-map.md)。
 - `src/api.rs`：列表与详情 API、内嵌 UI、根 CA 下载以及非回环 UI 监听器的认证逻辑。
 - `src/bin/sniper-desktop.rs`：在单进程中同时运行代理与 UI 监听器，并在原生窗口中打开 UI。
@@ -68,6 +78,14 @@ flowchart LR
 ## 持久化机制
 
 文件内容在替换前都会落盘同步（fsync）。Unix 同时同步父目录；Windows 没有等价操作，改用 write-through 重命名。在 Windows 上，日志（journal）工作线程在确认命令前会先关闭句柄，因为未关闭的日志句柄会阻止删除会话时重命名其目录。日志轮转使用单独的可写句柄，因为追加模式句柄无法截断文件。快照重写会在替换目标文件前关闭源读取句柄。
+
+### 工作区与偏好设置的恢复
+
+加载时按修订号从高到低检查工作区的各份副本，使用第一份有效的。修订号相同时，优先使用 `workspace.json`，其次是 `state.json`，最后是 `snapshot.json` 中的副本。只有在 `workspace.json` 缺失或较旧时，`state.json` 才包含副本。为兼容旧版本，比 `snapshot.json` 更旧的 `state.json` 不参与选择。较新的有效工作区中没有标签页时，仍以它为准，已关闭的标签页不会恢复。
+
+以可写方式加载时，损坏的 `workspace.json` 会先保存为 `.workspace.corrupt-<UUID>.json`，再改用其他副本。只读加载不改动这些文件。读取会话 JSON 文件时发生 I/O 错误，或备份失败时，加载会停止，以免之后的保存覆盖仅存的一份。
+
+`ui-settings.json` 由写入方负责完成整个保存过程：替换文件、更新内存中的值、同步目录。窗口断开连接时也不会中断。目录同步失败会报告给调用方，之后的修改仍以磁盘上已可见的修订号为准。
 
 ### 中断的会话删除
 
@@ -96,5 +114,6 @@ Sniper 生成一枚本地根 CA 并在重启间复用。GUI 与 `sniper` 主机�
 
 ## 已知权衡
 
-- 请求正文会先完整收集，再转发给上游。
+- 请求正文会先完整收集，再转发给上游。gRPC 调用除外，除非 Intercept 或 Replace 规则需要它的正文。
 - HTTPS MITM 在客户端侧使用 HTTP/1.1，只提供 HTTP/2 的客户端（如 gRPC 客户端）除外。
+- 同一个 HTTP/2 客户端的调用共用一条到服务器的连接。超出服务器上限的调用在这里等待，在得到响应或客户端放弃之前没有记录。

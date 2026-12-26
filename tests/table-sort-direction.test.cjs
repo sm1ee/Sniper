@@ -52,8 +52,8 @@ test("Findings opens with the worst first", () => {
 test("HTTP and WebSocket history mark the sorted column in the gold the other tables use", () => {
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
   const rule = (selector) => css.match(new RegExp(`^${selector.replace(/[.]/g, "\\.")} \\{([^}]*)\\}`, "m"))?.[1] ?? "";
-  assert.match(css, /\.table-sortable\.active \{\s*color: var\(--point\);/);
-  assert.match(rule(".sort-header.active"), /color: var\(--point\);/);
+  assert.match(css, /\.table-sortable\.active \{\s*color: var\(--tab-active, var\(--point\)\);/);
+  assert.match(rule(".sort-header.active"), /color: var\(--tab-active, var\(--point\)\);/);
   // The arrow takes the header's gold rather than the dim of an idle arrow.
   assert.match(rule(".sort-header.active .sort-indicator"), /color: inherit;/);
 });

@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{pictures, Agents, AskState, Choice, Conversation, Item, Mode, Said, What};
+use super::{pictures, Agents, AskState, Choice, Conversation, File, Item, Mode, Said, Step, What};
 
 const FILE: &str = "agent.json";
+/// One that could not be read, as a later version wrote it. The pictures and the
+/// files of the session stay with it.
+pub(super) const UNREAD: &str = "agent.unread.json";
 
 /// What the file holds. The mode and what is not asked about again are left
 /// out: after a restart the agent asks before it sends.
@@ -31,6 +34,9 @@ impl Conversation {
                 if *state == AskState::Waiting {
                     *state = AskState::Ended;
                 }
+            }
+            if let What::Step(Step { file, .. }) = &mut what {
+                what = file.take().map_or(what, File::made);
             }
             Item { id, revision, what }
         });
@@ -126,7 +132,10 @@ impl Agents {
 
 fn read(path: &Path) -> Option<Kept> {
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes)
-        .inspect_err(|error| tracing::warn!(?error, "failed to read what was said to an agent"))
-        .ok()
+    let kept = serde_json::from_slice(&bytes).inspect_err(|error| {
+        tracing::warn!(?error, "failed to read what was said to an agent");
+        // The next save would go over it.
+        let _ = std::fs::rename(path, path.with_file_name(UNREAD));
+    });
+    kept.ok()
 }

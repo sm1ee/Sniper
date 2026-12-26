@@ -227,13 +227,13 @@
     return ["critical", "high", "medium", "low"].includes(severity) ? `severity-${severity}` : "severity-info";
   }
 
+  // A scan can send nearly every template, so the column names the rest.
   function supportLabel(meta) {
     const ways = [];
     if (meta.passive_supported) ways.push("Passive");
-    if (meta.active_supported) ways.push("Scan");
     // A scan sends it only where the session has an Interactsh server.
     if (meta.active_supported && meta.oast) ways.push("OAST");
-    if (ways.length) return ways.join(" · ");
+    if (ways.length || meta.active_supported) return ways.join(" · ");
     const reason = (meta.reasons || [])[0];
     return reason ? `No: ${reason}` : "No";
   }
@@ -351,15 +351,29 @@
     return parts.join(" · ");
   }
 
-  function jobLine(job) {
-    return `${job.status} · ${jobCounts(job)}`;
-  }
-
   function paceLine(job) {
     const delay = job.delay
       ? [`${job.delay.min_ms === job.delay.max_ms ? count(job.delay.min_ms) : `${count(job.delay.min_ms)}–${count(job.delay.max_ms)}`} ms apart`]
       : [];
     return [`${count(job.rate)} a second`, ...delay, `${count(job.concurrency)} templates at once`, `limit ${count(job.max_requests)}`].join(" · ");
+  }
+
+  // What a scan was started with, for the tooltips of its card and its title.
+  function jobFacts(job, started) {
+    return [`${job.auto ? "Auto" : "Manual"} scan of ${(job.targets || []).join(", ")}`,
+      `Started ${started}`,
+      `${plural(job.templates, "template")}${job.library ? ` from ${job.library}` : ""}`,
+      paceLine(job),
+      job.allow_risks?.length ? `Allowed risks: ${job.allow_risks.join(", ")}` : "",
+      job.apply_match_replace ? "Replace rules applied" : "",
+      `Saved in HTTP: ${job.history === "all" ? "every request" : "matched requests"}`].filter(Boolean).join("\n");
+  }
+
+  // What went wrong in a scan. It stands over the requests, and only then.
+  function jobNotes(job) {
+    return [...(job.warnings || []),
+      job.skipped_targets?.length ? `Not sent to ${job.skipped_targets.join(", ")}` : "",
+      job.redirects_not_followed ? `${plural(job.redirects_not_followed, "redirect")} not followed` : ""].filter(Boolean);
   }
 
   // A scan with one target says its origin once; its rows show the path.
@@ -394,7 +408,7 @@
     const ids = ["Version", "Status", "Progress", "ProgressBar", "Download", "Check", "Import", "ImportFile", "Notice", "ScopeNote",
       "More", "Switch", "ImportMenu", "Update", "UpdateNote", "AutoUpdate",
       "Search", "Severity", "Support", "OnCount", "EnableShown", "DisableShown", "Meta", "Head", "Rows", "Detail",
-      "Views", "ListControls", "ListActions", "Table", "ResultsTable", "ResultsHead", "ResultsRows", "ResultsTitle",
+      "Views", "ListControls", "ListActions", "Table", "ResultsTable", "ResultsHead", "ResultsRows", "ResultsTitle", "ResultsNote",
       "ResultsMatched", "ResultsStop", "Pagination",
       "PageMeta", "Previous", "Next", "ScanTargets", "ScanSelection", "ScanRisks", "ScanRate", "ScanDelay", "ScanConcurrency",
       "ScanMaxRequests", "ScanMatchReplace", "ScanKeepAll", "ScanPlan", "ScanStart",
@@ -599,17 +613,19 @@
         severityCell.append(element("span", `severity-badge ${severityClass(meta.severity)}`, meta.severity || "unknown"));
         const nameCell = element("td");
         nameCell.append(element("div", "templates-name", meta.name || meta.id), element("div", "recon-help", meta.id));
-        const tagsCell = element("td", "templates-tags");
-        for (const tag of (meta.tags || []).slice(0, 6)) tagsCell.append(element("span", "templates-tag", tag));
-        tagsCell.title = (meta.tags || []).join(", ");
-        row.append(toggleCell, severityCell, nameCell, element("td", "", supportLabel(meta)), tagsCell);
+        const modeCell = element("td", "", supportLabel(meta));
+        modeCell.title = meta.active_supported ? "A scan can send it" : meta.passive_supported ? "Only checks captured traffic" : "";
+        const tagsCell = element("td", "templates-tags", (meta.tags || []).join(", "));
+        tagsCell.title = tagsCell.textContent;
+        row.append(toggleCell, severityCell, nameCell, modeCell, tagsCell);
         els.Rows.append(row);
       }
       const first = total ? page * PAGE_SIZE + 1 : 0;
       els.PageMeta.textContent = total ? `${first.toLocaleString()}–${Math.min(total, first + items.length - 1).toLocaleString()} of ${total.toLocaleString()}` : "";
       els.Previous.disabled = page === 0;
       els.Next.disabled = (page + 1) * PAGE_SIZE >= total;
-      els.Meta.textContent = status?.library ? `${total.toLocaleString()} ${total === 1 ? "template" : "templates"}` : "";
+      // The library says how many there are; this, how many a search leaves.
+      els.Meta.textContent = status?.library && narrowed(filters()) ? `${total.toLocaleString()} ${total === 1 ? "template" : "templates"}` : "";
       renderBulk();
       renderViews();
     }
@@ -640,7 +656,6 @@
       return head;
     }
 
-    // A request of a scan gives the pane back to the scan.
     function closeDetail() {
       if (view === "results" && openJob) {
         openResult = null;
@@ -657,7 +672,7 @@
 
     function renderDetail() {
       els.Detail.replaceChildren();
-      els.Detail.hidden = !selected && !(view === "results" && openJob);
+      els.Detail.hidden = view === "results" && openJob ? !currentResult() : !selected;
       if (view === "results" && openJob) {
         renderResultDetail();
         return;
@@ -680,11 +695,7 @@
       field(fields, "CWE", selected.cwe);
       field(fields, "Authors", selected.authors);
       field(fields, "Path", selected.path);
-      if (selected.tags?.length) {
-        const tags = element("dd");
-        for (const tag of selected.tags) tags.append(element("span", "templates-tag", tag));
-        fields.append(element("dt", "", "Tags"), tags);
-      }
+      field(fields, "Tags", selected.tags);
       els.Detail.append(fields);
       if (selected.references?.length) {
         els.Detail.append(element("h4", "", "References"));
@@ -891,11 +902,12 @@
         const open = view === "results" && openJob?.id === job.id;
         const card = element("article", `recon-job templates-job${open ? " recon-selected" : ""}`);
         card.dataset.openScan = job.id;
-        card.title = `Started ${formatTime(job.started_at)} · ${plural(job.templates, "template")}`;
+        card.title = jobFacts(job, formatTime(job.started_at));
         const header = element("div", "recon-job-header");
         header.append(element("strong", "recon-job-target", (job.targets || []).join(", ") || "Manual scan"));
         if (job.auto) header.append(element("span", "detail-chip", "auto"));
-        header.append(element("span", `detail-chip ${job.status === "running" ? "info" : job.status === "completed" ? "ok" : "warn"}`, job.status));
+        // The counts say that a scan is through; only another end is news.
+        if (job.status !== "completed") header.append(element("span", `detail-chip ${job.status === "running" ? "info" : "warn"}`, job.status));
         if (job.status === "running") {
           const stop = element("button", "secondary-action", "Stop");
           stop.type = "button";
@@ -923,9 +935,9 @@
         button.setAttribute("aria-selected", active ? "true" : "false");
       }
       for (const node of [els.Table, els.ListControls, els.ListActions, els.Meta]) node.classList.toggle("hidden", results);
-      // One page holds the whole list: the count above says it all.
+      // One page holds the whole list.
       els.Pagination.classList.toggle("hidden", results || (page === 0 && total <= PAGE_SIZE));
-      for (const node of [els.ResultsTable, els.ResultsTitle]) node.classList.toggle("hidden", !results);
+      for (const node of [els.ResultsTable, els.ResultsTitle, els.ResultsNote]) node.classList.toggle("hidden", !results);
     }
     function resultRows() {
       let rows = (openJob?.recent || []).slice().reverse();
@@ -947,7 +959,9 @@
       const results = view === "results" && !!openJob;
       const job = openJob;
       if (!job?.matched) matchedOnly = false;
-      els.ResultsTitle.textContent = job ? `${(job.targets || []).join(", ") || "Manual scan"} · ${jobLine(job)}` : "";
+      els.ResultsTitle.textContent = job ? (job.targets || []).join(", ") || "Manual scan" : "";
+      els.ResultsTitle.title = job ? jobFacts(job, formatTime(job.started_at)) : "";
+      els.ResultsNote.replaceChildren(...(job ? jobNotes(job) : []).map((note) => element("p", "recon-warning", note)));
       els.ResultsMatched.classList.toggle("hidden", !results || !job?.matched);
       els.ResultsMatched.classList.toggle("active", matchedOnly);
       els.ResultsMatched.setAttribute("aria-pressed", matchedOnly ? "true" : "false");
@@ -980,7 +994,7 @@
       if (!rows.length) {
         const row = element("tr");
         const cell = element("td", "recon-empty", matchedOnly ? "No matches in the recent request log."
-          : job?.status === "running" ? "No requests yet." : "No requests.");
+          : job?.status === "running" ? "No requests yet" : "No requests");
         cell.colSpan = 6;
         row.append(cell);
         rows.push(row);
@@ -1035,10 +1049,7 @@
     }
     function renderResultDetail() {
       const entry = currentResult();
-      if (!entry) {
-        renderJobDetail();
-        return;
-      }
+      if (!entry) return;
       els.Detail.append(detailHead(`${entry.method} ${shortUrl(entry.url, originOf(openJob))}`));
       els.Detail.append(element("p", "recon-help", [entry.error ? "error" : entry.status ?? "—", `${count(entry.ms)} ms`, entry.template_id,
         entry.matched ? "matched" : ""].filter(Boolean).join(" · ")));
@@ -1061,24 +1072,6 @@
       const raw = rawExchange(exchange.record);
       els.Detail.append(history, element("h4", "templates-exchange-head", "Request"), element("pre", "templates-exchange", raw.request),
         element("h4", "templates-exchange-head", "Response"), element("pre", "templates-exchange", raw.response));
-    }
-
-    function renderJobDetail() {
-      const job = openJob;
-      els.Detail.append(element("h3", "", `${job.auto ? "Auto scan" : "Manual scan"} · ${job.status}`));
-      const fields = element("dl", "templates-facts");
-      field(fields, "Targets", job.targets);
-      field(fields, "Library", job.library);
-      field(fields, "Progress", jobLine(job));
-      field(fields, "Redirects not followed", job.redirects_not_followed ? count(job.redirects_not_followed) : "");
-      field(fields, "Not sent to", job.skipped_targets);
-      field(fields, "Allowed risks", job.allow_risks);
-      field(fields, "Pace", paceLine(job));
-      if (job.apply_match_replace) field(fields, "Replace", "Applied");
-      field(fields, "Saved in HTTP", job.history === "all" ? "Every request" : "Matched requests");
-      els.Detail.append(fields);
-      for (const warning of job.warnings || []) els.Detail.append(element("p", "recon-warning", warning));
-      els.Detail.append(element("p", "recon-empty", "Select a request."));
     }
 
     function scanOwner() {
@@ -1381,11 +1374,14 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: !status?.auto_update }),
       }), "Could not save the daily update");
     }));
-    on(els.Check, "click", () => act(async () => {
-      const result = await json(await fetcher("/api/templates/library/check", { method: "POST" }), "Could not reach GitHub");
-      lastCheck = { ...result, sha256: status?.library?.sha256 };
-      notice(checkLine(result));
-    }));
+    on(els.Check, "click", () => {
+      els.More.open = false;
+      return act(async () => {
+        const result = await json(await fetcher("/api/templates/library/check", { method: "POST" }), "Could not reach GitHub");
+        lastCheck = { ...result, sha256: status?.library?.sha256 };
+        notice(checkLine(result));
+      });
+    });
     on(els.Import, "click", () => els.ImportFile.click());
     on(els.ImportMenu, "click", () => {
       els.More.open = false;
@@ -1610,7 +1606,7 @@
   }
 
   const api = { createController, listQuery, nextSort, shownSortDirection, bulkRequest, narrowed, librarySummary, checkLine, progressOf, supportLabel, scanRequest, parseTargets,
-    previewLine, jobLine, paceLine, autoRequest, autoLine, yamlLines, RISKS, PAGE_SIZE };
+    previewLine, jobCounts, paceLine, autoRequest, autoLine, yamlLines, RISKS, PAGE_SIZE };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.SniperTemplates = api;
 })(typeof window !== "undefined" ? window : globalThis);

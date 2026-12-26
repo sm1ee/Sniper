@@ -28,12 +28,13 @@ function loadFunctions(names, globals = {}) {
   }
   // What draws the HTTP table leaves out the columns a person hid, and the
   // settings keep which those are. A fixture that says nothing of it hides none.
-  const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths",
+  const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths", "applyHistoryColumnWidths",
     "bindColumnDragAndDrop", "snapshotUiSettings", "applyUiSettingsSnapshot"];
   if (names.some(name => columnCallers.includes(name))) {
     names = [...new Set([...names, ...["shownHistoryColumns", "redrawHistoryColumns"].filter(name => !(name in globals))])];
     if (!names.includes("sanitizeHistoryHiddenColumns")) context.sanitizeHistoryHiddenColumns ??= (value) => value || [];
-    if (globals.state) globals.state.historyHiddenColumns ??= [];
+    if (globals.state) globals.state.historyHiddenColumns ??= [], globals.state._historyColumnsGone ??= [];
+    context.HISTORY_COLUMNS_THAT_GO ??= [];
   }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {
@@ -43,14 +44,34 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "findingsArrowNav"].includes(name))) {
     names = [...new Set([...names, ...["openFindingDetailPane", "keepFindingInView"].filter(name => !(name in globals))])];
   }
+  // A session left keeps what is unsaved in Scope, Replace and Settings. A
+  // fixture that says nothing of it has none.
+  if (names.includes("reloadSessionWorkspace") && !names.includes("keepUnsavedEdits")) {
+    context.keepUnsavedEdits ??= () => {};
+    context.restoreUnsavedEdits ??= () => {};
+  }
+  // A quit and an update ask about the same edits.
+  if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
+    context.askAboutUnsavedEdits ??= () => false;
+  }
+  // An empty response pane of Replay says whether the request changed since.
+  if (["renderReplay", "renderReplayEmptyResponse", "renderReplayResponseOnly", "clearReplayResponseForDraftChange", "keepUnsentReplayEdit", "sendReplay"].some(name => names.includes(name))) {
+    names = [...new Set([...names, ...["earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent"].filter(name => !(name in globals))])];
+    context.REPLAY_REQUEST_CHANGED ??= "The request changed since its response";
+    context._replaySendControllers ??= new Map();
+  }
   // Settings asks whether sniper-cli is on PATH each time it opens.
   if (names.includes("openDisplaySettingsModal") && !names.includes("loadCliPathStatus")) context.loadCliPathStatus ??= () => {};
   // Whatever shows or leaves a finding draws the line that says what came of
   // sending it again. A fixture without that line has none.
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "clearFindingDetail"].includes(name))) {
-    names = [...new Set([...names, ...["showFindingCheck"].filter(name => !(name in globals))])];
+    names = [...new Set([...names, ...["showFindingCheck", "showFindingSending"].filter(name => !(name in globals))])];
   }
   if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
+  // A send says which headers were typed without a space after the colon.
+  if (["sendReplayTabsAtOnce", "runFuzzerAttack", "interceptForwardPayload"].some(name => names.includes(name))) {
+    names = [...new Set([...names, ...["unspacedHeaders", "splitRawHttpMessage"].filter(name => !(name in globals))])];
+  }
   if (names.includes("replayChangesHost")) names = [...new Set([...names, "compareResponses"])];
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
@@ -59,15 +80,17 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => attackCallers.includes(name))) names = [...new Set([...names, "fuzzerFailedText", "fuzzerFailedCount"])];
   if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
   if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
+  if (names.includes("renderSequencePanel") && !names.includes("keepSequencePaste")) names = [...names, "keepSequencePaste"];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
     names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
-      "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
+      "followSequenceStepEdit", "setSequenceStepScheme", "defaultHttpPortForScheme", "urlTargetOfEdit", "requestUrlTarget"])];
   }
+  if (["resetFuzzer", "confirmFuzzerReset"].some(name => names.includes(name))) names = [...new Set([...names, "openedFuzzerBase"])];
   if (names.includes("updateFuzzerRequestText")) {
     names = [...new Set([...names, "followFuzzerRequestEdit", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
       "urlTargetOfEdit", "requestUrlTarget", "splitRawHttpMessage"])];
   }
-  if (["activeFuzzerTargetForRequest", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "setFuzzerTransport", "updateFuzzerRequestText", "runFuzzerAttack"].some(name => names.includes(name))) {
+  if (["activeFuzzerTargetForRequest", "openFuzzerFromReplay", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "setFuzzerTransport", "updateFuzzerRequestText", "runFuzzerAttack"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["fuzzerAuthoritiesMatch", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
       "fuzzerAuthorityFromSavedValue", "normalizeFuzzerTargetAuthority", "defaultHttpPortForScheme", "targetStatesEquivalent", "joinAuthority", "httpRequestAuthoritiesEquivalent",
       "normalizeHttpRequestAuthority", "authorityToTargetState", "normalizeFuzzerTargetOverride"].filter(name => !(name in globals))])];
@@ -109,13 +132,24 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
     names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
   }
+  // The Fuzzer reads its draft beside the server that is given, as Replay does.
+  if (names.includes("parseFuzzerRequestTemplate")) {
+    names = [...new Set([...names, ...["fuzzerDraftBase", "replayDraftBase", "namesARequestHost", "joinAuthority",
+      "normalizeFuzzerTargetOverride"].filter(name => !(name in globals))])];
+  }
+  // What reads the text of a Replay tab gives it the tab's own server.
+  if (names.some(name => ["deriveRepeaterRequest", "replayRequestEditCandidate", "replayTabSend", "sendReplay", "followRedirect",
+    "openFuzzerFromReplay", "duplicateReplayTab"].includes(name))) {
+    names = [...new Set([...names, ...["replayDraftBase", "namesARequestHost", "joinAuthority"].filter(name => !(name in globals))])];
+    context.URL ??= URL;
+  }
   // What sends a tab of Replay looks at the fields of its target first.
   if (names.some(name => ["sendReplay", "sendReplayTabsAtOnce"].includes(name)) && !("replayTargetFieldsAreValid" in globals)) {
     names = [...new Set([...names, "replayTargetFieldsAreValid"])];
   }
   // A refused save of the Replace rules reads them again.
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
-    names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
+    names = [...new Set([...names, "adoptNewerMatchReplaceRules", "putRuleEditsOnTop"])];
   }
   // A page in another charset is read as text by whatever shows a body.
   if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyMessageContentForRecord",
@@ -138,6 +172,7 @@ function loadFunctions(names, globals = {}) {
   }
   // A copied command says what its library changes in the URL.
   if (names.includes("fuzzerTransportState")) names = [...new Set([...names, "requestUrlTarget"])];
+  if (names.some(name => ["renderFuzzerTransport", "fuzzerRunControls"].includes(name))) names = [...new Set([...names, "fuzzerServerError"])];
   if (names.includes("requestFormatExportBlockedReason")) context.state ??= {};
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
     names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
@@ -314,6 +349,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderProxySettings", "renderOastSettingsControls"].includes(name))) {
     names = [...new Set([...names, "fillProxySetting"])];
   }
+  if (names.includes("renderProxySettings")) {
+    names = [...new Set([...names, "connectElsewhereRow", "connectElsewhereRowsValue", "renderConnectElsewhere", "readConnectElsewhere",
+      "changeConnectElsewhereRow"])];
+  }
   // Both places that show the root certificate say until when it is valid.
   if (names.some(name => ["renderProxySettings", "_applySettings"].includes(name))) {
     names = [...new Set([...names, "certificateDay"])];
@@ -348,7 +387,7 @@ function loadFunctions(names, globals = {}) {
     "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
   ];
   if (names.some(name => interceptQueueCallers.includes(name))) {
-    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload"])];
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
   }
   // The list asks what a search of the bodies found.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {

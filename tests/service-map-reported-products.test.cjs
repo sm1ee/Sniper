@@ -39,7 +39,7 @@ function element() {
 const response = payload => ({ ok: true, status: 200, json: async () => payload });
 function fixture() {
   let session = SESSION;
-  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'productFilters', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(key => [key, element()]));
+  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'productFilters', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(key => [key, element()]));
   els.panel.contains = () => true;
   const requests = [], document = { activeElement: null, body: {}, querySelector: () => null };
   // Opening an endpoint reads its parameters; these tests are about the other
@@ -124,7 +124,7 @@ test('a captured row keeps another row\'s evidence open, and its own row clears 
   assert.equal(f.state.evidence, null);
 });
 
-test('View source reads a server or exposure row the endpoint samples no longer hold', async () => {
+test('a row reads a server or exposure request the endpoint samples no longer hold', async () => {
   const value = origin();
   value.server_technologies = [{ product_id: 'spring_actuator', name: 'Spring Boot Actuator', category: 'exposure', signals: ['body'], row_count: 1, evidence: [token(77)] }];
   const f = fixture(); await f.load(snapshot([value]));
@@ -221,10 +221,10 @@ test('all-origin and direct-neighbor counts partition query and products before 
   const neighbors = Array.from({ length: 30 }, (_, i) => origin(`https://neighbor-${String(i).padStart(2, '0')}.example.com`, [observation(i < 27 ? 'nginx' : 'php', '1', i + 2)], 1, i + 2));
   main.redirects = [...neighbors.map(item => ({ target_origin: item.origin, target_path: '/', relationship: 'redirect_instruction', evidence: [] })), { target_origin: REF, target_path: '/', relationship: 'redirect_instruction', evidence: [] }];
   await f.load(snapshot([main, ...neighbors])); f.controller.selectOrigin(A); f.els.directRelations.dispatch('click'); f.filter('product', 'nginx');
-  assert.equal(cards(f).length, 24); assert.equal(cards(f)[0], A); assert.match(f.els.graphDiagnostics.textContent, /31 loaded neighbors · 0 query-hidden · 4 product\/version-hidden · 27 matching · 23 shown · 4 omitted/);
+  assert.equal(cards(f).length, 24); assert.equal(cards(f)[0], A); assert.match(f.els.graphBounds.textContent, /23 \/ 31 known direct neighbors shown · .*4 hidden by products\/versions · 27 matching neighbors .* 4 omitted by 24-card cap/);
   assert.match(f.els.graphBounds.textContent, /Pinned anchor remains visible outside product\/version filters/); assert.match(f.els.detail.innerHTML, /outside the product\/version filters/);
-  f.search('neighbor-2'); assert.equal(cards(f).length, 8); assert.match(f.els.graphDiagnostics.textContent, /31 loaded neighbors · 21 query-hidden · 3 product\/version-hidden · 7 matching · 7 shown · 0 omitted/);
-  f.els.allOrigins.dispatch('click'); assert.equal(cards(f).length, 7); assert.match(f.els.graphBounds.textContent, /7 \/ 7 matching origins · 22 hidden by query · 3 hidden by products\/versions/); assert.match(f.els.graphDiagnostics.textContent, /32 loaded origins · 22 query-hidden · 3 product\/version-hidden · 7 matching · 7 shown · 0 omitted/);
+  f.search('neighbor-2'); assert.equal(cards(f).length, 8); assert.match(f.els.graphBounds.textContent, /7 \/ 31 known direct neighbors shown · .*21 hidden by query · 3 hidden by products\/versions · 7 matching neighbors/);
+  f.els.allOrigins.dispatch('click'); assert.equal(cards(f).length, 7); assert.match(f.els.graphBounds.textContent, /7 \/ 7 matching origins · 22 hidden by query · 3 hidden by products\/versions/);
   assert.equal(f.requests.length, 1);
 });
 
@@ -268,7 +268,7 @@ for (const kind of ['body', 'link', 'peer']) test(`shown ${kind} visualization s
     assert.match(f.els.graphBounds.textContent, /2 hidden by products\/versions/);
     f.controller.selectOrigin(PEER); assert.match(f.els.detail.innerHTML, /outside the product\/version filters/);
     f.click({ serviceProductFilterClear: 'true' }); assert.match(f.els.canvas.innerHTML, /peer-only\.example\.com/);
-  } else assert.match(f.els.graphDiagnostics.textContent, /1 loaded neighbors · 0 query-hidden · 1 product\/version-hidden · 0 matching/);
+  } else assert.match(f.els.graphBounds.textContent, /0 \/ 1 known direct neighbors shown · .*1 hidden by products\/versions · 0 matching/);
 });
 
 for (const kind of ['evidence', 'body', 'link', 'html', 'peer']) for (const transition of ['generation', 'session']) test(`${transition} fence remains authoritative for pending ${kind} after local filtering`, async () => {

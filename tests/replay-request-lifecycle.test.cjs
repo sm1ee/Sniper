@@ -13,12 +13,9 @@ function setup() {
   f.a = f.tab("a"); f.b = f.tab("b"); f.seed([f.a, f.b]);
   f.a.responseRecord = { id: "redirect", status: 302,
     response: { headers: [{ name: "location", value: "/next" }] } };
-  f.preflights = []; f.replays = []; f.effects = []; f.errors = []; f.restores = [];
+  f.replays = []; f.effects = []; f.errors = []; f.restores = [];
   Object.assign(f.context, {
     AbortController, REPEATER_HISTORY_LIMIT: 100,
-    flushWorkspaceStateForReplayAction: () => {
-      const pending = deferred(); f.preflights.push(pending); return pending.promise;
-    },
     // Tab close still runs the production handler, but persistence is not the
     // subject of this fixture (covered by replay-workspace-*.test.cjs).
     flushWorkspaceState: async () => {},
@@ -49,19 +46,18 @@ function setup() {
   f.signOut = request => ({ ok: true, json: async () => ({ request }) });
   f.els.replayResponseMeta = { textContent: "" };
   for (const name of [
-    "sendReplay", "replayTargetFieldsAreValid", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
+    "sendReplay", "saveWorkspaceBesideReplay", "replayTargetFieldsAreValid", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
     "takeBackReplaySends", "replayTabOfSend", "showFailedReplaySend",
-    "parseEditableRawRequest", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
+    "parseEditableRawRequest", "unspacedHeaders", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
     "editableRequestBodyLength", "validateRawHttpBodyFraming", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayEffectiveHttpVersion", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
     "redirectTargetsSameOrigin", "isRedirectCredentialHeader", "isRedirectRequestBodyHeader",
     "readReplaySendError", "isWorkspaceRevisionConflictPayload", "replaySentDraftUnchanged", "applyReplaySentDraftIfUnchanged",
-    "targetStatesEquivalent", "replayTargetOverridePayload", "recordRepeaterHistory", "deriveRepeaterRequest",
+    "targetStatesEquivalent", "replayTargetOverridePayload", "recordRepeaterHistory", "isUnsentReplayEntry", "deriveRepeaterRequest",
     "requireOkResponse", "readApiErrorMessage", "formatStructuredApiErrorMessage",
   ]) {
     vm.runInContext(appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"))[0], f.context);
   }
-  f.resolvePreflight = async (index = 0) => { f.preflights[index].resolve(10); await settled(); };
   f.decode = async (kind = "success", index = f.replays.length - 1) => {
     const body = deferred();
     f.replays[index].resolve({ ok: kind === "success", status: kind === "conflict" ? 409 : 502,
@@ -106,10 +102,10 @@ for (const host of ["127.0.0.1", "[2001:db8::7]", "example.com"]) {
           f.syncDom();
           const pending = f.context.followRedirect();
           await settled();
-          // Preflight also persists this base request, so it must already agree
-          // with the target before either workspace validation or dispatch.
+          // The save beside the send persists this base request, so it must
+          // already agree with the target.
           assert.equal(f.a.baseRequest.host, authority);
-          await f.resolvePreflight();
+          await settled();
           const sent = JSON.parse(f.replays[0].options.body);
           assert.equal(sent.request.host, authority);
           assert.equal(sent.request.scheme, scheme);
@@ -142,7 +138,7 @@ test("a redirect to another origin takes no sign-in there, by the server's rule"
   f.signOut = request => ({ ok: true, json: async () => ({ request: { ...request,
     headers: request.headers.filter(({ name }) => name !== TOKEN.name) } }) });
   const pending = f.context.followRedirect();
-  await settled(); await f.resolvePreflight();
+  await settled();
   assert.equal(f.signOuts.length, 1);
   assert.equal(f.signOuts[0].name, undefined, "no name signs it out");
   assert.equal(f.signOuts[0].request.host, "other.example.com");
@@ -154,7 +150,7 @@ test("a redirect to another origin takes no sign-in there, by the server's rule"
 
   const same = redirected("/next");
   const following = same.context.followRedirect();
-  await same.resolvePreflight();
+  await settled();
   assert.deepEqual(same.signOuts, []);
   assert.ok(names(JSON.parse(same.replays[0].options.body).request).includes("x-auth-token"));
   await same.finish(following);
@@ -175,62 +171,49 @@ test("a redirect that could not be signed out, or whose tab went on, is not foll
       return meanwhile ? { ok: true, json: async () => ({ request }) } : refused;
     };
     await f.context.followRedirect();
-    assert.deepEqual([f.preflights, f.replays], [[], []], what);
+    assert.deepEqual(f.replays, [], what);
     assert.deepEqual(plain(f.a), f.was, what);
     assert.equal(f.toasts.length, meanwhile ? 0 : 1, what);
   }
 });
 
 for (const action of ["sendReplay", "followRedirect"]) {
-  test(`${action} owns the tab before workspace preflight and blocks repeated actions`, async () => {
-    const f = setup(), pending = f.context[action]();
+  // The request waited for the save of the workspace, for as long as the person
+  // typed on, and the clock of a slow server ran.
+  test(`${action} leaves at once, whatever becomes of the save beside it`, async () => {
+    const f = setup(), save = deferred(); f.context.flushWorkspaceState = () => save.promise;
+    const pending = f.context[action](), sentAt = f.context._replaySendControllers.get(f.a.id).sentAt;
     assert.equal(f.context.isReplayTabSending(f.a.id), true);
+    assert.ok(Date.now() - sentAt < 1000);
     await f.context.sendReplay(); await f.context.followRedirect();
-    assert.equal(f.preflights.length, 1);
-    await f.resolvePreflight();
+    await settled();
     assert.equal(f.replays.length, 1);
     const sent = JSON.parse(f.replays[0].options.body);
     assert.equal(sent.session_id, "session-a"); assert.equal(sent.expected_active_session_id, "session-a");
-    assert.equal(sent.expected_workspace_revision, 10);
+    assert.equal("expected_workspace_revision" in sent, false, "the save beside it changes the revision");
     assert.equal(sent.request.path, action === "followRedirect" ? "/next" : "/a");
+    save.reject(vm.runInContext("new WorkspaceStateConflictError({ revision: 11 })", f.context));
     await f.finish(pending);
+    assert.equal(f.a.responseRecord.id, "result");
+    assert.deepEqual([f.errors, f.restores], [[], []], "the save says itself what became of it");
     assert.equal(f.context.isReplayTabSending(f.a.id), false);
   });
 
-  for (const change of ["close", "cancel", "session reset", "session identity", "replacement"]) {
-    for (const outcome of ["success", "failure"]) {
-      test(`${action} ignores preflight ${outcome} after ${change}`, async () => {
-        const f = setup(), pending = f.context[action]();
-        await f.interrupt(change);
-        const before = f.snapshot();
-        if (outcome === "success") f.preflights[0].resolve(10);
-        else f.preflights[0].reject(vm.runInContext("new WorkspaceStateConflictError({ revision: 11 })", f.context));
-        await settled();
-        assert.equal(f.replays.length, 0);
-        await pending;
-        assert.deepEqual(plain(f.state), before.state);
-        assert.deepEqual(f.errors, before.errors); assert.deepEqual(f.restores, before.restores);
-        assert.equal(f.context._replaySendControllers.size, 0);
-      });
-    }
-  }
-
-  test(`${action} cancelled preflight cannot clear a newer send's owner`, async () => {
-    const f = setup(), old = f.context[action]();
-    f.context.cancelReplaySend();
-    const newer = f.context.sendReplay(), controller = f.context._replaySendControllers.get(f.a.id);
-    f.preflights[0].resolve(10); await settled();
+  test(`${action} is refused while a conflict of the workspace is open`, async () => {
+    const f = setup(), before = plain(f.a);
+    f.context.workspaceSaveConflictPending = true;
+    f.context.workspaceSaveConflictLatest = { revision: 11 };
+    await f.context[action]();
     assert.equal(f.replays.length, 0);
-    await old;
-    assert.equal(f.context._replaySendControllers.get(f.a.id), controller);
-    await f.resolvePreflight(1); await f.finish(newer, "newer");
-    assert.equal(f.a.responseRecord.id, "newer");
+    assert.equal(f.errors.length, 1); assert.equal(f.errors[0].name, "WorkspaceStateConflictError");
+    assert.equal(f.restores.length, 1); assert.equal(f.a.requestText, before.requestText);
+    assert.equal(f.context._replaySendControllers.size, 0);
   });
 
-  test(`${action} preflight keeps another tab's response pane intact`, async () => {
+  test(`${action} keeps another tab's response pane intact`, async () => {
     const f = setup(), pending = f.context[action]();
     f.state.activeReplayTabId = f.b.id; f.syncDom(); f.effects.length = 0;
-    await f.resolvePreflight();
+    await settled();
     assert.equal(f.effects.some(effect => effect[0] === "pane"), false);
     await f.finish(pending);
     assert.equal(f.a.responseRecord.id, "result"); assert.equal(f.b.responseRecord, null);
@@ -242,11 +225,11 @@ for (const action of ["sendReplay", "followRedirect"]) {
       : kind === "error" ? { error: "old error", record: { id: "old-error-record" } }
         : { revision: 11, replay: { tabs: [] }, fuzzer: {} };
     test(`${action} retains ownership while decoding ${kind} and ignores repeated clicks`, async () => {
-      const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+      const f = setup(), pending = f.context[action](); await settled();
       const body = await f.decode(kind);
       assert.equal(f.context.isReplayTabSending(f.a.id), true);
       await f.context.sendReplay(); await f.context.followRedirect();
-      assert.equal(f.preflights.length, 1); assert.equal(f.replays.length, 1);
+      assert.equal(f.replays.length, 1);
       body.resolve(payload); await pending;
       assert.equal(f.context.isReplayTabSending(f.a.id), false);
       if (kind !== "conflict") assert.equal(f.a.historyEntries.length, 1);
@@ -255,7 +238,7 @@ for (const action of ["sendReplay", "followRedirect"]) {
 
     for (const change of ["close", "cancel", "replacement"]) {
       test(`${action} ignores decoded ${kind} after ${change}`, async () => {
-        const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+        const f = setup(), pending = f.context[action](); await settled();
         const body = await f.decode(kind); await f.interrupt(change);
         const before = f.snapshot();
         body.resolve(payload); await pending;
@@ -269,7 +252,7 @@ for (const action of ["sendReplay", "followRedirect"]) {
     // The answer was thrown away with the request, without a word.
     for (const when of ["while the other is shown", "after the return"]) {
       test(`${action} goes on under another session and its ${kind}, decoded ${when}, is in its tab again`, async () => {
-        const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+        const f = setup(), pending = f.context[action](); await settled();
         f.els.replayFollowRedirectButton = { classList: { add() {} } };
         const leave = (id, tab) => {
           f.context.clearReplaySendInFlight();
@@ -296,10 +279,10 @@ for (const action of ["sendReplay", "followRedirect"]) {
     }
 
     test(`${action} cancelled ${kind} cannot overwrite a newer result or its history`, async () => {
-      const f = setup(), old = f.context[action](); await f.resolvePreflight();
+      const f = setup(), old = f.context[action](); await settled();
       const body = await f.decode(kind); f.context.cancelReplaySend();
       assert.equal(f.replays[0].options.signal.aborted, true);
-      const newer = f.context.sendReplay(); await f.resolvePreflight(1); await f.finish(newer, "newer");
+      const newer = f.context.sendReplay(); await settled(); await f.finish(newer, "newer");
       const before = f.snapshot(); body.resolve(payload); await old;
       assert.deepEqual(f.snapshot(), before);
       assert.equal(f.a.responseRecord.id, "newer"); assert.equal(f.a.historyEntries.length, 1);
@@ -309,10 +292,10 @@ for (const action of ["sendReplay", "followRedirect"]) {
   for (const phase of ["fetch", "body"]) {
     for (const outcome of ["resolve", "reject"]) {
       test(`${action} old ${phase} ${outcome} cannot release a newer in-flight owner`, async () => {
-        const f = setup(), old = f.context[action](); await f.resolvePreflight();
+        const f = setup(), old = f.context[action](); await settled();
         const response = phase === "body" ? await f.decode() : f.replays[0];
         f.context.cancelReplaySend();
-        const newer = f.context.sendReplay(); await f.resolvePreflight(1);
+        const newer = f.context.sendReplay(); await settled();
         const controller = f.context._replaySendControllers.get(f.a.id), before = f.snapshot();
         if (outcome === "reject") response.reject(new Error("late failure"));
         else response.resolve(phase === "body" ? { id: "old" } : { ok: true, json: async () => ({ id: "old" }) });
@@ -324,8 +307,25 @@ for (const action of ["sendReplay", "followRedirect"]) {
     }
   }
 
+  test(`${action} from an older entry keeps the newer ones`, async () => {
+    const f = setup(), text = path => `GET ${path} HTTP/1.1\r\nHost: example.com\r\n\r\n`;
+    const target = { targetScheme: "https", targetHost: "example.com", targetPort: "443" };
+    const entry = (path, answer) => ({ request: f.a.baseRequest, requestText: text(path), notice: "", ...target, responseRecord: answer ? { id: path } : null, unsent: !answer });
+    f.a.historyEntries = [entry("/one", true), entry("/two", true), entry("/draft", false)];
+    f.a.historyIndex = 0;
+    const answers = () => plain(f.a.historyEntries).map(it => it.responseRecord?.id ?? null);
+    let pending = f.context[action](); await settled(); await f.finish(pending, "again");
+    assert.deepEqual(answers(), ["/one", "/two", null, "again"]);
+    assert.equal(f.a.historyIndex, 3);
+    // An unsent edit that goes out is not there twice.
+    f.a.historyIndex = 2; f.a.responseRecord = { ...f.a.responseRecord, response: { status: 302, headers: [{ name: "Location", value: "/next" }] } };
+    pending = f.context[action](); await settled(); await f.finish(pending, "sent");
+    assert.deepEqual(answers(), ["/one", "/two", "again", "sent"]);
+    assert.equal(f.a.historyIndex, 3);
+  });
+
   test(`${action} body decoding failure is handled and releases ownership`, async () => {
-    const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+    const f = setup(), pending = f.context[action](); await settled();
     const body = await f.decode(); body.reject(new SyntaxError("invalid response")); await pending;
     assert.equal(f.context.isReplayTabSending(f.a.id), false);
     assert.equal(f.a.notice, "invalid response");
@@ -334,7 +334,7 @@ for (const action of ["sendReplay", "followRedirect"]) {
 
   test(`${action} says a failure once: in the response, or in a toast where that is not on screen`, async () => {
     for (const [tool, toasts] of [["replay", 0], ["proxy", 1]]) {
-      const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+      const f = setup(), pending = f.context[action](); await settled();
       f.state.activeTool = tool; f.toasts.length = 0;
       const body = await f.decode(); body.reject(new SyntaxError("invalid response")); await pending;
       assert.equal(f.a.notice, "invalid response", tool);
@@ -343,7 +343,7 @@ for (const action of ["sendReplay", "followRedirect"]) {
   });
 
   test(`${action} preserves a request edited while the body loads and records its response in history`, async () => {
-    const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+    const f = setup(), pending = f.context[action](); await settled();
     const body = await f.decode();
     f.a.requestText = "GET /edited HTTP/1.1\r\nHost: example.com\r\n\r\n";
     body.resolve({ id: "original" }); await pending;

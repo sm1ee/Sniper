@@ -19,7 +19,7 @@ function setup({ legacy = false } = {}) {
   Object.assign(f.context, {
     AbortController, REPEATER_HISTORY_LIMIT: 100,
     loadSelectedTransactionRecord: () => f.pendingRecord.promise,
-    flushWorkspaceStateForReplayAction: async () => 10,
+    saveWorkspaceBesideReplay() {},
     handleWorkspaceActionError: error => { throw error; },
     renderReplayResponseOnly() {}, scheduleRefresh() {},
     fetch: async (url, options) => {
@@ -30,10 +30,10 @@ function setup({ legacy = false } = {}) {
   });
   for (const name of [
     "openReplayFromSelection", "createRecordClipboardOwner", "openTransactionRecordInReplay", "isWebSocketUpgradeRecord",
-    "editableRequestFromRecord", "isRequestPreviewTruncated", "sendReplay", "replayTargetFieldsAreValid", "replayTabOfSend", "isReplayTabStillCurrent",
+    "editableRequestFromRecord", "isRequestPreviewTruncated", "sendReplay", "unspacedHeaders", "replayTargetFieldsAreValid", "replayTabOfSend", "isReplayTabStillCurrent",
     "setReplaySending", "replayEffectiveHttpVersion", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayTargetOverridePayload", "replaySentDraftUnchanged", "applyReplaySentDraftIfUnchanged", "targetStatesEquivalent",
-    "recordRepeaterHistory", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
+    "recordRepeaterHistory", "isUnsentReplayEntry", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
   ]) vm.runInContext(source(name), f.context);
   f.record = {
     id: "historical-new", kind: "http", method: "POST", scheme: "http", host: "new.example.com:8080", path: "/new",

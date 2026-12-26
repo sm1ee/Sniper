@@ -10,7 +10,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::{cache::Caches, has_random_name};
 use crate::{
+    graphql::{self, Kind},
     model::{EditableRequest, TrafficKind, TransactionRecord},
     scanner::percent_decode,
     scope::is_host_in_scope,
@@ -26,20 +28,25 @@ use crate::{
 pub enum LeftOut {
     /// Another request stands for its endpoint.
     Duplicate,
-    /// Neither GET nor HEAD.
+    /// Neither GET nor HEAD, and no GraphQL query.
     Method,
     /// A WebSocket or a tunnel.
     WebSocket,
     StaticFile,
     /// It would end the sign-in that the rest needs.
     SignsOut,
-    /// A GraphQL mutation sent by GET.
+    /// GraphQL that has a mutation in it.
     Mutation,
+    /// GraphQL by POST with a hash for its text: nothing tells what it does.
+    NoText,
     /// Nothing in it signs in, so it goes out as it did for anybody.
     NoSignIn,
     /// The URL has a key, or a code that works once.
     KeyInUrl,
     OutOfScope,
+    /// The Fuzzer, a scan or a check made it up, it got nothing, and it was not
+    /// chosen by itself.
+    Guess,
     /// None of the chosen accounts can be asked there but its own.
     NoOtherAccount,
     /// It is no longer in History.
@@ -55,9 +62,11 @@ impl LeftOut {
             Self::StaticFile => "static files",
             Self::SignsOut => "signing out",
             Self::Mutation => "GraphQL mutations",
+            Self::NoText => "GraphQL without its text",
             Self::NoSignIn => "without a sign-in",
             Self::KeyInUrl => "with a key in the URL",
             Self::OutOfScope => "outside Scope",
+            Self::Guess => "guessed by Sniper",
             Self::NoOtherAccount => "without another account",
             Self::Gone => "no longer in HTTP",
         }
@@ -82,6 +91,8 @@ pub(crate) struct Endpoint {
     pub number: u64,
     /// The request without its body.
     pub asks: EditableRequest,
+    /// `query GetOrder`: what of GraphQL it asks for.
+    pub operation: Option<String>,
     /// `scheme://host[:port]`, as a sign-in is saved for one.
     pub place: String,
     /// The saved sign-in it carries.
@@ -95,6 +106,8 @@ pub(crate) struct Plan {
     pub chosen: usize,
     pub left_out: BTreeMap<LeftOut, usize>,
     pub endpoints: Vec<Endpoint>,
+    /// The caches before their hosts, if it was asked for them.
+    pub caches: Caches,
 }
 
 impl Plan {
@@ -103,7 +116,10 @@ impl Plan {
         let ids: Vec<_> = ids.into_iter().map(|id| Some(*id)).collect();
         let (include, exclude) = session.runtime.scope_lists().await;
         let in_scope = |host: &str| is_host_in_scope(host, &include, &exclude);
-        let read = |record: &TransactionRecord| Some(Candidate::of(record, &in_scope));
+        // Somebody pointed at the only one there is. Nothing else tells that from
+        // the rows of a host.
+        let is_chosen = ids.len() == 1;
+        let read = |record: &TransactionRecord| Some(Candidate::of(record, &in_scope, is_chosen));
         let read = session.store.read_without_bodies(&ids, read).await;
         let mut plan = Self {
             chosen: ids.len(),
@@ -117,7 +133,7 @@ impl Plan {
                 Err(why) => why,
                 Ok(mut new) => {
                     let Endpoint { asks, place, .. } = &new.endpoint;
-                    new.endpoint.owner = sign_ins.carried(&asks.headers, place);
+                    new.endpoint.owner = sign_ins.owner(&asks.headers, place);
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {
                         std::collections::hash_map::Entry::Vacant(free) => {
@@ -191,10 +207,25 @@ impl Plan {
         Ok(())
     }
 
-    /// How many requests go out, if each is answered: the owner's twice.
+    /// The requests that go out, as whom, and how often through a cache.
+    pub(crate) fn reads(&self) -> serde_json::Value {
+        let each = |it: &Endpoint| {
+            serde_json::json!([it.request, it.owner, it.others, self.caches.sends(it)])
+        };
+        self.endpoints.iter().map(each).collect()
+    }
+
+    /// How many requests go out, if each is answered: the owner's twice. Without
+    /// those through a cache.
     pub(crate) fn sends(&self, signed_out: bool) -> usize {
         let each = |it: &Endpoint| 2 + it.others.len() + usize::from(signed_out);
         self.endpoints.iter().map(each).sum()
+    }
+
+    /// The most requests that go out through a cache.
+    pub(crate) fn sends_through_cache(&self) -> usize {
+        let sends = self.endpoints.iter().map(|it| self.caches.sends(it));
+        sends.sum()
     }
 
     pub(crate) fn places(&self) -> Vec<String> {
@@ -233,7 +264,7 @@ type Key = (String, String, Vec<String>);
 
 struct Candidate {
     key: Key,
-    /// Which one stands for its endpoint. A HEAD has no body to compare, what
+    /// Which one stands for its endpoint: an answer to HEAD has no body, what
     /// Sniper sent may be altered, and with one that got nothing nothing can be
     /// said: the newest of the rest it is.
     rank: (bool, bool, bool, DateTime<Utc>, u64),
@@ -241,7 +272,11 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn of(record: &TransactionRecord, in_scope: impl Fn(&str) -> bool) -> Result<Self, LeftOut> {
+    fn of(
+        record: &TransactionRecord,
+        in_scope: impl Fn(&str) -> bool,
+        is_chosen: bool,
+    ) -> Result<Self, LeftOut> {
         let upgrades = |status: Option<u16>| status == Some(101);
         let scheme = record.scheme.to_ascii_lowercase();
         if !matches!(record.kind, TrafficKind::Http)
@@ -252,13 +287,26 @@ impl Candidate {
         {
             return Err(LeftOut::WebSocket);
         }
-        if !matches!(record.method.as_str(), "GET" | "HEAD") {
-            return Err(LeftOut::Method);
+        // A row of an older version has no operations, but may have the text of
+        // them in its URL.
+        let is_read = matches!(record.method.as_str(), "GET" | "HEAD");
+        let in_url = || graphql::of(&record.path, "").filter(|_| is_read);
+        let graphql = record.graphql.clone().or_else(in_url);
+        match graphql.as_ref().map(|it| it.does) {
+            Some(Kind::Mutation) => return Err(LeftOut::Mutation),
+            // GraphQL allows no mutation by GET, and some apps send all their
+            // queries as a hash there.
+            None | Some(Kind::Unknown) if is_read => {}
+            Some(Kind::Unknown) => return Err(LeftOut::NoText),
+            Some(Kind::Query) if is_read || record.method == "POST" => {}
+            // A subscription stays open.
+            _ => return Err(LeftOut::Method),
         }
         if matches!(request_kind(record), "script" | "static") {
             return Err(LeftOut::StaticFile);
         }
-        if signs_out(record) {
+        let asks = graphql.iter().flat_map(|it| &it.names);
+        if signs_out(record) || asks.clone().any(|name| SIGNS_OUT.is_match(name)) {
             return Err(LeftOut::SignsOut);
         }
         let (path, query) = record.path.split_once('?').unwrap_or((&record.path, ""));
@@ -269,7 +317,7 @@ impl Candidate {
             let mut words = value.split(|letter: char| !letter.is_alphanumeric() && letter != '_');
             name == "query" && words.any(|word| word == "mutation")
         };
-        if query.iter().any(mutates) {
+        if graphql.is_none() && query.iter().any(mutates) {
             return Err(LeftOut::Mutation);
         }
         if !may_sign_in(&record.request.headers) {
@@ -288,15 +336,20 @@ impl Candidate {
                 Some(choice) => format!("{name}={choice}"),
                 None => name.to_string(),
             })
+            .chain(asks.cloned())
             .collect();
         names.sort();
         names.dedup();
         let group = path_group(path).unwrap_or_else(|| path.to_string());
         let good = matches!(record.status, Some(200..=299 | 304));
+        // At a name that a check made up a 200 is the page before it, once more.
+        if record.is_a_guess() && !is_chosen && (!good || has_random_name(&record.path)) {
+            return Err(LeftOut::Guess);
+        }
         Ok(Self {
             key: (place.clone(), group, names),
             rank: (
-                record.method == "GET",
+                record.method != "HEAD",
                 !record.is_sent_by_sniper(),
                 good,
                 record.started_at,
@@ -312,6 +365,7 @@ impl Candidate {
                     &record.path,
                     &record.request,
                 ),
+                operation: graphql.and_then(|it| it.title()),
                 place,
                 owner: None,
                 others: Vec::new(),
@@ -320,17 +374,18 @@ impl Candidate {
     }
 }
 
-/// Whether a request ends the sign-in: its URL says so, or its answer took the
-/// cookie back.
-fn signs_out(record: &TransactionRecord) -> bool {
-    // A word that is meant for a person can be in any language.
-    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
+/// A word that is meant for a person can be in any language.
+static SIGNS_OUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r"(?i)logout|signout|logoff|signoff|(?:^|[^a-z])(?:log|sign)[-_ +.](?:out|off)|end[-_ +]?session|revoke|disconnect|disconnett|d[eé]connect|d[eé]connexion|abmeld|auslogg|afmeld|uitlogg|cerrar[-_ +]?sesi|desconect|encerrar[-_ +]?sess|wylogu|odhl[aá]s|kijelentk|logg?a[-_ +]?ut(?:$|[^a-z])|выход|выйти|çıkış|로그아웃|ログアウト|サインアウト|退出|登出|注销|註銷",
         )
         .expect("a valid pattern")
-    });
-    if WORDS.is_match(&percent_decode(&record.path)) {
+});
+
+/// Whether a request ends the sign-in: its URL says so, or its answer took the
+/// cookie back.
+fn signs_out(record: &TransactionRecord) -> bool {
+    if SIGNS_OUT.is_match(&percent_decode(&record.path)) {
         return true;
     }
     let sent = record.request.headers.iter();
@@ -399,7 +454,7 @@ mod tests {
     }
 
     fn why(record: &TransactionRecord) -> Option<LeftOut> {
-        Candidate::of(record, |host| host != "other.example.com").err()
+        Candidate::of(record, |host| host != "other.example.com", false).err()
     }
 
     #[test]
@@ -485,10 +540,38 @@ mod tests {
         assert_eq!(why(&tunnel), Some(LeftOut::WebSocket));
     }
 
+    // A run of Try ways around left 23 of them, and the next check sent each
+    // again as everybody.
+    #[test]
+    fn a_guess_goes_out_again_only_where_it_got_something() {
+        let words = |note: &str, status: Option<u16>| {
+            let mut record = row("GET", "/x/..;/admin/users", &[SESSION], &[]);
+            (record.status, record.notes) = (status, vec![note.to_string()]);
+            why(&record).map(LeftOut::words)
+        };
+        for note in [crate::model::ACCESS_NOTE, crate::model::FUZZER_NOTE] {
+            for status in [Some(403), Some(404), Some(302), Some(500), None] {
+                assert_eq!(words(note, status), Some("guessed by Sniper"), "{status:?}");
+            }
+            assert_eq!(words(note, Some(200)), None);
+        }
+        // No site has the random names of a check, whatever it answers there.
+        for path in ["/me;k1411810ba2fe4fb.css", "/s/%2f..%2fme?k1411810ba2fe4fb"] {
+            let mut record = row("GET", path, &[SESSION], &[]);
+            record.notes = vec![crate::model::ACCESS_NOTE.to_string()];
+            assert_eq!(why(&record), Some(LeftOut::Guess), "{path}");
+            record.notes.clear();
+            assert_eq!(why(&record), None, "{path}");
+        }
+        // Somebody chose what Replay sent, and what a browser asked for is no guess.
+        assert_eq!(words(REPLAY_NOTE, Some(403)), None);
+        assert_eq!(words("", Some(403)), None);
+    }
+
     #[test]
     fn one_request_stands_for_an_endpoint() {
         let of = |path: &str| {
-            Candidate::of(&row("GET", path, &[SESSION], &[]), |_| true)
+            Candidate::of(&row("GET", path, &[SESSION], &[]), |_| true, false)
                 .ok()
                 .unwrap()
         };
@@ -532,9 +615,107 @@ mod tests {
         }
         let best = rows
             .iter()
-            .filter_map(|row| Candidate::of(row, |_| true).ok());
+            .filter_map(|row| Candidate::of(row, |_| true, false).ok());
         let best = best.max_by_key(|it| it.rank).unwrap();
         assert_eq!(best.endpoint.number, 2);
+    }
+
+    fn graphql(body: serde_json::Value) -> TransactionRecord {
+        let mut record = row("POST", "/graphql", &[SESSION], &[]);
+        record.request.body_preview = body.to_string();
+        record.graphql = graphql::of_record(&record);
+        record
+    }
+
+    #[test]
+    fn only_a_query_of_graphql_goes_out_again() {
+        let query = |text: &str| serde_json::json!({ "query": text });
+        let by = |text: &str| why(&graphql(query(text)));
+        assert_eq!(by("query GetOrder { order(id: 1) { id } }"), None);
+        assert_eq!(
+            by("query Find { find(text: \"mutation\") { id } } # mutation"),
+            None
+        );
+        assert_eq!(by("mutation Pay { pay }"), Some(LeftOut::Mutation));
+        assert_eq!(
+            by("# query A {a}\nmutation { pay }"),
+            Some(LeftOut::Mutation)
+        );
+        assert_eq!(
+            by("query A { a } mutation Pay { pay }"),
+            Some(LeftOut::Mutation)
+        );
+        assert_eq!(by("subscription News { news }"), Some(LeftOut::Method));
+        assert_eq!(by("query Me { logout }"), None);
+        assert_eq!(by("query Logout { a }"), Some(LeftOut::SignsOut));
+        assert_eq!(by("tent"), Some(LeftOut::Method));
+        let batch = serde_json::json!([query("query A { a }"), query("mutation Pay { pay }")]);
+        assert_eq!(why(&graphql(batch)), Some(LeftOut::Mutation));
+        let hash =
+            serde_json::json!({ "extensions": { "persistedQuery": { "sha256Hash": "9f" } } });
+        assert_eq!(why(&graphql(hash.clone())), Some(LeftOut::NoText));
+        let batch = serde_json::json!([query("query A { a }"), hash]);
+        assert_eq!(why(&graphql(batch)), Some(LeftOut::NoText));
+        // Nothing says that another method only reads.
+        let mut put = graphql(query("{ a }"));
+        put.method = "PUT".to_string();
+        assert_eq!(why(&put), Some(LeftOut::Method));
+        // An older version wrote no operations with its rows.
+        let mut old = graphql(query("{ a }"));
+        old.graphql = None;
+        assert_eq!(why(&old), Some(LeftOut::Method));
+        // By GET, a word of the text alone does not make it a mutation.
+        let get = |text: &str| row("GET", &format!("/graphql?query={text}"), &[SESSION], &[]);
+        assert_eq!(why(&get("{find(text:\"mutation\"){id}}")), None);
+        assert_eq!(
+            why(&get("{a}&query=mutation{pay}")),
+            Some(LeftOut::Mutation)
+        );
+        assert_eq!(why(&get("subscription{news}")), Some(LeftOut::Method));
+    }
+
+    #[test]
+    fn a_get_with_a_hash_for_its_text_goes_out_again() {
+        let hash = r#"extensions={"persistedQuery":{"sha256Hash":"9f"}}"#;
+        let get = |method: &str, name: &str, body: &str| {
+            let path = format!("/graphql?operationName={name}&{hash}");
+            let mut record = row(method, &path, &[SESSION], &[]);
+            record.request.body_preview = body.to_string();
+            record.graphql = graphql::of_record(&record);
+            assert!(record.graphql.is_some(), "{path} {body}");
+            record
+        };
+        assert_eq!(why(&get("GET", "GetOrder", "")), None);
+        assert_eq!(why(&get("HEAD", "GetOrder", "")), None);
+        let mut old = get("GET", "GetOrder", "");
+        old.graphql = None;
+        assert_eq!(why(&old), None, "of an older version");
+        assert_eq!(why(&get("GET", "Logout", "")), Some(LeftOut::SignsOut));
+        assert_eq!(why(&get("POST", "GetOrder", "")), Some(LeftOut::NoText));
+        for (text, expected) in [
+            ("mutation { pay }", LeftOut::Mutation),
+            ("subscription { news }", LeftOut::Method),
+        ] {
+            let body = serde_json::json!({ "query": text }).to_string();
+            assert_eq!(why(&get("GET", "", &body)), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_operation_is_one_endpoint_whatever_its_variables() {
+        let of = |query: &str, id: u32| {
+            let asks = serde_json::json!({ "query": query, "variables": { "id": id } });
+            let candidate = Candidate::of(&graphql(asks), |_| true, false).ok().unwrap();
+            (candidate.key, candidate.endpoint.operation)
+        };
+        let order = "query GetOrder($id: ID!) { order(id: $id) { id } }";
+        assert_eq!(of(order, 1001), of(order, 1002));
+        assert_eq!(of(order, 1001).1.unwrap(), "query GetOrder");
+        assert_ne!(
+            of(order, 1001).0,
+            of("query GetUser { user { id } }", 1001).0
+        );
+        assert_ne!(of("{ order { id } }", 1).0, of("{ user { id } }", 1).0);
     }
 
     #[test]

@@ -82,6 +82,15 @@ test("Hide takes the finding from the list, the badge and the marks, and reads t
   assert.equal(f.c.selectedFindingId, "b");
 });
 
+// Another window had it hidden, and this list is read again a moment later.
+test("one that is hidden already goes from the list without a word", async () => {
+  const f = fixture([finding("a"), finding("b")]);
+  await f.c.loadFindings();
+  [f.hidden, f.shown] = [[f.shown[0]], [f.shown[1]]];
+  await f.c.hideFindings(["a"]);
+  assert.deepEqual([f.rows(), f.toasts.length, f.failed.length], ["b", 0, 0]);
+});
+
 test("a closed row stands for all its findings, an open one for itself", async () => {
   const same = ["a", "b", "c"].map((id) => finding(id, "Missing header"));
   const f = fixture([...same, finding("d")]);
@@ -97,6 +106,32 @@ test("a closed row stands for all its findings, an open one for itself", async (
   f.c.selectedFindingId = "a";
   await f.c.hideFindings(["a"]);
   assert.deepEqual([f.c.selectedFindingId, f.rows()], ["b", "b,d"]);
+});
+
+test("a report is copied as the server wrote it, for the session that was asked", async () => {
+  const f = fixture([]), copied = [], asked = [];
+  const c = loadFunctions(["copyFindingsReport", "createRecordClipboardOwner", "sessionQueryPath", "requireOkResponse", "readApiErrorMessage"], {
+    state: {}, currentSessionId: () => f.session, URLSearchParams,
+    copyTextToClipboard: async (text, { isCurrent }) => isCurrent() && copied.push(text), showToast: (message) => f.toasts.push(message),
+    handleClipboardActionError: (error) => f.failed.push(error.message),
+    async fetch(url) {
+      asked.push(url);
+      return url.includes("gone")
+        ? { ok: false, status: 404, headers: { get: () => "text/plain" }, text: async () => "There is no finding gone." }
+        : { ok: true, json: async () => "# One\n" };
+    },
+  });
+  const target = { sessionId: "session-a", clipboardSessionGeneration: 0 };
+  await c.copyFindingsReport({ ...target, findings: ["a", "b"] });
+  assert.deepEqual([asked[0], copied.join()], ["/api/findings/report?ids=a,b&session_id=session-a", "# One\n"]);
+  await c.copyFindingsReport({ ...target, findings: ["a"] });
+  assert.deepEqual(f.toasts, ["Copied report of 2 findings", "Copied report"]);
+  await c.copyFindingsReport({ ...target, findings: ["gone"] });
+  assert.deepEqual([copied.length, f.failed.join()], [2, "There is no finding gone."]);
+  const late = c.copyFindingsReport({ ...target, findings: ["a"] });
+  f.session = "session-b";
+  await late;
+  assert.deepEqual([copied.length, f.toasts.length], [2, 2]);
 });
 
 test("the hidden ones are in the same list until the last is shown again", async () => {

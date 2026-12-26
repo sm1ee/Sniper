@@ -13,8 +13,7 @@ function setup() {
   for (const name of ['handleExternalSessionChanged', 'hasPendingWorkspaceStateSave',
     'expectedActiveSessionIdForWrite', 'retireFindingActionProgress', 'applyWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset',
     'createSession', 'viewSessionById', 'loadSessions']) vm.runInContext(source(name), f.context);
-  for (const name of ['flushSequenceDraftBeforeExternalSessionReload', 'flushTargetScopeDraft',
-    'flushMatchReplaceDraft', 'flushSequenceDraft', 'flushAllPendingAnnotations']) {
+  for (const name of ['flushSequenceDraftBeforeExternalSessionReload', 'flushSequenceDraft', 'flushAllPendingAnnotations']) {
     f.context[name] = async () => { f.log.push(name); return true; };
   }
   Object.assign(f.context, {
@@ -57,8 +56,8 @@ test('stale event entry cannot touch a different current workspace', async () =>
 });
 
 const phases = {
-  sequence: 'flushSequenceDraftBeforeExternalSessionReload', target: 'flushTargetScopeDraft',
-  match: 'flushMatchReplaceDraft', annotations: 'flushAllPendingAnnotations', cleanup: 'cleanupWsReplayTabsBeforeStateReset',
+  sequence: 'flushSequenceDraftBeforeExternalSessionReload',
+  annotations: 'flushAllPendingAnnotations', cleanup: 'cleanupWsReplayTabsBeforeStateReset',
 };
 for (const [phase, name] of Object.entries(phases)) for (const change of ['owner', 'generation']) {
   test(`${phase} await cannot resume into a newer ${change}`, async () => {

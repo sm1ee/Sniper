@@ -817,6 +817,8 @@ pub struct SessionContext {
     pub recon: Arc<crate::recon::ReconStore>,
     pub template_scans: Arc<crate::templates::scan::TemplateScanStore>,
     pub access: Arc<crate::access::AccessStore>,
+    pub(crate) scripts_left: Arc<crate::not_called::scripts::Left>,
+    pub(crate) texts_read: Arc<crate::not_called::TextsRead>,
     pub oast: Arc<crate::oast::OastStore>,
     pub workspace: Arc<WorkspaceStateStore>,
     websocket_journal_tx: Option<mpsc::Sender<WebSocketJournalCommand>>,
@@ -826,6 +828,8 @@ pub struct SessionContext {
     /// Each full save holds a clone until the journals are empty, so the count
     /// says whether one is under way.
     full_save: Arc<()>,
+    /// When the last full save began that rows waited for, and whether it worked.
+    pub(crate) last_immediate_save: AsyncMutex<Option<(std::time::Instant, bool)>>,
     confirmed_transaction_compaction_sequence: Arc<AtomicU64>,
     /// Held through the write, not just the debounce: a slow disk must not
     /// accumulate a new context-owning task every debounce interval.
@@ -979,6 +983,8 @@ impl SessionContext {
             max_entries,
             store,
             listed_refusals: Default::default(),
+            scripts_left: Default::default(),
+            texts_read: Default::default(),
             runtime,
             intercepts: Arc::new(InterceptQueue::new()),
             response_intercepts: Arc::new(ResponseInterceptQueue::new()),
@@ -1041,6 +1047,7 @@ impl SessionContext {
             mutation_lock: Arc::new(AsyncMutex::new(())),
             persist_lock: Arc::new(AsyncMutex::new(())),
             full_save: Arc::new(()),
+            last_immediate_save: Default::default(),
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
@@ -1393,8 +1400,7 @@ impl SessionContext {
     /// and again until one works. So what it leaves unsaved is lost in a crash:
     /// the event log says so once, and the window for as long as it lasts.
     async fn tell_unsaved_capture(&self, error: Option<&anyhow::Error>) {
-        let unsaved =
-            self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await;
+        let unsaved = self.has_unsaved_capture().await;
         let first = {
             let mut reason = self.unsaved_reason.lock().unwrap();
             match error {
@@ -1419,6 +1425,23 @@ impl SessionContext {
                 )
                 .await;
         }
+    }
+
+    /// Whether a journal did not take a row or a frame, so that only a full save has it.
+    async fn has_unsaved_capture(&self) -> bool {
+        self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await
+    }
+
+    /// Saves what came since a full save, for whoever cannot wait for another.
+    /// The journals have the traffic. Fails if they lack some of it.
+    pub(crate) async fn persist_since_full_save(&self) -> Result<()> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.settle_journals().await?;
+        anyhow::ensure!(
+            !self.has_unsaved_capture().await,
+            "captured traffic is not in the journals"
+        );
+        self.persist_state_only().await
     }
 
     pub fn unsaved_capture(&self) -> Option<String> {
@@ -1860,21 +1883,30 @@ impl SessionContext {
     /// already. The listed one takes the new request when its own is gone, by
     /// Clear history or by retention: it could not be opened any more, and no
     /// row in History would show the issue.
-    pub async fn list_finding(&self, finding: ScannerFinding, generation: u64) -> Option<Uuid> {
+    pub async fn list_finding(
+        self: &Arc<Self>,
+        finding: ScannerFinding,
+        generation: u64,
+    ) -> Option<Uuid> {
         if let Some(listed) = self.scanner.listed_request(&finding).await {
-            if self.store.contains(listed).await {
-                return None;
+            if !self.store.contains(listed).await {
+                return self
+                    .scanner
+                    .replace_listed(finding, listed, generation)
+                    .await;
             }
-            return self
-                .scanner
-                .replace_listed(finding, listed, generation)
-                .await;
-        }
-        let id = finding.id;
-        self.scanner
-            .push_if_generation(finding, generation)
+        } else if self
+            .scanner
+            .push_if_generation(finding.clone(), generation)
             .await
-            .then_some(id)
+        {
+            return Some(finding.id);
+        }
+        // Listed before, or a moment ago by the answer of another host.
+        if self.scanner.add_address(&finding, generation).await {
+            self.schedule_state_persist();
+        }
+        None
     }
 
     /// Persists everything except transactions and websockets. Those two are
@@ -2141,17 +2173,20 @@ fn close_restored_open_responses(records: &mut [TransactionRecord]) {
 }
 
 fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> bool {
-    let closed_at = Utc::now();
     let mut changed = false;
     for record in records {
         if record.closed_at.is_none() {
-            record.duration_ms.get_or_insert_with(|| {
-                closed_at
-                    .signed_duration_since(record.started_at)
-                    .num_milliseconds()
-                    .max(0) as u64
-            });
-            record.closed_at = Some(closed_at);
+            // It ended while nothing ran here. Its last frame is the last that is
+            // known of it, and one without a frame has no duration to show.
+            let last = record.frames.last().map(|frame| frame.captured_at);
+            if let Some(last) = last {
+                record.duration_ms.get_or_insert_with(|| {
+                    last.signed_duration_since(record.started_at)
+                        .num_milliseconds()
+                        .max(0) as u64
+                });
+            }
+            record.closed_at = Some(last.unwrap_or(record.started_at));
             record
                 .notes
                 .push("Sniper restarted before this WebSocket session was closed.".to_string());
@@ -4096,7 +4131,10 @@ fn default_session_metadata(name: &str) -> SessionMetadata {
 /// A group's name as it is kept, held to a session name's rules. None takes
 /// the session out of its group.
 fn session_group_name(group: Option<&str>) -> Result<Option<String>> {
-    let Some(group) = group.map(str::trim).filter(|group| !group.is_empty()) else {
+    // Default is the session list's name for no group: one with that name would
+    // stand beside it and look the same.
+    let named = |group: &&str| !group.is_empty() && !group.eq_ignore_ascii_case("default");
+    let Some(group) = group.map(str::trim).filter(named) else {
         return Ok(None);
     };
     if group.len() > MAX_SESSION_NAME_BYTES {
@@ -4122,7 +4160,10 @@ fn normalize_session_name(name: Option<&str>, now: DateTime<Utc>) -> Result<Stri
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Session {}", now.format("%Y-%m-%d %H:%M")));
+        .unwrap_or_else(|| {
+            let local = now.with_timezone(&chrono::Local);
+            format!("Session {}", local.format("%Y-%m-%d %H:%M"))
+        });
     Ok(normalized)
 }
 
@@ -4597,12 +4638,35 @@ fn response_is_open(record: &TransactionRecord) -> bool {
     (record.notes.iter()).any(|note| note == STREAMING_NOTE || note == UNSAVED_RESPONSE_NOTE)
 }
 
+fn take_annotations(row: &mut TransactionRecord, from: &TransactionRecord) {
+    row.notes.clone_from(&from.notes);
+    row.color_tag.clone_from(&from.color_tag);
+    row.user_note.clone_from(&from.user_note);
+    row.annotation_revision = from.annotation_revision;
+    (row.annotation_client_versions).clone_from(&from.annotation_client_versions);
+}
+
+/// `line` with the annotations of its row in the metadata, if it differs from
+/// that in nothing else: its bodies are the row's then.
+fn line_under_annotations(
+    line: &TransactionRecord,
+    row: &TransactionRecord,
+) -> Option<TransactionRecord> {
+    let mut annotated = line.clone();
+    take_annotations(&mut annotated, row);
+    crate::store::strip_transaction_bodies(&mut annotated);
+    let [line, row] = [&annotated, row].map(|row| serde_json::to_vec(row).ok());
+    (line.is_some() && line == row).then_some(annotated)
+}
+
 /// The rows the metadata file has and `read` does not: the transactions file
 /// lost them. Their bodies are gone with it, the rest is not. For one that was
 /// finished or changed after a save, `read` can still have the line of that save.
+/// Where only its annotations changed, that line has its bodies, and `read` gets
+/// the annotations.
 fn rows_only_in_metadata(
     storage_dir: &Path,
-    read: &TransactionLines,
+    read: &mut TransactionLines,
 ) -> Option<(Vec<TransactionRecord>, usize)> {
     let len = fs::metadata(transactions_path(storage_dir)).map_or(0, |file| file.len());
     // The one of the longer file has the rows that were added last.
@@ -4613,26 +4677,35 @@ fn rows_only_in_metadata(
     let of = known.len();
     // Only where a line was cut: metadata that a crash left beside a whole new
     // file can have offsets past its end too.
-    let cut_off = |at: &BodyLocator| read.skipped > 0 && at.offset + u64::from(at.len) > len;
-    let lines: HashMap<_, _> = (read.records.iter())
-        .map(|(record, _)| (record.id, record))
+    let was_cut = read.skipped > 0;
+    let cut_off = |at: &BodyLocator| was_cut && at.offset + u64::from(at.len) > len;
+    let lines: HashMap<_, _> = (read.records.iter().enumerate())
+        .map(|(index, (record, _))| (record.id, index))
         .collect();
     let mut seen = HashSet::new();
-    let rows = known
-        .into_iter()
-        .filter(|(record, at)| {
-            lines.get(&record.id).is_none_or(|line| {
-                response_is_open(line) && !response_is_open(record)
-                    // One ID with two numbers is two rows.
-                    || line.sequence == record.sequence
-                        && (cut_off(at) || record.annotation_revision > line.annotation_revision)
-            }) && seen.insert(record.id)
-        })
-        .map(|(mut record, _)| {
+    let mut rows = Vec::new();
+    for (mut record, at) in known {
+        if let Some(index) = lines.get(&record.id) {
+            let line = &mut read.records[*index].0;
+            let was_open = response_is_open(line) && !response_is_open(&record);
+            let is_newer = record.annotation_revision > line.annotation_revision;
+            // One ID with two numbers is two rows.
+            let is_older_line = line.sequence == record.sequence && (cut_off(&at) || is_newer);
+            if !was_open && !is_older_line {
+                continue;
+            }
+            if let Some(annotated) = line_under_annotations(line, &record).filter(|_| !was_open) {
+                if record.annotation_revision >= line.annotation_revision {
+                    *line = annotated;
+                }
+                continue;
+            }
+        }
+        if seen.insert(record.id) {
             record.notes.push(LOST_BODIES_NOTE.to_string());
-            record
-        })
-        .collect();
+            rows.push(record);
+        }
+    }
     Some((rows, of))
 }
 
@@ -5274,8 +5347,8 @@ fn load_session_snapshot_with_mode(
         Some(located) => Some(located),
         None => {
             let mut lines = read_transaction_lines(storage_dir)?;
-            let none = TransactionLines::default();
-            let read = lines.as_ref().unwrap_or(&none);
+            let mut none = TransactionLines::default();
+            let read = lines.as_mut().unwrap_or(&mut none);
             let (lost, of, listed) = match rows_only_in_metadata(storage_dir, read) {
                 Some((rows, of)) => {
                     without_bodies = rows;
@@ -5312,11 +5385,7 @@ fn load_session_snapshot_with_mode(
                     .ok_or_else(|| {
                         anyhow!("failed to read a repeated transaction row from its stored offset")
                     })?;
-                full.notes = record.notes;
-                full.color_tag = record.color_tag;
-                full.user_note = record.user_note;
-                full.annotation_revision = record.annotation_revision;
-                full.annotation_client_versions = record.annotation_client_versions;
+                take_annotations(&mut full, &record);
                 records.push(full);
             } else {
                 let mut record = record;
@@ -8084,11 +8153,47 @@ mod tests {
 
         let restored = &records[0];
         assert!(restored.closed_at.is_some());
-        assert!(restored.duration_ms.unwrap_or_default() >= 5_000);
         assert!(restored
             .notes
             .iter()
             .any(|note| note.contains("restarted before this WebSocket session was closed")));
+    }
+
+    // Sniper can be started again days after it was killed.
+    #[test]
+    fn a_websocket_that_a_restart_closed_ended_with_its_last_frame() {
+        let started_at = Utc::now() - ChronoDuration::days(1);
+        let frame = |seconds: i64| {
+            serde_json::json!({
+                "captured_at": started_at + ChronoDuration::seconds(seconds),
+                "direction": "server_to_client", "kind": "text",
+            })
+        };
+        let open = |frames: serde_json::Value| {
+            serde_json::from_value::<WebSocketSessionRecord>(serde_json::json!({
+                "id": Uuid::new_v4(), "started_at": started_at, "closed_at": null,
+                "duration_ms": null, "scheme": "wss", "host": "example.com",
+                "path": "/ws", "status": 101, "response": null, "frames": frames, "notes": [],
+                "request": MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+            }))
+            .unwrap()
+        };
+        let mut records = [
+            open(serde_json::json!([frame(1), frame(6)])),
+            open(serde_json::json!([])),
+        ];
+        assert!(super::close_restored_open_websockets(&mut records));
+        let [spoke, silent] = records;
+        let end = started_at + ChronoDuration::seconds(6);
+        assert_eq!(
+            (spoke.closed_at, spoke.duration_ms),
+            (Some(end), Some(6_000))
+        );
+        assert_eq!(
+            (silent.closed_at, silent.duration_ms),
+            (Some(started_at), None)
+        );
+        assert!(!super::close_restored_open_websockets(&mut [spoke, silent]));
     }
 
     #[tokio::test]
@@ -8737,6 +8842,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let long_blank = " \t\n\u{2003}".repeat(100);
+        // The hour of the person, as in the Created column of the same row.
+        let local = now.with_timezone(&chrono::Local);
+        let expected = local.format("Session %Y-%m-%d %H:%M").to_string();
         for name in [
             None,
             Some(""),
@@ -8744,10 +8852,7 @@ mod tests {
             Some(long_blank.as_str()),
         ] {
             super::validate_session_creation_name(name).unwrap();
-            assert_eq!(
-                super::normalize_session_name(name, now).unwrap(),
-                "Session 2026-10-10 12:34"
-            );
+            assert_eq!(super::normalize_session_name(name, now).unwrap(), expected);
         }
         for name in ["a\nb", "a\0b", "Review"] {
             let raw = format!(" \u{2003}{name}\t ");
@@ -9031,9 +9136,13 @@ mod tests {
             2
         );
 
-        // A blank name takes the session out of its group.
-        registry.set_session_group(plain.id, Some("  ")).unwrap();
-        assert_eq!(listed(&registry, plain.id).group, None);
+        // A blank name takes the session out of its group, and so does the one
+        // that the list has for no group.
+        for none in ["  ", " default "] {
+            registry.set_session_group(plain.id, Some("acme")).unwrap();
+            registry.set_session_group(plain.id, Some(none)).unwrap();
+            assert_eq!(listed(&registry, plain.id).group, None, "{none:?}");
+        }
         assert!(registry.set_session_group(made.id, Some("a\nb")).is_err());
         assert!(registry
             .set_session_group(
@@ -11001,7 +11110,10 @@ mod tests {
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!(
                                 "Session {}",
-                                created.created_at.format("%Y-%m-%d %H:%M")
+                                created
+                                    .created_at
+                                    .with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M")
                             ))
                     );
                     assert_eq!(created.created_at, created.updated_at);
@@ -12200,6 +12312,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
@@ -13797,12 +13910,63 @@ mod tests {
                 } else {
                     assert_eq!(row.duration_ms, 42, "{what}");
                 }
-                assert!(super::bodies_are_lost(&row), "{what}");
+                // The line of the save before has the bodies that a note is on,
+                // and of an update nobody knows what it changed.
+                let lost = usize::from(change == "an update");
+                assert_eq!(super::bodies_are_lost(&row), lost == 1, "{what}");
                 drop(opened);
                 let (rows, with_bodies, events, copies) = opened_history(&registry, id).await;
-                assert_eq!((rows, with_bodies), (ids.clone(), 5), "{what}");
-                assert_eq!((events.len(), copies), (1, 1), "{what}");
-                assert!(events[0].starts_with("1 of 6 requests"), "{events:?}");
+                assert_eq!((rows, with_bodies), (ids.clone(), 6 - lost), "{what}");
+                assert_eq!((events.len(), copies), (lost, lost), "{what}");
+                assert!(events.iter().all(|it| it.starts_with("1 of 6 requests")));
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The note was in the metadata and the bodies in the line of the save before,
+    // and the row had lost its bodies.
+    #[tokio::test]
+    async fn a_history_file_cut_short_keeps_the_bodies_under_a_note() {
+        let changes = [
+            (None, Some("one")),
+            (Some("red"), None),
+            (Some("blue"), Some("two")),
+        ];
+        for (tenths, (color, note)) in (1..10).flat_map(|at| changes.map(|change| (at, change))) {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let own = |text: Option<&str>| text.map(|text| Some(text.to_string()));
+            let noted = (session.store).update_annotations(ids[1], own(color), own(note));
+            noted.await.unwrap();
+            session.store.settle_journal().await.unwrap();
+            drop(session);
+            // A load adds the row at the end, and leaves the line it had.
+            drop(registry.load_context(id).unwrap());
+            cut_history_file(&dir, tenths);
+            let left = std::fs::read(super::transactions_path(&dir)).unwrap();
+            let left: HashSet<_> = (left.split(|byte| *byte == b'\n'))
+                .filter_map(|line| serde_json::from_slice::<TransactionRecord>(line).ok())
+                .map(|row| row.id)
+                .collect();
+            let lost = 6 - left.len();
+            for time in ["opened", "opened again"] {
+                let what = format!("{tenths} tenths left, {time}");
+                let (rows, with_bodies, events, copies) = opened_history(&registry, id).await;
+                assert_eq!((rows, with_bodies), (ids.clone(), left.len()), "{what}");
+                let damaged = usize::from(lost > 0);
+                assert_eq!((events.len(), copies), (damaged, damaged), "{what}");
+                let says = format!("{lost} of 6 requests");
+                assert!(events.iter().all(|it| it.starts_with(&says)), "{events:?}");
+                let opened = registry.load_context(id).unwrap();
+                let row = opened.store.get(ids[1]).await.unwrap();
+                let has = (row.color_tag.as_deref(), row.user_note.as_deref());
+                assert_eq!((has, row.annotation_revision), ((color, note), 1), "{what}");
+                // What a save makes of it has all that the load had.
+                opened.persist().await.unwrap();
+                let rows = whole_rows(&opened).await;
+                drop(opened);
+                assert_opens_with(&registry, id, &rows, &what).await;
             }
             let _ = std::fs::remove_dir_all(data_dir);
         }
@@ -16540,6 +16704,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         }
     }
 

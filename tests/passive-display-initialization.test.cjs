@@ -691,7 +691,7 @@ function windowSettings(revision, edits = {}) {
     ...snapshot(revision), client_id: "other", client_version: 1,
     session_sidebar_width: null, session_sidebar_hidden: false, session_sort: "manual",
     session_groups_collapsed: [], session_sections_collapsed: [], session_row_details: ["domains"], auto_content_length: true,
-    session_order: [], session_group_order: [], session_default_after: "", session_pinned: [],
+    session_order: [], session_group_order: [], session_default_after: "", session_pinned: [], agent_steps_open: false,
     ...edits,
   };
 }
@@ -704,9 +704,10 @@ test("a sidebar save keeps the other window's width and edits made during the re
   const saving = f.context.persistUiSettings();
   f.state.sessionPinned = ["one"];
   f.context.scheduleUiSettingsSave();
-  f.respond(1, windowSettings(1, { session_sidebar_width: 300, session_sections_collapsed: ["default"] }));
+  f.respond(1, windowSettings(1, { session_sidebar_width: 300, session_sections_collapsed: ["default"], agent_steps_open: true }));
   await nextTurn();
   assert.equal(f.state.sessionSidebarWidth, 300);
+  assert.equal(f.state.agentStepsOpen, true);
   assert.equal(f.state.sessionSort, "name");
   assert.deepEqual(plain(f.state.sessionPinned), ["one"]);
   assert.equal(f.payload(2).server_revision, 1);

@@ -234,8 +234,8 @@ function buildDecoderElements() {
 
   // CRC
   [
-    ["c1", "crc8", "CRC-8", function (s) { return Hex8(Crc8Str(utf8StringToByteString(s))); }],
-    ["c2", "crc16", "CRC-16", function (s) { return Hex16(Crc16Str(utf8StringToByteString(s))); }],
+    ["c1", "crc8", "CRC-8 (polynomial 0x8D, reflected)", function (s) { return Hex8(Crc8Str(utf8StringToByteString(s))); }],
+    ["c2", "crc16", "CRC-16 (XMODEM)", function (s) { return Hex16(Crc16Str(utf8StringToByteString(s))); }],
     ["c3", "fsc16", "FCS-16", function (s) { return Hex16(Fcs16Str(utf8StringToByteString(s))); }],
     ["c4", "crc32b", "FCS/CRC-32", function (s) { return Hex32(Crc32Str(utf8StringToByteString(s))); }],
   ].forEach(function (r) { add(r[0], tabs.crc, r[1], r[2], r[3]); });

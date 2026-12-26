@@ -298,7 +298,7 @@ def main():
                 api("/api/runtime", {"passthrough_hosts": []})
                 direct = {"scheme": "http", "host": f"127.0.0.1:{origin.server_port}", "method": "GET", "path": "/replay", "headers": [], "body": ""}
                 assert api("/api/replay/send", {"session_id": session_id, "request": direct})["response"]["body_preview"] == "chain-ok"
-                # A destination override is allowed with a chain only when its target is bypassed.
+                # The target of a tab is where its request goes, whatever Host says: a bypassed one is dialled directly.
                 named = dict(direct, host=f"example.com:{origin.server_port}")
                 result = api("/api/replay/send", {"session_id": session_id, "request": named, "target": {"scheme": "http", "host": "127.0.0.1", "port": str(origin.server_port)}})
                 assert result["response"]["body_preview"] == "chain-ok"
@@ -316,11 +316,12 @@ def main():
                 api("/api/runtime", {"upstream_proxy": settings})
                 assert api("/api/runtime")["upstream_bypass_hosts"] == ["127.0.0.1"]
                 api("/api/runtime", {"upstream_bypass_hosts": []})
-                try:
-                    api("/api/replay/send", {"session_id": session_id, "request": named, "target": {"scheme": "http", "host": "127.0.0.1", "port": str(origin.server_port)}})
-                    raise AssertionError("Replay override was combined with a chain for a host that is not bypassed")
-                except urllib.error.HTTPError as error:
-                    assert error.code == 400
+                # Any other one is reached through the chain.
+                attempts = chain.attempts
+                result = api("/api/replay/send", {"session_id": session_id, "request": named, "target": {"scheme": "http", "host": "127.0.0.1", "port": str(origin.server_port)}})
+                assert result["response"]["body_preview"] == "chain-ok"
+                assert chain.attempts > attempts, "The target of a tab skipped the chain"
+                assert kind == "http" or "127.0.0.1" in chain.destinations
                 print(f"PASS: {kind} bypass list on HTTP, HTTPS MITM, passthrough, WS, replay, replay override and WS replay", flush=True)
 
                 # Render's opt-in resource loading leaves through the chain too.

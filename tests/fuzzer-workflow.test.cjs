@@ -315,14 +315,14 @@ test("Sniper fills one position and keeps the others, as src/fuzzer.rs does", ()
   assert.deepEqual(workflow.planRequests("battering_ram", 2, 3), [[null, 0], [null, 1], [null, 2]]);
 });
 
-test("URL encoding keeps a payload one value and touches only the URL, as src/fuzzer.rs does", () => {
+test("encoding keeps a payload one value where it goes, as src/fuzzer.rs does", () => {
   const payload = "../a b&c=d%27\"<x>#";
   assert.equal(workflow.encodeUrlPayload(payload), "../a%20b%26c%3Dd%27%22%3Cx%3E%23");
   assert.equal(workflow.encodeUrlPayload("é"), "%C3%A9");
   const template = request({ method: "POST", path: "/p?q=§§&n=1", body: '{"v":"§§"}' });
   const built = workflow.expandTemplate(template, payload, { urlEncode: true });
   assert.equal(built.path, "/p?q=../a%20b%26c%3Dd%27%22%3Cx%3E%23&n=1");
-  assert.equal(built.body, `{"v":"${payload}"}`);
+  assert.equal(built.body, '{"v":"../a b&c=d%27\\"<x>#"}');
   assert.equal(workflow.expandTemplate(template, "a b").path, "/p?q=a b&n=1");
 });
 
@@ -351,6 +351,30 @@ test("URL encoding keeps a payload one value in a form too, as src/fuzzer.rs doe
   }
   const json = { ...template, body: '{"user":"§admin§","password":"§x§"}' };
   assert.equal(workflow.expandTemplate(json, "a b&c", options).body, '{"user":"admin","password":"a b&c"}');
+});
+
+test("a payload in a JSON string stays one value, as src/fuzzer.rs does", () => {
+  const payload = 'a"b\\c\n\u0001é/', escaped = 'a\\"b\\\\c\\n\\u0001é/';
+  const quote = '{"id":§1§,"it\\"s":"§x§"}';
+  for (const [body, position, sent] of [
+    [quote, 1, `{"id":1,"it\\"s":"${escaped}"}`],
+    [quote, 0, `{"id":${payload},"it\\"s":"x"}`],
+    [quote, null, `{"id":${payload},"it\\"s":"${escaped}"}`],
+    ['[§"x"§,"$payload$"]', 1, `["x","${escaped}"]`],
+    ['{{"§x§"}}', null, `{{"${payload}"}}`],
+    ['say "§x§"', null, `say "${payload}"`],
+  ]) {
+    const template = request({ method: "POST", path: "/login", body });
+    const built = urlEncode => workflow.expandTemplate(template, payload, { position, urlEncode }).body;
+    assert.equal(built(true), sent);
+    assert.equal(built(false), sent.replace(escaped, () => payload));
+    const checked = workflow.preflight(template, [payload.repeat(300)], { attackType: "sniper", urlEncode: true });
+    assert.ok(checked.maxExpandedRequestBytes >= workflow.expandTemplate(template, payload.repeat(300), { position, urlEncode: true }).body.length);
+  }
+  const btoa = text => Buffer.from(text, "latin1").toString("base64");
+  const binary = request({ method: "POST", path: "/login", body: `${btoa('{"n":"\xff')}§${btoa("x")}§${btoa('"}')}`, body_encoding: "base64" });
+  assert.deepEqual(Buffer.from(workflow.expandTemplate(binary, payload, { urlEncode: true }).body, "base64"),
+    Buffer.concat([Buffer.from('{"n":"\xff', "latin1"), Buffer.from(escaped), Buffer.from('"}')]));
 });
 
 test("an attack sends at most the backend's request limit", () => {

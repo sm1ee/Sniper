@@ -1,5 +1,7 @@
 # Nuclei templates
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 Sniper runs the community templates of
 [projectdiscovery/nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)
 (MIT license) with its own engine, which implements a subset of the template
@@ -146,8 +148,8 @@ session's Interactsh server, set up in **Capture ▸ OAST**.
   client, as in Nuclei. `Authorization` and `Cookie` headers stay with their
   host.
 - With **Apply Replace rules** on (off by default), the session's
-  request rules apply. A request that a rule would send to another scheme or
-  host is not sent and counts as `blocked`.
+  request rules apply. A rule that changes `Host` does not move a request: it
+  goes to its target with the new `Host`.
 
 ### What it leaves out
 
@@ -295,9 +297,9 @@ menu (`"channel": "main"`, `--main`). Sniper asks the branch API for main's
 newest commit and fetches that commit's `.tar.gz`. Main publishes no checksum,
 so the library records the commit and refuses an archive that names another.
 
-Once templates are installed, **Download** is hidden. **Check for updates**
-asks GitHub for the newest release, or main's newest commit while main is
-installed, and **Update** appears when there is a newer one.
+Once templates are installed, **Download** is hidden. **Check for updates** in
+the ⋯ menu asks GitHub for the newest release, or main's newest commit while
+main is installed, and **Update** appears when there is a newer one.
 
 ### Daily update
 
@@ -375,3 +377,5 @@ status. `passive set-enabled` takes exactly one of ids, a filter or `--all`. A
 scan takes exactly one of ids, a filter or `--on`, and `--allow-risk` once per
 risk. `scan start` returns when the scan starts; `scan get` follows it. The
 scan commands use the active session unless `--session-id` names another.
+
+<!-- {% endraw %} -->

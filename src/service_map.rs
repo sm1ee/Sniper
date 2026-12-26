@@ -357,6 +357,10 @@ pub struct ServiceEndpoint {
     pub method: String,
     /// Exact captured path without query or fragment. Never a guessed route.
     pub path: String,
+    /// `query GetOrder`: a GraphQL site has one path, and an endpoint for each
+    /// operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// A display hint only; exact endpoints are never merged by this value.
     pub path_group: Option<String>,
     pub request_count: usize,
@@ -481,6 +485,9 @@ pub struct ServiceMapRow {
     /// Aggregated onto links only; exact evidence keeps its earlier shape.
     #[serde(skip)]
     pub request_kind: &'static str,
+    /// The GraphQL operation; aggregated onto endpoints only.
+    #[serde(skip)]
+    pub operation: Option<String>,
     /// A single Access-Control-Allow-Origin value as sent, and whether
     /// credentials were allowed with it; aggregated onto links only.
     #[serde(skip)]
@@ -499,8 +506,8 @@ pub struct ServiceMapRow {
     /// it: a request someone chose, whose answer is read whatever its status.
     #[serde(skip)]
     pub sent_from_replay: bool,
-    /// Its path is a guess of the Fuzzer or a scan, so it makes no endpoint and
-    /// counts for none.
+    /// Its path is a guess of the Fuzzer or a scan, or has a name for a value, so
+    /// it makes no endpoint and counts for none.
     #[serde(skip)]
     pub is_a_guess: bool,
     /// The address the client connected to the proxy from, when kept.
@@ -906,12 +913,14 @@ pub(crate) fn project_record_for_catalog(
         metadata_complete: true,
         omitted: vec![],
         request_kind: request_kind(record),
+        operation: record.graphql.as_ref().and_then(|it| it.title()),
         cors: None,
         libraries: Vec::new(),
         client: None,
         unnamed: Vec::new(),
         sent_from_replay: record.is_sent_by_sniper(),
-        is_a_guess: record.is_a_guess(),
+        is_a_guess: record.is_a_guess()
+            || has_unfilled_name(record.path.split(['?', '#']).next().unwrap_or("")),
         client_address: record.client_address,
         initiated: false,
         auth: Vec::new(),
@@ -1275,6 +1284,21 @@ fn declared_header_origin(value: &str, origin_header: bool) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+/// Whether a path still has a name in braces where a value goes, as in
+/// `/orders/{id}`: it was sent as a script or a description writes it, and is
+/// no call of the endpoint. Some servers write an id as `{<uuid>}`.
+pub(crate) fn has_unfilled_name(path: &str) -> bool {
+    let path = crate::scanner::percent_decode(path);
+    path.split('{').skip(1).any(|rest| {
+        let name = rest.split_once('}').map_or("", |(name, _)| name);
+        name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            && Uuid::parse_str(name).is_err()
+    })
+}
+
 pub fn path_group(path: &str) -> Option<String> {
     let mut changed = false;
     let grouped = path
@@ -1504,7 +1528,7 @@ pub(crate) struct MapBuilder {
     origin_filter: Option<String>,
     stopped_by: BTreeSet<String>,
     origins: BTreeMap<String, ServiceOrigin>,
-    endpoint_indexes: BTreeMap<(String, String, String), usize>,
+    endpoint_indexes: BTreeMap<(String, String, String, Option<String>), usize>,
     technology_observation_count: usize,
     /// Rows naming each technology, by the page they may belong to and the
     /// origin they were served from, attributed once every page is known.
@@ -1641,7 +1665,12 @@ impl MapBuilder {
                 );
             }
         }
-        let key = (row.origin.clone(), row.method.clone(), row.path.clone());
+        let key = (
+            row.origin.clone(),
+            row.method.clone(),
+            row.path.clone(),
+            row.operation.clone(),
+        );
         let endpoint_index = if row.is_a_guess {
             None
         } else if row.path.len() > MAX_PATH_BYTES {
@@ -1661,6 +1690,7 @@ impl MapBuilder {
             origin.endpoints.push(ServiceEndpoint {
                 method: row.method.clone(),
                 path: row.path.clone(),
+                operation: row.operation.clone(),
                 path_group: path_group(&row.path),
                 request_count: 0,
                 statuses: vec![],
@@ -2354,6 +2384,57 @@ mod tests {
                 ("/api/replayed", 1, &[200]),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_path_that_still_has_a_name_in_braces_is_no_endpoint() {
+        let sent = [
+            "/api/orders/{id}",
+            "/api/orders/%7Bid%7D",
+            "/api/orders/7",
+            "/api/{0f8fad5b-d9cb-469f-a165-70867728950e}",
+        ];
+        let result = map(sent.map(record).into()).await;
+        let origin = &result.origins[0];
+        assert_eq!(origin.request_count, 4);
+        let endpoints: Vec<_> = origin.endpoints.iter().map(|it| &*it.path).collect();
+        assert_eq!(
+            endpoints,
+            [
+                "/api/orders/7",
+                "/api/{0f8fad5b-d9cb-469f-a165-70867728950e}"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_graphql_path_has_an_endpoint_for_each_operation() {
+        // The store names them when it records one.
+        let ask = |query| {
+            let mut row = crate::store::tests::graphql_request(query);
+            row.graphql = crate::graphql::of_record(&row);
+            row
+        };
+        let result = map(vec![
+            ask("query GetOrder($id: ID!) { order(id: $id) { id } }"),
+            ask("query GetOrder($id: ID!) { order(id: $id) { id total } }"),
+            ask("mutation PayOrder { pay }"),
+            ask("tent"),
+        ])
+        .await;
+        let endpoints = result.origins[0].endpoints.iter();
+        let endpoints: Vec<_> = endpoints
+            .map(|it| (it.path.as_str(), it.operation.as_deref(), it.request_count))
+            .collect();
+        assert_eq!(
+            endpoints,
+            [
+                ("/graphql", Some("query GetOrder"), 2),
+                ("/graphql", Some("mutation PayOrder"), 1),
+                ("/graphql", None, 1),
+            ]
+        );
+        assert_eq!(result.snapshot.endpoint_count, 3);
     }
 
     #[tokio::test]

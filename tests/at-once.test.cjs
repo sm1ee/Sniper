@@ -12,10 +12,12 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 test("the result says how many went, by which way, and what kept the rest back", () => {
   const sent = { asked: 20, together: 20, answered_early: 0, over: ["HTTP/2"] };
   assert.equal(resultLine(sent), "20 sent at the same moment over HTTP/2.");
-  assert.equal(resultLine({ ...sent, together: 8, server_takes: 8 }), "8 of 20 sent at the same moment over HTTP/2. The server takes 8 at a time.");
+  assert.equal(resultLine({ ...sent, together: 8, server_takes: 8, not_sent: 12 }), "8 of 20 sent at the same moment over HTTP/2. The server takes 8 at a time. 12 were not sent.");
+  assert.equal(resultLine({ ...sent, asked: 2, together: 1, not_sent: 1 }), "1 of 2 sent at the same moment over HTTP/2. 1 was not sent.");
   assert.equal(resultLine({ ...sent, together: 19, answered_early: 1, over: ["HTTP/2", "HTTP/1.1"] }),
     "19 of 20 sent at the same moment over HTTP/2 and HTTP/1.1. 1 was answered before the end of the request went.");
   assert.equal(resultLine({ ...sent, together: 0, over: [] }), "Nothing was sent.");
+  assert.equal(resultLine({ ...sent, together: 0, over: [], not_sent: 19 }), "The first request did not get through, so the other 19 were not sent.");
   assert.equal(answerLabel({ count: 18, status: 200 }), "18 × 200");
   assert.equal(answerLabel({ count: 2, status: null }), "2 × no answer");
 });
@@ -63,6 +65,8 @@ const result = { asked: 20, together: 20, answered_early: 0, over: ["HTTP/1.1"],
 test("one request goes out as often as the number says, and each kind of answer opens one of its rows", async () => {
   const it = dialog(one, () => ({ ok: true, json: async () => result }));
   assert.equal(it.page.all("p")[0].textContent, one.summary);
+  const row = it.page.all("div").find((node) => node.className === "at-once-answers");
+  assert.ok(!row.hidden, "its room is there before the first answer, so that Send stays where it is");
   assert.equal(it.times.value, 20);
   for (const wrong of ["1", "51", "2.5", ""]) {
     it.times.value = wrong;
@@ -108,7 +112,8 @@ test("what the server refuses is said, and can be sent again", async () => {
 test("Replay gives the requests of its tabs, each with its target and version", () => {
   const opened = [], toasts = [], reported = [];
   const field = (value) => ({ value, reportValidity() { reported.push(this.value); } });
-  const { sendReplayTabsAtOnce, els } = loadFunctions(["sendReplayTabsAtOnce"], {
+  const { sendReplayTabsAtOnce, els } = loadFunctions(["sendReplayTabsAtOnce", "replayTabSend", "replaySendLine", "replayDialogHost"], {
+    askForFinding() {},
     SniperAtOnce: { MOST: 50, open: (app, what) => opened.push(what) }, document: {}, currentSessionId() {}, jumpToTransaction() {},
     createDefaultEditableRequest: () => ({}),
     parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "GET", path: text, preview_truncated: text === "/cut" }),
@@ -124,6 +129,8 @@ test("Replay gives the requests of its tabs, each with its target and version", 
   sendReplayTabsAtOnce([tabs[1]]);
   sendReplayTabsAtOnce(tabs, "The 2 tabs");
   assert.deepEqual(opened.map((it) => it.summary), ["GET https://shop.example.com/a", "GET http://127.0.0.1:8080/b", "The 2 tabs"]);
+  sendReplayTabsAtOnce([{ requestText: "GET / HTTP/1.1\nHost:a.example.com\nX-A: 1\nX-B:  2\nX-C:\t3\nX-D:\n\nX-E:4" }]);
+  assert.deepEqual(plain(opened.pop().requests[0].unspaced), [0, 3, 4], "the headers with no space after the colon");
   const [first, second] = plain(opened[2].requests);
   assert.deepEqual([first.request.path, first.target, first.source_transaction_id, first.http_version], ["/a", null, "r1", "HTTP/2"]);
   assert.deepEqual([second.request.path, second.target], ["/b", target]);

@@ -53,6 +53,7 @@ use sniper::{
     session::{validate_session_creation_name, SessionSummary},
     skills,
     unread::UnreadHosts,
+    upstream_proxy::ConnectElsewhere,
     workspace::{
         FuzzerDraftOptions, FuzzerWorkspaceState, ReplayHistoryEntryState, ReplayTabState,
         ReplayWorkspaceState, WorkspaceStateSnapshot, CLI_WORKSPACE_CLIENT_ID,
@@ -81,6 +82,15 @@ struct SessionItemIdArgs {
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
+struct FindingReportArgs {
+    /// Finding UUIDs, in the order of the report.
+    #[arg(value_name = "ID", required = true)]
+    ids: Vec<Uuid>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Args, Serialize)]
 struct FindingRetestArgs {
     #[arg(long)]
     id: Uuid,
@@ -90,6 +100,40 @@ struct FindingRetestArgs {
     #[arg(long)]
     once: bool,
 }
+
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingCheckInputsArgs {
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    request: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// Send a request that can change data, such as a POST. It goes out as
+    /// often as --dry-run says.
+    #[arg(long)]
+    can_change: bool,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl FindingCheckInputsArgs {
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        json!({
+            "session_id": session_id, "request": self.request, "can_change": self.can_change,
+            "preview": self.dry_run,
+        })
+    }
+}
+
+const CHECK_INPUTS: &str = "/api/access/inputs";
+/// How `Plan::refuses` in src/access/inputs.rs ends for a person.
+const CHECK_INPUTS_ASKS: &str = "Confirm that it goes out again and again.";
+const CHECK_INPUTS_CAN_CHANGE: &str = "Add --can-change to send it.";
+
+/// How `Plan::refuses` in src/recheck.rs ends for a person.
+const RETEST_ASKS: &str = "Confirm that it goes out once more.";
+const RETEST_ONCE: &str = "Add --once to send it once.";
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct HistoryCompareArgs {
@@ -191,6 +235,10 @@ fn json_preview(value: &impl Serialize) -> Value {
 
 const SERVICE_MAP_CATALOG_HEADER: &str = "X-Sniper-Technology-Catalog-Version";
 const SERVICE_MAP_ERROR_HEADER: &str = "x-sniper-service-map-error";
+/// How many bodies a map of every row has yet to read. Each such map reads for
+/// a second at most, and the next one goes on from there.
+const SERVICE_MAP_WAITING_HEADER: &str = "x-sniper-service-map-waiting";
+const SERVICE_MAP_READS_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 const SERVICE_MAP_LEGACY_CATALOG_WARNING: &str = "Warning: Service Map API returned legacy technology catalog v1; technology coverage is limited to v1.";
 const SERVICE_MAP_PEER_SCOPE_WORK_WARNING: &str = "Warning: Recorded socket peer scope matching exceeded the work limit; use a smaller --max-records window or deliberately simplify scope rules. No retries or settings changes were made.";
 
@@ -438,6 +486,11 @@ struct CallArgs {
 enum CaptureCommand {
     /// Read proxy chain settings, or replace them with JSON from stdin.
     Proxy(ProxyChainArgs),
+    /// The hosts whose connections go to another server than their name says.
+    ConnectElsewhere {
+        #[command(subcommand)]
+        command: ConnectElsewhereCommand,
+    },
     #[command(name = "http", visible_alias = "history")]
     Http {
         #[command(subcommand)]
@@ -486,8 +539,13 @@ enum FindingsCommand {
     Get(SessionItemIdArgs),
     /// Count all findings currently retained in the session.
     Count(SessionIdArgs),
+    /// Print findings as a report in Markdown, without the values that sign in.
+    Report(FindingReportArgs),
     /// Send the requests of a finding again and say whether it is still there.
     Retest(FindingRetestArgs),
+    /// Send harmless signs in each value of one request, and list the values
+    /// that the server stumbles over. With --dry-run, count the requests.
+    CheckInputs(FindingCheckInputsArgs),
     /// Take a finding out of the list. A rescan does not bring it back.
     Hide(SessionItemIdArgs),
     /// Put a hidden finding back into the list.
@@ -877,8 +935,7 @@ struct TemplatesScanArgs {
     /// The most requests the scan sends, redirects included.
     #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=50_000))]
     max_requests: u64,
-    /// Apply this session's Replace rules to the requests; one a rule
-    /// would send elsewhere is not sent.
+    /// Apply this session's Replace rules to the requests.
     #[arg(long)]
     apply_match_replace: bool,
     /// What HTTP history keeps: every exchange (all) or only the matched ones.
@@ -1017,7 +1074,7 @@ enum SignInCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct SignInSaveArgs {
-    /// The captured request, by its ID or its number in HTTP history.
+    /// The captured request, by its ID or its number in HTTP.
     #[arg(long, value_name = "ID_OR_NUMBER")]
     request: String,
     /// One name serves many hosts: save it again from a request to another one.
@@ -1092,13 +1149,63 @@ enum AccessCommand {
     Show(SessionItemIdArgs),
     /// Stop a check. What it has done stays.
     Stop(SessionItemIdArgs),
+    /// Send the POST, PUT, PATCH or DELETE of a Replay tab once, and see by a
+    /// GET before and after it whether something changed. With --dry-run, say
+    /// what it can look at.
+    Change(AccessChangeArgs),
+    /// Send a GET or HEAD that was answered with 401 or 403 in other ways of
+    /// writing its path, and see which of them get past the refusal. With
+    /// --dry-run, count what it would send.
+    Around(AccessAroundArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AccessAroundArgs {
+    /// The refused request, by its ID or its number in HTTP history
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    request: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl AccessAroundArgs {
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        json!({ "session_id": session_id, "request": self.request, "preview": self.dry_run })
+    }
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AccessChangeArgs {
+    /// The Replay tab with the request that can change data
+    #[arg(long)]
+    tab_id: String,
+    /// The captured GET that shows it, by its ID or its number in HTTP history;
+    /// the first that --dry-run lists unless given
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    look: Option<String>,
+    /// The saved sign-in to send it as (`sign-in list`); as the tab has it
+    /// unless given
+    #[arg(long = "as", value_name = "NAME", conflicts_with = "signed_out")]
+    #[serde(rename = "as")]
+    account: Option<String>,
+    /// Send it without a sign-in
+    #[arg(long)]
+    signed_out: bool,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct AccessCheckArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// A captured request, by its ID or its number in HTTP history. Repeat it
+    /// A captured request, by its ID or its number in HTTP. Repeat it
     /// or comma-separate; not with a filter.
     #[arg(long = "request", value_name = "ID_OR_NUMBER", value_delimiter = ',')]
     requests: Vec<String>,
@@ -1112,6 +1219,11 @@ struct AccessCheckArgs {
     /// Send them without a sign-in too.
     #[arg(long)]
     signed_out: bool,
+    /// Signed out, and also ask whether a cache gives a page away: only where
+    /// HTTP shows one. A hit leaves a copy of the page in the cache, so use a
+    /// test account.
+    #[arg(long)]
+    through_cache: bool,
     /// Wait between requests, in milliseconds: `500`, or a random time in a
     /// range such as `200-800`
     #[arg(long, alias = "sleep", value_parser = parse_fuzzer_delay)]
@@ -1125,15 +1237,21 @@ impl AccessCheckArgs {
     fn body(&self, session_id: Option<Uuid>, requests: &[String]) -> Value {
         json!({
             "session_id": session_id, "requests": requests, "as": self.accounts,
-            "signed_out": self.signed_out, "delay": self.delay, "preview": self.dry_run,
+            "signed_out": self.is_signed_out(), "through_cache": self.through_cache,
+            "delay": self.delay, "preview": self.dry_run,
         })
+    }
+
+    /// What a cache gives away is what it gives to somebody signed out.
+    fn is_signed_out(&self) -> bool {
+        self.signed_out || self.through_cache
     }
 
     fn check(&self) -> Result<()> {
         if self.requests.is_empty() != self.filter.is_given() {
             bail!("choose requests by --request or by a filter such as --host, one of the two");
         }
-        if !self.dry_run && self.accounts.is_empty() && !self.signed_out {
+        if !self.dry_run && self.accounts.is_empty() && !self.is_signed_out() {
             bail!("name an account with --as, or use --signed-out");
         }
         Ok(())
@@ -1147,6 +1265,8 @@ impl AccessCommand {
             Self::List(_) => "access.list",
             Self::Show(_) => "access.show",
             Self::Stop(_) => "access.stop",
+            Self::Change(_) => "access.change",
+            Self::Around(_) => "access.around",
         }
     }
 
@@ -1155,11 +1275,21 @@ impl AccessCommand {
             Self::Check(args) => json_preview(args),
             Self::List(args) => json_preview(args),
             Self::Show(args) | Self::Stop(args) => json_preview(args),
+            Self::Change(args) => json_preview(args),
+            Self::Around(args) => json_preview(args),
         }
     }
 
     fn api_preview(&self) -> Value {
         match self {
+            Self::Around(args) => {
+                api_preview("POST", ACCESS_AROUND, Some(args.body(args.session_id)))
+            }
+            Self::Change(_) => {
+                let note =
+                    json!({ "note": "sends the request of the tab once, and a GET around it" });
+                api_preview("POST", ACCESS_CHANGE, Some(note))
+            }
             Self::Check(args) => {
                 let body = args.body(args.session_id, &args.requests);
                 api_preview("POST", ACCESS_CHECKS, Some(body))
@@ -1182,9 +1312,13 @@ impl AccessCommand {
 }
 
 const ACCESS_CHECKS: &str = "/api/access/checks";
+const ACCESS_CHANGE: &str = "/api/access/change";
+const ACCESS_AROUND: &str = "/api/access/around";
 
 async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
     let session_id = match &command {
+        AccessCommand::Change(args) => args.session_id,
+        AccessCommand::Around(args) => args.session_id,
         AccessCommand::Check(args) => args.session_id,
         AccessCommand::List(args) => args.session_id,
         AccessCommand::Show(args) | AccessCommand::Stop(args) => args.session_id,
@@ -1217,6 +1351,32 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
             let path = format!("{ACCESS_CHECKS}/{}/stop", args.id);
             let body = json!({ "session_id": session_id });
             api.post_json(&path, &body).await?
+        }
+        AccessCommand::Change(args) => {
+            let workspace = load_workspace_state(&api, session_id).await?;
+            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
+            ensure_http_replay_tab(tab, &args.tab_id)?;
+            let (request, target, http_version) = replay_tab_request(tab)?;
+            let mut body = json!({
+                "session_id": workspace.session_id, "request": request, "target": target,
+                "http_version": http_version, "source_transaction_id": tab.source_transaction_id,
+                "as": args.account, "signed_out": args.signed_out, "look": args.look,
+                "preview": args.dry_run,
+            });
+            // A person answers the card later, when a page that loads its data
+            // again has a newer one.
+            let is_asked = env::var_os(mcp::TOKEN_ENV).is_some();
+            if is_asked && args.look.is_none() && !args.dry_run {
+                body["preview"] = true.into();
+                let shown: Value = api.post_json_long(ACCESS_CHANGE, &body).await?;
+                body["look"] = shown["looks"][0]["request"].clone();
+                body["preview"] = false.into();
+            }
+            api.post_json_long(ACCESS_CHANGE, &body).await?
+        }
+        AccessCommand::Around(args) => {
+            let body = args.body(session_id);
+            api.post_json_long(ACCESS_AROUND, &body).await?
         }
     };
     print_json(&answer)
@@ -1276,8 +1436,7 @@ impl SignInArgs {
         if !self.is_given() {
             return Ok(());
         }
-        let parsed =
-            parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+        let parsed = read_replay_tab(tab)?;
         let target = replay_send_target_for_tab(tab, &parsed.request)?;
         tab.request_text = self
             .change(api, &parsed.request, target, &tab.request_text)
@@ -1291,8 +1450,8 @@ impl SignInArgs {
         if !self.is_given() {
             return Ok(());
         }
-        let parsed = parse_fuzzer_template(&draft.request_text, draft.base_request.as_ref())?;
-        let target = fuzzer_active_target_for_request(draft, &parsed.request);
+        let parsed = read_fuzzer_draft(draft)?;
+        let target = fuzzer_active_target_for_request(draft, &parsed.request)?;
         draft.request_text = self
             .change(api, &parsed.request, target, &draft.request_text)
             .await?;
@@ -2473,6 +2632,43 @@ impl BrowserCommand {
     }
 }
 
+#[derive(Subcommand, Debug)]
+enum ConnectElsewhereCommand {
+    Get(SessionIdArgs),
+    /// Replace or empty the list. Host, the name in TLS and the certificate
+    /// check stay those of the host that was asked for.
+    Set(ConnectElsewhereSetArgs),
+}
+
+#[derive(Args, Debug, Default, Serialize)]
+#[command(group(
+    ArgGroup::new("elsewhere_source")
+        .args(["entries", "clear"])
+        .multiple(false)
+        .required(true)
+))]
+struct ConnectElsewhereSetArgs {
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// A host as Scope has it and the server to connect to, such as
+    /// app.example.com=192.0.2.10:8443; repeat for more. Replaces the list, in
+    /// which the first entry for a host counts. Without a port, the one that
+    /// was asked for stays.
+    #[arg(long = "entry", value_name = "HOST=SERVER", action = ArgAction::Append, value_parser = connect_elsewhere_entry)]
+    entries: Vec<ConnectElsewhere>,
+    /// Empty the list.
+    #[arg(long)]
+    clear: bool,
+}
+
+fn connect_elsewhere_entry(text: &str) -> std::result::Result<ConnectElsewhere, String> {
+    let (host, server) = text
+        .split_once('=')
+        .ok_or("name the host and the server, as in app.example.com=192.0.2.10")?;
+    let (host, server) = (host.trim().to_string(), server.trim().to_string());
+    Ok(ConnectElsewhere { host, server })
+}
+
 #[derive(Args, Debug)]
 struct ProxyChainArgs {
     #[arg(long)]
@@ -2597,10 +2793,47 @@ enum HistoryCommand {
     Delete(HistorySelectionArgs),
     /// Delete every saved HTTP record in the selected session.
     Clear(SessionIdArgs),
+    /// Bring in the requests of a HAR file or of Burp's Save items, or the
+    /// endpoints of an OpenAPI, Swagger or Postman file. With --dry-run, count
+    /// them.
+    Import(HistoryImportArgs),
     Replay(HistoryTargetActionArgs),
     Fuzzer(HistoryTargetActionArgs),
     Annotate(HistoryAnnotateArgs),
 }
+
+#[derive(Args, Debug, Serialize)]
+struct HistoryImportArgs {
+    /// The file, at most 64 MiB. Sniper tells what it is by its content.
+    file: PathBuf,
+    /// The address of an API whose definition names no host, such as
+    /// https://example.com/api.
+    #[arg(long)]
+    base: Option<String>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl HistoryImportArgs {
+    fn path(&self, session_id: Option<Uuid>, expected: Option<Uuid>) -> String {
+        let path = session_query_path_with_expected_active(IMPORT_PATH, session_id, expected);
+        let name = self.file.file_name().unwrap_or_default().to_string_lossy();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("name", &name);
+        query.append_pair("dry_run", &self.dry_run.to_string());
+        if let Some(base) = &self.base {
+            query.append_pair("base", base);
+        }
+        let separator = if path.contains('?') { '&' } else { '?' };
+        format!("{path}{separator}{}", query.finish())
+    }
+}
+
+const IMPORT_PATH: &str = "/api/import";
+const MAX_IMPORT_FILE_MIB: u64 = 64;
 
 #[derive(Subcommand, Debug)]
 enum UpstreamPeerCommand {
@@ -2861,6 +3094,7 @@ struct HistorySearchArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct HistoryAnnotateArgs {
+    /// The captured request, by its ID.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -2909,7 +3143,8 @@ struct ServiceMapArgs {
     max_records: usize,
     /// Read every retained row, as the desktop map does, instead of the newest
     /// --max-records rows. The server may answer from its last map of an
-    /// unchanged or recent history.
+    /// unchanged or recent history. Waits up to 30 seconds for the bodies to be
+    /// read, and says on stderr how many are not.
     #[arg(long, conflicts_with = "max_records")]
     all_rows: bool,
     /// Select the literal response-header technology catalog (default: 2).
@@ -3018,11 +3253,35 @@ enum ServiceMapCommand {
         after_help = "Reads the session's whole map (every retained row) and gathers each origin's unnamed signals: Server and X-Powered-By banners, header names and cookie names no rule names. Each signal comes with how many origins and rows carried it, up to five of those origins and three evidence tokens to open with `scope service-map-evidence`. Most widespread first; --kind keeps one kind and --limit bounds the list. snapshot preserves source-map coverage, including complete, stopped_by and omitted_rows; omitted_signals counts only signals hidden by --limit, after --kind. No target requests or body reads beyond the map's own."
     )]
     Unnamed(ServiceMapUnnamedArgs),
-    /// List the endpoints that captured scripts, forms and API descriptions name and that no request went to.
+    /// List the endpoints that captured scripts, forms and API descriptions name, or an imported definition, and that no request went to.
     #[command(
-        after_help = "Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
+        after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
     )]
     NotCalled(ServiceMapNotCalledArgs),
+    /// Get the scripts that the captured ones name and that nobody loaded.
+    #[command(
+        after_help = "An app loads the code of a screen when it is opened, so the endpoints of the screens that nobody opened are in scripts that HTTP does not have. Reads the names that Vite, Next.js and webpack write into a captured script or page, and guesses none. Sends a GET for each, one after the other, at most two a second and 300 in one call, to hosts in Scope alone (without a Scope, those of the page's own site), with the headers of the script that names it; another origin gets no sign-in. Follows no redirect. Ends at 429 or 503, when the first five answers are no scripts, and with this command. The scripts come into HTTP, and what they name into `scope service-map not-called`. With --dry-run it lists them and sends nothing."
+    )]
+    GetScripts(ServiceMapGetScriptsArgs),
+    /// Take an imported API definition away again. Requests to its endpoints stay.
+    RemoveDefinition(ServiceMapRemoveDefinitionArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct ServiceMapRemoveDefinitionArgs {
+    /// From `definitions` of `scope service-map not-called`.
+    #[arg(long)]
+    id: Uuid,
+    /// Session UUID; the active session when omitted.
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+impl ServiceMapRemoveDefinitionArgs {
+    fn path(&self, session_id: Option<Uuid>, expected: Option<Uuid>) -> String {
+        let path = format!("{IMPORT_PATH}/{}", self.id);
+        session_query_path_with_expected_active(&path, session_id, expected)
+    }
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -3030,6 +3289,17 @@ struct ServiceMapNotCalledArgs {
     /// Session UUID; the active session when omitted.
     #[arg(long)]
     session_id: Option<Uuid>,
+}
+
+#[derive(Args, Debug, Serialize)]
+struct ServiceMapGetScriptsArgs {
+    /// Session UUID; the active session when omitted.
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run: only Sniper knows which scripts these are.
+    #[arg(skip)]
+    #[serde(skip)]
+    dry_run: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -3196,7 +3466,7 @@ struct ServiceMapOpenApiArgs {
     /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin to describe.
+    /// Exact canonical HTTP(S) origin to describe, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
 }
@@ -3222,7 +3492,7 @@ struct ServiceMapParametersArgs {
     /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin of the endpoint.
+    /// Exact canonical HTTP(S) origin of the endpoint, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
     /// The endpoint's exact method, such as GET or POST.
@@ -3589,7 +3859,8 @@ struct FuzzerRunArgs {
     /// with several files, else battering-ram
     #[arg(long, value_enum)]
     attack_type: Option<FuzzerAttackTypeArg>,
-    /// Put payloads into the URL and a form body as they are instead of percent-encoding them
+    /// Put payloads in as they are, instead of percent-encoding them in the URL and
+    /// a form body and escaping them in a string of a JSON body
     #[arg(long)]
     raw_payloads: bool,
     /// Requests sent at once, 1-16
@@ -3673,6 +3944,8 @@ struct FuzzerSetTemplateArgs {
     /// http or https; https unless given, or taken from the captured request
     #[arg(long)]
     scheme: Option<String>,
+    /// The server; the one the draft has unless given. `Host` in the request is
+    /// what is sent to it
     #[arg(long)]
     host: Option<String>,
     #[arg(long)]
@@ -3723,7 +3996,8 @@ enum InterceptCommand {
 
 /// `list` only reports summaries, so an agent that wants to edit a held request
 /// has to poll for one and then fetch it. `wait` does both: it blocks until the
-/// queue has something and prints that record in full, ready to edit and forward.
+/// queue has something and prints that record in full, as JSON. `forward` sends
+/// an edit of it, and takes that as raw HTTP text.
 #[derive(Args, Debug, Serialize)]
 struct InterceptWaitArgs {
     #[arg(long)]
@@ -3747,8 +4021,11 @@ struct InterceptForwardArgs {
     session_id: Option<Uuid>,
     #[arg(long)]
     id: Uuid,
+    /// A file with the edited request as raw HTTP text: the request line, the
+    /// headers, an empty line, the body. Without it the request goes on as it is
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the edited request from stdin, in the same form
     #[arg(long)]
     stdin: bool,
 }
@@ -3922,8 +4199,11 @@ struct ResponseInterceptForwardArgs {
     session_id: Option<Uuid>,
     #[arg(long)]
     id: Uuid,
+    /// A file with the edited response as raw HTTP text: the status line, the
+    /// headers, an empty line, the body. Without it the response goes on as it is
     #[arg(long)]
     response_file: Option<PathBuf>,
+    /// Read the edited response from stdin, in the same form
     #[arg(long)]
     stdin: bool,
 }
@@ -4069,7 +4349,7 @@ struct ResponseInterceptForwardPayload {
 }
 
 /// What `--file` holds, for `--help` and `schema input`.
-const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
+const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. A rule with a host_pattern or path_pattern is listed with enabled false, and conditional_enabled is whether it is on. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
 const SEQUENCE_FILE: &str = r#"The sequence as JSON, with a new UUID for each id. A later step takes what an earlier one extracted as {{token}}. Example: {"id":"00000000-0000-4000-8000-000000000001","name":"Sign in","steps":[{"id":"00000000-0000-4000-8000-000000000002","label":"Get a token","request":{"scheme":"https","host":"example.com","method":"GET","path":"/token","headers":[{"name":"Accept","value":"application/json"}],"body":""},"extractions":[{"variable_name":"token","source":"response_body","pattern":"\"token\":\"([^\"]+)\"","group":1}]}]}"#;
 
 #[derive(Deserialize)]
@@ -4504,6 +4784,13 @@ impl ApiClient {
                 return Err(SessionMetadataHttpStatusError { status, refusal }.into());
             }
             let message = response.text().await.unwrap_or_else(|_| String::new());
+            // One that was given a revision answers with the whole workspace.
+            let is_workspace = |it: Value| it["revision"].is_u64() && it["replay"].is_object();
+            if status == StatusCode::CONFLICT
+                && serde_json::from_str(&message).is_ok_and(is_workspace)
+            {
+                bail!("{}", workspace_state_conflict_detail(path, status, message));
+            }
             let detail = api_failure_detail(status, message);
             bail!("request to {} failed ({}): {}", path, status, detail);
         }
@@ -4622,6 +4909,49 @@ async fn load_workspace_state(
         .await
 }
 
+/// How often to try while others save the workspace. Each try that fails is a
+/// save of theirs that got through.
+const WORKSPACE_TRIES: usize = 20;
+
+/// Those that wait for each other would come back at the same moment without it.
+async fn pause_after_conflict() {
+    let pause = 20 + rand::random::<u64>() % 180;
+    tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+}
+
+/// Sends what `read` takes out of the workspace, and gives that workspace too.
+/// The server sends nothing of one that somebody saved since. Often that was
+/// another part of it, so this goes on when `what` is as it was.
+async fn send_out_of_workspace<P: PartialEq, T>(
+    api: &ApiClient,
+    session_id: Option<Uuid>,
+    what: &str,
+    read: impl Fn(&WorkspaceStateSnapshot) -> Result<P>,
+    send: impl AsyncFn(&P) -> Result<T>,
+) -> Result<(WorkspaceStateSnapshot, P, T)> {
+    let mut workspace = load_workspace_state(api, session_id).await?;
+    let mut payload = read(&workspace)?;
+    let mut tries = 1;
+    loop {
+        match send(&payload).await {
+            Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
+                tries += 1;
+                pause_after_conflict().await;
+                let mut now = load_workspace_state(api, workspace.session_id).await?;
+                // The revision is in the payload, and is another one now.
+                let revision = std::mem::replace(&mut now.revision, workspace.revision);
+                if read(&now)? != payload {
+                    bail!("the {what} changed while it was read, so nothing was sent: {error}");
+                }
+                now.revision = revision;
+                payload = read(&now)?;
+                workspace = now;
+            }
+            sent => return Ok((workspace, payload, sent?)),
+        }
+    }
+}
+
 /// Saves one change of the workspace. The window saves it too, and so does any
 /// other `sniper-cli`, so when one did in between, the change is made again on
 /// what it saved. Giving up does not say to try again: the change can be what
@@ -4631,12 +4961,12 @@ async fn change_workspace<T>(
     session_id: Option<Uuid>,
     change: impl Fn(&mut WorkspaceStateSnapshot) -> Result<T>,
 ) -> Result<T> {
-    for _ in 0..5 {
+    for _ in 0..WORKSPACE_TRIES {
         let mut workspace = load_workspace_state(api, session_id).await?;
         let result = change(&mut workspace)?;
         match post_workspace_state(api, &mut workspace, session_id).await {
             Ok(_) => return Ok(result),
-            Err(error) if is_workspace_conflict(&error) => continue,
+            Err(error) if is_workspace_conflict(&error) => pause_after_conflict().await,
             Err(error) => return Err(error),
         }
     }
@@ -4653,6 +4983,8 @@ const WORKSPACE_SAVE_RECORD_SAFE_BYTES: usize = 15 * 1024 * 1024;
 /// limit the server refuses the whole save. Every request stays, and HTTP
 /// history has the responses. The newest goes last, being what the person looks
 /// for in its tab, and the tab's own copy of it after the one in its history.
+/// Where one was, the notice of the tab or the entry says so, or the window
+/// shows "No response yet".
 fn bound_workspace_for_save(workspace: &mut WorkspaceStateSnapshot) -> Result<()> {
     fn size(value: &impl Serialize) -> Result<usize> {
         let encoded = serde_json::to_vec(value).context("failed to measure workspace state")?;
@@ -4665,26 +4997,30 @@ fn bound_workspace_for_save(workspace: &mut WorkspaceStateSnapshot) -> Result<()
     let mut responses = Vec::new();
     for tab in &mut workspace.replay.tabs {
         let history = tab.history_entries.iter_mut();
-        for response in history
-            .map(|entry| &mut entry.response_record)
-            .chain([&mut tab.response_record])
+        for (response, notice) in history
+            .map(|entry| (&mut entry.response_record, &mut entry.notice))
+            .chain([(&mut tab.response_record, &mut tab.notice)])
         {
             if let Some(record) = response {
-                responses.push((size(record)?, record.started_at, response));
+                responses.push((size(record)?, record.started_at, response, notice));
             }
         }
     }
-    let newest = responses.iter().map(|(_, started_at, _)| *started_at).max();
-    responses.sort_by_key(|(bytes, started_at, _)| {
+    let newest = responses
+        .iter()
+        .map(|(_, started_at, ..)| *started_at)
+        .max();
+    responses.sort_by_key(|(bytes, started_at, ..)| {
         let fits = *bytes <= WORKSPACE_SAVE_RECORD_SAFE_BYTES;
         (
             fits && Some(*started_at) == newest,
             std::cmp::Reverse(*bytes),
         )
     });
-    for (bytes, _, response) in responses {
+    for (bytes, _, response, notice) in responses {
         if bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || total > WORKSPACE_SAVE_SAFE_BYTES {
             *response = None;
+            *notice = "The response was too large to keep here. It is in Capture ▸ HTTP.".into();
             total -= bytes;
         }
     }
@@ -4767,7 +5103,7 @@ struct RuntimeUpdatePayload {
     block_out_of_scope: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct ReplaySendPayload {
     session_id: Option<Uuid>,
     expected_active_session_id: Option<Uuid>,
@@ -4776,6 +5112,7 @@ struct ReplaySendPayload {
     target: Option<RequestTargetOverride>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
+    unspaced: Vec<usize>,
 }
 
 enum ReplaySendApiResult {
@@ -4789,12 +5126,13 @@ struct ReplaySendErrorBody {
     record: Option<TransactionRecord>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct FuzzerRunPayload {
     session_id: Option<Uuid>,
     expected_active_session_id: Option<Uuid>,
     expected_workspace_revision: Option<u64>,
     template: EditableRequest,
+    unspaced: Vec<usize>,
     payloads: Vec<String>,
     /// Pitchfork's, in place of `payloads`. A server that predates it finds no
     /// payloads and refuses.
@@ -4840,6 +5178,7 @@ struct InterceptForwardPayload {
     /// the original and marks the row modified only when told: without this an
     /// edit from a file replaced the captured request with no trace.
     edited: bool,
+    unspaced: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -5000,6 +5339,10 @@ impl CaptureCommand {
                     "capture.proxy.get"
                 }
             }
+            CaptureCommand::ConnectElsewhere { command } => match command {
+                ConnectElsewhereCommand::Get(_) => "capture.connect_elsewhere.get",
+                ConnectElsewhereCommand::Set(_) => "capture.connect_elsewhere.set",
+            },
             CaptureCommand::Oast { command } => command.operation_name(),
             CaptureCommand::Browser { command } => command.operation_name(),
         }
@@ -5022,6 +5365,7 @@ impl HistoryCommand {
             HistoryCommand::Compare(_) => "capture.http.compare",
             HistoryCommand::Search(_) => "capture.http.search",
             HistoryCommand::Clear(_) => "capture.http.clear",
+            HistoryCommand::Import(_) => "capture.http.import",
             HistoryCommand::Unread(_) => "capture.http.unread",
             HistoryCommand::Select(_) => "capture.http.select",
             HistoryCommand::Delete(_) => "capture.http.delete",
@@ -5056,6 +5400,10 @@ impl TargetCommand {
                 Some(ServiceMapCommand::Flow(_)) => "target.service_map.flow.get",
                 Some(ServiceMapCommand::Unnamed(_)) => "target.service_map.unnamed.get",
                 Some(ServiceMapCommand::NotCalled(_)) => "target.service_map.not_called.get",
+                Some(ServiceMapCommand::GetScripts(_)) => "target.service_map.scripts.get",
+                Some(ServiceMapCommand::RemoveDefinition(_)) => {
+                    "target.service_map.definition.remove"
+                }
                 None => "target.service_map.get",
             },
             TargetCommand::ServiceMapEvidence(_) => "target.service_map.evidence.get",
@@ -5074,7 +5422,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Retest => "findings.retest", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", CheckInputs => "findings.check_inputs", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -5150,7 +5498,9 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.hide", "findings hide --id <uuid>", "Take a finding that means nothing here out of the list, the counts and the marks in HTTP. The session keeps it, a rescan does not bring it back, and findings.unhide does. Clearing the findings forgets it. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.unhide", "findings unhide --id <uuid>", "Put a hidden finding back into the list. findings.list with hidden names them. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.count", "findings count", "Count findings currently retained in one session, and in `hidden` those that were hidden, if there are any. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
+        ("findings.report", "findings report <uuid>...", "Write findings up as a report in Markdown, ready to paste into a bug bounty program: severity, host and path, what the finding says, the raw request, the part of the response that shows it, and what the last retest said. Values that sign in are replaced with [hidden]. The command prints the Markdown; call returns it as a string. At most 100 findings. Omitted session_id pins the active session.", Read, false, &["ids"], vec![json!({"ids":["00000000-0000-0000-0000-000000000000"]})]);
         ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, not_reproduced, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("findings.check_inputs", "findings check-inputs --request <id or number>", "Send harmless signs in the values of one request of HTTP, and tell which value the server stumbles over: a quote, a double quote and a backslash (each beside two of it), /0 and /1 behind a number, a comment, ../ in an id, a sum in the marks of a template, and signs that a page has to escape. The values are those of the query, of a form and of JSON, and the ids of the path; what signs in, passwords and tokens against forgery are left out. It writes a finding only where the answers differ in the same way each time, and in doubt none. `says` is the result in words. values has each one with came: `reacts` (`finding` is its id, for findings.get), `nothing` or `unclear`. At most 16 requests for a value and 3 more, for at most 10 values, one after the other; a 429 or 503 ends it. The host has to be in Scope. A request that can change data, such as a POST, goes out only with can_change. dry_run names the values and counts the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
         ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with sign-ins of Sniper's other browsers of the same kind.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
@@ -5165,10 +5515,12 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sign_in.save", "sign-in save --request <id or number> --name <name>", "Save the cookies and sign-in headers of a captured request under a name, for the host the request was sent to. The same name saved from a request to another host adds that host. A name belongs to one session.", Write, false, &["request", "name"], vec![json!({"request":"128","name":"user B"})]);
         ("sign_in.update", "sign-in update <name>", "Take newer values of a sign-in from the session it was saved from: the newest request to each of its hosts that signs in and was not answered as signed out. Sends nothing.", Write, false, &["name"], vec![json!({"name":"user B"})]);
         ("sign_in.remove", "sign-in remove <name>", "Remove a saved sign-in from every host. Requests it was put on keep it.", Write, false, &["name"], vec![json!({"name":"user B"})]);
-        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET and HEAD go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
+        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET, HEAD and GraphQL queries go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. through_cache also asks whether a cache keeps the page of the account where anybody can read it. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing: cache_requests is how many more through_cache can take, 0 where HTTP shows no cache.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET that shows the data. It goes out as its owner twice, then the write once, then the GET again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the GETs and the accounts that fit, and sends nothing.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118})]);
+        ("access.around", "access around --request <id or number>", "Send a GET or HEAD that was answered with 401 or 403 again in up to 24 other ways, and tell which of them get past the refusal: a proxy in front often makes it by the letters of the path, and the app behind reads them in its own way. The ways are other spellings of the path, X-Original-URL, X-Rewrite-URL and the headers of the client address. The method, the host and the account stay. A 200 alone is no way through: a path that does not exist goes out in the same way and has to get something else. `says` is the result in words. answers has each way that was not refused, with came: `same_as` (what another sign-in was given, `same_as` is its number), `got_through`, `any_path` (a path that does not exist gets the same) or `unclear`. At most 52 requests, one after the other; a 429 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
         ("vulndata.import", "vulndata import --file <path>", "Load a jsrepository-v4.json, known_exploited_vulnerabilities.json or EPSS .csv(.gz) file from this machine, at most 16 MiB, for networks that cannot reach the hosts. Sniper tells which source it is and checks it as a download; the next successful fetch replaces it.", Write, true, &["file"], vec![json!({"file":"known_exploited_vulnerabilities.json"})]);
@@ -5197,6 +5549,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, the hosts with how many records of each, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
         ("capture.http.delete", "capture http delete --session-id <uuid> [--id <uuid>|filters --selection-token <token>]", "Delete selected saved HTTP records. IDs and filters are exclusive; filtered deletion requires a reviewed selection_token from capture.http.select. Missing IDs or a changed selection delete nothing.", Write, true, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","ids":["11111111-1111-1111-1111-111111111111"]})]);
         ("capture.http.clear", "capture http clear [--session-id <uuid>]", "Delete every saved HTTP transaction in one session. Omitted session_id pins the active session; filters and IDs are not accepted. WebSockets, findings and workspace tabs are retained.", Write, true, &[], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.import", "capture http import <file> [--session-id <uuid>]", "Bring in a file from this machine, at most 64 MiB: the requests of a HAR file or of Burp's Save items (XML) become rows of HTTP with their own times and the note `Imported`; the endpoints of an OpenAPI, Swagger or Postman file (JSON or YAML) come into `scope service-map not-called`. `base` is the address of an API whose file names no host. Sniper tells what the file is by its content and sends nothing. `unread` counts the entries that could not be read, and `repeated` the requests of a definition at a method and path that it has already: one endpoint stands for them, but each GraphQL operation is its own. With --dry-run, Sniper reads the file and says what would come in.", Write, true, &["file"], vec![json!({"file":"traffic.har"}), json!({"file":"openapi.yaml","base":"https://example.com/api","dry_run":true})]);
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
@@ -5249,6 +5602,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sequence.runs", "sequence runs", "List sequence runs.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.proxy.get", "capture proxy", "Read proxy chain settings, with a masked password and the hosts that bypass the chain.", Read, false, &[], vec![json!({})]);
         ("capture.proxy.configure", "capture proxy --stdin", "Replace proxy chain settings, and optionally its bypass hosts, from stdin JSON.", Write, true, &[], vec![json!({})]);
+        ("capture.connect_elsewhere.get", "capture connect-elsewhere get", "Read the hosts whose connections go to another server, in the order they are looked at.", Read, false, &[], vec![json!({})]);
+        ("capture.connect_elsewhere.set", "capture connect-elsewhere set", "Replace or empty the hosts whose connections go to another server: HOST=SERVER, a host as Scope has it and a name or an address, with a port if it has its own. The first entry for a host counts. Only the connection changes, for whatever the session sends: Host, the name in TLS and the certificate check stay those of the host, and the request's row says the server in a note.", Write, true, &[], vec![json!({"entries":["app.example.com=192.0.2.10:8443"]}), json!({"clear":true})]);
         ("capture.oast.status", "capture oast status", "Read OAST provider status.", Read, false, &[], vec![json!({})]);
         ("capture.oast.list", "capture oast list", "List OAST callbacks.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.oast.get", "capture oast get --id <uuid>", "Get one OAST callback.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -5392,9 +5747,10 @@ fn service_map_parameters_output_schema() -> Value {
         "name":{"type":"string"},
         "rows":{"type":"integer","minimum":1,"maximum":MAX_ANSWERS},
         "value":{"description":"As the newest answer that has it shows it."},
+        "text":{"type":"string","description":"The value as JSON text, for a reader that would round a number of 64 bits."},
         "beside_wrapper":{"type":"boolean","enum":[true],"description":"The answer has it beside an object that the requests send, such as user in {\"user\": {}}, so it belongs there in a request too. Absent when it belongs in that object, or the requests send none."}
     }));
-    returned["required"] = json!(["name", "rows", "value"]);
+    returned["required"] = json!(["name", "rows", "value", "text"]);
     let mut result = service_map_object(json!({
         "schema_version":{"type":"integer","enum":[1]},
         "session_id":{"type":"string"},
@@ -5466,19 +5822,44 @@ fn service_map_not_called_output_schema() -> Value {
         "properties":{
             "schema_version":{"const":1},
             "session_id":{"type":"string","format":"uuid"},
+            "definitions":{"type":"array","description":"The API files that were imported, with all their endpoints counted. Absent when there are none.","items":{
+                "type":"object",
+                "required":["id","name","endpoints"],
+                "properties":{
+                    "id":{"type":"string","format":"uuid"},
+                    "name":{"type":"string"},
+                    "endpoints":{"type":"integer","minimum":0}
+                }
+            }},
             "endpoints":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"items":{
                 "type":"object",
-                "required":["origin","path","named_in","named_in_sequence","named_in_url","like"],
+                "required":["origin","path","named_in_url"],
                 "properties":{
                     "origin":{"type":"string"},
                     "method":{"type":"string","description":"Absent when only a script names it."},
                     "path":{"type":"string","description":"As it was named, with its query. {id} is where a script puts a value."},
-                    "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it."},
+                    "operation":{"type":"string","description":"A GraphQL operation that only a script or an imported file has, such as `mutation ImpersonateUser`."},
+                    "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it. Absent for an imported one."},
                     "named_in_sequence":{"type":"integer","minimum":0},
-                    "named_in_url":{"type":"string"},
-                    "like":{"type":"string","format":"uuid","description":"The newest request to the origin, whose headers a new one can have."}
+                    "named_in_url":{"type":"string","description":"Its URL, or the name of the imported file."},
+                    "definition":{"type":"string","format":"uuid","description":"The imported file that lists it."},
+                    "like":{"type":"string","format":"uuid","description":"The newest request to the origin, whose headers a new one can have. Absent when no request went there."},
+                    "request":{"type":"object","description":"What an API description has for it: the path with its example values and its query, headers and a body.","required":["path"],"properties":{
+                        "path":{"type":"string"},
+                        "headers":{"type":"array","items":{"type":"object","required":["name","value"],"properties":{"name":{"type":"string"},"value":{"type":"string"}}}},
+                        "body":{"type":"string"}
+                    }}
                 }
             }},
+            "scripts":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"description":"The scripts that captured scripts and pages name and that HTTP does not have. target.service_map.scripts.get gets them. Absent when there are none.","items":{
+                "type":"object",
+                "required":["url","named_in"],
+                "properties":{
+                    "url":{"type":"string"},
+                    "named_in":{"type":"string","format":"uuid","description":"The request that brought the script that names it."}
+                }
+            }},
+            "getting":{"type":"integer","minimum":0,"description":"How many scripts are left while they are being fetched."},
             "partial":{"type":"boolean","description":"Present and true when there is more to read or to list than the bounds."}
         }
     })
@@ -6315,7 +6696,9 @@ fn service_map_output_schema(operation: &str) -> Option<Value> {
         "request_count":count,"statuses":{"type":"array","items":port},
         "content_types":strings,"evidence":strings
     }));
-    // Optional: older servers, and endpoints whose rows named no method, omit it.
+    // Optional: older servers, and endpoints whose rows named no method or no
+    // operation, omit them.
+    endpoint["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`: a path has an endpoint for each."});
     endpoint["properties"]["auth"] = json!({
         "type":"array","maxItems":15,"items":{"type":"string","enum":sniper::service_map_auth::KINDS},
         "description":"How this endpoint's rows authenticated, in the order of the kinds list."
@@ -6577,9 +6960,16 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
                 "max_records":{"type":["integer","null"],"minimum":1,"maximum":50000,"default":10000,"description":"Newest retained rows to read."}
             }
         })),
-        "target.service_map.not_called.get" => Some(json!({
+        "target.service_map.not_called.get" | "target.service_map.scripts.get" => Some(json!({
             "type":"object", "additionalProperties":false,
             "properties":{
+                "session_id":legacy_uuid_input_schema(true, "Session UUID; the active session when omitted.")
+            }
+        })),
+        "target.service_map.definition.remove" => Some(json!({
+            "type":"object", "additionalProperties":false, "required":["id"],
+            "properties":{
+                "id":legacy_uuid_input_schema(false, "From `definitions` of `scope service-map not-called`."),
                 "session_id":legacy_uuid_input_schema(true, "Session UUID; the active session when omitted.")
             }
         })),
@@ -6702,6 +7092,8 @@ fn service_map_openapi_path(args: &ServiceMapOpenApiArgs) -> String {
     )
 }
 
+const GET_SCRIPTS_PATH: &str = "/api/target/service-map/get-scripts";
+
 fn service_map_not_called_path(args: &ServiceMapNotCalledArgs) -> String {
     session_query_path("/api/target/service-map/not-called", args.session_id)
 }
@@ -6742,7 +7134,9 @@ fn service_map_manifest_operations() -> Vec<CliOperationSpec> {
         ("target.service_map.parameters.get", "scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>", "List the parameters one endpoint was called with, from its newest 200 retained rows: query string pairs and form, top-level JSON or multipart body fields, each with where it was sent, the rows that carried it and up to three values as captured, cut to 80 characters. For a POST, PUT or PATCH, `returned` has the fields that the JSON answers for the path have and no request sends. Active session only; inactive sessions return unavailable without loading or activation. Reads retained request bodies from their first 64 KiB, at most 32 MiB per read; no target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin", "method", "path"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","method":"GET","path":"/search"})]);
         ("target.service_map.unnamed.get", "scope service-map unnamed [--session-id <uuid>] [--kind banners|headers|cookies] [--limit <n>]", "List what no rule names across the session's whole map: Server and X-Powered-By banners, response header names and Set-Cookie names, each with how many origins and rows carried it, up to five of those origins and three evidence tokens. Most widespread first. Reads the same whole-history map as `scope service-map --all-rows`; no target requests. Judge a signal by opening its evidence, then record a conclusion with `capture http annotate`.", CliSideEffect::Read, false, &["session_id", "kind", "limit"], vec![json!({}), json!({"kind":"headers","limit":50})]);
         ("target.service_map.openapi.get", "scope service-map openapi --session-id <uuid> --origin <origin>", "Describe one origin's API as an OpenAPI 3.1 document built from all its retained rows: each method and path template with ID segments as {number}, {uuid}, {hex} or mixed {id}, query and body field names with native JSON types preserved and text types guessed from their values, response statuses and media types, and the credentials the rows showed as security schemes. No captured value is included; operations that only served pages or static files are left out, and at most 500 are listed. Active session only; an inactive session is refused without loading or activation. No target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com"})]);
-        ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name and that no request of the session went to: the path as it was named, the method if it is known, the request that names it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
+        ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name, or an imported API definition on any host, and that no request of the session went to: the path as it was named, the method if it is known, the request or the file that names it, `request`, which is what an API description has for it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
+        ("target.service_map.scripts.get", "scope service-map get-scripts [--session-id <uuid>]", "Get the scripts that captured ones name and that nobody loaded, `scripts` of `scope service-map not-called`: the code of screens that were not opened, whose endpoints then come into that list. Sends one GET after the other, at most two a second and 300 in one call, in Scope alone and following no redirect. Ends at 429 or 503, and when the first five answers are no scripts. `says` is the result in words.", CliSideEffect::Write, true, &[], vec![json!({})]);
+        ("target.service_map.definition.remove", "scope service-map remove-definition --id <uuid> [--session-id <uuid>]", "Take an imported API definition and its endpoints out of `scope service-map not-called`. Requests that went to them stay. Import the file again to have it back.", CliSideEffect::Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("target.service_map.flow.get", "scope service-map flow --origin <origin> [--session-id <uuid>] [--in-scope-only] [--max-records N]", "Show one origin's retained requests and those of the origins it links to directly by Origin, Referer or a redirect, in time order with one phase per page load. The same request in one page load folds into a count; each step names its newest row's record_id. Reads the newest max_records rows (default 10000) without bodies and sends nothing to targets.", CliSideEffect::Read, false, &["origin"], vec![json!({"origin":"https://example.com"}), json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","max_records":50000})]);
         ("target.service_map.html_generators.get", "scope service-map html-generators --session-id <uuid> --evidence-id <token>", "Explicitly inspect one retained UTF-8 text/html response preview for literal WordPress or Drupal meta generator declarations. Active session only; no loading or activation. Fixed generator catalog 1, independent of response-header catalogs and URL references. One inspection GET after existing identity checks, with no target requests, automatic/batch reads, retries, or fallback. Returns safe products, numeric versions, bounded counters and original preview byte spans, never raw content. Inspect completeness, head closure, truncation and parser stop; partial/unsupported never means no generator found. Declarations do not prove installed software or ownership.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
         ("target.service_map.link_declarations.get", "scope service-map link-declarations --session-id <uuid> --evidence-id <token>", "Explicitly inspect bounded retained response Link headers for one exact active-session GET or HEAD status 200 row. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect, independently of technology catalogs and body inspectors. One inspection GET after identity checks; no bodies, inactive loading, target requests, automatic/batch reads, retries, redirects, or fallback. Returns origin-only literal declarations and original retained-header UTF-8 spans. Partial/unsupported never means no declarations exist; completeness is within the fixed grammar only. Declarations do not prove calls, ownership, or connections.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
@@ -6814,7 +7208,7 @@ fn recon_output_schema(operation: &str) -> Option<Value> {
     let strings = json!({"type":"array","items":string});
     let count = json!({"type":"integer","minimum":0});
     let source = service_map_object(json!({
-        "source":string,"status":string,"requests":count,"discovered":count,
+        "source":string,"status":string,"requests":count,"failed":count,"discovered":count,
         "truncated":{"type":"boolean"},"warnings":strings
     }));
     let job = service_map_object(json!({
@@ -7150,7 +7544,7 @@ fn sign_in_input_schema(operation: &str) -> Option<Value> {
         "sign_in.save" => json!({
             "type":"object","additionalProperties":false,"required":["request","name"],
             "properties":{
-                "request":{"type":"string","minLength":1,"description":"The captured request, by its ID or its number in HTTP history."},
+                "request":{"type":"string","minLength":1,"description":"The captured request, by its ID or its number in HTTP."},
                 "name":name,
                 "session_id":legacy_uuid_input_schema(true, "Session UUID. Omitted or null selects the active session.")
             }
@@ -7173,8 +7567,19 @@ fn access_input_schema(operation: &str) -> Option<Value> {
         "access.show" | "access.stop" => json!({
             "id":{"type":"string","format":"uuid","description":"The id of the check, from access.check or access.list."}
         }),
+        "access.change" => json!({
+            "tab_id":{"type":"string","minLength":1,"description":"The Replay tab with the request, from replay.list."},
+            "look":{"type":["string","integer","null"],"description":"The captured GET that shows the data, by its number in HTTP history or its ID. Omitted or null is the first that dry_run lists: the newest of the same path, then of the path above it."},
+            "as":{"type":["string","null"],"minLength":1,"description":"The saved sign-in to send the request as, from sign_in.list. Omitted or null sends it as the tab has it."},
+            "signed_out":{"type":"boolean","description":"Send the request without a sign-in. Not with as."},
+            "dry_run":{"type":"boolean","description":"Give the GETs to look at and the accounts that fit, and send nothing."}
+        }),
+        "access.around" => json!({
+            "request":{"type":["string","integer"],"description":"The refused request, by its number in HTTP history or its ID."},
+            "dry_run":{"type":"boolean","description":"Count the ways and the requests, and send nothing."}
+        }),
         "access.check" => json!({
-            "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP history or its ID. Not with a filter."},
+            "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP or its ID. Not with a filter."},
             "query":{"type":"string","minLength":1,"description":"With the other filters, chooses every request that has all of them, as in capture.http.select."},
             "method":{"type":"string","minLength":1},
             "host":{"type":"string","minLength":1,"description":"The whole host: `example.com` for any of its ports, `example.com:8443`, or `*.example.com` for it and its subdomains."},
@@ -7184,6 +7589,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "mime":{"type":"string","minLength":1},
             "as":{"type":"array","items":{"type":"string","minLength":1},"description":"Names of saved sign-ins to send them as, from sign_in.list. Each goes only to the hosts it was saved for."},
             "signed_out":{"type":"boolean","description":"Send them without a sign-in too. Without it a row stands out by an account alone, also where everybody may read it."},
+            "through_cache":{"type":"boolean","description":"Signed out, and also ask for the page at forms of its address that a cache may keep, such as /me;<random>.css: as the account, then signed out. GET only, up to 17 requests more for an endpoint. A hit leaves a copy of the page in the cache under a random name, so use a test account."},
             "delay":{"type":["integer","string","null"],"description":"Wait between requests in milliseconds, up to 60000: 500, or a random time in a range such as \"200-800\"."},
             "dry_run":{"type":"boolean","description":"Give the counts, the hosts and the accounts that fit, and send nothing."}
         }),
@@ -7192,6 +7598,8 @@ fn access_input_schema(operation: &str) -> Option<Value> {
     properties["session_id"] = session;
     let required = match operation {
         "access.show" | "access.stop" => json!(["id"]),
+        "access.change" => json!(["tab_id"]),
+        "access.around" => json!(["request"]),
         _ => json!([]),
     };
     Some(
@@ -7272,7 +7680,7 @@ fn templates_input_schema(operation: &str) -> Option<Value> {
             properties["delay"] = json!({"type":["integer","string","null"],"description":"Wait between requests in milliseconds, up to 60000: 500, or a random time in a range such as \"200-800\". The rate still holds. Null waits only for the rate."});
             properties["concurrency"] = json!({"type":["integer","null"],"minimum":1,"maximum":8,"default":4,"description":"Templates in flight at once. Null uses 4."});
             properties["max_requests"] = json!({"type":["integer","null"],"minimum":1,"maximum":50000,"default":10000,"description":"The most requests the scan sends, redirects included. Null uses 10000."});
-            properties["apply_match_replace"] = json!({"type":["boolean","null"],"default":false,"description":"Apply the session's Replace rules; a request a rule would send elsewhere is not sent."});
+            properties["apply_match_replace"] = json!({"type":["boolean","null"],"default":false,"description":"Apply the session's Replace rules."});
             properties["on"] = json!({"type":["boolean","null"],"default":false,"description":"Send the templates turned on (the On box in the list) instead of ids or a filter."});
             properties["history"] = json!({"type":["string","null"],"enum":["all","matched",null],"default":"all","description":"What HTTP history keeps: every exchange (all) or only the matched ones."});
             json!({"type":"object","additionalProperties":false,"required":["targets"],"properties":properties})
@@ -7354,6 +7762,7 @@ fn history_list_output_schema(operation: &str) -> Option<Value> {
     item["properties"]["label"] = json!({"type":"string"});
     // Not in the schema that saved.v1 has too: that one is closed.
     item["properties"]["browser_request"] = json!({"type":"boolean","description":"True where a browser sent the request by itself; omitted otherwise."});
+    item["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`, or `query GetOrder +3` for several; omitted otherwise."});
     item["required"].as_array_mut()?.push(json!("label"));
     let items = json!({"type":"array","items":item});
     let count = json!({"type":["integer","null"],"minimum":0});
@@ -7427,6 +7836,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
         "findings.list"
             | "findings.get"
             | "findings.count"
+            | "findings.report"
             | "event_log.list"
             | "capture.http.unread"
     ) {
@@ -7443,6 +7853,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
             "severity":{"type":"string","enum":["info","low","medium","high","critical"]},
             "category":{"type":"string"}, "title":{"type":"string"},
             "scheme":{"type":"string"}, "host":{"type":"string"}, "path":{"type":"string"},
+            "also_at":{"type":"array","items":{"type":"string"},"description":"Other hosts of the site, with the path of a document, where the same document, key or token was seen. At most 20."},
             "location":{
                 "type":"object","required":["side"],
                 "properties":{
@@ -7466,6 +7877,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
             });
             finding
         }
+        "findings.report" => json!({"type":"string","description":"Markdown."}),
         "findings.count" => json!({
             "type":"object","required":["count"],
             "properties":{
@@ -7580,6 +7992,17 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     }
     if let Some(schema) = history_retention_input_schema(operation) {
         return schema;
+    }
+    if operation == "capture.http.import" {
+        return json!({
+            "type":"object", "additionalProperties":false, "required":required_fields,
+            "properties":{
+                "file":{"type":"string","minLength":1,"description":"Path to the file on this machine, at most 64 MiB."},
+                "base":{"type":["string","null"],"description":"The address of an API whose definition names no host, such as https://example.com/api."},
+                "session_id":legacy_uuid_input_schema(true, "Bring it into this session without switching it; omitted or null pins the active session."),
+                "dry_run":{"type":"boolean","default":false,"description":"Read the file, say what would come in, and take nothing."}
+            }
+        });
     }
     if matches!(operation, "skills.install" | "skills.status") {
         return json!({
@@ -7859,6 +8282,16 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 legacy_uuid_input_schema(false, "Finding UUID."),
             );
         }
+        if properties.contains_key("ids") {
+            properties.insert(
+                "ids".into(),
+                json!({
+                    "type":"array","minItems":1,"maxItems":100,
+                    "items":{"type":"string","format":"uuid"},
+                    "description":"Finding UUIDs, in the order of the report."
+                }),
+            );
+        }
         if properties.contains_key("limit") {
             properties.insert("limit".into(), json!({
                 "type":["integer","null"],"minimum":1,"default":DEFAULT_READ_LIST_LIMIT,
@@ -7891,6 +8324,16 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 "Work in this session without switching it; omitted or null pins the active session.",
             ),
         );
+    }
+    if operation == "findings.check_inputs" {
+        for (name, schema) in [
+            ("request", json!({"type":["string","integer"],"description":"The request, by its number in HTTP history or its ID."})),
+            ("can_change", json!({"type":"boolean","default":false,"description":"Send a request that can change data, such as a POST. It goes out as often as dry_run says."})),
+            ("dry_run", json!({"type":"boolean","default":false,"description":"Name the values and count the requests, and send nothing."})),
+            ("session_id", legacy_uuid_input_schema(true, "Work in this session without switching it; omitted or null pins the active session.")),
+        ] {
+            properties.insert(name.into(), schema);
+        }
     }
     if operation == "findings.retest" {
         properties.insert("once".into(), json!({
@@ -7988,7 +8431,9 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "event_log.list" => "session_id limit",
         "findings.get" | "findings.hide" | "findings.unhide" => "id session_id",
         "findings.count" => "session_id",
+        "findings.report" => "ids session_id",
         "findings.retest" => "id session_id once",
+        "findings.check_inputs" => "request session_id can_change dry_run",
         "scanner.config.get" | "scanner.custom.list" => "session_id",
         "scanner.config.set_enabled" => "session_id enabled",
         "scanner.builtin.set_enabled" => "session_id id enabled",
@@ -7996,6 +8441,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "scanner.custom.create" => "session_id rule file stdin",
         "scanner.custom.update" => "session_id id patch file stdin",
         "capture.http.clear" | "capture.http.unread" => "session_id",
+        "capture.http.import" => "file base session_id dry_run",
         "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
         "session.switch" => "id force",
         "session.delete"
@@ -8007,7 +8453,9 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "sign_in.list" => "",
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
-        "access.check" => "session_id requests query method host status status_range since mime as signed_out delay dry_run",
+        "access.check" => "session_id requests query method host status status_range since mime as signed_out through_cache delay dry_run",
+        "access.change" => "tab_id look as signed_out session_id dry_run",
+        "access.around" => "request session_id dry_run",
         "access.list" => "session_id",
         "access.show" | "access.stop" => "id session_id",
         "capture.browser.list" => "",
@@ -8061,7 +8509,10 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "capture.intercept_rule.create" => "session_id scope all host_pattern path_pattern method_filter method enabled",
         "sequence.create" => "file stdin session_id",
         "sequence.runs" | "capture.oast.list" => "session_id limit",
-        "capture.proxy.get" | "capture.proxy.configure" => "session_id",
+        "capture.proxy.get" | "capture.proxy.configure" | "capture.connect_elsewhere.get" => {
+            "session_id"
+        }
+        "capture.connect_elsewhere.set" => "session_id entries entry clear",
         "capture.oast.configure" => "session_id provider url token token_stdin interval enable disable",
         _ => return None,
     };
@@ -8119,6 +8570,10 @@ fn command_input_preview(command: &Command) -> Value {
             CaptureCommand::WebSocket { command } => websocket_input_preview(command),
             CaptureCommand::AutoReplace { command } => auto_replace_input_preview(command),
             CaptureCommand::Proxy(args) => json!({"session_id": args.session_id}),
+            CaptureCommand::ConnectElsewhere { command } => match command {
+                ConnectElsewhereCommand::Get(args) => json_preview(args),
+                ConnectElsewhereCommand::Set(args) => json_preview(args),
+            },
             CaptureCommand::Oast { command } => oast_input_preview(command),
             CaptureCommand::Browser { command } => match command {
                 BrowserCommand::List => json!({}),
@@ -8139,7 +8594,9 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::List(args) => json_preview(args),
             FindingsCommand::Get(args) => json_preview(args),
             FindingsCommand::Count(args) => json_preview(args),
+            FindingsCommand::Report(args) => json_preview(args),
             FindingsCommand::Retest(args) => json_preview(args),
+            FindingsCommand::CheckInputs(args) => json_preview(args),
             FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => json_preview(args),
         },
         Command::EventLog {
@@ -8159,6 +8616,8 @@ fn command_input_preview(command: &Command) -> Value {
                 Some(ServiceMapCommand::Flow(args)) => json_preview(args),
                 Some(ServiceMapCommand::Unnamed(args)) => json_preview(args),
                 Some(ServiceMapCommand::NotCalled(args)) => json_preview(args),
+                Some(ServiceMapCommand::GetScripts(args)) => json_preview(args),
+                Some(ServiceMapCommand::RemoveDefinition(args)) => json_preview(args),
                 None => {
                     let mut preview = json!({
                         "session_id": args.session_id,
@@ -8234,6 +8693,7 @@ fn history_input_preview(command: &HistoryCommand) -> Value {
         HistoryCommand::List(args) => json_preview(args),
         HistoryCommand::Get(args) => json_preview(args),
         HistoryCommand::Compare(args) => json_preview(args),
+        HistoryCommand::Import(args) => json_preview(args),
         HistoryCommand::Search(args) => json_preview(args),
         HistoryCommand::Replay(args) | HistoryCommand::Fuzzer(args) => json_preview(args),
         HistoryCommand::Annotate(args) => json_preview(args),
@@ -8475,6 +8935,14 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                 Some(ServiceMapCommand::NotCalled(args)) => {
                     api_preview("GET", service_map_not_called_path(args), None)
                 }
+                Some(ServiceMapCommand::GetScripts(args)) => api_preview(
+                    "POST",
+                    GET_SCRIPTS_PATH.to_string(),
+                    Some(json!({ "session_id": args.session_id })),
+                ),
+                Some(ServiceMapCommand::RemoveDefinition(args)) => {
+                    api_preview("DELETE", args.path(args.session_id, None), None)
+                }
                 Some(ServiceMapCommand::Unnamed(args)) => service_map_catalog_api_preview(
                     service_map_path(&args.map_args(), args.session_id),
                     2,
@@ -8584,6 +9052,18 @@ fn capture_api_preview(command: &CaptureCommand) -> Result<Value> {
                 None,
             )
         }),
+        CaptureCommand::ConnectElsewhere { command } => Ok(match command {
+            ConnectElsewhereCommand::Get(args) => api_preview(
+                "GET",
+                session_query_path("/api/runtime", args.session_id),
+                None,
+            ),
+            ConnectElsewhereCommand::Set(args) => api_preview(
+                "POST",
+                "/api/runtime",
+                Some(json!({"session_id": args.session_id, "connect_elsewhere": args.entries})),
+            ),
+        }),
         CaptureCommand::Oast { command } => Ok(oast_api_preview(command)),
     }
 }
@@ -8608,6 +9088,11 @@ fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
             "DELETE",
             session_query_path("/api/transactions", args.session_id),
             None,
+        ),
+        HistoryCommand::Import(args) => api_preview(
+            "POST",
+            args.path(args.session_id, None),
+            Some(json!({ "note": "the file" })),
         ),
         HistoryCommand::Unread(args) => api_preview(
             "GET",
@@ -9035,6 +9520,14 @@ fn finding_hide_body(id: Uuid, session_id: Option<Uuid>, hidden: bool) -> Value 
     json!({ "session_id": session_id, "ids": [id], "hidden": hidden })
 }
 
+fn finding_report_path(args: &FindingReportArgs, session_id: Option<Uuid>) -> String {
+    let ids: Vec<_> = args.ids.iter().map(Uuid::to_string).collect();
+    session_query_path(
+        &format!("/api/findings/report?ids={}", ids.join(",")),
+        session_id,
+    )
+}
+
 fn finding_retest_path(args: &FindingRetestArgs, session_id: Option<Uuid>) -> String {
     let once = if args.once { "?once=true" } else { "" };
     session_query_path(
@@ -9050,8 +9543,12 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
             session_query_path(&format!("/api/findings/{}", args.id), args.session_id)
         }
         FindingsCommand::Count(args) => session_query_path("/api/findings/count", args.session_id),
+        FindingsCommand::Report(args) => finding_report_path(args, args.session_id),
         FindingsCommand::Retest(args) => {
             return api_preview("POST", finding_retest_path(args, args.session_id), None)
+        }
+        FindingsCommand::CheckInputs(args) => {
+            return api_preview("POST", CHECK_INPUTS, Some(args.body(args.session_id)))
         }
         FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => {
             let hidden = matches!(command, FindingsCommand::Hide(_));
@@ -9204,6 +9701,7 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
             | "sequence.run"
             | "tcp.replay"
             | "findings.retest"
+            | "findings.check_inputs"
     ) {
         notes.push("This operation may send traffic; failed sends should not be retried blindly.");
     }
@@ -9474,6 +9972,12 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             },
         },
         "capture.http.clear" => cap_http(HistoryCommand::Clear(call_session_id(operation, input)?)),
+        "capture.http.import" => cap_http(HistoryCommand::Import(HistoryImportArgs {
+            file: call_required::<String>(operation, input, "file")?.into(),
+            base: call_optional(operation, input, "base")?,
+            session_id: call_optional(operation, input, "session_id")?,
+            dry_run: call_bool(operation, input, "dry_run")?,
+        })),
         "capture.http.unread" => {
             cap_http(HistoryCommand::Unread(call_session_id(operation, input)?))
         }
@@ -9737,10 +10241,41 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 filter: call_history_filter(operation, input)?,
                 accounts: call_optional(operation, input, "as")?.unwrap_or_default(),
                 signed_out: call_bool(operation, input, "signed_out")?,
+                through_cache: call_bool(operation, input, "through_cache")?,
                 delay: call_delay(operation, input)?,
                 dry_run: call_bool(operation, input, "dry_run")?,
             }),
         },
+        "access.change" => {
+            let look: Option<Value> = call_optional(operation, input, "look")?;
+            let args = AccessChangeArgs {
+                tab_id: call_required(operation, input, "tab_id")?,
+                look: look.map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string)),
+                account: call_optional(operation, input, "as")?,
+                signed_out: call_bool(operation, input, "signed_out")?,
+                session_id: call_optional(operation, input, "session_id")?,
+                dry_run: call_bool(operation, input, "dry_run")?,
+            };
+            if args.account.is_some() && args.signed_out {
+                bail!("operation `{operation}` takes one of `as` and `signed_out`");
+            }
+            Command::Access {
+                command: AccessCommand::Change(args),
+            }
+        }
+        "access.around" => {
+            let request: Value = call_required(operation, input, "request")?;
+            Command::Access {
+                command: AccessCommand::Around(AccessAroundArgs {
+                    request: match request.as_str() {
+                        Some(id) => id.to_string(),
+                        None => request.to_string(),
+                    },
+                    session_id: call_optional(operation, input, "session_id")?,
+                    dry_run: call_bool(operation, input, "dry_run")?,
+                }),
+            }
+        }
         "access.list" => Command::Access {
             command: AccessCommand::List(call_session_id(operation, input)?),
         },
@@ -9956,6 +10491,26 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         "findings.count" => Command::Findings {
             command: FindingsCommand::Count(call_session_id(operation, input)?),
         },
+        "findings.report" => Command::Findings {
+            command: FindingsCommand::Report(FindingReportArgs {
+                ids: call_required(operation, input, "ids")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            }),
+        },
+        "findings.check_inputs" => {
+            let request: Value = call_required(operation, input, "request")?;
+            Command::Findings {
+                command: FindingsCommand::CheckInputs(FindingCheckInputsArgs {
+                    request: match request.as_str() {
+                        Some(id) => id.to_string(),
+                        None => request.to_string(),
+                    },
+                    session_id: call_optional(operation, input, "session_id")?,
+                    can_change: call_bool(operation, input, "can_change")?,
+                    dry_run: call_bool(operation, input, "dry_run")?,
+                }),
+            }
+        }
         "findings.retest" => Command::Findings {
             command: FindingsCommand::Retest(FindingRetestArgs {
                 id: call_required(operation, input, "id")?,
@@ -10082,6 +10637,20 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let session_id = call_present(operation, input, "session_id")?;
             let args = ServiceMapNotCalledArgs { session_id };
             service_map_subcmd(ServiceMapCommand::NotCalled(args))
+        }
+        "target.service_map.scripts.get" => {
+            let args = ServiceMapGetScriptsArgs {
+                session_id: call_present(operation, input, "session_id")?,
+                dry_run: false,
+            };
+            service_map_subcmd(ServiceMapCommand::GetScripts(args))
+        }
+        "target.service_map.definition.remove" => {
+            let args = ServiceMapRemoveDefinitionArgs {
+                id: call_required(operation, input, "id")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            };
+            service_map_subcmd(ServiceMapCommand::RemoveDefinition(args))
         }
         "target.service_map.openapi.get" => {
             let origin: String = call_required(operation, input, "origin")?;
@@ -10716,9 +11285,38 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 stdin: operation == "capture.proxy.configure",
             }),
         },
+        "capture.connect_elsewhere.get" => Command::Capture {
+            command: CaptureCommand::ConnectElsewhere {
+                command: ConnectElsewhereCommand::Get(call_session_id(operation, input)?),
+            },
+        },
+        "capture.connect_elsewhere.set" => {
+            let entries = call_string_list(operation, input, "entries", "entry")?
+                .iter()
+                .map(|entry| {
+                    connect_elsewhere_entry(entry).map_err(|why| anyhow!("{entry}: {why}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let clear = call_bool(operation, input, "clear")?;
+            let given = [("entries", !entries.is_empty()), ("clear", clear)];
+            validate_call_at_most_one(operation, "elsewhere_source", &given)?;
+            validate_call_at_least_one(operation, "elsewhere_source", &given)?;
+            Command::Capture {
+                command: CaptureCommand::ConnectElsewhere {
+                    command: ConnectElsewhereCommand::Set(ConnectElsewhereSetArgs {
+                        session_id: call_optional(operation, input, "session_id")?,
+                        entries,
+                        clear,
+                    }),
+                },
+            }
+        }
         "capture.oast.configure" => {
-            let enable = call_bool(operation, input, "enable")?;
-            let disable = call_bool(operation, input, "disable")?;
+            let asked = call_optional::<bool>(operation, input, "enable")?;
+            let enable = asked == Some(true);
+            // A dry run prints both as false, and that changes nothing.
+            let disable =
+                call_optional(operation, input, "disable")?.unwrap_or(asked == Some(false));
             if enable && disable {
                 bail!("enable and disable conflicts for `{operation}`");
             }
@@ -11159,7 +11757,7 @@ async fn main() {
                     operation.as_str(),
                     "capture.http.upstream_peer.get" | "capture.http.upstream_peer.set"
                 ) {
-                clap::Error::raw(error.kind(), "Invalid command arguments; inspect the command's --help or input schema. Argument values are omitted.")
+                without_values(&error)
             } else if raw_args.iter().any(|arg| arg.to_str().is_none()) {
                 clap::Error::raw(
                     clap::error::ErrorKind::InvalidUtf8,
@@ -11211,13 +11809,36 @@ async fn run(cli: Cli) -> Result<()> {
 
     prepare_scanner_command(&mut command)?;
     validate_command_preflight(&command)?;
-    // What a check of access would send only Sniper can count.
+    // What a check of access would send, and what a file holds, only Sniper can
+    // count.
     let counts = match &mut command {
         Command::Access {
-            command: AccessCommand::Check(args),
+            command:
+                AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. })
+                | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. })
+                | AccessCommand::Around(AccessAroundArgs { dry_run: asked, .. }),
+        }
+        | Command::Findings {
+            command: FindingsCommand::CheckInputs(FindingCheckInputsArgs { dry_run: asked, .. }),
+        }
+        | Command::Capture {
+            command:
+                CaptureCommand::Http {
+                    command: HistoryCommand::Import(HistoryImportArgs { dry_run: asked, .. }),
+                },
         } => {
-            args.dry_run |= dry_run;
-            args.dry_run
+            *asked |= dry_run;
+            *asked
+        }
+        Command::Scope {
+            command:
+                TargetCommand::ServiceMap(ServiceMapArgs {
+                    command: Some(ServiceMapCommand::GetScripts(args)),
+                    ..
+                }),
+        } => {
+            args.dry_run = dry_run;
+            dry_run
         }
         _ => false,
     };
@@ -11320,6 +11941,9 @@ async fn run(cli: Cli) -> Result<()> {
                         handle_intercept_rule(api, command).await
                     }
                     CaptureCommand::Proxy(args) => handle_proxy_chain(api, args).await,
+                    CaptureCommand::ConnectElsewhere { command } => {
+                        handle_connect_elsewhere(api, command).await
+                    }
                     CaptureCommand::Oast { command } => handle_oast(api, command).await,
                     CaptureCommand::Browser { command } => handle_browser(api, command).await,
                 },
@@ -11639,7 +12263,7 @@ fn browser_open_body(args: &BrowserOpenArgs) -> Value {
 /// How long a download or import may take before the CLI stops waiting; the
 /// server keeps going and `templates library status` reports the outcome.
 const TEMPLATE_LIBRARY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
-const MAX_TEMPLATE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TEMPLATE_ARCHIVE_MIB: u64 = 64;
 
 async fn wait_for_template_library(api: &ApiClient) -> Result<Value> {
     let deadline = std::time::Instant::now() + TEMPLATE_LIBRARY_WAIT;
@@ -11661,7 +12285,7 @@ async fn wait_for_template_library(api: &ApiClient) -> Result<Value> {
 }
 
 const VULNDATA_UPDATE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
-const MAX_VULNDATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_VULNDATA_FILE_MIB: u64 = 16;
 
 async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()> {
     match command {
@@ -11684,31 +12308,9 @@ async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()>
             }
         }
         VulndataCommand::Import(args) => {
-            let size = std::fs::metadata(&args.file)
-                .with_context(|| format!("cannot read {}", args.file.display()))?
-                .len();
-            if size > MAX_VULNDATA_FILE_BYTES {
-                bail!("{} is larger than 16 MiB", args.file.display());
-            }
-            let bytes = std::fs::read(&args.file)
-                .with_context(|| format!("cannot read {}", args.file.display()))?;
             const PATH: &str = "/api/vulndata/import";
-            let response = api
-                .long_client
-                .post(api.url(PATH))
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(bytes)
-                .send()
-                .await
-                .with_context(|| format!("failed to POST {PATH}"))?;
-            let status = response.status();
-            if !status.is_success() {
-                let message = response.text().await.unwrap_or_default();
-                bail!(
-                    "request to {PATH} failed ({status}): {}",
-                    api_failure_detail(status, message)
-                );
-            }
+            let kind = "application/octet-stream";
+            let response = upload_file(&api, PATH, &args.file, MAX_VULNDATA_FILE_MIB, kind).await?;
             print_json(&response.json::<Value>().await?)
         }
         VulndataCommand::AutoUpdate(args) => print_json(
@@ -11722,6 +12324,40 @@ async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()>
             print_json(&api.get_json::<Value>(&vulndata_lookup_path(&args)).await?)
         }
     }
+}
+
+/// Sends a file of this machine to Sniper.
+async fn upload_file(
+    api: &ApiClient,
+    path: &str,
+    file: &Path,
+    max_mib: u64,
+    kind: &str,
+) -> Result<reqwest::Response> {
+    let size = std::fs::metadata(file)
+        .with_context(|| format!("cannot read {}", file.display()))?
+        .len();
+    if size > max_mib * 1024 * 1024 {
+        bail!("{} is larger than {max_mib} MiB", file.display());
+    }
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let response = api
+        .long_client
+        .post(api.url(path))
+        .header(reqwest::header::CONTENT_TYPE, kind)
+        .body(bytes)
+        .send()
+        .await
+        .with_context(|| format!("failed to POST {path}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let message = response.text().await.unwrap_or_default();
+        bail!(
+            "request to {path} failed ({status}): {}",
+            api_failure_detail(status, message)
+        );
+    }
+    Ok(response)
 }
 
 async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
@@ -11935,31 +12571,9 @@ async fn handle_templates(api: ApiClient, command: TemplatesCommand) -> Result<(
                 print_json(&wait_for_template_library(&api).await?)
             }
             TemplatesLibraryCommand::Import(args) => {
-                let size = std::fs::metadata(&args.file)
-                    .with_context(|| format!("cannot read {}", args.file.display()))?
-                    .len();
-                if size > MAX_TEMPLATE_ARCHIVE_BYTES {
-                    bail!("{} is larger than 64 MiB", args.file.display());
-                }
-                let bytes = std::fs::read(&args.file)
-                    .with_context(|| format!("cannot read {}", args.file.display()))?;
                 const PATH: &str = "/api/templates/library/import";
-                let response = api
-                    .long_client
-                    .post(api.url(PATH))
-                    .header(reqwest::header::CONTENT_TYPE, "application/gzip")
-                    .body(bytes)
-                    .send()
-                    .await
-                    .with_context(|| format!("failed to POST {PATH}"))?;
-                let status = response.status();
-                if !status.is_success() {
-                    let message = response.text().await.unwrap_or_default();
-                    bail!(
-                        "request to {PATH} failed ({status}): {}",
-                        api_failure_detail(status, message)
-                    );
-                }
+                let limit = MAX_TEMPLATE_ARCHIVE_MIB;
+                upload_file(&api, PATH, &args.file, limit, "application/gzip").await?;
                 print_json(&wait_for_template_library(&api).await?)
             }
             TemplatesLibraryCommand::AutoUpdate(args) => {
@@ -12122,6 +12736,31 @@ async fn handle_proxy_chain(api: ApiClient, args: ProxyChainArgs) -> Result<()> 
         (runtime, session_id)
     };
     print_json_with_session(&proxy_chain_output(&runtime), resolved_session_id)
+}
+
+async fn handle_connect_elsewhere(api: ApiClient, command: ConnectElsewhereCommand) -> Result<()> {
+    let (runtime, session_id): (Value, _) = match command {
+        ConnectElsewhereCommand::Get(args) => {
+            let session_id = resolve_session_id_arg(&api, args.session_id).await?;
+            let path = session_query_path("/api/runtime", session_id);
+            (api.get_json(&path).await?, session_id)
+        }
+        ConnectElsewhereCommand::Set(args) => {
+            let (session_id, expected_active_session_id) =
+                runtime_write_session_ids(&api, args.session_id).await?;
+            let body = json!({
+                "session_id": session_id,
+                "expected_active_session_id": expected_active_session_id,
+                "connect_elsewhere": args.entries,
+            });
+            (api.post_json("/api/runtime", &body).await?, session_id)
+        }
+    };
+    // An older app takes the write, and leaves out what it does not know.
+    let entries = runtime.get("connect_elsewhere");
+    let entries =
+        entries.context("the Sniper that runs has no Connect elsewhere yet; update it")?;
+    print_json_with_session(&json!({ "connect_elsewhere": entries }), session_id)
 }
 
 /// The API keeps the bypass list beside the proxy (`upstream_bypass_hosts`) so that
@@ -12434,6 +13073,17 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             let result: Value = api.delete_json(&path).await?;
             print_json_with_session(&result, session_id)
         }
+        HistoryCommand::Import(args) => {
+            let (session_id, expected) = runtime_write_session_ids(&api, args.session_id).await?;
+            let path = args.path(session_id, expected);
+            let kind = "application/octet-stream";
+            let done = upload_file(&api, &path, &args.file, MAX_IMPORT_FILE_MIB, kind).await?;
+            let done = done.json::<Value>().await?;
+            if done["needs_base"] == true {
+                bail!("This file names no host for its API; give the address with --base https://example.com/api");
+            }
+            print_json(&done)
+        }
         HistoryCommand::Unread(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = session_query_path(UNREAD_HOSTS_PATH, Some(session_id));
@@ -12504,9 +13154,15 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
         }
         HistoryCommand::Fuzzer(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (mut base_request, source_transaction_id, request_text) =
-                resolve_request_source(&api, workspace.session_id, Some(args.id), None, false)
-                    .await?;
+            let (mut base_request, source_transaction_id, request_text) = resolve_request_source(
+                &api,
+                workspace.session_id,
+                Some(args.id),
+                None,
+                false,
+                None,
+            )
+            .await?;
             let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
@@ -12819,6 +13475,17 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
     path: &str,
     catalog_version: Option<u32>,
 ) -> Result<T> {
+    let read = service_map_get_and_waiting(api, client, path, catalog_version);
+    Ok(read.await?.0)
+}
+
+/// Also says how many bodies the map has yet to read.
+async fn service_map_get_and_waiting<T: DeserializeOwned>(
+    api: &ApiClient,
+    client: &reqwest::Client,
+    path: &str,
+    catalog_version: Option<u32>,
+) -> Result<(T, usize)> {
     let mut request = client.get(api.url(path));
     if let Some(version) = catalog_version {
         request = request.header(SERVICE_MAP_CATALOG_HEADER, version.to_string());
@@ -12880,7 +13547,8 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
             2 * 1024 * 1024,
             "The selected API returned invalid or oversized retained packet data",
         )
-        .await;
+        .await
+        .map(|read| (read, 0));
     }
     if path.starts_with("/api/target/service-map/socket-peer-matches?") {
         return service_map_bounded(
@@ -12888,14 +13556,18 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
             sniper::service_map_peer_matches::MAX_PROJECTION_BYTES,
             "The selected API returned invalid or oversized recorded socket peer matches",
         )
-        .await;
+        .await
+        .map(|read| (read, 0));
     }
-    response.json().await.map_err(|_| {
+    let waiting = response.headers().get(SERVICE_MAP_WAITING_HEADER);
+    let waiting = waiting.and_then(|it| it.to_str().ok()?.parse().ok());
+    let read = response.json().await.map_err(|_| {
         service_map_error(
             "INVALID_RESPONSE",
             "The selected API returned invalid Service Map metadata",
         )
-    })
+    })?;
+    Ok((read, waiting.unwrap_or(0)))
 }
 
 fn service_map_safe_path(path: &str) -> bool {
@@ -14244,13 +14916,24 @@ async fn read_service_map(api: &ApiClient, args: &ServiceMapArgs) -> Result<Serv
             anyhow!("no active session; pass --session-id to choose a session explicitly")
         })?
     };
-    let result: ServiceMap = service_map_get_with_catalog(
-        api,
-        &client,
-        &service_map_path(args, Some(session_id)),
-        Some(args.technology_catalog_version),
-    )
-    .await?;
+    let path = service_map_path(args, Some(session_id));
+    let catalog = Some(args.technology_catalog_version);
+    let read = || service_map_get_and_waiting::<ServiceMap>(api, &client, &path, catalog);
+    let began = std::time::Instant::now();
+    let (mut result, mut waiting) = read().await?;
+    while waiting > 0 {
+        let next = if began.elapsed() < SERVICE_MAP_READS_FOR {
+            read().await.ok()
+        } else {
+            None
+        };
+        // What was read is a map all the same.
+        let Some(next) = next else {
+            eprintln!("Warning: Bodies that are not read yet: {waiting}. Products and their versions can be missing; run this again for the rest.");
+            break;
+        };
+        (result, waiting) = next;
+    }
     validate_service_map_response(&result, args, session_id)?;
     warn_legacy_service_map_catalog(result.technology_catalog_version);
     Ok(result)
@@ -14314,6 +14997,30 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                 let list: sniper::not_called::NotCalledList =
                     service_map_get(&api, &client, &path).await?;
                 print_session_read_json(&list, list.session_id)
+            }
+            Some(ServiceMapCommand::GetScripts(args)) => {
+                let session_id = pinned_read_session_id(&api, args.session_id).await?;
+                let session = ServiceMapNotCalledArgs {
+                    session_id: Some(session_id),
+                };
+                if args.dry_run {
+                    let list: sniper::not_called::NotCalledList =
+                        api.get_json(&service_map_not_called_path(&session)).await?;
+                    let named = json!({
+                        "session_id": session_id,
+                        "named": list.scripts.len(),
+                        "scripts": sniper::not_called::first_to_get(list.scripts),
+                    });
+                    return print_json(&named);
+                }
+                let got: Value = api.post_json_long(GET_SCRIPTS_PATH, &session).await?;
+                print_json(&got)
+            }
+            Some(ServiceMapCommand::RemoveDefinition(args)) => {
+                let (session_id, expected) =
+                    runtime_write_session_ids(&api, args.session_id).await?;
+                let path = args.path(session_id, expected);
+                print_json(&api.delete_json::<Value>(&path).await?)
             }
             Some(ServiceMapCommand::LinkDeclarations(args)) => {
                 let result = read_service_map_link_declarations(&api, args).await?;
@@ -14549,11 +15256,11 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             let explicit_target_update =
                 args.scheme.is_some() || args.host.is_some() || args.port.is_some();
             if args.request_file.is_some() || args.stdin {
-                let (parsed_request, request_text) = read_raw_request_input(
-                    args.request_file,
-                    args.stdin,
-                    tab.base_request.as_ref(),
-                )?;
+                let server = given_server(&args.scheme, &args.host, &args.port)?
+                    .or_else(|| replay_tab_target_as_request(tab));
+                let base = base_beside(tab.base_request.clone(), server);
+                let (parsed_request, request_text) =
+                    read_raw_request_input(args.request_file, args.stdin, base.as_ref())?;
                 if !request_text.trim().is_empty() {
                     // A whole URL names the place to go to, unless `Host` names
                     // another: that is a test of the server the tab goes to.
@@ -14658,6 +15365,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 requests.push(json!({
                     "request": request, "target": target, "http_version": http_version,
                     "source_transaction_id": tab.source_transaction_id,
+                    "unspaced": request.unspaced_in(&tab.request_text),
                 }));
             }
             let body = json!({
@@ -14667,23 +15375,28 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             print_json(&sent)
         }
         ReplayCommand::Send(args) => {
-            let workspace = load_workspace_state(&api, args.session_id).await?;
-            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
-            ensure_http_replay_tab(tab, &args.tab_id)?;
-            let (request, target, http_version) = replay_tab_request(tab)?;
-            let payload = ReplaySendPayload {
-                session_id: workspace.session_id,
-                expected_active_session_id: expected_active_session_for_implicit_write(
-                    &workspace,
-                    args.session_id,
-                ),
-                expected_workspace_revision: Some(workspace.revision),
-                request: request.clone(),
-                target: target.clone(),
-                source_transaction_id: tab.source_transaction_id,
-                http_version,
+            let read = |workspace: &WorkspaceStateSnapshot| {
+                let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
+                ensure_http_replay_tab(tab, &args.tab_id)?;
+                let (request, target, http_version) = replay_tab_request(tab)?;
+                Ok::<_, anyhow::Error>(ReplaySendPayload {
+                    session_id: workspace.session_id,
+                    expected_active_session_id: expected_active_session_for_implicit_write(
+                        workspace,
+                        args.session_id,
+                    ),
+                    expected_workspace_revision: Some(workspace.revision),
+                    unspaced: request.unspaced_in(&tab.request_text),
+                    request,
+                    target,
+                    source_transaction_id: tab.source_transaction_id,
+                    http_version,
+                })
             };
-            let replay_result = api.send_replay(&payload, None).await?;
+            let send = async |payload: &ReplaySendPayload| api.send_replay(payload, None).await;
+            let (workspace, payload, replay_result) =
+                send_out_of_workspace(&api, args.session_id, "tab", read, send).await?;
+            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
             let (record, replay_error) = match replay_result {
                 ReplaySendApiResult::Success(record) => (record, None),
                 ReplaySendApiResult::StoredError(body) => {
@@ -14698,8 +15411,8 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 store_replay_result(
                     find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?,
                     tab,
-                    request.clone(),
-                    target.as_ref(),
+                    payload.request.clone(),
+                    payload.target.as_ref(),
                     record.clone(),
                     replay_error.clone().unwrap_or_default(),
                 );
@@ -14727,14 +15440,15 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     format!("replay failed after storing transaction record: {error}"),
                     output,
                 ))
+            } else if let Some(save_error) = workspace_save_error {
+                let mut output = json!({
+                    "record": record,
+                    "session_id": workspace.session_id,
+                });
+                attach_workspace_save_error(&mut output, &save_error);
+                Err(cli_partial_apply_error(save_error.to_string(), output))
             } else {
-                let output = json_value_with_session_and_workspace_save_error(
-                    &record,
-                    workspace.session_id,
-                    workspace_save_error.as_ref(),
-                )?;
-                print_json(&output)?;
-                Ok(())
+                print_json_with_session(&record, workspace.session_id)
             }
         }
     }
@@ -15123,17 +15837,51 @@ async fn handle_saved_replay_tab(
 
 async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
     match command {
-        FuzzerCommand::SetTemplate(args) => {
+        FuzzerCommand::SetTemplate(mut args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (mut base_request, source_transaction_id, request_text) =
-                if args.transaction_id.is_none() {
-                    let (parsed, request_text) =
-                        read_fuzzer_template_input(args.request_file, args.stdin)?;
-                    (Some(parsed.request), None, request_text)
-                } else {
-                    let id = args.transaction_id;
-                    resolve_request_source(&api, workspace.session_id, id, None, false).await?
-                };
+            let (mut base_request, source_transaction_id, request_text) = if args
+                .transaction_id
+                .is_none()
+            {
+                // Only its server: the text says all else.
+                let server = given_server(&args.scheme, &args.host, &args.port)?.or_else(|| {
+                    let kept = fuzzer_draft_server(&workspace.fuzzer)?;
+                    Some(EditableRequest {
+                        scheme: kept.scheme,
+                        host: kept.host,
+                        ..default_editable_request()
+                    })
+                });
+                let (parsed, request_text) =
+                    read_fuzzer_template_input(args.request_file, args.stdin, server.as_ref())?;
+                (Some(parsed.request), None, request_text)
+            } else {
+                let id = args.transaction_id;
+                resolve_request_source(&api, workspace.session_id, id, None, false, None).await?
+            };
+            // Another `Host` in a new text is asked of the server the draft has, as
+            // in a Replay tab. A whole URL, or --host, names another.
+            let mut warning = None;
+            let named = |it: &Option<String>| it.as_deref().is_some_and(|it| !it.trim().is_empty());
+            let own = base_request.as_ref();
+            let own = own.filter(|own| args.transaction_id.is_none() && !is_at_its_whole_url(own));
+            if let (Some(own), false) = (own, named(&args.host)) {
+                if let Some(kept) = fuzzer_draft_server(&workspace.fuzzer) {
+                    let port_named = named(&args.port);
+                    let to = normalize_target_inputs(args.scheme, None, args.port, Some(&kept))?;
+                    let host = target_authority(&to);
+                    if !port_named && !request_authorities_equivalent(&host, &own.host, &to.scheme)
+                    {
+                        warning = Some(format!(
+                            "The draft still goes to {}://{host}. Name another server with --host.",
+                            to.scheme
+                        ));
+                    }
+                    args.scheme = Some(to.scheme);
+                    args.host = Some(to.host);
+                    args.port = Some(to.port);
+                }
+            }
             // As replay open does: a raw request takes --scheme as its own.
             let normalized =
                 normalize_target_inputs(args.scheme.clone(), None, None, base_request.as_ref())?;
@@ -15142,6 +15890,10 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 source_transaction_id,
                 &normalized.scheme,
             );
+            // The request has it now: --scheme alone gives a raw one no server.
+            if args.transaction_id.is_none() && !named(&args.host) && !named(&args.port) {
+                args.scheme = None;
+            }
             let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
@@ -15163,11 +15915,14 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             workspace.fuzzer.notice.clear();
             workspace.fuzzer.clear_attack_record_reference();
             let snapshot = post_workspace_state(&api, &mut workspace, args.session_id).await?;
-            print_json_with_session(&args.sign_in.shown(&snapshot.fuzzer)?, workspace.session_id)
+            let shown = args.sign_in.shown(&snapshot.fuzzer)?;
+            print_json_with_warnings(
+                &json_value_with_session(&shown, workspace.session_id)?,
+                &warning.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
         }
         FuzzerCommand::SetPayloads(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            // One list goes with any way to attack, so it leaves that alone.
             if args.file.len() > 1 {
                 let options = &mut workspace.fuzzer.options;
                 let options = options.get_or_insert_with(|| FuzzerDraftOptions {
@@ -15181,6 +15936,9 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 });
                 options.attack_type = FuzzerAttackType::BatteringRam;
                 options.pitchfork = true;
+            } else if let Some(options) = &mut workspace.fuzzer.options {
+                // One list goes with any way to attack but that of several.
+                options.pitchfork = false;
             }
             workspace.fuzzer.payloads_text =
                 read_payloads_input(args.payloads, args.file, args.stdin)?;
@@ -15190,59 +15948,63 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             print_json_with_session(&snapshot.fuzzer, workspace.session_id)
         }
         FuzzerCommand::Run(args) => {
-            let workspace = load_workspace_state(&api, args.session_id).await?;
-            let parsed_template = parse_fuzzer_template(
-                &workspace.fuzzer.request_text,
-                workspace.fuzzer.base_request.as_ref(),
-            )?;
-            let target =
-                fuzzer_active_target_for_request(&workspace.fuzzer, &parsed_template.request);
-            let template = parsed_template.request;
-            let mut lists = payload_lists(&workspace.fuzzer.payloads_text).map(split_payload_lines);
-            let (mut payloads, mut lists_of_each) = (Vec::new(), Vec::new());
-            let options = workspace.fuzzer.options.as_ref();
-            let mut attack_type = args.attack_type.unwrap_or(match options {
-                Some(options) if options.pitchfork => FuzzerAttackTypeArg::Pitchfork,
-                _ => FuzzerAttackTypeArg::BatteringRam,
-            });
-            if attack_type == FuzzerAttackTypeArg::Pitchfork {
-                lists_of_each = lists.collect();
-                // The editor keeps the list of a position that was taken away.
+            let read = |workspace: &WorkspaceStateSnapshot| {
+                if workspace.fuzzer.request_text.trim().is_empty() {
+                    bail!("No template is set. Set one first, with `fuzzer set-template`.");
+                }
+                let parsed_template = read_fuzzer_draft(&workspace.fuzzer)?;
+                let target =
+                    fuzzer_active_target_for_request(&workspace.fuzzer, &parsed_template.request)?;
+                let template = parsed_template.request;
+                let mut lists =
+                    payload_lists(&workspace.fuzzer.payloads_text).map(split_payload_lines);
+                let (mut payloads, mut lists_of_each) = (Vec::new(), Vec::new());
+                let options = workspace.fuzzer.options.as_ref();
+                let mut attack_type = args.attack_type.unwrap_or(match options {
+                    Some(options) if options.pitchfork => FuzzerAttackTypeArg::Pitchfork,
+                    _ => FuzzerAttackTypeArg::BatteringRam,
+                });
+                if attack_type == FuzzerAttackTypeArg::Pitchfork {
+                    lists_of_each = lists.collect();
+                    // The server knows it by its lists.
+                    attack_type = FuzzerAttackTypeArg::BatteringRam;
+                } else {
+                    payloads = lists.next().unwrap_or_default();
+                }
+                if payloads.is_empty() && lists_of_each.iter().all(Vec::is_empty) {
+                    bail!("fuzzer payloads are empty");
+                }
+                // The editor keeps the list of a position that was taken away. Where
+                // none is marked, the server says that.
                 lists_of_each.truncate(count_positions(&template));
-                // The server knows it by its lists.
-                attack_type = FuzzerAttackTypeArg::BatteringRam;
-            } else {
-                payloads = lists.next().unwrap_or_default();
-            }
-            if payloads.is_empty() && lists_of_each.iter().all(Vec::is_empty) {
-                bail!("fuzzer payloads are empty");
-            }
-            let shortest = shortest_list(&lists_of_each);
-
-            let started: FuzzerAttackRecord = api
-                .post_json_long(
-                    "/api/fuzzer/attacks",
-                    &FuzzerRunPayload {
-                        session_id: workspace.session_id,
-                        expected_active_session_id: expected_active_session_for_implicit_write(
-                            &workspace,
-                            args.session_id,
-                        ),
-                        expected_workspace_revision: Some(workspace.revision),
-                        template,
-                        payloads,
-                        payload_lists: lists_of_each,
-                        source_transaction_id: workspace.fuzzer.source_transaction_id,
-                        http_version: parsed_template.http_version,
-                        target,
-                        attack_type: attack_type.api_name(),
-                        url_encode: !args.raw_payloads,
-                        concurrency: args.concurrency.max(1),
-                        delay: args.delay,
-                        stop_match: args.stop_match(),
-                    },
-                )
-                .await?;
+                Ok(FuzzerRunPayload {
+                    session_id: workspace.session_id,
+                    expected_active_session_id: expected_active_session_for_implicit_write(
+                        workspace,
+                        args.session_id,
+                    ),
+                    expected_workspace_revision: Some(workspace.revision),
+                    unspaced: template.unspaced_in(&workspace.fuzzer.request_text),
+                    template,
+                    payloads,
+                    payload_lists: lists_of_each,
+                    source_transaction_id: workspace.fuzzer.source_transaction_id,
+                    http_version: parsed_template.http_version,
+                    target,
+                    attack_type: attack_type.api_name(),
+                    url_encode: !args.raw_payloads,
+                    concurrency: args.concurrency.max(1),
+                    delay: args.delay,
+                    stop_match: args.stop_match(),
+                })
+            };
+            let send = async |payload: &FuzzerRunPayload| {
+                api.post_json_long::<_, FuzzerAttackRecord>("/api/fuzzer/attacks", payload)
+                    .await
+            };
+            let (workspace, payload, started) =
+                send_out_of_workspace(&api, args.session_id, "Fuzzer draft", read, send).await?;
+            let shortest = shortest_list(&payload.payload_lists);
             let workspace_save_error = change_workspace(&api, workspace.session_id, |workspace| {
                 workspace.fuzzer.attack_record_id = Some(started.id);
                 workspace.fuzzer.attack_record = None;
@@ -15266,12 +16028,22 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 if let Some(shortest) = shortest {
                     async_output["shortest_list"] = shortest.into();
                 }
-                if let Some(save_error) = workspace_save_error.as_ref() {
-                    attach_workspace_save_error(&mut async_output, save_error);
+                if let Some(save_error) = workspace_save_error {
+                    attach_workspace_save_error(&mut async_output, &save_error);
+                    return Err(cli_partial_apply_error(
+                        save_error.to_string(),
+                        async_output,
+                    ));
                 }
                 return print_json(&async_output);
             }
-            let record = wait_for_fuzzer_attack(&api, started.id, workspace.session_id).await?;
+            let ended = wait_for_fuzzer_attack(&api, started.id, workspace.session_id).await;
+            let record = ended.map_err(|error| {
+                cli_partial_apply_error(
+                    format!("the attack was started, but its end could not be read: {error}"),
+                    json!({ "attack_id": started.id, "session_id": workspace.session_id }),
+                )
+            })?;
 
             let mut record_value =
                 serde_json::to_value(&record).context("failed to inspect JSON status")?;
@@ -15297,12 +16069,13 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     output,
                 ));
             }
-            let record_output = json_value_with_session_and_workspace_save_error(
-                &fuzzer_attack_shown(record_value),
-                workspace.session_id,
-                workspace_save_error.as_ref(),
-            )?;
-            print_json(&record_output)
+            let shown = fuzzer_attack_shown(record_value);
+            if let Some(save_error) = workspace_save_error {
+                let mut output = json!({ "record": shown, "session_id": workspace.session_id });
+                attach_workspace_save_error(&mut output, &save_error);
+                return Err(cli_partial_apply_error(save_error.to_string(), output));
+            }
+            print_json_with_session(&shown, workspace.session_id)
         }
         FuzzerCommand::Status(args) => {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
@@ -15489,8 +16262,7 @@ fn replay_tab_label(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> String {
     let (method, path) = if tab.tab_type == "websocket" {
         ("WS".to_string(), tab.ws_path.clone())
     } else {
-        let read =
-            parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref());
+        let read = read_replay_tab(tab);
         let request = read.ok().map(|read| read.request);
         request
             .or_else(|| tab.base_request.clone())
@@ -15716,14 +16488,11 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
             let detail_path =
                 session_query_path(&format!("/api/intercepts/{}", args.id), read_session_id);
             let intercept: InterceptRecord = api.get_json(&detail_path).await?;
-            let (request, edited) = if args.request_file.is_some() || args.stdin {
-                let parsed = read_raw_request_input(
-                    args.request_file,
-                    args.stdin,
-                    Some(&intercept.request),
-                )?
-                .0
-                .request;
+            let (request, edited, unspaced) = if args.request_file.is_some() || args.stdin {
+                let held = Some(&intercept.request);
+                let (parsed, text) = read_raw_request_input(args.request_file, args.stdin, held)?;
+                let parsed = parsed.request;
+                let unspaced = parsed.unspaced_in(&text);
                 // The held request as its raw text parses back: parsing normalises
                 // headers, so an unchanged file must not count as an edit.
                 let held = parse_editable_raw_request_with_version(
@@ -15732,18 +16501,24 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
                 )
                 .map(|held| held.request)
                 .unwrap_or_else(|_| intercept.request.clone());
-                let edited = parsed != held && parsed != intercept.request;
-                (parsed, edited)
+                // What is held reads as one with a space after each colon.
+                let edited =
+                    (parsed != held && parsed != intercept.request) || !unspaced.is_empty();
+                (parsed, edited, unspaced)
             } else {
-                (intercept.request, false)
+                (intercept.request, false, Vec::new())
             };
             let action_path = session_query_path_with_expected_active(
                 &format!("/api/intercepts/{}/forward", args.id),
                 read_session_id,
                 expected_active_session_id,
             );
-            api.post_status(&action_path, &InterceptForwardPayload { request, edited })
-                .await?;
+            let payload = InterceptForwardPayload {
+                request,
+                edited,
+                unspaced,
+            };
+            api.post_status(&action_path, &payload).await?;
             print_json(&InterceptActionResult {
                 ok: true,
                 action: "forward",
@@ -16029,7 +16804,10 @@ async fn handle_sequence(api: ApiClient, command: SequenceCommand) -> Result<()>
             };
             let session_id =
                 sequence_write_session_id(session_id, input.session_id, active_session_id)?;
-            let def = input.definition;
+            let mut def = input.definition;
+            for step in &mut def.steps {
+                keep_step_server(step).with_context(|| format!("sequence step {}", step.label))?;
+            }
             let expected_active_session_id = active_session_id;
             api.post_status(
                 "/api/sequences",
@@ -17456,10 +18234,40 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             let count: FindingsCount = api.get_json(&path).await?;
             print_session_read_json(&count, session_id)
         }
+        FindingsCommand::Report(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let path = finding_report_path(&args, Some(session_id));
+            let report: String = api.get_json(&path).await?;
+            if output_context().success_envelope {
+                return print_session_read_json(&report, session_id);
+            }
+            write_stdout_bytes(&mut io::stdout().lock(), report.as_bytes())
+        }
         FindingsCommand::Retest(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = finding_retest_path(&args, Some(session_id));
-            let checked: Checked = api.post_json_long(&path, &json!({})).await?;
+            let checked = api.post_json_long(&path, &json!({})).await;
+            // The server asks what the window asks, and here a flag answers it.
+            let checked: Checked = checked.map_err(|error| {
+                if error.to_string().ends_with(RETEST_ASKS) {
+                    anyhow!("{error} {RETEST_ONCE}")
+                } else {
+                    error
+                }
+            })?;
+            print_session_read_json(&checked, session_id)
+        }
+        FindingsCommand::CheckInputs(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let body = args.body(Some(session_id));
+            let checked = api.post_json_long(CHECK_INPUTS, &body).await;
+            let checked: Value = checked.map_err(|error| {
+                if error.to_string().ends_with(CHECK_INPUTS_ASKS) {
+                    anyhow!("{error} {CHECK_INPUTS_CAN_CHANGE}")
+                } else {
+                    error
+                }
+            })?;
             print_session_read_json(&checked, session_id)
         }
         FindingsCommand::Hide(ref args) | FindingsCommand::Unhide(ref args) => {
@@ -17694,6 +18502,7 @@ async fn open_replay_tab(api: &ApiClient, input: ReplayOpenInput) -> Result<(Opt
         transaction_id,
         request_file,
         stdin,
+        given_server(&scheme, &host, &port)?,
     )
     .await?;
     let normalized = normalize_target_inputs(scheme, host, port, base_request.as_ref())?;
@@ -17790,15 +18599,63 @@ fn next_replay_tab_sequence(replay: &ReplayWorkspaceState) -> Result<usize> {
 }
 
 fn replay_tab_target_as_request(tab: &ReplayTabState) -> Option<EditableRequest> {
-    let scheme = tab.target_scheme.trim();
-    let host = tab.target_host.trim();
-    let port = tab.target_port.trim();
+    target_as_request(&tab.target_scheme, &tab.target_host, &tab.target_port)
+}
+
+/// The server that `--host` names, for a request that is read beside it.
+fn given_server(
+    scheme: &Option<String>,
+    host: &Option<String>,
+    port: &Option<String>,
+) -> Result<Option<EditableRequest>> {
+    if host.as_deref().is_none_or(|host| host.trim().is_empty()) {
+        return Ok(None);
+    }
+    let server = normalize_target_inputs(scheme.clone(), host.clone(), port.clone(), None)?;
+    Ok(target_as_request(
+        &server.scheme,
+        &server.host,
+        &server.port,
+    ))
+}
+
+/// What a request does not say by itself. A server that is given is where it
+/// goes, so its text needs no `Host` for that, and may hold any.
+fn base_beside(
+    base: Option<EditableRequest>,
+    server: Option<EditableRequest>,
+) -> Option<EditableRequest> {
+    let mut base = base?;
+    if let Some(server) = server.filter(|_| !sniper::api::names_a_server(&base.host)) {
+        base.host = server.host;
+    }
+    Some(base)
+}
+
+/// The request of a Fuzzer draft. Keep in step with `fuzzerDraftBase` in
+/// web/app.js.
+fn read_fuzzer_draft(draft: &FuzzerWorkspaceState) -> Result<ParsedEditableRequest> {
+    let target = draft.target.as_ref().filter(|it| !it.host.contains('§'));
+    let server = target.and_then(|it| target_as_request(&it.scheme, &it.host, &it.port));
+    // A request that was typed in the window has nothing behind it.
+    let base = base_beside(draft.base_request.clone().or(server.clone()), server);
+    parse_fuzzer_template(&draft.request_text, base.as_ref())
+}
+
+/// The request in a tab. Keep in step with `replayDraftBase` in web/app.js.
+fn read_replay_tab(tab: &ReplayTabState) -> Result<ParsedEditableRequest> {
+    let base = base_beside(tab.base_request.clone(), replay_tab_target_as_request(tab));
+    parse_editable_raw_request_with_version(&tab.request_text, base.as_ref())
+}
+
+fn target_as_request(scheme: &str, host: &str, port: &str) -> Option<EditableRequest> {
+    let (scheme, host, port) = (scheme.trim(), host.trim(), port.trim());
     if scheme.is_empty() || host.is_empty() {
         return None;
     }
     let default_port = default_port_for_scheme(scheme).to_string();
     let host = if port.is_empty() || port == default_port {
-        host.to_string()
+        format_request_authority(host, None)
     } else {
         let port = normalize_replay_port(port).ok()?.parse::<u16>().ok()?;
         format_request_authority(host, Some(port))
@@ -17858,12 +18715,7 @@ fn store_replay_result(
 }
 
 fn push_replay_history_entry(tab: &mut ReplayTabState, entry: ReplayHistoryEntryState) {
-    if let Some(index) = tab.history_index {
-        if !tab.history_entries.is_empty() {
-            let normalized_index = index.min(tab.history_entries.len() - 1);
-            tab.history_entries.truncate(normalized_index + 1);
-        }
-    }
+    // Behind the newer entries, also when an older one was sent again.
     tab.history_entries.push(entry);
     if tab.history_entries.len() > CLI_REPEATER_HISTORY_LIMIT {
         let overflow = tab.history_entries.len() - CLI_REPEATER_HISTORY_LIMIT;
@@ -17905,6 +18757,7 @@ async fn resolve_request_source(
     transaction_id: Option<Uuid>,
     request_file: Option<PathBuf>,
     stdin: bool,
+    server: Option<EditableRequest>,
 ) -> Result<(Option<EditableRequest>, Option<Uuid>, String)> {
     if let Some(transaction_id) = transaction_id {
         let record: TransactionRecord = api
@@ -17917,7 +18770,7 @@ async fn resolve_request_source(
     }
 
     if request_file.is_some() || stdin {
-        let (parsed, request_text) = read_raw_request_input(request_file, stdin, None)?;
+        let (parsed, request_text) = read_raw_request_input(request_file, stdin, server.as_ref())?;
         return Ok((Some(parsed.request), None, request_text));
     }
 
@@ -18444,38 +19297,51 @@ fn target_authority(target: &NormalizedTarget) -> String {
     format_request_authority(&target.host, port)
 }
 
+/// The server a draft goes to when its `Host` does not name it. Another `Host`,
+/// with marks or without, does not let go of it.
 fn fuzzer_active_target_for_request(
     fuzzer: &FuzzerWorkspaceState,
     request: &EditableRequest,
-) -> Option<RequestTargetOverride> {
-    let target = fuzzer.target.as_ref()?;
-    // Marks in `Host` try names on one server: they do not let go of it.
+) -> Result<Option<RequestTargetOverride>> {
+    // An older draft can have a marked `Host` as its target: that is none.
+    let target = fuzzer.target.clone();
+    let (target, beside) = match target.filter(|target| !target.host.contains('§')) {
+        Some(target) => (target, fuzzer.target_request_authority.clone()),
+        None => {
+            let Some(went) = fuzzer_draft_server(fuzzer) else {
+                return Ok(None);
+            };
+            let beside = fuzzer_target_request_authority_for_request(&went);
+            let NormalizedTarget { scheme, host, port } =
+                normalize_target_inputs(None, None, None, Some(&went))?;
+            (RequestTargetOverride { scheme, host, port }, Some(beside))
+        }
+    };
     let marked = request.host.contains('§');
     let request = &EditableRequest {
         host: request.host.replace('§', ""),
         ..request.clone()
     };
-    if let Some(saved_authority) = fuzzer.target_request_authority.as_deref() {
-        let (saved_scheme, saved_authority) = parse_saved_fuzzer_target_authority(saved_authority)?;
-        if !saved_scheme.eq_ignore_ascii_case(&request.scheme) {
-            return None;
-        }
-        if !request_authorities_equivalent(&saved_authority, &request.host, &request.scheme) {
-            return None;
-        }
+    // A whole URL that is typed is where a draft goes. An older window left the
+    // target beside it. Both are read as URLs, which have their own way to write
+    // some names.
+    let beside = beside.and_then(|saved| parse_saved_fuzzer_target_authority(&saved));
+    let own = fuzzer_target_request_authority_for_request(request);
+    let moved = beside.is_some() && beside != parse_saved_fuzzer_target_authority(&own);
+    if moved && !marked && is_at_its_whole_url(request) {
+        return Ok(None);
     }
     let target_normalized = normalize_target_inputs(
         Some(target.scheme.clone()),
         Some(target.host.clone()),
         Some(target.port.clone()),
         Some(request),
-    )
-    .ok()?;
-    let request_target = normalize_target_inputs(None, None, None, Some(request)).ok()?;
-    if !marked && normalized_targets_equivalent(&target_normalized, &request_target) {
-        return None;
+    )?;
+    let own = normalize_target_inputs(None, None, None, Some(request));
+    if !marked && own.is_ok_and(|own| normalized_targets_equivalent(&target_normalized, &own)) {
+        return Ok(None);
     }
-    Some(target.clone())
+    Ok(Some(target))
 }
 
 fn fuzzer_target_request_authority_for_request(request: &EditableRequest) -> String {
@@ -18551,6 +19417,31 @@ fn keep_captured_target(request: &mut EditableRequest) -> Result<Option<RequestT
     build_target_override(&went.scheme, &went.host, &went.port)
 }
 
+/// Another `Host` in a step is asked of the server the step has: its target, or
+/// the `host` of its request.
+fn keep_step_server(step: &mut sniper::sequence::SequenceStep) -> Result<()> {
+    if step.request.host.contains("{{") {
+        return Ok(());
+    }
+    let went = keep_captured_target(&mut step.request)?;
+    step.target = step.target.take().or(went);
+    Ok(())
+}
+
+/// The server a draft has: its target, or the one of the captured request it is
+/// of. One that was written by hand goes where its `Host` says.
+fn fuzzer_draft_server(fuzzer: &FuzzerWorkspaceState) -> Option<EditableRequest> {
+    let target = fuzzer.target.as_ref();
+    if let Some(it) = target.filter(|target| !target.host.contains('§')) {
+        return target_as_request(&it.scheme, &it.host, &it.port);
+    }
+    let captured = fuzzer
+        .source_transaction_id
+        .and(fuzzer.base_request.clone());
+    // An authority without a target says that the target was let go.
+    captured.filter(|it| fuzzer.target_request_authority.is_none() && !it.host.contains('§'))
+}
+
 /// The target of a Fuzzer draft: what the options name, or where the captured
 /// request went.
 fn fuzzer_target(
@@ -18559,12 +19450,31 @@ fn fuzzer_target(
     host: Option<String>,
     port: Option<String>,
 ) -> Result<Option<RequestTargetOverride>> {
-    let named = build_optional_target_override(scheme, host, port, request.as_deref())?;
-    let captured = match request {
-        Some(request) => keep_captured_target(request)?,
-        None => None,
+    let scheme_alone = [&host, &port]
+        .into_iter()
+        .flatten()
+        .all(|text| text.trim().is_empty());
+    let mut named = build_optional_target_override(scheme, host, port, request.as_deref())?;
+    if named.as_ref().is_some_and(|it| it.host.contains('§')) {
+        if !scheme_alone {
+            bail!("the target cannot have a position: name one server with --host");
+        }
+        // Each payload names the server.
+        named = None;
+    }
+    let Some(request) = request else {
+        return Ok(named);
     };
-    Ok(named.or(captured))
+    let captured = keep_captured_target(request)?;
+    let target = named.or(captured);
+    // It is saved beside the host, which no URL reads back with its marks.
+    if let Some(target) = target.as_ref().filter(|_| request.host.contains('§')) {
+        request.host = request.host.replace('§', "");
+        if !sniper::api::names_a_server(&request.host) {
+            request.host = format_request_authority(&target.host, target.port.parse().ok());
+        }
+    }
+    Ok(target)
 }
 
 fn normalize_replay_port(port: &str) -> Result<String> {
@@ -18608,13 +19518,20 @@ fn read_payloads_input(payloads: Vec<String>, files: Vec<PathBuf>, stdin: bool) 
         return Ok(payload_text(&payloads));
     }
 
+    // Windows programs begin a text file with a mark that is no part of it, and
+    // that nobody sees in the list.
+    let read = |file, stdin| {
+        let text = read_text_input(file, stdin)?;
+        Ok(text
+            .strip_prefix('\u{feff}')
+            .map(str::to_owned)
+            .unwrap_or(text))
+    };
     if stdin {
-        return read_text_input(None, stdin);
+        return read(None, stdin);
     }
     if !files.is_empty() {
-        let read = files
-            .into_iter()
-            .map(|file| read_text_input(Some(file), false));
+        let read = files.into_iter().map(|file| read(Some(file), false));
         return Ok(join_payload_lists(&read.collect::<Result<Vec<_>>>()?));
     }
 
@@ -18658,8 +19575,14 @@ fn read_scope_patterns(
 }
 
 fn read_text_input(file: Option<PathBuf>, stdin: bool) -> Result<String> {
+    let name = file.as_ref().map(|file| file.display().to_string());
     let bytes = read_bytes_input(file, stdin)?;
-    String::from_utf8(bytes).context("input is not valid UTF-8")
+    String::from_utf8(bytes).map_err(|error| {
+        let read = &error.as_bytes()[..error.utf8_error().valid_up_to()];
+        let line = read.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let name = name.as_deref().unwrap_or("input");
+        anyhow!("{name} is not valid UTF-8 at line {line}")
+    })
 }
 
 fn read_secret_stdin(label: &str) -> Result<String> {
@@ -18736,16 +19659,17 @@ fn read_raw_request_input(
 fn read_fuzzer_template_input(
     file: Option<PathBuf>,
     stdin: bool,
+    server: Option<&EditableRequest>,
 ) -> Result<(ParsedEditableRequest, String)> {
     let bytes = read_bytes_input(file, stdin)?;
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let text = after_empty_lines(text);
         let (_, body) = split_raw_http_message(text);
         if body.contains('\u{a7}') || body.contains("$payload$") {
-            return Ok((parse_fuzzer_template(text, None)?, text.to_string()));
+            return Ok((parse_fuzzer_template(text, server)?, text.to_string()));
         }
     }
-    raw_request_input(bytes, None)
+    raw_request_input(bytes, server)
 }
 
 fn raw_request_input(
@@ -18755,12 +19679,14 @@ fn raw_request_input(
     ensure_raw_http_input_not_empty(&bytes, "request")?;
     let bytes = bytes[empty_lines(&bytes)..].to_vec();
     let parsed = parse_editable_raw_request_bytes_with_version(&bytes, fallback)?;
-    let request_text = if parsed.request.body_encoding == BodyEncoding::Utf8 {
-        String::from_utf8(bytes.clone()).unwrap_or_else(|_| {
-            build_editable_raw_request_with_version(&parsed.request, parsed.http_version.as_deref())
-        })
-    } else {
-        build_editable_raw_request_with_version(&parsed.request, parsed.http_version.as_deref())
+    let request_text = match String::from_utf8(bytes.clone()) {
+        Ok(text) if parsed.request.body_encoding == BodyEncoding::Utf8 => text,
+        _ => {
+            let (request, version) = (&parsed.request, parsed.http_version.as_deref());
+            let text = build_editable_raw_request_with_version(request, version);
+            let unspaced = request.unspaced_in(&String::from_utf8_lossy(&bytes));
+            without_space(&text, request, &unspaced)
+        }
     };
     Ok((parsed, request_text))
 }
@@ -19254,6 +20180,20 @@ fn build_editable_raw_request_with_version(
     }
 }
 
+/// The text of a request, which has a space after each colon, without those that
+/// were not typed: `unspaced` has the places of their headers.
+fn without_space(text: &str, request: &EditableRequest, unspaced: &[usize]) -> String {
+    let head = text.split("\n\n").next().unwrap_or_default();
+    // The text begins with a Host where the request has none.
+    let before = head.lines().count().saturating_sub(request.headers.len());
+    let line = |(at, line): (usize, &str)| match at.checked_sub(before) {
+        Some(place) if unspaced.contains(&place) => line.replacen(": ", ":", 1),
+        _ => line.to_string(),
+    };
+    let lines: Vec<_> = text.split('\n').enumerate().map(line).collect();
+    lines.join("\n")
+}
+
 #[derive(Debug)]
 struct ParsedEditableRequest {
     request: EditableRequest,
@@ -19392,6 +20332,13 @@ fn parse_editable_raw_request_bytes_with_version(
     parse_editable_raw_request_parts(head, RawRequestBody::Bytes(body), fallback)
 }
 
+/// An error does not repeat what it refuses: a request in another form can be
+/// one line, with all that signs it in.
+const RAW_REQUEST_FORM: &str =
+    "a request is raw HTTP text: the request line, the headers, an empty line, the body";
+const RAW_RESPONSE_FORM: &str =
+    "a response is raw HTTP text: the status line, the headers, an empty line, the body";
+
 /// The request as it is written, since that is how it is sent: the target with
 /// its spaces, the headers in their order and case, lengths that are wrong.
 fn parse_editable_raw_request_parts(
@@ -19401,9 +20348,8 @@ fn parse_editable_raw_request_parts(
 ) -> Result<ParsedEditableRequest> {
     let mut lines = head.lines();
     let (method, target, raw_http_version) = match lines.next().filter(|line| !line.is_empty()) {
-        Some(line) => {
-            split_request_line(line).ok_or_else(|| anyhow!("invalid request line: {line}"))?
-        }
+        Some(line) => split_request_line(line)
+            .ok_or_else(|| anyhow!("invalid request line; {RAW_REQUEST_FORM}"))?,
         None => fallback.map_or(("GET", "/", None), |request| {
             let path = match request.path.trim() {
                 "" => "/",
@@ -19413,7 +20359,7 @@ fn parse_editable_raw_request_parts(
         }),
     };
     if !is_http_method_token(method) {
-        bail!("invalid HTTP method: {method}");
+        bail!("invalid HTTP method; {RAW_REQUEST_FORM}");
     }
     let http_version = match raw_http_version {
         Some(value) => Some(
@@ -19430,7 +20376,7 @@ fn parse_editable_raw_request_parts(
             let (name, value) = line
                 .split_once(':')
                 .filter(|(name, _)| !name.is_empty())
-                .ok_or_else(|| anyhow!("invalid request header line: {line}"))?;
+                .ok_or_else(|| anyhow!("invalid request header line; {RAW_REQUEST_FORM}"))?;
             // Written back as `name: value`: the one space is not the value's.
             Ok(HeaderRecord {
                 name: name.to_string(),
@@ -19746,8 +20692,7 @@ fn replay_tab_request(
     Option<RequestTargetOverride>,
     Option<String>,
 )> {
-    let parsed =
-        parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+    let parsed = read_replay_tab(tab)?;
     let http_version = replay_send_http_version(tab, &parsed);
     let target = replay_send_target_for_tab(tab, &parsed.request)?;
     Ok((parsed.request, target, http_version))
@@ -20543,6 +21488,33 @@ fn write_stdout_bytes(stdout: &mut io::StdoutLock<'_>, bytes: &[u8]) -> Result<(
     }
 }
 
+/// Names the arguments that a command lacks or refuses, and gives nothing of
+/// what was typed: the reason that clap has can hold a bit of it.
+fn without_values(error: &clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    const LOOK: &str = "inspect the command's --help or input schema.";
+    // For the other kinds clap calls it what was typed.
+    let is_its_name = matches!(
+        error.kind(),
+        ErrorKind::MissingRequiredArgument
+            | ErrorKind::ValueValidation
+            | ErrorKind::InvalidValue
+            | ErrorKind::ArgumentConflict
+    );
+    let names = match error.get(ContextKind::InvalidArg).filter(|_| is_its_name) {
+        Some(ContextValue::String(name)) => format!(": {name}"),
+        Some(ContextValue::Strings(names)) => format!(": {}", names.join(", ")),
+        _ => String::new(),
+    };
+    let text = match error.kind() {
+        ErrorKind::MissingRequiredArgument => format!("Missing command arguments{names}; {LOOK}"),
+        _ => {
+            format!("Invalid command arguments{names}; {LOOK} Argument values are omitted.")
+        }
+    };
+    clap::Error::raw(error.kind(), text)
+}
+
 fn clap_error_payload(error: &clap::Error) -> CliErrorPayload {
     CliErrorPayload {
         code: "INVALID_INPUT",
@@ -20849,6 +21821,12 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         }
     };
 
+    // The server says these before it changes or sends anything. A retest says
+    // 409 too when what it sent told it nothing.
+    let refused = matches!(
+        payload.details["status"].as_u64(),
+        Some(400 | 404 | 409 | 422)
+    ) && (operation != "findings.retest" || payload.message.ends_with(RETEST_ONCE));
     let write_may_have_been_sent = payload.code == "HTTP_STATUS_ERROR"
         || (payload.code == "CLI_ERROR"
             && (payload.message.contains("failed to POST")
@@ -20859,9 +21837,11 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         && write_may_have_been_sent
     {
         payload.retryable = false;
-        payload.hint = Some(
-            "This operation may have partially applied; inspect current state before retrying.",
-        );
+        if !refused {
+            payload.hint = Some(
+                "This operation may have partially applied; inspect current state before retrying.",
+            );
+        }
         if let Some(details) = payload.details.as_object_mut() {
             details.insert("idempotent".to_string(), json!(false));
         }
@@ -20884,18 +21864,6 @@ fn print_json_with_session<T: Serialize>(value: &T, session_id: Option<Uuid>) ->
 fn json_value_with_session<T: Serialize>(value: &T, session_id: Option<Uuid>) -> Result<Value> {
     let mut output = serde_json::to_value(value).context("failed to encode JSON output")?;
     attach_session_id(&mut output, session_id);
-    Ok(output)
-}
-
-fn json_value_with_session_and_workspace_save_error<T: Serialize>(
-    value: &T,
-    session_id: Option<Uuid>,
-    workspace_save_error: Option<&anyhow::Error>,
-) -> Result<Value> {
-    let mut output = json_value_with_session(value, session_id)?;
-    if let Some(error) = workspace_save_error {
-        attach_workspace_save_error(&mut output, error);
-    }
     Ok(output)
 }
 
@@ -21189,7 +22157,7 @@ fn parse_editable_raw_response_parts(
             header_lines.extend(lines);
             (fallback.map(|f| f.status).unwrap_or(200), header_lines)
         }
-        Some(line) => bail!("invalid response status line: {line}"),
+        Some(_) => bail!("invalid response status line; {RAW_RESPONSE_FORM}"),
         None => (fallback.map(|f| f.status).unwrap_or(200), Vec::new()),
     };
     let headers: Vec<HeaderRecord> = header_lines
@@ -21197,7 +22165,7 @@ fn parse_editable_raw_response_parts(
         .map(|line| {
             let idx = line
                 .find(':')
-                .ok_or_else(|| anyhow!("invalid response header line: {line}"))?;
+                .ok_or_else(|| anyhow!("invalid response header line; {RAW_RESPONSE_FORM}"))?;
             Ok(HeaderRecord {
                 name: line[..idx].trim().to_string(),
                 value: line[idx + 1..].trim().to_string(),
@@ -21397,28 +22365,27 @@ mod tests {
         discover_api_base_url_from_data_dir, dry_run_command, ensure_http_replay_tab,
         explicit_or_active_session_id, failed_record_output, fuzzer_active_target_for_request,
         fuzzer_target, fuzzer_target_request_authority_for_request, history_list_path,
-        history_search_path, install_skills, json_value_with_session_and_workspace_save_error,
-        manifest_operations, next_replay_tab_sequence, normalize_api_base_url,
-        normalize_replay_port, normalize_target_inputs, oast_fields_for_output, operation_spec,
-        parse_editable_raw_request, parse_editable_raw_request_bytes_with_version,
-        parse_editable_raw_request_with_version, parse_editable_raw_response,
-        parse_editable_raw_response_bytes, parse_editable_raw_response_for_request_method,
-        parse_proxy_chain_input, prepare_cli_workspace_save, proxy_chain_output,
-        push_replay_history_entry, read_limited_to_end, read_payloads_input,
-        read_raw_request_input, read_raw_response_input, read_text_input, replay_send_http_version,
-        replay_send_target_for_tab, replay_tab_target_as_request,
-        replay_update_should_preserve_current_port, sequence_write_session_id,
-        session_id_for_write_payload, session_query_path, session_query_path_with_expected_active,
-        sniper_settings_probe_matches, split_host_port, split_payload_lines, strip_host_port,
-        transaction_detail_path, validate_command_preflight, websocket_detail_path,
-        websocket_list_path, workspace_conflict_message, workspace_state_conflict_detail,
-        BrowserCommand, CaptureCommand, Cli, CliSideEffect, Command, FuzzerCommand, HistoryCommand,
-        HistoryListArgs, HistoryListResponse, HistorySearchArgs, InterceptRuleCommand, OastCommand,
-        OastConfigureArgs, OutputFormat, ReplayCommand, RuntimeUpdatePayload, SequenceCommand,
-        SequenceCreateInput, SessionCommand, SkillsInstallArgs, TargetCommand, WebSocketListArgs,
-        WebSocketListResponse, CLI_REPEATER_HISTORY_LIMIT, CLI_WORKSPACE_CLIENT_ID,
-        MAX_CLI_INPUT_BYTES, MAX_OAST_POLLING_INTERVAL_SECS, SNIPER_API_PROBE_RETRY_DELAYS,
-        SNIPER_DATA_DIR_ENV,
+        history_search_path, install_skills, manifest_operations, next_replay_tab_sequence,
+        normalize_api_base_url, normalize_replay_port, normalize_target_inputs,
+        oast_fields_for_output, operation_spec, parse_editable_raw_request,
+        parse_editable_raw_request_bytes_with_version, parse_editable_raw_request_with_version,
+        parse_editable_raw_response, parse_editable_raw_response_bytes,
+        parse_editable_raw_response_for_request_method, parse_proxy_chain_input,
+        prepare_cli_workspace_save, proxy_chain_output, push_replay_history_entry,
+        read_limited_to_end, read_payloads_input, read_raw_request_input, read_raw_response_input,
+        read_text_input, replay_send_http_version, replay_send_target_for_tab,
+        replay_tab_target_as_request, replay_update_should_preserve_current_port,
+        sequence_write_session_id, session_id_for_write_payload, session_query_path,
+        session_query_path_with_expected_active, sniper_settings_probe_matches, split_host_port,
+        split_payload_lines, strip_host_port, transaction_detail_path, validate_command_preflight,
+        websocket_detail_path, websocket_list_path, workspace_conflict_message,
+        workspace_state_conflict_detail, BrowserCommand, CaptureCommand, Cli, CliSideEffect,
+        Command, FuzzerCommand, HistoryCommand, HistoryListArgs, HistoryListResponse,
+        HistorySearchArgs, InterceptRuleCommand, OastCommand, OastConfigureArgs, OutputFormat,
+        ReplayCommand, RuntimeUpdatePayload, SequenceCommand, SequenceCreateInput, SessionCommand,
+        SkillsInstallArgs, TargetCommand, WebSocketListArgs, WebSocketListResponse,
+        CLI_REPEATER_HISTORY_LIMIT, CLI_WORKSPACE_CLIENT_ID, MAX_CLI_INPUT_BYTES,
+        MAX_OAST_POLLING_INTERVAL_SECS, SNIPER_API_PROBE_RETRY_DELAYS, SNIPER_DATA_DIR_ENV,
     };
     #[cfg(unix)]
     use super::{
@@ -22337,16 +23304,6 @@ mod tests {
 
         attach_workspace_save_error(&mut output, &anyhow::anyhow!("workspace conflict"));
         assert_eq!(output["workspace_save_error"], "workspace conflict");
-
-        let replay_output = json_value_with_session_and_workspace_save_error(
-            &serde_json::json!({ "status": "sent" }),
-            Some(session_id),
-            Some(&anyhow::anyhow!("workspace conflict")),
-        )
-        .unwrap();
-        assert_eq!(replay_output["status"], "sent");
-        assert_eq!(replay_output["session_id"], serde_json::json!(session_id));
-        assert_eq!(replay_output["workspace_save_error"], "workspace conflict");
     }
 
     #[test]
@@ -22636,8 +23593,9 @@ mod tests {
             .contains("Transfer-Encoding: chunked"));
     }
 
+    /// A draft of an older window can have a target beside another `Host`.
     #[test]
-    fn fuzzer_target_is_cleared_when_saved_authority_is_stale() {
+    fn fuzzer_target_survives_another_host() {
         let request = EditableRequest {
             scheme: "https".to_string(),
             host: "current.example".to_string(),
@@ -22658,7 +23616,55 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(fuzzer_active_target_for_request(&fuzzer, &request).is_none());
+        let goes = |request: &EditableRequest| {
+            let target = fuzzer_active_target_for_request(&fuzzer, request).unwrap();
+            target.map(|it| it.host)
+        };
+        assert_eq!(goes(&request).as_deref(), Some("override.example"));
+        // A whole URL that was typed is where it goes.
+        let typed = EditableRequest {
+            path: "https://current.example/a".to_string(),
+            ..request
+        };
+        assert_eq!(goes(&typed), None);
+        // One that was there when the target was chosen is not.
+        let before = EditableRequest {
+            host: "old.example".to_string(),
+            path: "https://old.example/a".to_string(),
+            ..typed
+        };
+        assert_eq!(goes(&before).as_deref(), Some("override.example"));
+    }
+
+    /// As a window before 0.5 saved one, and `capture http fuzzer` still does.
+    #[test]
+    fn a_draft_of_a_captured_request_goes_where_that_went_under_another_host() {
+        let request = |host: &str, path: &str| {
+            let text = format!("GET {path} HTTP/1.1\nHost: {host}\n\n");
+            parse_editable_raw_request(&text, None).unwrap()
+        };
+        let mut draft = FuzzerWorkspaceState {
+            base_request: Some(request("shop.example.com:8443", "/")),
+            source_transaction_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let goes = |draft: &FuzzerWorkspaceState, host: &str, path: &str| {
+            let target = fuzzer_active_target_for_request(draft, &request(host, path)).unwrap();
+            target.map(|it| format!("{}://{}:{}", it.scheme, it.host, it.port))
+        };
+        let shop = Some("https://shop.example.com:8443".to_string());
+        assert_eq!(goes(&draft, "shop.example.com:8443", "/"), None);
+        assert_eq!(goes(&draft, "other.example.com", "/"), shop);
+        assert_eq!(goes(&draft, "§other§.example.com", "/"), shop);
+        let url = "https://other.example.com/a";
+        assert_eq!(goes(&draft, "other.example.com", url), None);
+        // The x beside the target says so with the authority alone.
+        draft.target_request_authority = Some("https://shop.example.com:8443".to_string());
+        assert_eq!(goes(&draft, "other.example.com", "/"), None);
+        // One of no captured request has its `Host` alone.
+        draft.target_request_authority = None;
+        draft.source_transaction_id = None;
+        assert_eq!(goes(&draft, "other.example.com", "/"), None);
     }
 
     #[test]
@@ -22683,7 +23689,9 @@ mod tests {
             ..Default::default()
         };
 
-        let target = fuzzer_active_target_for_request(&fuzzer, &request).unwrap();
+        let target = fuzzer_active_target_for_request(&fuzzer, &request)
+            .unwrap()
+            .unwrap();
         assert_eq!(target.host, "override.example");
     }
 
@@ -22711,7 +23719,9 @@ mod tests {
         };
 
         let marked = request("§shop§.example.com");
-        let target = fuzzer_active_target_for_request(&fuzzer, &marked).unwrap();
+        let target = fuzzer_active_target_for_request(&fuzzer, &marked)
+            .unwrap()
+            .unwrap();
         assert_eq!(target.host, "192.0.2.10");
         // One that is the host itself is what keeps the payloads there.
         let own = FuzzerWorkspaceState {
@@ -22722,11 +23732,79 @@ mod tests {
             }),
             ..fuzzer.clone()
         };
-        assert!(fuzzer_active_target_for_request(&own, &marked).is_some());
+        assert!(fuzzer_active_target_for_request(&own, &marked)
+            .unwrap()
+            .is_some());
         let plain = request("shop.example.com");
-        assert!(fuzzer_active_target_for_request(&own, &plain).is_none());
+        assert!(fuzzer_active_target_for_request(&own, &plain)
+            .unwrap()
+            .is_none());
         let other = request("§other§.example.com");
-        assert!(fuzzer_active_target_for_request(&fuzzer, &other).is_none());
+        let target = fuzzer_active_target_for_request(&fuzzer, &other).unwrap();
+        assert_eq!(target.unwrap().host, "192.0.2.10");
+    }
+
+    /// As `fuzzer set-template` saves it, and as `fuzzer run` reads it.
+    #[test]
+    fn a_draft_with_marks_in_the_host_is_saved_so_that_its_target_reads_back() {
+        let hosts = [
+            ("§h§", "h"),
+            ("§shop§.example.com:8443", "shop.example.com:8443"),
+            ("§1§:19310", "1:19310"),
+            ("§b\u{fc}cher§.example.com", "b\u{fc}cher.example.com"),
+            ("§§", "127.0.0.1:19310"),
+            ("§§:80", "127.0.0.1:19310"),
+        ];
+        for (host, plain) in hosts {
+            let text = format!("GET / HTTP/1.1\nHost: {host}\n\n");
+            let mut base = parse_editable_raw_request(&text, None).unwrap();
+            base.scheme = "http".to_string();
+            let typed = base.clone();
+            let port = Some("19310".to_string());
+            let target = fuzzer_target(
+                Some(&mut base),
+                Some("http".to_string()),
+                Some("127.0.0.1".to_string()),
+                port,
+            )
+            .unwrap();
+            assert_eq!(base.host, plain, "{host}");
+            let goes = |saved: &EditableRequest| {
+                let fuzzer = FuzzerWorkspaceState {
+                    target: target.clone(),
+                    target_request_authority: Some(fuzzer_target_request_authority_for_request(
+                        saved,
+                    )),
+                    ..Default::default()
+                };
+                let read = parse_editable_raw_request(&text, Some(saved)).unwrap();
+                fuzzer_active_target_for_request(&fuzzer, &read)
+                    .unwrap()
+                    .map(|target| format!("{}:{}", target.host, target.port))
+            };
+            assert_eq!(goes(&base).as_deref(), Some("127.0.0.1:19310"), "{host}");
+            // An older CLI saved the marks too.
+            assert_eq!(goes(&typed).as_deref(), Some("127.0.0.1:19310"), "{host}");
+        }
+
+        // No server is named beside the payloads: they name it.
+        let mut base = parse_editable_raw_request("GET / HTTP/1.1\nHost: §h§\n\n", None).unwrap();
+        let text = |text: &str| Some(text.to_string());
+        let alone = fuzzer_target(Some(&mut base), text("http"), None, None).unwrap();
+        assert!(alone.is_none() && base.host == "§h§");
+        assert!(fuzzer_target(Some(&mut base), None, None, text("8080")).is_err());
+        let older = FuzzerWorkspaceState {
+            target: Some(RequestTargetOverride {
+                scheme: "http".to_string(),
+                host: "§h§".to_string(),
+                port: "80".to_string(),
+            }),
+            target_request_authority: text("http://§h§"),
+            ..Default::default()
+        };
+        assert!(fuzzer_active_target_for_request(&older, &base)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -22751,7 +23829,9 @@ mod tests {
             ..Default::default()
         };
 
-        let target = fuzzer_active_target_for_request(&fuzzer, &request).unwrap();
+        let target = fuzzer_active_target_for_request(&fuzzer, &request)
+            .unwrap()
+            .unwrap();
         assert_eq!(target.host, "override.example");
     }
 
@@ -22777,11 +23857,13 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(fuzzer_active_target_for_request(&fuzzer, &request).is_none());
+        assert!(fuzzer_active_target_for_request(&fuzzer, &request)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
-    fn fuzzer_target_is_cleared_when_saved_authority_is_invalid() {
+    fn fuzzer_target_survives_a_saved_authority_that_cannot_be_read() {
         let request = EditableRequest {
             scheme: "https".to_string(),
             host: "current.example".to_string(),
@@ -22802,7 +23884,8 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(fuzzer_active_target_for_request(&fuzzer, &request).is_none());
+        let target = fuzzer_active_target_for_request(&fuzzer, &request).unwrap();
+        assert_eq!(target.unwrap().host, "override.example");
     }
 
     #[test]
@@ -22890,6 +23973,27 @@ mod tests {
                 error.to_string().contains("invalid request line"),
                 "{line}: {error}"
             );
+        }
+    }
+
+    // What `intercept wait` prints, given back as it is, or on one line.
+    #[test]
+    fn an_error_says_the_form_of_a_request_and_does_not_repeat_it() {
+        let held = r#"{"headers":[{"name":"Authorization","value":"Bearer synthetic"}]}"#;
+        let cookie = r#"{"headers":[{"name":"Cookie","value":"sid=synthetic"}],"path": "/"}"#;
+        let header = "GET / HTTP/1.1\nAuthorization Bearer synthetic\n\n";
+        for raw in [held, cookie, header, "{\n  \"id\": 1\n}"] {
+            let error = parse_editable_raw_request(raw, None).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("raw HTTP text"), "{error}");
+            assert!(!error.contains("synthetic"), "{error}");
+        }
+        let response = "HTTP/1.1 200 OK\nSet-Cookie synthetic\n\n";
+        for raw in ["synthetic", response] {
+            let error = parse_editable_raw_response(raw, None).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("raw HTTP text"), "{error}");
+            assert!(!error.contains("synthetic"), "{error}");
         }
     }
 
@@ -23230,6 +24334,57 @@ mod tests {
         assert_eq!(target.port, "9443");
     }
 
+    /// As the window keeps a typed draft: there is no request behind it.
+    #[test]
+    fn a_fuzzer_draft_with_a_server_needs_no_host_in_its_request() {
+        let mut draft = super::FuzzerWorkspaceState {
+            request_text: "GET /$payload$ HTTP/1.1\n\n".to_string(),
+            target: Some(super::RequestTargetOverride {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: "8080".to_string(),
+            }),
+            ..Default::default()
+        };
+        let read = super::read_fuzzer_draft(&draft).unwrap().request;
+        assert_eq!(
+            (read.scheme.as_str(), read.host.as_str(), read.headers.len()),
+            ("http", "127.0.0.1:8080", 0)
+        );
+
+        draft.target = None;
+        let error = super::read_fuzzer_draft(&draft).unwrap_err().to_string();
+        assert!(error.contains("missing a Host header"), "{error}");
+    }
+
+    /// As the window keeps a new tab: its request names no server.
+    #[test]
+    fn a_tab_with_a_server_needs_no_host_in_its_request() {
+        let mut tab = ReplayTabState {
+            base_request: Some(sniper::model::EditableRequest {
+                host: String::new(),
+                ..super::default_editable_request()
+            }),
+            request_text: "GET /a HTTP/1.1\n\n".to_string(),
+            target_scheme: "http".to_string(),
+            target_host: "::1".to_string(),
+            target_port: "80".to_string(),
+            ..Default::default()
+        };
+        let (request, target, _) = super::replay_tab_request(&tab).unwrap();
+        assert_eq!((request.host.as_str(), request.headers.len()), ("[::1]", 0));
+        let target = target.unwrap();
+        assert_eq!(
+            (target.scheme.as_str(), target.host.as_str()),
+            ("http", "::1")
+        );
+        assert_eq!(super::replay_tab_label(&tab, &[]), "0. GET /a");
+
+        tab.target_host.clear();
+        let error = super::replay_tab_request(&tab).unwrap_err().to_string();
+        assert!(error.contains("missing a Host header"), "{error}");
+    }
+
     #[test]
     fn replay_update_plain_host_preserves_current_tab_port() {
         let tab = ReplayTabState {
@@ -23336,9 +24491,16 @@ mod tests {
             super::bound_workspace_for_save(&mut workspace).unwrap();
             let tab = &workspace.replay.tabs[0];
             let history = tab.history_entries.iter();
-            history
-                .map(|entry| entry.response_record.is_some())
-                .chain([tab.response_record.is_some()])
+            let left = history
+                .map(|entry| (entry.response_record.is_some(), &entry.notice))
+                .chain([(tab.response_record.is_some(), &tab.notice)]);
+            // One that is gone does not look like one that never came.
+            let says = |kept| match kept {
+                true => "",
+                false => "The response was too large to keep here. It is in Capture ▸ HTTP.",
+            };
+            left.inspect(|(kept, notice)| assert_eq!(*notice, says(*kept)))
+                .map(|(kept, _)| kept)
                 .collect()
         }
 
@@ -23384,7 +24546,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_replay_history_drops_forward_entries_before_append() {
+    fn a_send_from_an_older_entry_keeps_the_newer_ones() {
         fn entry(path: &str) -> ReplayHistoryEntryState {
             ReplayHistoryEntryState {
                 request: Some(EditableRequest {
@@ -23404,15 +24566,15 @@ mod tests {
 
         push_replay_history_entry(&mut tab, entry("/new"));
 
-        assert_eq!(tab.history_entries.len(), 2);
-        assert_eq!(tab.history_index, Some(1));
+        let paths = tab.history_entries.iter().map(|entry| {
+            let request = entry.request.as_ref().unwrap();
+            request.path.as_str()
+        });
         assert_eq!(
-            tab.history_entries
-                .last()
-                .and_then(|entry| entry.request.as_ref())
-                .map(|request| request.path.as_str()),
-            Some("/new")
+            paths.collect::<Vec<_>>(),
+            ["/old-0", "/old-1", "/old-2", "/new"]
         );
+        assert_eq!(tab.history_index, Some(3));
     }
 
     #[test]
@@ -25109,6 +26271,7 @@ mod tests {
             name: "is_admin".into(),
             rows: 1,
             value: json!(false),
+            text: "false".into(),
             beside_wrapper: true,
         }];
         assert!(super::validate_service_map_parameters_response(&returned, &args).is_ok());
@@ -25144,6 +26307,22 @@ mod tests {
         }
         let other = json!({ "origin": "https://example.com" });
         assert!(command_from_operation_input(operation, &other).is_err());
+
+        let operation = "target.service_map.scripts.get";
+        let command = command_from_operation_input(operation, &json!({})).unwrap();
+        assert_eq!(command.operation_name(), operation);
+        assert!(command.requires_confirmation());
+        let preview = super::command_api_preview(&command).unwrap();
+        assert_eq!(preview["method"], "POST");
+        assert_eq!(preview["path"], "/api/target/service-map/get-scripts");
+
+        let operation = "target.service_map.definition.remove";
+        let command = command_from_operation_input(operation, &json!({ "id": id })).unwrap();
+        assert_eq!(command.operation_name(), operation);
+        assert!(command.requires_confirmation());
+        let preview = super::command_api_preview(&command).unwrap();
+        assert_eq!(preview["method"], "DELETE");
+        assert_eq!(preview["path"], format!("/api/import/{id}"));
     }
 
     // What no rule names: gathered across origins, most widespread first,
@@ -25845,6 +27024,12 @@ mod tests {
                 format!("/api/findings/count?session_id={session}"),
             ),
             (
+                "findings.report",
+                vec!["findings", "report", id, session, "--session-id", session],
+                json!({"session_id":session,"ids":[id,session]}),
+                format!("/api/findings/report?ids={id},{session}&session_id={session}"),
+            ),
+            (
                 "event_log.list",
                 vec!["event-log", "list", "--session-id", session, "--limit", "3"],
                 json!({"session_id":session,"limit":3}),
@@ -25952,6 +27137,58 @@ mod tests {
             );
             assert!(plan["notes"].to_string().contains("may send traffic"));
         }
+    }
+
+    #[test]
+    fn a_check_of_inputs_says_whether_it_can_change_data() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        for (args, more, can_change) in [
+            (vec!["--request", "12"], json!({"request":12}), false),
+            (
+                vec!["--request", id, "--can-change"],
+                json!({"request":id,"can_change":true}),
+                true,
+            ),
+        ] {
+            let argv = ["sniper-cli", "findings", "check-inputs", "--session-id", id];
+            let direct = Cli::try_parse_from(argv.into_iter().chain(args.clone())).unwrap();
+            let mut input = more;
+            input["session_id"] = json!(id);
+            let call = command_from_operation_input("findings.check_inputs", &input).unwrap();
+            assert_eq!(
+                command_input_preview(&direct.command),
+                command_input_preview(&call)
+            );
+            assert!(call.requires_confirmation());
+            let plan = dry_run_command(&call).unwrap();
+            assert_eq!(plan["api"]["path"], "/api/access/inputs");
+            assert_eq!(
+                plan["api"]["body"],
+                json!({"session_id":id,"request":args[1],"can_change":can_change,"preview":false})
+            );
+            assert!(plan["notes"].to_string().contains("may send traffic"));
+        }
+    }
+
+    // --dry-run has the server read the file, so it has to reach it.
+    #[test]
+    fn an_import_says_which_file_it_is_and_whether_it_is_a_dry_run() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let line = ["sniper-cli", "capture", "http", "import", "/tmp/a b.har"];
+        let base = ["--session-id", id, "--base", "https://example.com/api"];
+        let typed = Cli::try_parse_from(line.iter().chain(&base)).unwrap();
+        let called = json!({"file":"/tmp/a b.har","session_id":id,"base":base[3],"dry_run":true});
+        let called = command_from_operation_input("capture.http.import", &called).unwrap();
+        for (command, dry_run) in [(typed.command, false), (called, true)] {
+            assert!(command.requires_confirmation());
+            let plan = dry_run_command(&command).unwrap();
+            assert_eq!(
+                plan["api"]["path"],
+                format!("/api/import?session_id={id}&name=a+b.har&dry_run={dry_run}&base=https%3A%2F%2Fexample.com%2Fapi")
+            );
+        }
+        let none = command_from_operation_input("capture.http.import", &json!({})).unwrap_err();
+        assert!(none.to_string().contains("file"), "{none}");
     }
 
     #[test]
@@ -26600,6 +27837,36 @@ mod tests {
                 .expect_err("call should preserve conflicting groups");
             let payload = cli_error_payload(operation, &error);
             assert_eq!(payload.code, "INVALID_INPUT", "{operation}: {error}");
+        }
+    }
+
+    // `false` was read as a field left out: the answer was ok, and it went on
+    // asking the server.
+    #[test]
+    fn oast_configure_with_enable_false_turns_it_off() {
+        for (input, expected) in [
+            (json!({"enable": true}), json!(true)),
+            (json!({"enable": false}), json!(false)),
+            (json!({"disable": true}), json!(false)),
+            (json!({"disable": false}), Value::Null),
+            (json!({"enable": false, "disable": true}), json!(false)),
+            (json!({"enable": true, "disable": false}), json!(true)),
+            // What a dry run prints of a change of something else.
+            (json!({"enable": false, "disable": false}), Value::Null),
+            (json!({}), Value::Null),
+        ] {
+            let command = command_from_operation_input("capture.oast.configure", &input).unwrap();
+            let Command::Capture {
+                command:
+                    CaptureCommand::Oast {
+                        command: OastCommand::Configure(args),
+                    },
+            } = command
+            else {
+                panic!("{input}");
+            };
+            let update = Value::Object(super::build_oast_configure_update(&args, None, None, None));
+            assert_eq!(update["oast_enabled"], expected, "{input}");
         }
     }
 
@@ -27706,6 +28973,41 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_file_loses_the_byte_order_mark_it_begins_with() {
+        let dir = std::env::temp_dir().join(format!("sniper-cli-payloads-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mark = "\u{feff}";
+        let one = file("one", format!("{mark}a\n{mark}b\n").as_bytes());
+        let two = file("two", format!("{mark}{mark}c\n").as_bytes());
+        let read = |files| read_payloads_input(Vec::new(), files, false);
+        let text = read(vec![one.clone(), two]).unwrap();
+        let lists: Vec<_> = sniper::fuzzer::payload_lists(&text)
+            .map(split_payload_lines)
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                vec!["a".to_string(), format!("{mark}b")],
+                vec![format!("{mark}c")]
+            ]
+        );
+        // One that was typed stays.
+        let typed = read_payloads_input(vec![format!("{mark}a")], Vec::new(), false);
+        assert_eq!(typed.unwrap(), format!("{mark}a"));
+
+        let latin = file("latin", b"plain\r\n\ncaf\xe9\n\xff\n");
+        let refused = read(vec![one, latin.clone()]).unwrap_err().to_string();
+        let why = format!("{} is not valid UTF-8 at line 3", latin.display());
+        assert_eq!(refused, why);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn websocket_list_response_accepts_page_and_legacy_array_shapes() {
         let item = serde_json::json!({
             "id": Uuid::new_v4(),
@@ -28771,6 +30073,42 @@ mod tests {
         assert_eq!(output["bypass_hosts"], json!(["localhost"]));
         let older_server = proxy_chain_output(&json!({"upstream_proxy": {"enabled": false}}));
         assert_eq!(older_server["bypass_hosts"], json!([]));
+    }
+
+    #[test]
+    fn connect_elsewhere_is_replaced_whole_and_emptied_only_by_clear() {
+        let set = "capture.connect_elsewhere.set";
+        let sent = |input: Value| {
+            let command = command_from_operation_input(set, &input)?;
+            anyhow::Ok(super::command_api_preview(&command)?["body"].clone())
+        };
+        let entries = [
+            "app.example.com=192.0.2.10:8443",
+            "*.example.com = [2001:db8::1]",
+        ];
+        let list = json!([
+            { "host": "app.example.com", "server": "192.0.2.10:8443" },
+            { "host": "*.example.com", "server": "[2001:db8::1]" },
+        ]);
+        let body = sent(json!({ "entries": entries })).unwrap();
+        assert_eq!(body["connect_elsewhere"], list);
+        let body = sent(json!({ "clear": true })).unwrap();
+        assert_eq!(body["connect_elsewhere"], json!([]));
+        for refused in [
+            json!({}),
+            json!({ "entries": [] }),
+            json!({ "entries": ["app.example.com"] }),
+            json!({ "entries": entries, "clear": true }),
+        ] {
+            assert!(sent(refused.clone()).is_err(), "{refused}");
+        }
+
+        let line = ["sniper-cli", "capture", "connect-elsewhere", "set"];
+        let words = ["--entry", entries[0], "--entry", entries[1]];
+        let typed = Cli::try_parse_from(line.iter().chain(&words)).unwrap();
+        let typed = super::command_api_preview(&typed.command).unwrap();
+        assert_eq!(typed["body"]["connect_elsewhere"], list);
+        assert!(Cli::try_parse_from(line).is_err());
     }
 
     // `capture proxy` prints the session its answer is for, and what it prints

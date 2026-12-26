@@ -23,12 +23,12 @@
       notSimulated: "Not simulated in this demo. Available in the desktop app.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.0 · sample example.com traffic · runs entirely in your browser",
+      captionRight: "v0.5.1 · sample example.com traffic · runs entirely in your browser",
       toasts: {
         reset: "Demo workspace reset to initial sample traffic.",
         browserCaptured: "Simulated browser request captured in HTTP history.",
         browserIntercepted: "Intercept is ON — new request held in Intercept queue.",
-        browserPaused: "Capturing is paused — request bypassed HTTP history.",
+        browserPaused: "Capture is off, so the request is not in HTTP.",
         forwarded: "Intercepted request forwarded and recorded in HTTP history.",
         dropped: "Intercepted request dropped.",
         copied: "Copied to clipboard.",
@@ -49,12 +49,12 @@
       notSimulated: "이 데모에서는 동작하지 않습니다. 데스크톱 앱에서 사용할 수 있습니다.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.0 · 더미 example.com 트래픽 · 브라우저 안에서만 동작",
+      captionRight: "v0.5.1 · 더미 example.com 트래픽 · 브라우저 안에서만 동작",
       toasts: {
         reset: "데모를 초기 상태로 되돌렸습니다.",
         browserCaptured: "브라우저 요청을 HTTP 히스토리에 캡처했습니다.",
         browserIntercepted: "Intercept가 켜져 있어 새 요청이 대기열에 잡혔습니다.",
-        browserPaused: "Capturing이 꺼져 있어 히스토리에 저장되지 않았습니다.",
+        browserPaused: "Capture가 꺼져 있어 히스토리에 저장되지 않았습니다.",
         forwarded: "수정한 요청을 Forward하고 HTTP 히스토리에 기록했습니다.",
         dropped: "대기 중이던 요청을 Drop했습니다.",
         copied: "클립보드에 복사했습니다.",
@@ -75,12 +75,12 @@
       notSimulated: "このデモでは動作しません。デスクトップアプリで利用できます。",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.0 · サンプル example.com トラフィック · ブラウザ内のみで動作",
+      captionRight: "v0.5.1 · サンプル example.com トラフィック · ブラウザ内のみで動作",
       toasts: {
         reset: "デモを初期状態にリセットしました。",
         browserCaptured: "ブラウザリクエストを HTTP 履歴にキャプチャしました。",
         browserIntercepted: "Intercept が ON のため、新しいリクエストをキューで保留しました。",
-        browserPaused: "Capturing が一時停止中のため、履歴には記録されませんでした。",
+        browserPaused: "Capture がオフのため、履歴には記録されませんでした。",
         forwarded: "編集したリクエストを Forward し、HTTP 履歴に記録しました。",
         dropped: "保留中のリクエストを Drop しました。",
         copied: "クリップボードにコピーしました。",
@@ -101,12 +101,12 @@
       notSimulated: "此演示未模拟该功能，请在桌面应用中使用。",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.0 · 示例 example.com 流量 · 全部在浏览器本地运行",
+      captionRight: "v0.5.1 · 示例 example.com 流量 · 全部在浏览器本地运行",
       toasts: {
         reset: "演示工作区已重置为初始状态。",
         browserCaptured: "模拟浏览器请求已捕获到 HTTP 历史。",
         browserIntercepted: "Intercept 已开启，新请求已进入拦截队列。",
-        browserPaused: "Capturing 已暂停，未写入 HTTP 历史。",
+        browserPaused: "Capture 已关闭，未写入 HTTP 历史。",
         forwarded: "已 Forward 请求并记录到 HTTP 历史。",
         dropped: "已 Drop 拦截中的请求。",
         copied: "已复制到剪贴板。",
@@ -127,12 +127,12 @@
       notSimulated: "No se simula en esta demo. Disponible en la app de escritorio.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.0 · tráfico de ejemplo de example.com · todo corre en tu navegador",
+      captionRight: "v0.5.1 · tráfico de ejemplo de example.com · todo corre en tu navegador",
       toasts: {
         reset: "Demo restaurada al estado inicial.",
         browserCaptured: "Petición simulada capturada en el historial HTTP.",
         browserIntercepted: "Intercept activo: nueva petición retenida en la cola.",
-        browserPaused: "Capturing en pausa: la petición no se guardó en el historial.",
+        browserPaused: "Capture está apagado: la petición no se guardó en el historial.",
         forwarded: "Petición reenviada (Forward) y registrada en el historial HTTP.",
         dropped: "Petición interceptada descartada (Drop).",
         copied: "Copiado al portapapeles.",
@@ -786,7 +786,7 @@
           path: "/actuator/health",
           headers: [
             ["host", "admin.example.com"],
-            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.0)"],
+            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.1)"],
             ["accept", "*/*"],
             ["accept-language", "en"],
           ],
@@ -829,7 +829,7 @@
           path: "/actuator/env",
           headers: [
             ["host", "admin.example.com"],
-            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.0)"],
+            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.1)"],
             ["accept", "*/*"],
           ],
           body: "",
@@ -1253,7 +1253,7 @@
       toolsJsonInput: '{"cart_id":"cart_8f2c41","quantity":2,"coupon":"WELCOME10","total":116.98}',
       // Logger
       events: [
-        { time: "11:52:16", source: "Scan", what: "Manual scan finished", detail: "128 requests sent, 3 matched" },
+        { time: "11:52:16", source: "Scan", what: "Manual scan finished", detail: "128 of 128 requests sent, 3 matched" },
         { time: "11:52:09", source: "Scan", what: "Manual scan started", detail: "https://admin.example.com" },
         { time: "11:49:41", source: "Intercept", what: "Request queued", detail: "POST api.example.com/v1/cart" },
         { time: "11:44:58", source: "Sniper", what: "Started", detail: "Proxy at 127.0.0.1:18958" },
@@ -1685,7 +1685,7 @@
         if (idx >= steps.length) {
           state.scanRunning = false;
           state.selectedScanId = "s2";
-          pushEvent("Scan", "Manual scan finished", "128 requests sent, 3 matched");
+          pushEvent("Scan", "Manual scan finished", "128 of 128 requests sent, 3 matched");
           render();
           showToast(t.toasts.scanDone);
           return;
@@ -1948,7 +1948,8 @@
           </select>
           <button type="button" class="sd-btn${state.httpInScope ? " is-on" : ""}" data-act="toggle-http-scope">In scope</button>
           <button type="button" class="sd-btn${state.httpFindingsOnly ? " is-on" : ""}" data-act="toggle-http-findings">Findings</button>
-          <button type="button" class="sd-btn${state.capturing ? " is-run" : ""}" data-act="toggle-capturing">${state.capturing ? "Capturing" : "Paused"}</button>
+          <span class="sd-meta-text">Capture</span>
+          <button type="button" class="sd-switch${state.capturing ? " is-checked" : ""}" data-act="toggle-capturing" aria-label="Capture"></button>
         </div>
         <div class="sd-table-wrap" tabindex="0" data-keydown="http-table">
           <table class="sd-table is-wide">
@@ -2311,7 +2312,7 @@
                        .join("")}
                    </div>`
                 : `<div>
-                     <div class="sd-section-h">Header-reported technologies</div>
+                     <div class="sd-section-h">Technologies</div>
                      <div style="margin-bottom:10px">${selected.stack.map((st) => `<span class="sd-chip">${esc(st)}</span>`).join("")}</div>
                      <div class="sd-section-h">Summary</div>
                      <p style="margin:0;color:var(--sd-soft-text);font-size:11.5px">${esc(selected.tech)}</p>
@@ -2323,14 +2324,14 @@
       if (state.mapSub === "flow") {
         const flowGroups = [
           {
-            title: "Page load www.example.com/products/42",
+            title: "www.example.com/products/42",
             steps: [
               { dt: "+0ms", method: "GET", host: "api.example.com", path: "/v1/products/42", status: 200, txId: 18, redirect: false },
               { dt: "+0.2s", method: "GET", host: "api.example.com", path: "/v1/reviews?product_id=42", status: 200, txId: 20, redirect: false },
             ],
           },
           {
-            title: "Page load www.example.com/login",
+            title: "www.example.com/login",
             steps: [
               { dt: "+1.1s", method: "GET", host: "www.example.com", path: "/login → auth.example.org/authorize", status: 302, txId: 24, redirect: true },
               { dt: "+1.3s", method: "GET", host: "auth.example.org", path: "/authorize?client_id=shop", status: 200, txId: 26, redirect: false },
@@ -2339,7 +2340,7 @@
             ],
           },
           {
-            title: "Page load www.example.com/account",
+            title: "www.example.com/account",
             steps: [
               { dt: "+3.2s", method: "GET", host: "api.example.com", path: "/v1/me", status: 200, txId: 34, redirect: false },
               { dt: "+3.5s", method: "POST", host: "api.example.com", path: "/v1/cart", status: 201, txId: 38, redirect: false },
@@ -2451,7 +2452,6 @@
               </div>
             </div>
             <div class="sd-map-legend">
-              <span>Links by request:</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button type="button" class="sd-mini-btn${state.mapLinks.api ? " is-on" : ""}" style="${state.mapLinks.api ? "border-color:var(--sd-toggle-on);color:var(--sd-toggle-on)" : ""}" data-act="toggle-map-link" data-link="api">API calls</button>
                 <button type="button" class="sd-mini-btn" style="${state.mapLinks.nav ? "border-color:var(--sd-point);color:var(--sd-point)" : ""}" data-act="toggle-map-link" data-link="nav">Page navigations</button>
@@ -2497,7 +2497,7 @@
           </div>
           <div class="sd-card">
             <div class="sd-card-head">
-              <span><strong>Results</strong> <span class="sd-meta-text">${state.scanRunning ? "running" : "completed"} · ${state.scanSent} of ${state.scanTotal} sent · ${state.scanResults.length} matched</span></span>
+              <span><strong>Results</strong> <span class="sd-meta-text">${esc(state.scanTargets.trim() || "https://admin.example.com")}</span></span>
               <button type="button" class="sd-btn${state.scanMatchedOnly ? " is-primary" : ""}" data-act="toggle-scan-matched">Matched only</button>
             </div>
             <div class="sd-table-wrap">
@@ -3147,7 +3147,7 @@
           break;
         case "toggle-capturing":
           state.capturing = !state.capturing;
-          pushEvent("Proxy", state.capturing ? "Capturing turned on" : "Capturing turned off");
+          pushEvent("Proxy", state.capturing ? "Capture turned on" : "Capture turned off");
           render();
           break;
         case "req-mode":

@@ -11,7 +11,7 @@ sniper-cli skills install --codex --dry-run
 sniper-cli skills install --codex --yes
 ```
 
-ドライランは計画だけを表示し、`--yes` でスキルを書き込んでパスを出力します。配置先は `CODEX_HOME` が空でない値で設定されていれば `$CODEX_HOME/skills`、それ以外は `~/.codex/skills` です。`--codex-dir` は両方を上書きします。
+ドライランは計画だけを表示し、`--yes` でスキルを書き込んでパスを出力します。配置先は `CODEX_HOME` が空でない値で設定されていれば `$CODEX_HOME/skills`、それ以外は `~/.codex/skills` です。`--codex-dir` を指定すると、どちらよりも優先されます。
 
 インストールされるファイルはバイナリに埋め込まれたテンプレートのコピーです。デスクトップアプリは起動のたびに既定フォルダのコピーを上書きするため、Sniperの更新に追従する代わりにローカル編集は消えます。`--codex-dir` のコピーは更新されないため、更新後に再インストールしてください。`SNIPER_INSTALL_AGENT_SKILLS` が `1`、`true`、`yes` のときは、デスクトップアプリが未配置のスキルも自動でインストールします。
 
@@ -27,7 +27,7 @@ export SNIPER_API_ADDR=http://127.0.0.1:23001
 
 終了コード：`0` 成功、`1` CLIエラー、`2` 入力エラー、`5` 不明なレコードIDなどAPIの4xx、`6` API到達不能または5xx。エージェントが最も頻繁に遭遇する `2` は、`--dry-run` も `--yes` も付けずに書き込みを実行したときの `CONFIRMATION_REQUIRED` です。
 
-`session list` などのサブコマンドがHTTPエラーを受けると、`error.details.status` にステータスを入れた `HTTP_STATUS_ERROR` を返します。読み取りで `retryable` が真になるのは5xx時のみです。`session create`、`rename`、`switch`、`delete` は常に `retryable` が偽で、`outcome: "unknown"` を返します。ステータスだけでは変更が適用されたか分からないため、再実行前に `session list` を確認してください。
+`session list` などのサブコマンドがHTTPエラーを受けると、`error.details.status` にステータスを入れた `HTTP_STATUS_ERROR` を返します。Sniperが読み取りを拒否した場合は、`error.message` の末尾に理由が入ります。読み取りで `retryable` が真になるのは5xx時のみです。`session create`、`rename`、`switch`、`delete` も理由を返しますが、`retryable` は常に偽で、`outcome: "unknown"` を返します。ステータスだけでは変更が適用されたか分からないため、再実行前に `session list` を確認してください。
 
 ## 依頼の例
 
@@ -55,9 +55,9 @@ sniper-cli capture http annotate --id <uuid> --color red --note "id looks enumer
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-**「そのリクエストをReplayで開いて再送して。」** `replay open` が返すタブ `id` を `replay send` に渡します。ターゲット上書きは接続先のみを変更し、リクエスト本文の `Host:` ヘッダーは変えません。キャプチャ元のホストがIPアドレスの場合は拒否されます。
+**「そのリクエストをReplayで開いて再送して。」** `replay open` が返すタブ `id` を `replay send` に渡します。ターゲット上書きは接続先のみを変更し、リクエストテキスト内の `Host:` ヘッダーは変えません。
 
-`findings list`、`findings get --id <uuid>`、`findings count`、`event-log list` は読み取りだけのため `--yes` は不要です。`findings retest` はリクエストを送信するため `--yes` が必要です。一覧は既定で最新100件を返し、`--session-id` で切り替えずに別セッションを読めます。
+`findings list`、`findings get --id <uuid>`、`findings count`、`event-log list` は読み取りだけのため `--yes` は不要です。`findings retest` と `findings check-inputs` はリクエストを送信するため `--yes` が必要です。一覧は既定で最新100件を返し、`--session-id` で切り替えずに別セッションを読めます。
 
 その他の操作は `sniper-cli manifest` で一覧でき、`sniper-cli schema input <operation>` でJSON Schema、`sniper-cli examples <operation>` で入力例を取得できます。`sniper-cli call <operation> --input '<json>'` で任意の操作を実行すると結果が `data` 配下に返ります（従来のサブコマンドは生JSONを返します）。詳細は [CLI契約](../guides/cli.md#reads-writes-and-the-manifest) を参照してください。
 
@@ -68,7 +68,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 - HTTP履歴の保持ポリシー（`capture http retention set`）は既定オフです。最新件数保持はソフト上限を超えた未保護の古い行を完全削除するため、明示的に承認してください。ポリシー保存の完了は削除完了を意味せず、応答が失われても変更されていないとは限りません。自動リトライしないでください（[保持ポリシー契約](../../integrations/http-history-retention.md)）。
 - パッシブスキャナーの変更（`scanner config set-enabled`、`scanner builtin set-enabled`、`scanner custom create`、`update`、`delete`）は通信を発生させません。競合した書き込みは自動リトライせず、設定を再取得してからやり直してください（[パッシブスキャナーCLI契約](../../integrations/passive-scanner.md)）。
 - Recon探索（`recon start`）は許可済みターゲットをクロールするか、外部の履歴プロバイダーへ問い合わせます。`--dry-run` で確認し、正確なターゲット・ソース・正の予算上限に合意してから `--yes` で開始してください。すべてのRecon呼び出しに明示的なセッションUUIDが必要です。プロバイダー履歴と新規urlscanスキャンには個別の開示確認が要ります。CLIタイムアウトではジョブは止まらず、Stopでも受理済みのリモートスキャンは取り消せません。事前に [Recon CLI契約](../../integrations/recon.md#cli-and-operator-skill) を読んでください。
-- Nucleiテンプレート：`templates library download` はGitHubへ通信するため事前確認が必要です。`templates passive set-enabled` は通信を送りません。`templates scan start` は選択テンプレートのリクエストをScope内ターゲットへ送信します。`templates scan preview` を実行して確認し、`--yes` で開始後、`templates scan get` で追跡します（[テンプレート契約](../../integrations/nuclei-templates.md)）。
+- Nucleiテンプレート：`templates library download` はGitHubへ通信するため事前確認が必要です。`templates passive set-enabled` は通信を送りません。`templates scan start` は選択テンプレートのリクエストをScope内ターゲットへ送信します。`templates scan preview` を実行し、ユーザーの承認を得てから `--yes` で開始し、`templates scan get` で追跡します（[テンプレート契約](../../integrations/nuclei-templates.md)）。
 - 観測ソケットピアの記録（`capture http upstream-peer set`）は既定オフです。オフに戻した後も記録済みの値はセッションファイル、エクスポート、フルレコードJSONに残ります。ピアはプロキシ・CDN・共有エンドポイントの場合があり、オリジンの所有者を示すものではありません。事前に [キャプチャ・プライバシー・復旧契約](../../integrations/observed-socket-peer.md) を読んでください。
 
 ## Codexに見えるデータ

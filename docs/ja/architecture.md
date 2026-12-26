@@ -46,13 +46,23 @@ flowchart LR
 - `src/certificate.rs`、`src/special_host.rs`：永続ルートCAと、それをPEM・DER形式で配信する `http://sniper` / `https://sniper` ポータル。
 - `src/store.rs`：UIへライブイベントを送出する有界リングバッファ型のトランザクションストア。
 - `src/session.rs`：セッションメタデータとアクティブワークスペースの管理。各セッションの設定、レコード、WebSocket、ルール、Fuzzer記録を `data_dir/sessions/<session-id>` 配下に永続化します。
-- `src/session_ports.rs`：アクティブセッションにかかわらず指定の1セッションへ記録するループバックプロキシポート。複数セッションの並行キャプチャを実現します。開いたポートはそのセッション唯一の書き込み可能コンテキストを保持し、リクエストがそれを直接使います。ポート番号は18081から順に1度だけ割り当てられ、セッション削除まで `session-ports.json` に保持されます。また、Sniper自身へのループバック接続を防ぐ各ガードが参照する「Sniper自身のリスナー一覧」も管理します。設計の詳細は [セッションポートの設計](../superpowers/specs/2026-11-19-session-proxy-ports-design.md) にあります。
+- `src/session_ports.rs`：アクティブセッションにかかわらず指定の1セッションへ記録するループバックプロキシポート。複数セッションの並行キャプチャを実現します。開いたポートはそのセッション唯一の書き込み可能コンテキストを保持し、リクエストがそれを直接使います。ポート番号は18081から順に1度だけ割り当てられ、セッション削除まで `session-ports.json` に保持されます。また、接続がSniper自身へ戻ってくるのを防ぐ各ガードが参照する「Sniper自身のリスナー一覧」も管理します。設計の詳細は [セッションポートの設計](../superpowers/specs/2026-11-19-session-proxy-ports-design.md) にあります。
 - `src/model.rs`：プロキシ、API、その他ツールが共有するトランザクションスキーマ。
+- `src/unread.rs`：HTTPSで読み取る予定だったのに読み取れなかったホストと、その理由。行が追加されるたびにストアが更新します。
+- `src/graphql.rs`：GraphQLリクエストの操作の名前と種類。リクエストの記録時にストアが一度だけ読み取り、HTTP、Map、Check access、Not calledはその結果を使います。
 - `src/scanner.rs`：パッシブ脆弱性スキャナー。
 - `src/intercept.rs`、`src/match_replace.rs`：リクエストInterceptキューとReplaceルール。
-- `src/fuzzer.rs`、`src/websocket.rs`：ペイロードFuzzerエンジンとWebSocketキャプチャ。
-- `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP・UDPリレー。各セッションのリスナーがループバック（または許可された端末向けには全インターフェース）で1つのターゲットへ中継し、SniperのCAによるTLS復号にも対応します。TLSでもHTTPでもないCONNECTトンネルおよびパススルートンネルをプロキシから引き継ぎます（`src/proxy.rs` の `serve_connect_tunnel`）。双方向の読み込みを有界プレビュー付きで記録し、Interceptでの保留や会話のリプレイを提供し、接続ごとにセッション配下の `tcp-history/` へ保存します。
-- `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：セッション横で動くエージェント。インストール済みのClaude CodeまたはCodexを、それ自身のツールを無効にして実行します。エージェントは実行ごとのトークンを使い、`sniper-cli mcp` 経由でのみSniperにアクセスします。送信の可否はセッションの設定、Scope、ユーザーの回答からサーバーが決め、送信直前にもう一度確認します。詳細は [Agent panel](../integrations/agent-panel.md) を参照してください。
+- `src/fuzzer.rs`、`src/websocket.rs`：ペイロードFuzzerエンジンとWebSocketキャプチャ。`src/fuzzer/odd.rs` は、ほかと違う応答が返った結果を見つけます。
+- `src/import.rs`、`src/import/`：ユーザーがセッションに取り込むファイル。HARファイルやBurpのSave itemsのリクエストは、キャプチャしたものとしてストアに入ります。API定義のエンドポイントは、まだ呼ばれていないものの一覧に入ります。
+- `src/access.rs`、`src/access/`、`web/access.js`：Check access。`plan.rs` がエンドポイントごとにリクエストを1件選び、`access.rs` が各アカウントとして送信し、`verdict.rs` が `response_changes.rs` を使ってレスポンスを判定します。`cache.rs` は、キャッシュが保存しそうなランダムなアドレスへ所有者として送り、次にサインアウト状態で、同じアドレスと所有者が一度も使っていないアドレスへ送ります。
+- `src/access/change.rs`、`web/check-change.js`：ReplayのCheck change。所有者として2回確認し、別のアカウントとして1回書き込み、もう一度確認します。書き込みが反映されたかは、書き込みへの応答ではなく、所有者に返る内容で判定します。
+- `src/access/around.rs`、`web/around.js`：Try ways around。拒否されたGETのパスの書き方を変えて送り、存在しないパスも同じ書き方で送ります。両者で返る内容が違う場合だけ、迂回できたと見なします。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。リクエストの各値に記号を1つ付けたものと2つ付けたものを送ります。この2つで応答が変わるのは、記号をただのテキストとして扱っていない場合だけです。
+- `src/at_once.rs`、`web/at-once.js`：ReplayのSend at once。各リクエストはReplayと同じ経路で送ります。同梱のreqwestに加えたフックが、ほかのリクエストがそろうまで末尾を止めておきます。
+- `src/report.rs`：検出結果のMarkdown出力。Findingsのメニュー、`sniper-cli`、エージェントが使います。
+- `src/response_changes.rs`、`web/replay-changes.js`：2つのレスポンスの違い。ReplayのChangesボタン、`sniper-cli`、エージェントが同じ関数を使います。ウィンドウ側は、表示中のテキストで変更箇所の位置を探すだけです。
+- `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP・UDPリレー。各セッションのリスナーがループバック（または許可された端末向けには全インターフェース）で1つのターゲットへ中継し、SniperのCAによるTLS復号にも対応します。HTTPを運ばないCONNECTトンネル（TLSなら復号したもの）とパススルートンネルを、プロキシから引き継ぎます（`src/proxy.rs` の `serve_connect_tunnel`）。方向ごとの読み込みを有界プレビュー付きで記録し、Interceptのために読み込み範囲を保留し、会話をリプレイします。記録は接続ごとに1件で、セッション配下の `tcp-history/` に保存します。
+- `src/agent.rs`、`src/agent/`、`web/agent.js`：セッションの横で動くエージェント。インストール済みのClaude Code、Codex、OMP、OpenCodeを、それ自身のツールを無効にして実行します。エージェントは実行ごとのトークンを使い、`sniper-cli mcp` 経由でSniperにアクセスします。送信の可否はセッションの設定、Scope、ユーザーの回答からサーバーが決め、送信直前にもう一度確認します。詳細は [Agent panel](../integrations/agent-panel.md) を参照してください。
 - `src/service_map*.rs`、`web/service-map.js`：保持中の履歴からオンデマンドに生成する有界なService Map。ネットワーク探索は行わず永続インデックスも持ちません。詳細は [Service Map](../integrations/service-map.md) を参照してください。
 - `src/api.rs`：レコード・詳細API、埋め込みUI、ルートCAダウンロード、ループバック以外のUIリスナー向け認証。
 - `src/bin/sniper-desktop.rs`：プロキシとUIリスナーを1プロセスで起動し、ネイティブウィンドウでUIを開きます。
@@ -68,6 +78,14 @@ flowchart LR
 ## 永続化
 
 ファイルの内容は置き換え前にディスクへ同期されます。Unixでは親ディレクトリも同期します。Windowsには同等機能がないため、ライトスルーのrenameを使います。Windowsでは開いたジャーナルが削除時のセッションディレクトリrenameを阻害するため、ジャーナルワーカーはコマンド応答前にハンドルを閉じます。追記専用ハンドルはファイルを切り詰められないため、ローテーションには別の書き込み可能ハンドルを使います。スナップショット書き換え時は、ファイル置換前に読み取り元のリーダーを閉じます。
+
+### ワークスペースと設定の復旧
+
+ローダーはワークスペースのコピーをリビジョンの新しい順に調べ、最初に見つかった有効なものを使います。同じリビジョンなら、`workspace.json`、`state.json`、`snapshot.json` 内のコピーの順に優先します。`state.json` にコピーが入るのは、`workspace.json` がないか古い間だけです。古いビルドとの互換性のため、`snapshot.json` より古い `state.json` は使いません。有効で新しいワークスペースにタブがなければ、タブは閉じたままになります。
+
+書き込み可能な読み込みでは、破損した `workspace.json` を `.workspace.corrupt-<UUID>.json` として残してから、次のコピーを使います。読み取り専用の読み込みでは、ファイルをそのまま残します。セッションのJSONファイルの読み取りでI/Oエラーが起きるか、バックアップに失敗すると、読み込みを中止します。唯一のコピーを後の保存で上書きしないためです。
+
+`ui-settings.json` の保存は、ファイルの置き換え、メモリへの反映、ディレクトリの同期までを書き込み側が受け持ちます。途中でウィンドウの接続が切れても続けます。ディレクトリの同期に失敗すると、呼び出し元に報告します。その後の変更にも、すでにディスク上に見えているリビジョンを使います。
 
 ### 中断されたセッション削除
 
@@ -96,5 +114,6 @@ SniperはローカルのルートCAを1つ生成し、再起動をまたいで�
 
 ## 既知のトレードオフ
 
-- リクエストボディは上流へ転送する前にすべてメモリ上に収集します。
+- リクエストボディは、上流へ転送する前にすべて受け取ります。gRPC呼び出しのボディは例外ですが、InterceptかReplaceルールが必要とする場合はすべて受け取ります。
 - HTTPS MITMのクライアント側はHTTP/1.1で通信します。gRPCクライアントのようにHTTP/2だけを提示するクライアントは例外です。
+- 1つのHTTP/2クライアントからの呼び出しは、サーバーへの接続を共有します。サーバーの上限を超えた呼び出しはそこで待ち、応答が返るかクライアントが諦めるまで行に現れません。

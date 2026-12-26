@@ -147,6 +147,7 @@ fn shrink_string(s: &str, still_fails: impl Fn(&str) -> bool) -> String {
 fn sample_record(seq: u64, host: &str, status: u16, ct: &str, body: String) -> TransactionRecord {
     let size = body.len();
     TransactionRecord {
+        graphql: None,
         id: Uuid::new_v4(),
         started_at: Utc::now(),
         kind: TrafficKind::Http,
@@ -371,6 +372,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             username: String::new(),
             password: String::new(),
             bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
             own_listeners: Default::default(),
             blocks_outside: None,
         };
@@ -391,6 +393,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             username: user,
             password: pass,
             bypass_hosts: vec!["*.internal.example.com".into(), "[::1]".into()],
+            connect_elsewhere: Vec::new(),
             own_listeners: Default::default(),
             blocks_outside: None,
         };
@@ -453,6 +456,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             username: String::new(),
             password: String::new(),
             bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
             own_listeners: own.clone(),
             blocks_outside: None,
         };

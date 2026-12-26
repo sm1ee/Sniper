@@ -102,15 +102,35 @@ test("Clear callbacks asks first, and not for another session than it named", as
   assert.equal(cleared, 1);
 });
 
-test("a callback's details are its data, under who sent it and when", async () => {
-  const shown = [];
-  const c = loadFunctions(["loadOastDetail"], {
-    state: { selectedOastId: "a" }, currentSessionId: () => "session-a", sessionQueryPath: (path) => path,
-    formatTimestamp: () => "Dec 23 at 13:00:00", showOastDetail: (...args) => shown.push(args), showOastSentIn: async () => {},
-    fetch: async () => ({ ok: true, json: async () => ({ ...callbacks[2], raw_data: "GET / HTTP/1.1" }) }),
+const detail = (answer) => {
+  const els = { oastDetail: {}, oastDetailTitle: {}, oastDetailView: {}, oastSentIn: { replaceChildren() {} }, oastTableBody: { querySelector: () => null } };
+  const c = loadFunctions(["selectOastCallback", "loadOastDetail", "showOastDetail", "clearOastDetail", "requireOkResponse"], {
+    state: { selectedOastId: null, oastCallbacks: callbacks }, els, currentSessionId: () => "session-a", sessionQueryPath: (path) => path,
+    formatTimestamp: () => "Dec 23 at 13:00:00", showOastSentIn: async () => {}, renderOastCallbacks() {},
+    readApiErrorMessage: async () => "the callback is gone", handleOastActionError(error) { throw error; }, fetch: answer,
   });
-  await c.loadOastDetail("a");
-  assert.deepEqual(shown, [["HTTP from 192.0.2.10:9 · Dec 23 at 13:00:00", "GET / HTTP/1.1", "2026-12-23T04:00:00Z"]]);
+  const shown = () => [els.oastDetail.hidden, els.oastDetailTitle.textContent, els.oastDetailTitle.title, els.oastDetailView.textContent];
+  return { c, shown, settle: () => new Promise((done) => setImmediate(done)) };
+};
+const head = [false, "HTTP from 192.0.2.10:9 · Dec 23 at 13:00:00", "2026-12-23T04:00:00Z"];
+
+test("a callback's details are its data, under who sent it and when, which the row knows at once", async () => {
+  const f = detail(async () => ({ ok: true, json: async () => ({ ...callbacks[2], raw_data: "GET / HTTP/1.1" }) }));
+  f.c.selectOastCallback("a");
+  assert.deepEqual(f.shown(), [...head, ""]);
+  await f.settle();
+  assert.deepEqual(f.shown(), [...head, "GET / HTTP/1.1"]);
+  f.c.clearOastDetail();
+  assert.deepEqual(f.shown(), [true, "", "", ""]);
+});
+
+test("a callback that cannot be read says so where its data would be", async () => {
+  for (const [answer, said] of [[async () => ({ ok: false }), /the callback is gone/], [async () => { throw new Error("The server is not there"); }, /The server is not there/]]) {
+    const f = detail(answer);
+    f.c.selectOastCallback("a"); await f.settle();
+    assert.deepEqual(f.shown().slice(0, 3), head);
+    assert.match(f.shown()[3], said);
+  }
 });
 
 // Who sent the payload was for the reader to find, by a search of History.

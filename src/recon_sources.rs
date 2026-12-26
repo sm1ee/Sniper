@@ -36,6 +36,8 @@ pub struct Discovery {
 #[derive(Default, Debug)]
 pub struct SourceReport {
     pub requests: usize,
+    /// Those of them that got no answer.
+    pub failed: usize,
     pub truncated: bool,
     pub warnings: Vec<String>,
     pub error: Option<String>,
@@ -122,7 +124,10 @@ async fn fetch_text_with_progress(
         on_progress(report);
         let mut response = tokio::select! {
             _ = cancelled(cancel) => return Err(FetchError::Cancelled),
-            result = current.timeout(REQUEST_TIMEOUT).send() => result.map_err(|_| FetchError::Transport)?,
+            result = current.timeout(REQUEST_TIMEOUT).send() => result.map_err(|_| {
+                report.failed += 1;
+                FetchError::Transport
+            })?,
         };
         let status = response.status();
         if status.as_u16() == 429 && retry_rate_limit && attempt < 2 {
@@ -1451,7 +1456,7 @@ fn js_close(text: &[u8], from: usize, closer: u8, lines: bool) -> Result<usize, 
 /// The string literals of a script, templates included, in order. It reads
 /// just enough of JavaScript to pass over the quotes in comments and regular
 /// expressions, where one odd quote would turn strings and code around.
-fn js_literals(body: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
     const BEFORE_VALUE: [&str; 14] = [
         "await",
         "case",
@@ -1599,6 +1604,11 @@ fn js_candidates(
         if is_cancelled(cancel) {
             return true;
         }
+        // Most texts are no address, whatever an escape or a value in front of
+        // one stands for: they are not worth a copy.
+        if !literal.starts_with(['/', '.', 'h', 'w', '\\', '$', '{']) {
+            continue;
+        }
         let literal = literal
             .replace("\\/", "/")
             .replace("\\u002f", "/")
@@ -1688,6 +1698,37 @@ pub fn extract_document_cancellable(
     cancel: &AtomicBool,
 ) -> (Vec<Discovery>, bool) {
     extract_document_inner(base, content_type, body, Some(cancel), false)
+}
+
+/// Where the addresses of a page start, which its `<base>` can say.
+fn document_base(tags: &[Tag], base: &Url, content_type: &str) -> Url {
+    tags.iter()
+        .filter(|tag| {
+            tag.html_context
+                && !tag.closing
+                && tag.name == "base"
+                && (!tag.in_template || content_type == "application/xhtml+xml")
+        })
+        .find_map(|tag| tag.attrs.get("href"))
+        .and_then(|href| resolve(base, href))
+        .and_then(|href| Url::parse(&href).ok())
+        .unwrap_or_else(|| base.clone())
+}
+
+/// The code that stands in a page itself, and where its addresses start. A
+/// `<script>` with a `src`, with data in it or in a `<template>` has none that a
+/// browser runs.
+pub(crate) fn inline_scripts<'a>(page: &Url, body: &'a str) -> (Url, Vec<&'a str>) {
+    let tags = html_tags(body, None);
+    let is_code = |tag: &&Tag| {
+        let kind = tag.attrs.get("type").map(|it| it.trim());
+        let kind = kind.unwrap_or_default().to_ascii_lowercase();
+        let runs = kind.is_empty() || kind == "module" || kind.ends_with("/javascript");
+        tag.name == "script" && runs && !tag.in_template && !tag.attrs.contains_key("src")
+    };
+    let code = tags.iter().filter(is_code).filter_map(|tag| tag.body);
+    let code = code.map(|(start, end)| &body[start..end]).collect();
+    (document_base(&tags, page, "text/html"), code)
 }
 
 fn extract_document_inner(
@@ -1788,18 +1829,7 @@ fn extract_document_inner(
         return (out, truncated);
     }
     let tags = html_tags(body, cancel);
-    let document_base = tags
-        .iter()
-        .filter(|tag| {
-            tag.html_context
-                && !tag.closing
-                && tag.name == "base"
-                && (!tag.in_template || content_type == "application/xhtml+xml")
-        })
-        .find_map(|tag| tag.attrs.get("href"))
-        .and_then(|href| resolve(base, href))
-        .and_then(|href| Url::parse(&href).ok())
-        .unwrap_or_else(|| base.clone());
+    let document_base = document_base(&tags, base, &content_type);
     let mut current_form: Option<(Option<String>, String, Vec<String>)> = None;
     let flush_form = |form: (Option<String>, String, Vec<String>),
                       out: &mut Vec<Discovery>,

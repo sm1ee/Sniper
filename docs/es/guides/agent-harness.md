@@ -27,7 +27,8 @@ que el cliente haya pedido.
   en claro.
 - La aplicación de escritorio (`sniper-desktop`), la vista del operador: una
   ventana nativa que aloja la interfaz web y ejecuta el núcleo en el mismo
-  proceso.
+  proceso. Su [panel Agent](../../integrations/agent-panel.md) (en inglés)
+  ejecuta un agente de programación junto a una sesión.
 - `sniper-cli`, la vista del agente: una CLI basada en JSON que habla con una
   instancia *en ejecución* mediante su API HTTP en loopback.
 
@@ -94,18 +95,19 @@ API. Un agente debe mostrar eso a quien revise antes de pasar `--yes`:
 
 ```console
 $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pattern '127.0.0.1:18937' --dry-run
-{"api":{"body":{"scope_patterns":null,"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
+{"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-Revisa `input`, no `api.body`. El cuerpo previsualizado muestra la estructura de
-la petición, por eso `scope_patterns` aparece como `null` ahí mientras `input`
-lleva los patrones reales.
+`api.body` es lo que envía la llamada. Un dry run no lee ningún archivo ni
+stdin, así que solo menciona las líneas que vienen de ahí, sin mostrarlas.
+`--pattern` y `--exclude` reemplazan cada uno su lista; un patrón que no nombra
+ningún host se rechaza antes de enviar nada.
 
 En lugar de `--api`, la CLI acepta `SNIPER_API_ADDR=http://127.0.0.1:18927` o
 `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, con lo que localiza la instancia en
 ejecución.
 
-## Límites de datos
+## Qué datos salen y adónde van
 
 `capture http list` solo devuelve metadatos: método, host, ruta, estado,
 tamaños, duración y tipo MIME. `capture http get` devuelve el registro completo:
@@ -120,7 +122,8 @@ borrado del directorio de datos las elimine.
 
 El operador es responsable de:
 
-- fijar el Scope para capturar solo los hosts previstos
+- fijar el Scope, y bloquear lo que queda fuera cuando no esté permitido
+  contactar con ningún otro host
 - decidir si un agente tiene acceso solo a `list` o también a `get`
 - mantener el directorio de datos fuera de almacenamiento compartido
 - revisar los planes de `--dry-run` antes de aplicar `--yes`
@@ -137,10 +140,11 @@ solo uso que Sniper imprime al arrancar.
   peticiones en tu cliente o servidor es más directo y no requiere una CA.
 - Quieres respuestas fijas en vez de observar tráfico real. Un servidor stub o
   una grabación (cassette) da determinismo; Sniper registra la realidad y no la
-  simula por ti.
+  reproduce por ti.
 - Solo necesitas las llamadas a LLM. Los SDK de proveedores y los gateways ya
   registran peticiones y respuestas con conteo de tokens.
-- El tráfico no es HTTP. Sniper solo captura HTTP, HTTPS y WebSocket.
+- El tráfico no es HTTP ni WebSocket. Sniper también retransmite otro TCP y UDP
+  ([guía](../../guides/tcp-relay.md)), pero solo lo muestra como bytes y texto.
 - Nada genera tráfico. La captura pasiva registra lo que envía un cliente.
   [Recon](../../integrations/recon.md) puede rastrear un objetivo autorizado,
   pero como operación separada y consentida. Un agente no debe iniciarla por su

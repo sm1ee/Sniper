@@ -6,13 +6,15 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    future::Future,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -26,20 +28,29 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    event_log::{count_of, EventLevel},
+    agent::acts::{is_as_allowed, Allowed},
+    api::{agent_token, begin_session_proxy_operation},
+    at_once::AtOnceRequest,
+    event_log::{count_of, requests_sent, EventLevel},
     fuzzer::FuzzerDelay,
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{try_send_replay_request_for_session, SentFrom},
+    scanner::percent_decode,
     session::SessionContext,
-    sign_ins::{looks_signed_out, of, put},
+    sign_ins::{looks_signed_out, of, put_as},
     state::AppState,
 };
 
+pub(crate) mod around;
+mod cache;
+pub(crate) mod change;
+pub(crate) mod inputs;
 pub(crate) mod plan;
 pub mod verdict;
 
+use cache::{Caches, Learned};
 use plan::{told, Endpoint, LeftOut, Plan};
-use verdict::{judge, Verdict, CUT_OFF, SIGNED_OUT};
+use verdict::{graphql_error, judge, may_be_the_token, Verdict, CUT_OFF, OWNERS_TOKEN, SIGNED_OUT};
 
 const MOST_CHECKS: usize = 20;
 /// Rows of all checks of a session. Every save of its state writes them again.
@@ -66,13 +77,19 @@ pub struct AccessSummary {
     /// The names of the sign-ins it sends as, and whether it sends signed out.
     pub accounts: Vec<String>,
     pub signed_out: bool,
+    /// Whether it asks for what a cache gives away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub through_cache: bool,
     /// The requests that were chosen, and why some of them do not go out.
     pub chosen: usize,
     pub left_out: BTreeMap<LeftOut, usize>,
     pub endpoints: usize,
-    /// The most requests it sends, and those it has sent.
+    /// The most requests it sends, those it has sent, and those that got no
+    /// answer. An older check counts these as sent.
     pub planned: usize,
     pub sent: usize,
+    #[serde(default)]
+    pub failed: usize,
     pub stand_out: usize,
     /// The accounts that looked signed out, and were given no more than that.
     pub ended: Vec<String>,
@@ -92,10 +109,14 @@ pub struct AccessRow {
     /// `scheme://host[:port]`
     pub host: String,
     pub path: String,
+    /// `query GetOrder`: what of GraphQL it asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// The request of History that stands for the endpoint.
     pub request: Uuid,
     pub number: u64,
-    /// An account was given what the owner is given, and nobody is not.
+    /// An account was given what the owner is given, and nobody is not, or a
+    /// cache gives it to anybody.
     pub stands_out: bool,
     /// Why nothing is said of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +131,9 @@ pub struct AccessRow {
     pub accounts: BTreeMap<String, AccessAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_out: Option<AccessAnswer>,
+    /// What a cache gives anybody of it. None when nothing was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<AccessAnswer>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -193,8 +217,21 @@ impl AccessStore {
         }
     }
 
+    /// What is written to disk. An older version could not read a reason that
+    /// it does not know, nor the rest of the file then.
     pub fn snapshot(&self) -> Vec<AccessCheck> {
-        self.checks.lock().unwrap().clone()
+        let mut checks = self.checks.lock().unwrap().clone();
+        for AccessCheck { summary, .. } in &mut checks {
+            for (new, known) in [
+                (LeftOut::NoText, LeftOut::Method),
+                (LeftOut::Guess, LeftOut::Duplicate),
+            ] {
+                if let Some(count) = summary.left_out.remove(&new) {
+                    *summary.left_out.entry(known).or_default() += count;
+                }
+            }
+        }
+        checks
     }
 
     /// The newest first.
@@ -252,6 +289,43 @@ fn session_load_error(error: anyhow::Error) -> ApiError {
     (StatusCode::INTERNAL_SERVER_ERROR, why)
 }
 
+/// The request of History with this id or number.
+async fn named(session: &SessionContext, request: &str) -> Result<Uuid, String> {
+    let request = request.trim().trim_start_matches('#');
+    match (Uuid::parse_str(request), request.parse()) {
+        (Ok(id), _) => Ok(id),
+        (_, Ok(number)) => match session.store.numbered(number).await {
+            Some(record) => Ok(record.id),
+            None => Err(format!("History does not have request {number}.")),
+        },
+        _ => Err("A request is named by its id or its number.".to_string()),
+    }
+}
+
+/// The number of a request, which comes with its place in History.
+pub(crate) async fn number_of(session: &SessionContext, id: Option<Uuid>) -> Option<u64> {
+    let number = |record: &TransactionRecord| Some(record.sequence);
+    let numbers = session.store.read_without_bodies(&[id], number).await;
+    numbers.into_iter().next().flatten()
+}
+
+/// A name that nobody can guess, and that no site has.
+fn random_name() -> String {
+    format!("k{}", &Uuid::new_v4().simple().to_string()[..15])
+}
+
+/// Whether such a name stands in a path.
+fn has_random_name(path: &str) -> bool {
+    let is_one = |part: &str| {
+        let digits = part.strip_prefix('k').unwrap_or_default();
+        digits.len() == 15 && digits.bytes().all(|it| it.is_ascii_hexdigit())
+    };
+    // `%3bk3f9…`: what is written in numbers ends before the name.
+    let path = percent_decode(path);
+    path.split(|letter: char| !letter.is_ascii_alphanumeric())
+        .any(is_one)
+}
+
 #[derive(Deserialize)]
 pub struct SessionQuery {
     pub session_id: Uuid,
@@ -268,6 +342,9 @@ pub struct StartCheck {
     pub accounts: Vec<String>,
     #[serde(default)]
     pub signed_out: bool,
+    /// Whether a cache gives the owner's page away: with `signed_out` only.
+    #[serde(default)]
+    pub through_cache: bool,
     #[serde(default)]
     pub delay: Option<FuzzerDelay>,
     /// Counts, and sends nothing.
@@ -284,12 +361,23 @@ pub struct AccessPreview {
     pub left_out: BTreeMap<LeftOut, usize>,
     pub endpoints: usize,
     pub planned: usize,
+    /// How many more it can take to ask through a cache: 0 where HTTP shows none.
+    pub cache_requests: usize,
     pub hosts: Vec<String>,
     /// The saved sign-ins that fit those hosts, without the owner's.
     pub accounts: Vec<String>,
 }
 
 impl StartCheck {
+    /// The most requests that go out.
+    pub(crate) fn planned(&self, plan: &Plan) -> usize {
+        let cache = match self.through_cache {
+            true => plan.sends_through_cache(),
+            false => 0,
+        };
+        plan.sends(self.signed_out) + cache
+    }
+
     /// The error is a sentence for whoever asked.
     pub(crate) async fn plan(
         &self,
@@ -301,17 +389,12 @@ impl StartCheck {
         }
         let mut ids = Vec::with_capacity(self.requests.len());
         for request in &self.requests {
-            let request = request.trim().trim_start_matches('#');
-            ids.push(match (Uuid::parse_str(request), request.parse()) {
-                (Ok(id), _) => id,
-                (_, Ok(number)) => match session.store.numbered(number).await {
-                    Some(record) => record.id,
-                    None => return Err(format!("History does not have request {number}.")),
-                },
-                _ => return Err("A request is named by its id or its number.".to_string()),
-            });
+            ids.push(named(session, request).await?);
         }
         let mut plan = Plan::of(session, &state.sign_ins, &ids).await;
+        if self.preview || self.through_cache {
+            plan.caches = Caches::of(session, &plan.places()).await;
+        }
         if self.preview && self.accounts.is_empty() {
             return Ok(plan);
         }
@@ -331,6 +414,12 @@ impl StartCheck {
         }
         if self.accounts.is_empty() && !self.signed_out {
             return Err("Choose an account, or signed out.".to_string());
+        }
+        if self.through_cache && !self.signed_out {
+            return Err("What a cache gives away is asked for signed out.".to_string());
+        }
+        if self.through_cache && plan.sends_through_cache() == 0 {
+            return Err("HTTP shows no cache before these GET requests.".to_string());
         }
         Ok(plan)
     }
@@ -360,6 +449,7 @@ pub async fn get(
 
 pub async fn start(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(asked): Json<StartCheck>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -377,7 +467,8 @@ pub async fn start(
             session_id: session.id(),
             chosen: plan.chosen,
             endpoints: plan.endpoints.len(),
-            planned: plan.sends(asked.signed_out),
+            planned: asked.planned(&plan),
+            cache_requests: plan.sends_through_cache(),
             hosts: plan.places(),
             accounts,
             left_out: plan.left_out,
@@ -385,6 +476,7 @@ pub async fn start(
     }
     let by_agent = crate::agent::is_from_agent(&headers);
     let changed = |why: &str| (StatusCode::CONFLICT, why.to_string());
+    is_as_allowed(&allowed, || plan.reads()).map_err(|why| changed(&why))?;
     let operation_lock = state.session_operation_lock(session.id()).await;
     let _operation_guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session.id())
@@ -402,13 +494,15 @@ pub async fn start(
         finished_at: None,
         running: true,
         stopped: false,
-        planned: plan.sends(asked.signed_out),
+        planned: asked.planned(&plan),
         accounts: asked.accounts,
         signed_out: asked.signed_out,
+        through_cache: asked.through_cache,
         chosen: plan.chosen,
         left_out: plan.left_out,
         endpoints: plan.endpoints.len(),
         sent: 0,
+        failed: 0,
         stand_out: 0,
         ended: Vec::new(),
     };
@@ -423,6 +517,8 @@ pub async fn start(
         next_start: AsyncMutex::new(Instant::now()),
         unsaved: Notify::new(),
         by_agent,
+        caches: asked.through_cache.then_some(plan.caches),
+        learned: Learned::default(),
     });
     let ends = Ends {
         run: Arc::clone(&run),
@@ -493,6 +589,9 @@ struct Run {
     /// A row came that no save was asked for yet.
     unsaved: Notify,
     by_agent: bool,
+    /// None when it was not asked for them.
+    caches: Option<Caches>,
+    learned: Learned,
 }
 
 /// Ends the record with its worker, however the worker goes.
@@ -539,6 +638,9 @@ impl Sent {
         };
         match record.status {
             _ if looks_signed_out(record) => Some(SIGNED_OUT.to_string()),
+            Some(200..=299) if graphql_error(record).is_some() => {
+                Some("The owner gets an error".to_string())
+            }
             Some(200..=299) => None,
             Some(status) => Some(format!("The owner gets {status}")),
             None => Some("No answer".to_string()),
@@ -546,8 +648,22 @@ impl Sent {
     }
 }
 
+/// Whether a request that signs nobody in was not given the data. A visitor who
+/// is sent home, or told that the request is wrong, was not given it either. A
+/// 5xx can be an outage.
+fn is_kept(it: &AccessAnswer) -> bool {
+    let turned = |status| (300..500).contains(&status) && status != 429;
+    let is_turned_away = it.why.is_none() && it.status.is_some_and(turned);
+    is_turned_away || matches!(it.verdict, Some(Verdict::Refused | Verdict::Different))
+}
+
+/// "Not sent: …." of a check, or "Stopped: ….". A refusal is a sentence already.
+fn with_why(what: &str, why: &str) -> String {
+    format!("{what}: {}.", why.trim_end_matches('.'))
+}
+
 /// Without these the server would say that nothing has changed, and no more.
-fn is_conditional(header: &HeaderRecord) -> bool {
+pub(crate) fn is_conditional(header: &HeaderRecord) -> bool {
     let name = header.name.to_ascii_lowercase();
     matches!(name.as_str(), "if-none-match" | "if-modified-since")
 }
@@ -585,8 +701,9 @@ impl Run {
                 false => "Access check stopped",
             };
             let mut message = format!(
-                "{} sent, {} of {} stand out",
-                count_of(summary.sent, "request"),
+                "{}, {} of {} stand out",
+                // What was planned is the most it can take, not what it took.
+                requests_sent(summary.sent, summary.failed, 0),
                 summary.stand_out,
                 count_of(summary.endpoints, "endpoint"),
             );
@@ -622,6 +739,7 @@ impl Run {
             method: asks.method.clone(),
             host: place.clone(),
             path: asks.path.clone(),
+            operation: endpoint.operation.clone(),
             request: endpoint.request,
             number: endpoint.number,
             stands_out: false,
@@ -630,6 +748,7 @@ impl Run {
             owner_answer: None,
             accounts: BTreeMap::new(),
             signed_out: None,
+            cache: None,
         };
         let Some(record) = self.session.store.get(endpoint.request).await else {
             row.not_judged = Some("No longer in HTTP".to_string());
@@ -654,38 +773,38 @@ impl Run {
         let whom = endpoint.others.iter().map(Some).chain(nobody);
         let mut others = Vec::new();
         for who in whom {
-            let sign_in = match who {
-                Some(name) => self.state.sign_ins.headers(name, place),
-                None => Ok(Vec::new()),
+            let (state, mut request) = (&self.state, request.clone());
+            let name = who.map(String::as_str);
+            let (sent, token) = match put_as(state, &self.session, &mut request, name, place).await
+            {
+                Ok(token) => (self.send(&request, record.id).await, token),
+                Err(why) => (Sent::nothing(why), false),
             };
-            let sent = match sign_in {
-                Ok(sign_in) => {
-                    let mut request = request.clone();
-                    put(&mut request.headers, &sign_in);
-                    self.send(&request, record.id).await
-                }
-                Err(why) => Sent::nothing(why),
-            };
-            others.push((who.cloned(), sent));
+            others.push((who.cloned(), sent, token));
         }
         let again = self.send(&request, record.id).await;
         row.not_judged = again.no_measure();
-        let is_judged = row.not_judged.is_none();
+        let own = owner.record.zip(again.record);
+        let own = own.filter(|_| row.not_judged.is_none()).map(Arc::new);
+        let measure = own.clone();
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || {
-            if let (true, Some(owner), Some(again)) = (is_judged, &owner.record, &again.record) {
-                for (who, Sent { answer, record }) in &mut others {
+            if let Some((owner, again)) = measure.as_deref() {
+                for (who, Sent { answer, record }, token) in &mut others {
                     let (verdict, why) = match record {
+                        Some(it) if may_be_the_token(*token, it) => {
+                            (Verdict::Unclear, Some(OWNERS_TOKEN.to_string()))
+                        }
                         Some(record) => judge(owner, again, record, who.is_none()),
                         None => (Verdict::Unclear, None),
                     };
                     answer.verdict = Some(verdict);
-                    answer.why = why.map(str::to_string).or(answer.why.take());
+                    answer.why = why.or(answer.why.take());
                 }
             }
             others
         });
-        for (who, Sent { answer, .. }) in judging.await.unwrap_or_default() {
+        for (who, Sent { answer, .. }, _) in judging.await.unwrap_or_default() {
             match who {
                 Some(name) => {
                     row.accounts.insert(name, answer);
@@ -694,17 +813,12 @@ impl Run {
             }
         }
         let is_given = |it: &AccessAnswer| it.verdict == Some(Verdict::Same);
-        // A visitor who is sent home, or told that the request is wrong, was
-        // not given the data either. A 5xx can be an outage.
-        let is_turned_away = |it: &AccessAnswer| {
-            let turned = |status| (300..500).contains(&status) && status != 429;
-            it.why.is_none() && it.status.is_some_and(turned)
-        };
-        let is_kept = |it: &AccessAnswer| {
-            matches!(it.verdict, Some(Verdict::Refused | Verdict::Different)) || is_turned_away(it)
-        };
         row.stands_out =
             row.accounts.values().any(is_given) && row.signed_out.as_ref().is_none_or(is_kept);
+        if let Some(own) = own.filter(|_| row.signed_out.as_ref().is_some_and(is_kept)) {
+            row.cache = self.ask_the_cache(&endpoint, &request, &own).await;
+            row.stands_out |= row.cache.as_ref().is_some_and(is_given);
+        }
         row
     }
 
@@ -724,24 +838,24 @@ impl Run {
             Some(source),
             None,
             SentFrom::Access { by_agent },
+            &[],
         );
         // Counted before the answer: a stop leaves a row of what is out then.
         let access = &self.session.access;
         access.update(self.id, |check| check.summary.sent += 1);
         let sent = sent.await;
-        if sent.as_ref().is_err_and(|error| error.record().is_none()) {
-            // It never left.
-            access.update(self.id, |check| check.summary.sent -= 1);
+        if let Err(error) = &sent {
+            access.update(self.id, |check| {
+                check.summary.sent -= 1;
+                // Without a row it never left.
+                check.summary.failed += usize::from(error.record().is_some());
+            });
         }
         let id = match &sent {
             Ok(record) => Some(record.id),
             Err(error) => error.record().map(|record| record.id),
         };
-        // The number comes with its place in History.
-        let number = |record: &TransactionRecord| Some(record.sequence);
-        let store = &self.session.store;
-        let numbers = store.read_without_bodies(&[id], number).await;
-        let number = numbers.into_iter().next().flatten();
+        let number = number_of(&self.session, id).await;
         let record = match sent {
             Ok(record) => record,
             Err(error) => {
@@ -758,17 +872,117 @@ impl Run {
         } else {
             None
         };
-        let bytes = |it: &crate::model::MessageRecord| it.decoded_body_size.unwrap_or(it.body_size);
         Sent {
             answer: AccessAnswer {
                 verdict: None,
                 why: why.map(str::to_string),
                 status: record.status,
-                response_bytes: record.response.as_ref().map_or(0, bytes),
+                response_bytes: response_bytes(&record),
                 request: id,
                 number,
             },
             record: why.is_none().then_some(record),
+        }
+    }
+}
+
+// ── A check that its caller waits for ──
+
+/// Sends the requests of such a check, one after the other.
+struct Sender {
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    /// The run of the agent that asked for it.
+    agent: Option<String>,
+    /// Nothing more goes out once it is gone.
+    caller: Weak<()>,
+}
+
+impl Sender {
+    /// Sends one request, once. The answer has a row in History if it left.
+    async fn send(&self, sent: &AtOnceRequest) -> Sent {
+        let agents = &self.state.agents;
+        if self.agent.as_ref().is_some_and(|it| !agents.may_send(it)) {
+            return Sent::nothing("the person stopped the agent".to_string());
+        }
+        if self.caller.strong_count() == 0 {
+            let why = "the program or window that started the check went away";
+            return Sent::nothing(why.to_string());
+        }
+        let by_agent = self.agent.is_some();
+        let sent = try_send_replay_request_for_session(
+            Arc::clone(&self.state),
+            Arc::clone(&self.session),
+            sent.request.clone(),
+            sent.target.clone(),
+            sent.source_transaction_id,
+            sent.http_version.clone(),
+            SentFrom::Access { by_agent },
+            &[],
+        );
+        let (record, why) = match sent.await {
+            Ok(record) => (Some(record), None),
+            Err(error) => (error.record().cloned(), Some(error.to_string())),
+        };
+        let request = record.as_ref().map(|it| it.id);
+        Sent {
+            answer: AccessAnswer {
+                verdict: None,
+                status: record.as_ref().and_then(|it| it.status),
+                response_bytes: record.as_ref().map_or(0, response_bytes),
+                request,
+                number: number_of(&self.session, request).await,
+                why: why.clone(),
+            },
+            record: record.filter(|_| why.is_none()),
+        }
+    }
+}
+
+fn response_bytes(record: &TransactionRecord) -> usize {
+    let response = record.response.as_ref();
+    response.map_or(0, |it| it.decoded_body_size.unwrap_or(it.body_size))
+}
+
+/// Runs a check and gives what it found. It outlives its caller: a request that
+/// the server has got would otherwise be written down nowhere, and be sent
+/// again. An error of the check is one from before it sent anything.
+async fn wait_for<F>(
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    headers: &HeaderMap,
+    check: impl FnOnce(Sender) -> F,
+) -> Result<serde_json::Value, Response>
+where
+    F: Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+{
+    let owner = begin_session_proxy_operation(&state, &session, None, None).await?;
+    // It can have ended while the session was waited for. Without its run a call
+    // of the agent would count as one of the person.
+    let agent = agent_token(headers).map(str::to_string);
+    if agent
+        .as_ref()
+        .is_some_and(|it| state.agents.run_of(it).is_none())
+    {
+        let why = "This agent run has ended.";
+        return Err((StatusCode::CONFLICT, why).into_response());
+    }
+    let waits = Arc::new(());
+    let going = check(Sender {
+        state,
+        session,
+        agent,
+        caller: Arc::downgrade(&waits),
+    });
+    let went = tokio::spawn(async move {
+        let _owner = owner;
+        going.await
+    });
+    match went.await {
+        Ok(went) => went.map_err(|why| (StatusCode::CONFLICT, why).into_response()),
+        Err(_) => {
+            let why = "The check broke off. Look at HTTP before it is sent again.";
+            Err((StatusCode::INTERNAL_SERVER_ERROR, why).into_response())
         }
     }
 }

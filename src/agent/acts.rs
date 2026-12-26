@@ -5,18 +5,24 @@
 //! run. A call that is not here is refused, so a new route is closed to the
 //! agent until somebody has decided what it needs.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
-use axum::http::Method;
+use axum::{http::Method, Extension};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{hidden, Outgoing};
+use super::Outgoing;
 use crate::{
-    access::StartCheck,
+    access::{
+        around::TryAround,
+        change::{CheckChange, NO_LOOK},
+        inputs::CheckInputs,
+        StartCheck,
+    },
     api::{keep_held_destination, names_a_server},
+    as_written::{can_hold_another_filled_in, wrong_length_note},
     at_once::{AtOncePayload, AtOnceRequest},
     browser::{
         drive::{self, Drive, Found, Page},
@@ -28,19 +34,21 @@ use crate::{
     match_replace::MatchReplaceRule,
     model::{
         url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
-        RequestTargetOverride,
+        RequestTargetOverride, TransactionRecord,
     },
     proxy::{check_agent_ask, goes_to, leads_to_this_machine},
-    recheck::Plan,
+    recheck::{Going, Plan},
     recon::StartRecon,
+    report::printable,
     runtime::RuntimeSettingsSnapshot,
     scanner::ScannerFinding,
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
-    sign_ins::{self, SignIns},
+    sign_ins::{self, says_who, SignIns},
     state::AppState,
     tcp_capture::{Direction, Protocol, TcpListenerInput},
     templates::scan::StartScan,
+    upstream_proxy::ConnectElsewhere,
 };
 
 /// Characters of the detail on a card.
@@ -73,12 +81,15 @@ pub struct Act {
     pub pages: Vec<String>,
     /// Where its requests go. None for a change that sends nothing itself.
     pub sends: Vec<Destination>,
-    /// What every request goes through from now on. Kept from Sniper itself
-    /// like `sends`, and not held to Scope: a proxy is no target.
+    /// What every request goes through from now on, and the server that Sniper
+    /// asks for OAST callbacks. Kept from Sniper itself like `sends`, and not
+    /// held to Scope: neither is a target.
     pub through: Vec<Destination>,
     /// The saved sign-ins that Sniper itself puts on its requests. One that has
     /// a value more by now is not known by what they carry.
     pub signed_in: BTreeSet<String>,
+    /// Its detail says of each request as whom it goes, so no line above does.
+    pub says_whom: bool,
     /// Asks in "Send in Scope" too: a scan sends thousands of requests, Recon
     /// can tell others the name of the target, and a relay sends what comes
     /// to it later without a card.
@@ -89,8 +100,28 @@ pub struct Act {
     pub risky: bool,
     /// Why it is refused in "Never ask", where no person would see it.
     pub needs_person: Option<&'static str>,
+    /// Whether a body can hold a second request, where what is sent is still
+    /// filled in. Of the rest, `read_act` tells it by `sends`.
+    pub holds_another: Option<bool>,
     /// Sends bytes in which Sniper reads no request.
     pub bytes: bool,
+    /// What the route reads by an id, all of it: a card cuts most of that.
+    pub reads: Value,
+}
+
+/// What the guard let through, for a route that reads by an id what the card
+/// was made of. None where the person made the call.
+pub type Allowed = Option<Extension<Arc<Act>>>;
+
+pub const CHANGED: &str = "It changed while the person looked at it. Ask again.";
+
+/// Asked by a route once it has read what it sends: the names of the hosts are
+/// looked up between the yes and that, which takes a while.
+pub fn is_as_allowed(allowed: &Allowed, reads: impl FnOnce() -> Value) -> Result<(), String> {
+    match allowed {
+        Some(Extension(act)) if act.reads != reads() => Err(CHANGED.to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// They may ask a proxy on this machine for Sniper's own API, or for any other
@@ -98,6 +129,13 @@ pub struct Act {
 pub const BYTES_HERE: &str = "This goes to this machine, where a proxy may listen, so the person \
                               has to allow it. Name the machine by its address, 127.0.0.1, to \
                               ask them. In Never ask they have to send it themselves.";
+
+/// A second request in a body goes where nobody has looked, with what the
+/// server behind it takes it for.
+pub const HOLDS_ANOTHER: &str = "Its body can hold a second request, so the person has to look at \
+                                 it, and in Never ask nobody does. Leave it in a Replay tab for \
+                                 them to send, or ask them to choose another mode above the \
+                                 conversation.";
 
 /// Where a request goes.
 #[derive(Clone, Debug)]
@@ -193,7 +231,8 @@ impl Destination {
 /// The same question, for the look at it after the person has answered.
 impl PartialEq for Act {
     fn eq(&self, other: &Self) -> bool {
-        self.title == other.title && self.detail == other.detail && self.pages == other.pages
+        (&self.title, &self.detail, &self.pages, &self.reads)
+            == (&other.title, &other.detail, &other.pages, &other.reads)
     }
 }
 
@@ -223,7 +262,7 @@ impl Act {
         };
         let mut names = self.signed_in.clone();
         names.extend(self.sends.iter().filter_map(whom));
-        if !names.is_empty() {
+        if !names.is_empty() && !self.says_whom {
             let names: Vec<_> = names.into_iter().collect();
             self.detail = format!("As {}\n{}", names.join(", "), self.detail);
         }
@@ -244,6 +283,11 @@ impl Act {
         self
     }
 
+    fn reading(mut self, reads: Value) -> Self {
+        self.reads = reads;
+        self
+    }
+
     fn again(mut self, about: &'static str) -> Self {
         self.again = Some(about);
         self
@@ -251,6 +295,14 @@ impl Act {
 
     fn sending(mut self, sends: Vec<Destination>) -> Self {
         self.sends = sends;
+        self
+    }
+
+    fn holding_another(mut self) -> Self {
+        self.always_asks = true;
+        self.risky = true;
+        self.needs_person = Some(HOLDS_ANOTHER);
+        self.detail = format!("The body can hold a second request.\n{}", self.detail);
         self
     }
 
@@ -279,7 +331,33 @@ impl Act {
     }
 }
 
+/// A text in `longest` characters, which say how much of it is not there: the
+/// person lets all of it through.
 fn cut(text: &str, longest: usize) -> String {
+    if text.chars().nth(longest).is_none() {
+        return text.to_string();
+    }
+    let says = |end: usize| {
+        let (shown, rest) = text.split_at(end);
+        let count = rest.chars().count();
+        let begins_a_line = usize::from(shown.ends_with('\n'));
+        match rest.trim_end().matches('\n').count() + begins_a_line {
+            0 => format!("… and {}", count_of(count, "more character")),
+            lines => format!(
+                "…\nand {}, {}",
+                count_of(lines, "more line"),
+                count_of(count, "character")
+            ),
+        }
+    };
+    // It is never longer than where all of the text is left out.
+    let room = longest.saturating_sub(says(0).chars().count());
+    let end = text.char_indices().nth(room).map_or(0, |(end, _)| end);
+    format!("{}{}", &text[..end], says(end))
+}
+
+/// A name, or what the panel says about something: nothing is sent of it.
+fn short(text: &str, longest: usize) -> String {
     match text.char_indices().nth(longest) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
@@ -307,10 +385,10 @@ fn shown(value: &Value) -> String {
     match value {
         Value::Bool(true) => "on".to_string(),
         Value::Bool(false) => "off".to_string(),
-        Value::String(text) => cut(text, VALUE),
+        Value::String(text) => text.clone(),
         Value::Array(items) if items.iter().all(|item| !item.is_object()) => {
             let items: Vec<_> = items.iter().map(shown).collect();
-            cut(&items.join(", "), VALUE)
+            items.join(", ")
         }
         Value::Object(fields) => {
             let fields: Vec<_> = fields
@@ -321,9 +399,9 @@ fn shown(value: &Value) -> String {
                     false => format!("{}: {}", words(name).to_lowercase(), shown(value)),
                 })
                 .collect();
-            cut(&fields.join(", "), VALUE)
+            fields.join(", ")
         }
-        value => cut(&value.to_string(), VALUE),
+        value => value.to_string(),
     }
 }
 
@@ -334,11 +412,15 @@ pub fn secret(name: &str) -> bool {
 
 /// Every field of a call, for a change that has no words of its own.
 fn fields(body: &Value) -> String {
-    let Some(fields) = body.as_object() else {
-        return String::new();
-    };
-    fields
-        .iter()
+    let lines = field_lines(body).into_iter();
+    lines.map(|line| cut(&line, LINE) + "\n").collect()
+}
+
+/// The same as they are: cut before they are compared, two can look alike.
+fn field_lines(body: &Value) -> Vec<String> {
+    body.as_object()
+        .into_iter()
+        .flatten()
         .filter(|(name, value)| {
             !value.is_null()
                 // What the caller had read, for the server to compare.
@@ -346,8 +428,8 @@ fn fields(body: &Value) -> String {
                 && name.as_str() != "session_id"
         })
         .map(|(name, value)| match secret(name) && value != "" {
-            true => format!("{}: (set)\n", words(name)),
-            false => format!("{}: {}\n", words(name), shown(value)),
+            true => format!("{}: (set)", words(name)),
+            false => format!("{}: {}", words(name), shown(value)),
         })
         .collect()
 }
@@ -367,17 +449,35 @@ fn difference(now: &[String], next: &Value, about: &str) -> String {
         .collect()
 }
 
+/// What Connect elsewhere loses, and all that it is then: the first entry for a
+/// host counts, so their order does too.
+fn elsewhere_lines(now: &[ConnectElsewhere], next: &[ConnectElsewhere]) -> String {
+    let line = |mark, ConnectElsewhere { host, server }: &ConnectElsewhere| {
+        let (host, server) = (cut(host, LINE), cut(server, LINE));
+        format!("{mark} Connect elsewhere: {host} → {server}\n")
+    };
+    let gone = now.iter().filter(|entry| !next.contains(entry));
+    let gone = gone.map(|entry| line("−", entry));
+    let next = next.iter().map(|entry| match now.contains(entry) {
+        true => line(" ", entry),
+        false => line("+", entry),
+    });
+    gone.chain(next).collect()
+}
+
 fn listener_lines(listener: &Value) -> Vec<String> {
     let mut flat = listener["settings"].clone();
-    if let Some(flat) = flat.as_object_mut() {
-        flat.insert("enabled".to_string(), listener["enabled"].clone());
-    }
-    fields(&flat).lines().map(str::to_string).collect()
+    let clients = flat["allowed_clients"].take();
+    flat["enabled"] = listener["enabled"].clone();
+    let mut lines = field_lines(&flat);
+    let clients = clients.as_array().into_iter().flatten();
+    lines.extend(clients.map(|client| format!("Allowed client: {}", shown(client))));
+    lines
 }
 
 /// The card of a switch, in the name the screen has for it.
 fn switch(what: &str, body: &Value) -> Act {
-    let on = shown(&body["enabled"]);
+    let on = short(&shown(&body["enabled"]), 80);
     Act::asks(
         format!("Turn {what} {on}?"),
         "Apply",
@@ -385,26 +485,39 @@ fn switch(what: &str, body: &Value) -> Act {
     )
 }
 
-/// The templates a call names, by id or by what they have in common.
+/// The templates a call names, by id or by what they have in common. Of the two
+/// its route takes the filter, and all that has it: no page of the list.
 fn templates(body: &Value) -> String {
-    match &body["ids"] {
-        Value::Null => shown(&body["filter"]),
-        ids => shown(ids),
+    let mut filter = body["filter"].clone();
+    let Some(fields) = filter.as_object_mut() else {
+        return cut(&shown(&body["ids"]), VALUE);
+    };
+    for name in ["limit", "offset", "sort", "direction"] {
+        fields.remove(name);
+    }
+    fields.retain(|_, value| value != "");
+    match shown(&filter) {
+        nothing if nothing.is_empty() => "Every template".to_string(),
+        filter => cut(&filter, VALUE),
     }
 }
 
 /// What the passive scan is set to, a line for each rule.
 fn scanner_lines(config: &Value) -> Vec<String> {
     let mut lines = vec![format!("Passive scan: {}", shown(&config["enabled"]))];
-    lines.extend(fields(&config["rules"]).lines().map(str::to_string));
+    lines.extend(field_lines(&config["rules"]));
     for rule in config["custom_rules"].as_array().into_iter().flatten() {
         let off = if rule["enabled"] == false {
             " (off)"
         } else {
             ""
         };
-        let (name, pattern) = (shown(&rule["name"]), shown(&rule["pattern"]));
-        lines.push(format!("“{name}”: {pattern}{off}"));
+        let [name, target, header, pattern, severity] =
+            ["name", "target", "header_name", "pattern", "severity"]
+                .map(|field| rule[field].as_str().unwrap_or_default());
+        let place = format!("{} {header}", target.replace('_', " "));
+        let place = place.trim();
+        lines.push(format!("“{name}” in {place}: {pattern} ({severity}){off}"));
     }
     lines
 }
@@ -438,10 +551,17 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
         }
         fields.remove("intercept_enabled");
     }
-    let others = fields(&rest);
+    let entries = Vec::<ConnectElsewhere>::deserialize(&body["connect_elsewhere"]);
+    let mut others = String::new();
+    if let Ok(entries) = &entries {
+        others = elsewhere_lines(&now.connect_elsewhere, entries);
+        rest["connect_elsewhere"].take();
+    }
+    others += &fields(&rest);
     let mut set = body.as_object().into_iter().flatten();
     let elsewhere = set.any(|(name, value)| {
-        !value.is_null() && (name.starts_with("upstream_") || name.starts_with("oast_"))
+        let names = ["upstream_", "oast_", "connect_elsewhere"];
+        !value.is_null() && names.iter().any(|start| name.starts_with(start))
     });
     let risky = !scope.is_empty() || elsewhere;
     let mut act = match (names_scope, intercept, others.is_empty()) {
@@ -480,13 +600,21 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
     };
     act.risky = risky;
     // The address of a chain can be `socks5h`, which no request goes to.
-    let chain = body["upstream_proxy"]["url"].as_str();
-    let chain = chain.and_then(|url| url::Url::parse(url).ok());
-    act.through = chain
+    let servers = [&body["upstream_proxy"]["url"], &body["oast_server_url"]];
+    let servers = servers.map(|url| url::Url::parse(url.as_str()?).ok());
+    act.through = servers
         .iter()
+        .flatten()
         .filter_map(|url| Some((url.host_str()?, url.port_or_known_default()?)))
         .map(|(host, port)| Destination::port(host, port))
         .collect();
+    // One without a port gets that of the request, and is looked at with it.
+    let servers = entries
+        .iter()
+        .flatten()
+        .filter_map(ConnectElsewhere::server);
+    act.through
+        .extend(servers.filter_map(|(host, port)| Some(Destination::port(&host, port?))));
     act
 }
 
@@ -506,19 +634,21 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
         true => format!(" at {at}"),
         false => String::new(),
     };
+    let replace = match rule.replace.as_str() {
+        "" => "(nothing)",
+        replace => replace,
+    };
     let mut line = format!(
-        "{}{place}{at}: {}{}",
+        "{}{place}{at}: {}",
         match rule.description.trim() {
             "" => String::new(),
             description => format!("{description}, "),
         },
-        match rule.adds_header() {
-            true => String::new(),
-            false => format!("{} → ", rule.search),
-        },
-        match rule.replace.as_str() {
-            "" => "(nothing)",
-            replace => replace,
+        match rule.annotation_only_enabled {
+            // It marks what it finds and puts nothing in its place.
+            Some(_) => rule.search.clone(),
+            None if rule.adds_header() => replace.to_string(),
+            None => format!("{} → {replace}", rule.search),
         }
     );
     if rule.regex {
@@ -578,18 +708,96 @@ fn rules(now: &[MatchReplaceRule], next: &[MatchReplaceRule]) -> String {
     difference(&now, &next, "")
 }
 
-/// The parts of a request that hold a position of an attack.
-fn marked(request: &EditableRequest) -> String {
-    let has = |text: &str| text.contains('§') || text.contains("$payload$");
-    let headers = request
-        .headers
-        .iter()
-        .filter(|header| has(&header.name) || has(&header.value))
-        .map(|header| format!("{}: {}\n", header.name, cut(&header.value, VALUE)));
-    let body = request.body.lines().filter(|line| has(line));
-    headers
-        .chain(body.map(|line| format!("{}\n", cut(line, VALUE))))
-        .collect()
+/// Texts for a card, without what signs in, as a card is kept with what was
+/// said. The first bytes of each are its headers, as many as the number says.
+async fn without_values(
+    state: &AppState,
+    session: &SessionContext,
+    mut texts: Vec<(String, usize)>,
+) -> Vec<String> {
+    for (text, _) in &mut texts {
+        // Zeros stand for what is hidden.
+        *text = text.replace('\0', " ");
+    }
+    let all: Vec<_> = texts.iter().map(|(text, _)| &**text).collect();
+    let unseen = state.unseen_in(session, &all.join("\n")).await;
+    let shown = texts.iter().map(|(text, head)| unseen.blank(text, *head));
+    shown.map(|text| printable(&text)).collect()
+}
+
+/// A request of Replay as `as_sent` has it, with its length where that is wrong.
+fn as_replayed(sent: &AtOnceRequest) -> (String, usize) {
+    let (request, target) = (&sent.request, sent.target.as_ref());
+    let is_right = wrong_length_note(request).is_none();
+    as_sent(request, target, None, is_right)
+}
+
+/// Such a text as a card shows it, `longest` of its body: each header has a line
+/// there, so that none is behind what is cut off.
+fn on_the_card(shown: &str, longest: usize) -> (String, String) {
+    let (head, body) = shown.split_once("\n\n").unwrap_or((shown.trim_end(), ""));
+    let (line, headers) = head.split_once('\n').unwrap_or((head, ""));
+    let headers = headers
+        .lines()
+        .map(|header| format!("\n{}", cut(header, LINE)));
+    let head = line.to_string() + &headers.collect::<String>();
+    (head, cut(body, longest))
+}
+
+/// The bodies of requests for a card that has no other text of them.
+async fn bodies<'a>(
+    state: &AppState,
+    session: &SessionContext,
+    requests: impl Iterator<Item = &'a EditableRequest>,
+) -> Vec<String> {
+    let texts = requests
+        .map(|request| (body_text(&request.body, &request.body_encoding), 0))
+        .collect();
+    without_values(state, session, texts).await
+}
+
+fn has_position(text: &str) -> bool {
+    text.contains('§') || text.contains("$payload$")
+}
+
+fn body_text(body: &str, encoding: &BodyEncoding) -> String {
+    match encoding {
+        // One that holds a position is Base64 around it.
+        BodyEncoding::Base64 if !has_position(body) => {
+            let bytes = STANDARD.decode(body).unwrap_or_default();
+            let count = count_of(bytes.len(), "byte");
+            String::from_utf8(bytes).unwrap_or(format!("(binary, {count})"))
+        }
+        _ => body.to_string(),
+    }
+}
+
+/// A request as it goes out: its first line, its headers and its body. The
+/// number is how many of its bytes are headers.
+fn as_sent(
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+    http_version: Option<&str>,
+    sets_length: bool,
+) -> (String, usize) {
+    let version = http_version.map_or(String::new(), |version| format!(" {version}"));
+    // One line, so that the card can tell it from what follows.
+    let line = line(request, target) + &version;
+    let mut text = line.replace(['\r', '\n'], " ") + "\n";
+    for HeaderRecord { name, value } in &request.headers {
+        // The line has the one, and Sniper writes the other.
+        let is_length = sets_length && name.eq_ignore_ascii_case("content-length");
+        if is_length && !has_position(value) || name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        text += &format!("{name}: {value}\n");
+    }
+    let head = text.len();
+    let body = body_text(&request.body, &request.body_encoding);
+    if !body.is_empty() {
+        text += &format!("\n{body}");
+    }
+    (text, head)
 }
 
 /// Where a request goes. Its `Host` can name another place.
@@ -634,7 +842,7 @@ fn as_run(request: &EditableRequest) -> EditableRequest {
     request
 }
 
-fn attack(body: &Value) -> Result<Act, String> {
+async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
     let mut attack: FuzzerAttackPayload = read(body)?;
     let payloads = attack.take_payloads()?;
     let options = FuzzerAttackOptions {
@@ -644,6 +852,7 @@ fn attack(body: &Value) -> Result<Act, String> {
         delay: attack.delay,
         stop_match: attack.stop_match,
         by_agent: true,
+        unspaced: attack.unspaced,
     };
     let plan =
         plan_attack(&attack.template, payloads, &options).map_err(|error| error.to_string())?;
@@ -652,34 +861,60 @@ fn attack(body: &Value) -> Result<Act, String> {
     if sends.iter().any(Destination::is_filled_in) {
         return Err("A payload would choose the host. Only the person can run that.".to_string());
     }
-    let request = &as_run(request);
-    let (count, origin) = (plan.requests.len(), origin(request, target));
+    let (count, origin) = (plan.requests.len(), origin(&as_run(request), target));
     let requests = if count == 1 { "request" } else { "requests" };
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    // Refused at the send, so nobody is asked: every request, unless a payload
+    // alone is what is wrong with one.
+    if let Ok(samples) = plan.samples(request, options.url_encode, sets_length) {
+        let mut refused = Vec::new();
+        for sample in &samples {
+            let checked = check_agent_ask(state, session, sample, target, false).await;
+            refused.extend(checked.err());
+        }
+        if refused.len() == samples.len() {
+            return Err(refused[0].to_string());
+        }
+    }
+    let holds_another = plan.can_hold_another(request, sets_length);
     // Pitchfork's go together, one for each position.
     let payloads = plan.payloads.iter().map(|payloads| {
-        let each: Vec<_> = payloads.iter().map(|value| cut(value, 60)).collect();
+        let each: Vec<_> = payloads.iter().map(|value| value.as_ref()).collect();
         each.join(" + ")
     });
     let payloads: Vec<_> = payloads.collect();
-    let detail = format!(
-        "{} {}\n{}{}\nPayloads ({}): {}\n{}{} at a time",
-        request.method,
-        cut(&request.path, VALUE),
-        other_host(request, target).map_or(String::new(), |host| format!("{host}\n")),
-        marked(request),
-        payloads.len(),
-        cut(&payloads.join(", "), VALUE),
+    let many = payloads.len();
+    let texts = vec![
+        as_sent(
+            &as_run(request),
+            target,
+            attack.http_version.as_deref(),
+            sets_length,
+        ),
+        (payloads.join(", "), 0),
+    ];
+    let texts = without_values(state, session, texts).await;
+    let (line, rest) = texts[0].split_once('\n').unwrap_or_default();
+    let mut detail = format!(
+        "{}\n\nPayloads ({many}): {}\n{}{} at a time\n\n",
+        cut(line, LINE),
+        cut(&texts[1], VALUE),
         plan.shortest.map_or(String::new(), |words| words + "\n"),
         options.concurrency,
     );
-    Ok(Act::asks(
+    // Last, so that no line of the body can pass for one of these.
+    let room = DETAIL.saturating_sub(detail.chars().count());
+    detail += &cut(rest.trim(), room);
+    let mut act = Act::asks(
         format!("Send {count} Fuzzer {requests} to {origin}?"),
         "Run",
         format!("Started the Fuzzer: {count} {requests} to {origin}"),
     )
-    .detail(detail)
+    .detail(detail.trim_end())
     .on("fuzzer")
-    .sending(sends))
+    .sending(sends);
+    act.holds_another = Some(holds_another);
+    Ok(act)
 }
 
 fn step_line(at: usize, step: &SequenceStep) -> String {
@@ -723,9 +958,14 @@ fn changed_steps(now: &SequenceDefinition, next: &SequenceDefinition) -> String 
     detail
 }
 
-fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
-    let mut sends = Vec::new();
-    let mut detail = String::new();
+async fn sequence(
+    state: &AppState,
+    session: &SessionContext,
+    definition: &SequenceDefinition,
+) -> Result<Act, String> {
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    let (mut sends, mut texts) = (Vec::new(), Vec::new());
+    let mut holds_another = false;
     for (at, step) in definition.steps.iter().enumerate() {
         let (request, target) = (&step.request, step.target.as_ref());
         let to = Destination::all(request, target);
@@ -736,52 +976,104 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
             ));
         }
         sends.extend(to);
-        detail += &format!("{}\n", cut(&step_line(at, step), LINE));
-        if !request.body.is_empty() {
-            detail += &format!("{}\n", cut(&request.body, VALUE));
+        // What is refused at the send brings up no card. One that a response
+        // fills in is not known yet.
+        if !json!(request).to_string().contains("{{") {
+            let mut goes = as_run(request);
+            if sets_length {
+                goes.normalize_content_length();
+            }
+            let checked = check_agent_ask(state, session, &goes, target, false).await;
+            checked.map_err(|why| format!("Step {}: {why}", at + 1))?;
         }
-        let takes: Vec<_> = step
-            .extractions
-            .iter()
-            .map(|it| &*it.variable_name)
-            .collect();
+        let varies = request.body.contains("{{");
+        holds_another |= can_hold_another_filled_in(request, varies, sets_length);
+        texts.push(as_sent(
+            &as_run(request),
+            target,
+            step.http_version.as_deref(),
+            sets_length,
+        ));
+    }
+    let texts = without_values(state, session, texts).await;
+    let steps = definition.steps.iter().zip(&texts).enumerate();
+    let steps = steps.map(|(at, (step, text))| {
+        let (line, rest) = text.split_once('\n').unwrap_or_default();
+        let mut head = format!("{}. {}\n", at + 1, cut(line, LINE));
+        let takes = step.extractions.iter().map(|it| &*it.variable_name);
+        let takes: Vec<_> = takes.collect();
         if !takes.is_empty() {
-            detail += &format!("Takes: {}\n", takes.join(", "));
+            head += &format!("Takes: {}\n", cut(&takes.join(", "), VALUE));
+        }
+        (head, rest.trim())
+    });
+    let steps: Vec<_> = steps.collect();
+    // Where each step goes comes first. What is left is for the rest of them.
+    let count = |text: &str| text.chars().count();
+    let heads = steps.iter().map(|(head, _)| count(head) + 2);
+    let mut room = DETAIL.saturating_sub(heads.sum());
+    let rests: usize = steps.iter().map(|(_, rest)| count(rest)).sum();
+    let shows = rests <= room || room / steps.len() >= 60;
+    let mut detail = match shows {
+        true => String::new(),
+        false => {
+            let rests = count_of(rests, "character");
+            format!("The headers and bodies are not shown, {rests}\n")
+        }
+    };
+    for (at, (head, rest)) in steps.iter().enumerate() {
+        detail += head;
+        if shows && !rest.is_empty() {
+            let rest = cut(rest, room / (steps.len() - at));
+            room -= count(&rest).min(room);
+            detail += &format!("{rest}\n\n");
         }
     }
-    let name = cut(&definition.name, 80);
+    let name = short(&definition.name, 80);
     let count = definition.steps.len();
     let requests = if count == 1 { "request" } else { "requests" };
-    Ok(Act::asks(
+    let mut act = Act::asks(
         format!("Run the sequence “{name}”, {count} {requests}?"),
         "Run",
         format!("Ran the sequence “{name}”"),
     )
-    .detail(detail)
+    .detail(detail.trim_end())
     .on("sequence")
-    .sending(sends))
+    .reading(json!(definition))
+    .sending(sends);
+    act.holds_another = Some(holds_another);
+    Ok(act)
 }
 
 /// The requests of a finding, sent again to look whether it is still there.
-fn recheck(plan: &Plan) -> Result<Act, String> {
+async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Result<Act, String> {
     if let Some(why) = plan.refuses(true) {
         return Err(why);
     }
-    let attack = (&plan.attack.request, plan.times, "");
-    let control = plan
-        .control
-        .iter()
-        .map(|it| (&it.request, 1, ", the control"));
+    // Often the two are one request, and only who sends it is different.
+    let whom = |it: &Going| match &it.sign_in {
+        Some(name) => format!(", as {name}"),
+        None if says_who(&it.request.headers) => ", with an unsaved sign-in".to_string(),
+        None => ", signed out".to_string(),
+    };
+    let control = plan.control.as_ref();
+    let says_whom = control.is_some_and(|control| whom(control) != whom(&plan.attack));
+    let attack = (&plan.attack, plan.times, "");
+    let control = control.map(|it| (it, 1, ", the control"));
+    let both = || std::iter::once(attack).chain(control);
+    let bodies = bodies(state, session, both().map(|(it, ..)| &it.request)).await;
     let (mut detail, mut sends) = (String::new(), Vec::new());
-    for (request, times, what) in std::iter::once(attack).chain(control) {
+    for ((going, times, what), body) in both().zip(&bodies) {
+        let request = &going.request;
         let line = cut(&line(request, None), LINE);
-        detail += &format!("{times} × {line}{what}\n");
-        if !request.body.is_empty() {
-            detail += &format!("{}\n", cut(&request.body, VALUE));
+        let whom = says_whom.then(|| whom(going)).unwrap_or_default();
+        detail += &format!("{times} × {line}{what}{whom}\n");
+        if !body.is_empty() {
+            detail += &format!("{}\n", cut(body, VALUE));
         }
         sends.extend(Destination::all(request, None));
     }
-    let (title, count) = (cut(&plan.finding.title, 80), plan.times + 1);
+    let (title, count) = (short(&plan.finding.title, 80), plan.times + 1);
     let mut act = Act::asks(
         format!("Send {count} requests to check “{title}”?"),
         "Send",
@@ -789,44 +1081,60 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     )
     .detail(detail.trim_end())
     .on("findings")
+    .reading(plan.reads())
     .sending(sends);
     act.record_id = Some(plan.finding.record_id);
+    act.says_whom = says_whom;
     let going = std::iter::once(&plan.attack).chain(&plan.control);
     act.signed_in = going.filter_map(|it| it.sign_in.clone()).collect();
     Ok(act)
 }
 
-fn scan(body: &Value) -> Result<Act, String> {
+async fn scan(
+    state: &AppState,
+    session: &Arc<SessionContext>,
+    body: &Value,
+) -> Result<Act, String> {
     let scan: StartScan = read(body)?;
     if scan.preview {
         return Ok(Act::free(""));
     }
+    scan.check(&state.templates, session).await?;
     let sends = scan
         .targets
         .iter()
         .map(|target| Destination::url(target))
         .collect::<Result<Vec<_>, _>>()?;
     let targets = scan.targets.join(", ");
+    let fits = targets.chars().count() <= VALUE;
     let templates = match scan.ids.is_empty() {
-        true => format!("Templates: {}", shown(&body["filter"])),
-        false => format!("Templates ({}): {}", scan.ids.len(), scan.ids.join(", ")),
+        true => format!("Templates: {}", templates(body)),
+        false => {
+            let ids = scan.ids.join(", ");
+            format!("Templates ({}): {}", scan.ids.len(), cut(&ids, VALUE))
+        }
     };
     let mut detail = format!(
-        "{}\nAt most {} requests, {} a second",
-        cut(&templates, VALUE),
-        scan.max_requests,
-        scan.rate
+        "{templates}\nAt most {} requests, {} a second",
+        scan.max_requests, scan.rate
     );
     if !scan.allow_risks.is_empty() {
         detail += &format!("\nAllowed risks: {}", scan.allow_risks.join(", "));
     }
+    if !fits {
+        detail += &format!("\n{}", scan.targets.join("\n"));
+    }
     let mut act = Act::asks(
-        format!("Scan {}?", cut(&targets, VALUE)),
+        match fits {
+            true => format!("Scan {targets}?"),
+            false => format!("Scan {}?", count_of(scan.targets.len(), "target")),
+        },
         "Scan",
-        format!("Started a scan of {}", cut(&targets, 200)),
+        format!("Started a scan of {}", short(&targets, 200)),
     )
     .detail(detail)
     .on("scan")
+    .reading(scan.reads(&state.templates))
     .sending(sends);
     act.always_asks = true;
     Ok(act)
@@ -840,37 +1148,54 @@ pub(crate) fn origins(requests: &[AtOnceRequest]) -> String {
     to.into_iter().collect::<Vec<_>>().join(", ")
 }
 
-/// One card for requests that go out at the same moment.
-fn at_once(body: &Value) -> Result<Act, String> {
-    let asked: AtOncePayload = read(body)?;
+/// The text of each of these requests, without the headers that all of them
+/// have, and one of those.
+fn at_once_texts(requests: &[AtOnceRequest]) -> Vec<(String, usize)> {
+    let is_of_all = |header: &HeaderRecord| {
+        let of_each = ["host", "content-length"];
+        let has = |other: &AtOnceRequest| other.request.headers.contains(header);
+        requests.len() > 1
+            && !of_each.contains(&&*header.name.to_lowercase())
+            && requests.iter().all(has)
+    };
+    let mut texts: Vec<_> = requests
+        .iter()
+        .map(|sent| {
+            let mut sent = sent.clone();
+            sent.request.headers.retain(|header| !is_of_all(header));
+            as_replayed(&sent)
+        })
+        .collect();
+    let headers = requests.iter().take(1).flat_map(|it| &it.request.headers);
+    let headers = headers.filter(|header| is_of_all(header));
+    let of_all: String = headers
+        .map(|HeaderRecord { name, value }| format!("\n{name}: {value}"))
+        .collect();
+    let head = of_all.len();
+    texts.push((of_all, head));
+    texts
+}
+
+/// One card for requests that go out at the same moment, whose texts these are.
+fn at_once(asked: &AtOncePayload, texts: &[String]) -> Result<Act, String> {
     let count = asked.sends()?.len();
     let to = origins(&asked.requests);
     let many = asked.requests.len();
-    let mut detail = match many {
-        1 => format!("{count} × "),
-        _ => String::new(),
+    let (mut detail, between) = match many {
+        1 => (format!("{count} × "), "\n\n"),
+        _ => (String::new(), "\n"),
     };
-    for AtOnceRequest {
-        request, target, ..
-    } in &asked.requests
-    {
-        detail += &format!("{}\n", line(request, target.as_ref()));
-        // Two that look alike may still be different requests. The value can
-        // be what signs one in, and a card is saved.
-        let differs = |header: &&HeaderRecord| {
-            let shown = ["host", "content-length"];
-            let has = |other: &AtOnceRequest| other.request.headers.contains(header);
-            !shown.contains(&&*header.name.to_lowercase()) && !asked.requests.iter().all(has)
-        };
-        let differs = request.headers.iter().filter(differs);
-        let differs: Vec<_> = differs.map(|it| format!("{}: …", it.name)).collect();
-        if !differs.is_empty() {
-            detail += &format!("{}\n", differs.join(", "));
+    let (of_all, texts) = texts.split_last().expect("one more than the requests");
+    for text in texts {
+        let (head, body) = on_the_card(text, VALUE.min(DETAIL / 2 / many));
+        detail += &head;
+        if !body.is_empty() {
+            detail += &format!("{between}{body}");
         }
-        if !request.body.is_empty() {
-            let longest = VALUE.min(DETAIL / 2 / many);
-            detail += &format!("{}\n", cut(&request.body, longest));
-        }
+        detail += "\n";
+    }
+    if !of_all.is_empty() {
+        detail += &format!("Each with:{}", on_the_card(of_all, 0).0);
     }
     // One that is cut out could be of any kind.
     if many > 1 && detail.chars().count() > DETAIL {
@@ -907,11 +1232,15 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let mut whom = plan.accounts();
     whom.extend(check.signed_out.then(|| "signed out".to_string()));
     let mut detail = format!(
-        "{} in all, GET and HEAD only: {} as captured, and as {}",
-        count_of(plan.sends(check.signed_out), "request"),
+        "{}{} in all, GET, HEAD and GraphQL queries: {} as captured, and as {}",
+        if check.through_cache { "At most " } else { "" },
+        count_of(check.planned(&plan), "request"),
         count_of(plan.endpoints.len(), "endpoint"),
         whom.join(", "),
     );
+    if check.through_cache {
+        detail += "\nThrough a cache too: leaves copies of the pages in the cache";
+    }
     if places.len() > 1 {
         detail += &format!("\n{}", places.join("\n"));
     }
@@ -928,6 +1257,192 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     )
     .detail(detail)
     .on("access")
+    .reading(plan.reads())
+    .sending(sends);
+    act.always_asks = true;
+    // The next to know the address can read them.
+    Ok(if check.through_cache {
+        act.risky()
+    } else {
+        act
+    })
+}
+
+/// The card for the one write of Check change, and the GET around it.
+async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
+    let asked: CheckChange = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let look = plan.looks.first().ok_or(NO_LOOK)?;
+    let to = origin(&asked.request, asked.target.as_ref());
+    let whom = match (&asked.account, asked.signed_out) {
+        (Some(name), _) => format!(" as {name}"),
+        (None, true) => " signed out".to_string(),
+        (None, false) => String::new(),
+    };
+    // The write as it goes out, so that the card names who it signs in.
+    let shown = without_values(state, session, vec![as_replayed(&plan.write)]).await;
+    let (head, body) = on_the_card(&shown[0], VALUE);
+    let write = head.lines().next().unwrap_or_default();
+    let mut detail = format!("{head}\n\n");
+    if !body.is_empty() {
+        detail += &format!("{body}\n\n");
+    }
+    let owner = look.owner.iter().map(|name| format!(" as {name}"));
+    detail += &format!(
+        "Looks at GET {}{}{}, twice before and at most twice after",
+        plan.place,
+        cut(&look.path, VALUE),
+        owner.collect::<String>(),
+    );
+    let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());
+    sends.push(Destination::url(&plan.place)?);
+    let mut act = Act::asks(
+        format!("Change data at {to}{whom}?"),
+        "Send",
+        format!("Checked whether {} changes data{whom}", short(write, 200)),
+    )
+    .detail(detail)
+    .on("replay")
+    .reading(plan.reads())
+    .sending(sends)
+    .risky();
+    act.always_asks = true;
+    Ok(act)
+}
+
+/// One card for all the ways that a refused request goes out in.
+async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
+    let asked: TryAround = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let refused = line(&plan.refused.request, None);
+    let mut act = Act::asks(
+        format!("Try ways around a {} at {}?", plan.status, plan.place),
+        "Send",
+        format!(
+            "Tried ways around the {} of {}",
+            plan.status,
+            short(&refused, 200)
+        ),
+    )
+    .detail(format!(
+        "{refused}\nAt most {}, one after the other",
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.refused.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.refused.source_transaction_id;
+    Ok(act)
+}
+
+/// One card for all that a check of the values of a request sends.
+async fn check_inputs(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: CheckInputs = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    if let Some(why) = plan.refuses(true, asked.can_change) {
+        return Err(why);
+    }
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Check inputs at {}?", plan.place),
+        "Send",
+        format!("Checked the inputs of {}", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\n{}\nAt most {}, one after the other",
+        plan.names().join(", "),
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
+/// One card for all the scripts that the app names and did not load.
+async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
+    let list = crate::not_called::read_aside(session.clone()).await;
+    let list = list.map_err(|_| "The captured scripts could not be read.")?;
+    let scripts = crate::not_called::first_to_get(list.scripts);
+    if scripts.is_empty() {
+        return Err("No script is named that HTTP does not have.".to_string());
+    }
+    let (mut urls, mut sends) = (Vec::new(), Vec::new());
+    let (mut origins, mut asked) = (BTreeSet::new(), BTreeSet::new());
+    for script in &scripts {
+        let Ok(url) = url::Url::parse(&script.url) else {
+            continue;
+        };
+        let origin = url.origin().ascii_serialization();
+        // As whom it goes there is in the request that brought its name.
+        if asked.insert((script.named_in, origin.clone())) {
+            let mut to = Destination::url(&origin)?;
+            let request = |named_by: &_| Some(crate::not_called::request_for(named_by, &url));
+            let of = [Some(script.named_in)];
+            let request = session.store.read_without_bodies(&of, request).await;
+            to.says = request.into_iter().flatten().next().unwrap_or(to.says);
+            sends.push(to);
+        }
+        origins.insert(origin);
+        urls.push(url);
+    }
+    let hosts = match &*sends {
+        [host, ..] if origins.len() == 1 => host.request.host.clone(),
+        _ => count_of(origins.len(), "host"),
+    };
+    let what = format!("{} from {hosts}", count_of(scripts.len(), "script"));
+    let mut detail =
+        "Signed in as the captured requests were, but not at another origin".to_string();
+    if origins.len() > 1 {
+        let origins: Vec<_> = origins.iter().map(String::as_str).collect();
+        detail += &format!("\n{}", origins.join("\n"));
+    }
+    // The site chose the names, and could hide one behind the others.
+    let mut room = DETAIL.saturating_sub(detail.chars().count() + "\nand 300 more".len());
+    if room == 0 {
+        return Err(format!(
+            "These are {hosts}, more than a card can name. A smaller Scope has fewer."
+        ));
+    }
+    for (at, url) in urls.iter().enumerate() {
+        let line = match origins.len() {
+            1 => format!("GET {}", &url[url::Position::BeforePath..]),
+            _ => format!("GET {url}"),
+        };
+        let line = format!("\n{}", cut(&line, VALUE));
+        let Some(left) = room.checked_sub(line.chars().count()) else {
+            detail += &format!("\nand {} more", urls.len() - at);
+            break;
+        };
+        room = left;
+        detail += &line;
+    }
+    let mut act = Act::asks(
+        format!("Get {what}?"),
+        "Get",
+        format!("Fetched scripts from {hosts}"),
+    )
+    .detail(detail)
+    .on("map")
+    .reading(crate::not_called::reads(&session, &scripts).await)
     .sending(sends);
     act.always_asks = true;
     Ok(act)
@@ -946,7 +1461,7 @@ fn recon(body: &Value) -> Result<Act, String> {
     let mut act = Act::asks(
         format!("Look for endpoints of {}?", cut(&recon.target_url, VALUE)),
         "Start",
-        format!("Started Recon of {}", cut(&recon.target_url, 200)),
+        format!("Started Recon of {}", short(&recon.target_url, 200)),
     )
     .detail(format!(
         "Sources: {}{}{}{}{}",
@@ -983,7 +1498,7 @@ async fn session_name(state: &AppState, id: Uuid) -> Result<String, String> {
     let sessions = state.list_session_listings().await;
     let session = sessions.iter().find(|session| session.summary.id == id);
     let session = session.ok_or("There is no such session.")?;
-    Ok(cut(&session.summary.name, 80))
+    Ok(short(&session.summary.name, 80))
 }
 
 async fn of_a_session(
@@ -996,7 +1511,7 @@ async fn of_a_session(
     let name = session_name(state, id).await?;
     let act = match (method.as_str(), what) {
         ("PATCH", "") => {
-            let to = cut(text(body, "name"), 80);
+            let to = short(text(body, "name"), 80);
             Act::asks(
                 format!("Rename the session “{name}” to “{to}”?"),
                 "Rename",
@@ -1022,7 +1537,7 @@ async fn of_a_session(
         })
         .risky(),
         ("POST", "group") => {
-            let group = cut(text(body, "group"), 80);
+            let group = short(text(body, "group"), 80);
             let (title, done) = match group.as_str() {
                 "" => (
                     format!("Take the session “{name}” out of its group?"),
@@ -1068,14 +1583,9 @@ pub async fn in_the_browser(
     let page = drive.page.as_ref();
     let names = steps.iter().filter_map(|step| page?.marked(step.target()?));
     let names = names.map(|marked| marked.name).collect::<Vec<_>>();
-    let names = names.join("\n");
-    let text = hidden::Text::new(&names).map_err(|error| error.to_string())?;
-    let is_there = |value: &str| !text.find(value).is_empty();
-    let values = state.unseen(session, is_there).await.0;
+    let unseen = state.unseen_in(session, &names.join("\n")).await;
     // A name can be cut in the middle of a value.
-    let has = |name: hidden::Text| values.iter().any(|value| !name.find(value).is_empty());
-    let secret =
-        |name: &str| !hidden::named(name).is_empty() || hidden::Text::new(name).map_or(true, has);
+    let secret = |name: &str| unseen.blank(name, 0) != name;
     Ok((round(steps, page, opens, secret)?, found))
 }
 
@@ -1169,7 +1679,7 @@ fn round(
         }
         let what = marked.as_ref().map(|marked| match marked.name.as_str() {
             name if name.is_empty() || secret(name) => format!("the {}", marked.role),
-            name => format!("“{}”", cut(name, 80)),
+            name => format!("“{}”", short(name, 80)),
         });
         let what = what.unwrap_or_default();
         let password = marked.as_ref().is_some_and(|marked| marked.password);
@@ -1213,7 +1723,7 @@ fn round(
     }
     let (title, button) = match (opens, steps.len()) {
         (Some(_), _) => ("Open the browser?".to_string(), "Open"),
-        (None, 1) => (format!("{}{on_it}?", cut(&last.0, 200)), "Do it"),
+        (None, 1) => (format!("{}{on_it}?", short(&last.0, 200)), "Do it"),
         (None, _) => (format!("Do this{on}?"), "Do it"),
     };
     // One step that the title says in full needs no line of its own.
@@ -1256,7 +1766,7 @@ fn step_words(step: &drive::Step, what: &str, password: bool, longest: usize) ->
     };
     let both = |now: String, past: String| (now, past);
     match step {
-        Step::Goto { url } => both(format!("Open {url}"), format!("Opened {}", cut(url, 200))),
+        Step::Goto { url } => both(format!("Open {url}"), format!("Opened {}", short(url, 200))),
         Step::Back => both("Go back".to_string(), "Went back".to_string()),
         Step::Reload => both(
             "Reload the page".to_string(),
@@ -1276,7 +1786,7 @@ fn step_words(step: &drive::Step, what: &str, password: bool, longest: usize) ->
         ),
         Step::Select { text, .. } => both(
             format!("Choose “{}” in {what}", typed(text)),
-            format!("Chose “{}” in {what}", cut(&typed(text), 80)),
+            format!("Chose “{}” in {what}", short(&typed(text), 80)),
         ),
         Step::Press {
             key,
@@ -1321,12 +1831,31 @@ fn held_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.".to_string())
 }
 
-fn changed_headers(now: &[HeaderRecord], next: &[HeaderRecord]) -> String {
-    let lines = |headers: &[HeaderRecord]| -> Vec<String> {
-        let line = |header: &HeaderRecord| format!("{}: {}", header.name, header.value);
-        headers.iter().map(line).collect()
-    };
-    difference(&lines(now), &Value::from(lines(next)), "")
+/// What is held once it is changed: where it goes, the headers that are gone and
+/// the new ones, and its body.
+async fn as_changed(
+    state: &AppState,
+    session: &SessionContext,
+    line: String,
+    now: &[HeaderRecord],
+    next: &[HeaderRecord],
+    body: String,
+) -> String {
+    let gone = now.iter().filter(|header| !next.contains(header));
+    let new = next.iter().filter(|header| !now.contains(header));
+    let headers = gone.map(|it| ("−", it)).chain(new.map(|it| ("+", it)));
+    let (marks, headers): (Vec<_>, Vec<_>) = headers.unzip();
+    let mut texts = vec![(line, 0), (body, 0)];
+    texts.extend(headers.iter().map(|HeaderRecord { name, value }| {
+        let line = format!("{name}: {value}");
+        let head = line.len();
+        (line, head)
+    }));
+    let shown = without_values(state, session, texts).await;
+    let headers = marks.iter().zip(&shown[2..]);
+    let headers = headers.map(|(mark, line)| format!("{mark} {}\n", cut(line, LINE)));
+    let headers: String = headers.collect();
+    format!("{}\n{headers}\n{}", shown[0], shown[1])
 }
 
 /// What "don't ask again" is about where something held is let go. The answer
@@ -1352,7 +1881,7 @@ async fn held(session: &SessionContext, response: bool, id: &str) -> Result<Stri
     // The panel says it to the next program too, and a query can hold what
     // the agent is not shown.
     let path = path.split('?').next().unwrap_or_default();
-    Ok(cut(&format!("{method} {host}{path}"), VALUE))
+    Ok(short(&format!("{method} {host}{path}"), VALUE))
 }
 
 async fn of_a_held(
@@ -1395,30 +1924,24 @@ async fn of_a_held(
                 let next: EditableResponse = read(&body["response"])?;
                 let now = session.response_intercepts.get(held_id(id)?).await;
                 let now = now.map_or(Vec::new(), |held| held.response.headers);
-                let detail = format!(
-                    "{what}\n{}\n{}\n{}",
-                    next.status,
-                    changed_headers(&now, &next.headers),
-                    next.body
-                );
+                let line = format!("{what}\n{}", next.status);
+                let body = body_text(&next.body, &next.body_encoding);
+                let detail = as_changed(state, session, line, &now, &next.headers, body).await;
                 return Ok(act.detail(detail).on("intercept"));
             } else {
-                // It can go elsewhere now, so it is a send like any other.
+                // It can name another host now, so it is a send like any other.
                 let mut request: EditableRequest = read(&body["request"])?;
                 let now = session.intercepts.get(held_id(id)?).await;
                 if let Some(held) = &now {
                     keep_held_destination(&held.request, &mut request);
                 }
-                check_agent_ask(state, session, &request, None)
+                check_agent_ask(state, session, &request, None, false)
                     .await
                     .map_err(|error| error.to_string())?;
                 let now = now.map_or(Vec::new(), |held| held.request.headers);
-                let detail = format!(
-                    "{}\n{}\n{}",
-                    line(&request, None),
-                    changed_headers(&now, &request.headers),
-                    request.body
-                );
+                let line = line(&request, None);
+                let body = body_text(&request.body, &request.body_encoding);
+                let detail = as_changed(state, session, line, &now, &request.headers, body).await;
                 return Ok(act
                     .detail(detail)
                     .on("intercept")
@@ -1431,29 +1954,38 @@ async fn of_a_held(
 }
 
 /// Data of a TCP connection as the person can read it.
-fn tcp_text(base64: &str) -> String {
-    let bytes = STANDARD.decode(base64).unwrap_or_default();
-    String::from_utf8(bytes)
-        .unwrap_or_else(|error| format!("(binary, {} bytes)", error.as_bytes().len()))
+async fn tcp_texts<'a>(
+    state: &AppState,
+    session: &SessionContext,
+    data: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let texts = data.map(|data| {
+        let text = body_text(data, &BodyEncoding::Base64);
+        // It can be HTTP, and any line of it a header.
+        let head = text.len();
+        (text, head)
+    });
+    without_values(state, session, texts.collect()).await
 }
 
 async fn of_the_relay(
+    state: &AppState,
     session: &SessionContext,
     method: &Method,
     rest: &[&str],
     body: &Value,
 ) -> Result<Act, String> {
     // What the listener is now, a line for each setting.
-    let listener = |id: &str| -> Vec<String> {
+    let listener = |id: &str| -> Result<Vec<String>, String> {
+        let id = Uuid::parse_str(id).ok();
         let listeners = session.tcp_capture.listener_configs();
-        let found = listeners
-            .iter()
-            .find(|listener| listener.id.to_string() == id);
-        let mut now = serde_json::to_value(found).unwrap_or_default();
+        let found = listeners.iter().find(|listener| Some(listener.id) == id);
+        let found = found.ok_or("There is no such TCP listener.")?;
+        let mut now = json!(found);
         if let Some(now) = now.as_object_mut() {
             now.remove("id");
         }
-        listener_lines(&now)
+        Ok(listener_lines(&now))
     };
     let plain = |title: &str, button, done: &str| {
         Act::asks(title, button, done)
@@ -1509,7 +2041,7 @@ async fn of_the_relay(
             let next: TcpListenerInput = read(body)?;
             let to = Destination::port(&next.settings.target_host, next.settings.target_port);
             let next = json!({ "enabled": next.enabled, "settings": next.settings });
-            let (now, next) = (listener(id), listener_lines(&next));
+            let (now, next) = (listener(id)?, listener_lines(&next));
             // The port says which one it is, also when it stays.
             let port = now.iter().find(|line| line.starts_with("Local port"));
             let port = port.map(|line| format!("{line}\n")).unwrap_or_default();
@@ -1529,7 +2061,7 @@ async fn of_the_relay(
         }
         ("DELETE", ["listeners", id]) => {
             plain("Remove a TCP listener?", "Remove", "Removed a TCP listener")
-                .detail(listener(id).join("\n"))
+                .detail(listener(id)?.join("\n"))
         }
         ("DELETE", ["connections"]) => plain(
             "Clear the TCP connections of this session?",
@@ -1583,21 +2115,24 @@ async fn of_the_relay(
                 .into_iter()
                 .find(|range| range.pending_id.to_string() == *held)
                 .ok_or("It is no longer held.")?;
-            let was = tcp_text(held.original_base64.as_deref().unwrap_or_default());
+            let was = held.original_base64.as_deref().unwrap_or_default();
             let from_client = held.direction == Direction::ClientToServer;
             let place = match from_client {
                 true => format!("to {to}"),
                 false => format!("from {to}"),
             };
             let changed = body["replacement_base64"].as_str();
+            let data = std::iter::once(was).chain(changed);
+            let data = tcp_texts(state, session, data).await;
+            let was = data[0].clone();
             let (title, button, done, detail) = match (body["action"] == "drop", changed) {
                 (true, _) => ("Drop held", "Drop", "Dropped held", was),
                 (_, None) => ("Forward held", "Forward", "Forwarded held", was),
-                (_, Some(next)) => (
+                (_, Some(_)) => (
                     "Forward changed",
                     "Forward",
                     "Forwarded changed",
-                    format!("− {was}\n+ {}\n", tcp_text(next)),
+                    format!("− {was}\n+ {}\n", data[1]),
                 ),
             };
             let act = Act::asks(
@@ -1633,13 +2168,13 @@ async fn of_the_relay(
             let to = format!("{host}:{port}");
             let messages = body["messages"].as_array().into_iter().flatten();
             let messages = messages.filter_map(Value::as_str);
-            let detail: Vec<_> = messages.map(|it| tcp_text(it) + "\n").collect();
+            let messages = tcp_texts(state, session, messages).await;
             Act::asks(
                 format!("Send TCP data to {to}?"),
                 "Send",
                 format!("Sent TCP data to {to}"),
             )
-            .detail(detail.concat())
+            .detail(messages.join("\n") + "\n")
             .on("tcp")
             .sending_bytes(session, Destination::port(host, port))
             .await
@@ -1651,7 +2186,7 @@ async fn of_the_relay(
 /// What a write of the agent does. The error is for the agent to read.
 pub async fn read_act(
     state: &AppState,
-    session: &SessionContext,
+    session: &Arc<SessionContext>,
     method: &Method,
     path: &str,
     body: &Value,
@@ -1729,7 +2264,25 @@ pub async fn read_act(
         }
         ("POST", ["transactions", "select"]) => Act::free(""),
         ("DELETE", ["transactions", "selected"]) => {
-            let ids = body["ids"].as_array().map_or(0, Vec::len);
+            let chosen: Vec<_> = body["ids"].as_array().into_iter().flatten().collect();
+            let first = chosen.iter().take(5);
+            let first: Vec<Option<Uuid>> =
+                first.map(|id| Uuid::parse_str(id.as_str()?).ok()).collect();
+            let ids = chosen.len();
+            // Without the query, as in `held`.
+            let line = |record: &TransactionRecord| {
+                let path = record.path.split('?').next().unwrap_or_default();
+                let line = format!(
+                    "#{} {} {}{path}",
+                    record.sequence, record.method, record.host
+                );
+                Some(short(&line, VALUE) + "\n")
+            };
+            let named = session.store.read_without_bodies(&first, line).await;
+            let mut named: String = named.into_iter().flatten().collect();
+            if ids > first.len() {
+                named += &format!("and {} more\n", ids - first.len());
+            }
             let title = match ids {
                 0 => "Delete these requests from HTTP?".to_string(),
                 1 => "Delete 1 request from HTTP?".to_string(),
@@ -1745,7 +2298,7 @@ pub async fn read_act(
                 _ => "They cannot be brought back.",
             };
             Act::asks(title, "Delete", "Deleted requests from HTTP")
-                .detail(fields(&filter) + gone)
+                .detail(fields(&filter) + &named + gone)
                 .on("history")
         }
         ("DELETE", ["transactions"]) => Act::asks(
@@ -1775,7 +2328,10 @@ pub async fn read_act(
 
         ("POST" | "PATCH" | "DELETE", ["intercept-rules", rest @ ..]) => {
             let now = session.intercept_rules.list().await;
-            let of = |id: &str| now.iter().find(|rule| rule.id.to_string() == id);
+            let of = |id: &str| {
+                let id = Uuid::parse_str(id).ok()?;
+                now.iter().find(|rule| rule.id == id)
+            };
             let next: Option<InterceptRule> = match rest {
                 [] => Some(read(body)?),
                 // It names the fields that change.
@@ -1790,7 +2346,7 @@ pub async fn read_act(
             };
             let now = match &next {
                 Some(rule) => of(&rule.id.to_string()),
-                None => of(&rest.join("/")),
+                None => Some(of(&rest.join("/")).ok_or("There is no such Intercept rule.")?),
             };
             let (title, button, done) = match (now, &next) {
                 (_, None) => (
@@ -1819,10 +2375,10 @@ pub async fn read_act(
             of_a_held(state, session, true, rest, body).await?
         }
 
-        ("POST", ["fuzzer", "attacks"]) => attack(body)?,
+        ("POST", ["fuzzer", "attacks"]) => attack(state, session, body).await?,
         ("POST", ["fuzzer", "attacks", _, "stop"]) => Act::free("Stopped the Fuzzer").on("fuzzer"),
         ("POST", ["sequences"]) => {
-            let name = cut(text(body, "name"), 80);
+            let name = short(text(body, "name"), 80);
             let id = Uuid::parse_str(text(body, "id")).unwrap_or_default();
             let act = match session.sequence.get_definition(id).await {
                 Some(had) => {
@@ -1831,12 +2387,13 @@ pub async fn read_act(
                         detail = format!("New name: {name}\n{detail}");
                     }
                     Act::asks(
-                        format!("Change the sequence “{}”?", cut(&had.name, 80)),
+                        format!("Change the sequence “{}”?", short(&had.name, 80)),
                         "Apply",
                         format!("Changed the sequence “{name}”"),
                     )
                     .detail(detail)
                     .again("sequences")
+                    .reading(json!(had))
                     .risky()
                 }
                 None => Act::free(format!("Saved the sequence “{name}”")),
@@ -1850,17 +2407,18 @@ pub async fn read_act(
             let definition = session.sequence.get_definition(id).await;
             let definition = definition.ok_or("There is no such sequence.")?;
             if method == Method::POST {
-                let mut act = sequence(&definition)?;
+                let mut act = sequence(state, session, &definition).await?;
                 act.item_id = Some(id);
-                return Ok(act);
+                act
+            } else {
+                let name = short(&definition.name, 80);
+                Act::asks(
+                    format!("Delete the sequence “{name}”?"),
+                    "Delete",
+                    format!("Deleted the sequence “{name}”"),
+                )
+                .on("sequence")
             }
-            let name = cut(&definition.name, 80);
-            Act::asks(
-                format!("Delete the sequence “{name}”?"),
-                "Delete",
-                format!("Deleted the sequence “{name}”"),
-            )
-            .on("sequence")
         }
         ("POST", ["findings", "hide"]) => {
             let mut found: Vec<ScannerFinding> = Vec::new();
@@ -1871,10 +2429,10 @@ pub async fn read_act(
             let place = |it: &ScannerFinding| format!("{}{}", it.host, it.path);
             let (what, detail) = match &found[..] {
                 [] => return Err("There is no such finding.".to_string()),
-                [one] => (format!("“{}”", cut(&one.title, 120)), place(one)),
+                [one] => (format!("“{}”", short(&one.title, 120)), place(one)),
                 all => {
                     let line =
-                        |it: &ScannerFinding| format!("{}, {}", cut(&it.title, 120), place(it));
+                        |it: &ScannerFinding| format!("{}, {}", short(&it.title, 120), place(it));
                     let lines: Vec<_> = all.iter().map(line).collect();
                     (format!("{} findings", all.len()), lines.join("\n"))
                 }
@@ -1894,9 +2452,10 @@ pub async fn read_act(
         }
         ("POST", ["findings", id, "retest"]) => {
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;
-            recheck(&Plan::of(state, session, id).await?)?
+            recheck(state, session, &Plan::of(state, session, id).await?).await?
         }
-        ("POST", ["templates", "scans"]) => scan(body)?,
+        ("POST", ["target", "service-map", "get-scripts"]) => get_scripts(session.clone()).await?,
+        ("POST", ["templates", "scans"]) => scan(state, session, body).await?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
         ("POST", ["templates", "auto"]) => {
             // Its own list lets it go past Scope.
@@ -1928,7 +2487,7 @@ pub async fn read_act(
             .risky()
         }
         ("POST", ["templates", "auto", "templates"]) => {
-            let on = shown(&body["enabled"]);
+            let on = short(&shown(&body["enabled"]), 80);
             let title = format!("Turn templates {on} for Auto scan?");
             Act::asks(
                 title,
@@ -1955,8 +2514,22 @@ pub async fn read_act(
             .on("findings")
             .again("the passive scan")
         }
-        ("POST", ["replay", "at-once"]) => at_once(body)?,
+        ("POST", ["replay", "at-once"]) => {
+            let asked: AtOncePayload = read(body)?;
+            for AtOnceRequest {
+                request, target, ..
+            } in &asked.requests
+            {
+                let checked = check_agent_ask(state, session, request, target.as_ref(), false);
+                checked.await.map_err(|why| why.to_string())?;
+            }
+            let texts = at_once_texts(&asked.requests);
+            at_once(&asked, &without_values(state, session, texts).await)?
+        }
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
+        ("POST", ["access", "change"]) => change(state, session, body).await?,
+        ("POST", ["access", "around"]) => around(state, session, body).await?,
+        ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")
         }
@@ -1980,7 +2553,7 @@ pub async fn read_act(
             let tab = tab.ok_or("There is no such Replay tab.")?;
             let name = match tab.custom_label.trim() {
                 "" => tab.sequence.to_string(),
-                label => format!("“{}”", cut(label, 80)),
+                label => format!("“{}”", short(label, 80)),
             };
             Act::asks(
                 format!("Close the Replay tab {name}?"),
@@ -2028,7 +2601,7 @@ pub async fn read_act(
         ("POST", ["browser", "share-sign-ins"]) => switch("Share sign-ins", body),
 
         ("POST", ["sessions"]) => {
-            let name = cut(text(body, "name"), 80);
+            let name = short(text(body, "name"), 80);
             let act = Act::asks(
                 match name.as_str() {
                     "" => "Create a session?".to_string(),
@@ -2057,11 +2630,20 @@ pub async fn read_act(
         )
         .on("sessions")
         .again("names and groups of sessions"),
-        (_, ["tcp", rest @ ..]) => of_the_relay(session, method, rest, body).await?,
+        (_, ["tcp", rest @ ..]) => of_the_relay(state, session, method, rest, body).await?,
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     };
     act.risky |= method == Method::DELETE;
-    Ok(act)
+    let mut holds_another = act.holds_another.unwrap_or_default();
+    if act.holds_another.is_none() {
+        for to in &act.sends {
+            holds_another |= crate::proxy::can_hold_another(state, &to.says).await;
+        }
+    }
+    Ok(match holds_another {
+        true => act.holding_another(),
+        false => act,
+    })
 }
 
 #[cfg(test)]
@@ -2179,6 +2761,49 @@ button "Near" @26 https://pay.example.com/b"#,
         json!({ "session_id": Uuid::nil(), "requests": tabs })
     }
 
+    fn card_of(group: &Value) -> Result<Act, String> {
+        let asked: AtOncePayload = read(group).unwrap();
+        let texts = at_once_texts(&asked.requests).into_iter();
+        at_once(&asked, &texts.map(|(text, _)| text).collect::<Vec<_>>())
+    }
+
+    // It said "…" for one letter and for a megabyte alike.
+    #[test]
+    fn a_card_says_how_much_of_a_text_it_leaves_out() {
+        let lines = "id=1\n".repeat(100);
+        for (text, longest, shown) in [
+            ("a".repeat(60), 60, "a".repeat(60)),
+            (
+                "a".repeat(61),
+                60,
+                "a".repeat(36) + "… and 25 more characters",
+            ),
+            (
+                "가".repeat(5_000),
+                60,
+                "가".repeat(34) + "… and 4966 more characters",
+            ),
+            (
+                lines.clone(),
+                60,
+                "id=1\n".repeat(5) + "…\nand 95 more lines, 475 characters",
+            ),
+            // All that there is room for is the number.
+            ("a".repeat(30), 8, "… and 30 more characters".to_string()),
+        ] {
+            assert_eq!(cut(&text, longest), shown);
+        }
+
+        let detail = |text: &str| Act::asks("Send it?", "Send", "").detail(text).detail;
+        assert_eq!(detail(&lines), lines);
+        let long = detail(&lines.repeat(20));
+        assert!(
+            long.ends_with("…\nand 1207 more lines, 6039 characters"),
+            "{long}"
+        );
+        assert!((DETAIL - 5..=DETAIL).contains(&long.chars().count()));
+    }
+
     #[test]
     fn a_card_for_a_group_shows_what_each_of_its_requests_has() {
         let host = |more: Value| {
@@ -2189,7 +2814,7 @@ button "Near" @26 https://pay.example.com/b"#,
         let none = host(json!([]));
         let role = host(json!([{ "name": "X-Role", "value": "admin" }]));
         let long = "a".repeat(5_000);
-        let act = at_once(&a_group(&[
+        let act = card_of(&a_group(&[
             ("POST", "/transfer", none.clone(), "amount=1"),
             ("POST", "/transfer", none.clone(), "amount=9&to=eve"),
             ("PURGE", "/transfer", role, &long),
@@ -2199,8 +2824,9 @@ button "Near" @26 https://pay.example.com/b"#,
         assert_eq!(
             act.detail,
             format!(
-                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: …\n{}…",
-                "a".repeat(VALUE)
+                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: admin\n{}… \
+                 and 4726 more characters",
+                "a".repeat(274)
             )
         );
 
@@ -2208,11 +2834,43 @@ button "Near" @26 https://pay.example.com/b"#,
         // not fit then is refused.
         let mut tabs = vec![("POST", "/transfer", none.clone(), &*long); 30];
         tabs.push(("DELETE", "/a/1", none.clone(), ""));
-        let act = at_once(&a_group(&tabs)).unwrap();
-        assert_eq!(act.detail.matches("a…").count(), 30);
+        let act = card_of(&a_group(&tabs)).unwrap();
+        assert_eq!(act.detail.matches("a… and 49").count(), 30);
         assert!(act.detail.ends_with("DELETE https://shop.example.com/a/1"));
         tabs[0].1 = &long;
-        assert!(at_once(&a_group(&tabs)).is_err());
+        assert!(card_of(&a_group(&tabs)).is_err());
+    }
+
+    // The lines were cut before they were compared.
+    #[test]
+    fn a_card_shows_a_change_behind_what_a_line_has_room_for() {
+        let listener = |last: &str| {
+            let mut clients = vec!["2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff"; 20];
+            clients.push(last);
+            let settings = json!({ "remote": true, "allowed_clients": clients });
+            listener_lines(&json!({ "enabled": true, "settings": settings }))
+        };
+        let next = json!(listener("0.0.0.0/0"));
+        assert_eq!(
+            difference(&listener("192.0.2.1"), &next, ""),
+            "− Allowed client: 192.0.2.1\n+ Allowed client: 0.0.0.0/0\n"
+        );
+
+        let config = |last: &str| {
+            let pattern = "a".repeat(700) + last;
+            scanner_lines(&json!({ "enabled": true, "rules": {}, "custom_rules": [{
+                "name": "Marker", "target": "response_body", "pattern": pattern, "severity": "low",
+            }] }))
+        };
+        let changed = difference(&config("b"), &json!(config("c")), "");
+        assert!(
+            changed.starts_with("− “Marker” in response body: aaa"),
+            "{changed}"
+        );
+        assert!(
+            changed.contains("\n+ “Marker” in response body: aaa"),
+            "{changed}"
+        );
     }
 
     // The name was put in front, and the end was cut off for it.
@@ -2224,7 +2882,7 @@ button "Near" @26 https://pay.example.com/b"#,
             ("GET", &path, json!([]), ""),
             ("DELETE", "/a/1", json!([]), ""),
         ]);
-        let mut act = at_once(&group).unwrap();
+        let mut act = card_of(&group).unwrap();
         act.signed_in.insert("Ann".repeat(26));
         act.sent_as(&sign_ins);
         assert!(act.detail.starts_with("As AnnAnn"));
@@ -2261,7 +2919,8 @@ button "Near" @26 https://pay.example.com/b"#,
         assert!(act.detail.chars().count() <= DETAIL);
         assert!(act.detail.ends_with("\nClick “Sign in”"));
         assert!(act.detail.starts_with(&"Type “aaa"));
-        assert!(act.detail.contains("…” into “Name”\n"));
+        let says = " more characters” into “Name”\n";
+        assert_eq!(act.detail.matches(says).count(), 19);
     }
 
     #[test]

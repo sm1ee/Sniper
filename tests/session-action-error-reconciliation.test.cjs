@@ -17,12 +17,12 @@ function setup() {
   f.reloads = []; f.errors = []; f.warnings = [];
   f.els.sessionSidebarCreateName = { value: 'New stored session' };
   for (const key of ['dashboardCurrentSessionStorage', 'dashboardCurrentSessionPath',
-    'dashboardSessionsBody', 'dashboardTiles', 'dashboardDetail', 'sessionOverviewName', 'sessionOverviewStorage',
+    'dashboardSessionsBody', 'dashboardDetail', 'sessionOverviewName', 'sessionOverviewStorage',
     'sessionOverviewPath', 'sessionOverviewTiles', 'sessionOverviewDetail']) f.els[key] = { querySelectorAll: () => [] };
   Object.assign(f.context, {
     sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0, resetFindingsUiState() {},
     requireOkResponse: async response => { if (!response.ok) throw new Error('Synthetic session read failed'); },
-    flushTargetScopeDraft: async () => true, flushMatchReplaceDraft: async () => true,
+    keepUnsavedEdits() {}, restoreUnsavedEdits() {},
     flushSequenceDraft: async () => true, flushAllPendingAnnotations: async () => {},
     cleanupWsReplayTabsBeforeStateReset: async () => {},
     reloadSessionWorkspace: async options => f.reloads.push(options),

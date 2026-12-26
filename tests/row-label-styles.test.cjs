@@ -19,7 +19,7 @@ test("History's TLS reads as toned text like Method, not a pill", () => {
 
 // In scope is gold in the Map inspector; the Scope site map now matches it.
 test("Scope's site map marks in-scope hosts in the Map inspector's gold", () => {
-  const gold = css.match(/((?:^[^{}\n]+,\n)*^[^{}\n]+) \{ color: var\(--point\); background: var\(--point-soft\); border-color: var\(--point-border\); \}/m)?.[1] ?? "";
+  const gold = css.match(/((?:^[^{}\n]+,\n)*^[^{}\n]+) \{ color: var\(--point-text, var\(--point\)\); background: var\(--point-soft\); border-color: var\(--point-border\); \}/m)?.[1] ?? "";
   assert.match(gold, /\.service-map-detail \.detail-chip\.ok/);
   assert.match(gold, /\.target-host-actions \.detail-chip\.ok/);
 });
@@ -91,4 +91,18 @@ test("flat primary and utility fills retain normal text contrast in all twelve t
 test("the radii stay those of dialogs and menus", () => {
   assert.match(css, /--radius-md: 10px;/);
   assert.match(css, /--radius-lg: 16px;/);
+});
+
+test("what colours code in the Paper theme can be read on the editor's background", () => {
+  const paper = Object.assign(themeProperties(css.match(/:root\s*\{([^}]+)\}/)[1]),
+    themeProperties(css.match(/body\[data-theme="paper"\]\s*\{([^}]+)\}/)[1]));
+  const colors = {};
+  for (const [, head, body] of css.matchAll(/([^{}]*\.token-[^{}]*)\{([^}]*)\}/g)) {
+    const color = body.match(/(?:^|\s)color: ([^;]+);/)?.[1];
+    if (color) for (const [, name] of head.matchAll(/\.(token-[\w-]+)/g)) colors[name] = paper[color.match(/^var\((--[\w-]+)/)?.[1]] ?? color;
+  }
+  assert.ok(Object.keys(colors).length > 25);
+  const low = Object.entries(colors).map(([name, color]) => [name, contrast(rgba(color), rgba(paper["--panel-code"])).toFixed(2)])
+    .filter(([, at]) => at < 4.5);
+  assert.deepEqual(low, []);
 });

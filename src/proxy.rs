@@ -5,7 +5,7 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, LazyLock, Mutex,
     },
     time::{Duration, Instant},
@@ -18,7 +18,7 @@ use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use futures_util::{
     future::{AbortHandle, Abortable},
-    FutureExt, Sink, SinkExt, Stream, StreamExt,
+    FutureExt, Sink, SinkExt, Stream, StreamExt, TryStreamExt,
 };
 use http::{
     header::{
@@ -47,13 +47,8 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
     tungstenite::{
-        client::IntoClientRequest,
         error::ProtocolError,
-        handshake::{
-            client::{generate_request, Response as HandshakeResponse},
-            derive_accept_key,
-            machine::TryParse,
-        },
+        handshake::{client::Response as HandshakeResponse, derive_accept_key, machine::TryParse},
         protocol::{
             frame::{coding::CloseCode, CloseFrame},
             Message as WebSocketMessage, Role,
@@ -74,8 +69,8 @@ use crate::{
     },
     match_replace::{self, MatchReplaceRule},
     model::{
-        decode_content_encoding, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
-        MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
+        decode_content_encoding, places_in, BodyEncoding, EditableRequest, EditableResponse,
+        HeaderRecord, MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
         RequestTargetOverride, TransactionRecord, WebSocketFrameDirection, WebSocketFrameKind,
         WebSocketFrameRecord, WebSocketSessionRecord, CUT_OFF_NOTE,
     },
@@ -130,7 +125,6 @@ const PROXY_ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 const WEBSOCKET_CAPTURE_PREVIEW_BYTES: usize = 64 * 1024;
 
 type ProxyClient = Client;
-type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -230,6 +224,9 @@ tokio::task_local! {
     /// connection, and carried into the tunnel, MITM and WebSocket work that
     /// connection starts.
     static CLIENT_CONNECTION: Arc<ClientConnection>;
+    /// What becomes of the client's request that this task answers if the
+    /// client leaves now.
+    static IF_CUT: Arc<Mutex<IfCut>>;
     /// How long the scan whose request this task sends waits for the answer.
     static SCAN_WAIT: Arc<ScanWait>;
 }
@@ -645,9 +642,15 @@ async fn serve_listener(
                 clients: Mutex::default(),
             });
             let service = service_fn(move |request| {
+                let read = ReadRequest::new(&request, &state, bound.as_ref(), "http", None);
                 CLIENT_CONNECTION.scope(
                     client.clone(),
-                    handle_request(request, state.clone(), peer_addr, bound.clone()),
+                    read.until_answered(handle_request(
+                        request,
+                        state.clone(),
+                        peer_addr,
+                        bound.clone(),
+                    )),
                 )
             });
 
@@ -731,6 +734,7 @@ pub async fn send_replay_request_for_session(
         source_transaction_id,
         http_version,
         SentFrom::Replay,
+        &[],
     )
     .await
     .map_err(ReplaySendError::into_error)
@@ -758,8 +762,14 @@ pub enum SentFrom {
     AtOnce {
         by_agent: bool,
     },
+    /// The scripts that a captured one names. A captured text chose where they
+    /// go, so they keep to the limits of the agent whoever asked for them.
+    Script,
     /// The agent beside the session, by its name.
     Agent(&'static str),
+    /// The same, once the person has let it through on a card that shows all of
+    /// the request.
+    AgentAllowed(&'static str),
 }
 
 impl SentFrom {
@@ -771,13 +781,13 @@ impl SentFrom {
             | Self::Sequence { by_agent }
             | Self::Access { by_agent }
             | Self::AtOnce { by_agent } => by_agent,
-            Self::Agent(_) => true,
+            Self::Script | Self::Agent(_) | Self::AgentAllowed(_) => true,
         }
     }
 
     fn timeouts(self) -> RequestTimeouts {
         match self {
-            Self::Access { .. } => ACCESS_TIMEOUTS,
+            Self::Access { .. } | Self::Script => ACCESS_TIMEOUTS,
             _ => REPLAY_TIMEOUTS,
         }
     }
@@ -821,6 +831,9 @@ impl std::fmt::Display for ReplaySendError {
 
 impl std::error::Error for ReplaySendError {}
 
+/// `unspaced` has the places of the headers that were typed without a space
+/// after the colon.
+#[allow(clippy::too_many_arguments)]
 pub async fn try_send_replay_request_for_session(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
@@ -829,6 +842,7 @@ pub async fn try_send_replay_request_for_session(
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
     sent_from: SentFrom,
+    unspaced: &[usize],
 ) -> std::result::Result<TransactionRecord, ReplaySendError> {
     send_replay_at_once(
         state,
@@ -839,6 +853,7 @@ pub async fn try_send_replay_request_for_session(
         http_version,
         sent_from,
         None,
+        unspaced,
     )
     .await
 }
@@ -855,6 +870,7 @@ pub(crate) async fn send_replay_at_once(
     http_version: Option<String>,
     sent_from: SentFrom,
     at_once: Option<&crate::at_once::Place>,
+    unspaced: &[usize],
 ) -> std::result::Result<TransactionRecord, ReplaySendError> {
     request
         .try_body_bytes()
@@ -877,17 +893,22 @@ pub(crate) async fn send_replay_at_once(
     let asked = stays.then(|| destination(&request));
     let written = request.headers.clone();
     let (request, mut notes, mut original_request_capture, request_color) =
-        apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
-            .await;
+        apply_request_match_replace(
+            session.as_ref(),
+            request,
+            None,
+            state.config.body_preview_bytes,
+        )
+        .await;
     if let Some(original) = &mut original_request_capture {
-        original.message.headers = written;
+        original.message.headers.clone_from(&written);
     }
     if let Some(asked) = asked {
         // Scope and the person let through what the agent asked for, and Check
         // access sends sign-ins that are saved for one place: a rule may change
-        // what is sent, never where it goes.
+        // what is sent, but no host that it names.
         if destination(&request) != asked {
-            return Err(ReplaySendError::without_record(anyhow!(MOVED_BY_A_RULE)));
+            return Err(ReplaySendError::without_record(anyhow!(NAMED_BY_A_RULE)));
         }
         if sent_from.is_bound() {
             let going = (&request, target.as_ref());
@@ -899,7 +920,7 @@ pub(crate) async fn send_replay_at_once(
     let mut request = build_replay_exchange_request(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
     if state.ui_settings.snapshot().await.auto_content_length {
-        as_written::say_length_of_body(&mut request);
+        notes.extend(as_written::say_length_of_body(&mut request));
     }
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
@@ -914,18 +935,14 @@ pub(crate) async fn send_replay_at_once(
     };
     // History and the Service Map show where it went. The name in the request
     // may be another one, and is in its `Host` header.
-    let sent_to = match &dialled {
-        Some((host, port)) if default_port_for_scheme(&request.scheme).ok() == Some(*port) => {
-            Some(build_authority_without_port(host))
-        }
-        Some((host, port)) => Some(format!("{}:{port}", build_authority_without_port(host))),
-        None => None,
-    };
+    let sent_to = dialled
+        .as_ref()
+        .map(|(host, port)| server_authority(&request.scheme, host, *port));
     check_scope(&upstream_proxy, connects_to, asked, &request)
         .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
         .map_err(ReplaySendError::without_record)?
-        .or_else(|| as_written::is_for_http1(&request).then_some(Version::HTTP_11));
+        .or_else(|| as_written::is_for_http1(&request, &unspaced).then_some(Version::HTTP_11));
     if requested_http_version == Some(Version::HTTP_2) {
         as_written::fits_http2(&request).map_err(|why| {
             ReplaySendError::without_record(anyhow!(
@@ -935,19 +952,26 @@ pub(crate) async fn send_replay_at_once(
     }
     let outbound_uri_authority = build_replay_outbound_uri_authority(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
-    let by_agent = sent_from.is_bound();
-    check_read_one_way(&upstream_proxy, &request, target.as_ref(), by_agent, true)
+    let by = match sent_from {
+        SentFrom::AgentAllowed(_) => WrittenBy::AgentShown,
+        _ if sent_from.is_bound() => WrittenBy::Agent,
+        _ => WrittenBy::Person,
+    };
+    check_read_one_way(&upstream_proxy, &request, target.as_ref(), by, true)
         .await
         .map_err(ReplaySendError::without_record)?;
-    let chain = chain_reads_request(&upstream_proxy, &request, target.as_ref())
+    let chain = chain_asked_for(&upstream_proxy, &request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
     let mut as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
-        notes.extend(as_written::no_host_note(&request));
+        notes.extend(as_written::no_host_note(&request.headers));
+        let unspaced = places_in(&request.headers, &written, unspaced);
+        notes.extend(as_written::unspaced_note(&request.headers, &unspaced));
         AsWritten::new(
             &request,
             requested_http_version.unwrap_or(Version::HTTP_11),
-            chain.then_some(&upstream_proxy),
+            chain.as_deref().map(|server| (&upstream_proxy, server)),
+            &unspaced,
         )
     });
     let holds = at_once.map(|place| place.holds(as_written.as_ref().map(AsWritten::len)));
@@ -956,7 +980,7 @@ pub(crate) async fn send_replay_at_once(
     }
     let is_for_http1 = requested_http_version.is_some_and(|version| version < Version::HTTP_2);
     let shared = at_once.filter(|_| !is_for_http1);
-    let client = match shared.and_then(|place| place.client(&request.host)) {
+    let client = match shared.and_then(|place| place.client(host_as_written(&request))) {
         Some(client) => client,
         None => build_replay_client(
             upstream_insecure,
@@ -968,23 +992,22 @@ pub(crate) async fn send_replay_at_once(
             as_written.as_ref(),
             holds,
         )
-        .await
         .map_err(ReplaySendError::without_record)?,
     };
     if let Some(place) = at_once {
-        place.has(&request.host, &client);
+        place.has(host_as_written(&request), &client);
         // Before what follows: the list of HTTP shows the first words alone.
         notes.push(crate::model::AT_ONCE_NOTE.to_string());
     }
     notes.push(
         match sent_from {
             SentFrom::AtOnce { by_agent: true } => crate::model::AGENT_NOTE,
-            SentFrom::Replay | SentFrom::Sequence { .. } | SentFrom::AtOnce { .. } => {
-                crate::model::REPLAY_NOTE
-            }
+            SentFrom::Replay | SentFrom::AtOnce { .. } => crate::model::REPLAY_NOTE,
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
+            SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
             SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
-            SentFrom::Agent(_) => crate::model::AGENT_NOTE,
+            SentFrom::Script => crate::model::SCRIPT_NOTE,
+            SentFrom::Agent(_) | SentFrom::AgentAllowed(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
     );
@@ -1035,7 +1058,7 @@ pub(crate) async fn send_replay_at_once(
         if message != error.message {
             record.notes.push(message.clone());
         }
-        store_sent_record(&state, &session, record.clone()).await;
+        store_sent_record(&state, &session, &mut record).await;
         return Err(ReplaySendError::with_record(message, record));
     }
 
@@ -1047,18 +1070,24 @@ pub(crate) async fn send_replay_at_once(
             record.response_http_version().unwrap_or("unknown")
         );
         record.notes.push(message.clone());
-        store_sent_record(&state, &session, record.clone()).await;
+        store_sent_record(&state, &session, &mut record).await;
         return Err(ReplaySendError::with_record(message, record));
     }
 
     let sent = request_for_the_log(&record.method, &record.host, &record.path);
     let line = match sent_from {
-        SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
-        SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
-        SentFrom::Fuzzer { .. } | SentFrom::Access { .. } | SentFrom::AtOnce { .. } => None,
+        SentFrom::Replay => Some(("replay", sent)),
+        SentFrom::Sequence { .. } => Some(("sequence", sent)),
+        SentFrom::Agent(name) | SentFrom::AgentAllowed(name) => {
+            Some(("agent", format!("{name}: {sent}")))
+        }
+        SentFrom::Fuzzer { .. }
+        | SentFrom::Access { .. }
+        | SentFrom::AtOnce { .. }
+        | SentFrom::Script => None,
     };
     // The row first: a send that is stopped here has one.
-    store_sent_record(&state, &session, record.clone()).await;
+    store_sent_record(&state, &session, &mut record).await;
     if let Some((source, message)) = line {
         session
             .event_log
@@ -1074,25 +1103,32 @@ pub(crate) async fn send_replay_at_once(
     Ok(record)
 }
 
-/// Whether an HTTP proxy is asked for the request itself, not for a tunnel. A
-/// target override goes around the chain.
-fn chain_reads_request(
+/// The server that an HTTP proxy is asked for in the request itself, where it is
+/// not asked for a tunnel.
+fn chain_asked_for(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-) -> Result<bool> {
-    let around = build_replay_outbound_uri_authority(request, target)?.is_some();
-    Ok(!around && request.scheme == "http" && asks_http_proxy_for(proxy, &request.host))
+) -> Result<Option<String>> {
+    if request.scheme != "http" {
+        return Ok(None);
+    }
+    let server = build_replay_outbound_uri_authority(request, target)?;
+    let server = server.unwrap_or_else(|| request.host.clone());
+    Ok(asks_http_proxy_for(proxy, &server).then_some(server))
 }
 
 /// Whether plain HTTP to `host` is asked of an HTTP proxy, which wants the
-/// server's name in the request line.
+/// server's name in the request line. What is led elsewhere is in a tunnel.
 fn asks_http_proxy_for(proxy: &crate::upstream_proxy::UpstreamProxy, host: &str) -> bool {
     url::Url::parse(&format!("http://{host}")).is_ok_and(|url| {
+        let port = url.port().unwrap_or(80);
         matches!(
             proxy.route_snapshot().route_for(&url),
             ObservedSocketPeerRoute::HttpProxy
-        )
+        ) && proxy
+            .elsewhere(url.host_str().unwrap_or_default(), port)
+            .is_none()
     })
 }
 
@@ -1115,8 +1151,10 @@ struct ProxyClientCacheKey {
     /// connection and not the request, as with NTLM, and the next request on
     /// it, from another session's browser, was then answered as that user.
     session: Uuid,
-    /// The host every connection goes to, whatever the URL names.
+    /// The server every connection goes to, whatever the URL names.
     dialed: Option<String>,
+    /// The server every connection is for, whatever a request names.
+    connects_to: Option<String>,
     over: RelayedOver,
     upstream_insecure: bool,
     proxy_enabled: bool,
@@ -1124,6 +1162,7 @@ struct ProxyClientCacheKey {
     proxy_username: String,
     proxy_password: String,
     bypass_hosts: Vec<String>,
+    connect_elsewhere: Vec<crate::upstream_proxy::ConnectElsewhere>,
 }
 
 impl ProxyClientCacheKey {
@@ -1136,6 +1175,7 @@ impl ProxyClientCacheKey {
             return Self {
                 session,
                 dialed: None,
+                connects_to: None,
                 over: RelayedOver::Http1,
                 upstream_insecure,
                 proxy_enabled: false,
@@ -1143,11 +1183,13 @@ impl ProxyClientCacheKey {
                 proxy_username: String::new(),
                 proxy_password: String::new(),
                 bypass_hosts: Vec::new(),
+                connect_elsewhere: proxy.connect_elsewhere.clone(),
             };
         }
         Self {
             session,
             dialed: None,
+            connects_to: None,
             over: RelayedOver::Http1,
             upstream_insecure,
             proxy_enabled: true,
@@ -1155,6 +1197,7 @@ impl ProxyClientCacheKey {
             proxy_username: proxy.username.clone(),
             proxy_password: proxy.password.clone(),
             bypass_hosts: proxy.bypass_hosts.clone(),
+            connect_elsewhere: proxy.connect_elsewhere.clone(),
         }
     }
 }
@@ -1172,6 +1215,7 @@ fn build_client(
         upstream_insecure,
         proxy,
         None,
+        None,
         RelayedOver::Http1,
         false,
         None,
@@ -1179,14 +1223,15 @@ fn build_client(
 }
 
 /// `build_client`, with every connection made to `dialed` where one is given,
-/// in another version of HTTP, and shared with no other client connection where
-/// it is to be its `own`. One that carries a request `as_written` is for that
-/// request alone.
+/// for the server that it `connects_to` whatever a request names, in another
+/// version of HTTP, and shared with no other client connection where it is to be
+/// its `own`. One that carries a request `as_written` is for that request alone.
 fn build_client_to(
     session: Uuid,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     dialed: Option<&str>,
+    connects_to: Option<String>,
     over: RelayedOver,
     own: bool,
     as_written: Option<&AsWritten>,
@@ -1201,6 +1246,7 @@ fn build_client_to(
     proxy.check_ready()?;
     let mut key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
     key.dialed = dialed.map(str::to_string);
+    key.connects_to = connects_to;
     key.over = over;
     let kept = clients
         .lock()
@@ -1219,10 +1265,10 @@ fn build_client_to(
         RelayedOver::Http2 => builder.http2_prior_knowledge(),
     };
     if let Some(dialed) = &key.dialed {
-        // The chain would look the name up itself: this one goes around it.
-        builder = builder
-            .no_proxy()
-            .dns_resolver(Arc::new(LeadsTo(dialed.clone())));
+        builder = crate::upstream_proxy::dial_only(builder, dialed)?;
+    }
+    if let Some(server) = &key.connects_to {
+        builder = builder.connects_to(server.parse().context("invalid upstream server")?);
     }
     if let Some(as_written) = as_written {
         builder = as_written.on(builder);
@@ -1281,19 +1327,6 @@ fn needs_its_own_connection(session: Uuid, request: &EditableRequest) -> bool {
             .contains(&(session, request.host.to_ascii_lowercase()))
 }
 
-/// Leads every name to one host.
-struct LeadsTo(String);
-
-impl reqwest::dns::Resolve for LeadsTo {
-    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = self.0.clone();
-        Box::pin(async move {
-            let found: Vec<_> = tokio::net::lookup_host((host, 0)).await?.collect();
-            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
 /// The name a tunnel's client asks for, in TLS or in the `Host` of plain HTTP,
 /// where that is not the host the tunnel goes to: one that looks names up
 /// itself opens it to an address. Each request in the tunnel carries it as an
@@ -1337,8 +1370,11 @@ struct ForwardRoute {
 
 /// The server picks its certificate and its site by the name in TLS, so a
 /// request that goes where its tunnel does gets the name the client asked for.
-/// Through a chain it does not: the chain looks a name up itself, and could
-/// lead the request to another server than the client chose.
+/// A chain is asked for the host of the tunnel: it looks a name up itself, and
+/// could lead the request to another server than the client chose. One whose
+/// `Host` was `changed` on the way names that in HTTP/2, on a connection that is
+/// as it was.
+#[allow(clippy::too_many_arguments)]
 fn forward_route(
     session: Uuid,
     upstream_insecure: bool,
@@ -1347,9 +1383,10 @@ fn forward_route(
     asked: Option<&AskedName>,
     client_version: Version,
     as_written: Option<&AsWritten>,
+    changed: bool,
 ) -> Result<ForwardRoute> {
     let over = match as_written {
-        Some(_) if as_written::is_for_http1(request) => RelayedOver::Http1,
+        Some(written) if written.for_http1 => RelayedOver::Http1,
         _ => RelayedOver::for_client(client_version, request, proxy),
     };
     // A server takes so many calls at once on an HTTP/2 connection, and the next
@@ -1357,48 +1394,55 @@ fn forward_route(
     let own = over != RelayedOver::Http1 || needs_its_own_connection(session, request);
     // Plain HTTP/1.1 says the name in `Host`, which is sent as it is.
     let in_url = request.scheme == "https" || over == RelayedOver::Http2;
+    let (mut dialed, mut named, mut peer) = (None, None, proxy.route_snapshot());
     if let Some(AskedName(name)) = asked.filter(|_| in_url) {
-        let target = parse_request_authority(&request.host, &request.scheme)?;
-        if !proxy.enabled || proxy.bypasses(&target.host) {
-            let port = target
-                .port
-                .unwrap_or(default_port_for_scheme(&request.scheme)?);
-            return Ok(ForwardRoute {
-                client: build_client_to(
-                    session,
-                    upstream_insecure,
-                    proxy,
-                    Some(&target.host),
-                    over,
-                    own,
-                    as_written,
-                )?,
-                named: Some(format!("{name}:{port}")),
-                peer: crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
-            });
-        }
+        let (host, port) = host_and_port(&request.host, &request.scheme)?;
+        let (server, its_port) = proxy.elsewhere(&host, port).unwrap_or((host, port));
+        dialed = Some(crate::upstream_proxy::authority_of(&server, its_port));
+        named = Some(format!("{name}:{port}"));
+        peer = proxy.route_snapshot_to(&server);
     }
+    let server = named.as_deref().unwrap_or(&request.host);
+    let connects_to =
+        (changed && over != RelayedOver::Http1).then(|| format!("{}://{server}", request.scheme));
+    let client = build_client_to(
+        session,
+        upstream_insecure,
+        proxy,
+        dialed.as_deref(),
+        connects_to,
+        over,
+        own,
+        as_written,
+    )?;
     Ok(ForwardRoute {
-        client: build_client_to(
-            session,
-            upstream_insecure,
-            proxy,
-            None,
-            over,
-            own,
-            as_written,
-        )?,
-        named: None,
-        peer: proxy.route_snapshot(),
+        client,
+        named,
+        peer,
     })
+}
+
+/// The `Host` that a request says, or its server where it has none.
+fn host_as_written(request: &EditableRequest) -> &str {
+    let mut headers = request.headers.iter();
+    let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"));
+    host.map_or(&request.host, |host| &host.value)
 }
 
 /// The start of every client that carries a client's or the operator's own
 /// traffic: it sends the headers a request has and no others. The HTTP
 /// client's default gave each request without an `Accept` one of `*/*`, a
 /// header that neither the client nor the operator had written.
+///
+/// It reads the head of an answer as curl and browsers do, where hyper is
+/// stricter. A line that is no header still fails: hyper could leave it out,
+/// and then nothing would say that it was there.
 fn traffic_client_builder() -> reqwest::ClientBuilder {
-    Client::builder().no_default_headers()
+    Client::builder()
+        .no_default_headers()
+        .http1_allow_obsolete_multiline_headers_in_responses(true)
+        .http1_allow_spaces_after_header_name_in_responses(true)
+        .http1_max_headers(1_000)
 }
 
 fn client_builder(
@@ -1462,8 +1506,8 @@ pub(crate) fn build_template_scan_client(
 /// Why a Template Scan request has no answer to judge.
 #[derive(Debug)]
 pub(crate) enum TemplateScanSendError {
-    /// A Match & Replace rule would have sent it somewhere else.
-    Blocked,
+    /// A Replace rule gave it a `Host` in Out of scope, and why it stays here.
+    Blocked(String),
     /// No response: the reason, and the row that says it, for a scan that keeps
     /// every exchange. Its 502 is Sniper's own, which no matcher may read.
     Failed {
@@ -1485,24 +1529,17 @@ pub(crate) async fn send_template_scan_request(
     let started_at = Utc::now();
     let started = Instant::now();
     let (request, mut notes, original_request_capture, request_color) = if apply_match_replace {
-        let (scheme, host) = (request.scheme.clone(), request.host.clone());
-        let applied =
-            apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
-                .await;
-        // The operator chose the target: a rule may change what is sent,
-        // never where it goes.
-        let request = &applied.0;
-        let host_header = request
-            .headers
-            .iter()
-            .find(|header| header.name.eq_ignore_ascii_case("host"))
-            .map(|header| header.value.as_str());
-        if !request.scheme.eq_ignore_ascii_case(&scheme)
-            || !request.host.eq_ignore_ascii_case(&host)
-            || host_header.is_some_and(|value| !value.eq_ignore_ascii_case(&host))
-        {
-            return Err(TemplateScanSendError::Blocked);
-        }
+        let applied = apply_request_match_replace(
+            session.as_ref(),
+            request,
+            None,
+            state.config.body_preview_bytes,
+        )
+        .await;
+        // The scan asked Scope about its target, before the rules.
+        let proxy = session.runtime.upstream_proxy().await;
+        check_scope(&proxy, &applied.0.host, None, &applied.0)
+            .map_err(|refusal| TemplateScanSendError::Blocked(refusal.to_string()))?;
         applied
     } else {
         (request, Vec::new(), None, None)
@@ -1574,7 +1611,8 @@ pub(crate) async fn send_template_scan_request(
     }
 }
 
-const MOVED_BY_A_RULE: &str = "A Replace rule would send this somewhere else, so nothing is sent.";
+const NAMED_BY_A_RULE: &str =
+    "A Replace rule would change the host that this names, so nothing is sent.";
 
 /// Where a request goes: the scheme, the host, and each host it names.
 pub(crate) fn destination(request: &EditableRequest) -> Vec<String> {
@@ -1611,11 +1649,19 @@ pub(crate) fn goes_to(
     target: Option<&RequestTargetOverride>,
 ) -> Result<String> {
     let (scheme, host, port) = connects_to(request, target)?;
-    let place = format!("{scheme}://{}", build_authority_without_port(&host));
-    if port == default_port_for_scheme(&scheme)? {
-        return Ok(place);
+    Ok(format!(
+        "{scheme}://{}",
+        server_authority(&scheme, &host, port)
+    ))
+}
+
+/// A server as a URL names it: its port only where that is not the scheme's own.
+pub(crate) fn server_authority(scheme: &str, host: &str, port: u16) -> String {
+    let host = build_authority_without_port(host);
+    if default_port_for_scheme(scheme).ok() == Some(port) {
+        return host;
     }
-    Ok(format!("{place}:{port}"))
+    format!("{host}:{port}")
 }
 
 /// What the agent is kept from: where Sniper listens, and the ports that
@@ -1634,9 +1680,11 @@ pub(crate) fn kept_from_agent(state: &AppState) -> Vec<SocketAddr> {
 /// which nobody was shown. Scope looks at no port, so a person who tests an
 /// app on this machine lets the agent reach every port of it. A proxy on the
 /// way goes to the host that the request names, so each of those counts too. A
-/// name is looked up when `look_up` says so. It also keeps the sign-ins the
-/// person saved at the hosts they were saved for: `says` is all that goes out,
-/// which may be no whole request yet.
+/// name is looked up when `look_up` says so, as it is once this goes out. It
+/// also keeps the sign-ins the person saved at the hosts they were saved for:
+/// `says` is all that goes out, which may be no whole request yet. A short one
+/// is looked for with the names: an error in place of a card, or of what the
+/// mode refuses, would tell the agent for nothing that a guess of it is right.
 pub(crate) async fn check_agent_target(
     state: &AppState,
     session: &SessionContext,
@@ -1646,7 +1694,8 @@ pub(crate) async fn check_agent_target(
 ) -> Result<()> {
     // Before a name is looked up, for it can have a value in it.
     let place = goes_to(request, target)?;
-    let checked = state.sign_ins.check(says, &place, session);
+    let short_in = if look_up { &says.headers[..] } else { &[] };
+    let checked = state.sign_ins.check(says, short_in, &place, session);
     checked.await.map_err(|why| anyhow!(why))?;
     let (scheme, host, port) = connects_to(request, target)?;
     let at = |authority: &str| {
@@ -1681,33 +1730,64 @@ pub(crate) async fn check_agent_target(
     Ok(())
 }
 
+/// Whose request it is, for `check_read_one_way`.
+#[derive(Clone, Copy, PartialEq)]
+enum WrittenBy {
+    Person,
+    Agent,
+    /// The agent's, of which the person sees all on its card.
+    AgentShown,
+}
+
 /// Refuses a request in which a proxy could find another request, or read
 /// another host than the one that was checked. Such a proxy goes there, Sniper's
 /// own API included, and takes no word of Scope or of a card with it. As a
 /// person's own test it goes out; it does not from an agent or a session that
 /// blocks outside Scope, where the proxy of the session reads it, nor from an
-/// agent to this machine, where the server it names may be a proxy.
+/// agent to this machine, where the server it names may be a proxy. There the
+/// person can let a second request in its body through, who sees it on the card.
 async fn check_read_one_way(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-    by_agent: bool,
+    by: WrittenBy,
     looks_up: bool,
 ) -> Result<()> {
     let Err(why) = as_written::is_read_one_way(request) else {
         return Ok(());
     };
-    let limited = if chain_reads_request(proxy, request, target)? {
-        by_agent || proxy.blocks_outside.is_some()
-    } else if by_agent {
-        leads_to_this_machine(proxy, request, target, looks_up).await?
+    let blocks = proxy.blocks_outside.is_some();
+    let instead = if chain_asked_for(proxy, request, target)?.is_some() {
+        if by == WrittenBy::Person && !blocks {
+            return Ok(());
+        }
+        "The upstream proxy of this session reads it. As it is, it goes over https, which that \
+         proxy does not read, or with the proxy turned off."
+    } else if by == WrittenBy::Person
+        || by == WrittenBy::AgentShown && !blocks && as_written::can_hold_another(request)
+        || !leads_to_this_machine(proxy, request, target, looks_up).await?
+    {
+        return Ok(());
+    } else if by == WrittenBy::Agent && !blocks && as_written::can_hold_another(request) {
+        "The server on this machine may be a proxy. As it is, it goes from a Replay tab, where the \
+         person is shown all of it."
     } else {
-        false
+        "The server on this machine may be a proxy. As it is, only the person sends it, from Replay."
     };
-    if limited {
-        bail!("A proxy could read another request in this one, so it is not sent as it is: {why}.");
+    bail!(
+        "A proxy could read another request in this one, so it is not sent as it is: {why}. \
+         {instead}"
+    )
+}
+
+/// Whether the body of what the agent sends can hold another request, once
+/// Sniper has said the length that is left to it.
+pub(crate) async fn can_hold_another(state: &AppState, request: &EditableRequest) -> bool {
+    let mut request = request.clone();
+    if state.ui_settings.snapshot().await.auto_content_length {
+        as_written::say_length_of_body(&mut request);
     }
-    Ok(())
+    as_written::can_hold_another(&request)
 }
 
 /// Whether what goes to `request` or `target` goes to this machine, where the
@@ -1719,6 +1799,7 @@ pub(crate) async fn leads_to_this_machine(
     looks_up: bool,
 ) -> Result<bool> {
     let (_, host, port) = connects_to(request, target)?;
+    let (host, port) = proxy.elsewhere(&host, port).unwrap_or((host, port));
     let host = build_authority_without_port(&host);
     let anywhere_here = SocketAddr::from(([0, 0, 0, 0], port));
     Ok(host_belongs_to_this_machine(&host, anywhere_here.ip())
@@ -1726,12 +1807,14 @@ pub(crate) async fn leads_to_this_machine(
 }
 
 /// Whether the agent may ask to send this: what is refused at the send brings
-/// up no card. No name is looked up before the person has answered.
+/// up no card. No name is looked up before the person has answered. `is_shown`
+/// is whether the card shows all of it.
 pub(crate) async fn check_agent_ask(
     state: &AppState,
     session: &SessionContext,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
+    is_shown: bool,
 ) -> Result<()> {
     check_agent_target(state, session, false, (request, target), request).await?;
     let mut request = build_replay_exchange_request(request, target)?;
@@ -1739,27 +1822,52 @@ pub(crate) async fn check_agent_ask(
         as_written::say_length_of_body(&mut request);
     }
     let proxy = session.runtime.upstream_proxy().await;
-    check_read_one_way(&proxy, &request, target, true, false).await
+    let by = match is_shown {
+        true => WrittenBy::AgentShown,
+        false => WrittenBy::Agent,
+    };
+    check_read_one_way(&proxy, &request, target, by, false).await
 }
 
 /// Whether an edited held request may go out as it is written, with the length
-/// of its body said where that is left to Sniper.
+/// of its body said where that is left to Sniper, and the note of that.
 pub(crate) async fn check_edit(
     state: &AppState,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &mut EditableRequest,
     by_agent: bool,
-) -> Result<()> {
-    if state.ui_settings.snapshot().await.auto_content_length {
-        as_written::say_length_of_body(request);
+) -> Result<Option<String>> {
+    let says_length = state.ui_settings.snapshot().await.auto_content_length;
+    let note = says_length.then(|| as_written::say_length_of_body(request));
+    let by = match by_agent {
+        true => WrittenBy::Agent,
+        false => WrittenBy::Person,
+    };
+    check_read_one_way(proxy, request, None, by, true).await?;
+    Ok(note.flatten())
+}
+
+/// Whether a rule wrote what the relay has a way of its own with: a second
+/// `Host`, of which it sends one, or a `Connection`, which it takes out with what
+/// that names. Such a request goes out as one that was edited.
+fn rule_wrote_for_the_relay(client: &EditableRequest, changed: &EditableRequest) -> bool {
+    fn named<'a>(
+        request: &'a EditableRequest,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a String> + 'a {
+        let headers = request.headers.iter();
+        let named = headers.filter(move |header| header.name.eq_ignore_ascii_case(name));
+        named.map(|header| &header.value)
     }
-    check_read_one_way(proxy, request, None, by_agent, true).await
+    named(changed, "host").count() > 1
+        || !named(changed, "connection").eq(named(client, "connection"))
 }
 
 /// The bytes of an edited held request, as from Replay. `None` where the relay
 /// still writes it: HTTP/2 without TLS has bytes of its own, and a connection
 /// that is signed in, as NTLM does, is the one that the client's other requests
-/// use. `agent_asked` is where the agent's edit went before the rules.
+/// use. `agent_asked` is where the agent's edit went before the rules, and
+/// `typed` has its headers then, with the places of those without a space.
 async fn edit_as_written(
     state: &AppState,
     session: &SessionContext,
@@ -1767,12 +1875,13 @@ async fn edit_as_written(
     request: &mut EditableRequest,
     client_version: Version,
     agent_asked: Option<Vec<String>>,
+    (typed, unspaced): (&[HeaderRecord], &[usize]),
     notes: &mut Vec<String>,
 ) -> Result<Option<AsWritten>> {
     let by_agent = agent_asked.is_some();
     if let Some(asked) = agent_asked {
         if destination(request) != asked {
-            bail!(MOVED_BY_A_RULE);
+            bail!(NAMED_BY_A_RULE);
         }
         // What it says was checked while it was held. A sign-in that the client
         // itself sends there is in no row before this request has one.
@@ -1786,7 +1895,7 @@ async fn edit_as_written(
     }
     // A rule can write a line break, which would start a header or a request.
     crate::api::validate_runnable_editable_request(request).map_err(anyhow::Error::msg)?;
-    check_edit(state, proxy, request, by_agent).await?;
+    notes.extend(check_edit(state, proxy, request, by_agent).await?);
     if needs_its_own_connection(session.id(), request)
         || RelayedOver::for_client(client_version, request, proxy) == RelayedOver::Http2
     {
@@ -1795,12 +1904,15 @@ async fn edit_as_written(
         return Ok(None);
     }
     notes.extend(as_written::wrong_length_note(request));
-    notes.extend(as_written::no_host_note(request));
-    let chain = chain_reads_request(proxy, request, None)?;
+    notes.extend(as_written::no_host_note(&request.headers));
+    let unspaced = places_in(&request.headers, typed, unspaced);
+    notes.extend(as_written::unspaced_note(&request.headers, &unspaced));
+    let chain = chain_asked_for(proxy, request, None)?;
     Ok(Some(AsWritten::new(
         request,
         Version::HTTP_11,
-        chain.then_some(proxy),
+        chain.as_deref().map(|server| (proxy, server)),
+        &unspaced,
     )))
 }
 
@@ -1982,6 +2094,8 @@ fn build_legacy_tls_client(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     timeouts: Option<RequestTimeouts>,
     as_written: Option<&AsWritten>,
+    connects_to: Option<&Uri>,
+    dialed: Option<&Uri>,
 ) -> Option<ProxyClient> {
     // A TLS compatibility retry must use the configured chain as well, and the
     // limits of the attempt it repeats: browser traffic has none, a Replay has
@@ -1998,6 +2112,12 @@ fn build_legacy_tls_client(
         .use_native_tls();
     if let Some(as_written) = as_written {
         builder = as_written.on(builder);
+    }
+    if let Some(server) = connects_to {
+        builder = builder.connects_to(server.clone());
+    }
+    if let Some(server) = dialed.and_then(Uri::authority) {
+        builder = crate::upstream_proxy::dial_only(builder, server.as_str()).ok()?;
     }
     match timeouts {
         Some(timeouts) => timeouts.apply(builder),
@@ -2071,9 +2191,9 @@ fn error_chain(error: &reqwest::Error) -> String {
 
 /// What the alert means with which a server ended TLS for want of a client
 /// certificate: its own name is all that the error has.
-fn client_certificate_hint(error: &reqwest::Error) -> &'static str {
+fn client_certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
     use rustls::AlertDescription::{BadCertificate, CertificateRequired, HandshakeFailure};
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut source = Some(error);
     while let Some(cause) = source {
         match cause.downcast_ref::<rustls::Error>() {
             Some(rustls::Error::AlertReceived(CertificateRequired | BadCertificate)) => {
@@ -2124,6 +2244,45 @@ pub(crate) fn target_for_the_log(target: &str) -> String {
     kept
 }
 
+/// The note of a row whose connection went to another server than it says:
+/// Connect elsewhere has one for its host.
+pub(crate) fn connected_note(server: &Uri) -> Option<String> {
+    let port = target_port(server)?;
+    let scheme = match server.scheme_str()? {
+        "wss" => "https",
+        "ws" => "http",
+        scheme => scheme,
+    };
+    let server = server_authority(scheme, server.host()?, port);
+    Some(format!("Connected to {server}"))
+}
+
+/// The same for what `client` sent to `uri`, in the row of `host`. It knows the
+/// server itself, whatever the settings say by now.
+fn led_note(
+    client: &ProxyClient,
+    uri: &Uri,
+    host: &str,
+    sent: &std::result::Result<reqwest::Response, reqwest::Error>,
+) -> Option<String> {
+    if sent.as_ref().is_err_and(reqwest::Error::is_connect) {
+        return None;
+    }
+    let server = client.dials(uri)?;
+    let (host, port) = host_and_port(host, uri.scheme_str()?).ok()?;
+    let is_its_own = server.host()?.trim_matches(['[', ']']) == host;
+    (!is_its_own || server.port_u16() != Some(port))
+        .then(|| connected_note(&server))
+        .flatten()
+}
+
+/// The same for a tunnel or a WebSocket to `host`, which has no client.
+async fn led_tunnel_note(session: &SessionContext, scheme: &str, host: &str) -> Option<String> {
+    let uri = Uri::builder().scheme(scheme).authority(host);
+    let uri = uri.path_and_query("/").build().ok()?;
+    connected_note(&session.runtime.led_elsewhere(&uri).await?)
+}
+
 /// Logs that a request got no answer, and gives the text for its row and for
 /// whoever sent it. The log leaves out what the query holds.
 async fn log_unanswered(
@@ -2150,14 +2309,24 @@ async fn log_unanswered(
         "" if error.is_connect() => first_hint,
         hint => hint,
     };
-    // Without its name, a chain that is down reads as a site that refuses.
+    // Without its name, a chain that is down reads as a site that refuses, and
+    // so does a server that the site is led to.
     let chain = session.runtime.upstream_proxy().await;
-    let through = match chain.url.rsplit("://").next() {
-        Some(address) if error.is_connect() && chain.enabled && !chain.bypasses(dialed) => {
-            format!("through the upstream proxy {address}: ")
+    let scheme = sent_to.scheme_str().unwrap_or("http");
+    let mut through = String::new();
+    if let Some((host, port)) = host_and_port(dialed, scheme)
+        .ok()
+        .filter(|_| error.is_connect())
+    {
+        if chain.is_way_to(&host, port) {
+            let address = chain.url.rsplit("://").next().unwrap_or_default();
+            through = format!("through the upstream proxy {address}: ");
         }
-        _ => String::new(),
-    };
+        if let Some((server, port)) = chain.elsewhere(&host, port) {
+            let server = server_authority(scheme, &server, port);
+            through.push_str(&format!("at {server}: "));
+        }
+    }
     let message = format!(
         "Upstream request failed: {through}{}{hint}",
         describe_upstream_error(error, &url)
@@ -2192,7 +2361,7 @@ fn parse_replay_http_version(value: Option<&str>) -> Result<Option<Version>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_replay_client(
+fn build_replay_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
@@ -2229,74 +2398,22 @@ async fn build_replay_client(
         }
     }
 
-    if let Some(target) = target {
-        let request_scheme = request.scheme.trim();
-        let target_scheme = target.scheme.trim();
-        let effective_scheme = if target_scheme.is_empty() {
-            request_scheme
-        } else {
-            target_scheme
-        };
-        let request_authority = parse_request_authority(&request.host, request_scheme)?;
-        let target_host = target.host.trim();
-        let target_authority = if target_host.is_empty() {
-            None
-        } else {
-            Some(parse_replay_target_authority(
-                target_host,
-                effective_scheme,
-            )?)
-        };
-        let changes_target = target_authority.is_some()
-            || !target.port.trim().is_empty()
-            || !target_scheme.is_empty();
-        if changes_target {
-            let target_port = replay_target_port(
-                target.port.trim(),
-                effective_scheme,
-                target_authority
-                    .as_ref()
-                    .and_then(|authority| authority.port)
-                    .or(request_authority.port),
-            )?;
-            let request_port = request_authority
-                .port
-                .unwrap_or(default_port_for_scheme(request_scheme)?);
-            let dial_host = target_authority
-                .as_ref()
-                .map(|authority| authority.host.as_str())
-                .unwrap_or(request_authority.host.as_str());
-            if effective_scheme.eq_ignore_ascii_case(request_scheme)
-                && dial_host.eq_ignore_ascii_case(&request_authority.host)
-                && target_port == request_port
-            {
-                return builder
-                    .build()
-                    .context("failed to build replay HTTP client");
-            }
-            if proxy.enabled {
-                // The chain resolves names itself, so it cannot honour an override.
-                // A destination on the bypass list is dialled directly, where the
-                // override works as it does without a chain. The list is checked
-                // against the dialled host here: the client only sees the request's.
-                if !proxy.bypasses(dial_host) {
-                    bail!("Replay destination overrides cannot be combined with an upstream proxy; edit the request destination instead");
-                }
-                builder = builder.no_proxy();
-            }
-            if request_authority.host.parse::<IpAddr>().is_ok() {
-                // An address is not looked up, so no lookup can lead it to the
-                // target. The URL names the target, and `Host` has the address
-                // (`build_replay_outbound_uri_authority`). HTTP/2 has one name
-                // for both, so it cannot say this.
-                if http_version == Some(Version::HTTP_2) {
-                    bail!("Over HTTP/2 a request whose host is an IP address goes to that address only. Send it over HTTP/1.1 to reach another target.");
-                }
-                builder = builder.http1_only();
-            } else if target_authority.is_some() || !target.port.trim().is_empty() {
-                let resolved_addrs = resolve_target_host(dial_host, target_port).await?;
-                builder = builder.resolve_to_addrs(&request_authority.host, &resolved_addrs);
-            }
+    let server = build_replay_outbound_uri_authority(request, target)?;
+    if let Some(address) = address_under_host_name(request, target)? {
+        let address = (address.ip().to_string(), address.port());
+        let led = proxy.elsewhere(&address.0, address.1);
+        let (server, port) = led.unwrap_or(address);
+        let server = crate::upstream_proxy::authority_of(&server, port);
+        builder = crate::upstream_proxy::dial_only(builder, &server)?;
+    }
+    // HTTP/2 says `Host` where a URL says the server. An HTTP proxy that reads
+    // the request would go by it.
+    let is_http1 = http_version.is_some_and(|version| version < Version::HTTP_2);
+    if !is_http1 && chain_asked_for(proxy, request, target)?.is_none() {
+        let url = url_of_its_server(request, server.as_deref())?;
+        let host = HeaderValue::from_str(host_as_written(request));
+        if host.is_ok_and(|host| !host_is_authority_of(&host, &url)) {
+            builder = builder.connects_to(url);
         }
     }
 
@@ -2379,6 +2496,39 @@ fn replay_dial_target(
     Ok(Some((dial_host, target_port)))
 }
 
+/// The address that a request over TLS connects to under the name in its `Host`,
+/// which is then the name in its URL too: so one asks the server behind a CDN for
+/// a site. A target of any other kind is named itself.
+fn address_under_host_name(
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<Option<SocketAddr>> {
+    let dialed = replay_dial_target(request, target)?;
+    let Some((host, port)) = dialed.filter(|_| request.scheme.eq_ignore_ascii_case("https")) else {
+        return Ok(None);
+    };
+    let named = parse_request_authority(&request.host, &request.scheme)?.host;
+    let address = host
+        .parse()
+        .ok()
+        .filter(|_: &IpAddr| named.parse::<IpAddr>().is_err());
+    Ok(address.map(|ip| SocketAddr::new(ip, port)))
+}
+
+/// The same name for a WebSocket of Replay, which makes its connection itself and
+/// so gets there through an upstream proxy too. `None` if TLS has no such name.
+pub(crate) fn websocket_name_at_address(url: &Uri, handshake: &[HeaderRecord]) -> Option<String> {
+    let address = url.host()?.trim_matches(['[', ']']);
+    address.parse::<IpAddr>().ok()?;
+    let host = as_written::named(handshake, "host")?.value.trim();
+    let named = parse_request_authority(host, "https").ok()?.host;
+    let name = rustls::pki_types::ServerName::try_from(&*named);
+    matches!(name, Ok(rustls::pki_types::ServerName::DnsName(_))).then_some(named)
+}
+
+/// The server in the URL of a request with a target of its own. The name in TLS,
+/// the certificate that is checked and what a chain is asked for are those of
+/// the URL, and `Host` is what the request says.
 fn build_replay_outbound_uri_authority(
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
@@ -2393,11 +2543,23 @@ fn build_replay_outbound_uri_authority(
     if dial_host.eq_ignore_ascii_case(&request_authority.host) && target_port == request_port {
         return Ok(None);
     }
-    if request_authority.host.parse::<IpAddr>().is_ok() {
-        let target = build_authority_without_port(&dial_host);
-        return Ok(Some(format!("{target}:{target_port}")));
+    if address_under_host_name(request, target)?.is_some() {
+        return Ok(Some(build_authority_without_port(&request_authority.host)));
     }
-    Ok(Some(build_authority_without_port(&request_authority.host)))
+    Ok(Some(server_authority(
+        &request.scheme,
+        &dial_host,
+        target_port,
+    )))
+}
+
+/// The host of an authority and its port, the scheme's own where it says none.
+fn host_and_port(authority: &str, scheme: &str) -> Result<(String, u16)> {
+    let parsed = parse_request_authority(authority, scheme)?;
+    let port = parsed
+        .port
+        .map_or_else(|| default_port_for_scheme(scheme), Ok)?;
+    Ok((parsed.host, port))
 }
 
 fn parse_request_authority(authority: &str, scheme: &str) -> Result<ParsedAuthority> {
@@ -2471,29 +2633,6 @@ fn build_authority_without_port(host: &str) -> String {
     }
 }
 
-async fn resolve_target_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        REPLAY_CONNECT_TIMEOUT,
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .with_context(|| format!("timed out resolving replay target host {host}:{port}"))?
-    .with_context(|| format!("failed to resolve replay target host {host}:{port}"))?
-    .collect();
-
-    if addrs.is_empty() {
-        Err(anyhow!(
-            "replay target host {host}:{port} resolved to no addresses"
-        ))
-    } else {
-        Ok(addrs)
-    }
-}
-
 struct ParsedAuthority {
     host: String,
     port: Option<u16>,
@@ -2514,6 +2653,7 @@ async fn handle_request(
         }
         None => state.session_with_proxy_owner().await,
     };
+    if_cut(|cut| cut.session = Some(session.clone()));
     let response = if request.method() == Method::CONNECT {
         handle_connect(request, state, session, peer_addr).await
     } else {
@@ -2613,9 +2753,7 @@ async fn handle_connect(
         .path_and_query("/")
         .build();
     if let Ok(uri) = &tunnel {
-        if remote_client_reaches_guarded(&state, peer_addr.ip(), uri).await
-            || remote_client_reaches_relay(&state, &session, peer_addr.ip(), uri).await
-        {
+        if remote_client_is_refused(&state, &session, peer_addr.ip(), uri).await {
             return refuse_connect_once(
                 &state,
                 &session,
@@ -2713,17 +2851,20 @@ async fn handle_connect(
                     target = %target,
                     "passthrough tunnel upstream connect failed before CONNECT response"
                 );
+                let message =
+                    format!("Passthrough tunnel failed to connect to upstream: {error:#}");
+                let status = StatusCode::BAD_GATEWAY;
+                let (response, answer) = synthetic_error_response(status, &message, &state);
                 let record = with_record_http_versions(
                     TransactionRecord::tunnel(
                         started_at,
                         target.clone(),
-                        Some(StatusCode::BAD_GATEWAY.as_u16()),
+                        Some(status.as_u16()),
                         started.elapsed().as_millis() as u64,
                         request_capture,
-                        vec![format!(
-                            "Passthrough tunnel failed to connect to upstream: {error}"
-                        )],
-                    ),
+                        vec![message],
+                    )
+                    .with_response(answer),
                     Some(request_http_version),
                     Some(Version::HTTP_11),
                 );
@@ -2734,10 +2875,7 @@ async fn handle_connect(
                     "passthrough tunnel connect failure",
                 )
                 .await;
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "passthrough tunnel upstream connect failed",
-                );
+                return response;
             }
         };
         let state = state.clone();
@@ -2795,7 +2933,7 @@ async fn handle_connect(
                     failure_started_at,
                     failure_started,
                     failure_request_http_version,
-                    format!("{error}; {AFTER_CONNECT_OK}"),
+                    vec![format!("{error}; {AFTER_CONNECT_OK}")],
                     error.downcast_ref().cloned(),
                 )
                 .await;
@@ -2863,17 +3001,7 @@ async fn handle_forwardable_request(
     }
     let on_upgrade = is_websocket.then(|| hyper::upgrade::on(&mut request));
     let (mut parts, body) = request.into_parts();
-    // The URL may name the site alone, and the tunnel only where it goes.
-    if let Some(authority) = parts.uri.authority() {
-        parts.headers = with_host(std::mem::take(&mut parts.headers), authority.as_str());
-    }
-    // HTTP/2 names the site in the URI, as HTTP/1.1 does in `Host`. In a tunnel
-    // neither decides where the request goes.
-    if authority_override.is_some() && parts.version == Version::HTTP_2 {
-        if let Some(path) = parts.uri.path_and_query().cloned() {
-            parts.uri = path.into();
-        }
-    }
+    name_site_in_host(&mut parts, authority_override.is_some());
     if let Err(error) = validate_forwardable_host_headers(&parts.headers) {
         return record_http_rejection(
             &state,
@@ -2927,9 +3055,7 @@ async fn handle_forwardable_request(
             .await
         }
     };
-    if remote_client_reaches_guarded(&state, peer_addr.ip(), &absolute_uri).await
-        || remote_client_reaches_relay(&state, &session, peer_addr.ip(), &absolute_uri).await
-    {
+    if remote_client_is_refused(&state, &session, peer_addr.ip(), &absolute_uri).await {
         return refuse_http_once(
             &state,
             &session,
@@ -2993,6 +3119,18 @@ async fn handle_forwardable_request(
                 let live = LiveBody::new(read, body, parts.version, max_preview);
                 (Bytes::new(), Some(live))
             }
+            Err(BodyCollectionError::Ended { error, read }) => {
+                warn!(%peer_addr, ?error, "a request ended before its body did");
+                let request = editable_request_from_parts(&parts, &read, &absolute_uri);
+                return answer_a_cut_upload(
+                    state,
+                    session,
+                    parts,
+                    request,
+                    BodyCollectionError::Read(error).to_string(),
+                    (started_at, started),
+                );
+            }
             Err(error) => {
                 warn!(%peer_addr, ?error, "failed to read request body");
                 let status = error.status();
@@ -3014,8 +3152,12 @@ async fn handle_forwardable_request(
         }
     };
 
+    if_cut(|cut| cut.body = request_bytes.clone());
+
+    // Each step on the way of a request is boxed: held in one another, they need
+    // more than the 2 MB of stack that a thread has in a debug build.
     if let Some(on_upgrade) = on_upgrade {
-        return forward_websocket_request(
+        return Box::pin(forward_websocket_request(
             parts,
             request_bytes,
             absolute_uri,
@@ -3026,11 +3168,11 @@ async fn handle_forwardable_request(
             started_at,
             started,
             secure_special_host,
-        )
+        ))
         .await;
     }
 
-    forward_http_request(
+    Box::pin(forward_http_request(
         parts,
         request_bytes,
         live,
@@ -3041,8 +3183,22 @@ async fn handle_forwardable_request(
         started_at,
         started,
         secure_special_host,
-    )
+    ))
     .await
+}
+
+/// The URL may name the site alone, and the tunnel only where it goes.
+fn name_site_in_host(parts: &mut Parts, in_tunnel: bool) {
+    if let Some(authority) = parts.uri.authority() {
+        parts.headers = with_host(std::mem::take(&mut parts.headers), authority.as_str());
+    }
+    // HTTP/2 names the site in the URI, as HTTP/1.1 does in `Host`. In a tunnel
+    // neither decides where the request goes.
+    if in_tunnel && parts.version == Version::HTTP_2 {
+        if let Some(path) = parts.uri.path_and_query().cloned() {
+            parts.uri = path.into();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -3052,6 +3208,11 @@ enum BodyCollectionError {
         limit: usize,
         read: Bytes,
     },
+    /// The connection ended before the body did. With what came of it.
+    Ended {
+        error: String,
+        read: Bytes,
+    },
     Read(String),
 }
 
@@ -3059,7 +3220,7 @@ impl BodyCollectionError {
     fn status(&self) -> StatusCode {
         match self {
             Self::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Read(_) => StatusCode::BAD_REQUEST,
+            Self::Ended { .. } | Self::Read(_) => StatusCode::BAD_REQUEST,
         }
     }
 }
@@ -3070,7 +3231,9 @@ impl std::fmt::Display for BodyCollectionError {
             Self::TooLarge { limit, .. } => {
                 write!(f, "request body exceeds {} bytes", limit)
             }
-            Self::Read(error) => write!(f, "body collection failed: {error}"),
+            Self::Ended { error, .. } | Self::Read(error) => {
+                write!(f, "body collection failed: {error}")
+            }
         }
     }
 }
@@ -3078,7 +3241,16 @@ impl std::fmt::Display for BodyCollectionError {
 async fn collect_body(body: &mut Incoming) -> std::result::Result<Bytes, BodyCollectionError> {
     let mut bytes = BytesMut::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| BodyCollectionError::Read(error.to_string()))?;
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) if is_the_end_of_a_connection(&error) => {
+                return Err(BodyCollectionError::Ended {
+                    error: error.to_string(),
+                    read: bytes.freeze(),
+                })
+            }
+            Err(error) => return Err(BodyCollectionError::Read(error.to_string())),
+        };
         if let Ok(data) = frame.into_data() {
             bytes.extend_from_slice(&data);
             if bytes.len() > MAX_PROXY_REQUEST_BODY_BYTES {
@@ -3090,6 +3262,84 @@ async fn collect_body(body: &mut Incoming) -> std::result::Result<Bytes, BodyCol
         }
     }
     Ok(bytes.freeze())
+}
+
+/// Whether the connection ended under a body. The client of one that is written
+/// wrong is there, and reads why.
+fn is_the_end_of_a_connection(error: &hyper::Error) -> bool {
+    let cause = std::error::Error::source(error);
+    cause
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(|cause| {
+            use std::io::ErrorKind::*;
+            matches!(
+                cause.kind(),
+                UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+            )
+        })
+}
+
+/// How long the word that a client is gone may take to come back.
+const CUT_UPLOAD_PAUSE: Duration = Duration::from_millis(250);
+
+/// Refuses an upload that ended before its body did, and makes its row. A
+/// client that closed its connection looks like one that closed its sending
+/// half alone and reads the answer. Only the first has a socket that takes
+/// nothing more once a part of the answer has come there, so the answer goes
+/// out in two parts, and hyper drops one that it cannot send.
+fn answer_a_cut_upload(
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    client: Parts,
+    request: EditableRequest,
+    message: String,
+    since: (chrono::DateTime<Utc>, Instant),
+) -> Response<Body> {
+    // The task below makes the row.
+    if_cut(|cut| cut.note = None);
+    let (says, hears) = tokio::sync::mpsc::channel::<String>(1);
+    let (first, last) = message.split_at(message.len() - 1);
+    let parts = [first.to_string(), last.to_string()];
+    let id = session.id();
+    spawn_tracked_proxy_task(id, PROXY_WORK_CAPTURE_TASK, async move {
+        for part in parts {
+            let _ = says.send(part).await;
+            tokio::time::sleep(CUT_UPLOAD_PAUSE).await;
+        }
+        // The pauses are no part of how long it took.
+        let since = (since.0, since.1 + CUT_UPLOAD_PAUSE * 2);
+        if says.is_closed() {
+            let note = CLIENT_LEFT_IN_UPLOAD_NOTE;
+            // It makes the row as it goes.
+            KeepsUnansweredRequest::of(&state, &session, &request, since, Some(&client), note)
+                .await;
+            return;
+        }
+        drop(says);
+        let (started_at, started) = since;
+        record_http_rejection(
+            &state,
+            &session,
+            RejectedRequestIdentity::of_editable(&request),
+            &client.headers,
+            &request.body_bytes(),
+            Some(client.version),
+            started_at,
+            started,
+            StatusCode::BAD_REQUEST,
+            message,
+            "proxy request body rejected",
+        )
+        .await;
+    });
+    let parts = futures_util::stream::unfold(hears, |mut hears| async {
+        let part = hears.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(part), hears))
+    });
+    let mut answer = text_response(StatusCode::BAD_REQUEST, "");
+    answer.headers_mut().remove(CONTENT_LENGTH);
+    *answer.body_mut() = Body::from_stream(parts);
+    answer
 }
 
 /// The body of a request that is passed on as it comes, and what is kept of it:
@@ -3142,19 +3392,15 @@ impl LiveBody {
     }
 
     /// Whether this is a gRPC call that nothing here has to read first:
-    /// Intercept shows a whole request, and a rule replaces in a whole body.
+    /// Intercept shows a whole request. A rule never runs on the body of one.
     async fn fits(session: &SessionContext, parts: &Parts, absolute_uri: &Uri) -> bool {
         if parts.version != Version::HTTP_2 || !is_grpc(&parts.headers) {
             return false;
         }
         let request = editable_request_from_parts(parts, &Bytes::new(), absolute_uri);
-        let rules = (session.match_replace)
-            .applying_to(&request.host, &request.path)
-            .await;
         !holds_request(session, &request).await
             && !special_host::is_special_host(&request.host)
             && !should_buffer_for_response_intercept(session, &request).await
-            && !match_replace::reads_request_body(&rules)
     }
 }
 
@@ -3442,6 +3688,25 @@ async fn remote_client_reaches_guarded(state: &AppState, client: IpAddr, uri: &U
     remote_client_targets(client, uri, &ports)
 }
 
+/// Whether a client on another machine asks for one of the ports below, by the
+/// server that it names or by the one that Connect elsewhere leads it to.
+async fn remote_client_is_refused(
+    state: &AppState,
+    session: &SessionContext,
+    client: IpAddr,
+    uri: &Uri,
+) -> bool {
+    let led = session.runtime.led_elsewhere(uri).await;
+    for uri in [Some(uri), led.as_ref()].into_iter().flatten() {
+        if remote_client_reaches_guarded(state, client, uri).await
+            || remote_client_reaches_relay(state, session, client, uri).await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// What a client on another machine is refused as well: the port of a TCP or
 /// UDP relay listener, where the target is this machine. The proxy's
 /// connection would arrive at the relay from this machine, which a relay that
@@ -3469,7 +3734,7 @@ async fn remote_client_reaches_relay(
         let named = uri.authority().is_some_and(|authority| {
             matches!(url::Host::parse(authority.host()), Ok(url::Host::Domain(_)))
         });
-        if !named || name_resolves_to_own_listener(session, uri, relay).await {
+        if !named || resolves_to_own_listener(session, uri, relay).await {
             return true;
         }
     }
@@ -3493,10 +3758,28 @@ pub(crate) fn request_targets_own_listener(uri: &Uri, proxy_addr: SocketAddr) ->
 /// where this machine makes the connection: directly, or through a chain that
 /// runs on this machine and so connects from it. A chain elsewhere resolves the
 /// name itself and comes here, if at all, as the other machine it is.
+///
+/// The server that Connect elsewhere leads the request to is looked at as well,
+/// an address too: the caller has seen the one that `uri` names alone.
+async fn name_resolves_to_own_listener(
+    session: &SessionContext,
+    uri: &Uri,
+    proxy_addr: SocketAddr,
+) -> bool {
+    if let Some(led) = session.runtime.led_elsewhere(uri).await {
+        if request_targets_own_listener(&led, proxy_addr)
+            || resolves_to_own_listener(session, &led, proxy_addr).await
+        {
+            return true;
+        }
+    }
+    resolves_to_own_listener(session, uri, proxy_addr).await
+}
+
 // ponytail: checks the name once, so DNS that answers differently on the
 // connect (rebinding) still loops; a reqwest resolver that refuses the
 // listener's address would close that.
-async fn name_resolves_to_own_listener(
+async fn resolves_to_own_listener(
     session: &SessionContext,
     uri: &Uri,
     proxy_addr: SocketAddr,
@@ -3683,10 +3966,6 @@ fn authority_has_invalid_explicit_port(authority: &Authority) -> bool {
         return true;
     }
     false
-}
-
-fn same_target(left: &EditableRequest, right: &EditableRequest) -> bool {
-    left.scheme == right.scheme && left.host == right.host
 }
 
 fn authority_hosts_equivalent(left: &str, right: &str) -> bool {
@@ -4021,6 +4300,43 @@ fn note_left_out_over_http2(notes: &mut Vec<String>, written: &HeaderMap, handed
     }
 }
 
+/// Says on the row of a relayed request which of its lines did not go on: a
+/// `Host` after the first, and a header that its client names in `Connection`.
+/// Each browser names what is of the connection alone, and that needs no word.
+fn note_kept_from_the_server(notes: &mut Vec<String>, written: &HeaderMap, sent: &HeaderMap) {
+    let mut hosts = written.get_all(HOST).iter().skip(1).peekable();
+    // The upgrade of a WebSocket has them all.
+    if hosts.peek().is_some() && sent.get_all(HOST).iter().count() < 2 {
+        let hosts = hosts.map(|host| String::from_utf8_lossy(host.as_bytes()));
+        let hosts = hosts.collect::<Vec<_>>().join(", ");
+        notes.push(format!(
+            "Not sent: Host: {hosts}. Only the first Host went out."
+        ));
+    }
+    let of_connection = [
+        "http2-settings",
+        "keep-alive",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let named = written.get_all(CONNECTION).iter();
+    let named = named.filter_map(|value| value.to_str().ok());
+    let named = named.flat_map(|value| value.split(',')).map(str::trim);
+    let kept = named.filter(|name| {
+        written.contains_key(*name)
+            && !sent.contains_key(*name)
+            && !of_connection.iter().any(|it| name.eq_ignore_ascii_case(it))
+    });
+    let kept = kept.collect::<Vec<_>>().join(", ");
+    if !kept.is_empty() {
+        notes.push(format!(
+            "Not sent: {kept}. The Connection header names it, so it was for the proxy alone."
+        ));
+    }
+}
+
 fn text_response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     text_response_for_method(status, message, "GET")
 }
@@ -4224,6 +4540,25 @@ fn check_scope(
         .into_iter()
         .chain(named)
         .try_for_each(|name| proxy.check_asked_name(name))
+}
+
+/// Whether Sniper itself refuses a request that nothing was done to yet.
+async fn is_refused(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    request: &EditableRequest,
+    uri: &Uri,
+    asked: Option<&AskedName>,
+) -> bool {
+    if let Some(client) = current_client_address() {
+        if remote_client_is_refused(state, session, client, uri).await {
+            return true;
+        }
+    }
+    let proxy = session.runtime.upstream_proxy().await;
+    let asked = asked.map(|AskedName(name)| &**name);
+    own_proxy_listener_for(state, session, uri).await.is_some()
+        || check_scope(&proxy, &request.host, asked, request).is_err()
 }
 
 /// Refuses a request whose target is outside a Scope that blocks. Asked after
@@ -4488,7 +4823,7 @@ async fn record_connect_post_ok_tunnel_failure(
         started_at,
         started,
         request_http_version,
-        format!("{note}; {AFTER_CONNECT_OK}"),
+        vec![format!("{note}; {AFTER_CONNECT_OK}")],
         None,
     )
     .await;
@@ -4507,7 +4842,7 @@ async fn record_connect_tunnel(
     started_at: chrono::DateTime<Utc>,
     started: Instant,
     request_http_version: Version,
-    note: String,
+    notes: Vec<String>,
     unread: Option<UnreadTls>,
 ) -> Uuid {
     let mut record = with_record_http_versions(
@@ -4517,7 +4852,7 @@ async fn record_connect_tunnel(
             Some(StatusCode::OK.as_u16()),
             started.elapsed().as_millis() as u64,
             request_capture,
-            vec![note],
+            notes,
         ),
         Some(request_http_version),
         Some(Version::HTTP_11),
@@ -4575,6 +4910,12 @@ fn is_http_token_byte(byte: u8) -> bool {
         )
 }
 
+/// Whether a request line can have this byte beside its spaces. Clients send
+/// UTF-8 in a URL as it is.
+fn is_request_line_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic() || !byte.is_ascii()
+}
+
 fn looks_like_http_request_line(line: &[u8]) -> bool {
     if line == b"PRI * HTTP/2.0" {
         return true;
@@ -4588,8 +4929,32 @@ fn looks_like_http_request_line(line: &[u8]) -> bool {
     !method.is_empty()
         && method.iter().all(|byte| is_http_token_byte(*byte))
         && !target.is_empty()
-        && target.iter().all(|byte| byte.is_ascii_graphic())
+        && target.iter().all(|byte| is_request_line_byte(*byte))
+        && std::str::from_utf8(target).is_ok()
         && matches!(version, b"HTTP/1.1" | b"HTTP/1.0")
+}
+
+/// Whether this is UTF-8, or would be with the rest of its last character.
+fn is_utf8_so_far(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).map_or_else(|error| error.error_len().is_none(), |_| true)
+}
+
+/// Whether a text without a line break is the beginning of a request line with
+/// a long target, such as a sign-in link. It may be cut anywhere behind that.
+fn begins_a_long_request_line(head: &[u8]) -> bool {
+    let mut parts = head.splitn(3, |byte| *byte == b' ');
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let version = parts.next().unwrap_or_default();
+    method.iter().all(|byte| is_http_token_byte(*byte))
+        && [&b"/"[..], b"http://", b"https://"]
+            .iter()
+            .any(|start| target.starts_with(start))
+        && target.iter().all(|byte| is_request_line_byte(*byte))
+        && [b"HTTP/1.1\r", b"HTTP/1.0\r"]
+            .iter()
+            .any(|line_end| line_end.starts_with(version))
 }
 
 /// Tells what a tunnel's first bytes are, or `None` while too few have come.
@@ -4611,14 +4976,17 @@ fn tunnel_start(head: &[u8], complete: bool) -> Option<TunnelStart> {
                     })
                 }
                 // A request line is printable, so any other byte settles it.
-                None if !complete
-                    && head
-                        .iter()
-                        .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\r')) =>
+                None if !head
+                    .iter()
+                    .all(|byte| is_request_line_byte(*byte) || matches!(byte, b' ' | b'\r'))
+                    || !is_utf8_so_far(head) =>
                 {
-                    None
+                    Some(TunnelStart::Other)
                 }
-                None => Some(TunnelStart::Other),
+                None if head.len() >= TUNNEL_HEAD_BYTES && begins_a_long_request_line(head) => {
+                    Some(TunnelStart::Http)
+                }
+                None => complete.then_some(TunnelStart::Other),
             }
         }
         _ => Some(TunnelStart::Other),
@@ -4637,11 +5005,9 @@ async fn dial_tunnel_target(
         log_blocked_tunnel(session, &refusal).await;
         return Err(refusal.into());
     }
-    let via_proxy = proxy.enabled && !proxy.bypasses(host);
-    let stream = proxy
-        .connect(host, authority.port_u16().unwrap_or(443))
-        .await?;
-    Ok((stream, via_proxy))
+    let port = authority.port_u16().unwrap_or(443);
+    let stream = proxy.connect(host, port).await?;
+    Ok((stream, proxy.is_way_to(host, port)))
 }
 
 /// Returns true once the server sends at least one byte, or false if the
@@ -4775,28 +5141,27 @@ async fn sniff_tunnel(
     Box<dyn Io>,
     TunnelStart,
     Option<(tokio::net::TcpStream, bool)>,
-    bool,
+    Option<tokio::time::Instant>,
 ) {
     // Only the proxy's own socket can be peeked; anything else is TLS, as before.
     let parts = match upgraded.downcast::<TokioIo<tokio::net::TcpStream>>() {
         Ok(parts) => parts,
         Err(upgraded) => {
             let client = Box::new(TokioIo::new(upgraded));
-            return (client, TunnelStart::Tls, None, false);
+            return (client, TunnelStart::Tls, None, None);
         }
     };
     let socket = parts.io.into_inner();
     // Bytes the client sent along with the CONNECT come first.
     let buffered = parts.read_buf;
     let mut upstream = None;
-    let mut unreachable = false;
+    let mut unreachable = None;
     if buffered.is_empty()
         && tokio::time::timeout(TUNNEL_QUIET, socket.readable())
             .await
             .is_err()
     {
         upstream = dial_tunnel_target(session, authority).await.ok();
-        unreachable = upstream.is_none();
         if let Some((server, _)) = &upstream {
             let client_speaks = async {
                 let _ = socket.readable().await;
@@ -4804,8 +5169,14 @@ async fn sniff_tunnel(
             let server_first =
                 target_speaks_first(client_speaks, speaks(server), TUNNEL_SILENT_TIMEOUT).await;
             if server_first {
-                return (Box::new(socket), TunnelStart::Other, upstream, false);
+                return (Box::new(socket), TunnelStart::Other, upstream, None);
             }
+        } else {
+            // What the client says is still told apart: one that waited for a
+            // greeting, and then speaks no TLS, got an alert of TLS.
+            let deadline = tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT;
+            let _ = tokio::time::timeout_at(deadline, socket.readable()).await;
+            unreachable = Some(deadline);
         }
     }
     let mut head = vec![0; TUNNEL_HEAD_BYTES];
@@ -4891,13 +5262,14 @@ async fn serve_connect_tunnel(
     };
     match start {
         TunnelStart::Tls => {
-            let deadline = tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT;
+            let deadline =
+                unreachable.unwrap_or_else(|| tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT);
             let mut heard = Vec::new();
             let hello = read_client_hello(&mut client, &mut heard);
             let hello = match tokio::time::timeout_at(deadline, hello).await {
                 Ok(Ok(hello)) => hello,
                 // It waited for a server that is not there to speak first.
-                _ if heard.is_empty() && unreachable => {
+                _ if heard.is_empty() && unreachable.is_some() => {
                     bail!("CONNECT tunnel could not reach the target, and its client sent nothing")
                 }
                 Ok(Err(error)) => {
@@ -4980,8 +5352,10 @@ async fn serve_connect_tunnel(
                 started_at,
                 started,
                 request_http_version,
-                "Plain HTTP through the tunnel; its requests are recorded as they pass."
-                    .to_string(),
+                vec![
+                    "Plain HTTP through the tunnel; its requests are recorded as they pass."
+                        .to_string(),
+                ],
                 None,
             )
             .await;
@@ -4997,6 +5371,9 @@ async fn serve_connect_tunnel(
                         anyhow!("CONNECT tunnel could not reach the target: {error}")
                     })?,
             };
+            let neither = "Neither TLS nor HTTP: relayed and recorded in TCP history.";
+            let mut notes = vec![neither.to_string()];
+            notes.extend(led_tunnel_note(&session, "https", &target).await);
             record_connect_tunnel(
                 &state,
                 &session,
@@ -5005,7 +5382,7 @@ async fn serve_connect_tunnel(
                 started_at,
                 started,
                 request_http_version,
-                "Neither TLS nor HTTP: relayed and recorded in TCP history.".to_string(),
+                notes,
                 None,
             )
             .await;
@@ -5288,6 +5665,8 @@ async fn relay_passthrough_tunnel(
     request_http_version: Version,
     peer_addr: SocketAddr,
 ) -> Result<()> {
+    let led = led_tunnel_note(&session, "https", &target).await;
+    let with_led = |note| [Some(note), led.clone()].into_iter().flatten().collect();
     let record = with_record_http_versions(
         TransactionRecord::tunnel(
             started_at,
@@ -5295,7 +5674,7 @@ async fn relay_passthrough_tunnel(
             Some(StatusCode::OK.as_u16()),
             0,
             request_capture,
-            vec!["SSL passthrough tunnel established.".to_string()],
+            with_led("SSL passthrough tunnel established.".to_string()),
         ),
         Some(request_http_version),
         Some(Version::HTTP_11),
@@ -5331,18 +5710,16 @@ async fn relay_passthrough_tunnel(
     )
     .await;
 
-    let notes = match &result {
+    let notes: Vec<String> = with_led(match &result {
         Ok((client_to_server, server_to_client)) => {
-            vec![format!(
+            format!(
                 "SSL passthrough: {client_to_server} bytes sent, {server_to_client} bytes received"
-            )]
+            )
         }
         Err(error) => {
-            vec![format!(
-                "SSL passthrough tunnel error after CONNECT 200 was sent: {error}"
-            )]
+            format!("SSL passthrough tunnel error after CONNECT 200 was sent: {error}")
         }
-    };
+    });
 
     let _ = update_transaction_record_quiet(
         &state,
@@ -5466,6 +5843,8 @@ async fn serve_https_mitm(
             }
         };
         let target = authority.as_str().to_string();
+        let mut notes = vec![crate::model::DECRYPTED_TCP_NOTE.to_string()];
+        notes.extend(led_tunnel_note(&session, "https", &target).await);
         record_connect_tunnel(
             &state,
             &session,
@@ -5474,7 +5853,7 @@ async fn serve_https_mitm(
             started_at,
             started,
             request_http_version,
-            crate::model::DECRYPTED_TCP_NOTE.to_string(),
+            notes,
             None,
         )
         .await;
@@ -5489,10 +5868,10 @@ async fn serve_https_mitm(
         started_at,
         started,
         request_http_version,
-        format!(
+        vec![format!(
             "HTTPS MITM terminated locally and is forwarding upstream traffic for {}.",
             authority.host()
-        ),
+        )],
         None,
     )
     .await;
@@ -5576,14 +5955,21 @@ where
         if let Some(asked) = asked {
             request.extensions_mut().insert(asked);
         }
-        let answer = handle_tunnel_request(
+        let read = ReadRequest::new(
+            &request,
+            &state,
+            Some(&session),
+            scheme,
+            Some(connect_authority.clone()),
+        );
+        let answer = read.until_answered(handle_tunnel_request(
             request,
             state.clone(),
             session.clone(),
             peer_addr,
             connect_authority.clone(),
             scheme,
-        );
+        ));
         // hyper runs each HTTP/2 stream in a task of its own.
         let client = client.clone();
         async move {
@@ -5777,6 +6163,7 @@ async fn forward_http_request(
             request: editable_request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         }),
         None => {
             maybe_intercept_request(
@@ -5791,15 +6178,16 @@ async fn forward_http_request(
             .await
         }
     };
-    let (intercepted_request, intercept_edited, by_agent) = match resolution {
+    let (intercepted_request, intercept_edited, by_agent, unspaced) = match resolution {
         Err(_) => return cancelled_intercept_response(parts.method.as_str()),
         Ok(InterceptResolution::Forward {
             request,
             edited,
             by_agent,
-        }) => (request, edited, by_agent),
+            unspaced,
+        }) => (request, edited, by_agent, unspaced),
         Ok(InterceptResolution::Drop) => {
-            let dropped = build_dropped_transaction(
+            let mut dropped = build_dropped_transaction(
                 state.as_ref(),
                 client_request,
                 started_at,
@@ -5807,16 +6195,16 @@ async fn forward_http_request(
                 "Request dropped in intercept.",
                 Some(request_http_version),
             );
+            name_headers_as_the_client(&mut dropped.record.request.headers, &parts).await;
             insert_and_persist_quiet(&state, &session, dropped.record, "dropped request").await;
             return dropped.response;
         }
     };
     let agent_asked = by_agent.then(|| destination(&intercepted_request));
-    let mut intercept_original = intercept_edited
+    let typed = intercept_edited.then(|| intercepted_request.headers.clone());
+    let typed = typed.unwrap_or_default();
+    let intercept_original = intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
-    if let Some(original) = &mut intercept_original {
-        name_headers_as_the_client(&mut original.message.headers, &parts).await;
-    }
     let (mut forwarded_request, mut notes, match_replace_original, request_color) = match &live {
         // A rule replaces in a whole one.
         Some(live) if live.over_limit => {
@@ -5830,6 +6218,7 @@ async fn forward_http_request(
             apply_request_match_replace(
                 session.as_ref(),
                 intercepted_request,
+                (!intercept_edited).then_some(&parts),
                 state.config.body_preview_bytes,
             )
             .await
@@ -5837,7 +6226,10 @@ async fn forward_http_request(
     };
     // What the client actually sent wins: match/replace only ever saw the edited
     // request, so its capture is not the true original once intercept changed it.
-    let original_request_capture = intercept_original.or(match_replace_original);
+    let mut original_request_capture = intercept_original.or(match_replace_original);
+    if let Some(original) = &mut original_request_capture {
+        name_headers_as_the_client(&mut original.message.headers, &parts).await;
+    }
     // When neither Intercept nor Request Match & Replace mutated the request,
     // forward the original raw `HeaderMap` bytes so non-UTF-8 `obs-text` header
     // values pass through intact instead of undergoing lossy UTF-8 round-tripping.
@@ -5871,8 +6263,6 @@ async fn forward_http_request(
             return refusal;
         }
     }
-    // Intercept or a rule may have sent the request elsewhere.
-    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
@@ -5890,14 +6280,26 @@ async fn forward_http_request(
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
     let mut as_written = None;
-    if intercept_edited && !special_host::is_special_host(&forwarded_request.host) {
+    // An HTTP/2 client's server may speak nothing else, and a connection that is
+    // signed in is not left: there the row says what stayed here.
+    let by_a_rule = !intercept_edited
+        && original_request_capture.is_some()
+        && request_http_version != Version::HTTP_2
+        && rule_wrote_for_the_relay(&client_request, &forwarded_request)
+        && !needs_its_own_connection(session.id(), &forwarded_request);
+    if by_a_rule {
+        take_out_h2c_offer(&mut forwarded_request.headers);
+    }
+    if (intercept_edited || by_a_rule) && !special_host::is_special_host(&forwarded_request.host) {
         let written = edit_as_written(
             &state,
             &session,
             &upstream_proxy,
             &mut forwarded_request,
             request_http_version,
-            agent_asked,
+            // It chose nothing in a request that it let go as it came.
+            agent_asked.filter(|_| intercept_edited),
+            (&typed, &unspaced),
             &mut notes,
         );
         as_written = match written.await {
@@ -5921,6 +6323,12 @@ async fn forward_http_request(
             }
         };
     }
+    // An edit or a rule gave the names, where one changed the request.
+    let mut came_with = parts.extensions;
+    if raw_request_headers.is_none() && request_http_version != Version::HTTP_2 {
+        let named = Box::pin(extensions_that_name(&forwarded_request.headers)).await;
+        came_with.extend(named.unwrap_or_default());
+    }
     let route = forward_route(
         session.id(),
         upstream_insecure,
@@ -5929,6 +6337,7 @@ async fn forward_http_request(
         asked.as_ref(),
         request_http_version,
         as_written.as_ref(),
+        host_as_written(&client_request) != host_as_written(&forwarded_request),
     );
     let ForwardRoute {
         client,
@@ -5950,7 +6359,7 @@ async fn forward_http_request(
         .applying_to(&forwarded_request.host, &forwarded_request.path)
         .await;
     if !special_host::is_special_host(&forwarded_request.host) {
-        return execute_streaming_http_exchange(
+        return Box::pin(execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
             &client,
@@ -5967,10 +6376,10 @@ async fn forward_http_request(
             request_color,
             response_rules,
             raw_request_headers,
-            Some(parts.extensions),
+            Some(came_with),
             live,
             as_written,
-        )
+        ))
         .await;
     }
 
@@ -5994,7 +6403,7 @@ async fn forward_http_request(
         Some(response_rules),
         None,
         raw_request_headers,
-        Some(parts.extensions),
+        Some(came_with),
         None,
     )
     .await;
@@ -6116,55 +6525,63 @@ async fn forward_websocket_request(
     let client_request_headers = parts.headers.clone();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
-    let (forwarded_request, ws_intercept_edited, agent_asked) = match maybe_intercept_request(
-        &state,
-        session.clone(),
-        peer_addr,
-        editable_request,
-        true,
-        (started_at, started),
-        Some(&parts),
-    )
-    .await
-    {
-        Err(_) => return cancelled_intercept_response(parts.method.as_str()),
-        Ok(InterceptResolution::Forward {
-            request,
-            edited,
-            by_agent,
-        }) => {
-            let agent_asked = by_agent.then(|| destination(&request));
-            (request, edited, agent_asked)
-        }
-        Ok(InterceptResolution::Drop) => {
-            let dropped = build_dropped_transaction(
-                state.as_ref(),
-                client_request,
-                started_at,
-                started,
-                "WebSocket upgrade dropped in intercept.",
-                Some(request_http_version),
-            );
-            insert_and_persist_quiet(
-                &state,
-                &session,
-                dropped.record,
-                "dropped websocket upgrade",
-            )
-            .await;
-            return dropped.response;
-        }
-    };
+    let (forwarded_request, ws_intercept_edited, agent_asked, unspaced) =
+        match maybe_intercept_request(
+            &state,
+            session.clone(),
+            peer_addr,
+            editable_request,
+            true,
+            (started_at, started),
+            Some(&parts),
+        )
+        .await
+        {
+            Err(_) => return cancelled_intercept_response(parts.method.as_str()),
+            Ok(InterceptResolution::Forward {
+                request,
+                edited,
+                by_agent,
+                unspaced,
+            }) => {
+                let agent_asked = by_agent.then(|| destination(&request));
+                (request, edited, agent_asked, unspaced)
+            }
+            Ok(InterceptResolution::Drop) => {
+                let mut dropped = build_dropped_transaction(
+                    state.as_ref(),
+                    client_request,
+                    started_at,
+                    started,
+                    "WebSocket upgrade dropped in intercept.",
+                    Some(request_http_version),
+                );
+                name_headers_as_the_client(&mut dropped.record.request.headers, &parts).await;
+                insert_and_persist_quiet(
+                    &state,
+                    &session,
+                    dropped.record,
+                    "dropped websocket upgrade",
+                )
+                .await;
+                return dropped.response;
+            }
+        };
+    let typed = ws_intercept_edited.then(|| forwarded_request.headers.clone());
     let ws_intercept_original = ws_intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
-    let (forwarded_request, request_notes, match_replace_original, request_color) =
+    let (mut forwarded_request, mut request_notes, match_replace_original, request_color) =
         apply_request_match_replace(
             session.as_ref(),
             forwarded_request,
+            (!ws_intercept_edited).then_some(&parts),
             state.config.body_preview_bytes,
         )
         .await;
-    let original_request_capture = ws_intercept_original.or(match_replace_original);
+    let mut original_request_capture = ws_intercept_original.or(match_replace_original);
+    if let Some(original) = &mut original_request_capture {
+        name_headers_as_the_client(&mut original.message.headers, &parts).await;
+    }
     // Where the agent's edit went was checked while it was held.
     if agent_asked.is_some_and(|asked| asked != destination(&forwarded_request)) {
         return record_http_rejection(
@@ -6177,7 +6594,7 @@ async fn forward_websocket_request(
             started_at,
             started,
             StatusCode::BAD_REQUEST,
-            MOVED_BY_A_RULE.to_string(),
+            NAMED_BY_A_RULE.to_string(),
             "edited websocket upgrade",
         )
         .await;
@@ -6199,8 +6616,6 @@ async fn forward_websocket_request(
             return refusal;
         }
     }
-    // Intercept or a rule may have sent the request elsewhere.
-    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
@@ -6225,6 +6640,7 @@ async fn forward_websocket_request(
             asked.as_ref(),
             request_http_version,
             None,
+            host_as_written(&client_request) != host_as_written(&forwarded_request),
         );
         let ForwardRoute { client, named, .. } = match route {
             Ok(route) => route,
@@ -6270,13 +6686,26 @@ async fn forward_websocket_request(
         };
     }
 
+    // Put back where a rule took it out, as in HTTP. An edit goes out as it is.
+    if !ws_intercept_edited && as_written::named(&forwarded_request.headers, "host").is_none() {
+        let host = HeaderRecord {
+            name: "Host".to_string(),
+            value: forwarded_request.host.clone(),
+        };
+        forwarded_request.headers.insert(0, host);
+    }
     let request_headers = header_map_from_records(&forwarded_request.headers);
-    let request_headers = with_the_clients_host(request_headers, &forwarded_request, None);
-    let request_capture = MessageRecord::from_headers_and_body(
+    let mut request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
         &forwarded_request.body_bytes(),
         state.config.body_preview_bytes,
     );
+    // As they were written: a map has them in lower case.
+    let written = &mut request_capture.headers;
+    written.clone_from(&forwarded_request.headers);
+    if original_request_capture.is_none() {
+        name_headers_as_the_client(written, &parts).await;
+    }
     let request_path = normalize_request_path(&forwarded_request.path);
     if let Some(message) =
         websocket_upgrade_validation_error_for_editable(&forwarded_request, &request_headers)
@@ -6369,24 +6798,67 @@ async fn forward_websocket_request(
         original_request_capture.clone(),
         Some(request_http_version),
     );
-    let response = match connect_upstream_websocket(
+    if_cut(|cut| cut.note = Some(CLIENT_LEFT_BEFORE_ANSWER_NOTE));
+    let mut handshake = request_capture.headers.clone();
+    if !ws_intercept_edited && !rule_wrote_for_the_relay(&client_request, &forwarded_request) {
+        // What the client's own Connection names is between it and the proxy.
+        let named = request_headers.get_all(CONNECTION).iter();
+        let named = named.filter_map(|value| value.to_str().ok());
+        let named = named.flat_map(|value| value.split(',')).map(str::trim);
+        let named = named.filter(|name| !["host", "upgrade"].contains(&&*name.to_lowercase()));
+        let named = named.collect::<Vec<_>>();
+        handshake.retain(|it| !named.iter().any(|name| it.name.eq_ignore_ascii_case(name)));
+        let sent = header_map_from_records(&handshake);
+        note_kept_from_the_server(&mut request_notes, &request_headers, &sent);
+    }
+    request_notes.extend(as_written::settle_upgrade(&mut handshake, ""));
+    let unspaced = places_in(&handshake, &typed.unwrap_or_default(), &unspaced);
+    request_notes.extend(as_written::unspaced_note(&handshake, &unspaced));
+    let connected = connect_upstream_websocket(
         &forwarded_request,
+        (&handshake, &unspaced),
+        &client_request_headers,
         session.runtime.upstream_insecure().await,
         &session.runtime.upstream_proxy().await,
         asked.as_ref().map(|AskedName(name)| &**name),
     )
-    .await
-    {
+    .await;
+    if !matches!(connected, Err(UpstreamWebSocketConnectError::Other(_))) {
+        let (scheme, host) = (&forwarded_request.scheme, &forwarded_request.host);
+        request_notes.extend(led_tunnel_note(&session, scheme, host).await);
+    }
+    if_cut(|cut| cut.note = None);
+    let response = match connected {
         Ok(response) => response,
-        Err(UpstreamWebSocketConnectError::Http {
-            status,
-            headers,
-            body,
-            cut,
-        }) => {
-            let mut notes = vec![format!(
-                "Upstream WebSocket handshake returned HTTP {status}"
-            )];
+        Err(error) => {
+            let UpstreamWebSocketConnectError::Http {
+                status,
+                line,
+                headers,
+                body,
+                cut,
+            } = error
+            else {
+                // Of a status that the server gave the row says enough, as in
+                // HTTP: a page tries again every second.
+                let url = websocket_url(&forwarded_request).unwrap_or_default();
+                error.log(&session, "proxy", &url, Some(ws_meta.id)).await;
+                let message = format!("WebSocket connect failed: {}", error.why(true));
+                let notes = merge_notes(request_notes, vec![message.clone()]);
+                return ws_meta
+                    .persist_error_quiet(
+                        &state,
+                        &session,
+                        StatusCode::BAD_GATEWAY,
+                        message,
+                        notes,
+                        None,
+                        request_color,
+                        "websocket connect failure",
+                    )
+                    .await;
+            };
+            let mut notes = vec![format!("Upstream WebSocket handshake returned HTTP {line}")];
             notes.extend(cut.map(|cut| format!("The response body is incomplete: {cut:#}")));
             let response_capture = MessageRecord::from_headers_and_body(
                 &headers,
@@ -6409,22 +6881,6 @@ async fn forward_websocket_request(
             )
             .await;
             return rebuild_response(headers, status, body, &forwarded_request.method);
-        }
-        Err(UpstreamWebSocketConnectError::Other(error)) => {
-            let message = format!("WebSocket connect failed: {error}");
-            let notes = merge_notes(request_notes, vec![message.clone()]);
-            return ws_meta
-                .persist_error_quiet(
-                    &state,
-                    &session,
-                    StatusCode::BAD_GATEWAY,
-                    message,
-                    notes,
-                    None,
-                    request_color,
-                    "websocket connect failure",
-                )
-                .await;
         }
     };
 
@@ -6469,7 +6925,6 @@ async fn forward_websocket_request(
         .color
         .clone()
         .or(request_color.clone());
-    let mut request_notes = request_notes;
     request_notes.extend(applied_response.annotations.notes.clone());
     let original_response_capture = applied_response
         .traffic_changed
@@ -6581,7 +7036,7 @@ async fn forward_websocket_request(
     remember_live_websocket_relay(relay_id, recorder.clone(), &session, relay_abort);
 
     spawn_tracked_proxy_task(session.id(), PROXY_WORK_WEBSOCKET, async move {
-        let relay = relay_websocket_session(on_upgrade, response.websocket, recorder.clone());
+        let relay = relay_websocket_session(on_upgrade, response, recorder.clone());
         // Both sockets are closed by now, before their end is recorded: that
         // waits for the frames still to be written.
         let ended = Abortable::new(relay, relay_registration).await;
@@ -6660,6 +7115,7 @@ async fn maybe_intercept_request(
             request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         });
     }
 
@@ -6681,30 +7137,16 @@ async fn maybe_intercept_request(
 
     // Held from here until the operator decides, which can be longer than the
     // client waits.
-    let mut kept = KeepsUnansweredRequest {
-        state: state.clone(),
-        session: session.clone(),
-        request: Some(UnansweredRequest {
-            started_at,
-            started,
-            method: request.method.clone(),
-            scheme: request.scheme.clone(),
-            host: request.host.clone(),
-            path: normalize_request_path(&request.path),
-            request: MessageRecord::from_headers_and_body(
-                &header_map_from_records(&request.headers),
-                &request.body_bytes(),
-                state.config.body_preview_bytes,
-            ),
-            live: None,
-            notes: Vec::new(),
-            original_request: None,
-            request_version: client.map(|client| client.version),
-            color: None,
-        }),
-        is_proxied: true,
-        note: HELD_REQUEST_CUT_NOTE,
-    };
+    let mut kept = KeepsUnansweredRequest::of(
+        state,
+        &session,
+        &request,
+        (started_at, started),
+        client,
+        HELD_REQUEST_CUT_NOTE,
+    )
+    .await;
+    if_cut(|cut| cut.note = None);
     let mut shown = with_decoded_body(&request).unwrap_or_else(|| request.clone());
     if let Some(client) = client {
         name_headers_as_the_client(&mut shown.headers, client).await;
@@ -6729,11 +7171,13 @@ async fn maybe_intercept_request(
             request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         },
         other => other,
     });
     // The wait came back, so its caller decides what is recorded.
     kept.request = None;
+    if_cut(|cut| cut.note = Some(CLIENT_LEFT_AT_ONCE_NOTE));
     if resolution.is_err() {
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
@@ -6945,6 +7389,9 @@ const INTERCEPT_DID_NOT_HOLD_NOTE: &str =
 const HELD_REQUEST_CUT_NOTE: &str =
     "Not sent: the connection ended while Intercept held this request.";
 
+const CLIENT_LEFT_IN_UPLOAD_NOTE: &str =
+    "Not sent: the client's connection ended before its request was complete.";
+
 const CLIENT_LEFT_BEFORE_ANSWER_NOTE: &str =
     "The client's connection ended before the server's answer was read; the request may have reached the server.";
 
@@ -7002,6 +7449,45 @@ struct KeepsUnansweredRequest {
 }
 
 impl KeepsUnansweredRequest {
+    /// Of a request that nothing was done to yet, as `client` sent it.
+    async fn of(
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        request: &EditableRequest,
+        (started_at, started): (chrono::DateTime<Utc>, Instant),
+        client: Option<&Parts>,
+        note: &'static str,
+    ) -> Self {
+        let mut capture = MessageRecord::from_headers_and_body(
+            &header_map_from_records(&request.headers),
+            &request.body_bytes(),
+            state.config.body_preview_bytes,
+        );
+        if let Some(client) = client {
+            name_headers_as_the_client(&mut capture.headers, client).await;
+        }
+        Self {
+            state: state.clone(),
+            session: session.clone(),
+            request: Some(UnansweredRequest {
+                started_at,
+                started,
+                method: request.method.clone(),
+                scheme: request.scheme.clone(),
+                host: request.host.clone(),
+                path: normalize_request_path(&request.path),
+                request: capture,
+                live: None,
+                notes: Vec::new(),
+                original_request: None,
+                request_version: client.map(|client| client.version),
+                color: None,
+            }),
+            is_proxied: true,
+            note,
+        }
+    }
+
     /// The wait came back, with an answer or an error: the caller makes the
     /// row, of what this hands back.
     fn answered(mut self) -> UnansweredRequest {
@@ -7053,6 +7539,117 @@ impl Drop for KeepsUnansweredRequest {
     }
 }
 
+const CLIENT_LEFT_AT_ONCE_NOTE: &str = "Not sent: the client's connection ended first.";
+
+#[derive(Default)]
+struct IfCut {
+    /// What its row says. `None` once a row or a `KeepsUnansweredRequest` has it.
+    note: Option<&'static str>,
+    /// `None` until the request has asked which session is active.
+    session: Option<Arc<SessionContext>>,
+    body: Bytes,
+}
+
+/// Does nothing for a request that no client sent, such as one of Replay.
+fn if_cut(change: impl FnOnce(&mut IfCut)) {
+    let _ = IF_CUT.try_with(|cut| change(&mut cut.lock().unwrap_or_else(|e| e.into_inner())));
+}
+
+/// A client's request, from the moment it is read until something else keeps
+/// it. hyper drops a request's future with its client, and one that ends its
+/// side right after the request is gone before that future ran at all: so this
+/// is made where hyper hands the request over.
+struct ReadRequest {
+    state: Arc<AppState>,
+    client: Parts,
+    scheme: &'static str,
+    /// Where the tunnel goes that it came through.
+    tunnel: Option<String>,
+    started: (chrono::DateTime<Utc>, Instant),
+    cut: Arc<Mutex<IfCut>>,
+}
+
+impl ReadRequest {
+    fn new(
+        request: &Request<Incoming>,
+        state: &Arc<AppState>,
+        session: Option<&Arc<SessionContext>>,
+        scheme: &'static str,
+        tunnel: Option<String>,
+    ) -> Self {
+        let (mut client, ()) = Request::new(()).into_parts();
+        client.method.clone_from(request.method());
+        client.uri.clone_from(request.uri());
+        client.version = request.version();
+        client.headers.clone_from(request.headers());
+        client.extensions.clone_from(request.extensions());
+        let cut = IfCut {
+            // Not for a CONNECT: what its tunnel carries is the request.
+            note: (request.method() != Method::CONNECT).then_some(CLIENT_LEFT_AT_ONCE_NOTE),
+            session: session.cloned(),
+            body: Bytes::new(),
+        };
+        Self {
+            state: state.clone(),
+            client,
+            scheme,
+            tunnel,
+            started: (Utc::now(), Instant::now()),
+            cut: Arc::new(Mutex::new(cut)),
+        }
+    }
+
+    /// Boxes `answer` before anything runs in it, for the stack of a thread.
+    fn until_answered<F: Future>(self, answer: F) -> impl Future<Output = F::Output> {
+        let answer = Box::pin(IF_CUT.scope(self.cut.clone(), answer));
+        async move {
+            let answer = answer.await;
+            self.cut.lock().unwrap_or_else(|e| e.into_inner()).note = None;
+            answer
+        }
+    }
+}
+
+impl Drop for ReadRequest {
+    fn drop(&mut self) {
+        let cut = std::mem::take(&mut *self.cut.lock().unwrap_or_else(|e| e.into_inner()));
+        let (Some(note), Ok(runtime)) = (cut.note, tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let session = cut.session.map(|session| {
+            let owner = remember_active_proxy_session_owner(session.id(), PROXY_WORK_CAPTURE_TASK);
+            (session, owner)
+        });
+        let (state, started, scheme) = (self.state.clone(), self.started, self.scheme);
+        let (none, ()) = Request::new(()).into_parts();
+        let mut client = std::mem::replace(&mut self.client, none);
+        let tunnel = self.tunnel.take();
+        let work = async move {
+            let (session, _owner) = match session {
+                Some(session) => session,
+                None => state.session_with_proxy_owner().await,
+            };
+            name_site_in_host(&mut client, tunnel.is_some());
+            let asked = client.extensions.get::<AskedName>();
+            let (uri, headers) = (&client.uri, &client.headers);
+            let uri = resolve_absolute_uri(uri, headers, scheme, tunnel.as_deref(), asked)
+                .unwrap_or_else(|_| uri.clone());
+            let request = editable_request_from_parts(&client, &cut.body, &uri);
+            // The row of a refusal is the one that says why (`ListedRefusals`).
+            if is_refused(&state, &session, &request, &uri, asked).await {
+                return;
+            }
+            // It makes the row as it goes.
+            KeepsUnansweredRequest::of(&state, &session, &request, started, Some(&client), note)
+                .await;
+        };
+        match CLIENT_CONNECTION.try_with(Arc::clone) {
+            Ok(connection) => runtime.spawn(CLIENT_CONNECTION.scope(connection, work)),
+            Err(_) => runtime.spawn(work),
+        };
+    }
+}
+
 /// Record proxied traffic, unless capture is paused.
 ///
 /// Pausing stops the history filling up while the operator drives the target
@@ -7063,6 +7660,8 @@ async fn store_record_and_scan(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
+    // This is its row, also when the client leaves while it is written.
+    if_cut(|cut| cut.note = None);
     let (state, session) = (state.clone(), session.clone());
     in_a_task_of_its_own(session.id(), async move {
         if !session.runtime.http_capture_enabled().await {
@@ -7088,17 +7687,22 @@ async fn in_a_task_of_its_own(session: Uuid, work: impl Future<Output = ()> + Se
 }
 
 /// For a send that a person can stop. A template scan stores in its own worker
-/// instead, because nothing may be written once its Stop has returned.
+/// instead, because nothing may be written once its Stop has returned. The
+/// record gets the number that its row has.
 async fn store_sent_record(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
-    record: TransactionRecord,
+    record: &mut TransactionRecord,
 ) {
-    let (state, session) = (state.clone(), session.clone());
+    let (state, its_session, row) = (state.clone(), session.clone(), record.clone());
     in_a_task_of_its_own(session.id(), async move {
-        store_record_and_scan_unconditionally(&state, &session, record).await;
+        store_record_and_scan_unconditionally(&state, &its_session, row).await;
     })
     .await;
+    // Capture can have pushed the row out by now.
+    if let Some(number) = crate::access::number_of(session, Some(record.id)).await {
+        record.sequence = number;
+    }
 }
 
 /// The same, for traffic the operator asked for by hand. A replay send is an
@@ -7335,8 +7939,13 @@ async fn insert_and_persist_quiet(
     if !session.runtime.http_capture_enabled().await {
         return;
     }
-    let insert_outcome = insert_transaction_quiet(session, record, context).await;
-    persist_transaction_insert_outcome(state, session, insert_outcome).await;
+    if_cut(|cut| cut.note = None);
+    let (state, session) = (state.clone(), session.clone());
+    in_a_task_of_its_own(session.id(), async move {
+        let insert_outcome = insert_transaction_quiet(&session, record, context).await;
+        persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+    })
+    .await;
 }
 
 struct ExchangeMeta {
@@ -7527,7 +8136,6 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// gRPC itself, over HTTP/2. gRPC-Web is a request and an answer like any other.
 /// hyper tells of a stream that its server gave up with CANCEL or NO_ERROR as
 /// of one that ended. A gRPC answer says itself whether it is whole.
 fn lacks_its_status(response: &reqwest::Response) -> bool {
@@ -7541,8 +8149,7 @@ const NO_STATUS: &str = "the server ended the call without its status";
 
 fn is_grpc(headers: &HeaderMap) -> bool {
     let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
-    kind.and_then(|kind| kind.strip_prefix(b"application/grpc"))
-        .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';' | b' ')))
+    kind.is_some_and(match_replace::is_grpc)
 }
 
 async fn should_buffer_for_response_intercept(
@@ -7581,6 +8188,7 @@ async fn execute_streaming_http_exchange(
     live: Option<LiveBody>,
     as_written: Option<AsWritten>,
 ) -> Response<Body> {
+    let changed = raw_request_headers.is_none();
     let request_headers =
         raw_request_headers.unwrap_or_else(|| header_map_from_records(&request.headers));
     let request_headers = with_the_clients_host(request_headers, &request, as_written.as_ref());
@@ -7591,10 +8199,16 @@ async fn execute_streaming_http_exchange(
         state.config.body_preview_bytes,
     );
     let mut path = normalize_request_path(&request.path);
+    let over_h2 = request_http_version == Some(Version::HTTP_2);
     let mut over_http2 = Vec::new();
     if as_written.is_some() {
         over_http2 = std::mem::replace(&mut request_capture.headers, request.headers.clone());
         path.clone_from(&request.path);
+    } else if changed && !over_h2 {
+        let names = request.headers.iter().map(|header| &*header.name);
+        name_headers(&mut request_capture.headers, names);
+    } else if let Some(came_with) = came_with.as_ref().filter(|_| !over_h2) {
+        name_headers_as_written(&mut request_capture.headers, &request_headers, came_with).await;
     }
     let method = match Method::from_bytes(request.method.as_bytes()) {
         Ok(method) => method,
@@ -7676,24 +8290,28 @@ async fn execute_streaming_http_exchange(
     if live.is_none() && as_written.is_none() {
         note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     }
-    let over_h2 = request_http_version == Some(Version::HTTP_2);
+    let host = replay_host_override(&request_headers, outbound_uri_authority, &request.host);
+    let authority = match host_as_authority(client, host.as_ref()) {
+        None if over_h2 => {
+            authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await
+        }
+        named => named,
+    };
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host)
-            .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
+            .filter(|host| authority.is_none() && !(over_h2 && names_host_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
-    let with_port = match over_h2 {
-        true => authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await,
-        false => None,
-    };
     // A Host of its own goes out as it is.
-    let authority = request_headers
+    let sent_as = request_headers
         .get(HOST)
-        .filter(|_| over_h2 && with_port.is_none() && !outbound_headers.contains_key(HOST))
+        .filter(|_| over_h2 && authority.is_none() && !outbound_headers.contains_key(HOST))
         .and_then(|host| authority_note(host, &absolute_uri));
     let mut left_out = Vec::new();
     if as_written.is_some() {
         note_left_out_over_http2(&mut left_out, &request_headers, &outbound_headers);
+    } else {
+        note_kept_from_the_server(&mut notes, &request_headers, &outbound_headers);
     }
     // hyper sends a GET without a body whose size it does not know, unless told.
     // It needs no word for a POST, as each gRPC call is, and HTTP/2 has none.
@@ -7713,7 +8331,7 @@ async fn execute_streaming_http_exchange(
             )
             .headers(outbound_headers.clone())
             .body(request_body.clone());
-        if let Some(authority) = with_port.clone() {
+        if let Some(authority) = authority.clone() {
             request_builder = request_builder.raw_authority(authority);
         }
         if let Some(version) = requested_http_version {
@@ -7753,6 +8371,7 @@ async fn execute_streaming_http_exchange(
         is_proxied: true,
         note: CLIENT_LEFT_BEFORE_ANSWER_NOTE,
     };
+    if_cut(|cut| cut.note = None);
     let mut first = build_outbound(client);
     if let Some(live) = live {
         first = first.body(live.body);
@@ -7779,20 +8398,23 @@ async fn execute_streaming_http_exchange(
     let mut over_legacy_tls = false;
     let mut first_hint = "";
     if let Err(error) = &send_result {
-        // Not under another name: that client would look it up.
-        if outbound_uri_authority.is_none()
-            && heard.is_none()
-            && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
-        {
+        if heard.is_none() && should_retry_over_legacy_tls(error, absolute_uri.scheme_str()) {
             let upstream_insecure = session.runtime.upstream_insecure().await;
             let upstream_proxy = session.runtime.upstream_proxy().await;
+            // The server of the first try, which the URL can have another name for.
+            let dialed = client.dials(&absolute_uri);
             if let Some(legacy_client) = build_legacy_tls_client(
                 upstream_insecure,
                 &upstream_proxy,
                 None,
                 as_written.as_ref(),
+                client.connects_to_one().then_some(&absolute_uri),
+                dialed.as_ref(),
             ) {
-                peer_capture.use_attempt(upstream_proxy.route_snapshot());
+                peer_capture.use_attempt(match dialed.as_ref().and_then(Uri::host) {
+                    Some(server) => upstream_proxy.route_snapshot_to(server),
+                    None => upstream_proxy.route_snapshot(),
+                });
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
                 first_hint = client_certificate_hint(error);
@@ -7827,23 +8449,16 @@ async fn execute_streaming_http_exchange(
     } = unanswered
         .answered()
         .with_heard(state.config.body_preview_bytes);
-    if let Some(as_written) = &as_written {
-        match &send_result {
-            // The server chose HTTP/2, which has names in lower case only.
-            Ok(response) if response.version() == Version::HTTP_2 => {
-                request_capture.headers = over_http2;
-                notes.extend(left_out);
-            }
-            Ok(_) => {}
-            Err(_) => {
-                let began = as_written.answer_began();
-                notes.extend(began.map(|line| format!("The answer began with {line:?}.")));
-            }
-        }
-    }
+    notes.extend(led_note(client, &absolute_uri, &request.host, &send_result));
+    let came = what_came(&send_result, as_written.as_ref());
     let answered_over_h2 = |response: &reqwest::Response| response.version() == Version::HTTP_2;
     if send_result.as_ref().is_ok_and(answered_over_h2) {
-        notes.extend(authority);
+        if as_written.is_some() {
+            // The server chose HTTP/2, which has names in lower case only.
+            request_capture.headers = over_http2;
+            notes.extend(left_out);
+        }
+        notes.extend(sent_as);
     }
     if sent_again {
         notes.push(SENT_AGAIN_NOTE.to_string());
@@ -8062,6 +8677,7 @@ async fn execute_streaming_http_exchange(
                 Some(Version::HTTP_11),
             );
             record.id = record_id;
+            add_what_came(&mut record, came);
             store_record_and_scan(
                 &state,
                 &session,
@@ -8077,6 +8693,15 @@ async fn execute_streaming_http_exchange(
         }
     }
 }
+
+/// How many frames of a body are held for a client that has yet to take them.
+const BODY_FRAMES_AHEAD: usize = 8;
+
+/// A longer body is not looked for before its row is made.
+const SHORT_ANSWER_BYTES: u64 = 64 * 1024;
+
+/// How long the next frame of a short body may take. The head waits for it.
+const SHORT_ANSWER_WAIT: Duration = Duration::from_millis(1);
 
 /// Comes back once the response has its row. The row is made in the task that
 /// reads the body, which goes on when the client leaves meanwhile. `ahead` is
@@ -8094,6 +8719,8 @@ async fn stream_upstream_response_body(
     // behind them hides their end, so the next frame is asked for too.
     let has_status = response.headers().contains_key("grpc-status");
     let lacks_its_status = lacks_its_status(&response);
+    let may_be_here = length.is_none_or(|length| length <= SHORT_ANSWER_BYTES)
+        && !is_event_stream(response.headers());
     let mut rest = reqwest::Body::from(response);
     let mut ended = ahead.is_none() && rest.is_end_stream();
     if has_status && ahead.is_none() && !ended {
@@ -8107,21 +8734,41 @@ async fn stream_upstream_response_body(
         context.store(Vec::new(), 0).await;
         return Body::empty();
     }
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(8);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<
+        std::result::Result<Frame<Bytes>, std::io::Error>,
+    >(BODY_FRAMES_AHEAD);
     let pump_id = Uuid::new_v4();
     let session_id = context.session.id();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     remember_streamed_response_pump(pump_id, session_id, shutdown_tx);
     let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let mut upstream = futures_util::stream::iter(ahead).chain(BodyStream::new(rest));
+        let mut upstream = futures_util::stream::iter(ahead)
+            .chain(BodyStream::new(rest))
+            .fuse();
+        // A short answer is here with its head, and gets one row. One for the
+        // head and an update for the body wrote and read each of them twice.
+        let mut here = Vec::new();
+        let mut whole = false;
+        while may_be_here && here.len() < BODY_FRAMES_AHEAD {
+            match tokio::time::timeout(SHORT_ANSWER_WAIT, upstream.next()).await {
+                Ok(Some(frame)) => here.push(frame),
+                Ok(None) => {
+                    whole = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let mut upstream = futures_util::stream::iter(here).chain(upstream);
         let mut preview = Vec::new();
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
-        context.insert_provisional_record().await;
-        drop(listed);
+        if !whole {
+            context.insert_provisional_record().await;
+            drop(listed);
+        }
         let mut notes = std::mem::take(&mut context.notes);
 
         loop {
@@ -8362,7 +9009,9 @@ fn with_auto_color(mut record: TransactionRecord, color: Option<String>) -> Tran
 fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &TransactionRecord) {
     stored.status = record.status;
     stored.duration_ms = record.duration_ms;
-    if stored.request.body_size != record.request.body_size {
+    // The size can be that of its Content-Length from the start, before all of
+    // the body has come.
+    if stored.request.body_size != record.request.body_size || stored.request.preview_truncated {
         stored.request = record.request.clone();
         stored.original_request = record.original_request.clone();
     }
@@ -8801,9 +9450,19 @@ async fn execute_http_exchange_with_rules(
         || (!is_proxied
             && requested_http_version.is_none()
             && absolute_uri.scheme_str() == Some("https"));
+    let host = replay_host_override(&request_headers, outbound_uri_authority, &request.host);
+    let authority = match host_as_authority(client, host.as_ref()) {
+        None if came_over_h2 => {
+            authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await
+        }
+        named => named,
+    };
     let host_override =
-        replay_host_override(&request_headers, outbound_uri_authority, &request.host)
-            .filter(|host| !(may_use_h2 && host_is_authority_of(host, &absolute_uri)));
+        replay_host_override(&request_headers, outbound_uri_authority, &request.host).filter(
+            |host| {
+                authority.is_none() && !(may_use_h2 && host_is_authority_of(host, &absolute_uri))
+            },
+        );
     // Strip hop-by-hop headers when forwarding proxied client traffic or when
     // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
     // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
@@ -8815,10 +9474,9 @@ async fn execute_http_exchange_with_rules(
         host_override,
         !is_proxied && requested_http_version != Some(Version::HTTP_2),
     );
-    let with_port = match came_over_h2 {
-        true => authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await,
-        false => None,
-    };
+    if as_written.is_none() {
+        note_kept_from_the_server(&mut notes, &request_headers, &outbound_headers);
+    }
     let build_outbound = |client: &ProxyClient| {
         let mut request_builder = client
             .request(method.clone(), absolute_uri.to_string())
@@ -8830,7 +9488,7 @@ async fn execute_http_exchange_with_rules(
             )
             .headers(outbound_headers.clone())
             .body(request_body.clone());
-        if let Some(authority) = with_port.clone() {
+        if let Some(authority) = authority.clone() {
             request_builder = request_builder.raw_authority(authority);
         }
         if let Some(version) = requested_http_version {
@@ -8872,6 +9530,7 @@ async fn execute_http_exchange_with_rules(
             SEND_STOPPED_BEFORE_ANSWER_NOTE
         },
     });
+    if_cut(|cut| cut.note = None);
     let mut send_result = build_outbound(client).send().await;
     // For a proxied request only: Replay and the Fuzzer show what one send did.
     if is_proxied
@@ -8884,23 +9543,26 @@ async fn execute_http_exchange_with_rules(
     }
     let mut first_hint = "";
     if let Err(error) = &send_result {
-        // Never retry on the generic legacy TLS client when a Replay target
-        // override is active (that client has neither resolve_to_addrs nor
-        // override bypass and would leak the request to the real host) or when
-        // HTTP/2 was explicitly requested (legacy client is http1_only).
-        if outbound_uri_authority.is_none()
-            && requested_http_version != Some(Version::HTTP_2)
+        // Not when HTTP/2 was explicitly requested (legacy client is http1_only).
+        if requested_http_version != Some(Version::HTTP_2)
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
             let upstream_insecure = session.runtime.upstream_insecure().await;
             let upstream_proxy = session.runtime.upstream_proxy().await;
+            // The server of the first try, which the URL can have another name for.
+            let dialed = client.dials(&absolute_uri);
             if let Some(legacy_client) = build_legacy_tls_client(
                 upstream_insecure,
                 &upstream_proxy,
                 retry_timeouts,
                 as_written.as_ref(),
+                client.connects_to_one().then_some(&absolute_uri),
+                dialed.as_ref(),
             ) {
-                peer_capture.use_attempt(upstream_proxy.route_snapshot());
+                peer_capture.use_attempt(match dialed.as_ref().and_then(Uri::host) {
+                    Some(server) => upstream_proxy.route_snapshot_to(server),
+                    None => upstream_proxy.route_snapshot(),
+                });
                 let retried = build_outbound(&legacy_client).send().await;
                 if retried.is_ok() {
                     notes.push(
@@ -8914,20 +9576,18 @@ async fn execute_http_exchange_with_rules(
         }
     }
 
-    match &send_result {
+    if send_result
+        .as_ref()
+        .is_ok_and(|response| response.version() == Version::HTTP_2)
+    {
         // The server chose HTTP/2, which has names in lower case only.
-        Ok(response) if response.version() == Version::HTTP_2 => {
-            request_capture.headers = over_http2;
-            note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
-        }
-        Ok(_) => {}
-        Err(_) => {
-            if let Some(line) = as_written.as_ref().and_then(AsWritten::answer_began) {
-                notes.push(format!("The answer began with {line:?}."));
-            }
-        }
+        request_capture.headers = over_http2;
+        note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
     }
-    let exchange = finish_buffered_http_exchange(
+    let row_host = sent_to.unwrap_or(&request.host);
+    notes.extend(led_note(client, &absolute_uri, row_host, &send_result));
+    let came = what_came(&send_result, as_written.as_ref());
+    let mut exchange = finish_buffered_http_exchange(
         state,
         session,
         request,
@@ -8948,6 +9608,7 @@ async fn execute_http_exchange_with_rules(
         response_rules,
     )
     .await;
+    add_what_came(&mut exchange.record, came);
     // The answer is read, and the caller makes the row of it.
     if let Some(unanswered) = unanswered {
         unanswered.answered();
@@ -9136,9 +9797,13 @@ fn intercept_request_original(before: &EditableRequest, preview_bytes: usize) ->
     }
 }
 
+/// Runs the rules of a session on a request. `client` is what a request came
+/// with that has every name in lower case still: a rule reads and writes them as
+/// the row has them.
 async fn apply_request_match_replace(
     session: &SessionContext,
-    request: EditableRequest,
+    mut request: EditableRequest,
+    client: Option<&Parts>,
     preview_bytes: usize,
 ) -> (
     EditableRequest,
@@ -9146,6 +9811,14 @@ async fn apply_request_match_replace(
     Option<OriginalRequest>,
     Option<String>,
 ) {
+    if let Some(client) = client.filter(|client| client.version != Version::HTTP_2) {
+        let rules = session
+            .match_replace
+            .applying_to(&request.host, &request.path);
+        if rules.await.iter().any(MatchReplaceRule::is_enabled) {
+            name_headers_as_the_client(&mut request.headers, client).await;
+        }
+    }
     let original_headers = header_map_from_records(&request.headers);
     let original_body = request.body_bytes();
     let original_method = request.method.clone();
@@ -9363,12 +10036,29 @@ async fn name_headers_as_the_client(headers: &mut Vec<HeaderRecord>, client: &Pa
         }
         return;
     }
-    let head = head_of_the_client(client).await.unwrap_or_default();
+    name_headers_as_written(headers, &client.headers, &client.extensions).await;
+}
+
+/// Gives headers the names that they have in `came_with`, what came with the
+/// client's request. This takes about 5 µs for 30 headers.
+async fn name_headers_as_written(
+    headers: &mut [HeaderRecord],
+    sent: &HeaderMap,
+    came_with: &http::Extensions,
+) {
+    // Boxed, or each future on the way of a request has a whole connection in
+    // it, and the stack does not hold them.
+    let head = Box::pin(head_as_written(sent, came_with)).await;
+    let head = head.unwrap_or_default();
     let head = String::from_utf8_lossy(&head);
     let lines = head.lines().skip(1);
-    let mut names: Vec<&str> = lines
-        .filter_map(|line| Some(line.split_once(':')?.0))
-        .collect();
+    let names = lines.filter_map(|line| Some(line.split_once(':')?.0));
+    name_headers(headers, names);
+}
+
+/// Gives headers the names that they have among `names`, whatever their case.
+fn name_headers<'a>(headers: &mut [HeaderRecord], names: impl Iterator<Item = &'a str>) {
+    let mut names: Vec<&str> = names.collect();
     for header in headers {
         let same = |name: &&str| name.eq_ignore_ascii_case(&header.name);
         if let Some(at) = names.iter().position(same) {
@@ -9380,10 +10070,10 @@ async fn name_headers_as_the_client(headers: &mut Vec<HeaderRecord>, client: &Pa
 /// The head of a client's request in the case that it had. hyper keeps the case
 /// to itself, for the place where it writes the request: so it writes it here,
 /// to nobody.
-async fn head_of_the_client(client: &Parts) -> Option<Vec<u8>> {
+async fn head_as_written(sent: &HeaderMap, came_with: &http::Extensions) -> Option<Vec<u8>> {
     let mut request = Request::new(http_body_util::Empty::<Bytes>::new());
-    request.headers_mut().clone_from(&client.headers);
-    request.extensions_mut().clone_from(&client.extensions);
+    request.headers_mut().clone_from(sent);
+    request.extensions_mut().clone_from(came_with);
     let (near, mut far) = tokio::io::duplex(64 * 1024);
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .preserve_header_case(true)
@@ -9407,6 +10097,40 @@ async fn head_of_the_client(client: &Parts) -> Option<Vec<u8>> {
         head = read => head,
         _ = write => None,
     }
+}
+
+/// What a client's request comes with where its headers have these names. hyper
+/// makes that of what it reads alone: so it reads them here, from nobody.
+async fn extensions_that_name(headers: &[HeaderRecord]) -> Option<http::Extensions> {
+    let mut head = b"GET / HTTP/1.1\r\n".to_vec();
+    for HeaderRecord { name, .. } in headers {
+        // The relay sends neither of the two, and hyper acts on both.
+        let of_connection = ["transfer-encoding", "upgrade"];
+        let of_connection = of_connection.iter().any(|it| name.eq_ignore_ascii_case(it));
+        if of_connection || HeaderName::from_bytes(name.as_bytes()).is_err() {
+            continue;
+        }
+        head.extend_from_slice(name.as_bytes());
+        // A number, which a length has to be.
+        head.extend_from_slice(b": 0\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    let (near, mut far) = tokio::io::duplex(64 * 1024);
+    let named = Mutex::new(None);
+    let service = service_fn(|request: Request<Incoming>| {
+        *named.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(request.into_parts().0.extensions);
+        std::future::ready(Err::<Response<Body>, _>(std::fmt::Error))
+    });
+    let read = hyper::server::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .max_headers(headers.len() + 1)
+        .serve_connection(TokioIo::new(near), service);
+    let write = tokio::io::AsyncWriteExt::write_all(&mut far, &head);
+    let _ = tokio::join!(read, write);
+    named
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 /// A held response, framed the way the editor shows it. As with held requests,
@@ -9641,9 +10365,7 @@ async fn check_post_mutation_guards(
             return Some((StatusCode::BAD_REQUEST, error.to_string()));
         }
     };
-    if remote_client_reaches_guarded(state, peer_ip, &dialed_uri).await
-        || remote_client_reaches_relay(state, session, peer_ip, &dialed_uri).await
-    {
+    if remote_client_is_refused(state, session, peer_ip, &dialed_uri).await {
         return Some((StatusCode::FORBIDDEN, REMOTE_GUARDED_MESSAGE.to_string()));
     }
     if let Some(proxy_addr) = own_proxy_listener_for(state, session, &dialed_uri).await {
@@ -9654,12 +10376,12 @@ async fn check_post_mutation_guards(
             ),
         ));
     }
-    // Also check the effective `Host` header when it differs from the
-    // dialed authority, so a virtual-host rewrite cannot target a guarded listener.
-    if let Some(host_hdr) = forwarded_request
+    // Also check each `Host` header that differs from the dialed authority, so a
+    // virtual-host rewrite cannot target a guarded listener.
+    for host_hdr in forwarded_request
         .headers
         .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .filter(|h| h.name.eq_ignore_ascii_case("host"))
         .map(|h| h.value.trim())
         .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(&forwarded_request.host))
     {
@@ -9669,9 +10391,7 @@ async fn check_post_mutation_guards(
             .path_and_query("/")
             .build()
         {
-            if remote_client_reaches_guarded(state, peer_ip, &host_uri).await
-                || remote_client_reaches_relay(state, session, peer_ip, &host_uri).await
-            {
+            if remote_client_is_refused(state, session, peer_ip, &host_uri).await {
                 return Some((StatusCode::FORBIDDEN, REMOTE_GUARDED_MESSAGE.to_string()));
             }
             if let Some(proxy_addr) = own_proxy_listener_for(state, session, &host_uri).await {
@@ -9742,6 +10462,14 @@ fn replay_host_override(
             .then(|| HeaderValue::from_str(request_host).ok())
             .flatten()
     })
+}
+
+/// The `:authority` of a request whose client connects to one server, whatever
+/// is named: its `Host`, as it is written. One that is no authority goes beside
+/// that of the URL.
+fn host_as_authority(client: &ProxyClient, host: Option<&HeaderValue>) -> Option<Authority> {
+    let host = host.filter(|_| client.connects_to_one())?;
+    host.to_str().ok()?.parse().ok()
 }
 
 /// Whether `host` has the name in the URL, whatever its port. One that
@@ -9850,6 +10578,32 @@ fn synthetic_error_response_for_method(
         state.config.body_preview_bytes,
     );
     (response, capture)
+}
+
+/// Stands in the row of an answer that could not be read, before what the
+/// server sent. What stands before it is Sniper's own.
+pub(crate) const WHAT_CAME: &str = "\n\nThe server sent:\n\n";
+
+/// What a server sent, where no answer could be made of it.
+fn what_came(
+    sent: &std::result::Result<reqwest::Response, reqwest::Error>,
+    as_written: Option<&AsWritten>,
+) -> Option<Vec<u8>> {
+    let error = sent.as_ref().err()?;
+    match as_written {
+        Some(as_written) => as_written.answer_began(),
+        None => error.answer_began(),
+    }
+}
+
+/// Puts what the server sent under Sniper's own answer, in the row alone. The
+/// client does not get it: a page could read a cookie there that is kept from
+/// scripts.
+fn add_what_came(record: &mut TransactionRecord, came: Option<Vec<u8>>) {
+    if let (Some(response), Some(came)) = (&mut record.response, came) {
+        response.body_preview += &[WHAT_CAME, &String::from_utf8_lossy(&came)].concat();
+        response.body_size = response.body_preview.len();
+    }
 }
 
 struct DroppedExchange {
@@ -9998,131 +10752,173 @@ fn websocket_upgrade_transaction_note(capture_enabled: bool) -> &'static str {
 }
 
 pub(crate) struct ConnectedWebSocket {
-    pub(crate) websocket: UpstreamWebSocket,
+    stream: MaybeTlsStream<tokio::net::TcpStream>,
+    /// What came with the head of the answer.
+    read: Vec<u8>,
     upstream_headers: HeaderMap,
+}
+
+impl ConnectedWebSocket {
+    /// Its frames, where nobody else answers a ping.
+    pub(crate) async fn websocket(self) -> WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>> {
+        let config = Some(crate::ws_pings::frames_config());
+        WebSocketStream::from_partially_read(self.stream, self.read, Role::Client, config).await
+    }
 }
 
 pub(crate) enum UpstreamWebSocketConnectError {
     Http {
         status: StatusCode,
+        /// The status with the server's own words for it.
+        line: String,
         headers: HeaderMap,
         body: Bytes,
         /// Why the body did not come in full.
         cut: Option<anyhow::Error>,
     },
+    /// The connection was there. The server wrote something else, which begins
+    /// with this line, or nothing.
+    Unreadable(anyhow::Error, String),
+    /// There was no connection.
     Other(anyhow::Error),
 }
 
-async fn connect_upstream_websocket(
-    request: &EditableRequest,
-    upstream_insecure: bool,
-    proxy: &crate::upstream_proxy::UpstreamProxy,
-    tls_name: Option<&str>,
-) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
-    let url = websocket_url(request).map_err(UpstreamWebSocketConnectError::Other)?;
-    let mut upstream_request = url
-        .into_client_request()
-        .map_err(|error| UpstreamWebSocketConnectError::Other(anyhow!(error)))?;
-    {
-        let forwarded_headers = websocket_forward_headers_from_records(&request.headers);
-        let headers = upstream_request.headers_mut();
-        for (name, value) in forwarded_headers.iter() {
-            if name == HOST {
-                headers.insert(HOST, value.clone());
-            } else {
-                headers.append(name.clone(), value.clone());
+impl UpstreamWebSocketConnectError {
+    /// Why it did not open. `quoted` is with what the server wrote, which the
+    /// event log must not have.
+    pub(crate) fn why(&self, quoted: bool) -> String {
+        match self {
+            Self::Http { line, .. } if quoted => format!("the server answered {line}"),
+            Self::Http { status, .. } => format!("the server answered {status}"),
+            Self::Unreadable(error, line) if quoted && !line.is_empty() => {
+                format!("{error:#}. The server answered {line:?}")
+            }
+            Self::Unreadable(error, _) | Self::Other(error) => {
+                format!("{error:#}{}", client_certificate_hint(error.as_ref()))
             }
         }
     }
 
-    open_upstream_websocket(upstream_request, upstream_insecure, proxy, tls_name).await
+    /// `row` is the one in HTTP, which a WebSocket of Replay has not.
+    pub(crate) async fn log(
+        &self,
+        session: &SessionContext,
+        source: &str,
+        url: &str,
+        row: Option<Uuid>,
+    ) {
+        let title = "WebSocket connect failed";
+        let message = format!("{}, for {}", self.why(false), target_for_the_log(url));
+        let (log, level) = (&session.event_log, EventLevel::Warn);
+        match row {
+            Some(id) => {
+                let about = ("history", id);
+                log.push_about(level, source, title, message, about).await
+            }
+            None => log.push(level, source, title, message).await,
+        };
+    }
 }
 
-/// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
-/// tungstenite's own handshake: that drops the connection of a refused upgrade
-/// with what is left of the body, and takes `Connection: Upgrade` alone. The
-/// request it writes is kept. `tls_name` is the name to ask for in TLS, when
-/// that is not the host to connect to.
-pub(crate) async fn open_upstream_websocket(
-    mut upstream_request: http::Request<()>,
+/// The first line of what a server wrote, as far as a note shows it.
+fn first_line(read: &[u8]) -> String {
+    let line = read.split(|byte| b"\r\n".contains(byte)).next();
+    let line = String::from_utf8_lossy(line.unwrap_or_default());
+    line.chars().take(200).collect()
+}
+
+async fn connect_upstream_websocket(
+    request: &EditableRequest,
+    handshake: (&[HeaderRecord], &[usize]),
+    came: &HeaderMap,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
-    let host = upstream_request
-        .uri()
+    let url = websocket_url(request).and_then(|url| Ok(url.parse()?));
+    let url = url.map_err(UpstreamWebSocketConnectError::Other)?;
+    open_upstream_websocket(&url, handshake, came, upstream_insecure, proxy, tls_name).await
+}
+
+/// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
+/// tungstenite's own handshake: that drops the connection of a refused upgrade
+/// with what is left of the body, takes `Connection: Upgrade` alone, and writes
+/// headers of its own. The `handshake` goes out as it is, with the places that
+/// `as_written::head` takes, and `came` is what a client sent of it. `tls_name`
+/// is the name to ask for in TLS, when that is not the host to connect to.
+pub(crate) async fn open_upstream_websocket(
+    url: &Uri,
+    (handshake, unspaced): (&[HeaderRecord], &[usize]),
+    came: &HeaderMap,
+    upstream_insecure: bool,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    tls_name: Option<&str>,
+) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
+    let host = url
         .host()
         .ok_or_else(|| UpstreamWebSocketConnectError::Other(anyhow!("Missing WebSocket host")))?
         .to_string();
-    let secure = upstream_request.uri().scheme_str() == Some("wss");
-    let port = upstream_request
-        .uri()
-        .port_u16()
-        .unwrap_or(if secure { 443 } else { 80 });
-    let offered_protocols = upstream_request
-        .headers()
-        .get(SEC_WEBSOCKET_PROTOCOL)
-        .cloned();
-    for named in upstream_request.headers().get_all(HOST) {
-        let named = String::from_utf8_lossy(named.as_bytes());
+    let secure = url.scheme_str() == Some("wss");
+    let port = url.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let of = |name: &'static str| {
+        let headers = handshake.iter();
+        let named = headers.filter(move |it| it.name.trim().eq_ignore_ascii_case(name));
+        named.map(|header| header.value.trim())
+    };
+    let key = of("sec-websocket-key").next().unwrap_or_default();
+    let offered_protocols = of("sec-websocket-protocol").collect::<Vec<_>>().join(",");
+    for named in of("host") {
         proxy
-            .check_asked_name(crate::scope::host_without_port(named.trim()))
+            .check_asked_name(crate::scope::host_without_port(named))
             .map_err(|refusal| UpstreamWebSocketConnectError::Other(refusal.into()))?;
     }
     let stream = proxy
         .connect(&host, port)
         .await
         .map_err(UpstreamWebSocketConnectError::Other)?;
+    let mut read = BytesMut::new();
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        // This writes its own five first and takes them out with `remove`, which
-        // moves the others about unless its own are the last ones.
-        let headers = std::mem::take(upstream_request.headers_mut());
-        let (own, others): (Vec<_>, Vec<_>) = headers.iter().partition(|(name, _)| {
-            [HOST, CONNECTION, UPGRADE].contains(name)
-                || [SEC_WEBSOCKET_VERSION, SEC_WEBSOCKET_KEY].contains(name)
-        });
-        *upstream_request.headers_mut() = (others.into_iter().chain(own))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        let (upstream_request, key) = generate_request(upstream_request)?;
+        let path = url.path_and_query().map_or("/", |path| path.as_str());
+        let line = format!("GET {path} HTTP/1.1");
+        let mut head = as_written::head(&line, handshake, unspaced, came);
+        head.extend_from_slice(b"\r\n");
         let mut stream = if secure {
             let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();
             let name = rustls::pki_types::ServerName::try_from(name)?;
             let config = crate::ws_tls::client_config(upstream_insecure);
             let connector = tokio_rustls::TlsConnector::from(config);
-            MaybeTlsStream::Rustls(connector.connect(name, stream).await?)
+            let stream = connector.connect(name, stream).await;
+            MaybeTlsStream::Rustls(stream.context("TLS handshake failed")?)
         } else {
             MaybeTlsStream::Plain(stream)
         };
-        stream.write_all(&upstream_request).await?;
+        stream.write_all(&head).await?;
         stream.flush().await?;
-        let mut read = BytesMut::new();
         loop {
             if stream.read_buf(&mut read).await? == 0 {
                 bail!("the server closed the connection");
             }
-            if let Some((head, response)) = HandshakeResponse::try_parse(&read)? {
-                return Ok((stream, key, response, read.split_off(head)));
+            // Its chain says the same thing three times.
+            let parsed = HandshakeResponse::try_parse(&read).map_err(|error| anyhow!("{error}"))?;
+            if let Some((head, response)) = parsed {
+                return Ok((stream, response, head));
             }
             if read.len() > MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES {
                 bail!("the response head exceeds {MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES} bytes");
             }
         }
     };
-    let failed = |error: anyhow::Error| {
-        UpstreamWebSocketConnectError::Other(error.context("upstream WebSocket handshake failed"))
+    let answered = tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("upstream WebSocket handshake timed out")));
+    let line = first_line(&read);
+    let (stream, response, head) = match answered {
+        Ok(answered) => answered,
+        Err(error) => return Err(UpstreamWebSocketConnectError::Unreadable(error, line)),
     };
-    let (stream, key, response, read) =
-        match tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, handshake).await {
-            Ok(answered) => answered.map_err(failed)?,
-            Err(_) => {
-                return Err(UpstreamWebSocketConnectError::Other(anyhow!(
-                    "upstream WebSocket handshake timed out"
-                )))
-            }
-        };
+    let read = read.split_off(head);
 
     let status = response.status();
     let headers = response.headers().clone();
@@ -10137,20 +10933,29 @@ pub(crate) async fn open_upstream_websocket(
             )
             .await
         };
+        let said = line.split_once(' ').map_or("", |(_version, said)| said);
         return Err(UpstreamWebSocketConnectError::Http {
             status,
+            // `403 ` has none.
+            line: match said.trim_end().contains(' ') {
+                true => said.to_string(),
+                false => status.to_string(),
+            },
             headers,
             body,
             cut,
         });
     }
-    if let Some(error) = websocket_accept_error(&headers, &key, offered_protocols.as_ref()) {
-        return Err(failed(anyhow!(error)));
+    if let Some(error) = websocket_accept_error(&headers, key, &offered_protocols) {
+        return Err(UpstreamWebSocketConnectError::Unreadable(
+            anyhow!(error),
+            line,
+        ));
     }
 
     Ok(ConnectedWebSocket {
-        websocket: WebSocketStream::from_partially_read(stream, read.into(), Role::Client, None)
-            .await,
+        stream,
+        read: read.into(),
         upstream_headers: headers,
     })
 }
@@ -10161,7 +10966,7 @@ pub(crate) async fn open_upstream_websocket(
 fn websocket_accept_error(
     headers: &HeaderMap,
     key: &str,
-    offered_protocols: Option<&HeaderValue>,
+    offered_protocols: &str,
 ) -> Option<&'static str> {
     if !is_websocket_upgrade_headers(headers) {
         return Some("missing WebSocket upgrade response headers");
@@ -10173,14 +10978,10 @@ fn websocket_accept_error(
     {
         return Some("invalid Sec-WebSocket-Accept");
     }
-    let chosen = headers.get(SEC_WEBSOCKET_PROTOCOL);
-    let agreed = match (offered_protocols, chosen) {
-        (_, None) => true,
-        (Some(offered), Some(chosen)) => offered
-            .to_str()
-            .is_ok_and(|offered| offered.split(',').any(|one| *chosen == *one.trim())),
-        _ => false,
-    };
+    let agreed = headers.get(SEC_WEBSOCKET_PROTOCOL).is_none_or(|chosen| {
+        let mut offered = offered_protocols.split(',').map(str::trim);
+        offered.any(|one| !one.is_empty() && *chosen == *one)
+    });
     (!agreed).then_some("Sec-WebSocket-Protocol does not match what was offered")
 }
 
@@ -10241,50 +11042,6 @@ async fn read_refused_upgrade_body(
         Err(_) => Some(anyhow!("the server did not send the rest")),
     };
     (body.into(), cut)
-}
-
-pub(crate) fn websocket_forward_headers_from_records(records: &[HeaderRecord]) -> HeaderMap {
-    let mut headers = header_map_from_records(records);
-    strip_hop_by_hop_headers(&mut headers);
-    let remove = headers
-        .keys()
-        .filter(|name| !should_forward_websocket_header(name.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    for name in remove {
-        take_out_header(&mut headers, &name);
-    }
-    // RFC 6455 §4.1 allows multiple Sec-WebSocket-Protocol headers, but
-    // tungstenite validates the server's chosen subprotocol against `.get()`
-    // (first header only). Join them into one comma-separated header.
-    let subprotocols: Vec<String> = headers
-        .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if subprotocols.len() > 1 {
-        if let Ok(joined) = HeaderValue::from_str(&subprotocols.join(", ")) {
-            headers.insert(http::header::SEC_WEBSOCKET_PROTOCOL, joined);
-        }
-    }
-    headers
-}
-
-fn should_forward_websocket_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "upgrade"
-            | "proxy-connection"
-            | "content-length"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-extensions"
-            | "sec-websocket-accept"
-    )
 }
 
 fn websocket_url(request: &EditableRequest) -> Result<String> {
@@ -10628,12 +11385,28 @@ async fn persist_session_immediate_quiet(state: &Arc<AppState>, session: &Arc<Se
         let mut last = LAST_PERSIST.lock().unwrap_or_else(|e| e.into_inner());
         *last = Some(Instant::now());
     }
-    if let Err(error) = state.persist_session_context(session).await {
-        warn!(
-            ?error,
-            session_id = %session.id(),
-            "failed to immediately persist session snapshot"
-        );
+    // Where the journal fails, each row of a batch asks. A save has every row
+    // that was there when it began, so what became of it holds for each of them.
+    let asked = Instant::now();
+    let mut last = session.last_immediate_save.lock().await;
+    let saved = match *last {
+        Some((began, saved)) if began > asked => saved,
+        _ => {
+            let began = Instant::now();
+            let saved = state.persist_session_context(session).await;
+            if let Err(error) = &saved {
+                warn!(
+                    ?error,
+                    session_id = %session.id(),
+                    "failed to immediately persist session snapshot"
+                );
+            }
+            *last = Some((began, saved.is_ok()));
+            saved.is_ok()
+        }
+    };
+    drop(last);
+    if !saved {
         mark_persist_dirty_generation(session.id(), generation);
         schedule_delayed_persist(state, session, PERSIST_DEBOUNCE, generation);
         return;
@@ -11853,68 +12626,95 @@ async fn append_captured_websocket_frames(
 
 async fn relay_websocket_session(
     on_upgrade: hyper::upgrade::OnUpgrade,
-    upstream_ws: UpstreamWebSocket,
+    server: ConnectedWebSocket,
     recorder: Option<WebSocketRecorder>,
 ) -> Result<String> {
     let upgraded = on_upgrade
         .await
         .context("client websocket upgrade did not complete")?;
-    let client_ws =
-        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    let (client_ws, client_pings) =
+        crate::ws_pings::side_of_a_relay(TokioIo::new(upgraded), Vec::new(), Role::Server).await;
+    let (upstream_ws, server_pings) =
+        crate::ws_pings::side_of_a_relay(server.stream, server.read, Role::Client).await;
 
-    let (mut client_sink, mut client_stream) = client_ws.split();
-    let (mut upstream_sink, mut upstream_stream) = upstream_ws.split();
-    // Each way on its own: a send can wait for the other side to be read.
-    let close_note = tokio::select! {
-        ended = relay_websocket_frames(
+    let (mut client_sink, client_stream) = client_ws.split();
+    let (mut upstream_sink, upstream_stream) = upstream_ws.split();
+    let mut client_stream = client_stream.map_ok(|message| client_pings.as_sent(message));
+    let mut upstream_stream = upstream_stream.map_ok(|message| server_pings.as_sent(message));
+    let not_passed_on = AtomicUsize::new(0);
+    let mut server_closed = true;
+    let (by_client, end) = {
+        // Each way on its own: a send can wait for the other side to be read.
+        let mut from_client = std::pin::pin!(relay_websocket_frames(
             &mut client_stream,
             &mut upstream_sink,
             WebSocketFrameDirection::ClientToServer,
             recorder.as_ref(),
-        ) => {
-            match ended.context("failed to relay client websocket frame upstream")? {
-                Some(end) => {
-                    if end == NOT_UTF8 {
-                        refuse_bad_text(&mut client_sink, &mut upstream_sink).await;
-                    }
-                    format!("Client websocket stream {end}")
-                }
-                None => {
-                    if let Err(error) = client_sink.close().await {
-                        warn!(?error, "failed to flush client websocket close reply");
-                    }
-                    if let Err(error) = upstream_sink.close().await {
-                        warn!(?error, "failed to flush upstream websocket close");
-                    }
-                    "Client initiated websocket close.".to_string()
-                }
-            }
-        }
-        ended = relay_websocket_frames(
+            &not_passed_on,
+        ));
+        let mut from_server = std::pin::pin!(relay_websocket_frames(
             &mut upstream_stream,
             &mut client_sink,
             WebSocketFrameDirection::ServerToClient,
             recorder.as_ref(),
-        ) => {
-            match ended.context("failed to relay upstream websocket frame to client")? {
-                Some(end) => {
-                    if end == NOT_UTF8 {
-                        refuse_bad_text(&mut upstream_sink, &mut client_sink).await;
-                    }
-                    format!("Upstream websocket stream {end}")
+            &not_passed_on,
+        ));
+        tokio::select! {
+            ended = &mut from_client => {
+                let end = ended.context("failed to relay client websocket frame upstream")?;
+                if end.is_none() {
+                    // The server may send more before its own close, or send none.
+                    let rest = tokio::time::timeout(Duration::from_secs(2), from_server);
+                    server_closed = rest.await.is_ok();
                 }
-                None => {
-                    if let Err(error) = upstream_sink.close().await {
-                        warn!(?error, "failed to flush upstream websocket close reply");
-                    }
-                    if let Err(error) = client_sink.close().await {
-                        warn!(?error, "failed to flush client websocket close");
-                    }
-                    "Upstream websocket closed the connection.".to_string()
-                }
+                (true, end)
+            }
+            ended = &mut from_server => {
+                (false, ended.context("failed to relay upstream websocket frame to client")?)
             }
         }
     };
+    let mut close_note = match (by_client, end) {
+        (true, Some(end)) => {
+            if end == NOT_UTF8 {
+                refuse_bad_text(&mut client_sink, &mut upstream_sink).await;
+            }
+            format!("Client websocket stream {end}")
+        }
+        (true, None) => {
+            if let Err(error) = client_sink.close().await {
+                warn!(?error, "failed to flush client websocket close reply");
+            }
+            if let Err(error) = upstream_sink.close().await {
+                warn!(?error, "failed to flush upstream websocket close");
+            }
+            "Client initiated websocket close.".to_string()
+        }
+        (false, Some(end)) => {
+            if end == NOT_UTF8 {
+                refuse_bad_text(&mut upstream_sink, &mut client_sink).await;
+            }
+            format!("Upstream websocket stream {end}")
+        }
+        (false, None) => {
+            if let Err(error) = upstream_sink.close().await {
+                warn!(?error, "failed to flush upstream websocket close reply");
+            }
+            if let Err(error) = client_sink.close().await {
+                warn!(?error, "failed to flush client websocket close");
+            }
+            "Upstream websocket closed the connection.".to_string()
+        }
+    };
+    let not_passed_on = not_passed_on.into_inner();
+    if not_passed_on > 0 {
+        close_note.push_str(&format!(
+            " {not_passed_on} of the frames came after a close and were not passed on."
+        ));
+    }
+    if !server_closed {
+        close_note.push_str(" The server sent no close within 2 seconds.");
+    }
 
     Ok(close_note)
 }
@@ -11958,6 +12758,7 @@ async fn relay_websocket_frames(
     to: &mut (impl Sink<WebSocketMessage, Error = TungsteniteError> + Unpin),
     direction: WebSocketFrameDirection,
     recorder: Option<&WebSocketRecorder>,
+    not_passed_on: &AtomicUsize,
 ) -> std::result::Result<Option<String>, TungsteniteError> {
     while let Some(message) = from.next().await {
         let message = match message {
@@ -11968,33 +12769,17 @@ async fn relay_websocket_frames(
         if let Some(recorder) = recorder {
             recorder.frame(direction.clone(), &message).await;
         }
-        if !should_relay_websocket_frame(&message) {
-            if let (Some(recorder), WebSocketMessage::Ping(payload)) = (recorder, &message) {
-                let answered = match direction {
-                    WebSocketFrameDirection::ClientToServer => {
-                        WebSocketFrameDirection::ServerToClient
-                    }
-                    WebSocketFrameDirection::ServerToClient => {
-                        WebSocketFrameDirection::ClientToServer
-                    }
-                };
-                let reply = WebSocketMessage::Pong(payload.clone());
-                recorder.frame(answered, &reply).await;
-            }
-            continue;
-        }
         let should_close = message.is_close();
         match to.send(message).await {
-            // That side is closing. The other way has read its close, and ends
-            // the relay once it has passed that on. Two closes that cross end
-            // it here: neither can be passed on.
+            // That side is closing, and the library sends it nothing more. What
+            // still comes is for the history, up to this side's own close.
             Err(
                 TungsteniteError::ConnectionClosed
                 | TungsteniteError::AlreadyClosed
                 | TungsteniteError::Protocol(ProtocolError::SendAfterClosing),
             ) => {
                 if !should_close {
-                    std::future::pending::<()>().await;
+                    not_passed_on.fetch_add(1, Ordering::Relaxed);
                 }
             }
             sent => sent?,
@@ -12004,10 +12789,6 @@ async fn relay_websocket_frames(
         }
     }
     Ok(Some("ended.".to_string()))
-}
-
-fn should_relay_websocket_frame(message: &WebSocketMessage) -> bool {
-    !message.is_ping()
 }
 
 fn capture_websocket_frame(
@@ -12415,6 +13196,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    /// What hyper hands over, without the connection that it came by.
+    fn read_request(
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        request: axum::http::request::Builder,
+        scheme: &'static str,
+        tunnel: Option<&str>,
+    ) -> ReadRequest {
+        let cut = IfCut {
+            note: Some(CLIENT_LEFT_AT_ONCE_NOTE),
+            session: Some(session.clone()),
+            body: Bytes::new(),
+        };
+        ReadRequest {
+            state: state.clone(),
+            client: request.body(()).unwrap().into_parts().0,
+            scheme,
+            tunnel: tunnel.map(str::to_string),
+            started: (Utc::now(), Instant::now()),
+            cut: Arc::new(Mutex::new(cut)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_its_row_is_written_has_no_second_one() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-one-row");
+        let session = state.session().await;
+        let request = Request::get("http://sniper/").header(HOST, "sniper");
+        let read = read_request(&state, &session, request, "http", None);
+        let stored = store_record_and_scan(&state, &session, captured_transaction("sniper"));
+        let left = read.until_answered(stored).now_or_never();
+        assert!(left.is_none(), "it was written before the client left");
+        // The second one took some milliseconds.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows = session.store.snapshot(None).await;
+        let notes: Vec<_> = rows.iter().map(|row| row.notes.clone()).collect();
+        assert_eq!(notes, [Vec::<String>::new()]);
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A program that polls the proxy's own port and does not read the answer
+    // got a row each time, past the list that gives each refusal one.
+    #[tokio::test]
+    async fn a_refused_request_whose_client_leaves_at_once_has_no_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-refused");
+        let session = state.session().await;
+        let blocks = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string(), "*.example.com".to_string()]),
+            excluded_scope_patterns: Some(vec!["out.example.com".to_string()]),
+            block_out_of_scope: Some(true),
+            ..Default::default()
+        };
+        session.runtime.update(blocks).await.unwrap();
+        let own = state.own_listeners();
+        own.set_main("127.0.0.1:18943".parse().unwrap());
+        own.set_ui("127.0.0.1:18944".parse().unwrap());
+        let _relay = own.guard_capture_listener("127.0.0.1:18945".parse().unwrap());
+        let (here, elsewhere) = ("127.0.0.1", "192.0.2.10");
+        for (client, url, host) in [
+            (here, "http://127.0.0.1:18943/poll", ""),
+            (here, "http://out.example.com/poll", ""),
+            (here, "http://shop.example.com/poll", "out.example.com"),
+            (elsewhere, "http://127.0.0.1:18944/poll", ""),
+            (elsewhere, "http://127.0.0.1:18945/poll", ""),
+            // The last ones are no refusals.
+            (here, "http://127.0.0.1:18945/relay", ""),
+            (elsewhere, "http://shop.example.com/shop", ""),
+        ] {
+            let mut request = Request::get(url);
+            if !host.is_empty() {
+                request = request.header(HOST, host);
+            }
+            let client = Arc::new(ClientConnection {
+                address: client.parse().unwrap(),
+                clients: Mutex::default(),
+            });
+            let read = read_request(&state, &session, request, "http", None);
+            CLIENT_CONNECTION.scope(client, async { drop(read) }).await;
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while session.store.snapshot(None).await.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // One of the others would come now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows = session.store.snapshot(None).await;
+        let mut paths: Vec<_> = rows.iter().map(|row| &*row.path).collect();
+        paths.sort();
+        assert_eq!(paths, ["/relay", "/shop"]);
+        // The row that says why is still to come.
+        assert!(lists_refusal(&session, "GET", "127.0.0.1:18943", "/poll").await);
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // In a tunnel `:authority` is the site that is asked for, and not where the
+    // request goes.
+    #[tokio::test]
+    async fn an_http2_request_that_is_cut_has_the_server_of_its_tunnel_in_its_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-in-tunnel");
+        let session = state.session().await;
+        for tunnel in ["gw.example.com:8443", "192.0.2.10:443"] {
+            let request = Request::get("https://shop.example.com/cart?id=1");
+            let request = request.version(Version::HTTP_2);
+            let mut read = read_request(&state, &session, request, "https", Some(tunnel));
+            let gateway = tunnel.split(':').next().unwrap();
+            let asked = AskedName::in_tunnel_to(gateway, "shop.example.com").unwrap();
+            read.client.extensions.insert(asked);
+            drop(read);
+            let row = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let rows = session.store.snapshot(None).await;
+                    if let Some(row) = rows.into_iter().find(|row| row.host == tunnel) {
+                        break row;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let row = row.await;
+            let row = row.unwrap_or_else(|_| panic!("no row says {tunnel}"));
+            let host = &row.request.headers[0];
+            assert_eq!((&*host.name, &*host.value), ("host", "shop.example.com"));
+            assert_eq!((&*row.scheme, &*row.path), ("https", "/cart?id=1"));
+        }
+        assert_eq!(session.store.snapshot(None).await.len(), 2);
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn a_blocked_host_is_listed_however_much_else_was_refused() {
         let listed = ListedRefusals::default();
@@ -12476,6 +13393,64 @@ mod tests {
         let record = session.store.get(rows[0].id).await.unwrap();
         assert!(record.observed_socket_peer.is_none());
         drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Every answer had a row for its head and an update for its body, and each was
+    // written to the journal, synced and encoded on its own.
+    #[tokio::test]
+    async fn an_answer_that_is_here_at_once_is_written_once() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-one-row");
+        let session = state.session().await;
+        let peer_capture = SocketPeerCapture::Disabled.freeze(&session).await;
+        let written = || {
+            let journal = session.storage_dir().join("transactions.journal");
+            let journal = std::fs::read_to_string(journal).unwrap();
+            let kind = |line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            journal.lines().map(kind).collect::<Vec<_>>()
+        };
+        let listed = || async {
+            let rows = session.store.snapshot(None).await;
+            let row = rows[0].clone();
+            let body = row.response.unwrap().body_preview;
+            let open = row
+                .notes
+                .iter()
+                .any(|it| it == crate::session::STREAMING_NOTE);
+            (rows.len(), body, open)
+        };
+        let answer = |response: reqwest::Response| {
+            let context =
+                synthetic_stream_context(state.clone(), session.clone(), &response, &peer_capture);
+            stream_upstream_response_body(response, Bytes::new(), context)
+        };
+
+        let body = answer(synthetic_peer_response(200, reqwest::Body::from("short"))).await;
+        assert_eq!(listed().await, (1, "short".to_string(), false));
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "short");
+        assert_eq!(written(), ["insert"]);
+
+        // One that takes its time has a row from its head on.
+        let (send, frames) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Bytes>>();
+        let frames = futures_util::stream::unfold(frames, |mut frames| async {
+            Some((frames.recv().await?, frames))
+        });
+        let slow = synthetic_peer_response(200, reqwest::Body::wrap_stream(frames));
+        send.send(Ok("first ".into())).unwrap();
+        let body = answer(slow).await;
+        assert_eq!(listed().await, (2, String::new(), true));
+        send.send(Ok("last".into())).unwrap();
+        drop(send);
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "first last");
+        drain_proxy_connections(Duration::from_secs(30)).await;
+        assert_eq!(listed().await, (2, "first last".to_string(), false));
+        assert_eq!(written(), ["insert", "insert", "update"]);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -12868,8 +13843,14 @@ mod tests {
 
     #[test]
     fn a_legacy_tls_client_can_be_built() {
-        assert!(super::build_legacy_tls_client(true, &Default::default(), None, None).is_some());
-        assert!(super::build_legacy_tls_client(false, &Default::default(), None, None).is_some());
+        assert!(
+            super::build_legacy_tls_client(true, &Default::default(), None, None, None, None)
+                .is_some()
+        );
+        assert!(
+            super::build_legacy_tls_client(false, &Default::default(), None, None, None, None)
+                .is_some()
+        );
     }
 
     /// A server that reads the request and then says nothing.
@@ -12918,7 +13899,6 @@ mod tests {
             None,
             None,
         )
-        .await
         .unwrap();
         let started = Instant::now();
         let error = client
@@ -12939,9 +13919,15 @@ mod tests {
     #[tokio::test]
     async fn the_legacy_tls_retry_keeps_the_limits_of_the_first_attempt() {
         let address = silent_upstream().await;
-        let client =
-            super::build_legacy_tls_client(false, &Default::default(), Some(SHORT_LIMITS), None)
-                .unwrap();
+        let client = super::build_legacy_tls_client(
+            false,
+            &Default::default(),
+            Some(SHORT_LIMITS),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let started = Instant::now();
         let error = client
             .get(format!("http://{address}/"))
@@ -12991,7 +13977,6 @@ mod tests {
             None,
             None,
         )
-        .await
         .unwrap();
         let started = Instant::now();
         let response = client
@@ -13494,7 +14479,8 @@ mod tests {
             .iter()
             .flat_map(|text| [text.as_str(), text.as_str()])
             .collect();
-        expected.push("close");
+        // The client's, and the server's answer to it.
+        expected.extend(["close", "close"]);
         assert_eq!(frames, expected.into_iter().enumerate().collect::<Vec<_>>());
         // A replay of the journal drops what is out of order.
         let reloaded = state.sessions.load_context(session.id()).unwrap();
@@ -13568,16 +14554,21 @@ mod tests {
             (WebSocketMessage::text("late"), false),
             (WebSocketMessage::Close(None), true),
         ] {
-            let mut from = futures_util::stream::iter([Ok(message)]);
+            // Open after it, as a socket is.
+            let mut from =
+                futures_util::stream::iter([Ok(message)]).chain(futures_util::stream::pending());
+            let not_passed_on = AtomicUsize::new(0);
             let relay = relay_websocket_frames(
                 &mut from,
                 &mut near,
                 WebSocketFrameDirection::ClientToServer,
                 None,
+                &not_passed_on,
             );
             let ended = tokio::time::timeout(Duration::from_millis(100), relay).await;
             assert_eq!(matches!(ended, Ok(Ok(None))), ends, "{ended:?}");
             assert_eq!(ended.is_err(), !ends);
+            assert_eq!(not_passed_on.into_inner(), usize::from(!ends));
         }
     }
 
@@ -13740,6 +14731,47 @@ mod tests {
         let reloaded = state.sessions.load_context(session.id()).unwrap();
         assert!(reloaded.store.get(record_id).await.is_some());
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // No row of a batch got into the journal, and each asked for a full save of
+    // its own. One of a large session takes many seconds, and a client waits for
+    // all that are before its own.
+    #[tokio::test]
+    async fn rows_that_wait_for_a_full_save_share_one() {
+        use crate::session::SnapshotTestPhase::Prepared;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-shared-save");
+        let inactive = state.sessions.create_session(None).unwrap();
+        // A session that is only read has no journal.
+        let session = state.read_session_context_for_id(inactive.id).await;
+        let session = session.unwrap();
+        let (entered, resume) = session.pause_next_snapshot(Prepared);
+        let mut captures = Vec::new();
+        for _ in 0..4 {
+            let (state, session) = (Arc::clone(&state), Arc::clone(&session));
+            captures.push(tokio::spawn(async move {
+                let record = captured_transaction("example.com");
+                let outcome = session.store.insert(record).await;
+                assert!(outcome.immediate_snapshot_required());
+                persist_transaction_insert_outcome(&state, &session, outcome).await;
+            }));
+        }
+        entered.await.unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let (entered, resume_the_second) = session.pause_next_snapshot(Prepared);
+        resume.send(()).unwrap();
+        entered.await.unwrap();
+        let (a_third, _resume) = session.pause_next_snapshot(Prepared);
+        resume_the_second.send(()).unwrap();
+        tokio::select! {
+            Ok(()) = a_third => panic!("the rest wait for a save of their own"),
+            _ = futures_util::future::join_all(captures) => {}
+        }
+        assert!(!session_has_pending_persist(session.id()));
+        let reloaded = state.sessions.load_context(session.id()).unwrap();
+        assert_eq!(reloaded.store.len().await, 4);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -14106,7 +15138,7 @@ mod tests {
         }];
         let expected = serde_json::to_value(&request).unwrap();
         let (request, notes, original, color) =
-            apply_request_match_replace(&session, request, 1024).await;
+            apply_request_match_replace(&session, request, None, 1024).await;
         assert_eq!(serde_json::to_value(request).unwrap(), expected);
         assert_eq!(notes, ["Rule (request): flag 탐지"]);
         assert!(original.is_none());
@@ -15482,7 +16514,7 @@ mod tests {
         }))
         .unwrap();
         let capture = super::intercept_request_original(&request, 4096).message;
-        let record = TransactionRecord::http(
+        let mut record = TransactionRecord::http(
             Utc::now(),
             "GET".to_string(),
             "http".to_string(),
@@ -15498,7 +16530,7 @@ mod tests {
         );
         let id = record.id;
         let busy = session.store.hold_inserts().await;
-        let store = super::store_sent_record(&state, &session, record);
+        let store = super::store_sent_record(&state, &session, &mut record);
         assert!(tokio::time::timeout(Duration::from_millis(50), store)
             .await
             .is_err());
@@ -16267,6 +17299,56 @@ mod tests {
         ));
     }
 
+    // The guards look at the server that a host is led to as they do at one that
+    // a client names: by the address, and by a name that is this machine.
+    #[tokio::test]
+    async fn connect_elsewhere_leads_nobody_to_sniper_itself() {
+        let (state, data_dir) = test_proxy_state("sniper-led-to-itself");
+        state
+            .set_active_proxy_addr("127.0.0.1:18080".parse().unwrap())
+            .await;
+        state
+            .set_active_ui_addr("127.0.0.1:18081".parse().unwrap())
+            .await;
+        state.set_proxy_online(true);
+        let _relay = state
+            .own_listeners()
+            .guard_capture_listener("0.0.0.0:443".parse().unwrap());
+        let session = state.session().await;
+        let remote: IpAddr = "192.0.2.10".parse().unwrap();
+        let uri: Uri = "https://shop.example.com:8443/".parse().unwrap();
+        for (server, loops, refused) in [
+            ("127.0.0.1:18080", true, true),
+            ("localhost:18080", true, true),
+            ("127.0.0.1:18081", false, true),
+            ("localhost:18081", false, true),
+            ("127.0.0.1:443", false, true),
+            ("localhost:443", false, true),
+            ("127.0.0.1", false, false),
+            ("192.0.2.20:18080", false, false),
+        ] {
+            let entry = crate::upstream_proxy::ConnectElsewhere {
+                host: "*.example.com".into(),
+                server: server.into(),
+            };
+            let update = crate::runtime::RuntimeSettingsUpdate {
+                connect_elsewhere: Some(vec![entry]),
+                ..Default::default()
+            };
+            session.runtime.update(update).await.unwrap();
+            let own = own_proxy_listener_for(&state, &session, &uri).await;
+            assert_eq!(own.is_some(), loops, "{server}");
+            let is_refused = remote_client_is_refused(&state, &session, remote, &uri).await;
+            assert_eq!(is_refused, refused, "{server}");
+            // The agent is kept from all of it.
+            let request = editable_request("shop.example.com:8443");
+            let checked =
+                check_agent_target(&state, &session, true, (&request, None), &request).await;
+            assert_eq!(checked.is_err(), refused, "{server}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn own_listener_guard_resolves_names_that_go_out_directly() {
         let (state, data_dir) = test_proxy_state("sniper-loop-names");
@@ -16635,34 +17717,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn websocket_forwarding_preserves_host_header_override() {
-        assert!(should_forward_websocket_header("Host"));
-    }
-
-    #[test]
-    fn websocket_forwarding_strips_hop_by_hop_and_proxy_headers() {
-        let records = vec![
-            record("Host", "upstream.example"),
-            record("Connection", "Upgrade, X-Hop"),
-            record("Upgrade", "websocket"),
-            record("X-Hop", "secret"),
-            record("Proxy-Authorization", "Basic abc"),
-            record("Sec-WebSocket-Key", "client-key"),
-            record("X-End-To-End", "keep"),
-        ];
-
-        let headers = websocket_forward_headers_from_records(&records);
-
-        assert_eq!(headers.get(HOST).unwrap(), "upstream.example");
-        assert_eq!(headers.get("x-end-to-end").unwrap(), "keep");
-        assert!(!headers.contains_key(CONNECTION));
-        assert!(!headers.contains_key(UPGRADE));
-        assert!(!headers.contains_key("x-hop"));
-        assert!(!headers.contains_key("proxy-authorization"));
-        assert!(!headers.contains_key(SEC_WEBSOCKET_KEY));
-    }
-
     #[tokio::test]
     async fn a_refused_upgrade_keeps_what_came_of_a_body_that_was_cut() {
         for (header, sent, closes, why) in [
@@ -16728,37 +17782,38 @@ mod tests {
                 };
                 let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 websocket.send("over TLS".into()).await.unwrap();
+                // More than the library takes in one frame by itself.
+                let _ = websocket.send(vec![7; 17 << 20].into()).await;
             }
         });
 
         let direct = Default::default();
-        assert!(matches!(
-            connect_upstream_websocket(&request, false, &direct, None).await,
-            Err(UpstreamWebSocketConnectError::Other(_))
-        ));
-        let Ok(mut connected) = connect_upstream_websocket(&request, true, &direct, None).await
+        let mut handshake = request.headers.clone();
+        as_written::settle_upgrade(&mut handshake, "");
+        let came = HeaderMap::new();
+        let Err(UpstreamWebSocketConnectError::Unreadable(refused, _)) =
+            connect_upstream_websocket(&request, (&handshake, &[]), &came, false, &direct, None)
+                .await
+        else {
+            panic!("the certificate is taken");
+        };
+        assert_eq!(
+            format!("{refused:#}"),
+            "TLS handshake failed: invalid peer certificate: UnknownIssuer"
+        );
+        let Ok(connected) =
+            connect_upstream_websocket(&request, (&handshake, &[]), &came, true, &direct, None)
+                .await
         else {
             panic!("the WebSocket does not open");
         };
+        let mut websocket = connected.websocket().await;
         assert_eq!(
-            connected.websocket.next().await.unwrap().unwrap(),
+            websocket.next().await.unwrap().unwrap(),
             WebSocketMessage::text("over TLS")
         );
+        assert_eq!(websocket.next().await.unwrap().unwrap().len(), 17 << 20);
         let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn websocket_relay_only_auto_handles_ping_frames() {
-        assert!(!should_relay_websocket_frame(&WebSocketMessage::Ping(
-            b"ping".to_vec().into()
-        )));
-        assert!(should_relay_websocket_frame(&WebSocketMessage::Pong(
-            b"pong".to_vec().into()
-        )));
-        assert!(should_relay_websocket_frame(&WebSocketMessage::Text(
-            "hello".into()
-        )));
-        assert!(should_relay_websocket_frame(&WebSocketMessage::Close(None)));
     }
 
     #[test]
@@ -16902,31 +17957,6 @@ mod tests {
         assert_eq!(rewritten.headers[0].value, "origin.example:443");
     }
 
-    #[tokio::test]
-    async fn replay_target_override_over_http2_needs_a_name_as_request_host() {
-        let request = editable_request("192.0.2.1:443");
-        let target = RequestTargetOverride {
-            scheme: "https".to_string(),
-            host: "127.0.0.2".to_string(),
-            port: "9443".to_string(),
-        };
-
-        let error = build_replay_client(
-            false,
-            &Default::default(),
-            &request,
-            Some(&target),
-            Some(Version::HTTP_2),
-            REPLAY_TIMEOUTS,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-
-        assert!(error.to_string().contains("Send it over HTTP/1.1"));
-    }
-
     // A Host header test: the server is the target's, the name it reads is not.
     #[tokio::test]
     async fn a_request_whose_host_is_an_address_reaches_another_target() {
@@ -17032,7 +18062,6 @@ mod tests {
             None,
             None,
         )
-        .await
         .expect("equivalent target override should be treated as a no-op");
     }
 
@@ -17383,8 +18412,6 @@ mod tests {
 
     #[test]
     fn websocket_extension_header_is_not_forwarded_or_reflected() {
-        assert!(!should_forward_websocket_header("Sec-WebSocket-Extensions"));
-
         let mut request_headers = HeaderMap::new();
         request_headers.insert(
             SEC_WEBSOCKET_KEY,
@@ -17626,6 +18653,13 @@ mod tests {
     #[test]
     fn a_tunnels_first_bytes_tell_tls_http_and_everything_else() {
         use TunnelStart::{Http, Other, Tls};
+        let long = |start: &str, more: &str| {
+            let mut line = [start, &more.repeat(TUNNEL_HEAD_BYTES)]
+                .concat()
+                .into_bytes();
+            line.truncate(TUNNEL_HEAD_BYTES);
+            line
+        };
         for (head, complete, start) in [
             (&b""[..], false, None),
             (b"", true, Some(Tls)),
@@ -17646,6 +18680,34 @@ mod tests {
             (b"SET k v\x00", false, Some(Other)),
             (b"\x00\x01ping", false, Some(Other)),
             (b"*1\r\n$4\r\nPING\r\n", false, Some(Other)),
+            // A client may send UTF-8 as it is. What the HTTP path would refuse
+            // stays with the relay.
+            (
+                "GET /search?q=한글 HTTP/1.1\r\n".as_bytes(),
+                false,
+                Some(Http),
+            ),
+            (b"GET /search?q=\xed\x95", false, None),
+            (b"GET /search?q=\xed\x95 HTTP/1.1\r\n", false, Some(Other)),
+            (b"GET /search?q=\xff\xfe", false, Some(Other)),
+            (b"GET /search?q=a b HTTP/1.1\r\n", false, Some(Other)),
+            // A line longer than what is read of it.
+            (&long("GET /?next=", "a"), true, Some(Http)),
+            (&long("GET /?next=", "한"), true, Some(Http)),
+            (
+                &long("GET http://example.com/?next=", "a"),
+                true,
+                Some(Http),
+            ),
+            (
+                &long(&format!("GET /{} HTTP/", "a".repeat(8_181)), "1"),
+                true,
+                Some(Http),
+            ),
+            (&long("GET /?next=", "a b "), true, Some(Other)),
+            (&long("GET /?next=\u{1}", "a"), true, Some(Other)),
+            (&long("PASS ", "a"), true, Some(Other)),
+            (&long("a", "a"), true, Some(Other)),
         ] {
             assert_eq!(
                 tunnel_start(head, complete),
@@ -17740,6 +18802,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The row had a status and a response that nobody was there to read.
+    #[tokio::test]
+    async fn an_upload_whose_client_is_gone_has_no_answer_in_its_row() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-cut-upload");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve_proxy(listener, state.clone()));
+
+        let part = "Content-Length: 100\r\n\r\nthe part";
+        let bad_chunk = "Transfer-Encoding: chunked\r\n\r\nzz\r\n";
+        for (path, rest) in [
+            ("/closed", part),
+            ("/reset", part),
+            ("/half-closed", part),
+            ("/bad-chunk", bad_chunk),
+        ] {
+            let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let head = format!("POST http://example.com{path} HTTP/1.1\r\nHost: example.com\r\nX-Case: 1\r\n{rest}");
+            client.write_all(head.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match path {
+                "/closed" => continue,
+                "/reset" => {
+                    client.set_zero_linger().unwrap();
+                    continue;
+                }
+                "/half-closed" => client.shutdown().await.unwrap(),
+                _ => {}
+            }
+            let mut answer = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut answer))
+                .await
+                .expect("the answer does not end");
+            let answer = String::from_utf8(answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400"), "{path}: {answer}");
+            assert!(answer.contains("body collection failed"), "{answer}");
+        }
+        for _ in 0..1200 {
+            if session.store.len().await == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rows = session.store.snapshot(None).await;
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let is_gone = matches!(&*row.path, "/closed" | "/reset");
+            assert_eq!(row.status, (!is_gone).then_some(400), "{}", row.path);
+            assert_eq!(row.response.is_none(), is_gone, "{}", row.path);
+            if is_gone {
+                assert_eq!(row.notes, [CLIENT_LEFT_IN_UPLOAD_NOTE]);
+                assert_eq!(row.request.body_bytes(), b"the part");
+                let named = row
+                    .request
+                    .headers
+                    .iter()
+                    .any(|header| header.name == "X-Case");
+                assert!(named, "{:?}", row.request.headers);
+            }
+        }
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // It waits for a greeting that does not come, and then speaks no TLS.
+    #[tokio::test]
+    async fn a_client_that_speaks_late_is_told_nothing_of_tls_by_a_server_that_is_down() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-late-client");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve_proxy(listener, state.clone()));
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = gone.local_addr().unwrap().to_string();
+        drop(gone);
+
+        let mut tunnel = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        tunnel.write_all(connect.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tunnel.read_u8().await.unwrap());
+        }
+        tokio::time::sleep(TUNNEL_QUIET * 3).await;
+        tunnel.write_all(b"EHLO example.com\r\n").await.unwrap();
+        let mut heard = Vec::new();
+        // It may end with a reset: nobody read what the client said.
+        let _ = tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut heard))
+            .await
+            .expect("the tunnel stays open");
+        assert_eq!(heard, b"");
+        for _ in 0..400 {
+            if session.store.len().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rows = session.store.snapshot(None).await;
+        let note = &rows[0].notes[0];
+        assert!(
+            note.starts_with("CONNECT tunnel could not reach the target: "),
+            "{note}"
+        );
+        assert!(session.store.unread_hosts(&[]).await.hosts.is_empty());
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // A client that looks a name up itself opens the tunnel to the address. Its
     // certificate named that address, and the client closed the connection.
     #[tokio::test]
@@ -17815,7 +18990,8 @@ mod tests {
     }
 
     // A chain looks a name up itself, and could lead it to another server than
-    // the address the client chose. A host on the bypass list is dialed here.
+    // the address the client chose: it is asked for the address, which is what
+    // the bypass list and the row look at, too.
     #[test]
     fn a_chain_is_given_the_address_and_not_the_asked_name() {
         let request = editable_request("192.0.2.10:8443");
@@ -17826,24 +19002,31 @@ mod tests {
             bypass_hosts: bypass.iter().map(|host| host.to_string()).collect(),
             ..Default::default()
         };
-        let named = |proxy: &crate::upstream_proxy::UpstreamProxy| {
+        use ObservedSocketPeerRoute::{Direct, HttpProxy};
+        for (proxy, peer) in [
+            (Default::default(), Direct),
+            (chain(&["192.0.2.10"]), Direct),
+            (chain(&["shop.example.com"]), HttpProxy),
+        ] {
             let version = Version::HTTP_11;
-            forward_route(
+            let route = forward_route(
                 Uuid::new_v4(),
                 true,
-                proxy,
+                &proxy,
                 &request,
                 Some(&asked),
                 version,
                 None,
+                false,
             )
-            .unwrap()
-            .named
-        };
-        let there = Some("shop.example.com:8443".to_string());
-        assert_eq!(named(&Default::default()), there);
-        assert_eq!(named(&chain(&["192.0.2.10"])), there);
-        assert_eq!(named(&chain(&["shop.example.com"])), None);
+            .unwrap();
+            let named = route.named.unwrap();
+            assert_eq!(named, "shop.example.com:8443");
+            let url = format!("https://{named}/");
+            let dialed = route.client.dials(&url.parse().unwrap()).unwrap();
+            assert_eq!(dialed, "https://192.0.2.10:8443/");
+            assert_eq!(route.peer.route_for(&url.parse().unwrap()), peer);
+        }
     }
 
     #[tokio::test]
@@ -18024,10 +19207,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
-    // An upgrade goes out on its own path. A rule that changes the host must
-    // not lead another machine to the UI there either.
+    // An upgrade goes out on its own path. A rule that names the UI in `Host`
+    // must not lead another machine there either: its server can be a proxy.
     #[tokio::test]
-    async fn an_upgrade_that_a_rule_sends_elsewhere_is_checked_again() {
+    async fn an_upgrade_whose_host_a_rule_changed_is_checked_again() {
         let ui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ui_addr = ui.local_addr().unwrap();
         let data_dir =

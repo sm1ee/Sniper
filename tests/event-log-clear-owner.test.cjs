@@ -12,7 +12,7 @@ function deferred() {
 }
 const response = payload => ({ ok: true, json: async () => payload });
 const entry = id => ({ id, captured_at: "2026-01-01", level: "info", source: "fixture", title: id, message: "Saved event" });
-const fallback = "Could not clear the event log.";
+const fallback = "Could not clear the Logger.";
 
 function fixture() {
   const requests = [], questions = [], reads = [], actions = [], renders = [], toasts = [], errors = [], timers = new Map();
@@ -64,7 +64,7 @@ function fixture() {
     },
   });
   // Clean initialized owners have no drafts or live replay connections to flush.
-  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "flushTargetScopeDraft", "flushMatchReplaceDraft"]) c[name] = async () => true;
+  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "keepUnsavedEdits", "restoreUnsavedEdits"]) c[name] = async () => true;
   for (const name of ["flushAllPendingAnnotations", "cleanupWsReplayTabsBeforeStateReset"]) c[name] = async () => {};
   for (const name of [
     "clearReplaySendInFlight", "closeContextMenu", "clearCompareState", "createHistoryPagingState",
@@ -123,8 +123,8 @@ function assertIdle(f) {
 test("Clear asks first, and the answer counts for the log that was on screen", async () => {
   const f = fixture(), before = take(f); f.ask();
   const { message, confirm, options } = f.questions[0];
-  assert.match(message, /every entry .*\nThis cannot be undone\./);
-  assert.deepEqual({ ...options }, { title: "Clear event log", confirmLabel: "Clear" });
+  assert.match(message, /every entry .*This cannot be undone\./);
+  assert.deepEqual({ ...options }, { title: "Clear Logger", confirmLabel: "Clear" });
   assert.equal(f.requests.length, 0); assert.deepEqual(take(f), before);
   await f.change("session-b"); await confirm();
   assert.equal(f.requests.length, 0); assert.match(f.toasts[0][0], /not cleared/); assertIdle(f);

@@ -407,6 +407,7 @@ async fn an_attack_sends_its_payload_as_written() {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         },
     )
     .await
@@ -604,6 +605,7 @@ async fn what_is_said_of_a_failed_request_names_the_target_as_written() {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .await
@@ -715,6 +717,7 @@ async fn the_log_of_what_was_sent_has_no_user_and_no_query() {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let payloads = vec!["GET".to_string()];
         let to = (None, None, None);

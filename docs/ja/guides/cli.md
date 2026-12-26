@@ -16,6 +16,8 @@ sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
 sniper-cli capture browser open --yes
+sniper-cli capture http import traffic.har --dry-run
+sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -24,6 +26,9 @@ sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
+sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
@@ -32,7 +37,15 @@ TCP・UDPリレーは `sniper-cli tcp` 配下にあります。詳細は [TCP・
 
 ## Scope外リクエストのブロック
 
-`scope set-scope --block-out-of-scope true` はScope画面の **Block out-of-scope requests** スイッチと同じです。既定はオフで、セッションごとに保存され、Scopeが空なら何も止めません。オンにすると、ブラウザ、Replay、Fuzzer、スキャン、Recon、TCP・UDPリレーのいずれもScope外のホストへ接続しません。除外したホストも対象外として扱います。止めたリクエストには理由を付けて403を返し、ホストごとに最初の1件をHTTPに残します。止めたトンネルはLoggerに残ります。オンにする前から開いている接続は切りません。
+`scope set-scope --block-out-of-scope true` は、Scope画面の **Block out-of-scope requests** スイッチと同じです。既定はオフで、セッションごとに設定します。Scopeが空の間は何も止めません。
+
+オンの間、このセッションはScope外のホストに接続しません。プロキシを使うブラウザ、Replay、Fuzzer、スキャン、Recon、TCP・UDPリレーのどれが要求しても同じです。**Out of scope** に書いたホストにも接続しません。Scopeはホスト単位なので、パスを含むパターンもホスト全体に適用されます。
+
+- 止めたリクエストには、403と理由を返します。ホストごとに最初の1件がHTTPの一覧に残ります。
+- 止めたトンネルにはリクエストがないため、Loggerに残ります。
+- 判定に使うのは、リクエストの送信先のサーバーです。Intercept、Replay、Replaceルールで `Host` を変えても送信先は変わりません。変えた `Host` を理由に拒否するのは、それが **Out of scope** のホストの場合だけです。
+- オンにする前から開いている接続は切りません。
+- OASTサーバー、Reconが使う公開アーカイブ、テンプレートのダウンロードはターゲットではないため、止めません。
 
 ## セッションごとのプロキシポート
 
@@ -52,7 +65,7 @@ sniper-cli session port close --id <session-uuid> --yes
 - `session port open` は `proxy_addr` を出力します。どのセッションがアクティブであっても、そのアドレスへ送った通信はそのセッションへ記録されます。
 - セッションは削除されるまで同じポート番号を保持し、他セッションには割り当てられません。番号は18081から始まり、`127.0.0.1` のみで待ち受けます。
 - Sniper再起動直後はポートはすべて閉じています。再度開けば同じ番号が使われます。同時に開けるのは最大16ポートです。
-- アクティブセッションはメインのプロキシリスナーを使うため専用ポートを持ちません。ポートが開いているセッションには切り替えも削除もできないため、先にポートを閉じてください。閉じていないと `session switch` や `session delete` は409を返します。CLIはそのステータスしか表示しないため `session port list` で確認してください。
+- アクティブセッションはメインのプロキシリスナーを使うため専用ポートを持ちません。ポートが開いているセッションには切り替えも削除もできないため、先にポートを閉じてください。閉じていないと、`session switch` と `session delete` はその理由とともに409を返します。
 - `capture browser open --session-id` はそのセッション専用のブラウザを開きます。ポートが閉じていれば自動で開き、他セッションと共有しないブラウザプロファイルを使います。Asideは単一ウィンドウへ向けられないため、この方法では開けません。
 - `session port list` は、Sniperが開いたブラウザがそのセッションへ送信中で動作中かどうかを `browser` に示します。対象はアクティブセッションのメインポート、またはセッション専用ポートに設定されたブラウザです。UIのセッション一覧ではポートの前に地球アイコンが付きます。手動でプロキシ設定したブラウザは検知されません。
 - `session port list` は各セッションで有効なTCP・UDPリレーリスナーも `tcp` に表示します（ローカルポート、ターゲット、稼働状態）。セッションは受信可能な間だけリスナーを動かします。`tcp listeners add --session-id <session-uuid>` はポートが閉じていれば自動で開き、ポートを閉じるとリスナーも停止します。
@@ -61,7 +74,7 @@ sniper-cli session port close --id <session-uuid> --yes
 - `session switch` はプロキシリスナーの向き先だけを切り替えます。離れるセッションの進行中処理を待機し、`--force` 指定時は打ち切ります。切り替え先セッションでAPIから開始済みの処理は継続します。
 - UIはアクティブ切替なしでセッションを表示できます。UI上の「Record :8080 here」が `session switch`、「Open a port」が `session port open` に相当します。
 - セッションには作成元が記録されます。CLIは実行元のエージェント（Claude Code、Codex、または `SNIPER_ACTOR`）を記録し、UIのセッション一覧ではセッション名の前に表示します（ClaudeとCodexはアイコン、それ以外は名前）。エージェントなしで作成したセッションには何も付きません。
-- セッション一覧ではグループ整理ができます。セッションのメニュー（**Move to …**、**New group…**）、一覧上部の **New group**、またはグループへのドラッグで分類でき、グループの `+` からそのグループ内にセッションを作成できます。無所属セッションは **Default** 配下に表示されますが、これはUI側の表示名でありCLIで設定するグループではありません。CLIにとってグループとはその名前を持つセッション群であり、最後の1件が外れると消滅します。UI側では、作成・ドラッグした空のグループも保持します。
+- セッション一覧ではグループ整理ができます。セッションのメニュー（**Move to …**、**New group…**）、一覧上部の **New group**、またはグループへのドラッグで分類でき、グループの `+` からそのグループ内にセッションを作成できます。グループに属さないセッションは **Default** の下に表示されます。これはグループなしを表す一覧上の名前で、CLIでもこの名前はグループなしとして扱います。CLIにとってグループとはその名前を持つセッション群であり、最後の1件が外れると消滅します。UI側では、作成・ドラッグした空のグループも保持します。
 - セッションとグループの並び順、ピン留め、ソート順、行下部の表示項目、一覧の幅はUI専用の設定であり、CLIは参照しません。
 
 ```bash
@@ -90,9 +103,19 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+ウィンドウやほかのコマンドも、Replayタブを含むワークスペースを保存します。`replay send` と `fuzzer run` は、その保存と重なると自動でやり直します。`WORKSPACE_CONFLICT` で失敗するのは、対象のタブか下書き自体が変わっていた場合だけで、このとき何も送信していません。リクエストや攻撃を送信した後にワークスペースを保存できなかった場合、コードは `PARTIAL_APPLY` になり、結果は `error.details.record`（`--async` では `error.details.attack`）に入ります。これを理由に送り直さないでください。
+
 ## Findingsとイベントログ
 
-`findings` と `event-log` コマンドは、`findings retest`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
+`findings` と `event-log` コマンドは、`findings retest`、`check-inputs`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
+
+`findings report` は検出結果をMarkdownで出力します。内容は [Findings](http-debugging.md#findings-in-the-history) の **Copy report** と同じです。サインインに使う値と、見つかったシークレットは `[hidden]` に置き換わります。
+
+`findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。対象は、エージェントが [対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きで記録した検出結果です。POSTのようにデータを変える可能性があるリクエストには `--once` が必要で、1回だけ送ります。
+
+`findings check-inputs --request <id or number>` は、[リクエストのメニュー](http-debugging.md#checking-the-values-of-a-request) の **Check inputs…** と同じです。`says` に結果が入り、`values` の各項目には `came` が付きます。値は `reacts`（記録した `finding` 付き）、`nothing`、`unclear` のどれかです。POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。
+
+`findings hide` は、検出結果を一覧と件数から外します。再スキャンしても戻りません。`findings list --hidden` で非表示のものを一覧し、`findings unhide` で1件ずつ戻します。
 
 ## エージェントスキル
 

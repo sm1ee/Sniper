@@ -25,6 +25,7 @@ const functions = [
   "getRenderedHttpReplayDraftOwner", "isPreservedHttpReplayVersionSource",
   "canReloadWorkspaceAfterSessionAction", "reconcileSessionsAfterCompletedAction",
   "canLeaveSessionAfterDraftPreflight", "hasPendingWorkspaceStateSave",
+  "earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent",
   "validateManualRepeaterTargetInput", "isLikelyIpv6Literal",
   "persistReplayTabMetadataEdit",
   "cloneReplayTabState", "cloneRepeaterHistoryEntry",
@@ -46,7 +47,7 @@ function fixture() {
     fuzzerRequestText: "GET /local-fuzzer HTTP/1.1", fuzzerPayloadsText: "local", fuzzerNotice: "local notice",
   };
   let uuid = 0, timer = 0, editor = null;
-  const els = { replayRequestHighlight: { innerText: "" }, replayRequestEditor: { value: "" },
+  const els = { replayResponseMeta: {}, replayRequestHighlight: { innerText: "" }, replayRequestEditor: { value: "" },
     replayHostInput: { value: "" }, replayPortInput: { value: "" }, replaySchemeSelect: { value: "https" },
     replayBackButton: { disabled: true, hidden: true }, replayForwardButton: { disabled: true, hidden: true } };
   for (const input of [els.replayHostInput, els.replayPortInput]) {
@@ -57,6 +58,7 @@ function fixture() {
   const document = { activeElement: els.replayRequestHighlight, getElementById: id => id === "replayHttpVersionSelect" ? versionSelect : null };
   const context = loadFunctions(functions, {
     state, els, document, URL, TextEncoder, Blob, Uint8Array,
+    REPLAY_REQUEST_CHANGED: "The request changed since its response",
     closedReplayTabs: [], CLOSED_REPLAY_TABS_KEPT: 20, workspacePendingReplayCloses: new Map(), workspaceReplayMetadataEdits: new WeakMap(), MAX_REPLAY_TABS: 512,
     workspaceLoaded: true, workspaceStateGeneration: 0, workspaceExternalLoadGeneration: 0, workspaceExternalAppliedGeneration: 0,
     renderedHttpReplayDraftOwner: null, sessionActivationIntent: null,

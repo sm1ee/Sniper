@@ -1,9 +1,14 @@
 //! Finds what signs a session in inside a text that an agent is about to read.
 
-use std::{cell::RefCell, collections::HashSet, fmt, ops::Range, sync::LazyLock};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fmt,
+    ops::Range,
+    sync::LazyLock,
+};
 
-use aho_corasick::AhoCorasick;
-use regex::Regex;
+use regex::{Match, Regex};
 
 use crate::{
     model::percent_encode,
@@ -14,28 +19,42 @@ use crate::{
 /// Where a text was cut.
 pub const CUT: char = '…';
 /// A shorter value is a word that a text can have for another reason.
-pub(crate) const SHORTEST: usize = 16;
-/// As much of a value beside a cut tells that it is a part of it.
+pub const SHORTEST: usize = 16;
+/// A password is one all the same, where its name tells it.
+const SHORTEST_PASSWORD: usize = 4;
+/// A part of a value beside a cut is told by whole blocks of it, which lie at
+/// fixed places: its first eight bytes, the next eight and so on. The agent can
+/// write such a text too, and gets the same answer to a right and a wrong letter
+/// until it has a whole block right.
 const SHORTEST_PART: usize = 8;
+type Block = [u8; SHORTEST_PART];
 
 /// A text to look for many values in: a session can have a new cookie in every
 /// response, so a value that is not here has to be told quickly.
 pub struct Text<'a> {
     text: &'a str,
     /// Every eight bytes in a row.
-    runs: HashSet<[u8; SHORTEST_PART]>,
+    runs: HashSet<Block>,
     /// What lies between the cuts.
     pieces: Vec<Range<usize>>,
-    /// The first and the last eight bytes of each piece that a cut touches, by
-    /// `ends`: the piece, and whether it is its beginning.
-    edges: AhoCorasick,
-    ends: Vec<(usize, bool)>,
+    /// Where a cut value has a whole block next to the cut.
+    beside: HashSet<Block>,
+}
+
+/// What a block is in the values that have it.
+#[derive(Clone, Copy, Default)]
+struct Its {
+    begins_one: bool,
+    is_inside: bool,
+    /// How much of a value there is behind it at most.
+    behind: usize,
+    /// That, where it is the last whole one.
+    end: Option<usize>,
 }
 
 impl<'a> Text<'a> {
-    pub fn new(text: &'a str) -> Result<Self, aho_corasick::BuildError> {
+    pub fn new(text: &'a str) -> Self {
         let bytes = text.as_bytes();
-        let runs = bytes.windows(SHORTEST_PART);
         let mut pieces = Vec::new();
         let mut from = 0;
         for (at, cut) in text.match_indices(CUT) {
@@ -43,70 +62,171 @@ impl<'a> Text<'a> {
             from = at + cut.len();
         }
         pieces.push(from..text.len());
-        let (mut ends, mut edges) = (Vec::new(), Vec::new());
+        let mut beside = HashSet::new();
         for (index, piece) in pieces.iter().enumerate() {
-            if piece.len() < SHORTEST_PART {
-                continue;
-            }
-            if index > 0 {
-                ends.push((index, true));
-                edges.push(&bytes[piece.start..piece.start + SHORTEST_PART]);
-            }
-            if index + 1 < pieces.len() {
-                ends.push((index, false));
-                edges.push(&bytes[piece.end - SHORTEST_PART..piece.end]);
+            let shown = &bytes[piece.clone()];
+            for skipped in 0..SHORTEST_PART {
+                let begin = shown.get(skipped..).filter(|_| index > 0);
+                let end = shown.len().checked_sub(skipped);
+                let end = end.filter(|_| index + 1 < pieces.len());
+                beside.extend(begin.and_then(|it| it.first_chunk()));
+                beside.extend(end.and_then(|end| shown[..end].last_chunk()));
             }
         }
-        Ok(Self {
+        let runs = bytes.windows(SHORTEST_PART);
+        Self {
             text,
             runs: runs.map(|run| run.try_into().expect("eight")).collect(),
-            edges: AhoCorasick::new(edges)?,
             pieces,
-            ends,
-        })
+            beside,
+        }
     }
 
-    /// Where a value is, whole or as far as a cut left it.
-    pub fn find(&self, value: &str) -> Vec<Range<usize>> {
+    /// Where any of many values is, and what of the text it is: a part of one has
+    /// none. A list of tokens has one on each line, and to read the whole text for
+    /// each of them takes minutes.
+    pub fn find_all(&self, values: &HashSet<String>) -> Vec<(Range<usize>, &'a str)> {
+        let bytes = self.text.as_bytes();
+        let values = values.iter().map(|value| value.as_bytes());
+        let values: Vec<_> = values.filter(|it| it.len() >= SHORTEST).collect();
         let mut found = Vec::new();
-        if value.len() < SHORTEST {
-            return found;
-        }
-        let bytes = value.as_bytes();
-        let has = |run: &[u8]| self.runs.contains(run);
-        if has(&bytes[..SHORTEST_PART]) && has(&bytes[value.len() - SHORTEST_PART..]) {
-            let whole = self.text.match_indices(value);
-            found.extend(whole.map(|(at, value)| at..at + value.len()));
-        }
-        if self.ends.is_empty() {
-            return found;
-        }
-        for edge in self.edges.find_overlapping_iter(bytes) {
-            let (index, begins) = self.ends[edge.pattern().as_usize()];
-            let piece = self.pieces[index].clone();
-            let shown = &self.text.as_bytes()[piece.clone()];
-            // The value goes on to the left of a cut at the beginning of the
-            // piece, and to the right of one at its end.
-            let (rest, place) = if begins {
-                let rest = &bytes[edge.start()..];
-                (rest, piece.start..piece.end.min(piece.start + rest.len()))
-            } else {
-                let rest = &bytes[..edge.end()];
-                (
-                    rest,
-                    piece.start.max(piece.end.saturating_sub(rest.len()))..piece.end,
-                )
-            };
-            let cut_on_both_sides = index > 0 && index + 1 < self.pieces.len();
-            let is_part = match begins {
-                true => shown.starts_with(rest) || cut_on_both_sides && rest.starts_with(shown),
-                false => shown.ends_with(rest) || cut_on_both_sides && rest.ends_with(shown),
-            };
-            if is_part {
-                found.push(place);
+        let mut begin = Sorted::new(values.iter().map(|it| it.to_vec()).collect());
+        for at in 0..bytes.len() {
+            // Of several that begin here the longest covers the others.
+            if let Some(length) = begin.whole(&bytes[at..]) {
+                found.push((at..at + length, &self.text[at..at + length]));
             }
         }
+        if begin.left == 0 {
+            return vec![(0..self.text.len(), "")];
+        }
+        if self.pieces.len() > 1 {
+            let mut blocks = HashMap::<Block, Its>::new();
+            for value in values {
+                let (whole, _) = value.as_chunks();
+                for (index, block) in whole.iter().enumerate() {
+                    let its = blocks.entry(*block).or_default();
+                    let behind = value.len() - (index + 1) * SHORTEST_PART;
+                    its.begins_one |= index == 0;
+                    its.is_inside |= index > 0;
+                    its.behind = its.behind.max(behind);
+                    if behind < SHORTEST_PART {
+                        its.end = its.end.max(Some(behind));
+                    }
+                }
+            }
+            self.find_parts(&blocks, &mut found);
+        }
+        found.retain(|(at, _)| !at.is_empty());
         found
+    }
+
+    /// Where a cut left a part of a value.
+    fn find_parts(&self, blocks: &HashMap<Block, Its>, found: &mut Vec<(Range<usize>, &'a str)>) {
+        for (index, piece) in self.pieces.iter().enumerate() {
+            let shown = &self.text.as_bytes()[piece.clone()];
+            let its = |at: usize| blocks.get(shown.get(at..)?.first_chunk::<SHORTEST_PART>()?);
+            let is_cut = index + 1 < self.pieces.len();
+            // Whether the value of a block goes on over the end of the piece.
+            let goes_on = |its: &Its, end: usize| is_cut && its.behind > shown.len() - end;
+            // The end of one, or its middle.
+            let mut end = 0;
+            for skipped in
+                (0..SHORTEST_PART).filter(|at| index > 0 && its(*at).is_some_and(|it| it.is_inside))
+            {
+                let mut at = skipped;
+                while let Some(its) = its(at) {
+                    at += SHORTEST_PART;
+                    end = end.max(its.end.map_or(0, |behind| at + behind));
+                    if at + SHORTEST_PART > shown.len() && goes_on(its, at) {
+                        end = shown.len();
+                    }
+                }
+            }
+            let end = piece.start + end.min(shown.len());
+            found.push((piece.start..self.text.ceil_char_boundary(end), ""));
+            // The beginning of one. By place, whether blocks alone lead to the cut.
+            let mut leads = vec![false; if is_cut { shown.len() } else { 0 }];
+            let mut begin = piece.end;
+            for at in (0..leads.len()).rev() {
+                let Some(its) = its(at) else { continue };
+                let next = at + SHORTEST_PART;
+                leads[at] = match next + SHORTEST_PART > shown.len() {
+                    true => goes_on(its, next),
+                    false => leads[next],
+                };
+                if leads[at] && its.begins_one {
+                    begin = piece.start + at;
+                }
+            }
+            found.push((begin..piece.end, ""));
+        }
+    }
+
+    /// Whether a value is in the text. Beside a cut `find_all` has the last word.
+    pub fn may_have(&self, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        let (whole, _) = bytes.as_chunks::<SHORTEST_PART>();
+        let ends = [bytes.first_chunk::<SHORTEST_PART>(), bytes.last_chunk()];
+        let has = |run: Option<&Block>| run.is_some_and(|run| self.runs.contains(run));
+        bytes.len() >= SHORTEST
+            && (ends.into_iter().all(has) && self.text.contains(value)
+                || !self.beside.is_empty() && whole.iter().any(|it| self.beside.contains(it)))
+    }
+}
+
+/// Values in their order, which finds the one that a text begins with.
+struct Sorted {
+    values: Vec<Vec<u8>>,
+    /// For each the longest other one that it begins with.
+    shorter: Vec<Option<usize>>,
+    begins: HashSet<Block>,
+    /// How many bytes may still be compared. A page can be made of values that
+    /// are all alike, which takes hours: with none left, all of it is hidden.
+    left: usize,
+}
+
+impl Sorted {
+    fn new(mut values: Vec<Vec<u8>>) -> Self {
+        values.sort_unstable();
+        let (mut shorter, mut open) = (Vec::new(), Vec::<usize>::new());
+        for (index, value) in values.iter().enumerate() {
+            while open
+                .last()
+                .is_some_and(|it| !value.starts_with(&values[*it]))
+            {
+                open.pop();
+            }
+            shorter.push(open.last().copied());
+            open.push(index);
+        }
+        let begins = values.iter().filter_map(|it| it.first_chunk().copied());
+        Self {
+            begins: begins.collect(),
+            shorter,
+            values,
+            left: 1 << 31,
+        }
+    }
+
+    /// How long the longest of them is that a text begins with.
+    fn whole(&mut self, text: &[u8]) -> Option<usize> {
+        if !self.begins.contains(text.first_chunk::<SHORTEST_PART>()?) || self.left == 0 {
+            return None;
+        }
+        let before = self.values.partition_point(|it| {
+            self.left = self.left.saturating_sub(it.len().min(text.len()));
+            **it <= *text
+        });
+        let mut last = before.checked_sub(1);
+        while let Some(value) = last.map(|last| &self.values[last]) {
+            if text.starts_with(value) {
+                return Some(value.len());
+            }
+            self.left = self.left.saturating_sub(value.len());
+            last = self.shorter[last?];
+        }
+        None
     }
 }
 
@@ -144,10 +264,8 @@ impl Unseen {
             });
         }
         let mut places = places.into_inner();
-        match Text::new(text) {
-            Ok(within) => places.extend(self.0.iter().flat_map(|value| within.find(value))),
-            Err(_) => places.push(0..text.len()),
-        }
+        let found = Text::new(text).find_all(&self.0);
+        places.extend(found.into_iter().map(|(at, _)| at));
         let mut bytes = text.as_bytes().to_vec();
         for place in places {
             bytes[place].fill(0);
@@ -155,23 +273,54 @@ impl Unseen {
         String::from_utf8(bytes).expect("whole letters")
     }
 
-    /// Whether nothing of a place in a text is hidden.
-    pub fn shows(&self, text: &str, place: Range<usize>, is_head: bool) -> bool {
+    /// The words around a place in a text, and what of them is hidden. They end
+    /// before a value that they would cut, for a part of a short one is told by
+    /// nothing. None when something of the place itself is hidden.
+    pub fn around(
+        &self,
+        text: &str,
+        place: Range<usize>,
+        mut words: Range<usize>,
+        is_head: bool,
+    ) -> Option<(Range<usize>, Vec<Range<usize>>)> {
         // A value that goes on for longer is told by the cut.
         const AROUND: usize = 4 * 1024;
         let (from, to) = match is_head {
             true => (0, text.len()),
             false => (
-                text.floor_char_boundary(place.start.saturating_sub(AROUND)),
-                text.ceil_char_boundary(place.end + AROUND),
+                from_its_key(
+                    text.as_bytes(),
+                    text.floor_char_boundary(words.start.saturating_sub(AROUND)),
+                ),
+                text.ceil_char_boundary(words.end + AROUND),
             ),
         };
         let mut part = String::from_iter((from > 0).then_some(CUT));
-        let at = part.len() + place.start - from;
+        let skipped = part.len();
         part += &text[from..to];
         part.extend((to < text.len()).then_some(CUT));
         let head = if is_head { part.len() } else { 0 };
-        self.blank(&part, head)[at..].starts_with(&text[place])
+        let shown = self.blank(&part, head);
+        let is_hidden = |at: usize| {
+            shown.as_bytes().get(at - from + skipped) == Some(&0) && text.as_bytes()[at] != 0
+        };
+        if place.clone().any(is_hidden) {
+            return None;
+        }
+        while words.start > from && is_hidden(words.start - 1) && is_hidden(words.start) {
+            words.start += 1;
+        }
+        while words.end < to && is_hidden(words.end - 1) && is_hidden(words.end) {
+            words.end -= 1;
+        }
+        let mut hidden = Vec::<Range<usize>>::new();
+        for at in words.clone().filter(|at| is_hidden(*at)) {
+            match hidden.last_mut().filter(|last| last.end == at) {
+                Some(last) => last.end += 1,
+                None => hidden.push(at..at + 1),
+            }
+        }
+        Some((words, hidden))
     }
 
     /// Whether a place in a text begins or ends inside of what is hidden.
@@ -222,14 +371,109 @@ static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     let field = format!(r"(?i)([a-z][a-z0-9_.$-]*)(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
     Regex::new(&field).expect("a valid pattern")
 });
+/// What stands between the parts of a list, in JSON that is in a text too.
+const GAP: &str = r"(?:\s|\\+[nrt])*";
+/// A header up to its value: `Cookie: `, `"Cookie": "`, `"Cookie": ["`, or the
+/// two fields of a HAR file, `"name":"Cookie","value":"`.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    let value = r#"(?:\s*,\s*\\*"value\\*")?\s*:[ \t]*"#;
+    let value = format!(r#"{value}(\[{GAP})?(\\*["'])?"#);
+    let header = format!(r#"(?i)([a-z][a-z0-9_-]*)(?:\\*["'])?{value}"#);
+    Regex::new(&header).expect("a valid pattern")
+});
+/// The name of a header and its value as code and lists of pairs have them:
+/// `("Cookie", "`, `["Cookie"] = "`, `(b'cookie', b'`.
+static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    let between = format!(r"{GAP}(?:\]{GAP}=|,){GAP}");
+    let pair = format!(r#"(?i)([a-z][a-z0-9_-]*)\\*["']{between}b?(\\*["'])"#);
+    Regex::new(&pair).expect("a valid pattern")
+});
+/// A command, which goes on behind a backslash at the end of a line.
+static CURL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bcurl(?:\.exe)?\s(?:[\\^`]\r?\n|[^\n])*").expect("a valid pattern")
+});
+/// The options of it that sign in, up to a quote or with their value: `-b '`,
+/// `--user a:b`, `-sua:b`.
+static CURL_OPTION: LazyLock<Regex> = LazyLock::new(|| {
+    let option = r#"\s(?:-[a-zA-Z]*?([buU])|--(cookie|(?:proxy-)?user)\b)[ \t=]*"#;
+    let value = r#"(?:[$^]?(\\*["'])|([^\s"']+))"#;
+    Regex::new(&format!("{option}{value}")).expect("a valid pattern")
+});
+/// A field of JSON with a list of texts, up to the first of them.
+static LIST: LazyLock<Regex> = LazyLock::new(|| {
+    let list = format!(r#"(?i)([a-z][a-z0-9_.$-]*)\\*["'][ \t]*:[ \t]*\[{GAP}(\\*["'])"#);
+    Regex::new(&list).expect("a valid pattern")
+});
+/// From the end of a text in a list to the next one.
+static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"^\\*["']{GAP},{GAP}(\\*["'])"#)).expect("a valid pattern")
+});
+/// The lists of a HAR file with what was sent, up to the first of its pairs,
+/// a pair of one, and the two texts of a pair.
+static SENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(cookies|queryString|params)"\s*:\s*\["#).expect("a valid pattern")
+});
+static SENT_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^[\s,]*\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\}"#).expect("a valid pattern")
+});
+static SENT_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(name|value)"\s*:\s*"((?:[^"\\]|\\.)*)""#).expect("a valid pattern")
+});
+/// What the name of each header has that `mask` hides the value of.
+static SIGNS_IN: LazyLock<Regex> = LazyLock::new(|| {
+    let words = "(?i)cookie|auth|token|secret|session|jwt|key|credential|password";
+    Regex::new(words).expect("a valid pattern")
+});
 /// A field of a multipart form, up to its value.
 static PART: LazyLock<Regex> = LazyLock::new(|| {
-    let part = r#"(?i)[ ;]name=\\*"([^"\\\r\n]+)\\*"(?:\r?\n|\\r\\n){2}"#;
-    Regex::new(part).expect("a valid pattern")
+    let name = r#"(?i)[ ;]name=(?:\\*"([^"\\\r\n]+)\\*"|([a-z0-9_.-]+))(?:;[^\r\n]*?)?"#;
+    let end = r"(?:\r?\n|\\r\\n)";
+    let part = format!(r"{name}(?:{end}[a-z-]+:[^\r\n]*?)*{end}{{2}}");
+    Regex::new(&part).expect("a valid pattern")
+});
+/// The value of an object, or of a tag, whose name is another field of it.
+static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    let value = r#"(?i)[\s,{"'\\]value\\*["']?\s*[:=]\s*((?:\\*["'])?)"#;
+    Regex::new(value).expect("a valid pattern")
+});
+static ITS_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    let name = r#"(?i)[\s,{"'\\](?:name|key)\\*["']?\s*[:=]\s*\\*["']?([^\s"'\\<>{},]+)"#;
+    Regex::new(name).expect("a valid pattern")
+});
+/// An element of XML, and what it holds.
+static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    let element = r"(?i)<(?:[a-z0-9_-]+:)?([a-z][a-z0-9_.-]*)(?:\s[^<>]*)?>([^<>…]+)(?:<|…)";
+    Regex::new(element).expect("a valid pattern")
+});
+/// A field of a page in the browser, as `drive::tree` and ego lite write it.
+static ON_A_PAGE: LazyLock<Regex> = LazyLock::new(|| {
+    let role = "(?:textbox|searchbox|combobox|spinbutton)";
+    let sign = r#"(?:@[0-9]+ = "|\[ref=[0-9]+\]: "?)"#;
+    let field = format!(r#"{role} "([^"\n]+)" {sign}((?:[^"\\\n]|\\.)+)"#);
+    Regex::new(&field).expect("a valid pattern")
+});
+/// Where that ends.
+static PART_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"[\r\n{CUT}]|\\r\\n")).expect("a valid pattern"));
+/// A cookie that a head sets, where it stands in a text: whatever its name is.
+static SET_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+    let cookie = r#"(?i)set-cookie[ \t]*:[ \t]*[^=;\s]*=([^;\s"\\]{8,})"#;
+    Regex::new(cookie).expect("a valid pattern")
 });
 /// The end of a value in a URL that is in another, by how deep it is encoded.
 static ENCODED_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("(?i)%((?:25)*)(?:26|23|3B)").expect("a valid pattern"));
+/// The password in an address, such as `postgres://shop:…@db.example.com`.
+static IN_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    let address = r#":(?:\\*/){2}[^\s/?\#"'<>@:\\]*:([^\s/?\#"'<>,\\]+)@"#;
+    Regex::new(address).expect("a valid pattern")
+});
+/// A private key, up to where it ends or something else begins.
+static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    let begins = "-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----";
+    let key = r"((?:[A-Za-z0-9+/=:,.()\s]|-[A-Za-z0-9]|\\+[nrt])*[A-Za-z0-9+/=])";
+    Regex::new(&format!("{begins}{GAP}{key}")).expect("a valid pattern")
+});
 /// What stands beside an AWS secret key, and the runs that can be one.
 static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("(?:AKIA|ASIA)[A-Z0-9]{16}|(?i:secret.{0,20}key)").expect("a valid pattern")
@@ -237,8 +481,29 @@ static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| {
 static BASE64_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[A-Za-z0-9/+]{40,}").expect("a valid pattern"));
 
+/// No server takes a longer header, and a file can be a single line.
+const LONGEST: usize = 64 * 1024;
+/// What is longer is no label. A body can have a name on every line and no end
+/// of a value, so only this much is looked at to tell whether one is a value.
+const LONGEST_LABEL: usize = 1024;
+/// A quote with its backslashes, in JSON that is in a text of JSON six times.
+/// Each time doubles them.
+const DEEPEST: usize = 64;
 /// How far beside it an AWS secret key has its id or its name.
 const BESIDE: usize = 200;
+/// How long an object or a tag is on either side of its value.
+const OBJECT: usize = 1024;
+
+/// Where to read a text from, to look for what is hidden from `from` on: at the
+/// first line of the private key that this can be in, as no other line tells.
+pub fn from_its_key(text: &[u8], from: usize) -> usize {
+    const BEGINS: &[u8] = b"-----BEGIN ";
+    let first = from.saturating_sub(LONGEST);
+    let before = &text[first..text.len().min(from + BEGINS.len() - 1)];
+    let mut places = before.windows(BEGINS.len());
+    let last = places.rposition(|place| place == BEGINS);
+    last.map_or(from, |last| first + last)
+}
 
 /// How long the value of a field is at least when it signs in, by the name of
 /// the field. None for a name that says nothing of the kind.
@@ -254,7 +519,7 @@ fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
     if ends("password passwd passphrase pwd secret secretkey secretaccesskey privatekey")
         || is("passwordconfirm passwordconfirmation password1 password2")
     {
-        Some(4)
+        Some(SHORTEST_PASSWORD)
     } else if ["csrf", "xsrf", "captcha", "turnstile"]
         .iter()
         .any(|word| name.contains(word))
@@ -319,6 +584,28 @@ pub fn says_nothing(value: &str, password: bool) -> bool {
             .any(|word| word == lower)
 }
 
+/// Whether a value signs in under a name, whose shortest one is given. One that
+/// was `typed` stood in a form or a URL, and nobody sends a label.
+fn is_told(shortest: usize, value: &str, typed: bool) -> bool {
+    let password = shortest < SHORTEST_PART;
+    let counts =
+        password || value.len() >= SHORTEST || !value.bytes().all(|byte| byte.is_ascii_digit());
+    let nothing = match password && typed {
+        true => is_to_fill_in(value),
+        false => says_nothing(value, password),
+    };
+    value.len() >= shortest && counts && !nothing
+}
+
+/// Whether a value signs in by its name, where the two do not stand beside each
+/// other in a text.
+pub fn tells(name: &str, value: &str, typed: bool) -> bool {
+    // `user[password]`
+    let name = name.trim_end_matches(['[', ']']).rsplit('[').next();
+    let shortest = shortest(name.unwrap_or_default(), typed, false);
+    shortest.is_some_and(|shortest| value.len() > LONGEST_LABEL || is_told(shortest, value, typed))
+}
+
 /// Whether a text looks like a credential and not like a word, a time, a count
 /// or a path.
 pub fn looks_random(value: &str) -> bool {
@@ -337,6 +624,9 @@ pub fn looks_random(value: &str) -> bool {
 /// form, JSON or a file of settings. Sniper may never have seen it in a header.
 pub fn named(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
+    // Where the last long value ended, and how deep in URLs its field was if an
+    // encoded sign ended it. A field in it has a part of it, and is passed over.
+    let mut long = (0, None);
     for field in FIELD.captures_iter(text) {
         let (all, name) = (field.get(0).expect("whole"), field.get(1).expect("a name"));
         let group = |index: usize| field.get(index).map_or("", |part| part.as_str());
@@ -358,8 +648,12 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         };
         let end = if !opened.is_empty() {
             // `"password="+e+"…"`: the quote ends a text, and code follows.
-            let code =
-                name_ends_quoted.is_empty() && rest.starts_with(['+', ')', ',', ';', ']', '}']);
+            let code = name_ends_quoted.is_empty()
+                && (rest.starts_with(['+', ')', ',', ';', ']', '}'])
+                    || rest.starts_with(".concat("));
+            if opened.len() > DEEPEST {
+                continue;
+            }
             match quoted(rest, opened) {
                 Some(end) if !code => end,
                 _ => continue,
@@ -383,64 +677,157 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             if spaced.is_empty() && !gap.is_empty() {
                 continue;
             }
-            let end = rest.find(|letter: char| {
+            let depth = field.get(7).map(|depth| depth.len());
+            if all.end() < long.0 && depth >= long.1 {
+                continue;
+            }
+            let ends = |letter: char| {
                 letter.is_whitespace()
                     || "&;#\"'`<>\\[]{}".contains(letter)
                     || letter == CUT
                     // `;jsessionid=…?page=2`
                     || letter == '?' && before.ends_with(';')
-            });
-            let end = end.unwrap_or(rest.len());
-            let depth = field.get(7).map(|depth| depth.len());
-            let nested = ENCODED_END.captures_iter(&rest[..end]).find(|end| {
-                depth.is_some_and(|depth| end.get(1).map_or(0, |its| its.len()) <= depth)
-            });
-            let end = nested.map_or(end, |it| it.get(0).expect("whole").start());
+            };
+            let end = |within: &str| {
+                let end = within.find(ends);
+                let value = &within[..end.unwrap_or(within.len())];
+                let nested = depth.and_then(|depth| {
+                    ENCODED_END
+                        .captures_iter(value)
+                        .find(|end| end.get(1).map_or(0, |its| its.len()) <= depth)
+                });
+                let nested = nested.map(|it| (it.get(0).expect("whole").start(), depth));
+                nested.or(end.map(|end| (end, None)))
+            };
+            let is_code = |value: &str| {
+                value.contains('(') || !in_url && !value.bytes().any(|byte| byte.is_ascii_digit())
+            };
+            let near = &rest[..rest.floor_char_boundary(LONGEST_LABEL)];
+            let near_end = end(near);
+            if near_end.is_none() && is_code(near) {
+                continue;
+            }
+            let (end, ended_at) = near_end.or_else(|| end(rest)).unwrap_or((rest.len(), None));
             let value = rest[..end].trim_end_matches([',', '.', ')', ':']);
-            let digit = value.bytes().any(|byte| byte.is_ascii_digit());
-            if value.contains('(') || !in_url && !digit {
+            if value.len() > LONGEST_LABEL {
+                long = (all.end() + value.len(), ended_at);
+                found.push(all.end()..long.0);
+                continue;
+            }
+            if is_code(value) {
                 continue;
             }
             value.len()
         };
-        let mut value = all.end()..all.end() + end;
-        if let Some((scheme, credentials)) = text[value.clone()].split_once(' ') {
-            if is_scheme(scheme) {
-                value.start = value.end - credentials.len();
-            }
-        }
+        let value = without_scheme(text, all.end()..all.end() + end);
         let mut meant = text[value.clone()].to_string();
         for _ in 0..field.get(7).map_or(1, |depth| depth.len() / 2 + 1) {
             meant = percent_decode(&meant);
         }
-        let counts = shortest < SHORTEST / 2
-            || meant.len() >= SHORTEST
-            || !meant.bytes().all(|byte| byte.is_ascii_digit());
         let shortest = match text[value.end..].starts_with(CUT) {
             true => shortest.min(SHORTEST_PART),
             false => shortest,
         };
-        let password = shortest < SHORTEST_PART;
-        // A form has what somebody typed, and no label. A script's `;a.b=c` and
-        // `a = b` are none.
+        // A script's `;a.b=c` and `a = b` are none that was typed.
         let typed = in_url && spaced.is_empty() && !before.ends_with(';');
-        let nothing = match password && typed {
-            true => is_to_fill_in(&meant),
-            false => says_nothing(&meant, password),
-        };
-        if meant.len() >= shortest && counts && !nothing {
+        if is_told(shortest, &meant, typed) {
             found.push(value);
         }
+    }
+    // What a server writes of the fields that it got: each can be there twice.
+    // One can begin in a text of another, which a site can go on with for hours:
+    // when so much is read, all of the text is hidden.
+    let mut left = (1 << 20) + 4 * text.len();
+    for list in LIST.captures_iter(text) {
+        let Some(shortest) = shortest(&list[1], false, false) else {
+            continue;
+        };
+        let password = shortest < SHORTEST_PART;
+        let quote = list.get(2).expect("a quote");
+        let values = in_quotes(text, quote, true);
+        let end = values.last().map_or(quote.end(), |last| last.end);
+        left = left.saturating_sub(end - quote.end());
+        if left == 0 {
+            return vec![0..text.len()];
+        }
+        let values = values.into_iter().map(|at| without_scheme(text, at));
+        found.extend(
+            values.filter(|at| at.len() >= shortest && !says_nothing(&text[at.clone()], password)),
+        );
     }
     for part in PART.captures_iter(text) {
         let from = part.get(0).expect("whole").end();
         let rest = &text[from..];
-        let end = [rest.find(['\r', '\n', CUT]), rest.find("\\r\\n")];
-        let end = end.into_iter().flatten().min().unwrap_or(rest.len());
-        if shortest(&part[1], true, false).is_some_and(|shortest| end >= shortest)
+        let end = PART_END.find(rest).map_or(rest.len(), |end| end.start());
+        let name = part.get(1).or(part.get(2)).map_or("", |name| name.as_str());
+        if shortest(name, true, false).is_some_and(|shortest| end >= shortest)
             && !is_to_fill_in(&rest[..end])
         {
             found.push(from..from + end);
+        }
+    }
+    for cookie in SET_COOKIE.captures_iter(text) {
+        let value = cookie.get(1).expect("a value");
+        if !says_nothing(value.as_str(), false) {
+            found.push(value.range());
+        }
+    }
+    // Where the last value of a tag ends, which all that begin in it share, and
+    // the last long one: a value in that is a part of it.
+    let (mut tag_end, mut long) = (0, 0);
+    for value in VALUE.captures_iter(text) {
+        let (all, opened) = (value.get(0).expect("whole"), &value[1]);
+        let from = text.floor_char_boundary(all.start().saturating_sub(OBJECT));
+        let before = &text[from..=all.start()];
+        let before = &before[before.rfind(['{', '<']).unwrap_or(before.len())..];
+        let rest = &text[all.end()..];
+        let end = match (opened, before.starts_with('<')) {
+            ("", true) => {
+                if tag_end < all.end() {
+                    let end = rest.find(|letter: char| letter.is_whitespace() || letter == '>');
+                    tag_end = end.map_or(text.len(), |end| all.end() + end);
+                }
+                (tag_end < text.len()).then(|| tag_end - all.end())
+            }
+            // Code, or a number.
+            ("", false) => None,
+            _ if opened.len() > DEEPEST => None,
+            _ => quoted(rest, opened),
+        };
+        let Some(end) = end.filter(|end| all.end() + end > long) else {
+            continue;
+        };
+        let after = &rest[end..rest.ceil_char_boundary(end + OBJECT)];
+        let after = &after[..after.find(['}', '>']).unwrap_or(after.len())];
+        let mut names = [before, after]
+            .into_iter()
+            .flat_map(|part| ITS_NAME.captures_iter(part));
+        if names.any(|name| tells(&name[1], &rest[..end], false)) {
+            found.push(all.end()..all.end() + end);
+            if end > LONGEST_LABEL {
+                long = all.end() + end;
+            }
+        }
+    }
+    let apart = ELEMENT.captures_iter(text).map(|it| (it, false));
+    for (field, typed) in apart.chain(ON_A_PAGE.captures_iter(text).map(|it| (it, true))) {
+        let value = field.get(2).expect("a value");
+        let start = value.end() - value.as_str().trim_start().len();
+        let its = value.as_str().trim();
+        if tells(&field[1], its, typed) {
+            found.push(start..start + its.len());
+        }
+    }
+    for address in IN_ADDRESS.captures_iter(text) {
+        let password = address.get(1).expect("a password");
+        if is_told(SHORTEST_PASSWORD, password.as_str(), true) {
+            found.push(password.range());
+        }
+    }
+    for key in PRIVATE_KEY.captures_iter(text) {
+        let key = key.get(1).expect("a key").range();
+        if key.len() >= SHORTEST {
+            found.push(key);
         }
     }
     // The end of a value whose name was cut off.
@@ -461,12 +848,13 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
                 .map(|run| run.range())
                 .filter(|run| {
                     let key = &text[run.clone()];
+                    let near = beside.partition_point(|it| it.end + BESIDE < run.start);
+                    let mut near = beside[near..]
+                        .iter()
+                        .take_while(|it| it.start <= run.end + BESIDE);
                     run.len() == 40
                         && !key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && beside.iter().any(|it| {
-                            it.end <= run.start && run.start - it.end <= BESIDE
-                                || run.end <= it.start && it.start - run.end <= BESIDE
-                        })
+                        && near.any(|it| it.end <= run.start || run.end <= it.start)
                 }),
         );
     }
@@ -475,11 +863,164 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     found
 }
 
-/// A name without the end of an escape before it: `%3Fcode`, `\u0026code`,
-/// `\ncode`.
+/// Where a file has the value of a header that signs in. The head of a request
+/// has one on each line; a log, a command or a HAR file has them anywhere.
+pub fn in_headers(text: &str) -> Vec<Range<usize>> {
+    let found = RefCell::new(Vec::new());
+    let place = |part: &str| {
+        let start = part.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + part.len()
+    };
+    let hide = |part: &str| {
+        let word = part.split_whitespace().next().unwrap_or_default();
+        // A log goes on behind a value, and a sentence has none.
+        let part = match part.contains(char::is_whitespace) {
+            true if looks_random(word) => word,
+            true if !part.contains('=') => "",
+            _ => part,
+        };
+        if !part.is_empty() {
+            found.borrow_mut().push(place(part));
+        }
+        String::new()
+    };
+    let mut done = 0;
+    // Whether a quote is open where the last name of a header stood.
+    let (mut open, mut read) = ([false; 2], 0);
+    for header in HEADER.captures_iter(text) {
+        let (all, name) = (
+            header.get(0).expect("whole"),
+            header.get(1).expect("a name"),
+        );
+        let name = without_escape(text, name.range());
+        let is_one = SIGNS_IN.is_match(&text[name.clone()]);
+        if !is_one || all.start() < done {
+            continue;
+        }
+        let in_list = header.get(2).is_some();
+        let values = match header.get(3) {
+            Some(opened) => in_quotes(text, opened, in_list),
+            // It can stand in the quotes of an argument, or of a whole line.
+            None => {
+                for byte in text[read..name.start].bytes() {
+                    match byte {
+                        b'"' => open[0] ^= true,
+                        b'\'' => open[1] ^= true,
+                        b'\n' => open = [false; 2],
+                        _ => {}
+                    }
+                }
+                read = name.start;
+                let rest = &text[all.end()..text.floor_char_boundary(all.end() + LONGEST)];
+                let ends = |(at, byte): (usize, u8)| match byte {
+                    b'\r' | b'\n' => true,
+                    // A line that is in a text of JSON.
+                    b'\\' => rest[at + 1..].starts_with(['r', 'n']),
+                    b'"' => open[0],
+                    b'\'' => open[1],
+                    // Go prints a list without quotes.
+                    b']' => in_list,
+                    _ => false,
+                };
+                let end = rest.bytes().enumerate().position(ends);
+                vec![all.end()..all.end() + end.unwrap_or(rest.len())]
+            }
+        };
+        for value in values {
+            // A line that is in a text of JSON ends so.
+            let ends = ["\\r", "\\n"].map(|end| text[value.clone()].find(end));
+            let length = ends.into_iter().flatten().min().unwrap_or(value.len());
+            done = value.start + length;
+            mask(&text[name.clone()], &text[value.start..done], &hide);
+        }
+    }
+    for pair in PAIR.captures_iter(text) {
+        let value = in_quotes(text, pair.get(2).expect("a quote"), false).remove(0);
+        let value = &text[value];
+        // Not the next name of a list of them.
+        if SIGNS_IN.is_match(&pair[1]) && (value.contains(['=', ' ']) || looks_random(value)) {
+            mask(&pair[1], value, &hide);
+        }
+    }
+    for list in SENT.captures_iter(text) {
+        let mut rest = &text[list.get(0).expect("whole").end()..];
+        while let Some(pair) = SENT_PAIR.find(rest) {
+            let (mut name, mut value) = ("", "");
+            for part in SENT_TEXT.captures_iter(pair.as_str()) {
+                let its = part.get(2).expect("a text").as_str();
+                match &part[1] {
+                    "name" => name = its,
+                    _ => value = its,
+                }
+            }
+            // A cookie can sign in by any name.
+            let is_one = &list[1] == "cookies" && !value.is_empty();
+            if is_one || tells(&percent_decode(name), value, true) {
+                found.borrow_mut().push(place(value));
+            }
+            rest = &rest[pair.end()..];
+        }
+    }
+    for command in CURL.find_iter(text).map(|it| it.as_str()) {
+        for option in CURL_OPTION.captures_iter(command) {
+            let value = match option.get(3) {
+                Some(opened) => &command[in_quotes(command, opened, false).remove(0)],
+                None => option[4].split("\\n").next().unwrap_or_default(),
+            };
+            let name = option.get(1).or(option.get(2)).expect("an option");
+            // The name of a file has no `=`, and curl asks for a password that
+            // is not there.
+            let is_cookie = matches!(name.as_str(), "b" | "cookie");
+            if is_cookie && value.contains('=') {
+                mask("cookie", value, &hide);
+            } else if !is_cookie && value.contains(':') {
+                found.borrow_mut().push(place(value));
+            }
+        }
+    }
+    let mut found = found.into_inner();
+    found.sort_by_key(|at| (at.start, at.end));
+    found.dedup_by(|next, last| {
+        let is_in_it = next.start < last.end;
+        if is_in_it {
+            last.end = last.end.max(next.end);
+        }
+        is_in_it
+    });
+    found
+}
+
+/// Where the text is that a quote opens, and in a list those after it.
+fn in_quotes(text: &str, opened: Match, in_list: bool) -> Vec<Range<usize>> {
+    let (mut from, mut quote, mut found) = (opened.end(), opened.as_str(), Vec::new());
+    loop {
+        let rest = &text[from..text.floor_char_boundary(from + LONGEST)];
+        let end = quoted(rest, quote).or_else(|| rest.find('\n'));
+        let end = from + end.unwrap_or(rest.len());
+        found.push(from..end);
+        let next = in_list.then(|| NEXT.captures(&text[end..])).flatten();
+        let Some(next) = next.and_then(|next| next.get(1)) else {
+            return found;
+        };
+        (from, quote) = (end + next.end(), next.as_str());
+    }
+}
+
+/// The credential behind its scheme.
+fn without_scheme(text: &str, value: Range<usize>) -> Range<usize> {
+    match text[value.clone()].split_once(' ') {
+        Some((scheme, credentials)) if is_scheme(scheme) => {
+            value.end - credentials.len()..value.end
+        }
+        _ => value,
+    }
+}
+
+/// A name without the end of an escape before it: `%3Fcode`, `%5Bcode`,
+/// `\u0026code`, `\ncode`.
 fn without_escape(text: &str, name: Range<usize>) -> Range<usize> {
     let (before, its) = (&text[..name.start], &text[name.clone()]);
-    let encoded = before.strip_suffix('3').is_some_and(|before| {
+    let encoded = before.strip_suffix(['3', '5']).is_some_and(|before| {
         its.starts_with(['f', 'F', 'b', 'B']) && before.trim_end_matches("25").ends_with('%')
     });
     let escape = match its.as_bytes() {
@@ -494,14 +1035,15 @@ fn without_escape(text: &str, name: Range<usize>) -> Range<usize> {
 /// Where a text in quotes ends: at a quote like the one that opened it, with
 /// no more backslashes before it.
 fn quoted(rest: &str, opened: &str) -> Option<usize> {
+    let mut escapes = 0;
     for (at, letter) in rest.char_indices() {
         if letter == '\n' {
             return None;
         }
-        let escapes = at - rest[..at].trim_end_matches('\\').len();
         if letter == CUT || opened.ends_with(letter) && escapes < opened.len() {
             return Some(at - escapes);
         }
+        escapes = if letter == '\\' { escapes + 1 } else { 0 };
     }
     Some(rest.len())
 }
@@ -517,7 +1059,225 @@ mod tests {
 
     // Split so secret scanning does not take a test sample for a leaked key.
     const HEX: &str = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
+    const KEY: &str = concat!("PRIVATE", " KEY-----");
     const AWS: &str = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
+
+    #[test]
+    fn the_headers_in_a_file_are_found_wherever_they_stand() {
+        for (text, values) in [
+            (
+                "GET / HTTP/1.1\r\nCookie: a=1; b=2\r\n\r\nCookie: c=3",
+                vec!["1", "2", "3"],
+            ),
+            (
+                "> authorization: Bearer x.y\n< set-cookie: a=1; Path=/",
+                vec!["x.y", "1"],
+            ),
+            (
+                r#"curl -H 'Cookie: a="1"; b=2' -H "X-Api-Key: k1" http://a/"#,
+                vec!["\"1\"", "2", "k1"],
+            ),
+            (
+                r#"{"Cookie": "a=1", "Accept": "*/*", "x-api-key":"k1"}"#,
+                vec!["1", "k1"],
+            ),
+            (
+                r#"{"name": "Cookie", "value": "a=\"1\"; b=2"}, {"name": "Host", "value": "a"}"#,
+                vec!["\\\"1\\\"", "2"],
+            ),
+            (
+                r#""{\"Authorization\":\"Basic YTpi\",\"a\":\"b\"}""#,
+                vec!["YTpi"],
+            ),
+            (
+                r#"{"raw":"GET / HTTP/1.1\r\nCookie: a=1\r\nHost: a\r\n"}"#,
+                vec!["1"],
+            ),
+            (r#"{"msg":"sent Cookie: a=1","status":500}"#, vec!["1"]),
+            // In a list: Go and Caddy write one, and Node for `Set-Cookie`.
+            (
+                r#"{"Authorization":["Bearer x.y"],"Accept":["a"],"Cookie":["a=1; b=2","c=3"]}"#,
+                vec!["x.y", "1", "2", "3"],
+            ),
+            (
+                "\"Cookie\": [\n    \"a=1\",\n    \"b=2\"\n  ],\n  \"Age\": [\n    \"5\"\n  ]",
+                vec!["1", "2"],
+            ),
+            (
+                r#""{\n  \"Set-Cookie\": [\n    \"a=1; Path=/\",\n    \"b=2\"\n  ]\n}""#,
+                vec!["1", "2"],
+            ),
+            (
+                "{ 'set-cookie': [ 'a=1; Path=/', 'b=2' ], date: 'x' }",
+                vec!["1", "2"],
+            ),
+            (
+                "map[Accept:[*/*] Authorization:[Bearer x.y] Cookie:[a=1; b=2]]",
+                vec!["x.y", "1", "2"],
+            ),
+            (
+                "http://a/ Authorization: Bearer 5f2c9a71d0e84b63aa status=500",
+                vec!["5f2c9a71d0e84b63aa"],
+            ),
+            (
+                "Authorization: Digest username=\"a\", response=\"b\"",
+                vec!["username=\"a\", response=\"b\""],
+            ),
+            // The options of curl, on as many lines as the command has.
+            (
+                "curl 'http://a/' -b 'connect.sid=s%3Aq8; _app=9f' -H 'Accept: a'",
+                vec!["s%3Aq8", "9f"],
+            ),
+            (
+                "curl http://a/ \\\n  -su admin:pw \\\n  --cookie \"a=1\"\nsort -u a:b",
+                vec!["admin:pw", "1"],
+            ),
+            (
+                "curl -uadmin:pw -b cookies.txt -bc=3 -b $'d=4' --user me",
+                vec!["admin:pw", "3", "4"],
+            ),
+            (
+                r#"{"cmd":"curl --user \"a:b c\" http://a/ -b a=1\n"}"#,
+                vec!["a:b c", "1"],
+            ),
+            // Source code, and the pairs of a list.
+            (
+                r#"x.setRequestHeader("Authorization", "Bearer x.y"); h['cookie'] = 'a=1'"#,
+                vec!["x.y", "1"],
+            ),
+            (
+                r#"[["Cookie","a=1; b=2"],["x-api-key","5f2c9a71d0e84b63aa"],["vary","cookie"]]"#,
+                vec!["1", "2", "5f2c9a71d0e84b63aa"],
+            ),
+            ("[(b'authorization', b'Basic YTpi')]", vec!["YTpi"]),
+            // What a HAR file has of a URL, a form and the cookies.
+            (
+                r#"{"queryString": [{"name":"page","value":"tk81Lmz0"}, {"name":"token","value":"tk81Lmz1"}],
+                "postData":{"params":[{"name":"user","value":"Hunter"},{"value":"Hunter","name":"password"}],
+                "text":""},"cookies":[],"headers":[{"name":"token2","value":"Hunter"}]}"#,
+                vec!["tk81Lmz1", "Hunter"],
+            ),
+            (
+                r#""cookies":[{"name":"a","value":"1\"]","path":"/","httpOnly":true},
+                {"name":"b","value":""},{"name":"c","value":"dark"}],"name":"d","value":"2""#,
+                vec!["1\\\"]", "dark"],
+            ),
+            (
+                r#"["Cookie","Authorization","Content-Type","X-Requested-With"], ["token","a b"]"#,
+                vec![],
+            ),
+            // What says something about one, or has no value of its own.
+            (
+                "Cookie: the browser keeps it. Authorization: Users need a role.",
+                vec![],
+            ),
+            (
+                "Cookie: a=[hidden by Sniper: value 1]\nAuthorization: Bearer {{token}}",
+                vec![],
+            ),
+            ("a: b, monkey: banana, keys: 3, next_token: null", vec![]),
+        ] {
+            let found: Vec<_> = in_headers(text).into_iter().map(|at| &text[at]).collect();
+            assert_eq!(found, values, "{text}");
+        }
+        // Many lines of them are read in a moment, and one long line is.
+        let begun = std::time::Instant::now();
+        assert_eq!(
+            in_headers(&"INFO Cookie: a=1\n".repeat(120_000)).len(),
+            120_000
+        );
+        in_headers(&"token:x,key:y ".repeat(150_000));
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn a_body_that_is_made_to_take_long_is_read_in_a_moment() {
+        // The names of many values, whose ends are far away or nowhere.
+        const SIZE: usize = 256 * 1024;
+        let many = |part: &str| part.repeat(SIZE / part.len());
+        let id = concat!("AKIA", "0123456789ABCDEF ");
+        let deeper = |field: &str| -> String {
+            let quote = |deep| format!("{field}{}\"", "\\".repeat(deep));
+            (0..700).map(quote).collect()
+        };
+        let begun = std::time::Instant::now();
+        for text in [
+            format!("{{\"password\":\"{}", many("\\")),
+            deeper("token:"),
+            deeper("{name=token,value="),
+            many(&format!("<name=token{}", ",value=".repeat(100))),
+            many("token=,"),
+            many("token=://,"),
+            many("a.token=(,"),
+            many("token%3D"),
+            many("token%3D") + "%26",
+            many("token%3Dsid=("),
+            many(r#"; name=\"password\"\r\n\r\n"#),
+            many(r#""token":["a","#),
+            format!(r#""token":[{}"#, many(r#""a","#)),
+            many(id) + &many(&format!("{AWS} ")),
+            many("://a:b"),
+            format!("://{}", many(":b@")),
+            many(&format!("-----BEGIN {KEY}")),
+            format!("-----BEGIN {KEY}{}", many("\\")),
+        ] {
+            named(&text);
+            assert!(begun.elapsed().as_secs() < 90, "{}", &text[..30]);
+        }
+        for text in [
+            many("\"token:x\","),
+            many("token:x,"),
+            many("token:[x,"),
+            many(r"cookie: \n"),
+            many("\"cookie\",\""),
+            format!("curl {}", many(" -b'")),
+            many(r#""cookies":[{"#),
+            many(r#""params":[{"a":""#),
+            format!(r#""cookies":[{}"#, many(r#"{"name":"a","value":"b"},"#)),
+        ] {
+            in_headers(&text);
+            assert!(begun.elapsed().as_secs() < 90, "{}", &text[..30]);
+        }
+        // Lists that begin in one another, each of which goes on to the end.
+        let lists = r"'a','a','token\':[\'a',".repeat(SIZE / 50);
+        assert_eq!(named(&lists), [0..lists.len()]);
+        assert!(begun.elapsed().as_secs() < 90, "{:?}", begun.elapsed());
+        let lists = r#"{"token":["a1B2c3D4","e5F6g7H8"]}"#.repeat(SIZE / 50);
+        assert_eq!(told(&lists).len(), 2 * (SIZE / 50));
+        // All of a long value is hidden, and what comes behind it is read.
+        let long = "a1B2,token=".repeat(1_000);
+        let text = format!("id=1&token={long}&sid={HEX}&page=2");
+        assert_eq!(told(&text), [&long, HEX]);
+    }
+
+    // Values that are all alike, and texts in which one begins at each letter.
+    #[test]
+    fn values_that_are_alike_are_found_in_a_moment() {
+        let alike = |count: usize| "x".repeat(count);
+        let nested: Vec<_> = (16..1_400).map(alike).collect();
+        let long = 500_000;
+        let begun = std::time::Instant::now();
+        for (values, text) in [
+            (vec![alike(long)], format!("…{}z", alike(long - 1))),
+            (
+                vec![alike(long)],
+                nested.iter().map(|value| format!("…{value}")).collect(),
+            ),
+            (nested.clone(), alike(1 << 20)),
+            (nested.clone(), format!("{}y", alike(600)).repeat(1_700)),
+            (
+                nested
+                    .into_iter()
+                    .chain([format!("y{}", alike(long))])
+                    .collect(),
+                format!("y{}", alike(long)).repeat(2),
+            ),
+        ] {
+            let shown = Unseen(values.into_iter().collect()).blank(&text, 0);
+            assert!(!shown.contains(&alike(16)));
+            assert!(begun.elapsed().as_secs() < 90, "{:?}", begun.elapsed());
+        }
+    }
 
     #[test]
     fn a_text_is_searched_without_what_is_hidden_in_it() {
@@ -572,20 +1332,55 @@ mod tests {
         let unseen = Unseen::default();
         let shows = |part: &str| {
             let at = text.find(part).unwrap();
-            unseen.shows(&text, at..at + part.len(), false)
+            let place = at..at + part.len();
+            unseen.around(&text, place.clone(), place, false).is_some()
         };
         assert!(shows("some words") && shows("access_token\":\"") && shows("alice"));
         assert!(!shows("a1B2a1B2") && !shows("token\":\"a1B2"));
+        // Each line of a key is short, and only its first one says what it is.
+        let lines = "lQVYBGcAAAABDAC7\n".repeat(600);
+        let key = format!("{words}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{lines}");
+        for text in [
+            format!("{key}=ab3d\n-----END PGP PRIVATE KEY BLOCK-----\nsome words"),
+            format!(
+                "{key}\n-----END PGP PRIVATE KEY BLOCK-----\n{}",
+                &words[..4_000]
+            ),
+        ] {
+            let at = text.rfind("some words").unwrap();
+            let end = text.rfind("DAC7").unwrap();
+            let shown = |place: Range<usize>, words| unseen.around(&text, place, words, false);
+            assert!(shown(end..end + 4, end..end + 4).is_none());
+            let (words, hidden) = shown(at..at + 4, at.saturating_sub(4_400)..at + 4).unwrap();
+            let shown = words.filter(|at| !hidden.iter().any(|it| it.contains(at)));
+            let shown: String = shown.map(|at| char::from(text.as_bytes()[at])).collect();
+            assert!(!shown.contains("lQVYBG"), "{shown}");
+        }
         let end = text.rfind("a1B2\"").unwrap();
         let middle = text.find(&long).unwrap() + long.len() / 2;
         for at in [end, middle] {
-            assert!(!unseen.shows(&text, at..at + 4, false), "{at}");
+            let around = unseen.around(&text, at..at + 4, at..at + 4, false);
+            assert!(around.is_none(), "{at}");
         }
         // A short value is told by the name of its header alone.
         let head = format!("X-Note: {words}\nCookie: theme=dark");
         let at = head.len() - 4;
-        assert!(!unseen.shows(&head, at..at + 2, true));
-        assert!(unseen.shows(&head, at - 6..at, true));
+        let around = |place: Range<usize>| unseen.around(&head, place.clone(), place, true);
+        assert!(around(at..at + 2).is_none());
+        assert!(around(at - 6..at).is_some());
+        // The words around a place end before a value they would cut.
+        let text = r#"{"password":"Vb7kQ2","a":1,"token":"Zt5mR8rr"}"#;
+        let at = text.find("\"a\"").unwrap();
+        for width in 1..text.len() {
+            let words = at.saturating_sub(width)..(at + 3 + width).min(text.len());
+            let (words, hidden) = unseen.around(text, at..at + 3, words, false).unwrap();
+            for place in [13..19, 36..44] {
+                let is_whole = words.start <= place.start && place.end <= words.end;
+                let is_out = place.end <= words.start || words.end <= place.start;
+                assert!(is_whole || is_out, "{width}: {words:?}");
+                assert_eq!(hidden.contains(&place), is_whole, "{width}: {hidden:?}");
+            }
+        }
     }
 
     #[test]
@@ -616,6 +1411,8 @@ mod tests {
             r#"{"refresh_token": "<>", "expires_in": 3600}"#,
             r#"{"body":"{\"clientSecret\":\"<>\",\"id\":1}"}"#,
             r#"{"api_key":"<>"}"#,
+            r#"{"query":{"access_token":["<>"],"page":["2"]}}"#,
+            r#"{"headers":{"Authorization": ["Bearer <>"], "Age": ["1"]}}"#,
             r#"{"authorization":"Bearer <>"}"#,
             "var apiKey = '<>';",
             "id: 1\nDB_PASSWORD=<>\nport: 2",
@@ -625,6 +1422,8 @@ mod tests {
             "user%5Bpassword%5D=<>&x=1",
             "grant_type=password&client_secret=<>",
             "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n<>\r\n--b--",
+            // The head of an answer that could not be read.
+            "HTTP/1.1 302 Found\r\nno header\r\nSet-Cookie: c=<>; HttpOnly\r\nX-A: 1\r\n",
         ] {
             let text = text.replace("<>", HEX);
             assert_eq!(told(&text), [HEX], "{text}");
@@ -636,6 +1435,7 @@ mod tests {
             (r#"{"password":"a\"b&c d9"}"#, ""),
             (r#"{"password":"a\"b&c9","x":1}"#, r#"a\"b&c9"#),
             (r#"{"password":12345678}"#, "12345678"),
+            (r#"{"password":["hunter2","hunter3"]}"#, "hunter2|hunter3"),
             ("a=1&newPassword=p%26ss1&b=2", "p%26ss1"),
         ] {
             assert_eq!(told(text).join("|"), value, "{text}");
@@ -657,6 +1457,27 @@ mod tests {
         let part =
             "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmy pass word\r\n";
         assert_eq!(told(part), ["my pass word"]);
+        // In the address of a database, and a key that no name stands beside.
+        for (text, value) in [
+            ("url: postgres://shop:Hunter@db.example.com:5432/shop", "Hunter"),
+            ("redis://:p@ss!9@cache.example.com, a@b", "p@ss!9"),
+            (r#"{"db":"mysql:\/\/shop:x1y2z3@db.example.com\/shop"}"#, "x1y2z3"),
+            (
+                "a\n-----BEGIN RSA <KEY>\nMIIEowIBAAKCAQEA\nu1SU1LfVLPHCozMx\n-----END RSA <KEY>\nb",
+                "MIIEowIBAAKCAQEA\nu1SU1LfVLPHCozMx",
+            ),
+            (
+                r"k = '-----BEGIN <KEY>\nMIIEowIBAAKCAQEA\n-----END <KEY>'",
+                "MIIEowIBAAKCAQEA",
+            ),
+            (
+                "-----BEGIN EC <KEY>\nProc-Type: 4,ENCRYPTED\n\nMHcCAQEEIIGk…",
+                "Proc-Type: 4,ENCRYPTED\n\nMHcCAQEEIIGk",
+            ),
+        ] {
+            let text = text.replace("<KEY>", KEY);
+            assert_eq!(told(&text), [value], "{text}");
+        }
         // As far as a cut left it.
         let cut = format!("/cb?access_token={}…", &HEX[..12]);
         assert_eq!(told(&cut), [&HEX[..12]]);
@@ -664,6 +1485,62 @@ mod tests {
         assert_eq!(told(&cut), [HEX]);
         let cut = format!("…{}\",\"expires_in\":3600…", &HEX[4..]);
         assert_eq!(told(&cut), [&HEX[4..]]);
+    }
+
+    #[test]
+    fn a_name_in_another_field_tells_as_one_beside_the_value() {
+        for (name, value, typed, tells) in [
+            ("password", "Vb7kQ2", false, true),
+            ("newPassword", "Xy9pL4sW1", false, true),
+            ("user[password_confirmation]", "Vb7kQ2", true, true),
+            ("tokens[token][]", "tk81Lmz0", true, true),
+            ("X-Password", "correct-horse-battery", true, true),
+            // A label, a place to fill in, one too short, a count, another name.
+            ("password", "Password", false, false),
+            ("password", "Password", true, true),
+            ("password", "<password>", true, false),
+            ("token", "tk81Lmz", false, false),
+            ("token", "20261224", false, false),
+            ("csrf_token", "tk81Lmz0", false, false),
+            ("user[name]", "tk81Lmz0", true, false),
+            ("password_hint", "tk81Lmz0", true, false),
+        ] {
+            assert_eq!(super::tells(name, value, typed), tells, "{name}: {value}");
+        }
+        for text in [
+            r#"[{"name":"user","value":"alice"},{"name":"password","value":"<>"}]"#,
+            r#"[{"value":"<>","type":"text","name":"token"},{"name":"user","value":"alice"}]"#,
+            r#"{ "key" : "api_key", "name" : "Key", "value" : "<>" }"#,
+            r#"{"body":"{\"name\":\"password\",\"value\":\"<>\"}"}"#,
+            "f({name:'password',value:'<>'})",
+            "<input name=\"token\" type=hidden value=\"<>\"> <b>alice</b>",
+            "<input value='<>' name='token'/>",
+            "<input type=hidden name=token value=<>>",
+            "<password><></password>",
+            "<s:Envelope><wsse:Password Type=\"a#b\">\n <>\n</wsse:Password></s:Envelope>",
+            "…<password><>…",
+            "--b\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; name=password\r\n\r\n<>\r\n",
+            "; name=\"password\"; charset=utf-8\r\nContent-Type: text/plain\r\n\r\n<>\r\n--b--",
+            r#"{"body":"; name=\"token\"\r\nContent-Type: text/plain\r\n\r\n<>\r\n--b"}"#,
+            "?user%5Bpassword_confirmation%5D=<>&a=1",
+            "textbox \"API token\" @12 = \"<>\" required",
+            "- textbox \"Your password\" [ref=24]: <>\n- button \"Save\"",
+        ] {
+            let text = text.replace("<>", "Vb7kQ2mZ");
+            assert_eq!(told(&text), ["Vb7kQ2mZ"], "{text}");
+        }
+        for text in [
+            r#"[{"name":"password","value":"Password"},{"name":"user","value":"Vb7kQ2mZ"}]"#,
+            r#"{"name":"password","label":"x"},{"name":"user","value":"Vb7kQ2mZ"}"#,
+            "f({name:'password',value:e.pass1})",
+            "<input name=password type=password><input name=q value=Vb7kQ2mZ>",
+            "<password>Your password</password><td>password</td><td>Vb7kQ2mZ</td>",
+            "<token></token><user>Vb7kQ2mZ</user>",
+            "heading \"Change password\" [ref=4]: Vb7kQ2mZ",
+            "; name=\"password\"\r\n\r\n\r\nVb7kQ2mZ",
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
     }
 
     #[test]
@@ -699,6 +1576,7 @@ mod tests {
             r#"{"password":"password","access_token":"string","secret":"true"}"#,
             r#"{"password":"login.form.password","api_key":"header"}"#,
             r#"{"type":"password","autocomplete":"new-password"}"#,
+            r#"{"password":["This field is required."],"token":["Required"]}"#,
             // Empty, and a place to fill in.
             r#"{"access_token":"","password":null,"token":[],"secret":{}}"#,
             r#"{"access_token":"{{token}}","password":"<password>","token":"${token}"}"#,
@@ -707,43 +1585,73 @@ mod tests {
             // Code.
             "var t={password:e.password,token:t.token};n.password=r.password;f('&password='+e+'&a=1')",
             "(\"password:\"),a?t.format(\"x1y2z3\"):0",
+            r#"n="?access_token=".concat(t.access_token,"&token_type=refresh_token")"#,
+            "f('-----BEGIN <KEY>'+e+'-----END <KEY>');g('MIIEowIBAAKCAQEA')",
+            "-----BEGIN PUBLIC KEY-----\nMIIEowIBAAKCAQEA\n-----END PUBLIC KEY-----",
+            // An address without a password, and one to fill in.
+            "http://example.com:8080/a@b http://example.com:8080, a@b http://example.com:8080?a@b",
+            "ssh://git@example.com:22/a postgres://shop:${PASSWORD}@db.example.com/shop",
             // Another part of the page.
             "/orders?password=\n\nResponse 200\nhunter22",
             "…orders/2026/list-of-orders?page=2…",
             "",
         ] {
-            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+            let text = text.replace("<KEY>", KEY);
+            assert!(told(&text).is_empty(), "{text}: {:?}", told(&text));
         }
     }
 
     #[test]
     fn a_value_is_found_whole_and_where_a_cut_goes_through_it() {
+        let find = |value: &str, text: &str| {
+            let values = HashSet::from([value.to_string()]);
+            let (text, mut shown) = (Text::new(text), Vec::new());
+            for (at, _) in text.find_all(&values) {
+                assert!(text.may_have(value), "{}", text.text);
+                shown.push(text.text[at].to_string());
+            }
+            shown.sort();
+            shown.dedup();
+            shown
+        };
         for (text, there) in [
             ("a 0123456789abcdefghij b", &["0123456789abcdefghij"][..]),
             // Cut before its end, after its beginning, and on both sides.
             ("id=0123456789abc… b", &["0123456789abc"]),
             ("…89abcdefghij\" b", &["89abcdefghij"]),
-            ("a …3456789abcd… b", &["3456789abcd"]),
-            ("…abcdefghij 0123456789…", &["abcdefghij", "0123456789"]),
+            ("a …3456789abcdef… b", &["3456789abcdef"]),
+            (
+                "…6789abcdefghij 0123456789…",
+                &["0123456789", "6789abcdefghij"],
+            ),
+            // One that is whole beside a cut, and more behind it.
+            ("…0123456789abcdefghij…", &["0123456789abcdefghij"]),
+            ("… 0123456789abcdefghijkl…", &["0123456789abcdefghij"]),
+            // The letters beside a whole block are not compared.
+            ("id=01234567xyz… b", &["01234567xyz"]),
+            ("a 0123456789abc b… c", &["0123456789abc b"]),
+            ("…xy89abcdefzzzz b", &["xy89abcdefzzzz"]),
+            ("…xy89abcdefz…", &["xy89abcdefz"]),
             // Not a part of it, or too little to tell.
             ("a 0123456789abc b", &[]),
-            ("a 0123456789abc b… c", &[]),
+            ("a 0123456789abc b, c… d", &[]),
             ("id=0123… b", &[]),
+            ("id=0123456789abcdex…", &[]),
+            ("…abcdefghij…", &[]),
             ("…3456789abcd b", &[]),
             ("a … b", &[]),
             ("", &[]),
         ] {
-            let mut found = Text::new(text).unwrap().find("0123456789abcdefghij");
-            found.sort_by_key(|place| place.start);
-            found.dedup();
-            let found: Vec<_> = found.into_iter().map(|place| &text[place]).collect();
-            assert_eq!(found, there, "{text}");
+            assert_eq!(find("0123456789abcdefghij", text), there, "{text}");
         }
         // A short value is a word like any other.
-        assert!(Text::new("a dark b").unwrap().find("dark").is_empty());
+        assert!(!Text::new("a dark b").may_have("dark"));
+        assert!(find("dark", "a dark b").is_empty());
         // Letters of more than one byte, beside a cut and in the value.
         let text = "키 비밀번호가나다라마… 끝";
-        let found = Text::new(text).unwrap().find("비밀번호가나다라마바사");
-        assert_eq!(found, ["키 ".len().."키 비밀번호가나다라마".len()]);
+        let value = "비밀번호가나다라마바사";
+        assert_eq!(find(value, text), ["비밀번호가나다라마"]);
+        assert_eq!(find(value, "…라마바사아 끝"), ["라마바사"]);
+        assert_eq!(find(value, "…라마바자차 끝"), Vec::<String>::new());
     }
 }

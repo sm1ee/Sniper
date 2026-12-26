@@ -37,8 +37,8 @@ use uuid::Uuid;
 use crate::{
     agent::{
         self,
-        acts::{in_the_browser, read_act, Act, Destination},
-        hidden::{touches, Text, Unseen},
+        acts::{in_the_browser, is_as_allowed, read_act, Act, Allowed, Destination, CHANGED},
+        hidden::{touches, Unseen},
         is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
         Outgoing, Place, Step, RUN_HEADER,
     },
@@ -51,7 +51,7 @@ use crate::{
     history_selection::{host_counts, selection_token, HistorySelection},
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
     model::{
-        BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
+        places_in, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
         RequestTargetOverride,
     },
     proxy,
@@ -62,7 +62,7 @@ use crate::{
     sequence::{self, SequenceDefinition},
     session::{SessionContext, SessionListing},
     sign_ins,
-    state::AppState,
+    state::{AppState, WorkspaceUpdateGuard},
     store::{BodySearchRequest, BodySearchSides, ListFilters, TransactionListPage},
     target::{TargetHostNode, TargetPathNode},
     ui_settings::AppUiSettingsSnapshot,
@@ -473,10 +473,14 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/app.js", script!("app.js"))
         .route("/tcp-capture.js", script!("tcp-capture.js"))
         .route("/agent.js", script!("agent.js"))
+        .route("/agent-code.js", script!("agent-code.js"))
         .route("/replay-changes.js", script!("replay-changes.js"))
         .route("/sign-ins.js", script!("sign-ins.js"))
         .route("/access.js", script!("access.js"))
         .route("/at-once.js", script!("at-once.js"))
+        .route("/check-change.js", script!("check-change.js"))
+        .route("/around.js", script!("around.js"))
+        .route("/inputs.js", script!("inputs.js"))
         .route("/fuzzer-workflow.js", script!("fuzzer-workflow.js"))
         .route("/grpc-envelope.js", script!("grpc-envelope.js"))
         .route("/graphql-query.js", script!("graphql-query.js"))
@@ -512,6 +516,8 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/templates/library/auto-update",
             post(crate::templates::library::set_auto_update),
         )
+        .route("/api/import", post(crate::import::import))
+        .route("/api/import/:id", delete(crate::import::remove))
         .route("/api/vulndata", get(crate::vulndata::get_status))
         .route("/api/vulndata/update", post(crate::vulndata::start_update))
         .route("/api/vulndata/import", post(crate::vulndata::import))
@@ -535,7 +541,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/templates", get(crate::templates::library::list))
         .route(
             "/api/templates/scans",
-            get(crate::templates::scan::list).post(crate::templates::scan::start),
+            get(crate::templates::scan::list).post(crate::templates::scan::start_allowed),
         )
         .route("/api/templates/scans/:id", get(crate::templates::scan::get))
         .route(
@@ -546,6 +552,9 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/access/checks",
             get(crate::access::list).post(crate::access::start),
         )
+        .route("/api/access/change", post(crate::access::change::check))
+        .route("/api/access/around", post(crate::access::around::check))
+        .route("/api/access/inputs", post(crate::access::inputs::check))
         .route("/api/access/checks/:id", get(crate::access::get))
         .route("/api/access/checks/:id/stop", post(crate::access::stop))
         .route("/api/templates/:id", get(crate::templates::library::get))
@@ -575,6 +584,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/session-groups/rename", post(rename_session_group))
         .merge(crate::sign_ins::routes::routes())
         .merge(crate::recheck::routes())
+        .merge(crate::not_called::scripts::routes())
         .route(
             "/api/runtime",
             get(get_runtime_settings).post(update_runtime_settings),
@@ -636,6 +646,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/findings", get(list_findings).post(add_finding))
         .route("/api/findings/count", get(count_findings))
         .route("/api/findings/:id", get(get_finding))
+        .route("/api/findings/report", get(crate::report::report))
         .route("/api/findings/hide", post(hide_findings))
         .route("/api/findings/clear", post(clear_findings))
         .route("/api/findings/rescan", post(rescan_findings))
@@ -782,6 +793,8 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/turn", get(agent_turn))
         .route("/api/agent/picture/:id", get(agent_picture))
         .route("/api/agent/captured/:number", get(agent_captured_picture))
+        .route("/api/agent/file", get(agent_file).post(make_agent_file))
+        .route("/api/agent/files", get(agent_files))
         .route("/api/agent/choice", post(choose_agent))
         .route("/api/agent/settings", post(set_agent_settings))
         .route("/api/agent/answer", post(answer_agent))
@@ -977,6 +990,9 @@ async fn unseen_by(
     Some(state.unseen(session, wanted).await)
 }
 
+const OWN_SESSION: &str =
+    "The agent changes only the session it works in, so name that one as the session.";
+
 /// Holds a run of the agent to what the person lets it do. A run that was
 /// stopped does nothing, not even read.
 async fn agent_run_guard(
@@ -991,8 +1007,14 @@ async fn agent_run_guard(
     let Some(session) = state.agents.session_of(&token) else {
         return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
     };
-    // For those who write to it from outside: it would wait for itself.
-    if request.uri().path() == "/api/agent/turn" {
+    let closed = match request.uri().path() {
+        // For those who write to it from outside: it would wait for itself.
+        "/api/agent/turn" | "/api/agent/files" => true,
+        // For a page in Render: a read that sends a request to any address.
+        "/api/render-resource" => true,
+        _ => false,
+    };
+    if closed {
         return (StatusCode::FORBIDDEN, crate::agent::acts::NOT_FOR_THE_AGENT).into_response();
     }
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
@@ -1003,6 +1025,7 @@ async fn agent_run_guard(
             | "/api/agent/open"
             | "/api/agent/step"
             | "/api/agent/hidden"
+            | "/api/agent/file"
             | "/api/sign-ins/put"
             | "/api/replay/send"
             | "/api/workspace-state"
@@ -1032,9 +1055,19 @@ async fn agent_run_guard(
         "/api/recon/jobs" => Some(Job::Recon),
         _ => None,
     };
+    // A route that reads it from the query alone, and finds none there, takes
+    // the session that the proxy records into.
+    let query = parts.uri.query().unwrap_or_default();
+    let in_query = |(name, _): (std::borrow::Cow<str>, std::borrow::Cow<str>)| name == "session_id";
+    if !url::form_urlencoded::parse(query.as_bytes()).any(in_query) {
+        let path = parts.uri.path();
+        let named = format!("{path}?{query}&session_id={session}").parse();
+        parts.uri = named.expect("a path, a query and an id make an address");
+    }
+    // For a route that reads more than its call says.
+    parts.extensions.insert(Arc::new(act.clone()));
     if parts.uri.path() == "/api/browser/page" {
-        // A round holds to what was allowed, and says itself how far it came.
-        parts.extensions.insert(Arc::new(act.clone()));
+        // A round says itself how far it came.
         act.done.clear();
     }
     let mut response = next.run(Request::from_parts(parts, body.into())).await;
@@ -1111,10 +1144,14 @@ async fn allow_act(
                 | "/api/templates/passive"
                 | "/api/templates/auto/templates"
         );
+    // These read it from the body alone.
+    let in_body = matches!(path, "/api/runtime" | "/api/browser/launch")
+        || path.starts_with("/api/fuzzer/attacks/");
     if named.iter().any(|id| Uuid::parse_str(id) != Ok(session))
         || (named.is_empty() && !of_no_session)
+        || (in_body && fields["session_id"].is_null())
     {
-        return Err("The agent changes only the session it works in.".to_string());
+        return Err(OWN_SESSION.to_string());
     }
     let look = || async {
         let context = resolve_session_for_required_id(state, Some(session))
@@ -1136,7 +1173,7 @@ async fn allow_act(
     let grant = state.agents.allow(token, &act, &scope).await?;
     let (now, scope, context) = look().await?;
     if now != act {
-        return Err("It changed while the person looked at it. Ask again.".to_string());
+        return Err(CHANGED.to_string());
     }
     let by_person = state.agents.take_allowance(token, grant, &act, &scope)?;
     // Looking a name up tells it to others, so not before this.
@@ -1297,7 +1334,7 @@ fn format_authority_for_origin(host: &str, port: u16, scheme: &str) -> String {
     }
 }
 
-fn authorities_equivalent_for_origin(left: &str, right: &str, scheme: &str) -> bool {
+pub(crate) fn authorities_equivalent_for_origin(left: &str, right: &str, scheme: &str) -> bool {
     let left = authority_to_origin_parts(left, scheme);
     let right = authority_to_origin_parts(right, scheme);
     matches!((left, right), (Some(left), Some(right)) if left == right)
@@ -1536,6 +1573,10 @@ fn validate_transaction_query(query: &TransactionQuery) -> std::result::Result<(
     }
     if let Some(status) = query.status {
         validate_status_code(status).ok_or_else(|| invalid_status_filter(&status))?;
+    }
+    // One would win without a word. A delete refuses the pair in these words too.
+    if query.status.is_some() && query.status_range.is_some() {
+        return Err("status and status_range cannot be combined".to_string());
     }
     validate_row_filter_values(
         query.status_classes.as_deref(),
@@ -1802,28 +1843,36 @@ fn validate_request_as_written(
     if request.path.is_empty() {
         return Err("request path is required".to_string());
     }
-    // A break would start a line that no check of where a request goes has
-    // seen as a header.
-    let breaks = |text: &String| text.contains(['\r', '\n']);
-    if breaks(&request.path) {
+    if has_a_break(&request.path) {
         return Err("request path must not have a line break".to_string());
     }
-    for header in &request.headers {
-        if header.name.is_empty() {
-            return Err("request header name is required".to_string());
-        }
-        if breaks(&header.name) || header.name.contains(':') {
-            return Err(format!("invalid request header name: {}", header.name));
-        }
-        if breaks(&header.value) {
-            return Err(format!("invalid request header value for {}", header.name));
-        }
-    }
+    validate_headers_as_written(&request.headers)?;
     // A template placeholder like {{var}} in a Base64 body decodes only after
     // variable substitution.
     let decodes_later = stored_draft && request.body.contains("{{") && request.body.contains("}}");
     if request.try_body_bytes().is_err() && !decodes_later {
         return Err("request body is not valid base64".to_string());
+    }
+    Ok(())
+}
+
+/// A break would start a line that no check of where a request goes has seen as
+/// a header.
+fn has_a_break(text: &str) -> bool {
+    text.contains(['\r', '\n'])
+}
+
+fn validate_headers_as_written(headers: &[HeaderRecord]) -> std::result::Result<(), String> {
+    for header in headers {
+        if header.name.is_empty() {
+            return Err("request header name is required".to_string());
+        }
+        if has_a_break(&header.name) || header.name.contains(':') {
+            return Err(format!("invalid request header name: {}", header.name));
+        }
+        if has_a_break(&header.value) {
+            return Err(format!("invalid request header value for {}", header.name));
+        }
     }
     Ok(())
 }
@@ -2041,18 +2090,12 @@ pub(crate) fn canonicalize_intercept_forward_request(
     Ok(request)
 }
 
-/// The editors read where a request goes from its `Host`. One that came through
-/// a tunnel may name another site there than the host the tunnel goes to, and
-/// an edit that leaves `Host` alone does not send it elsewhere.
+/// An edit changes what a held request says, and never where it goes. The
+/// editors read that from its `Host`, and whoever changes `Host` tests what the
+/// server does with it.
 pub(crate) fn keep_held_destination(held: &EditableRequest, edited: &mut EditableRequest) {
-    fn host(request: &EditableRequest) -> Option<&str> {
-        let mut headers = request.headers.iter();
-        let header = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
-        Some(header.value.trim())
-    }
-    if host(held) == host(edited) && host(edited) == Some(edited.host.as_str()) {
-        edited.host.clone_from(&held.host);
-    }
+    edited.scheme.clone_from(&held.scheme);
+    edited.host.clone_from(&held.host);
 }
 
 fn canonicalize_intercept_forward_response(
@@ -2849,7 +2892,8 @@ fn validate_workspace_ws_tab(
             .map_err(|_| format!("invalid WebSocket header at index {index}"))?;
         headers.push(header);
     }
-    validate_ws_replay_headers(&headers)?;
+    validate_ws_replay_header_limits(&headers)?;
+    validate_headers_as_written(&headers)?;
 
     if !tab.ws_message_type.trim().is_empty() {
         validate_ws_message_kind(&tab.ws_message_type)?;
@@ -3295,6 +3339,12 @@ pub(crate) fn normalize_replay_http_version(
     }
 }
 
+/// The version that a captured row goes out in again. None where Sniper cannot
+/// send its own, such as the HTTP/3 of an imported one: the connection settles it.
+pub(crate) fn version_to_send_again(captured: Option<&str>) -> Option<String> {
+    normalize_replay_http_version(captured).unwrap_or_default()
+}
+
 impl From<TransactionListPage> for TransactionPageResponse {
     fn from(page: TransactionListPage) -> Self {
         Self {
@@ -3495,6 +3545,10 @@ struct InterceptForwardPayload {
     /// it came and dropped the change.
     #[serde(default)]
     edited: Option<bool>,
+    /// The places of the headers that the edit has without a space after the
+    /// colon.
+    #[serde(default)]
+    unspaced: Vec<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3523,6 +3577,10 @@ struct ReplaySendPayload {
     target: Option<RequestTargetOverride>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
+    /// The headers that were typed without a space after the colon, by their
+    /// place among the headers.
+    #[serde(default)]
+    unspaced: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4199,7 +4257,7 @@ async fn acquire_workspace_update_session(
     state: &Arc<AppState>,
     target_session_id: Uuid,
     expected_active_session_id: Option<Uuid>,
-) -> ApiResult<(Arc<SessionContext>, OwnedMutexGuard<()>)> {
+) -> ApiResult<(Arc<SessionContext>, WorkspaceUpdateGuard)> {
     check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
     let active_session = state.session().await;
     // A save for a session that is gone gets no workspace back. The active
@@ -4209,10 +4267,9 @@ async fn acquire_workspace_update_session(
         && proxy::pending_session_context(target_session_id).is_none()
         && !state.sessions.contains_session(target_session_id)
     {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", target_session_id));
     }
-    let workspace_update_lock = state.workspace_update_lock(target_session_id).await;
-    let workspace_update_guard = workspace_update_lock.lock_owned().await;
+    let workspace_update_guard = state.workspace_update_guard(target_session_id).await;
     check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
     let active_session = state.session().await;
     let session = if target_session_id == active_session.id() {
@@ -4225,7 +4282,7 @@ async fn acquire_workspace_update_session(
     } else if let Some(session) = proxy::pending_session_context(target_session_id) {
         session
     } else if !state.sessions.contains_session(target_session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", target_session_id));
     } else {
         state
             .session_context_for_id_operation_locked(target_session_id)
@@ -4235,11 +4292,24 @@ async fn acquire_workspace_update_session(
     Ok((session, workspace_update_guard))
 }
 
+/// The parts of a Replay tab that make its request.
+fn what_it_sends(tab: &ReplayTabState) -> impl PartialEq + '_ {
+    let target = (&tab.target_scheme, &tab.target_host, &tab.target_port);
+    let version = &tab.http_version_mode;
+    (&tab.request_text, &tab.base_request, version, target)
+}
+
 async fn update_workspace_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(mut snapshot): Json<WorkspaceStateSnapshot>,
 ) -> Response {
+    // Its cards and its grants are those of its own session, so nothing holds
+    // it back in the tabs of another.
+    let of_the_run = agent_token(&headers).map(|token| state.agents.session_of(token));
+    if of_the_run.is_some_and(|its| its.is_none() || its != snapshot.session_id) {
+        return (StatusCode::FORBIDDEN, OWN_SESSION).into_response();
+    }
     let Some(target_session_id) = snapshot.session_id else {
         let active_session = state.session().await;
         let mut current = active_session.workspace.snapshot().await;
@@ -4270,6 +4340,18 @@ async fn update_workspace_state(
     }
     if let Err(error) = validate_workspace_state(&snapshot) {
         return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    if let Some(token) = agent_token(&headers) {
+        let before = &current.replay.tabs;
+        let changed = snapshot.replay.tabs.iter().filter(|tab| {
+            let same =
+                |it: &ReplayTabState| it.id == tab.id && what_it_sends(it) == what_it_sends(tab);
+            !before.iter().any(same)
+        });
+        let changed: Vec<_> = changed.map(|tab| tab.id.clone()).collect();
+        if let Err(why) = state.agents.change_tabs(token, &changed) {
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
     }
     snapshot.session_id = Some(session.id());
     match state
@@ -4743,9 +4825,15 @@ fn ws_replay_connection_owner_conflict_response(owner_session_id: Uuid) -> Respo
         .into_response()
 }
 
+/// A caller that names a session and a request, or two requests, cannot tell
+/// from a 404 alone which of them is not there.
+pub(crate) fn there_is_no(what: &str, id: Uuid) -> Response {
+    (StatusCode::NOT_FOUND, format!("There is no {what} {id}.")).into_response()
+}
+
 fn session_load_failure_response(session_id: Uuid, error: anyhow::Error) -> Response {
     if error.to_string().contains("was not found") {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("session", session_id);
     }
     tracing::warn!(
         %error,
@@ -4792,7 +4880,7 @@ pub(crate) async fn resolve_read_session_for_optional_id(
         return Ok(session);
     }
     if !state.sessions.contains_session(target_session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", target_session_id));
     }
     state
         .read_session_context_for_id(target_session_id)
@@ -4860,7 +4948,7 @@ pub(crate) async fn guard_session_write_operation(
     let operation_lock = state.session_operation_lock(session.id()).await;
     let guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session.id()) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session.id()));
     }
     if require_still_active && state.sessions.active_session_id() != session.id() {
         return Err(active_session_conflict_response(state));
@@ -4874,10 +4962,22 @@ pub(crate) async fn begin_session_proxy_operation(
     expected_active_session_id: Option<Uuid>,
     expected_workspace_revision: Option<u64>,
 ) -> std::result::Result<proxy::ActiveProxySessionGuard, Response> {
+    let owner =
+        || proxy::remember_active_proxy_session_owner(session.id(), proxy::PROXY_WORK_REPLAY);
+    // A request does not wait for a save of the workspace, which has the lock
+    // for seconds on a busy disk. If the save still has it after the work is
+    // announced, a delete or a switch that comes next finds the work.
+    let saved = || state.workspace_is_updated(session.id());
+    let beside_a_save = (expected_workspace_revision.is_none() && saved())
+        .then(owner)
+        .filter(|_| saved());
     let operation_lock = state.session_operation_lock(session.id()).await;
-    let _operation_guard = operation_lock.lock().await;
+    let _operation_guard = match &beside_a_save {
+        Some(_) => None,
+        None => Some(operation_lock.lock().await),
+    };
     if !state.sessions.contains_session(session.id()) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session.id()));
     }
     if let Some(response) = expected_active_session_conflict_response(
         state,
@@ -4891,10 +4991,7 @@ pub(crate) async fn begin_session_proxy_operation(
     {
         return Err(response);
     }
-    Ok(proxy::remember_active_proxy_session_owner(
-        session.id(),
-        proxy::PROXY_WORK_REPLAY,
-    ))
+    Ok(beside_a_save.unwrap_or_else(owner))
 }
 
 async fn resolve_session_for_required_id(
@@ -4914,19 +5011,19 @@ async fn guard_ws_replay_connection_owner_read(
     session_id: Uuid,
 ) -> std::result::Result<OwnedMutexGuard<()>, Response> {
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     let operation_lock = state.session_operation_lock(session_id).await;
     let guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     match state.ws_replay.owner_session_id(id).await {
         Some(owner_session_id) if owner_session_id == session_id => Ok(guard),
         Some(owner_session_id) => Err(ws_replay_connection_owner_conflict_response(
             owner_session_id,
         )),
-        None => Err(StatusCode::NOT_FOUND.into_response()),
+        None => Err(there_is_no("WebSocket connection", id)),
     }
 }
 
@@ -4939,12 +5036,12 @@ async fn guard_ws_replay_connection_owner_operation(
 ) -> std::result::Result<OwnedMutexGuard<()>, Response> {
     let session_id = session.id();
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     let operation_lock = state.session_operation_lock(session_id).await;
     let guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     if let Some(response) = expected_active_session_conflict_response(
         state,
@@ -4963,7 +5060,7 @@ async fn guard_ws_replay_connection_owner_operation(
         Some(owner_session_id) => Err(ws_replay_connection_owner_conflict_response(
             owner_session_id,
         )),
-        None => Err(StatusCode::NOT_FOUND.into_response()),
+        None => Err(there_is_no("WebSocket connection", id)),
     }
 }
 
@@ -5505,19 +5602,27 @@ async fn get_finding(
     let id = ok_or_return!(parse_uuid_param(&id));
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    match session.scanner.get(id).await {
-        Some(mut finding) => {
-            if finding
-                .rule_id
-                .starts_with(crate::vulndata::findings::RULE_PREFIX)
-            {
-                finding.detail =
-                    crate::vulndata::findings::detail(state.vulndata.index().as_deref(), &finding);
-            }
-            Json(finding).into_response()
-        }
-        None => StatusCode::NOT_FOUND.into_response(),
+    match finding_of(&state, &session, id).await {
+        Some(finding) => Json(finding).into_response(),
+        None => there_is_no("finding", id),
     }
+}
+
+/// A finding with the detail that it has today.
+pub(crate) async fn finding_of(
+    state: &AppState,
+    session: &SessionContext,
+    id: Uuid,
+) -> Option<crate::scanner::ScannerFinding> {
+    let mut finding = session.scanner.get(id).await?;
+    if finding
+        .rule_id
+        .starts_with(crate::vulndata::findings::RULE_PREFIX)
+    {
+        finding.detail =
+            crate::vulndata::findings::detail(state.vulndata.index().as_deref(), &finding);
+    }
+    Some(finding)
 }
 
 #[derive(Deserialize)]
@@ -5597,6 +5702,7 @@ async fn add_finding(
         location: None,
         check,
         hidden: false,
+        also_at: Vec::new(),
     };
     let generation = session.scanner.clear_generation();
     let Some(id) = session.list_finding(finding, generation).await else {
@@ -5630,6 +5736,12 @@ async fn hide_findings(
     let (scanner, hidden) = (&session.scanner, payload.hidden);
     let changed = scanner.set_hidden(&payload.ids, hidden).await;
     if changed.is_empty() {
+        for id in &payload.ids {
+            // It is as it was asked for already.
+            if scanner.get(*id).await.is_some() {
+                return Json(serde_json::json!({ "ids": changed })).into_response();
+            }
+        }
         return (StatusCode::NOT_FOUND, "There is no such finding.").into_response();
     }
     if let Err(error) = session.persist_state_only().await {
@@ -5735,8 +5847,26 @@ async fn rescan_findings(
             chrono::Utc::now(),
         )
     };
+    // Neither is there right after a start, nor when its file cannot be read. What
+    // the rescan does not look for it must not take away.
+    let known = state.vulndata.index();
+    let mut not_looked_for = Vec::new();
+    if known.is_none() && config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
+        not_looked_for.push(crate::vulndata::findings::RULE_PREFIX);
+    }
+    // Before the set: the state changes last.
+    let library = state.templates.status();
+    let passive_templates = state.templates.passive_set();
+    let is_unread = match library.state {
+        crate::templates::library::TaskState::Loading => true,
+        crate::templates::library::TaskState::Idle => false,
+        _ => library.library.is_none(),
+    };
+    if passive_templates.is_none() && is_unread {
+        not_looked_for.push(crate::templates::PASSIVE_RULE_PREFIX);
+    }
     // Disabling a noisy template and rescanning is how its findings go away.
-    let rescan_templates = match state.templates.passive_set() {
+    let rescan_templates = match passive_templates {
         Some(set) => {
             let (include, exclude) = session.runtime.scope_lists().await;
             Some(crate::scanner::RescanTemplates {
@@ -5747,15 +5877,18 @@ async fn rescan_findings(
         }
         None => None,
     };
+    let rescan = crate::scanner::Rescan::new(config)
+        .with_templates(rescan_templates)
+        .with_known_vulnerabilities(known)
+        .with_history(Some(Arc::clone(&session.store)))
+        .with_scope(session.runtime.scope_lists().await);
+    let rules = rescan.rules();
     let Some((rescan, unreadable)) = session
         .store
         .visit_records(
-            crate::scanner::Rescan::new(config)
-                .with_templates(rescan_templates)
-                .with_known_vulnerabilities(state.vulndata.index())
-                .with_history(Some(Arc::clone(&session.store)))
-                .with_scope(session.runtime.scope_lists().await),
-            |rescan, record| rescan.scan(record),
+            rescan,
+            move |record| rules.look(record),
+            |rescan, record, found| rescan.add(record, found),
         )
         .await
     else {
@@ -5791,6 +5924,7 @@ async fn rescan_findings(
             (finding.found_at >= started_at && !scanned.contains(&finding.record_id))
                 || finding.outlives_rescan()
                 || finding.hidden
+                || (not_looked_for.iter()).any(|prefix| finding.rule_id.starts_with(prefix))
         })
         .cloned()
         .collect();
@@ -6632,6 +6766,9 @@ fn service_map_catalog(
 }
 
 const SERVICE_MAP_ERROR_HEADER: &str = "x-sniper-service-map-error";
+/// How many bodies a whole-history map has yet to read. Not there once it has
+/// read them all.
+const SERVICE_MAP_WAITING_HEADER: &str = "x-sniper-service-map-waiting";
 
 #[derive(Clone, Copy, Debug)]
 enum ServiceMapReadError {
@@ -6748,6 +6885,13 @@ async fn get_target_service_map_impl(
     let worker_include = include.clone();
     let worker_exclude = exclude.clone();
     let worker_session = session.clone();
+    // The window shows nothing until its first map is there; for the next ones it
+    // has a tag. The CLI has none either, but never asks for a fresh one.
+    let read_for = if fresh && !headers.contains_key(header::IF_NONE_MATCH) {
+        crate::store::FIRST_LIBRARY_READS
+    } else {
+        crate::store::MORE_LIBRARY_READS
+    };
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some((paused, resume)) = worker_hook {
@@ -6759,12 +6903,12 @@ async fn get_target_service_map_impl(
         if all_rows {
             let store = &worker_session.store;
             if let Some((bytes, tag)) = store.cached_service_map_with_etag(&cache_key, fresh) {
-                return Ok((bytes, tag, None, permit));
+                return Ok((bytes, tag, 0, None, permit));
             }
             let started = std::time::Instant::now();
             let token = store.service_map_history_token();
-            let (mut map, complete) = store
-                .service_map_all_rows_blocking(
+            let (mut map, waiting) = store
+                .service_map_all_rows(
                     worker_session.id(),
                     catalog,
                     &row_filters,
@@ -6772,6 +6916,7 @@ async fn get_target_service_map_impl(
                     origin,
                     &worker_include,
                     &worker_exclude,
+                    read_for,
                 )
                 .map_err(|error| match error {
                     crate::store::ServiceMapStreamError::HistoryChanged => {
@@ -6792,10 +6937,10 @@ async fn get_target_service_map_impl(
                 cache_key,
                 token,
                 started.elapsed(),
-                complete,
+                waiting == 0,
                 bytes.clone(),
             );
-            return Ok((bytes, tag, None, permit));
+            return Ok((bytes, tag, waiting, None, permit));
         }
         let (snapshot, epoch) = worker_session
             .store
@@ -6823,10 +6968,10 @@ async fn get_target_service_map_impl(
             serde_json::to_vec(&map).map_err(|_| ServiceMapReadError::BuildFailed)?,
         );
         let tag = crate::store::service_map_etag(&bytes);
-        Ok::<_, ServiceMapReadError>((bytes, tag, Some(epoch), permit))
+        Ok::<_, ServiceMapReadError>((bytes, tag, 0, Some(epoch), permit))
     })
     .await;
-    let (bytes, tag, epoch, _permit) = match result {
+    let (bytes, tag, waiting, epoch, _permit) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ServiceMapReadError::BuildFailed.into_response(),
@@ -6874,6 +7019,7 @@ async fn get_target_service_map_impl(
             .into_response();
     }
     (
+        (waiting > 0).then(|| [(SERVICE_MAP_WAITING_HEADER, waiting.to_string())]),
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
             (header::ETAG, tag),
@@ -7047,6 +7193,8 @@ struct ServiceMapParametersQuery {
     origin: String,
     method: String,
     path: String,
+    #[serde(default)]
+    operation: Option<String>,
 }
 
 // One endpoint's parameters, read on request. It reads retained request
@@ -7081,7 +7229,13 @@ async fn get_target_service_map_parameters(
     Json(
         session
             .store
-            .service_map_parameters(session.id(), &query.origin, &query.method, &query.path)
+            .service_map_parameters(
+                session.id(),
+                &query.origin,
+                &query.method,
+                &query.path,
+                query.operation.as_deref(),
+            )
             .await,
     )
     .into_response()
@@ -7141,11 +7295,7 @@ async fn get_target_service_map_not_called(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    // It looks at every row and compares every path: no work for a thread that
-    // the proxy needs.
-    let runtime = tokio::runtime::Handle::current();
-    let read = move || runtime.block_on(crate::not_called::read(&session));
-    match tokio::task::spawn_blocking(read).await {
+    match crate::not_called::read_aside(session).await {
         Ok(list) => Json(list).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -7567,12 +7717,32 @@ async fn get_target_site_map(
     headers: HeaderMap,
     Query(query): Query<TargetSiteMapQuery>,
 ) -> Response {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (include, exclude) = session.runtime.scope_lists().await;
+    let endpoints = session.recon.site_map_endpoints();
+    // Scope asks again every 1.2 seconds, and building the list of a large history
+    // takes a while. All that is in the list is in here, read ahead of the rows:
+    // one that comes meanwhile makes the next read build it again.
+    let built_from = format!(
+        "{:?}|{include:?}|{exclude:?}|{:x}",
+        session.store.history_token().await,
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(&endpoints)
+    );
+    let head = |tag| {
+        [
+            (header::ETAG, tag),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ]
+    };
+    let known = session.store.site_map_tag(&built_from);
+    if let Some(tag) = known.filter(|tag| holds_tagged(&headers, tag)) {
+        return (StatusCode::NOT_MODIFIED, head(tag)).into_response();
+    }
     let hosts = target_site_map_hosts(
         session.store.site_map_records(&include, &exclude).await,
-        session.recon.site_map_endpoints(),
+        endpoints,
     );
 
     let mut site_map = Vec::with_capacity(hosts.len());
@@ -7600,7 +7770,7 @@ async fn get_target_site_map(
             host: host.host.clone(),
             schemes: host.schemes,
             request_count: host.request_count,
-            in_scope: session.runtime.is_in_scope(&host.host).await,
+            in_scope: crate::scope::is_host_in_scope(&host.host, &include, &exclude),
             paths,
         });
     }
@@ -7613,18 +7783,15 @@ async fn get_target_site_map(
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
         }
     };
-    // Scope asks again every 1.2 seconds, and a large history's paths are
-    // megabytes: the tag lets it keep the ones it holds.
+    // A large history's paths are megabytes: the tag lets Scope keep the ones it
+    // holds.
     let tag = crate::store::service_map_etag(&bytes);
-    let unchanged = holds_tagged(&headers, &tag);
-    let head = [
-        (header::ETAG, tag),
-        (header::CACHE_CONTROL, "no-store".to_string()),
-    ];
-    if unchanged {
-        return (StatusCode::NOT_MODIFIED, head).into_response();
+    session.store.keep_site_map_tag(built_from, tag.clone());
+    if holds_tagged(&headers, &tag) {
+        return (StatusCode::NOT_MODIFIED, head(tag)).into_response();
     }
-    (head, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    let kind = [(header::CONTENT_TYPE, "application/json")];
+    (head(tag), kind, bytes).into_response()
 }
 
 fn target_site_map_hosts(
@@ -8270,7 +8437,7 @@ async fn read_browser_page(
 /// Uses the browser step by step, once the guard has let the steps through.
 async fn use_browser_page(
     State(state): State<Arc<AppState>>,
-    allowed: Option<axum::Extension<Arc<Act>>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(wanted): Json<drive::Wanted>,
 ) -> Response {
@@ -8447,8 +8614,8 @@ async fn get_transaction(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.store.get(id).await {
-        Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        Some(record) => Json(record.with_answered_connect()).into_response(),
+        None => there_is_no("request", id),
     }
 }
 
@@ -8487,7 +8654,10 @@ async fn update_transaction_annotations(
         .update_annotations_durable_with_client(
             id,
             payload.color_tag,
-            payload.user_note,
+            // An empty note is none, as in the window.
+            payload
+                .user_note
+                .map(|note| note.filter(|it| !it.is_empty())),
             payload.client_id,
             payload.client_version,
         )
@@ -8499,7 +8669,7 @@ async fn update_transaction_annotations(
             }
             Json(update.summary).into_response()
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => there_is_no("request", id),
         Err(error) => {
             tracing::warn!(
                 ?error,
@@ -8515,6 +8685,15 @@ async fn update_transaction_annotations(
 enum InterceptQueueKind {
     Request,
     Response,
+}
+
+impl InterceptQueueKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Request => "held request",
+            Self::Response => "held response",
+        }
+    }
 }
 
 async fn list_intercept_queue(
@@ -8542,11 +8721,11 @@ async fn get_intercept_queue_item(
     Ok(match kind {
         InterceptQueueKind::Request => match session.intercepts.get(id).await {
             Some(record) => Json(record).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
+            None => there_is_no(kind.name(), id),
         },
         InterceptQueueKind::Response => match session.response_intercepts.get(id).await {
             Some(record) => Json(record).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
+            None => there_is_no(kind.name(), id),
         },
     })
 }
@@ -8571,7 +8750,7 @@ async fn drop_intercept_queue_item(
             .map(|it| it.named()),
     };
     let Some(dropped) = held else {
-        return Ok(StatusCode::NOT_FOUND.into_response());
+        return Ok(there_is_no(kind.name(), id));
     };
     let _operation_guard = guard_session_write_operation(&state, &session, require_active).await?;
     let _mutation_guard = session.mutation_guard().await;
@@ -8582,14 +8761,14 @@ async fn drop_intercept_queue_item(
     // Info: what the person chose to do is no problem.
     let (title, about, action_label) = match kind {
         InterceptQueueKind::Request => {
-            if let Err(error) = session.intercepts.drop_request(id).await {
-                return Ok(intercept_action_error_status(&error).into_response());
+            if session.intercepts.drop_request(id).await.is_err() {
+                return Ok(there_is_no(kind.name(), id));
             }
             ("Request dropped", None, "request intercept drop")
         }
         InterceptQueueKind::Response => {
-            if let Err(error) = session.response_intercepts.drop_response(id).await {
-                return Ok(intercept_action_error_status(&error).into_response());
+            if session.response_intercepts.drop_response(id).await.is_err() {
+                return Ok(there_is_no(kind.name(), id));
             }
             (
                 "Response dropped",
@@ -8685,12 +8864,13 @@ async fn forward_intercept(
     let (session, require_active) =
         ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
     let Some(intercept_record) = session.intercepts.get(id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("held request", id);
     };
     let by_agent = agent_token(&headers).is_some();
-    let payload_edited = payload
-        .edited
-        .unwrap_or_else(|| payload.request != intercept_record.request);
+    let payload_edited = payload.edited.unwrap_or_else(|| {
+        payload.request != intercept_record.request || !payload.unspaced.is_empty()
+    });
+    let typed = payload.request.headers.clone();
     let request = if payload_edited {
         let mut edited = payload.request;
         keep_held_destination(&intercept_record.request, &mut edited);
@@ -8700,9 +8880,10 @@ async fn forward_intercept(
             // What is refused here stays held, for another edit.
             let chain = session.runtime.upstream_proxy().await;
             match validate_runnable_editable_request(&edited) {
-                Ok(()) => proxy::check_edit(&state, &chain, &mut edited, by_agent)
+                // The length that this adds is added again, with its note, as it goes.
+                Ok(()) => proxy::check_edit(&state, &chain, &mut edited.clone(), by_agent)
                     .await
-                    .map(|()| edited)
+                    .map(|_| edited)
                     .map_err(|error| error.to_string()),
                 Err(error) => Err(error),
             }
@@ -8713,6 +8894,7 @@ async fn forward_intercept(
         // path; avoid rejecting non-editable headers/framing on unedited forwards.
         intercept_record.request
     };
+    let unspaced = places_in(&request.headers, &typed, &payload.unspaced);
     let forwarded = proxy::request_for_the_log(&request.method, &request.host, &request.path);
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
@@ -8721,12 +8903,14 @@ async fn forward_intercept(
         .event_log
         .snapshot(Some(state.config.max_entries))
         .await;
-    if let Err(error) = session
+    // Its client can be gone by now: this has waited for a save of the session.
+    if session
         .intercepts
-        .forward_from(id, request, payload_edited, by_agent)
+        .forward_from(id, request, payload_edited, by_agent, unspaced)
         .await
+        .is_err()
     {
-        return intercept_action_error_status(&error).into_response();
+        return there_is_no("held request", id);
     }
     session
         .event_log
@@ -8904,11 +9088,7 @@ async fn clear_transactions(
             Err(error) => return saved_transaction_delete_error(error),
         };
         session.listed_refusals.forget();
-        // Even when nothing was removed: clearing again after a failed purge finds
-        // nothing to delete, and is the only way left to take it off disk.
-        let purged = state
-            .purge_deleted_transactions_mutation_locked(&session, true)
-            .await;
+        // Before the purge, which saves the session: nothing else would save this.
         session
             .event_log
             .push_about(
@@ -8918,6 +9098,11 @@ async fn clear_transactions(
                 format!("{} removed", count_of(removed, "captured request")),
                 "history",
             )
+            .await;
+        // Even when nothing was removed: clearing again after a failed purge finds
+        // nothing to delete, and is the only way left to take it off disk.
+        let purged = state
+            .purge_deleted_transactions_mutation_locked(&session, true)
             .await;
 
         Json(serde_json::json!({
@@ -9039,7 +9224,7 @@ async fn update_intercept_rule(
             .iter()
             .any(|rule| rule.id == id)
         {
-            return StatusCode::NOT_FOUND.into_response();
+            return there_is_no("intercept rule", id);
         }
         drop(read_guard);
         // Do not repair inactive session files for a missing-ID request.
@@ -9057,7 +9242,7 @@ async fn update_intercept_rule(
         let _mutation_guard = session.mutation_guard().await;
         let previous = session.intercept_rules.snapshot().await;
         let Some(mut rule) = previous.iter().find(|rule| rule.id == id).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
+            return there_is_no("intercept rule", id);
         };
         // Merge on the server under the mutation lock, never from a stale CLI snapshot.
         payload.apply(&mut rule);
@@ -9112,7 +9297,7 @@ async fn delete_intercept_rule(
         }
         StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND.into_response()
+        there_is_no("intercept rule", id)
     }
 }
 
@@ -9145,7 +9330,7 @@ async fn forward_response_intercept(
     let (session, require_active) =
         ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
     let Some(mut intercept_record) = session.response_intercepts.get(id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("held response", id);
     };
     let payload_edited = payload
         .edited
@@ -9167,12 +9352,13 @@ async fn forward_response_intercept(
         .event_log
         .snapshot(Some(state.config.max_entries))
         .await;
-    if let Err(error) = session
+    if session
         .response_intercepts
         .forward(id, intercept_record.response, payload_edited)
         .await
+        .is_err()
     {
-        return intercept_action_error_status(&error).into_response();
+        return there_is_no("held response", id);
     }
     session
         .event_log
@@ -9267,7 +9453,7 @@ async fn get_sequence(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.sequence.get_definition(id).await {
         Some(definition) => Json(definition).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("sequence", id),
     }
 }
 
@@ -9345,12 +9531,13 @@ async fn delete_sequence(
         }
         StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND.into_response()
+        there_is_no("sequence", id)
     }
 }
 
 async fn run_sequence(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<SequenceRunPayload>,
@@ -9373,6 +9560,9 @@ async fn run_sequence(
         Some(def) => def,
         None => return (StatusCode::NOT_FOUND, "Sequence not found").into_response(),
     };
+    if let Err(why) = is_as_allowed(&allowed, || serde_json::json!(definition)) {
+        return (StatusCode::CONFLICT, why).into_response();
+    }
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -9421,7 +9611,7 @@ async fn get_sequence_run(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.sequence.get_run(id).await {
         Some(run) => Json(run).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("sequence run", id),
     }
 }
 
@@ -9522,18 +9712,31 @@ async fn send_replay(
             let grant = headers
                 .get("x-sniper-agent-grant")
                 .and_then(|value| Uuid::parse_str(value.to_str().ok()?).ok());
-            let request = Outgoing::new(&payload.request, payload.target.as_ref());
+            let mut request = Outgoing::new(&payload.request, payload.target.as_ref());
+            request.holds_another = proxy::can_hold_another(&state, &payload.request).await;
             let scope = session.runtime.scope_lists().await;
-            match state
+            let taken = state
                 .agents
-                .take_grant(token, session.id(), grant, &request, &scope)
-            {
-                Ok(agent) => proxy::SentFrom::Agent(agent.name()),
+                .take_grant(token, session.id(), grant, &request, &scope);
+            let taken = taken.and_then(|(agent, shown)| {
+                if let Some(shown) = &shown {
+                    let target = payload.target.as_ref();
+                    let version = http_version.as_deref();
+                    shown.lets_out(&payload.request, target, version, &payload.unspaced)?;
+                }
+                Ok((agent, shown.is_some()))
+            });
+            match taken {
+                // A rule can still make one of it, which no card has shown.
+                Ok((agent, true)) if request.holds_another => {
+                    proxy::SentFrom::AgentAllowed(agent.name())
+                }
+                Ok((agent, _)) => proxy::SentFrom::Agent(agent.name()),
                 Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
             }
         }
     };
-    match proxy::try_send_replay_request_for_session(
+    match proxy::send_replay_at_once(
         state,
         session,
         payload.request,
@@ -9541,6 +9744,8 @@ async fn send_replay(
         payload.source_transaction_id,
         http_version,
         sent_from,
+        None,
+        &payload.unspaced,
     )
     .await
     {
@@ -9623,14 +9828,12 @@ struct AgentMessagePayload {
     /// In base64.
     #[serde(default)]
     pictures: Vec<String>,
+    #[serde(default)]
+    files: Vec<AgentFilePayload>,
 }
 
 /// The bytes of the pictures of a message, or why they are not taken.
 fn read_agent_pictures(pictures: &[String]) -> Result<Vec<Vec<u8>>, String> {
-    if pictures.len() > pictures::MOST {
-        let most = pictures::MOST;
-        return Err(format!("A message takes {most} images at most."));
-    }
     let read = pictures.iter().map(|picture| {
         let bytes = base64::engine::general_purpose::STANDARD.decode(picture);
         let bytes = bytes.unwrap_or_default();
@@ -9648,11 +9851,20 @@ async fn message_agent(
         return (StatusCode::NOT_FOUND, "There is no such session.").into_response();
     }
     let from = named_actor(&headers).or_else(|| actor_label(payload.from.as_deref()?));
-    if payload.text.trim().is_empty() && payload.pictures.is_empty() {
+    let beside = payload.pictures.len() + payload.files.len();
+    if payload.text.trim().is_empty() && beside == 0 {
         return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
     }
-    let pictures = match read_agent_pictures(&payload.pictures) {
-        Ok(pictures) => pictures,
+    if beside > pictures::MOST {
+        let most = pictures::MOST;
+        let why = format!("A message takes {most} images and files at most.");
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    }
+    let files = payload.files.into_iter().map(|file| (file.name, file.text));
+    let taken = agent::files::given(files)
+        .and_then(|files| Ok((read_agent_pictures(&payload.pictures)?, files)));
+    let (pictures, files) = match taken {
+        Ok(taken) => taken,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
     let folder = agent_folder(&state);
@@ -9700,7 +9912,7 @@ async fn message_agent(
     };
     let said = state
         .agents
-        .say(session_id, message, pictures, last, place)
+        .say(session_id, message, pictures, files, last, place)
         .await;
     match said {
         Ok(message) if told => Json(serde_json::json!({ "message": message })).into_response(),
@@ -9794,6 +10006,75 @@ fn picture_response(bytes: Option<Vec<u8>>) -> Response {
         .into_response()
 }
 
+/// The files of the conversation, for who reads it from outside.
+async fn agent_files(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentPictureQuery>,
+) -> Response {
+    if !state.sessions.contains_session(query.session_id) {
+        return (StatusCode::NOT_FOUND, "There is no such session.").into_response();
+    }
+    state.agents.open(query.session_id).await;
+    Json(state.agents.files(query.session_id)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentFileQuery {
+    session_id: Uuid,
+    /// Its id, or its name.
+    file: String,
+}
+
+/// A file of the conversation, to save or for a program to read. Never as what
+/// it is: a page the agent wrote would have Sniper's API at this address.
+async fn agent_file(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentFileQuery>,
+) -> Response {
+    state.agents.open(query.session_id).await;
+    let file = state.agents.file(query.session_id, &query.file).await;
+    let Some((file, bytes)) = file else {
+        return (StatusCode::NOT_FOUND, "The conversation has no such file.").into_response();
+    };
+    let name = crate::agent::hidden::encoded(&file.name);
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{name}"),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentFilePayload {
+    name: String,
+    text: String,
+}
+
+/// Puts a file in the conversation of the run that asks. No card: it sends
+/// nothing, and touches nothing but the session's folder.
+async fn make_agent_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentFilePayload>,
+) -> Response {
+    let Some(token) = agent_token(&headers) else {
+        return (StatusCode::FORBIDDEN, "Only Sniper's agent makes a file.").into_response();
+    };
+    let made = state.agents.make_file(token, payload.name, payload.text);
+    match made.await {
+        Ok(file) => Json(file).into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, why).into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AgentChoicePayload {
     session_id: Uuid,
@@ -9809,7 +10090,7 @@ async fn choose_agent(
     Json(payload): Json<AgentChoicePayload>,
 ) -> Response {
     if !state.sessions.contains_session(payload.session_id) {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("session", payload.session_id);
     }
     state.agents.open(payload.session_id).await;
     let choice = state.agents.choose(payload.session_id, payload.choice);
@@ -9831,7 +10112,7 @@ async fn set_agent_settings(
     Json(payload): Json<AgentSettingsPayload>,
 ) -> Response {
     if !state.sessions.contains_session(payload.session_id) {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("session", payload.session_id);
     }
     state.agents.open(payload.session_id).await;
     state.agents.set_mode(payload.session_id, payload.mode);
@@ -9870,28 +10151,29 @@ async fn answer_agent(
     // older one: a tab with an edit under way does not take what the agent
     // changed in it.
     let card = state.agents.waiting_tab(payload.session_id, payload.item);
+    let mut tab = None;
     if let (Some(id), false) = (card, matches!(payload.answer, Answer::Skip)) {
         let session =
             ok_or_return!(resolve_session_for_required_id(&state, Some(payload.session_id)).await);
         let tabs = session.workspace.snapshot().await.replay.tabs;
-        let stored = tabs
-            .into_iter()
-            .find(|tab| tab.id == id)
-            .map(|tab| ShownRequest {
-                request_text: tab.request_text,
-                target_scheme: tab.target_scheme,
-                target_host: tab.target_host,
-                target_port: tab.target_port,
-            });
+        tab = tabs.into_iter().find(|tab| tab.id == id);
+        let stored = tab.as_ref().map(|tab| ShownRequest {
+            request_text: tab.request_text.clone(),
+            target_scheme: tab.target_scheme.clone(),
+            target_host: tab.target_host.clone(),
+            target_port: tab.target_port.clone(),
+        });
         if stored != payload.shown {
             let why = "The request changed. Look at it again before it is sent.";
             return (StatusCode::CONFLICT, why).into_response();
         }
     }
-    if state
-        .agents
-        .answer(payload.session_id, payload.item, payload.answer)
-    {
+    if state.agents.answer_tab(
+        payload.session_id,
+        payload.item,
+        payload.answer,
+        tab.as_ref(),
+    ) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (StatusCode::CONFLICT, "This request no longer waits.").into_response()
@@ -9993,7 +10275,7 @@ async fn agent_ask(
     // The person would be asked in vain. A name is looked up once they let it:
     // looking it up tells the name to others.
     let (request, target) = (&payload.request, payload.target.as_ref());
-    if let Err(why) = proxy::check_agent_ask(&state, &session, request, target).await {
+    if let Err(why) = proxy::check_agent_ask(&state, &session, request, target, true).await {
         return (StatusCode::FORBIDDEN, why.to_string()).into_response();
     }
     let scope = session.runtime.scope_lists().await;
@@ -10004,7 +10286,9 @@ async fn agent_ask(
         let sign_ins = &state.sign_ins;
         sign_ins.carried(&request.headers, &place)
     });
-    let request = Outgoing::new(request, target);
+    let holds_another = proxy::can_hold_another(&state, request).await;
+    let mut request = Outgoing::new(request, target);
+    request.holds_another = holds_another;
     let asked = state
         .agents
         .ask(token, payload.tab_id, request, whom, &scope);
@@ -10018,6 +10302,10 @@ async fn agent_ask(
 struct AgentOpenPayload {
     request: EditableRequest,
     target: Option<RequestTargetOverride>,
+    /// The headers that came with what the request was made of. A short value
+    /// is looked for in these alone: in one the agent typed, a refusal would
+    /// tell that its guess is right.
+    came_with: Vec<HeaderRecord>,
 }
 
 /// Whether the agent may leave a request in Replay. The person can send it
@@ -10026,7 +10314,7 @@ struct AgentOpenPayload {
 async fn agent_open(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(AgentOpenPayload { request, target }): Json<AgentOpenPayload>,
+    Json(payload): Json<AgentOpenPayload>,
 ) -> Response {
     let session_id = agent_token(&headers).and_then(|token| state.agents.session_of(token));
     let Some(session_id) = session_id else {
@@ -10034,8 +10322,10 @@ async fn agent_open(
     };
     let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
     // One that has no address yet goes nowhere.
-    if let Ok(place) = sign_ins::place(&request, target.as_ref()) {
-        if let Err(why) = state.sign_ins.check(&request, &place, &session).await {
+    let (request, came_with) = (&payload.request, &payload.came_with);
+    if let Ok(place) = sign_ins::place(request, payload.target.as_ref()) {
+        let checked = state.sign_ins.check(request, came_with, &place, &session);
+        if let Err(why) = checked.await {
             return (StatusCode::FORBIDDEN, why).into_response();
         }
     }
@@ -10071,32 +10361,20 @@ async fn agent_hidden(
     };
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, Some(session_id)).await);
-    match Text::new(&payload.text) {
-        Ok(text) => {
-            let is_there = |value: &str| !text.find(value).is_empty();
-            Json(state.unseen(&session, is_there).await.0).into_response()
-        }
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
-    }
+    Json(state.unseen_in(&session, &payload.text).await.0).into_response()
 }
 
+/// Answers whether a window shows the session.
 async fn agent_step(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(step): Json<Step>,
 ) -> Response {
-    if let Some(token) = agent_token(&headers) {
-        state.agents.step(token, step);
-    }
-    StatusCode::NO_CONTENT.into_response()
-}
-
-fn intercept_action_error_status(error: &anyhow::Error) -> StatusCode {
-    if error.to_string().contains("was not found") {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    }
+    let token = agent_token(&headers).unwrap_or_default();
+    let of = state.agents.session_of(token);
+    state.agents.step(token, step);
+    let session = ok_or_return!(resolve_read_session_for_optional_id(&state, of).await);
+    Json(of.is_some() && session.workspace.is_shown()).into_response()
 }
 
 fn sequence_run_error_status(error: &anyhow::Error) -> StatusCode {
@@ -10131,7 +10409,7 @@ async fn get_fuzzer_attack(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let Some(mut record) = session.fuzzer.get(id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("attack", id);
     };
     let odd = match query.odd {
         true => Some(record.odd(&session.store).await),
@@ -10166,7 +10444,7 @@ async fn read_fuzzer_shown_values(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match fuzzer::shown_values(&state, &session, id, &rows, is_from_agent(&headers)).await {
         Some(values) => Json(values).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("attack", id),
     }
 }
 
@@ -10192,7 +10470,7 @@ async fn set_fuzzer_shown_value(
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, false).await);
     if !session.fuzzer.show_value(id, payload.rule).await {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("attack", id);
     }
     session.schedule_state_persist();
     StatusCode::NO_CONTENT.into_response()
@@ -10252,6 +10530,7 @@ async fn run_fuzzer_attack(
             delay: payload.delay,
             stop_match: payload.stop_match,
             by_agent: is_from_agent(&headers),
+            unspaced: payload.unspaced,
         },
     )
     .await;
@@ -10295,7 +10574,7 @@ async fn stop_fuzzer_attack(
     session.schedule_state_persist();
     match session.fuzzer.get(id).await {
         Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("attack", id),
     }
 }
 
@@ -10376,7 +10655,7 @@ async fn get_websocket(
         .await
     {
         Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("WebSocket", id),
     }
 }
 
@@ -10447,10 +10726,9 @@ async fn ws_replay_connect(
         Ok(url) => url,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
-    let extra_headers = match validate_ws_replay_headers(&payload.headers) {
-        Ok(headers) => headers,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
+    if let Err(error) = validate_headers_as_written(&payload.headers) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
 
@@ -10464,9 +10742,10 @@ async fn ws_replay_connect(
             payload.id,
             session.id(),
             &url,
-            extra_headers,
+            payload.headers,
             upstream_insecure,
             upstream_proxy,
+            Some(Arc::clone(&session)),
         )
         .await
     {
@@ -10527,38 +10806,6 @@ fn validate_ws_replay_header_limits(
         }
     }
     Ok(())
-}
-
-fn validate_ws_replay_headers(
-    headers: &[crate::model::HeaderRecord],
-) -> std::result::Result<Vec<(String, String)>, String> {
-    validate_ws_replay_header_limits(headers)?;
-    for header in headers {
-        let name = header.name.trim();
-        if name != header.name {
-            return Err(format!(
-                "WebSocket replay header name must not include surrounding whitespace: {}",
-                header.name
-            ));
-        }
-        HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| format!("invalid WebSocket replay header name: {name}"))?;
-        HeaderValue::from_str(&header.value)
-            .map_err(|_| format!("invalid WebSocket replay header value for {name}"))?;
-    }
-    let sanitized = proxy::websocket_forward_headers_from_records(headers);
-    let extra_headers = sanitized
-        .iter()
-        .map(|(name, value)| {
-            Ok((
-                name.as_str().to_string(),
-                std::str::from_utf8(value.as_bytes())
-                    .map_err(|_| format!("invalid WebSocket replay header value for {name}"))?
-                    .to_string(),
-            ))
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
-    Ok(extra_headers)
 }
 
 fn build_ws_replay_url(
@@ -10870,7 +11117,7 @@ async fn ws_replay_snapshot(
         ok_or_return!(guard_ws_replay_connection_owner_read(&state, id, session_id).await);
     match state.ws_replay.snapshot(id).await {
         Some(snapshot) => Json(snapshot).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("WebSocket connection", id),
     }
 }
 
@@ -10887,7 +11134,7 @@ async fn ws_replay_frames(
         ok_or_return!(guard_ws_replay_connection_owner_read(&state, id, session_id).await);
     match state.ws_replay.frames_since(id, query.since).await {
         Some(frames) => Json(frames).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("WebSocket connection", id),
     }
 }
 
@@ -11378,7 +11625,7 @@ async fn get_oast_callback(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.oast.get(id).await {
         Some(callback) => Json(callback).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("callback", id),
     }
 }
 
@@ -11558,8 +11805,8 @@ mod tests {
         persist_bound_runtime_state, sequence_run_error_status, validate_annotations_payload,
         validate_editable_request, validate_editable_response, validate_match_replace_rules,
         validate_since, validate_status_code, validate_status_range, validate_transaction_query,
-        validate_ws_replay_headers, validate_ws_replay_text_payload, AnnotationsPayload,
-        TransactionQuery, MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
+        validate_ws_replay_text_payload, AnnotationsPayload, TransactionQuery,
+        MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
     };
     use crate::agent::{Mode, What};
     use crate::{
@@ -11698,6 +11945,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
         let tagged = record(1, Some("green"));
         let low = record(2, None);
@@ -12078,6 +12326,55 @@ mod tests {
         body: serde_json::Value,
     ) -> (reqwest::StatusCode, String) {
         api_route_response(state, method, path, Some(body)).await
+    }
+
+    // On a busy disk a save of the workspace takes seconds. It held each send of
+    // the session back, and a slow server looks the same.
+    #[tokio::test]
+    async fn a_replay_leaves_while_the_workspace_is_saved() {
+        let (state, data_dir) = test_state("send-beside-a-save");
+        let session = state.session().await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = site.local_addr().unwrap().to_string();
+        // All that a save holds until the file is written.
+        let saving = super::acquire_workspace_update_session(&state, session.id(), None)
+            .await
+            .ok()
+            .unwrap();
+        let _mutation = session.owned_mutation_guard().await;
+        let _persist = session.owned_persist_guard().await;
+        let body = serde_json::json!({
+            "session_id": session.id(),
+            "request": {
+                "scheme": "http", "host": host, "method": "GET", "path": "/", "body": "",
+                "headers": [{ "name": "Host", "value": host }],
+            },
+        });
+        let send = api_route_json(
+            state.clone(),
+            reqwest::Method::POST,
+            "/api/replay/send",
+            body,
+        );
+        let send = tokio::spawn(send);
+        tokio::time::timeout(Duration::from_secs(30), site.accept())
+            .await
+            .expect("the request leaves while the workspace is saved")
+            .unwrap();
+        // A delete or a switch that waits for the save finds the send there.
+        assert!(crate::proxy::session_has_active_proxy_work(session.id()));
+        send.abort();
+        drop(saving);
+
+        // Whoever else has the lock may be about to delete the session.
+        let _other = super::guard_session_write_operation(&state, &session, false)
+            .await
+            .ok()
+            .unwrap();
+        let waits = super::begin_session_proxy_operation(&state, &session, None, None);
+        let waits = tokio::time::timeout(Duration::from_millis(100), waits).await;
+        assert!(waits.is_err());
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -12675,6 +12972,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A read asks nobody, and this one sends a request wherever its URL says.
+    #[tokio::test]
+    async fn the_agent_loads_nothing_as_a_page_in_render_does() {
+        let it = AgentActs::new("sniper-route-agent-render-resource").await;
+        let mut snapshot = it.state.ui_settings.snapshot().await;
+        snapshot.display_settings.render_resources = true;
+        let settings = &it.state.ui_settings;
+        settings.replace_snapshot(snapshot).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let image = || async { ([("content-type", "image/png")], "got it") };
+        let site = axum::Router::new().fallback(image);
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        let path = format!(
+            "/api/render-resource?session_id={}&url=http%3A%2F%2F127.0.0.1%3A{port}%2Fpay",
+            it.session
+        );
+        let get = reqwest::Method::GET;
+        let (status, body) = api_route_response(it.state.clone(), get, &path, None).await;
+        assert_eq!((status.as_u16(), &*body), (200, "got it"));
+        let (status, body) = it.at_once("GET", &path, serde_json::Value::Null).await;
+        assert_eq!(status, 403, "{body}");
+    }
+
     /// A running API, for calls that carry headers or that overlap.
     async fn serve_api(state: Arc<AppState>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -12699,6 +13020,9 @@ mod tests {
                             crate::agent::What::Ask {
                                 state: crate::agent::AskState::Waiting,
                                 ..
+                            } | crate::agent::What::Allow {
+                                state: crate::agent::AskState::Waiting,
+                                ..
                             }
                         )
                     })
@@ -12713,6 +13037,37 @@ mod tests {
         }
     }
 
+    /// Leaves a request in the Replay tab "tab", alone there: what the window
+    /// says that a card for it shows.
+    async fn leave_in_a_tab(state: &AppState, request: &EditableRequest) -> serde_json::Value {
+        let session = state.session().await;
+        let EditableRequest { method, path, .. } = request;
+        let (host, port) = request.host.split_once(':').unwrap();
+        let headers = request.headers.iter();
+        let headers: String = headers
+            .map(|header| format!("{}: {}\n", header.name, header.value))
+            .collect();
+        let tab = ReplayTabState {
+            id: "tab".to_string(),
+            request_text: format!("{method} {path} HTTP/1.1\n{headers}\n{}", request.body),
+            target_scheme: request.scheme.clone(),
+            target_host: host.to_string(),
+            target_port: port.to_string(),
+            base_request: Some(request.clone()),
+            ..Default::default()
+        };
+        let shown = serde_json::json!({
+            "request_text": tab.request_text, "target_scheme": tab.target_scheme,
+            "target_host": tab.target_host, "target_port": tab.target_port,
+        });
+        let mut workspace = session.workspace.snapshot().await;
+        workspace.session_id = Some(session.id());
+        workspace.replay.tabs = vec![tab];
+        let saved = state.replace_workspace_state_and_persist(&session, workspace);
+        assert!(saved.await.is_ok());
+        shown
+    }
+
     #[tokio::test]
     async fn the_agent_sends_only_what_it_was_let_send() {
         let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
@@ -12725,8 +13080,12 @@ mod tests {
         let mut request = test_editable_request("/orders/1002");
         request.scheme = "http".to_string();
         request.host = upstream.to_string();
+        request.headers[0].value = upstream.to_string();
+        let shown = leave_in_a_tab(&state, &request).await;
         let ask = serde_json::json!({ "tab_id": "tab", "request": request });
-        let send = serde_json::json!({ "session_id": session.id(), "request": request });
+        let send = serde_json::json!({
+            "session_id": session.id(), "request": request, "http_version": "HTTP/1.1",
+        });
         let call = |path: &str, grant: Option<&str>, body: &serde_json::Value| {
             let mut call = client
                 .post(format!("{base}{path}"))
@@ -12761,6 +13120,7 @@ mod tests {
             "session_id": session.id(),
             "item": waiting_card(&state, session.id()).await,
             "answer": "send",
+            "shown": shown,
         });
         for expected in [204, 409] {
             let (status, _) = api_route_json(
@@ -12810,6 +13170,102 @@ mod tests {
         state.agents.stop(session.id());
         assert_eq!(read(&token).await, 403);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The call that sends comes from the agent's run, and need not be the one
+    // that its tool makes.
+    #[tokio::test]
+    async fn a_yes_sends_the_request_of_its_card_and_no_other() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-yes").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let session = it.state.session().await;
+        let mut request = test_editable_request("/orders/1002");
+        request.method = "POST".to_string();
+        request.scheme = "http".to_string();
+        request.host = upstream.to_string();
+        request.headers[0].value = upstream.to_string();
+        request.body = "note".to_string();
+        let shown = leave_in_a_tab(&it.state, &request).await;
+
+        let yes = || async {
+            let ask = serde_json::json!({ "tab_id": "tab", "request": request });
+            let asked = it.call("POST", "/api/agent/ask", ask);
+            let answer = serde_json::json!({
+                "session_id": session.id(),
+                "item": waiting_card(&it.state, session.id()).await,
+                "answer": "send", "shown": shown,
+            });
+            let post = reqwest::Method::POST;
+            let (status, why) =
+                api_route_json(it.state.clone(), post, "/api/agent/answer", answer).await;
+            assert_eq!(status.as_u16(), 204, "{why}");
+            let (status, body) = asked.await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            body["grant"].as_str().unwrap().to_string()
+        };
+        let send = |grant: String, payload: serde_json::Value| {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let call = client
+                .post(format!("{}/api/replay/send", it.base))
+                .header("x-sniper-agent", &it.token)
+                .header("x-sniper-agent-grant", grant)
+                .json(&payload);
+            async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let same = serde_json::json!({
+            "session_id": session.id(), "request": request, "http_version": "HTTP/1.1",
+        });
+        let elsewhere = serde_json::json!({
+            "scheme": "http", "host": "localhost", "port": upstream.port().to_string(),
+        });
+        let cookie = serde_json::json!([
+            { "name": "host", "value": upstream.to_string() },
+            { "name": "cookie", "value": "a=b" },
+        ]);
+        for (field, value) in [
+            ("/request/method", serde_json::json!("DELETE")),
+            ("/request/path", serde_json::json!("/orders/1003")),
+            ("/request/headers", cookie),
+            ("/request/body", serde_json::json!("another")),
+            ("/request/body_encoding", serde_json::json!("base64")),
+            ("/request/host", serde_json::json!("other.example.com")),
+            ("/target", elsewhere),
+            ("/http_version", serde_json::json!("HTTP/1.0")),
+            // Its text has the space.
+            ("/unspaced", serde_json::json!([0])),
+        ] {
+            let mut other = same.clone();
+            other["target"] = serde_json::Value::Null;
+            other["unspaced"] = serde_json::json!([]);
+            *other.pointer_mut(field).unwrap() = value;
+            let (status, why) = send(yes().await, other).await;
+            assert_eq!(status, 403, "{field}: {why}");
+            assert!(
+                why.contains("not the request that the card showed"),
+                "{field}: {why}"
+            );
+        }
+        assert!(session.store.list(&Default::default()).await.is_empty());
+
+        // Another session is told by the token.
+        let made = serde_json::json!({ "name": "Other", "activate": false });
+        let post = reqwest::Method::POST;
+        let (_, made) = api_route_json(it.state.clone(), post, "/api/sessions", made).await;
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        let mut other = same.clone();
+        other["session_id"] = made["id"].clone();
+        let grant = yes().await;
+        let (status, why) = send(grant.clone(), other).await;
+        assert_eq!(status, 403, "{why}");
+
+        let (status, body) = send(grant, same).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(session.store.list(&Default::default()).await.len(), 1);
     }
 
     /// What the agent's run changes, with a person who answers each card.
@@ -12923,6 +13379,25 @@ mod tests {
             (title, detail)
         }
 
+        /// A call as its route gets it, once the guard has let `allowed` through.
+        async fn let_through(
+            &self,
+            allowed: &crate::agent::acts::Act,
+            path: &str,
+            body: &serde_json::Value,
+        ) -> (u16, String) {
+            let allowed = axum::Extension(Arc::new(allowed.clone()));
+            let routes = super::router(self.state.clone()).layer(allowed);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let response = client.post(url).json(body).send().await.unwrap();
+            let answer = (response.status().as_u16(), response.text().await.unwrap());
+            server.abort();
+            answer
+        }
+
         fn items(&self) -> Vec<What> {
             let changes = self.state.agents.changes_since(self.session, 0);
             changes.map_or(Vec::new(), |(_, changes)| {
@@ -12942,6 +13417,102 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.data_dir);
         }
+    }
+
+    #[tokio::test]
+    async fn the_agent_saves_the_workspace_of_its_own_session_alone() {
+        let it = AgentActs::new("sniper-route-agent-workspace").await;
+        let made = serde_json::json!({ "name": "Other", "activate": false });
+        let post = reqwest::Method::POST;
+        let (_, made) = api_route_json(it.state.clone(), post, "/api/sessions", made).await;
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        let other: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+
+        let save = |session: Option<Uuid>, version: u64| {
+            let tab = serde_json::json!({
+                "id": "tab", "sequence": 1, "request_text": "GET / HTTP/1.1\nHost: example.com",
+            });
+            let mut workspace = serde_json::json!({
+                "client_id": "sniper-cli", "client_version": version, "replay": { "tabs": [tab] },
+            });
+            workspace["session_id"] = serde_json::json!(session);
+            workspace
+        };
+        for (session, version) in [(Some(other), 1), (None, 2)] {
+            let body = save(session, version);
+            let (status, why) = it.at_once("POST", "/api/workspace-state", body).await;
+            assert_eq!(status, 403, "{session:?}: {why}");
+            assert!(why.contains("only the session it works in"), "{why}");
+        }
+        let theirs = it.state.session_context_for_id(other).await.unwrap();
+        assert!(theirs.workspace.snapshot().await.replay.tabs.is_empty());
+
+        let body = save(Some(it.session), 3);
+        let (status, why) = it.at_once("POST", "/api/workspace-state", body).await;
+        assert_eq!(status, 200, "{why}");
+        // The person's window and sniper-cli save any session.
+        let post = reqwest::Method::POST;
+        let (status, why) = api_route_json(
+            it.state.clone(),
+            post,
+            "/api/workspace-state",
+            save(Some(other), 4),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{why}");
+    }
+
+    // Some routes read the session from the query alone and some from the body,
+    // and one that finds none takes the session the proxy records into.
+    #[tokio::test]
+    async fn the_agent_changes_its_own_session_wherever_it_names_it() {
+        let it = AgentActs::new("sniper-route-agent-own-session").await;
+        it.state.agents.set_mode(it.session, Mode::Never);
+        let post = reqwest::Method::POST;
+        let made = serde_json::json!({ "name": "Other" });
+        let (_, made) = api_route_json(it.state.clone(), post, "/api/sessions", made).await;
+        let active = it.state.session().await;
+        assert_ne!(active.id(), it.session, "{made}");
+        let rule = serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "scope": "request",
+            "host_pattern": "example.com", "path_pattern": "", "method_filter": [],
+        });
+        let path = format!("/api/intercept-rules?session_id={}", active.id());
+        let post = reqwest::Method::POST;
+        let (status, why) = api_route_json(it.state.clone(), post, &path, rule.clone()).await;
+        assert!(status.is_success(), "{why}");
+
+        let in_query = format!("?session_id={}", it.session);
+        let scope = serde_json::json!({ "scope_patterns": ["example.com"] });
+        let stop = format!("/api/fuzzer/attacks/{}/stop", Uuid::new_v4());
+        for (path, body) in [("/api/runtime", &scope), (&stop, &serde_json::json!({}))] {
+            let path = format!("{path}{in_query}");
+            let (status, why) = it.at_once("POST", &path, body.clone()).await;
+            assert_eq!(status, 403, "{path}: {why}");
+            assert!(why.contains("only the session it works in"), "{why}");
+        }
+
+        // Named where the route reads it, each goes to the agent's session.
+        let mut scope = scope;
+        scope["session_id"] = serde_json::json!(it.session);
+        let (status, why) = it.at_once("POST", "/api/runtime", scope).await;
+        assert_eq!(status, 200, "{why}");
+        let own = it.state.session_context_for_id(it.session).await.unwrap();
+        assert_eq!(own.runtime.scope_lists().await.0, ["example.com"]);
+        assert!(active.runtime.scope_lists().await.0.is_empty());
+        let path = format!("/api/intercept-rules{in_query}");
+        let (status, why) = it.at_once("POST", &path, rule.clone()).await;
+        assert!(matches!(status, 200..=299), "{status}: {why}");
+        let rules = || async {
+            let (own, active) = (&own.intercept_rules, &active.intercept_rules);
+            (own.list().await.len(), active.list().await.len())
+        };
+        assert_eq!(rules().await, (1, 1));
+        let in_body = serde_json::json!({ "session_id": it.session });
+        let path = format!("/api/intercept-rules/{}", rule["id"].as_str().unwrap());
+        let (status, why) = it.at_once("DELETE", &path, in_body).await;
+        assert!(matches!(status, 200..=299), "{status}: {why}");
+        assert_eq!(rules().await, (0, 1));
     }
 
     #[tokio::test]
@@ -13176,7 +13747,115 @@ mod tests {
         let (_, detail, _, _) = it
             .asked("POST", "/api/fuzzer/attacks", attack, super::Answer::Skip)
             .await;
-        assert!(detail.starts_with("As user B\nGET /orders/"), "{detail}");
+        assert!(
+            detail.starts_with("As user B\nGET https://shop.example.com/orders/"),
+            "{detail}"
+        );
+        let _ = std::fs::remove_dir_all(&it.data_dir);
+    }
+
+    // The person lets the whole request go out, and the card had one of its
+    // lines and a part of its body.
+    #[tokio::test]
+    async fn an_attack_and_a_sequence_show_the_requests_they_send() {
+        let it = AgentActs::new("sniper-route-agent-as-sent").await;
+        let mut request = test_editable_request("/orders?id=§1§");
+        (request.scheme, request.method) = ("https".to_string(), "POST".to_string());
+        request.host = "shop.example.com".to_string();
+        let headers = [
+            ("Host", "shop.example.com"),
+            ("Cookie", "session=9c8b7a6d5e4f3a2b1c0d"),
+            ("X-Role", "admin"),
+            ("Content-Length", "1"),
+        ];
+        let headers = headers.map(|(name, value)| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+        request.headers = headers.to_vec();
+        request.body = "role=admin\npassword=9c8b7a6d5e4f\n".to_string();
+        let attack = |request: &EditableRequest, version: Option<&str>| {
+            serde_json::json!({
+                "session_id": it.session, "template": request, "http_version": version,
+                "payloads": ["1", "2"],
+            })
+        };
+        let it = &it;
+        let asked = |path: String, body: serde_json::Value| async move {
+            let (_, detail, ..) = it.asked("POST", &path, body, super::Answer::Skip).await;
+            detail
+        };
+        let run = "/api/fuzzer/attacks".to_string();
+        let sent = "Cookie: session=[hidden]\nX-Role: admin\n\nrole=admin\npassword=[hidden]";
+        assert_eq!(
+            asked(run.clone(), attack(&request, Some("HTTP/2"))).await,
+            format!(
+                "POST https://shop.example.com/orders?id=§1§ HTTP/2\n\n\
+                 Payloads (2): 1, 2\n1 at a time\n\n{sent}"
+            )
+        );
+        let mut long = request.clone();
+        long.body = "id=1\n".repeat(2_000);
+        let detail = asked(run, attack(&long, None)).await;
+        assert!(detail.starts_with("POST https://shop.example.com/orders?id=§1§\n"));
+        assert!(
+            detail.ends_with("\nand 1231 more lines, 6155 characters"),
+            "{detail}"
+        );
+
+        // Each step has its line, whatever the others have.
+        let id = Uuid::new_v4();
+        let sequence = |requests: &[&EditableRequest]| {
+            let steps = requests.iter().map(|request| {
+                serde_json::json!({
+                    "id": Uuid::new_v4(), "label": "", "request": request, "http_version": "HTTP/2",
+                    "extractions": [{
+                        "variable_name": "order", "source": "response_body", "pattern": "x",
+                        "group": 0,
+                    }],
+                })
+            });
+            let steps = steps.collect::<Vec<_>>();
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": steps,
+            })
+        };
+        let run = format!("/api/sequences/{id}/run");
+        request.path = "/orders".to_string();
+        long.path = "/orders".to_string();
+        let own = serde_json::json!({ "session_id": it.session });
+        let save = |requests: &[&EditableRequest]| {
+            let definition = serde_json::from_value(sequence(requests)).unwrap();
+            let state = it.state.clone();
+            async move {
+                state
+                    .session()
+                    .await
+                    .sequence
+                    .upsert_definition(definition)
+                    .await
+            }
+        };
+        let _ = save(&[&request]).await;
+        let line = "POST https://shop.example.com/orders HTTP/2\nTakes: order\n";
+        assert_eq!(
+            asked(run.clone(), own.clone()).await,
+            format!("1. {line}{sent}")
+        );
+        let _ = save(&[&long, &request, &long]).await;
+        let detail = asked(run.clone(), own.clone()).await;
+        assert!(
+            detail.contains(&format!("\n\n2. {line}{sent}\n\n3. {line}")),
+            "{detail}"
+        );
+        assert_eq!(detail.matches(" more lines, ").count(), 2, "{detail}");
+        let _ = save(&[&long; 60]).await;
+        let detail = asked(run, own).await;
+        assert!(
+            detail.starts_with("The headers and bodies are not shown, "),
+            "{detail}"
+        );
+        assert!(detail.contains("\n50. POST https://shop"), "{detail}");
         let _ = std::fs::remove_dir_all(&it.data_dir);
     }
 
@@ -13316,7 +13995,7 @@ mod tests {
         assert_eq!(title, format!("Check access at http://{upstream}?"));
         assert_eq!(
             detail,
-            "8 requests in all, GET and HEAD only: 2 endpoints as captured, and as user B, signed out"
+            "8 requests in all, GET, HEAD and GraphQL queries: 2 endpoints as captured, and as user B, signed out"
         );
         assert!(session.access.list().is_empty());
         let (status, why) = it.at_once("POST", path, check(&[3])).await;
@@ -13341,6 +14020,270 @@ mod tests {
         let stop = serde_json::json!({ "session_id": it.session });
         let (status, _) = it.at_once("POST", &format!("{path}/{id}/stop"), stop).await;
         assert!(status == 200 || status == 404, "{status}");
+
+        // One that leaves copies says so.
+        let mut kept = walk("/style/a.css", host, ada);
+        let headers =
+            HeaderMap::from_iter([(axum::http::header::AGE, HeaderValue::from_static("12"))]);
+        kept.response = Some(MessageRecord::from_headers_and_body(&headers, b"a", 64));
+        session.store.insert(kept).await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let mut through = check(&[1, 2]);
+        through["through_cache"] = true.into();
+        let (_, detail, status, _) = it.asked("POST", path, through, super::Answer::Skip).await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            detail,
+            "At most 42 requests in all, GET, HEAD and GraphQL queries: 2 endpoints as captured, and as user B, signed out\n\
+             Through a cache too: leaves copies of the pages in the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_of_a_change_asks_each_time_and_sends_one_write() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-change").await;
+        let session = it.state.session().await;
+        let changed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = Arc::clone(&changed);
+        let shop = axum::Router::new().fallback(move |method: axum::http::Method| {
+            let writes = Arc::clone(&writes);
+            async move {
+                if method != axum::http::Method::GET {
+                    writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let status = match writes.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => "open",
+                    _ => "cancelled",
+                };
+                Json(serde_json::json!({ "status": status }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+
+        let (ada, bob) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6d5e4f3a2b1c0d");
+        for (name, cookie) in [("user A", ada), ("user B", bob)] {
+            let mut record = test_replay_response_record("/orders/7", 200);
+            record.id = Uuid::new_v4();
+            record.scheme = "http".to_string();
+            record.host = host.clone();
+            record.request.headers = vec![HeaderRecord {
+                name: "Cookie".to_string(),
+                value: cookie.to_string(),
+            }];
+            let sign_ins = &it.state.sign_ins;
+            sign_ins.save(it.session, name, &record).await.unwrap();
+            session.store.insert(record).await;
+        }
+        let mut request = test_editable_request("/orders/7");
+        request.scheme = "http".to_string();
+        request.host = host.clone();
+        request.headers.clear();
+        request.method = "PATCH".to_string();
+        request.body = "{\"status\":\"cancelled\"}".to_string();
+        let asked = serde_json::json!({
+            "session_id": it.session, "request": request, "as": "user B",
+        });
+        let path = "/api/access/change";
+
+        // What it lists sends nothing, so it needs no card.
+        let mut lists = asked.clone();
+        lists["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, lists).await;
+        assert_eq!(
+            (status, text.contains("\"planned\":5")),
+            (200, true),
+            "{text}"
+        );
+
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let (title, detail, status, _) = it
+                .asked("POST", path, asked.clone(), super::Answer::Skip)
+                .await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Change data at http://{host} as user B?"));
+            assert_eq!(
+                detail,
+                format!(
+                    "As user B\nPATCH http://{host}/orders/7\nCookie: sid=[hidden]\n\n{{\"status\":\"cancelled\"}}\n\nLooks at GET http://{host}/orders/7 as user A, twice before and at most twice after"
+                )
+            );
+        }
+        let sent = || changed.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent(), 0);
+
+        let (_, _, status, text) = it
+            .asked("POST", path, asked.clone(), super::Answer::Send)
+            .await;
+        assert_eq!((status, sent()), (200, 1), "{text}");
+        assert!(text.contains("\"verdict\":\"changed\""), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("replay"));
+
+        // The write or the look can be where nobody lets the agent go.
+        let mut elsewhere = asked;
+        elsewhere["request"]["host"] = "other.example.com".into();
+        let (status, why) = it.at_once("POST", path, elsewhere).await;
+        assert_eq!((status, sent()), (403, 1), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_ways_around_a_refusal_have_one_card() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-around").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&seen);
+        // Compares letters, and has nothing behind any other path.
+        let shop = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match uri.path() {
+                    "/admin/users" => StatusCode::FORBIDDEN,
+                    _ => StatusCode::NOT_FOUND,
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        for host in [&*host, "other.example.com"] {
+            let mut record = test_replay_response_record("/admin/users", 403);
+            record.id = Uuid::new_v4();
+            record.scheme = "http".to_string();
+            record.host = host.to_string();
+            record.request.headers.clear();
+            session.store.insert(record).await;
+        }
+        let path = "/api/access/around";
+        let asked =
+            |request: &str| serde_json::json!({ "session_id": it.session, "request": request });
+
+        // What it counts sends nothing, so it needs no card.
+        let mut counts = asked("1");
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert_eq!(
+            (status, text.contains("\"planned\":50")),
+            (200, true),
+            "{text}"
+        );
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let (title, detail, status, _) = it
+                .asked("POST", path, asked("1"), super::Answer::Skip)
+                .await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Try ways around a 403 at http://{host}?"));
+            assert_eq!(
+                detail,
+                format!("GET http://{host}/admin/users\nAt most 50 requests, one after the other")
+            );
+        }
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent(), 0);
+
+        let (_, _, status, text) = it
+            .asked("POST", path, asked("1"), super::Answer::Send)
+            .await;
+        assert_eq!((status, sent()), (200, 2 + 23), "{text}");
+        assert!(text.contains("23 ways, all refused."), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("history"));
+
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        let (status, why) = it.at_once("POST", path, asked("2")).await;
+        assert_eq!(
+            (status, why.contains("outside Scope")),
+            (403, true),
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_of_inputs_has_one_card_and_changes_nothing() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-inputs").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&seen);
+        let shop = axum::Router::new().fallback(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "Shoes" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        for (method, host) in [
+            ("GET", &*host),
+            ("POST", &host),
+            ("GET", "other.example.com"),
+        ] {
+            let mut record = test_replay_response_record("/search?q=shoe&sort=price", 200);
+            (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+            (record.scheme, record.host) = ("http".to_string(), host.to_string());
+            record.request.headers.clear();
+            session.store.insert(record).await;
+        }
+        let path = "/api/access/inputs";
+        let asked = |request: &str| {
+            serde_json::json!({
+                "session_id": it.session, "request": request, "can_change": true,
+            })
+        };
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+
+        // What it counts sends nothing, so it needs no card.
+        let mut counts = asked("1");
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert_eq!(
+            (status, text.contains("\"planned\":35")),
+            (200, true),
+            "{text}"
+        );
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let card = it.asked("POST", path, asked("1"), super::Answer::Skip);
+            let (title, detail, status, _) = card.await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Check inputs at http://{host}?"));
+            let request = format!("GET http://{host}/search?q=shoe&sort=price");
+            let detail_is = format!("{request}\nq, sort\nAt most 35 requests, one after the other");
+            assert_eq!(detail, detail_is);
+        }
+        // The agent cannot say yes to that, whatever it is let to do.
+        for mode in [Mode::Ask, Mode::Never] {
+            it.state.agents.set_mode(it.session, mode);
+            let (status, why) = it.at_once("POST", path, asked("2")).await;
+            let is_told = why.contains("only the person checks its values");
+            assert_eq!((status, is_told, sent()), (403, true, 0), "{why}");
+        }
+        it.state.agents.set_mode(it.session, Mode::Ask);
+        let card = it.asked("POST", path, asked("1"), super::Answer::Send);
+        let (_, _, status, text) = card.await;
+        assert_eq!((status, sent()), (200, 3 + 2 * 7), "{text}");
+        assert!(text.contains("Nothing reacted."), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("history"));
+
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        let (status, why) = it.at_once("POST", path, asked("3")).await;
+        let is_told = why.contains("outside Scope");
+        assert_eq!((status, is_told), (403, true), "{why}");
     }
 
     #[tokio::test]
@@ -13426,6 +14369,290 @@ mod tests {
         assert_eq!((status, text.contains("Only the person")), (403, true));
     }
 
+    // The card has neither the headers of a step nor the end of a long body, and
+    // the names of its hosts are looked up between the yes and the first request.
+    #[tokio::test]
+    async fn a_sequence_runs_as_it_was_when_the_person_was_asked() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-sequence-held").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let session = it.state.session().await;
+        let id = Uuid::new_v4();
+        let sequence = |account: &str| {
+            let mut request = test_editable_request("/orders");
+            request.scheme = "http".to_string();
+            request.host = upstream.to_string();
+            request.headers = vec![HeaderRecord {
+                name: "X-Account".to_string(),
+                value: account.to_string(),
+            }];
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": [{
+                    "id": id, "label": "List", "request": request, "extractions": [],
+                }],
+            })
+        };
+        let edit = |account| {
+            let definition = serde_json::from_value(sequence(account)).unwrap();
+            session.sequence.upsert_definition(definition)
+        };
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let within = Duration::from_secs(30);
+
+        // While the card waits.
+        edit("7").await;
+        let mut call = it.call("POST", &run, own.clone());
+        waiting_card(&it.state, it.session).await;
+        edit("8").await;
+        it.answer(&mut call, super::Answer::Send).await;
+        let (status, why) = call.await.unwrap();
+        assert_eq!(status, 403, "{why}");
+        assert!(why.contains("Ask again"), "{why}");
+
+        // After the yes, before the first step goes out.
+        let lock = it.state.session_operation_lock(it.session).await;
+        let held = lock.clone().lock_owned().await;
+        let others = Arc::strong_count(&lock);
+        let mut call = it.call("POST", &run, own.clone());
+        it.answer(&mut call, super::Answer::Send).await;
+        let waits = async {
+            while Arc::strong_count(&lock) == others {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waits = tokio::time::timeout(within, waits).await;
+        waits.expect("the run waits for the session");
+        edit("9").await;
+        drop(held);
+        let (status, why) = call.await.unwrap();
+        assert_eq!(status, 409, "{why}");
+        assert!(why.contains("Ask again"), "{why}");
+        assert_eq!(session.store.len().await, 0);
+
+        let (_, _, status, why) = it.asked("POST", &run, own, super::Answer::Send).await;
+        assert_eq!(status, 200, "{why}");
+        assert_eq!(session.store.len().await, 1);
+
+        // A change of the agent does not take one of the person with it.
+        let mut call = it.call("POST", "/api/sequences", sequence("10"));
+        waiting_card(&it.state, it.session).await;
+        edit("the person's").await;
+        it.answer(&mut call, super::Answer::Send).await;
+        assert_eq!(call.await.unwrap().0, 403);
+        let kept = session.sequence.get_definition(id).await.unwrap();
+        assert_eq!(kept.steps[0].request.headers[0].value, "the person's");
+    }
+
+    // Each of these reads by an id what its card was about.
+    #[tokio::test]
+    async fn a_check_sends_what_its_card_was_about() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-check-held").await;
+        let session = it.state.session().await;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counts = Arc::clone(&sent);
+        let shop = axum::Router::new().fallback(move || {
+            counts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "{}" }
+        });
+        let sent = || sent.load(std::sync::atomic::Ordering::SeqCst);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+
+        let (ada, bob) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6d5e4f3a2b1c0d");
+        let walk = |host: &str, path: &str, status: u16, cookie: &str| {
+            let mut record = test_replay_response_record(path, status);
+            record.id = Uuid::new_v4();
+            record.scheme = "http".to_string();
+            record.host = format!("{host}:{port}");
+            record.response = Some(record.request.clone());
+            record.request.headers = vec![HeaderRecord {
+                name: "Cookie".to_string(),
+                value: cookie.to_string(),
+            }];
+            record
+        };
+        let order = walk("127.0.0.1", "/orders/7", 200, ada);
+        let elsewhere = walk("localhost", "/orders/7", 200, ada);
+        let control = walk("127.0.0.1", "/orders/8", 403, ada);
+        for record in [&order, &elsewhere, &control] {
+            session.store.insert(record.clone()).await;
+        }
+        let sign_ins = &it.state.sign_ins;
+        let of_bob = walk("127.0.0.1", "/me", 200, bob);
+        sign_ins.save(it.session, "user B", &of_bob).await.unwrap();
+        let scope = |hosts: &[&str]| crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(hosts.iter().map(|host| host.to_string()).collect()),
+            ..Default::default()
+        };
+        session.runtime.update(scope(&["127.0.0.1"])).await.unwrap();
+        let look = |path: String, body: serde_json::Value| {
+            let (state, session) = (it.state.clone(), session.clone());
+            async move {
+                let post = axum::http::Method::POST;
+                super::read_act(&state, &session, &post, &path, &body)
+                    .await
+                    .unwrap()
+            }
+        };
+        let is_refused = |(status, why): (u16, String), so_far: usize| {
+            assert_eq!(status, 409, "{why}");
+            assert!(why.contains("Ask again"), "{why}");
+            assert_eq!(sent(), so_far);
+        };
+
+        // The request of a finding has the name of an account by then.
+        let finding = serde_json::json!({
+            "session_id": it.session, "record_id": order.id, "severity": "high",
+            "title": "Orders of others", "detail": "", "evidence": "",
+            "control_id": control.id, "shows": [{ "status": 200 }],
+        });
+        let post = reqwest::Method::POST;
+        let (_, finding) = api_route_json(it.state.clone(), post, "/api/findings", finding).await;
+        let finding: serde_json::Value = serde_json::from_str(&finding).expect(&finding);
+        let path = format!("/api/findings/{}/retest", finding["id"].as_str().unwrap());
+        let body = serde_json::Value::Null;
+        let allowed = look(path.clone(), body.clone()).await;
+        sign_ins.save(it.session, "user A", &order).await.unwrap();
+        is_refused(it.let_through(&allowed, &path, &body).await, 0);
+        let allowed = look(path.clone(), body.clone()).await;
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        assert_eq!((status, sent()), (200, 4), "{why}");
+
+        // The page that shows a change is another one.
+        let mut request = order.editable_request();
+        request.method = "PATCH".to_string();
+        request.headers.clear();
+        let body = serde_json::json!({
+            "session_id": it.session, "request": request, "as": "user B",
+        });
+        let path = "/api/access/change".to_string();
+        let allowed = look(path.clone(), body.clone()).await;
+        let newer = walk("127.0.0.1", "/orders/7?view=all", 200, ada);
+        session.store.insert(newer).await;
+        is_refused(it.let_through(&allowed, &path, &body).await, 4);
+        let allowed = look(path.clone(), body.clone()).await;
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        assert_eq!((status, sent()), (200, 9), "{why}");
+
+        // A request that was left out is in Scope.
+        let body = serde_json::json!({
+            "session_id": it.session, "requests": [order.id, elsewhere.id], "signed_out": true,
+        });
+        let path = "/api/access/checks".to_string();
+        let allowed = look(path.clone(), body.clone()).await;
+        let both = scope(&["127.0.0.1", "localhost"]);
+        session.runtime.update(both).await.unwrap();
+        is_refused(it.let_through(&allowed, &path, &body).await, 9);
+        assert!(session.access.list().is_empty());
+
+        // HTTP shows a cache before the second host too.
+        let cached = |host| {
+            let mut record = walk(host, "/styles/shop.css", 200, "");
+            record.response.as_mut().unwrap().headers = vec![HeaderRecord {
+                name: "X-Cache".to_string(),
+                value: "HIT".to_string(),
+            }];
+            session.store.insert(record)
+        };
+        cached("127.0.0.1").await;
+        let mut through_cache = body.clone();
+        through_cache["through_cache"] = true.into();
+        let allowed = look(path.clone(), through_cache.clone()).await;
+        cached("localhost").await;
+        is_refused(it.let_through(&allowed, &path, &through_cache).await, 9);
+
+        // The request has the name of an account by then, as with the finding.
+        for (at, (path, address, status)) in [
+            ("/api/access/around", "/admin/users", 403),
+            ("/api/access/inputs", "/search?q=shoe", 200),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cookie = format!("sid={at}c8b7a6d5e4f3a2b1c0e");
+            let captured = walk("127.0.0.1", address, status, &cookie);
+            session.store.insert(captured.clone()).await;
+            let body = serde_json::json!({ "session_id": it.session, "request": captured.id });
+            let allowed = look(path.to_string(), body.clone()).await;
+            let name = format!("user {at}");
+            let saved = sign_ins.save(it.session, &name, &captured).await;
+            saved.unwrap();
+            is_refused(it.let_through(&allowed, path, &body).await, 9);
+        }
+
+        // Another captured script names one more.
+        let script = |name: &str, names: &str| {
+            let mut record = walk("127.0.0.1", &format!("/assets/{name}.js"), 200, ada);
+            let answer = record.response.as_mut().unwrap();
+            answer.content_type = Some("text/javascript".to_string());
+            answer.body_preview = format!("x(()=>import(\"./{names}.js\"))");
+            session.store.insert(record)
+        };
+        script("index", "Orders-4c1f0a2b").await;
+        let own = serde_json::json!({ "session_id": it.session });
+        let get_scripts = "/api/target/service-map/get-scripts".to_string();
+        let allowed = look(get_scripts.clone(), own.clone()).await;
+        script("admin", "Users-9d0c1f2e").await;
+        is_refused(it.let_through(&allowed, &get_scripts, &own).await, 9);
+        let allowed = look(get_scripts.clone(), own.clone()).await;
+        let (status, why) = it.let_through(&allowed, &get_scripts, &own).await;
+        assert_eq!((status, sent()), (200, 11), "{why}");
+
+        let allowed = look(path.clone(), body.clone()).await;
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        assert_eq!(status, 200, "{why}");
+    }
+
+    // An id can be written in more than one way, and the route reads them all.
+    #[tokio::test]
+    async fn a_card_names_what_the_agent_deletes_however_its_id_is_written() {
+        let it = AgentActs::new("sniper-route-agent-id-as-written").await;
+        let session = it.state.session().await;
+        let rule = Uuid::from_u128(0xabcdef);
+        let rules = serde_json::from_value(serde_json::json!([{
+            "id": rule, "enabled": true, "scope": "request", "host_pattern": "shop.example.com",
+        }]));
+        session.intercept_rules.replace_all(rules.unwrap()).await;
+        let in_query = format!("?session_id={}", it.session);
+        let of_rule = |id: String| format!("/api/intercept-rules/{id}{in_query}");
+        let of_listener = |id: String| format!("/api/tcp/listeners/{id}{in_query}");
+        let nothing = || serde_json::Value::Null;
+
+        let path = of_rule(rule.to_string().to_uppercase());
+        let (title, detail, _, _) = it
+            .asked("DELETE", &path, nothing(), super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Delete an Intercept rule?");
+        assert_eq!(detail, "− Requests, any method, shop.example.com\n");
+
+        let post = reqwest::Method::POST;
+        let settings = serde_json::json!({
+            "local_port": 18893, "target_host": "db.example.com", "target_port": 5432,
+        });
+        let added = serde_json::json!({ "enabled": false, "settings": settings });
+        let path = format!("/api/tcp/listeners{in_query}");
+        let (status, why) = api_route_json(it.state.clone(), post, &path, added).await;
+        assert!(status.is_success(), "{why}");
+        let listener = session.tcp_capture.listener_configs()[0].id;
+        let path = of_listener(listener.to_string().to_uppercase());
+        let (title, detail, _, _) = it
+            .asked("DELETE", &path, nothing(), super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Remove a TCP listener?");
+        assert!(detail.contains("db.example.com"), "{detail}");
+
+        // Nobody is asked about what is not there.
+        let other = Uuid::new_v4().to_string();
+        for path in [of_rule(other.clone()), of_listener(other)] {
+            let (status, why) = it.at_once("DELETE", &path, nothing()).await;
+            assert_eq!(status, 403, "{path}: {why}");
+            assert!(why.contains("There is no such"), "{path}: {why}");
+        }
+    }
+
     /// Waits for the end of the attack that `started` answered with.
     async fn attack_of(it: &AgentActs, started: &str) -> crate::fuzzer::FuzzerAttackRecord {
         let attack: serde_json::Value = serde_json::from_str(started).unwrap();
@@ -13483,9 +14710,12 @@ mod tests {
             .await;
         let ended = attack_of(&it, &text).await;
         let note = ended.results[0].note.clone().unwrap_or_default();
-        assert!(note.contains("somewhere else"), "{note}");
+        assert!(note.contains("would change the host"), "{note}");
         assert!(session.store.list(&Default::default()).await.is_empty());
         attack["payloads"] = serde_json::json!(["2"]);
+        attack["target"] = serde_json::json!({
+            "scheme": "http", "host": upstream.ip(), "port": upstream.port().to_string(),
+        });
         let (status, text) =
             api_route_json(it.state.clone(), reqwest::Method::POST, path, attack).await;
         assert_eq!(status, 200);
@@ -13503,7 +14733,7 @@ mod tests {
         let run = format!("/api/sequences/{id}/run");
         let own = serde_json::json!({ "session_id": it.session });
         let (_, _, _, text) = it.asked("POST", &run, own, super::Answer::Send).await;
-        assert!(text.contains("somewhere else"), "{text}");
+        assert!(text.contains("would change the host"), "{text}");
     }
 
     #[tokio::test]
@@ -13619,7 +14849,20 @@ mod tests {
         let path = format!("/api/intercepts/{held_id}/forward");
         let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
         assert!(
-            detail.contains("− Cookie: sid=1\n+ Cookie: sid=2\n"),
+            detail.contains("− Cookie: sid=[hidden]\n+ Cookie: sid=[hidden]\n"),
+            "{detail}"
+        );
+        // A new Host is what it says. It goes where it went.
+        let place = format!("{}://shop.example.com/orders", request.scheme);
+        request.host = "admin.example.com".to_string();
+        request.headers.push(crate::model::HeaderRecord {
+            name: "Host".to_string(),
+            value: request.host.clone(),
+        });
+        let forward = serde_json::json!({ "session_id": it.session, "request": request });
+        let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
+        assert!(
+            detail.contains(&format!("{place} (Host: admin.example.com)\n")),
             "{detail}"
         );
 
@@ -14020,8 +15263,23 @@ mod tests {
                 super::Answer::Skip,
             )
             .await;
-        let line = "request header value: old → new (note: look)";
+        let line = "request header value: old (note: look)";
         assert_eq!(detail, format!("− {line}\n+ {line} (off)\n"));
+        // It is another rule once it replaces what it finds.
+        let mut replaces = rule.clone();
+        replaces["annotation_note"] = "look".into();
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                list(serde_json::json!([replaces])),
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            detail,
+            format!("− {line}\n+ request header value: old → new (note: look)\n")
+        );
 
         let id = Uuid::new_v4();
         let mut rule = serde_json::json!({
@@ -14265,13 +15523,22 @@ mod tests {
             "pattern": "example-marker", "severity": "info", "category": "example",
             "description": "",
         }]);
+        let mut elsewhere = scanner.clone();
+        elsewhere["custom_rules"][0]["target"] = "response_header".into();
+        elsewhere["custom_rules"][0]["header_name"] = "Server".into();
         let relay = |settings: serde_json::Value, enabled: bool| serde_json::json!({ "enabled": enabled, "settings": settings });
         for (path, body, title, detail) in [
             (
                 "/api/scanner-config",
                 scanner,
                 "Change the passive scan?",
-                "− Header: on\n+ Header: off\n+ “Marker”: example-marker\n",
+                "− Header: on\n+ Header: off\n+ “Marker” in response body: example-marker (info)\n",
+            ),
+            (
+                "/api/scanner-config",
+                elsewhere,
+                "Change the passive scan?",
+                "− Header: on\n+ Header: off\n+ “Marker” in response header Server: example-marker (info)\n",
             ),
             (
                 "/api/tcp/listeners",
@@ -14331,6 +15598,22 @@ mod tests {
                 serde_json::json!({ "enabled": false, "filter": { "tag": "waf" } }),
                 "Turn passive checks off?",
                 "tag: waf",
+            ),
+            // The route takes the filter of the two, and all that it finds.
+            (
+                "/api/templates/auto/templates",
+                serde_json::json!({
+                    "enabled": true, "ids": ["git-config"],
+                    "filter": { "severity": "high", "limit": 1, "offset": 3 },
+                }),
+                "Turn templates on for Auto scan?",
+                "severity: high",
+            ),
+            (
+                "/api/templates/passive",
+                serde_json::json!({ "enabled": true, "filter": { "search": "" } }),
+                "Turn passive checks on?",
+                "Every template",
             ),
         ] {
             let mut body = body;
@@ -14656,7 +15939,7 @@ mod tests {
         for (pictures, why) in [
             (
                 vec![png(1, 1); MOST + 1],
-                "A message takes 5 images at most.",
+                "A message takes 5 images and files at most.",
             ),
             (
                 vec![
@@ -14672,6 +15955,45 @@ mod tests {
             ),
         ] {
             let (status, body) = refused(pictures).await;
+            assert_eq!((status.as_u16(), body.as_str()), (400, why));
+        }
+        assert!(state.agents.changes_since(session, 0).is_none());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_takes_no_more_files_and_no_others_than_the_agent_can_read() {
+        let (state, data_dir) = test_state("sniper-route-agent-files");
+        let session = state.session().await.id();
+        let png = crate::agent::pictures::tests::png(1, 1);
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.encode(png);
+        let large = "x".repeat(2 * 1024 * 1024 + 1);
+        for (pictures, texts, why) in [
+            (
+                4,
+                vec!["a", "b"],
+                "A message takes 5 images and files at most.",
+            ),
+            (
+                0,
+                vec!["a"; 6],
+                "A message takes 5 images and files at most.",
+            ),
+            (0, vec!["a", large.as_str()], "A file has 2 MB at most."),
+            (0, vec!["a\0b"], "Only text files and images can be sent."),
+        ] {
+            let files = texts
+                .iter()
+                .map(|text| serde_json::json!({ "name": "a.log", "text": text }));
+            // Without words, so that none of these could start a program.
+            let message = serde_json::json!({
+                "session_id": session, "text": "", "pictures": vec![&png; pictures],
+                "files": files.collect::<Vec<_>>(),
+            });
+            let path = "/api/agent/message";
+            let (status, body) =
+                api_route_json(state.clone(), reqwest::Method::POST, path, message).await;
             assert_eq!((status.as_u16(), body.as_str()), (400, why));
         }
         assert!(state.agents.changes_since(session, 0).is_none());
@@ -14917,7 +16239,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert!(body.is_empty());
+        assert_eq!(body, format!("There is no session {unknown_id}."));
 
         let mut missing_payload = base_payload;
         missing_payload["session_id"] = serde_json::Value::Null;
@@ -14959,7 +16281,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert!(body.is_empty());
+        assert_eq!(body, format!("There is no session {unknown_id}."));
 
         let mut missing_payload = base_payload;
         missing_payload["session_id"] = serde_json::Value::Null;
@@ -14980,7 +16302,7 @@ mod tests {
             let (status, body) =
                 api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         let _ = std::fs::remove_dir_all(data_dir);
@@ -15035,7 +16357,7 @@ mod tests {
         ] {
             let (status, body) = api_route_response(state.clone(), method, &path, None).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         let (status, body) = api_route_json(
@@ -15046,8 +16368,40 @@ mod tests {
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert!(body.is_empty());
+        assert_eq!(body, format!("There is no session {unknown_id}."));
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_websocket_that_does_not_open_is_in_the_log() {
+        let (state, data_dir) = test_state("sniper-route-ws-replay-log");
+        let session = state.session().await;
+        let connect = serde_json::json!({
+            "session_id": session.id(), "id": Uuid::new_v4(), "scheme": "ws",
+            // Nobody listens there.
+            "host": "127.0.0.1", "port": 1, "path": "/live?token=1", "headers": [],
+        });
+        let path = "/api/replay/ws-connect";
+        let (status, body) =
+            api_route_json(state.clone(), reqwest::Method::POST, path, connect).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let started = std::time::Instant::now();
+        let entry = loop {
+            let entries = session.event_log.snapshot(None).await;
+            if let Some(entry) = entries.into_iter().find(|entry| entry.source == "replay") {
+                break entry;
+            }
+            assert!(started.elapsed().as_secs() < 30, "nothing in the Logger");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(entry.title, "WebSocket connect failed");
+        assert!(entry.message.contains("os error"), "{}", entry.message);
+        assert!(
+            entry.message.ends_with(", for ws://127.0.0.1:1/live?…"),
+            "{}",
+            entry.message
+        );
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -15085,7 +16439,7 @@ mod tests {
             let (status, body) =
                 api_route_json(state.clone(), reqwest::Method::POST, path, payload).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         for (path, mut payload) in [
@@ -15141,7 +16495,7 @@ mod tests {
             let (status, body) =
                 api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         for path in [
@@ -16331,6 +17685,22 @@ mod tests {
         }
     }
 
+    // The two make one filter that no row fits, or that one of them wins.
+    #[test]
+    fn transaction_query_validation_takes_one_filter_of_the_status() {
+        let query = |status: Option<u16>, range: Option<&str>| TransactionQuery {
+            status,
+            status_range: range.map(str::to_string),
+            ..TransactionQuery::default()
+        };
+        assert_eq!(
+            validate_transaction_query(&query(Some(200), Some("4xx"))).unwrap_err(),
+            "status and status_range cannot be combined"
+        );
+        assert!(validate_transaction_query(&query(Some(200), None)).is_ok());
+        assert!(validate_transaction_query(&query(None, Some("4xx"))).is_ok());
+    }
+
     #[test]
     fn transaction_query_validation_rejects_zero_limit() {
         let query = TransactionQuery {
@@ -16964,6 +18334,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The window takes an empty text for no note, and `--note ''` gave the row
+    // the mark of one.
+    #[tokio::test]
+    async fn an_empty_note_is_no_note() {
+        let (state, data_dir) = test_state("empty-note");
+        let session = state.session().await;
+        let record = crate::store::tests::graphql_request("query Me { me }");
+        session.store.insert(record.clone()).await;
+        let note = |text: &str| {
+            let body = serde_json::json!({ "user_note": text });
+            let path = format!("/api/transactions/{}/annotations", record.id);
+            let state = state.clone();
+            async move { api_route_json(state, reqwest::Method::PATCH, &path, body).await }
+        };
+        for (text, has) in [("look here", true), ("", false), ("", false)] {
+            let (status, told) = note(text).await;
+            assert_eq!(status, 200, "{told}");
+            let told: serde_json::Value = serde_json::from_str(&told).unwrap();
+            assert_eq!(told["has_user_note"], has, "{text}: {told}");
+            let kept = session.store.get(record.id).await.unwrap().user_note;
+            assert_eq!(kept.as_deref(), Some(text).filter(|_| has));
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // sniper-cli prints what the server says, and a 404 without a word is the
+    // same for a wrong id and for a wrong session.
+    #[tokio::test]
+    async fn what_is_not_there_is_named() {
+        let (state, data_dir) = test_state("named-404");
+        let (id, session) = (Uuid::new_v4(), state.session().await.id());
+        let of_a_session = [
+            ("GET /api/findings/{id}", "", "finding"),
+            ("GET /api/transactions/{id}", "", "request"),
+            ("GET /api/transactions/{id}/sign-in", "", "request"),
+            (
+                "PATCH /api/transactions/{id}/annotations",
+                r#"{"color_tag":"red"}"#,
+                "request",
+            ),
+            ("GET /api/intercepts/{id}", "", "held request"),
+            ("POST /api/intercepts/{id}/drop", "", "held request"),
+            ("GET /api/response-intercepts/{id}", "", "held response"),
+            (
+                "POST /api/response-intercepts/{id}/drop",
+                "",
+                "held response",
+            ),
+            ("DELETE /api/intercept-rules/{id}", "", "intercept rule"),
+            ("GET /api/fuzzer/attacks/{id}", "", "attack"),
+            ("GET /api/sequences/{id}", "", "sequence"),
+            ("DELETE /api/sequences/{id}", "", "sequence"),
+            ("GET /api/sequence-runs/{id}", "", "sequence run"),
+            ("GET /api/websockets/{id}", "", "WebSocket"),
+            ("GET /api/oast/callbacks/{id}", "", "callback"),
+            (
+                "GET /api/replay/ws-snapshot/{id}",
+                "",
+                "WebSocket connection",
+            ),
+            ("GET /api/replay/ws-frames/{id}", "", "WebSocket connection"),
+        ];
+        let ask = |route: &str, query: String, body: &str| {
+            let (method, path) = route.split_once(' ').unwrap();
+            let path = path.replace("{id}", &id.to_string()) + &query;
+            let (state, method) = (state.clone(), method.parse().unwrap());
+            let body = serde_json::from_str(body).ok();
+            async move { api_route_response(state, method, &path, body).await }
+        };
+        for (route, body, what) in of_a_session {
+            let (status, told) = ask(route, format!("?session_id={session}"), body).await;
+            assert_eq!(status, 404, "{route}: {told}");
+            assert_eq!(told, format!("There is no {what} {id}."), "{route}");
+            let other = Uuid::new_v4();
+            let (status, told) = ask(route, format!("?session_id={other}"), body).await;
+            assert_eq!(status, 404, "{route}: {told}");
+            assert_eq!(told, format!("There is no session {other}."), "{route}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn annotation_validation_limits_color_and_note_size() {
         assert!(validate_annotations_payload(&AnnotationsPayload {
@@ -17183,66 +18634,26 @@ mod tests {
     }
 
     #[test]
-    fn ws_replay_header_validation_rejects_invalid_values() {
-        assert!(validate_ws_replay_headers(&[HeaderRecord {
-            name: "Authorization".to_string(),
-            value: "Bearer abc\ndef".to_string(),
-        }])
-        .is_err());
-        assert!(validate_ws_replay_headers(&[HeaderRecord {
-            name: " Authorization ".to_string(),
-            value: "Bearer abc".to_string(),
-        }])
-        .is_err());
-
-        let headers = validate_ws_replay_headers(&[
-            HeaderRecord {
-                name: "Connection".to_string(),
-                value: "Upgrade, X-Hop".to_string(),
-            },
-            HeaderRecord {
-                name: "Sec-WebSocket-Key".to_string(),
-                value: "ignored".to_string(),
-            },
-            HeaderRecord {
-                name: "Proxy-Authorization".to_string(),
-                value: "Basic secret".to_string(),
-            },
-            HeaderRecord {
-                name: "X-Hop".to_string(),
-                value: "secret".to_string(),
-            },
-            HeaderRecord {
-                name: "X-Test".to_string(),
-                value: "ok".to_string(),
-            },
-        ])
-        .expect("valid replay headers should pass");
-        assert_eq!(headers, vec![("x-test".to_string(), "ok".to_string())]);
-    }
-
-    #[test]
-    fn an_edit_that_leaves_host_alone_goes_where_the_held_request_went() {
-        let request = |host: &str, header: &str, body: &str| -> EditableRequest {
+    fn an_edit_goes_where_the_held_request_went() {
+        let request = |scheme: &str, host: &str, header: &str| -> EditableRequest {
             serde_json::from_value(serde_json::json!({
-                "scheme": "http", "host": host, "method": "POST", "path": "/",
+                "scheme": scheme, "host": host, "method": "POST", "path": "/",
                 "headers": [{"name": "host", "value": header}],
-                "body": body, "body_encoding": "utf8", "preview_truncated": false,
+                "body": "", "body_encoding": "utf8", "preview_truncated": false,
             }))
             .unwrap()
         };
-        let sent_to = |held: &EditableRequest, mut edited: EditableRequest| {
-            super::keep_held_destination(held, &mut edited);
-            edited.host
-        };
-        let held = request("192.0.2.10:80", "shop.example.com", "a");
-        let same = request("shop.example.com", "shop.example.com", "b");
-        assert_eq!(sent_to(&held, same), "192.0.2.10:80");
-        // Another `Host`, or a destination of its own, is what the person asks for.
-        let other = request("admin.example.com", "admin.example.com", "a");
-        assert_eq!(sent_to(&held, other), "admin.example.com");
-        let chosen = request("192.0.2.11:80", "shop.example.com", "a");
-        assert_eq!(sent_to(&held, chosen), "192.0.2.11:80");
+        let held = request("http", "192.0.2.10:80", "shop.example.com");
+        for (scheme, host, header) in [
+            ("http", "shop.example.com", "shop.example.com"),
+            ("http", "admin.example.com", "admin.example.com"),
+            ("https", "192.0.2.11:80", "shop.example.com"),
+        ] {
+            let mut edited = request(scheme, host, header);
+            super::keep_held_destination(&held, &mut edited);
+            assert_eq!((&*edited.scheme, &*edited.host), ("http", "192.0.2.10:80"));
+            assert_eq!(edited.headers[0].value, header);
+        }
     }
 
     #[test]
@@ -18072,6 +19483,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
         session.scanner.push(finding.clone()).await;
         let baseline: crate::scanner::ScannerConfigSnapshot = response_json(
@@ -20526,6 +21938,7 @@ mod tests {
                 session_id: Some(original_id),
                 request: test_editable_request("/conflict"),
                 edited: Some(true),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -20544,6 +21957,7 @@ mod tests {
                 session_id: Some(original_id),
                 request: test_editable_request("/forwarded"),
                 edited: Some(true),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -20669,6 +22083,61 @@ mod tests {
             }
             other => panic!("expected forward resolution, got {other:?}"),
         }
+    }
+
+    // The call waits while the session is saved. A client that gave up by then
+    // made it an empty 500, and one that gave up before it a 404 with words.
+    #[tokio::test]
+    async fn a_client_that_leaves_before_its_request_is_let_go_makes_no_empty_error() {
+        let (state, data_dir) = test_state("sniper-held-client-left");
+        let session = state.session().await;
+        for forwards in [true, false] {
+            let record = InterceptRecord {
+                id: Uuid::new_v4(),
+                started_at: Utc::now(),
+                peer_addr: "127.0.0.1:12345".to_string(),
+                request: test_editable_request("/held"),
+                is_websocket: false,
+            };
+            let id = record.id;
+            let mut client = Box::pin(session.intercepts.enqueue(record));
+            assert!(futures_util::poll!(&mut client).is_pending());
+            let query = Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            });
+            let payload = serde_json::json!({ "request": test_editable_request("/held") });
+            let payload = serde_json::from_value(payload).unwrap();
+            let (state, path) = (State(state.clone()), Path(id.to_string()));
+            let mut action: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> =
+                match forwards {
+                    true => Box::pin(super::forward_intercept(
+                        state,
+                        path,
+                        query,
+                        HeaderMap::new(),
+                        Json(payload),
+                    )),
+                    false => Box::pin(super::drop_intercept(state, path, query, None)),
+                };
+            let saving = session.mutation_guard().await;
+            for _ in 0..20 {
+                assert!(futures_util::poll!(&mut action).is_pending());
+                tokio::task::yield_now().await;
+            }
+            drop(client);
+            drop(saving);
+            let response = action.await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let wanted = format!("There is no held request {id}.");
+            assert_eq!((status, body), (StatusCode::NOT_FOUND, wanted));
+        }
+        drop(session);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -21208,6 +22677,7 @@ mod tests {
                 session_id: None,
                 request: test_editable_request("/stale"),
                 edited: Some(true),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -22884,6 +24354,7 @@ mod tests {
                 origin: "https://example.com".into(),
                 method: "GET".into(),
                 path: "/items".into(),
+                operation: None,
             };
             let response =
                 super::get_target_service_map_parameters(State(state.clone()), Query(query)).await;
@@ -24694,6 +26165,7 @@ mod tests {
         let first = read(None).await;
         assert_eq!(first.status(), StatusCode::OK);
         let known = tag(&first);
+        let first_tag = known.clone();
         for same in [known.clone(), format!("\"map-other\", W/{known}")] {
             let again = read(Some(same)).await;
             assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
@@ -24701,6 +26173,9 @@ mod tests {
             let body = axum::body::to_bytes(again.into_body(), usize::MAX).await;
             assert!(body.unwrap().is_empty());
         }
+        // Nor built again: for 90,000 rows that was 62 ms of work each time.
+        let built = &session.store.site_map_reads;
+        assert_eq!(built.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         session.store.insert(record("/two")).await;
         let captured = read(Some(known.clone())).await;
@@ -24718,7 +26193,42 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(read(Some(captured_tag)).await.status(), StatusCode::OK);
+        let scoped = read(Some(captured_tag)).await;
+        assert_eq!(scoped.status(), StatusCode::OK);
+
+        // Whatever else the list shows, once it changed.
+        let mut known = tag(&scoped);
+        let store = &session.store;
+        let late = record("/late");
+        let id = late.id;
+        let find = |source| {
+            session
+                .recon
+                .find_for_test("https://example.test/found", source)
+        };
+        for change in [
+            "row", "status", "note", "no note", "found", "source", "delete",
+        ] {
+            match change {
+                "row" => drop(store.insert(late.clone()).await),
+                "status" => drop(store.update_record(id, |it| it.status = Some(500)).await),
+                "note" => {
+                    let note = Some(Some("a note".to_string()));
+                    store.update_annotations(id, None, note).await.unwrap();
+                }
+                "no note" => drop(store.update_annotations(id, None, Some(None)).await),
+                "found" => find("wayback"),
+                "source" => find("urlscan"),
+                _ => assert_eq!(store.delete_ids(&[id]).await.unwrap(), 1),
+            }
+            let changed = read(Some(known.clone())).await;
+            assert_eq!(changed.status(), StatusCode::OK, "{change}");
+            known = tag(&changed);
+            let again = read(Some(known.clone())).await;
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED, "{change}");
+        }
+        // A tag from before a change is not that of the list as it is now.
+        assert_eq!(read(Some(first_tag)).await.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -25687,6 +27197,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
         let inactive_finding = ScannerFinding {
             id: Uuid::new_v4(),
@@ -25704,6 +27215,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
         active.scanner.replace_all(vec![active_finding]).await;
         inactive
@@ -26080,6 +27592,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
         session
             .scanner
@@ -26431,6 +27944,9 @@ mod tests {
         assert!(listed().await.iter().any(|it| it == version));
         assert!(hidden().await.is_empty());
         assert_eq!(hide(Uuid::new_v4(), true).await.0, 404);
+        // As it is already: nothing changed, and it is there.
+        let (status, told) = hide(finding.id, false).await;
+        assert_eq!((status, &told["ids"]), (200, &serde_json::json!([])));
 
         // Clear forgets that it was hidden.
         assert_eq!(hide(finding.id, true).await.0, 200);
@@ -26525,13 +28041,13 @@ mod tests {
         assert_eq!(
             paths,
             [
-                (origin, "/api/admin/export", rows[1].id),
-                (origin, "/api/gifts/{id}", rows[2].id),
+                (origin, "/api/admin/export", Some(rows[1].id)),
+                (origin, "/api/gifts/{id}", Some(rows[2].id)),
             ]
         );
         assert!(!list.partial);
         // A new request starts from the last call there, and not from a picture.
-        assert!(list.endpoints.iter().all(|it| it.like == rows[4].id));
+        assert!(list.endpoints.iter().all(|it| it.like == Some(rows[4].id)));
         assert_eq!(
             list.endpoints[0].named_in_url,
             "https://static.example.com/app.js"
@@ -26564,6 +28080,65 @@ mod tests {
         assert_eq!(status, 200, "{text}");
         assert!(read().await.endpoints.is_empty());
 
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn not_called_names_an_operation_that_only_a_script_has() {
+        let (state, path) = test_state("graphql-not-called");
+        let session = state.session().await;
+        let script = b"a=`query GetOrder { order { id } }`;b=`query OldOne { a }`;\
+                       c=\"mutation ImpersonateUser($id: ID!) {\\n act(id: $id) { ...P } }\";\
+                       d=`fragment P on User { id }`";
+        let kind = HeaderMap::from_iter([(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/javascript"),
+        )]);
+        let script = TransactionRecord::http(
+            Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/app.js".into(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+            Some(MessageRecord::from_headers_and_body(&kind, script, 4096)),
+            vec![],
+            None,
+            None,
+        );
+        // One of a version that did not name them.
+        let (asks, script_id) = (crate::store::tests::graphql_request, script.id);
+        let old = vec![script, asks("query OldOne { a }")];
+        session.store.replace_all(old).await;
+        let list = crate::not_called::read(&session).await;
+        assert!(list.endpoints.is_empty(), "nothing says where GraphQL goes");
+
+        let called = asks("query GetOrder { order { id } }");
+        session.store.insert(called.clone()).await;
+        let list = crate::not_called::read(&session).await;
+        let [one] = &list.endpoints[..] else {
+            panic!("{list:?}");
+        };
+        assert_eq!(one.operation.as_deref(), Some("mutation ImpersonateUser"));
+        assert_eq!(
+            (one.method.as_deref(), &*one.path),
+            (Some("POST"), "/graphql")
+        );
+        assert_eq!((one.like, one.named_in), (Some(called.id), Some(script_id)));
+        let request = one.request.as_ref().unwrap();
+        assert_eq!(request.headers[0].value, "application/json");
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["variables"], serde_json::json!({ "id": null }));
+        assert!(body["query"]
+            .as_str()
+            .unwrap()
+            .ends_with("fragment P on User { id }"));
+
+        let sent = asks("mutation ImpersonateUser { act { id } }");
+        session.store.insert(sent).await;
+        assert!(crate::not_called::read(&session).await.endpoints.is_empty());
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -26703,6 +28278,10 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
+        headers.insert(
+            "last-modified",
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
         let record = TransactionRecord::http(
             Utc::now(),
             "GET".into(),
@@ -26739,6 +28318,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
         let mut legacy_cache = stale.clone();
         legacy_cache.id = Uuid::new_v4();
@@ -26897,6 +28477,7 @@ mod tests {
                     location: None,
                     check: None,
                     hidden: false,
+                    also_at: Vec::new(),
                 })
                 .await;
         }
@@ -26936,6 +28517,76 @@ mod tests {
         drop(session);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    // Right after a start neither is read yet, and a file that is broken never
+    // is. A rescan then took these findings away and saved that, without a word.
+    #[tokio::test]
+    async fn a_rescan_keeps_the_findings_that_it_cannot_look_for() {
+        let config = test_app_config("findings-rescan-unread");
+        let data_dir = config.data_dir.clone();
+        // No file, so the library cannot be read.
+        std::fs::create_dir_all(data_dir.join("templates/templates.json")).unwrap();
+        let state = Arc::new(AppState::new(config).unwrap());
+        let of_library = |task| state.templates.status().state == task;
+        for _ in 0..3_000 {
+            if !of_library(crate::templates::library::TaskState::Loading) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(of_library(crate::templates::library::TaskState::Failed));
+        assert!(state.vulndata.index().is_none());
+
+        let session = state.session().await;
+        let mut config = session.scanner.get_config().await;
+        config.enabled = true;
+        session.scanner.update_config(config.clone()).await;
+        let record = test_replay_response_record("/", 200);
+        let record_id = record.id;
+        session.store.insert(record).await;
+        for rule_id in ["known-cve:jquery", "nuclei-passive:example-detect", "gone"] {
+            let finding = crate::scanner::ScannerFinding {
+                id: Uuid::new_v4(),
+                record_id,
+                found_at: Utc::now() - chrono::Duration::hours(1),
+                rule_id: rule_id.to_string(),
+                severity: crate::scanner::Severity::Low,
+                category: "header".to_string(),
+                title: rule_id.to_string(),
+                detail: String::new(),
+                evidence: String::new(),
+                scheme: "https".to_string(),
+                host: "example.com".to_string(),
+                path: "/".to_string(),
+                location: None,
+                check: None,
+                hidden: false,
+                also_at: Vec::new(),
+            };
+            session.scanner.push(finding).await;
+        }
+        let rescan = || async {
+            let query = Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            });
+            let response = super::rescan_findings(State(state.clone()), query).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let findings = session.scanner.list(None).await;
+            let mut rules: Vec<_> = findings.into_iter().map(|it| it.rule_id).collect();
+            rules.sort();
+            rules
+        };
+        let both = ["known-cve:jquery", "nuclei-passive:example-detect"];
+        assert_eq!(rescan().await, both);
+        // A rule that is off is how its findings go away.
+        config.rules.insert("known_cve".to_string(), false);
+        session.scanner.update_config(config).await;
+        assert_eq!(rescan().await, both[1..]);
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -28214,6 +29865,7 @@ mod tests {
                     target: None,
                     source_transaction_id: None,
                     http_version: None,
+                    unspaced: Vec::new(),
                 }),
             )
         };
@@ -28380,7 +30032,8 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(body.is_empty(), "no workspace is sent back");
+        let told = format!("There is no session {}.", snapshot.session_id.unwrap());
+        assert_eq!(body, told, "no workspace is sent back");
         let active = state.session().await.workspace.snapshot().await;
         assert!(active.replay.active_tab_id.is_none());
 
@@ -28435,6 +30088,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28482,6 +30136,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28534,6 +30189,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28595,6 +30251,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28654,6 +30311,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: Some("HTTP/3".to_string()),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28708,6 +30366,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28769,6 +30428,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28843,6 +30503,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         ));
 
@@ -28901,6 +30562,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: Some("HTTP/3".to_string()),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -28949,6 +30611,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29003,6 +30666,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29120,10 +30784,14 @@ mod tests {
             }
         }
 
-        // A pattern can take long, and the runtime has the proxy to serve.
+        // A pattern can take long, and the runtime has the proxy to serve. The
+        // thread that reads it can be done before one look at it.
         let row = [ended.results[0].transaction_id.unwrap()];
-        let first = crate::fuzzer::shown_values(&state, &session, id, &row, false);
-        assert!(futures_util::FutureExt::now_or_never(first).is_none());
+        let waits = |_| {
+            let first = crate::fuzzer::shown_values(&state, &session, id, &row, false);
+            futures_util::FutureExt::now_or_never(first).is_none()
+        };
+        assert!((0..100).any(waits));
 
         // It is saved with the attack; the values are not.
         session.persist_state_only().await.unwrap();
@@ -29193,6 +30861,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: (0..10).map(|index| format!("p{index}")).collect(),
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29260,6 +30929,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["a/b".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: Some(RequestTargetOverride {
@@ -29329,6 +30999,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29401,6 +31072,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29464,6 +31136,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29529,6 +31202,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: Vec::new(),
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: Some("HTTP/3".to_string()),
                 target: None,
@@ -29582,6 +31256,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["bad\nbreak".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29654,6 +31329,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["EC".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -29732,6 +31408,7 @@ mod tests {
                     preview_truncated: true,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -31955,6 +33632,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -32003,6 +33681,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state.clone()),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -32063,6 +33742,7 @@ mod tests {
 
         let mut run_future = Box::pin(super::run_sequence(
             State(state.clone()),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -32148,6 +33828,7 @@ mod tests {
 
         let response_task = tokio::spawn(super::run_sequence(
             State(state.clone()),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -32391,6 +34072,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -33057,6 +34739,10 @@ mod tests {
                 "{way}: {body}"
             );
             assert_eq!(copy.exists(), way == "a part", "{way}");
+            if way == "route" {
+                let saved = std::fs::read_to_string(session.storage_dir().join("state.json"));
+                assert!(saved.unwrap().contains("History cleared"));
+            }
             let _ = std::fs::remove_dir_all(data_dir);
         }
     }

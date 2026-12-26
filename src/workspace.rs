@@ -486,6 +486,11 @@ impl WorkspaceStateStore {
         self.events.subscribe()
     }
 
+    /// Whether a window shows the session: each one listens to its changes.
+    pub fn is_shown(&self) -> bool {
+        self.events.receiver_count() > 0
+    }
+
     fn announce(&self, snapshot: &WorkspaceStateSnapshot) {
         // Ignore send errors: no subscribers is the normal headless case.
         let _ = self.events.send(WorkspaceStateEvent {

@@ -57,7 +57,6 @@ function fixture() {
     findingsDetailJump: element(), findingsBody: element({ innerHTML: "<tr>Old finding</tr>" }),
     findingsDetailContent: element(),
     findingsDetailTitle: element({ textContent: finding.title }),
-    findingsDetailCategory: element({ textContent: finding.category }),
     findingsDetailDesc: element({ textContent: "Old description" }),
     findingsReqView: element({ innerHTML: "GET /finding HTTP/1.1" }),
     findingsResView: element({ innerHTML: "HTTP/1.1 200 OK" }),
@@ -201,14 +200,14 @@ function assertCleared(f) {
   assert.equal(f.selectedRow.classes.has("selected"), false);
   assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
   assert.equal(f.els.findingsDetailContent.classes.has("hidden"), true);
-  for (const name of ["findingsDetailTitle", "findingsDetailCategory", "findingsDetailDesc",
+  for (const name of ["findingsDetailTitle", "findingsDetailDesc",
     "findingsBadge"]) assert.equal(f.els[name].textContent, "", name);
   for (const name of ["findingsReqView", "findingsResView"]) assert.equal(f.els[name].innerHTML, "", name);
   for (const side of ["Req", "Res"]) {
     assert.equal(f.els[`findings${side}SearchInput`].value, "");
     assert.equal(f.els[`findings${side}SearchMeta`].innerHTML, "0 lines");
   }
-  assert.equal(f.els.findingsBadge.classes.has("hidden"), true);
+  assert.equal(f.els.findingsBadge.classes.has("hidden"), false, "it is empty and keeps its room until the count is read");
   for (const button of [f.els.findingsDetailJump, ...Object.values(f.buttons)]) {
     assert.equal(button.disabled, true);
     assert.equal(button.classes.has("is-working"), false);

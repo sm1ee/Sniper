@@ -73,17 +73,36 @@ works.
   tooling.
 - `src/unread.rs`: which hosts a session was to read over HTTPS and could not,
   and why. The store keeps it up to date as rows come.
+- `src/graphql.rs`: the operations of a GraphQL request, by name and kind. The
+  store reads them once, when a request is recorded; HTTP, the map, Check access
+  and Not called use what it kept.
 - `src/scanner.rs`: the passive vulnerability scanner.
 - `src/intercept.rs`, `src/match_replace.rs`: the request intercept queue and
   the Replace rules.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
   capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
+- `src/import.rs`, `src/import/`: files that a person brings into a session. The
+  requests of a HAR file or of Burp's Save items go into the store as captured ones,
+  and the endpoints of an API definition into the list of what nobody called.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
   one request for each endpoint, `access.rs` sends it as each account, and
-  `verdict.rs` judges the answers by `response_changes.rs`.
+  `verdict.rs` judges the answers by `response_changes.rs`. `cache.rs` asks as the
+  owner at a random address that a cache may keep, then signed out at the same one and
+  at one that the owner never asked for.
+- `src/access/change.rs`, `web/check-change.js`: Replay's Check change. Two looks
+  as the owner, one write as another account, and a look: what the owner is given
+  tells whether the write took effect, not what the write answered.
+- `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
+  with its path written in other ways, and so does a path that does not exist: only
+  where the two get something else is it a way through.
+- `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
+  goes out with one sign and with two of it. Only what reads the sign as more than
+  text answers the first in another way than the second.
 - `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
   out as Replay sends it, and a hook in the vendored reqwest keeps its end back
   until the others are there.
+- `src/report.rs`: a finding as Markdown, for the menu in Findings, `sniper-cli` and
+  the agent.
 - `src/response_changes.rs`, `web/replay-changes.js`: what differs between two
   responses. Replay's Changes button, `sniper-cli` and the agent ask the same
   function; the window only finds the place of each change in the text it shows.

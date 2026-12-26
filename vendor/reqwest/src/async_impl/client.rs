@@ -171,6 +171,8 @@ struct Config {
     connection_verbose: bool,
     as_written: Option<crate::as_written::AsWritten>,
     holds: Option<crate::HoldsEach>,
+    connects_to: Option<Uri>,
+    dials: Option<crate::Dials>,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
     tcp_keepalive: Option<Duration>,
@@ -212,6 +214,7 @@ struct Config {
     http1_allow_obsolete_multiline_headers_in_responses: bool,
     http1_ignore_invalid_headers_in_responses: bool,
     http1_allow_spaces_after_header_name_in_responses: bool,
+    http1_max_headers: Option<usize>,
     #[cfg(feature = "http2")]
     http2_initial_stream_window_size: Option<u32>,
     #[cfg(feature = "http2")]
@@ -302,6 +305,8 @@ impl ClientBuilder {
                 connection_verbose: false,
                 as_written: None,
                 holds: None,
+                connects_to: None,
+                dials: None,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
                 tcp_keepalive: Some(Duration::from_secs(15)),
@@ -343,6 +348,7 @@ impl ClientBuilder {
                 http1_allow_obsolete_multiline_headers_in_responses: false,
                 http1_ignore_invalid_headers_in_responses: false,
                 http1_allow_spaces_after_header_name_in_responses: false,
+                http1_max_headers: None,
                 #[cfg(feature = "http2")]
                 http2_initial_stream_window_size: None,
                 #[cfg(feature = "http2")]
@@ -922,6 +928,9 @@ impl ClientBuilder {
         connector_builder.set_verbose(config.connection_verbose);
         connector_builder.set_as_written(config.as_written);
         connector_builder.set_holds(config.holds);
+        let connects_to_one = config.connects_to.is_some();
+        connector_builder.set_connects_to(config.connects_to);
+        connector_builder.set_dials(config.dials.clone());
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1001,6 +1010,10 @@ impl ClientBuilder {
             builder.http1_allow_spaces_after_header_name_in_responses(true);
         }
 
+        if let Some(max) = config.http1_max_headers {
+            builder.http1_max_headers(max);
+        }
+
         let proxies_maybe_http_auth = proxies.iter().any(|p| p.maybe_has_http_auth());
         let proxies_maybe_http_custom_headers =
             proxies.iter().any(|p| p.maybe_has_http_custom_headers());
@@ -1054,6 +1067,8 @@ impl ClientBuilder {
 
         Ok(Client {
             inner: Arc::new(ClientRef {
+                connects_to_one,
+                dials: config.dials,
                 accepts: config.accepts,
                 #[cfg(feature = "cookies")]
                 cookie_store: config.cookie_store.clone(),
@@ -1516,6 +1531,21 @@ impl ClientBuilder {
         self
     }
 
+    /// Sniper: every connection goes to `server` and asks for its name in TLS,
+    /// whatever a request names: it may then have any `raw_authority`.
+    pub fn connects_to(mut self, server: Uri) -> ClientBuilder {
+        self.config.connects_to = Some(server);
+        self
+    }
+
+    /// Sniper: a connection for a URI that `dials` has another server for goes
+    /// there, and still asks for the URI's name in TLS. The server has its port
+    /// written out. A proxy is asked for a tunnel to it, without TLS too.
+    pub fn dials(mut self, dials: crate::Dials) -> ClientBuilder {
+        self.config.dials = Some(dials);
+        self
+    }
+
     // HTTP options
 
     /// Set an optional timeout for idle sockets being kept-alive.
@@ -1576,6 +1606,12 @@ impl ClientBuilder {
     ) -> ClientBuilder {
         self.config
             .http1_allow_spaces_after_header_name_in_responses = value;
+        self
+    }
+
+    /// Sniper: how many headers an HTTP/1 answer may have. hyper takes 100.
+    pub fn http1_max_headers(mut self, max: usize) -> ClientBuilder {
+        self.config.http1_max_headers = Some(max);
         self
     }
 
@@ -2507,6 +2543,16 @@ impl Default for Client {
 }
 
 impl Client {
+    /// Sniper: whether it has the server of `ClientBuilder::connects_to`.
+    pub fn connects_to_one(&self) -> bool {
+        self.inner.connects_to_one
+    }
+
+    /// Sniper: the server that `ClientBuilder::dials` has for `uri`.
+    pub fn dials(&self, uri: &Uri) -> Option<Uri> {
+        self.inner.dials.as_ref().and_then(|dials| dials(uri))
+    }
+
     /// Constructs a new `Client`.
     ///
     /// # Panics
@@ -2654,11 +2700,19 @@ impl Client {
         } else {
             uri
         };
+
+        // Sniper: the tunnel to another server has the proxy's headers itself.
+        if self.dials(&uri).is_none() {
+            self.proxy_auth(&uri, &mut headers);
+            self.proxy_custom_headers(&uri, &mut headers);
+        }
+
         // Sniper: the same server, so it is dialed and named in TLS as before.
+        // The two above read the server from the URI, and stand first for that.
         let uri = if let Some(raw) = extensions.get::<super::request::RawAuthority>() {
             let server = url.host_str().zip(url.port_or_known_default());
-            if server.map(|(host, port)| format!("{host}:{port}")).as_deref() != Some(raw.0.as_str())
-            {
+            let server = server.map(|(host, port)| format!("{host}:{port}"));
+            if !self.inner.connects_to_one && server.as_deref() != Some(raw.0.as_str()) {
                 return Pending::new_err(error::builder(
                     "raw authority is not the URL's host and port",
                 ));
@@ -2674,9 +2728,6 @@ impl Client {
         };
 
         let body = body.unwrap_or_else(Body::empty);
-
-        self.proxy_auth(&uri, &mut headers);
-        self.proxy_custom_headers(&uri, &mut headers);
 
         let builder = hyper::Request::builder()
             .method(method.clone())
@@ -2987,6 +3038,8 @@ type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Fut
 
 struct ClientRef {
     accepts: Accepts,
+    connects_to_one: bool,
+    dials: Option<crate::Dials>,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,

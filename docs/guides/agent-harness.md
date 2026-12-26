@@ -24,7 +24,9 @@ which forwards it to whatever host the client asked for.
 - Proxied traffic: a browser, app or service points at the proxy listener.
   Sniper terminates HTTPS with its own CA, so the core sees the plaintext.
 - The desktop app (`sniper-desktop`), the operator's view: a native window that
-  hosts the web UI and runs the core in the same process.
+  hosts the web UI and runs the core in the same process. Its
+  [Agent panel](../integrations/agent-panel.md) runs a coding agent beside a
+  session.
 - `sniper-cli`, the agent's view: a JSON-first CLI that talks to a *running*
   instance over its loopback HTTP API.
 
@@ -116,7 +118,7 @@ them.
 
 The operator is responsible for:
 
-- setting scope so only intended hosts are captured
+- setting Scope, and blocking what is outside it where no other host may be reached
 - deciding whether an agent gets `list` or also `get`
 - keeping the data directory off shared storage
 - reviewing `--dry-run` plans before `--yes`
@@ -135,7 +137,8 @@ clients on another host, which need the one-time token Sniper prints at startup.
   you.
 - You only need the LLM calls. Provider SDKs and gateways already log requests
   and responses with token accounting.
-- The traffic is not HTTP. Sniper captures HTTP, HTTPS and WebSocket only.
+- The traffic is not HTTP or WebSocket. Sniper relays other TCP and UDP
+  ([guide](tcp-relay.md)), but shows it as bytes and text only.
 - Nothing drives traffic. Passive capture records what a client sends.
   [Recon](../integrations/recon.md) can crawl an authorized target, but as a
   separate, consented operation. An agent should not start it automatically to

@@ -15,7 +15,7 @@ LLM APIゲートウェイではありません。プロバイダーのAPIキー�
 [README](../../readme/README.ja.md) に掲載している [`web/architecture.svg`](../../../web/architecture.svg) が全体像です。
 
 - プロキシ経由のトラフィック：ブラウザ、アプリ、サービスがプロキシリスナーを向きます。Sniperは自身のCAでHTTPSを終端するため、コアが平文を読み取れます。
-- デスクトップアプリ（`sniper-desktop`）、オペレーター側の入口：Web UIを表示し、同一プロセス内でコアを動かすネイティブウィンドウ。
+- デスクトップアプリ（`sniper-desktop`）、オペレーター側の入口：Web UIを表示し、同一プロセス内でコアを動かすネイティブウィンドウ。アプリの[Agentパネル](../../integrations/agent-panel.md)（英語）は、セッションの横でコーディングエージェントを実行します。
 - `sniper-cli`、エージェント側の入口：**起動中**のインスタンスへループバックHTTP API経由で接続するJSONファーストCLI。
 
 デスクトップアプリとCLIは同じローカルAPIを使うため、同時に同じ記録を参照します。コアは複数のセッションを並行して保持し、それぞれに独立した記録・スコープ・状態を持ちます。メインのプロキシリスナーはそのうち1つへ記録し、他のセッションにも専用プロキシポートを割り当てられる（`sniper-cli session port open`）ため、エージェントとオペレーターが各自のセッションへ同時にキャプチャできます。コアは各セッションをディスク上の個別ディレクトリへ保存します。境界設計の理由は [architecture.md](../architecture.md) で説明しています。
@@ -61,12 +61,12 @@ HTTPSの行も同様の形式で `"scheme":"https"` になります。各トン�
 
 ```console
 $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pattern '127.0.0.1:18937' --dry-run
-{"api":{"body":{"scope_patterns":null,"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
+{"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-確認すべき対象は `api.body` ではなく `input` です。プレビューのボディはリクエスト構造を示すため `scope_patterns` が `null` になっており、実際のパターンは `input` に入っています。
+`api.body` が、実際に送信される内容です。ドライランはファイルやstdinを読まないため、そこから渡す行は内容ではなく参照元だけが表示されます。`--pattern` と `--exclude` は、それぞれの一覧全体を置き換えます。ホストを含まないパターンは、何も送信せずに拒否されます。
 
-`--api` の代わりに `SNIPER_API_ADDR=http://127.0.0.1:18927` や `SNIPER_DATA_DIR=/tmp/sniper-doc-harness` でも実行中インスタンスを指定できます。
+`--api` の代わりに `SNIPER_API_ADDR=http://127.0.0.1:18927` も使えます。`SNIPER_DATA_DIR=/tmp/sniper-doc-harness` を指定した場合は、CLIがそのディレクトリから実行中のインスタンスを見つけます。
 
 ## データ境界
 
@@ -76,7 +76,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 
 オペレーターは次の責務を負います。
 
-- 意図したホストのみを扱うようスコープを設定すること
+- スコープを設定し、ほかのホストに届いてはいけない場合はスコープ外をブロックすること
 - エージェントに `list` のみ許可するか `get` まで許可するか決めること
 - データディレクトリを共有ストレージに置かないこと
 - `--yes` の前に `--dry-run` の計画を確認すること
@@ -88,7 +88,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 - クライアントとサーバーの双方を制御でき、ログを仕込める場合。アプリ側の構造化ログのほうが単純でCAも不要です。
 - 観測ではなく固定レスポンスが必要な場合。決定論的な応答にはスタブサーバーや記録済みカセットが適します。Sniperは実際の通信を記録するツールであり、モック応答は返しません。
 - LLM呼び出しだけを見たい場合。プロバイダーのSDKやゲートウェイがトークン計測付きでリクエスト・レスポンスを記録します。
-- HTTP以外のトラフィックの場合。SniperがキャプチャするのはHTTP、HTTPS、WebSocketのみです。
+- HTTPでもWebSocketでもないトラフィックの場合。SniperはほかのTCP・UDPも中継しますが([ガイド](../../guides/tcp-relay.md))、バイトとテキストとして表示するだけです。
 - トラフィックを発生させる側がない場合。パッシブキャプチャはクライアントが送った通信を記録するだけです。[Recon](../../integrations/recon.md) で許可済みターゲットをクロールできますが、個別の同意を要する別操作であり、エージェントが不足トラフィックを埋めるために自動起動すべきではありません。
 
 ## 制約事項

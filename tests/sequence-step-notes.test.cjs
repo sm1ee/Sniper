@@ -24,14 +24,14 @@ test("a text field's line breaks get their endings back", () => {
 const field = (value) => ({ value, attributes: {}, setAttribute(name, set) { this.attributes[name] = set; } });
 const note = () => ({ textContent: "", hidden: true, classList: { toggle(_name, on) { this.owner.hidden = on; } } });
 function card(text) {
-  const parts = { ".step-request-text": field(text), ".step-target": note(), ".step-target-text": { textContent: "" }, ".step-unset": note() };
+  const parts = { ".step-scheme": { value: "" }, ".step-request-text": field(text), ".step-target": note(), ".step-target-text": { textContent: "" }, ".step-unset": note() };
   for (const part of Object.values(parts)) if (part.classList) part.classList.owner = part;
   return { parts, querySelector: (selector) => parts[selector] || null, querySelectorAll: () => [] };
 }
 function fixture(steps, texts) {
   const cards = texts.map(card);
   const state = { editingSequence: { id: "s", steps } };
-  const context = loadFunctions(["syncSequenceStepFromDom"], {
+  const context = loadFunctions(["syncSequenceStepFromDom", "keepSequencePaste", "fuzzerRawOffsetForEditorOffset"], {
     state, URL, document: { getElementById: () => ({ querySelectorAll: () => cards }) },
     replayHttpVersionFromText: () => "", buildEditableRawRequest: (request) => request.raw,
     parseEditableRawRequest: (text, request) => ({ ...request, body: text.slice(text.indexOf("\n\n") + 2) }),
@@ -46,6 +46,61 @@ test("a captured multipart body is saved with the line endings it came with", ()
   f.context.syncSequenceStepFromDom();
   assert.equal(f.state.editingSequence.steps[0].request_text, raw);
   assert.equal(f.state.editingSequence.steps[0].request.body, "--x\r\n\r\nv\r\n--x--\r\n");
+});
+
+test("what is pasted into a step keeps its CRLFs", () => {
+  const raw = "POST / HTTP/1.1\nHost: example.com\n\nold";
+  const body = "--x\r\n\r\nv\r\n--x--\r\n";
+  const f = fixture([{ id: "1", label: "", request: { raw }, extractions: [] }], [raw]), [step] = f.state.editingSequence.steps;
+  const area = Object.assign(f.cards[0].parts[".step-request-text"],
+    { classList: { contains: (name) => name === "step-request-text" }, closest: () => ({ dataset: { stepIdx: "0" } }) });
+  // As a text field does: the event, then the text with "\n" alone, then `input`.
+  const paste = (text, from, to = from) => {
+    Object.assign(area, { selectionStart: from, selectionEnd: to });
+    f.context.keepSequencePaste({ target: area, clipboardData: { getData: () => text } });
+    area.value = area.value.slice(0, from) + text.replace(/\r\n?/g, "\n") + area.value.slice(to);
+    f.context.syncSequenceStepFromDom();
+    return step.request_text;
+  };
+  const start = raw.indexOf("old"), head = raw.slice(0, start);
+  assert.equal(paste(body, start, raw.length), head + body);
+  assert.equal(paste("1\r\n2", area.value.indexOf("v"), area.value.indexOf("v") + 1), head + body.replace("v", "1\r\n2"));
+  assert.equal(paste("X-A: 1\n", raw.indexOf("Host")), head.replace("Host", "X-A: 1\nHost") + body.replace("v", "1\r\n2"));
+  assert.equal(step.request.body, body.replace("v", "1\r\n2"));
+});
+
+test("a step has its CRLFs again after Undo and Redo, and keeps those of a drop", () => {
+  const lf = (text) => text.replace(/\r\n?/g, "\n");
+  const raw = "POST / HTTP/1.1\nHost: example.com\n\nold", body = "--x\r\n\r\nv\r\n--x--\r\n", pasted = raw.replace("old", body);
+  const opened = (text) => {
+    const f = fixture([{ id: "1", label: "", request: { raw: text }, extractions: [] }], [lf(text)]);
+    const area = Object.assign(f.cards[0].parts[".step-request-text"],
+      { classList: { contains: (name) => name === "step-request-text" }, closest: () => ({ dataset: { stepIdx: "0" } }) });
+    const input = (value, inputType) => {
+      area.value = lf(value);
+      f.context.keepSequencePaste({ type: "input", target: area, inputType });
+      f.context.syncSequenceStepFromDom();
+      return f.state.editingSequence.steps[0].request_text;
+    };
+    return { ...f, area, input };
+  };
+
+  const f = opened(raw);
+  Object.assign(f.area, { selectionStart: 0, selectionEnd: raw.length });
+  f.context.keepSequencePaste({ type: "paste", target: f.area, clipboardData: { getData: () => pasted } });
+  assert.equal(f.input(pasted, "insertFromPaste"), pasted);
+  assert.equal(f.input(raw, "historyUndo"), raw);
+  assert.equal(f.input(pasted, "historyRedo"), pasted);
+
+  const captured = opened(pasted);
+  assert.equal(captured.input("", "deleteContentBackward"), "");
+  assert.equal(captured.input(pasted, "historyUndo"), pasted);
+
+  // The field selects what was dropped, and says only then where it went.
+  const drop = opened(raw), at = raw.indexOf("old");
+  drop.context.keepSequencePaste({ type: "drop", target: drop.area, dataTransfer: { getData: () => body } });
+  Object.assign(drop.area, { selectionStart: at, selectionEnd: at + lf(body).length });
+  assert.equal(drop.input(raw.replace("old", `${body}old`), "insertFromDrop"), raw.replace("old", `${body}old`));
 });
 
 test("a step says where it connects when that is not its host", () => {
@@ -106,4 +161,22 @@ test("steps that are not saved yet count too", async () => {
   await askToDeleteSequence("a");
   assert.deepEqual(deleted, []);
   assert.deepEqual(asked, ['Delete "Login" and its 1 step?']);
+});
+
+// A step of an HTTP server went out over HTTPS, and nothing on the screen said so.
+test("a step written by hand shows its scheme, and goes by the one that is chosen", () => {
+  const raw = "GET / HTTP/1.1\nHost: example.com:8080\n\n";
+  const f = fixture([{ id: "1", label: "", request: { raw, scheme: "https", host: "example.com:8080" }, target: null, extractions: [] }], [raw]);
+  const [step] = f.state.editingSequence.steps, scheme = f.cards[0].parts[".step-scheme"];
+  f.context.renderSequenceStepNotes();
+  assert.equal(scheme.value, "https");
+  scheme.value = "http";
+  f.context.syncSequenceStepFromDom();
+  assert.deepEqual([step.request.scheme, step.target, scheme.value], ["http", null, "http"]);
+  step.target = { scheme: "http", host: "other.example.com", port: "80" };
+  f.context.renderSequenceStepNotes();
+  scheme.value = "https";
+  f.context.syncSequenceStepFromDom();
+  assert.deepEqual({ ...step.target }, { scheme: "https", host: "other.example.com", port: "443" });
+  assert.equal(f.cards[0].parts[".step-target-text"].textContent, "Connects to https://other.example.com");
 });

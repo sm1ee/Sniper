@@ -86,9 +86,19 @@ test("export still recognizes a missing blank separator without changing body by
 
 test("export distinguishes missing and explicitly empty bodies with either header newline", () => {
   for (const newline of ["\n", "\r\n"]) {
-    const raw = ["GET / HTTP/1.1", "Host: example.com"].join(newline);
+    const raw = ["POST / HTTP/1.1", "Host: example.com"].join(newline);
     assert.equal(c.parseRequestForExport(raw, "https", "", "").bodyProvided, false);
     assert.equal(c.parseRequestForExport(raw + newline + newline, "https", "", "").bodyProvided, true);
+  }
+});
+
+// A raw request that is pasted ends with a blank line. The copy sent
+// Content-Length: 0 for it, and Send does not.
+test("the blank line at the end of a GET is no body", () => {
+  for (const method of ["GET", "HEAD", "DELETE", "OPTIONS"]) {
+    const raw = `${method} / HTTP/1.1\r\nHost: example.com\r\n\r\n`;
+    assert.doesNotMatch(c.requestToCurl(c.parseRequestForExport(raw, "https", "", "")), /--data-raw|Content-Type/, method);
+    assert.match(c.requestToCurl(c.parseRequestForExport(`${raw}a=1`, "https", "", "")), /--data-raw 'a=1'/, method);
   }
 });
 

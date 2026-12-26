@@ -10,6 +10,8 @@
 use crate::{
     agent::hidden::looks_random,
     model::{HeaderRecord, TransactionRecord},
+    response_changes::is_random,
+    scanner::percent_decode,
 };
 
 /// Every kind, in the order a card and the inspector present them: what a
@@ -173,6 +175,66 @@ fn credential_header(name: &str, value: &str) -> bool {
             .iter()
             .any(|word| name.contains(word))
         && looks_random(credentials(value).1)
+}
+
+/// What signs a request in by its look alone: a long random value in a header
+/// that is the app's own, or in the address of a WebSocket, whose page can send
+/// no header. A name that tells what else the value is keeps it out, and so
+/// does the shape of an id. As it is written, and decoded.
+pub(crate) fn unnamed(path: &str, headers: &[HeaderRecord]) -> Vec<String> {
+    let mut found = Vec::new();
+    for header in headers {
+        // The app writes one of these.
+        let is_browsers = |name: &str| {
+            let sec = name
+                .get(..4)
+                .is_some_and(|it| it.eq_ignore_ascii_case("sec-"));
+            sec && !name.eq_ignore_ascii_case("sec-websocket-protocol")
+        };
+        for value in header.value.split(',').map(str::trim) {
+            if is_unnamed(&header.name, value)
+                && !is_browsers(&header.name)
+                && !signs_in(&header.name, value)
+            {
+                found.push(value.to_string());
+            }
+        }
+    }
+    let is_websocket = headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("upgrade")
+            && header.value.trim().eq_ignore_ascii_case("websocket")
+    });
+    let query = path.split_once('?').filter(|_| is_websocket);
+    let query = query.map_or("", |(_, query)| query);
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        let decoded = percent_decode(value);
+        if is_unnamed(name, &decoded) {
+            found.extend([value.to_string(), decoded]);
+        }
+    }
+    found
+}
+
+fn is_unnamed(name: &str, value: &str) -> bool {
+    // Most values are out here: this is asked of every header of a session.
+    if value.len() < 20 || !looks_random(value) || !is_random(value) {
+        return false;
+    }
+    let is_uuid = value.len() == 36 && uuid::Uuid::parse_str(value).is_ok();
+    let is_host = value.split('.').any(|part| part.len() < 10);
+    let name = name.to_ascii_lowercase();
+    let says_what = ["id", "ids"].iter().any(|end| name.ends_with(end))
+        || "trace hash digest etag version csrf xsrf captcha turnstile"
+            .split(' ')
+            .any(|part| name.contains(part))
+        || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+            "v ver build release commit revision checksum md5 sha1 sha256 match range baggage b3 \
+             span context idempotency cache cursor page before after offset date time timestamp \
+             host origin nonce"
+                .split(' ')
+                .any(|it| it == word)
+        });
+    !(is_uuid || is_host || says_what)
 }
 
 /// The scheme in front of a credential, if there is one, and the credential.
@@ -452,6 +514,66 @@ mod tests {
             assert_eq!(mask(name, value, &short), shown, "{name}: {value}");
         }
         assert!(signs_in("Cookie ", "a=1") && signs_in("authorization\t", "abc"));
+    }
+
+    #[test]
+    fn a_random_value_whose_name_says_nothing_signs_in() {
+        const RANDOM: &str = "9fK2mQ7xLp4Rt8Zb3Vn6Tq";
+        const HEX: &str = "3f9a8b7c6d5e4f3a2b1c0d9e";
+        let header = |name: &str, value: &str| {
+            let header = |name: &str, value: &str| HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            };
+            unnamed("/?s=9fK2mQ7xLp4Rt8Zb3Vn6Tq", &[header(name, value)])
+        };
+        for (name, value, is_found) in [
+            ("user-shop", RANDOM, true),
+            ("X-Shop", HEX, true),
+            ("X-Shop", TOKEN, true),
+            // `mask` knows what of it is hidden.
+            ("Cookie", "session=9fK2mQ7xLp4Rt8Zb3Vn6Tq", false),
+            ("Sec-WebSocket-Protocol", RANDOM, true),
+            ("Sec-WebSocket-Key", "k9fK2mQ7xLp4Rt8Zb3Vn6A==", false),
+            // Ids, and what tells one request, version or time from another.
+            ("X-User-Id", HEX, false),
+            ("X-Request-ID", RANDOM, false),
+            ("X-Shop", "3f9a8b7c-6d5e-4f3a-9b1c-0d9e8f7a6b5c", false),
+            (
+                "traceparent",
+                "00-3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c-3f9a8b7c6d5e4f3a-01",
+                false,
+            ),
+            ("X-B3-TraceId", HEX, false),
+            ("X-App-Version", HEX, false),
+            ("X-Build", HEX, false),
+            ("If-None-Match", HEX, false),
+            ("X-Amz-Content-Sha256", HEX, false),
+            ("Idempotency-Key", RANDOM, false),
+            ("X-CSRF", RANDOM, false),
+            ("X-Shop", "2026-12-24T10:20:30.123456Z", false),
+            ("X-Shop", "3f9a8b7c6d5e4f3a2b1c.shop.example.com", false),
+            ("X-Shop", "https://example.com/3f9a8b7c6d5e4f3a2b1c", false),
+            ("X-Shop", "api/orders/3f9a8b7c6d5e4f3a2b1c", false),
+            ("X-Shop", "android-14-release-2026.12.24", false),
+            ("X-Shop", "a word and 3f9a8b7c6d5e4f3a2b1c", false),
+            ("User-Agent", "ExampleBrowser/5.0 (Example; rv:120)", false),
+        ] {
+            assert_eq!(!header(name, value).is_empty(), is_found, "{name}: {value}");
+        }
+        let list = format!("chat, {RANDOM}");
+        assert_eq!(header("Sec-WebSocket-Protocol", &list), [RANDOM]);
+        let upgrade = [HeaderRecord {
+            name: "Upgrade".into(),
+            value: "websocket".into(),
+        }];
+        let address = "/live?s=9fK2mQ7x%2BLp4Rt8Zb3Vn6Tq&room=lobby&v=9fK2mQ7xLp4Rt8Zb3Vn6Tq\
+                       &userId=9fK2mQ7xLp4Rt8Zb3Vn6Tq";
+        assert_eq!(
+            unnamed(address, &upgrade),
+            ["9fK2mQ7x%2BLp4Rt8Zb3Vn6Tq", "9fK2mQ7x+Lp4Rt8Zb3Vn6Tq"]
+        );
+        assert!(unnamed(address, &[]).is_empty());
     }
     use crate::model::MessageRecord;
 

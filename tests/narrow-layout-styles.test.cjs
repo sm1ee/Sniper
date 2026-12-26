@@ -37,3 +37,11 @@ test("a pane's head without a button is as tall as one with it", () => {
 test("the empty Sequence screen lies flat, as the other empty screens do", () => {
   assert.doesNotMatch(bodies(".sequence-empty").join(), /border|margin|background/);
 });
+
+test("HTTPS, a port and HTTP/1.1 are read whole at the largest text", () => {
+  for (const selector of [".replay-target-bar", ".fuzzer-request-target .replay-target-bar"]) {
+    const columns = bodies(selector).map((body) => body.match(/grid-template-columns: ([^;]*)/)?.[1]).filter(Boolean);
+    assert.ok(columns.length);
+    for (const column of columns) assert.match(column, /^minmax\(86px, max-content\) minmax\(\d+px, 1fr\) var\(--target-port\)( minmax\(96px, max-content\))?$/);
+  }
+});

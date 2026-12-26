@@ -204,6 +204,27 @@ impl Error {
             .then(|| h2::Error::from(h2::Reason::REFUSED_STREAM).into())
     }
 
+    /// Sniper patch: what came of an answer over HTTP/1 whose head could not be
+    /// read, or did not end.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn answer_began(&self) -> Option<Vec<u8>> {
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            cause = error.source();
+            let unread = cause
+                .and_then(|cause| cause.downcast_ref::<hyper::Error>())
+                .is_some_and(|error| error.is_parse() || error.is_incomplete_message());
+            let client = error.downcast_ref::<hyper_util::client::legacy::Error>();
+            if let Some(connection) = client.filter(|_| unread).and_then(|it| it.connect_info()) {
+                let mut extras = http::Extensions::new();
+                connection.get_extras(&mut extras);
+                let began = extras.get::<crate::answer::Began>()?.bytes();
+                return (!began.is_empty()).then_some(began);
+            }
+        }
+        None
+    }
+
     // private
 
     #[allow(unused)]

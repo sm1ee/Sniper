@@ -221,7 +221,7 @@ test("a tree drawn for one session is drawn again for another that would draw th
 // On a large session the paths of folded hosts were most of the tree.
 test("only an unfolded host has its paths in the tree", () => {
   const f = targetFixture();
-  const cards = () => f.tree.innerHTML.split('<section class="target-host-card">').slice(1);
+  const cards = () => f.tree.innerHTML.split('<section class="target-host-card').slice(1);
   assert.doesNotMatch(f.tree.innerHTML, /target-path-item/);
   f.button("two.example.com").click();
   assert.doesNotMatch(cards()[0], /target-path-item/);
@@ -551,20 +551,21 @@ test("a host shows its current scope classification in both directions", () => {
   const f = targetFixture(["in.example.com", "out.example.com"]);
   f.state.targetSiteMap[0].in_scope = true;
   f.render();
-  const [inside, outside] = f.tree.innerHTML.split('<section class="target-host-card">').slice(1);
+  const [inside, outside] = f.tree.innerHTML.split('<section class="target-host-card').slice(1);
   assert.match(inside, /detail-chip ok">In scope/);
   assert.doesNotMatch(inside, /Out of scope/);
-  assert.match(outside, /Out of scope/);
+  assert.match(outside, /^ out-of-scope">/, "its row is dim");
+  assert.match(outside, /<span class="target-path-meta">Out of scope</);
   f.state.targetSiteMap[0].in_scope = false;
   f.state.targetSiteMap[1].in_scope = true;
   f.render();
-  const [changedInside, changedOutside] = f.tree.innerHTML.split('<section class="target-host-card">').slice(1);
+  const [changedInside, changedOutside] = f.tree.innerHTML.split('<section class="target-host-card').slice(1);
   assert.match(changedInside, /Out of scope/);
   assert.match(changedOutside, /detail-chip ok">In scope/);
   f.state.targetSiteMap[0].in_scope = true;
   f.state.targetSiteMap[1].in_scope = false;
   f.render();
-  assert.match(f.tree.innerHTML.split('<section class="target-host-card">')[1], /detail-chip ok">In scope/);
+  assert.match(f.tree.innerHTML.split('<section class="target-host-card')[1], /detail-chip ok">In scope/);
 });
 
 test("the Scope screen names its two halves and has no Reload", () => {

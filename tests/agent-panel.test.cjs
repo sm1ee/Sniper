@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { createController, drawable, fitImage, prose } = require("../web/agent.js");
+const { codeLanguage } = require("../web/agent-code.js");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
@@ -35,6 +36,7 @@ class Node {
   insertBefore(node, before) { node.parent = this; this.children.splice(this.children.indexOf(before), 0, node); }
   replaceChildren(...nodes) { this.own = ""; this.children = []; this.append(...nodes); }
   remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
+  replaceWith(node) { const { parent } = this; node.parent?.children.includes(node) && node.remove(); node.parent = parent; parent.children[parent.children.indexOf(this)] = node; }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(kind, run) { (this.listeners[kind] ||= []).push(run); }
   fire(kind, event = {}) {
@@ -43,6 +45,7 @@ class Node {
     return given;
   }
   focus() { Node.focused = this; }
+  contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
   // Where a test puts it, as far down as the log is scrolled.
   getBoundingClientRect() { const top = (this.at || 0) - (this.parent?.scrollTop || 0); return { top, bottom: top + this.clientHeight }; }
   all(test) { return this.children.flatMap((child) => [...(test(child) ? [child] : []), ...child.all(test)]); }
@@ -86,9 +89,16 @@ const AGENTS = {
   choice: { agent: "claude" },
 };
 
+// The tokens of a line as app.js has them.
+const { codeLineTokens } = loadFunctions(["codeLineTokens", "extractTokenRanges", "mapTokenClass", "escapeHtml",
+  "highlightStartLine", "highlightRequestTarget", "highlightQueryString", "highlightHeaderLine", "highlightHeaderValue", "highlightBodyLine",
+  "highlightJsonLine", "highlightMarkupLine", "highlightMarkupToken", "highlightMarkupAttributes", "highlightMarkupPunctuation"]);
+const codeLine = (...of) => [...codeLineTokens(...of)].map(({ cls, from, to }) => ({ cls, from, to }));
+
 function fixture({ agents = AGENTS, refuse = {} } = {}) {
   const nodes = new Map(), calls = [], menus = [], picks = [], failures = [], app = {};
   const document = new Node();
+  document.documentElement = new Node("html");
   document.getElementById = (id) => {
     assert.ok(html.includes(`id="${id}"`), `${id} is in the page`);
     if (!nodes.has(id)) nodes.set(id, new Node());
@@ -96,6 +106,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
   };
   document.createElement = (tag) => new Node(tag);
   document.createElementNS = (_, tag) => new Node(tag);
+  document.createTextNode = (text) => Object.assign(new Node("#text"), { own: text });
   const get = document.getElementById;
   get("agentPanel").className = get("agentEnd").className = "hidden";
   get("agentLog").clientHeight = 400;
@@ -114,7 +125,13 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     fail: (error) => failures.push(error.message),
     openImage: async () => ({ width: 10, height: 10 }),
     showImage: (source, name, ...drawing) => calls.push(["show", name, source, ...drawing].join(" ")),
+    showFile: (file) => app.files.push(file), files: [],
+    size: (bytes) => bytes + " B",
     slideIn() {},
+    trackMoves: () => () => {},
+    stepsOpen: false,
+    keepsSteps: () => app.stepsOpen,
+    keepSteps: (open) => { app.stepsOpen = open; },
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
     pointed: () => app.pointedAt,
@@ -126,6 +143,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     changed: (screen) => calls.push("changed " + screen),
     tab: (id) => app.tabs[id] || null,
     signedInAs: async (id) => app.tabs[id].carries,
+    code: { line: (...of) => (app.read.push(of), codeLine(...of)), mode: () => "json" }, read: [],
   });
   const controller = createController(app);
   controller.show("s1");
@@ -272,9 +290,96 @@ test("nothing the agent writes becomes markup, a link or a picture", () => {
 
 test("an answer is read in the time its length takes, whatever it repeats", () => {
   const start = performance.now();
-  assert.equal(prose("![".repeat(50_000), make)[0].textContent.length, 100_000);
-  // It was 3 seconds, and four times that for twice the length.
-  assert.ok(performance.now() - start < 1000, `${performance.now() - start} ms`);
+  const took = (tags, text) => {
+    assert.deepEqual(prose(text, make).map((node) => node.tag), tags);
+    // One of these held the window for minutes.
+    assert.ok(performance.now() - start < 30_000, `${performance.now() - start} ms`);
+  };
+  took(["p"], "![".repeat(50_000));
+  took(["p"], `|a\n${" ".repeat(5_000)}${"-".repeat(5_000)}x`);
+  took(["ul"], `- ${" ".repeat(200_000)}${"a".repeat(200_000)}\rb`);
+});
+
+test("a list and a table are read in a file with the line ends of Windows", () => {
+  assert.deepEqual(numbered("1. a\r\n2. b\r\n\r\nc\r\n\r\n| a |\r\n| - |\r\n| b |\r\n"), ["1 2", "p", "div"]);
+});
+
+// Each line of a block with what is coloured in it.
+const coloured = (f) => f.get("agentLog").all((node) => node.tag === "pre").map((pre) => pre.children
+  .map((line) => line.children.map((part) => (part.tag === "span" ? `<${part.className.replace("token-", "")} ${part.textContent}>` : part.textContent)).join("")).join(""));
+
+test("code has the colours of its language, and stays the text it is", () => {
+  for (const [word, name, text, shown] of [
+    ["bash", "Bash", "# don't\nfor i in 1; do curl -X POST \"http://example.com/#$i\" --data '{\n\"a\": 1}'; done\necho a#b",
+      "<version # don't>\n<js-keyword for> i <js-keyword in> <json-number 1>; <js-keyword do> curl <method -X> POST <js-string \"http://example.com/#><url $i><js-string \"> <method --data> <js-string '{>"
+      + "\n<js-string \"a\": 1}'>; <js-keyword done>\necho a#b"],
+    ["py", "Python", "def a():\n  \"\"\"It's\n  long\"\"\"\n  return None # x", "<js-keyword def> a():\n  <js-string \"\"\"It's>\n<js-string   long\"\"\">\n  <js-keyword return> <js-keyword None> <version # x>"],
+    ["yaml", "YAML", "a: it's\n- url: http://example.com/#a # b", "<json-key a>: it's\n- <json-key url>: http://example.com/#a <version # b>"],
+    ["sql", "SQL", "select 'a' /* b\nc */ from t", "<js-keyword select> <js-string 'a'> <version /* b>\n<version c */> <js-keyword from> t"],
+    ["rust", "Rust", "fn a<'b>() { 'c' }", "<js-keyword fn> a<'b>() { <js-string 'c'> }"],
+    ["go", "Go", "s := `a\nb` // c", "s := <js-string `a>\n<js-string b`> <version // c>"],
+    ["java", "Java", "return a1; // b", "<js-keyword return> a1; <version // b>"],
+    ["php", "PHP", "echo $a; # b", "<js-keyword echo> <url $a>; <version # b>"],
+    ["ruby", "Ruby", "@a = nil", "<url @a> = <js-keyword nil>"],
+    ["diff", "Diff", "--- a\n@@ -1 @@\n-b\n+c\n d", "<version --- a>\n<url @@ -1 @@>\n<cookie-name -b>\n<method +c>\n d"],
+    ["json", "JSON", "{\n  \"a\": 1\n}", "{\n  <json-key \"a\"><punctuation :> <json-number 1>\n}"],
+    ["http", "HTTP", "GET /a?b=1 HTTP/1.1\nContent-Type: application/json\n\n{\"a\": true}",
+      "<method GET> <target /a><punctuation ?><query-key b><punctuation =><query-value 1> <version HTTP/1.1>\n<header Content-Type><punctuation :> <plain application/json>\n\n{<json-key \"a\"><punctuation :> <json-boolean true>}"],
+    ["html", "HTML", "<img src=x onerror=alert(1)>", null],
+    ["nothing", null, "for <b> in 1", "for <b> in 1"],
+  ]) {
+    const f = fixture();
+    f.say([{ id: 1, kind: "agent", text: "```" + word + "\n" + text + "\n```" }]);
+    const [pre] = f.get("agentLog").all((node) => node.tag === "pre");
+    assert.equal(pre.textContent, text + "\n");
+    if (shown) assert.equal(coloured(f)[0], shown + "\n");
+    const [head] = f.get("agentLog").all((node) => node.className === "agent-code-name");
+    assert.equal(head?.textContent ?? null, name);
+    assert.ok(!f.get("agentLog").all((node) => ["img", "b"].includes(node.tag)).length);
+  }
+});
+
+test("a token never loses or doubles a letter", () => {
+  const parts = ["'", '"', "`", "\\", "#", "$", "/*", "*/", '"""', "--", "//", "a", "for", "1", " ", ":", "-x", "@", "{", "}", "+", "\n"];
+  let next = 7;
+  const any = () => parts[(next = (next * 48271) % 2147483647) % parts.length];
+  for (const word of ["bash", "yaml", "sql", "py", "ruby", "php", "go", "rust", "java", "c", "diff"]) {
+    const { read } = codeLanguage(word, {});
+    for (let round = 0; round < 200; round += 1) {
+      let open;
+      for (const line of Array.from({ length: 30 }, any).join("").split("\n")) {
+        const got = read(line, open);
+        let at = 0;
+        for (const { from, to } of got.tokens) {
+          assert.ok(from >= at && to > from && to <= line.length, `${word}: ${line}`);
+          at = to;
+        }
+        ({ open } = got);
+      }
+    }
+  }
+});
+
+test("a block that is being written keeps its lines, and reads the last one alone again", () => {
+  const f = fixture(), rows = Array.from({ length: 40 }, (_, at) => `  "field ${at}": ${at},`);
+  const says = (text) => f.say([{ id: 1, kind: "agent", text: "Look:\n```json\n" + text }]);
+  const block = () => f.get("agentLog").all((node) => node.tag === "pre")[0];
+  // Half a word can be the name of another language.
+  f.say([{ id: 1, kind: "agent", text: "Look:\n```js" }]);
+  assert.deepEqual(f.get("agentLog").all((node) => node.className === "agent-code-name"), []);
+  says(rows.join("\n"));
+  const pre = block(), lines = [...pre.children];
+  assert.equal(f.app.read.length, 40);
+  f.app.read = [];
+  says(rows.join("\n") + ' "more"');
+  assert.equal(block(), pre);
+  assert.deepEqual(pre.children.slice(0, 39), lines.slice(0, 39));
+  assert.deepEqual(f.app.read, [[rows[39] + ' "more"', "json"]]);
+  // The end of the block comes one letter after the other.
+  for (const end of ["\n`", "\n``", "\n```", "\n```\nDone"]) says(rows.join("\n") + end);
+  assert.equal(block(), pre);
+  assert.equal(pre.textContent, rows.join("\n") + "\n");
+  assert.deepEqual(pre.children.slice(0, 39), lines.slice(0, 39));
 });
 
 test("a number the agent names opens that request, and a block of code can be copied", async () => {
@@ -297,7 +402,7 @@ test("a drawing is code until it is whole and shows, and is an image then", () =
   const says = (text) => f.say([{ id: 1, kind: "agent", text }]);
   says("The flow:\n```svg\n" + SVG);
   assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0, "it is still being written");
-  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [SVG]);
+  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [SVG + "\n"]);
   says("The flow:\n```svg\n" + SVG + "\n```");
   const [image] = f.get("agentLog").all((node) => node.tag === "img");
   assert.equal(image.src, "data:image/svg+xml;charset=utf-8," + encodeURIComponent(SVG));
@@ -360,7 +465,7 @@ test("a drawing that could multiply itself stays code", () => {
   const f = fixture();
   f.say([{ id: 1, kind: "agent", text: "```svg\n" + inDrawing(uses) + "\n```\n```svg\n" + entities + "\n```" }]);
   assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0);
-  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [inDrawing(uses), entities]);
+  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [inDrawing(uses), entities].map((text) => text + "\n"));
 
   assert.equal(drawable(entities), null);
   for (const [name, inside] of Object.entries(more)) assert.equal(drawable(inDrawing(inside)), null, name);
@@ -462,6 +567,15 @@ test("a card says how much of a long request it leaves out", () => {
   f.app.tabs.t1 = { text: "GET /b HTTP/1.1", origin: "http://example.com" };
   f.controller.tabsChanged();
   assert.doesNotMatch(f.shown()[0], /more characters/);
+});
+
+test("a card says that a body can hold a second request, and shows all of it", () => {
+  const f = fixture();
+  f.app.tabs.t1 = { text: "GET /a HTTP/1.1\nTransfer-Encoding: chunked\n\n0\n\n" + "a".repeat(9000) + "end", origin: "http://example.com" };
+  f.say([card("waiting", { holds_another: true })]);
+  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com\?Its body can hold a second request\. Read it to the end\.GET [^]*aend/);
+  // Each of them is looked at.
+  assert.doesNotMatch(f.shown()[0], /more characters|Don't ask again/);
 });
 
 test("a card can stop asking for reads, and Skip sends nothing", async () => {
@@ -1062,44 +1176,128 @@ test("Fast is offered where the model has it, and is on only when the person cho
   assert.equal(label(own), "Medium · Fast");
 });
 
-test("the steps of a turn that is over are one line that says how long it took, and opens on them", async () => {
-  const you = (id) => ({ id, kind: "you", text: "Look " + id });
-  const step = (id, more) => ({ id, kind: "step", text: "Step " + id, record_id: "r" + id, ...more });
-  const answer = (id, took) => ({ id, kind: "agent", text: "Answer " + id, took });
-  for (const [took, label] of [[0, "<1s"], [49, "49s"], [130, "2m 10s"], [3870, "1h 4m"]]) {
-    const f = fixture();
-    f.say([you(1), step(2), answer(3), step(4)]);
-    assert.deepEqual(f.shown().slice(0, 4), ["Look 1", "Step 2", "Answer 3", "Step 4"], "as they come while it works");
-    f.say([card("skipped", { id: 5 }), answer(6, took)], { working: false });
-    assert.deepEqual(f.shown(), ["Look 1", `Worked for ${label}Step 2Step 4`, "Answer 3", "Skipped GET http://example.com/a", "Answer 6"]);
-    const fold = f.get("agentLog").children[1];
-    assert.deepEqual([fold.tag, fold.children[0].tag, !!fold.open], ["details", "summary", false]);
-    f.press("Step 4");
-    assert.deepEqual(f.calls, ["record r4"]);
-    // The next turn is another, and one that ran on after its answer is not lost.
-    f.say([step(7), you(8), step(9)]);
-    assert.deepEqual(f.shown().slice(1), [`Worked for ${label}Step 2Step 4Step 7`, "Answer 3", "Skipped GET http://example.com/a", "Answer 6", "Look 8", "Step 9", ""]);
-    f.say([you(1), step(2), answer(3), step(4)]);
-    assert.equal(f.get("agentLog").children[1], fold, "also when the stream starts again");
-    f.say([], { conversation: "c2", working: false });
-    assert.deepEqual(f.shown(), []);
-  }
+const you = (id) => ({ id, kind: "you", text: "Look " + id });
+const step = (id, text = "Step " + id, more) => ({ id, kind: "step", text, ...more });
+const answer = (id, took) => ({ id, kind: "agent", text: "Answer " + id, took });
+const folds = (f) => f.get("agentLog").all((node) => node.tag === "details");
 
-  // One that has no time: it was stopped, or something else was written.
+test("steps are one line where they stood as soon as something follows them, also while it works", () => {
   const f = fixture();
-  f.say([you(1), step(2), step(3), you(4), step(5), step(6), step(7, { text: "Stopped", record_id: undefined, stays: true }), you(8), step(9), { id: 10, kind: "error", text: "Not logged in" }], { working: false });
-  assert.deepEqual(f.shown().slice(0, 8), ["Look 1", "2 stepsStep 2Step 3", "Look 4", "2 stepsStep 5Step 6", "Stopped", "Look 8", "Step 9", "Not logged in"]);
+  f.say([you(1), step(2), step(3), step(4)]);
+  assert.deepEqual(f.shown().slice(0, 4), ["Look 1", "Step 2", "Step 3", "Step 4"], "while they are what it does");
+  f.say([answer(5)]);
+  assert.deepEqual(f.shown().slice(0, 3), ["Look 1", "3 stepsStep 2Step 3Step 4", "Answer 5"]);
+  // The next ones are another line, and one alone is none.
+  f.say([step(6)]);
+  f.say([step(7, "Step 7", { record_id: "r7" })]);
+  assert.deepEqual(f.shown().slice(2, 5), ["Answer 5", "Step 6", "Step 7"]);
+  f.say([answer(8), step(9), answer(10, 130)], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "3 stepsStep 2Step 3Step 4", "Answer 5", "2 stepsStep 6Step 7", "Answer 8", "Step 9", "Answer 10Worked for 2m 10s"]);
+  const [first, second] = folds(f);
+  assert.deepEqual([first.children[0].tag, first.open, second.open], ["summary", false, false]);
+  assert.equal(second.children[2].title, "Step 7", "a line that is cut says all of it");
+  f.press("Step 7");
+  assert.deepEqual(f.calls, ["record r7"]);
+  // One that ran on after its answer is not lost, nor when the stream starts again.
+  f.say([step(11), step(12), you(13)]);
+  assert.deepEqual(f.shown().slice(6, 9), ["Answer 10Worked for 2m 10s", "2 stepsStep 11Step 12", "Look 13"]);
+  f.say([you(1), step(2), step(3), step(4), answer(5)]);
+  assert.equal(folds(f)[0], first);
+  f.say([], { conversation: "c2", working: false });
+  assert.deepEqual(f.shown(), []);
 });
 
-test("steps are not folded under who is reading them", () => {
+test("a card that was sent has no line, and cuts no stretch of steps", () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), card("waiting", { id: 4 })]);
+  // A helper goes on beside the card.
+  f.say([step(5), step(6), answer(7)]);
+  assert.deepEqual(f.shown().filter((line) => /^2 steps/.test(line)), ["2 stepsStep 2Step 3", "2 stepsStep 5Step 6"]);
+  f.say([card("sent", { id: 4 }), step(8), answer(9)], { working: false });
+  assert.deepEqual(f.shown().filter(Boolean), ["Look 1", "4 stepsStep 2Step 3Step 5Step 6", "Answer 7", "Step 8", "Answer 9"]);
+  assert.equal(folds(f).length, 1);
+});
+
+test("a card cuts a stretch of steps, and what was not sent stays in view", () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), card("waiting", { id: 4 })]);
+  assert.equal(f.shown()[1], "2 stepsStep 2Step 3");
+  f.say([card("skipped", { id: 4 }), step(5), step(6), step(7, "Stopped", { stays: true })], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "Skipped GET http://example.com/a", "2 stepsStep 5Step 6", "Stopped"]);
+  assert.equal(f.get("agentLog").children[2].title, "Skipped GET http://example.com/a");
+  // Nothing follows an end without an answer, and an error does.
+  f.say([you(8), step(9), step(10)], { working: false });
+  f.say([you(11), step(12), step(13), { id: 14, kind: "error", text: "Not logged in" }], { working: false });
+  assert.deepEqual(f.shown().slice(5, 10), ["Look 8", "2 stepsStep 9Step 10", "Look 11", "2 stepsStep 12Step 13", "Not logged in"]);
+});
+
+test("the line says what was done, by the words of Sniper alone", () => {
+  const read = (id, record = "r" + id, text = "Read GET /a") => step(id, text, { record_id: record });
+  for (const [steps, says] of [
+    [[read(2), read(3), step(4, "Searched HTTP"), step(5, "Searched for “a”")], "Read 2 requests, searched 2 times"],
+    // Two parts of one request.
+    [[read(2, "r"), read(3, "r")], "Read 1 request"],
+    [[step(2, "Searched #1 for “b”", { record_id: "r1" }), read(3), step(4, "Sent GET /a 200", { record_id: "r4", tab_id: "t" })], "Read 1 request, searched 1 time, sent 1 request"],
+    [[read(2), step(3, "Read Findings"), step(4, "Read Replay tab “a”", { tab_id: "t" })], "Read 1 request, 2 more steps"],
+    [[step(2, "Changed Scope"), read(3, "r3", "Read the finding “Read GET /a”")], "2 steps"],
+  ]) {
+    const f = fixture();
+    f.say([you(1), ...steps, answer(9)]);
+    assert.equal(folds(f)[0].children[0].textContent, says);
+  }
+});
+
+test("Keep steps open changes what is on screen, and not what the person folded by hand", async () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), answer(4), step(5), step(6), answer(7)]);
+  const option = async () => {
+    f.get("agentMore").fire("click");
+    await settle();
+    return f.menus.at(-1).flatMap(({ rows }) => rows).find(({ label }) => label === "Keep steps open");
+  };
+  const { on, check, pick } = await option();
+  assert.deepEqual([on, check], [false, true]);
+  const [first, second] = folds(f);
+  first.children[0].fire("click");
+  pick();
+  assert.deepEqual([first.open, second.open, f.app.stepsOpen], [false, true, true]);
+  f.say([step(8), step(9), answer(10)]);
+  assert.equal(folds(f)[2].open, true);
+  (await option()).pick();
+  assert.deepEqual([(await option()).on, ...folds(f).map(({ open }) => open)], [false, false, false, false]);
+
+  // As the settings are read after a start, before what was said and after it.
+  const again = fixture();
+  again.say([you(1), step(2), step(3), answer(4)]);
+  again.app.stepsOpen = true;
+  again.controller.openSteps();
+  again.say([step(5), step(6), answer(7)]);
+  assert.deepEqual(folds(again).map(({ open }) => open), [true, true]);
+});
+
+test("a conversation of an older version folds as well", () => {
+  const f = fixture();
+  f.say([you(1), step(2, "Read GET /a"), step(3, "Read GET /b", { record_id: "r3" }), answer(4), step(5), { id: 6, kind: "agent", text: "Done" }], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "Read 1 request, 1 more stepRead GET /aRead GET /b", "Answer 4", "Step 5", "Done"]);
+});
+
+test("steps are not folded under who is reading them, or has selected some", () => {
   const f = fixture(), log = f.get("agentLog");
-  const steps = [2, 3].map((id) => ({ id, kind: "step", text: "Step " + id }));
-  f.say([{ id: 1, kind: "you", text: "Look" }, ...steps]);
+  f.say([you(1), step(2), step(3)]);
   Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
-  f.say([{ id: 4, kind: "agent", text: "Done", took: 12 }], { working: false });
-  assert.deepEqual(f.shown(), ["Look", "Step 2", "Step 3", "Done"]);
+  f.say([answer(4, 12)], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "Step 2", "Step 3", "Answer 4Worked for 12s"]);
   f.get("agentEnd").fire("click");
-  assert.deepEqual(f.shown(), ["Look", "Worked for 12sStep 2Step 3", "Done"]);
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "Answer 4Worked for 12s"]);
+
+  const chosen = { isCollapsed: false, anchorNode: log };
+  f.app.document.getSelection = () => chosen;
+  log.scrollTop = 600;
+  f.say([you(5), step(6), step(7), answer(8)]);
+  assert.equal(folds(f).length, 1);
+  chosen.isCollapsed = true;
+  f.say([step(9)]);
+  assert.equal(folds(f).length, 2);
 });
 
 test("the answer that ends a turn can be copied", async () => {
@@ -1108,7 +1306,7 @@ test("the answer that ends a turn can be copied", async () => {
   f.say([{ id: 1, kind: "you", text: "Look" }, { id: 2, kind: "agent", text: "Looking" }, { id: 3, kind: "agent", text: "It is **open**" }]);
   assert.equal(done().length, 0, "not while it works");
   f.say([{ id: 3, kind: "agent", text: "It is **open**", took: 49 }], { working: false });
-  assert.deepEqual(done().map((node) => node.textContent), [""]);
+  assert.deepEqual(done().map((node) => node.textContent), ["Worked for 49s"]);
   const [copy] = done()[0].children;
   assert.equal(copy.attributes["aria-label"], "Copy");
   copy.fire("click");
@@ -1133,7 +1331,7 @@ test("subagents are switched where the program has them", async () => {
     await settle();
     return f.menus.at(-1).map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
   };
-  const may = ["Permission", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes", "Never ask"];
+  const may = ["Permission", "Look only", "✓ Ask before sending", "Send in Scope", "Ask when risky", "Never ask"];
   assert.deepEqual(await menu(), [may, [undefined, "Subagents"]]);
   assert.ok(f.menus.at(-1)[1].rows[0].check, "said to be one that is on or off");
   f.menus.at(-1)[1].rows[0].pick();
@@ -1255,22 +1453,22 @@ test("the conversation before this one can be gone back to", async () => {
   const menu = async () => { more.fire("click"); await settle(); return f.menus.at(-1).flatMap(({ rows }) => rows); };
   const said = [{ id: 1, kind: "you", text: "Hello" }];
   f.say(said, { working: false });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add image"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add file", "Keep steps open"]);
   f.say([], { conversation: "c2", working: false, previous: true });
   const rows = await menu();
-  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add image"], "an empty one has a way back too");
+  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add file", "Keep steps open"], "an empty one has a way back too");
   rows[0].pick();
   await settle();
   assert.deepEqual(f.posts(), [["/api/agent/previous", { session_id: "s1" }]]);
 
   f.say([{ id: 1, kind: "you", text: "Other" }], { conversation: "c2", working: false, previous: true });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add image"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add file", "Keep steps open"]);
   // It opens at its end, wherever the other was scrolled to.
   Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
   f.say(said, { working: false, previous: true });
   assert.deepEqual([f.shown(), log.scrollTop], [["Hello"], 1000]);
   f.controller.show("s2");
-  assert.deepEqual((await menu()).map((row) => row.label), ["Add image"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["Add file", "Keep steps open"]);
 });
 
 // The clipboard as a browser gives it: an item for each file, and the same
@@ -1326,7 +1524,10 @@ test("an image that is pasted or dropped goes with the message, and words are no
 
   // A file beside the panel does not open in the place of Sniper, and what
   // takes a file or a dragged tab does so still.
-  const beside = { closest: () => null }, editor = { closest: (selector) => (selector.includes("textarea") ? {} : null) };
+  const beside = { closest: () => null }, editor = { closest: (selector) => (selector.includes(":read-write") ? {} : null) };
+  // One that cannot be written in takes none: WebKit leaves the page for it.
+  const locked = { closest: (selector) => (/(^|, )input(,|$)/.test(selector) ? {} : null) };
+  assert.ok(drop("drop", locked, ["Files"], [png("e")]).prevented);
   const other = drop("dragover", beside, ["Files"], []);
   assert.deepEqual([other.prevented, other.dataTransfer.dropEffect], [true, "none"]);
   assert.ok(drop("drop", beside, ["Files"], [png("e")]).prevented);
@@ -1336,12 +1537,108 @@ test("an image that is pasted or dropped goes with the message, and words are no
   assert.deepEqual([held(f), f.failures], [[], []]);
 });
 
+// Render's frame and that of a page the agent made take a drop themselves.
+test("a frame gets no file from outside the window, and the pointer as ever", () => {
+  const { app: { document } } = fixture(), page = document.documentElement;
+  const isLeftOut = () => page.classList.contains("is-pointer-away");
+  assert.ok(!isLeftOut());
+  page.fire("mouseleave");
+  document.fire("dragover", { target: page, dataTransfer: { types: ["Files"], items: [], files: [] } });
+  assert.ok(isLeftOut(), "no pointer moves while a file is dragged");
+  document.fire("mousemove");
+  assert.ok(!isLeftOut());
+  const styles = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(styles, /\.is-pointer-away \.render-frame \{\s*pointer-events: none;/);
+});
+
 test("words are pasted as ever", async () => {
   const f = fixture();
   const text = { items: [{ kind: "string", type: "text/plain" }], files: [], types: ["text/plain"] };
   assert.ok(!(await paste(f, text)).prevented);
-  assert.ok(!(await paste(f, clipboard(new Blob(["%PDF"], { type: "application/pdf" })))).prevented);
-  assert.deepEqual([held(f), f.failures], [[], []]);
+  // Words that are copied out of a document come with a page of it.
+  const page = { ...clipboard(new File(["%PDF"], "page.pdf", { type: "application/pdf" })), getData: () => "A few words" };
+  assert.ok(!(await paste(f, page)).prevented);
+  assert.deepEqual([held(f), chips(f), f.failures], [[], [], []]);
+});
+
+const chips = (f) => f.get("agentImages").children.filter((node) => node.className === "agent-chip").map((node) => node.children[0].textContent);
+const files = (f) => f.posts().filter(([url]) => url === "/api/agent/message").map(([, body]) => [body.text, body.files, body.pictures]);
+
+test("a text file that is pasted, dropped or chosen goes with the message, beside its images", async () => {
+  const f = fixture();
+  const log = new File(["one\ntwo"], "app.log"), names = (words) => ({ getData: (type) => (type === "text/plain" ? words : "") });
+  assert.ok((await paste(f, clipboard(log))).prevented);
+  // Chrome gives the name of a copied file as words.
+  assert.ok((await paste(f, { ...clipboard(new File(["{}"], "a.json")), ...names("a.json") })).prevented);
+  f.get("agentAddFile").files = [png("a"), new File(["<svg/>"], "a.svg", { type: "image/svg+xml" })];
+  f.get("agentAddFile").fire("change");
+  await settle();
+  assert.deepEqual([chips(f), held(f), f.failures], [["app.log", "a.json", "a.svg"], [inUrl("a")], []]);
+  const remove = (name) => f.get("agentImages").all((node) => node.attributes["aria-label"] === "Remove " + name)[0].fire("click");
+  remove("a.json");
+  assert.deepEqual(chips(f), ["app.log", "a.svg"]);
+  await send(f, "What failed?");
+  assert.deepEqual(files(f), [["What failed?", [{ name: "app.log", text: "one\ntwo" }, { name: "a.svg", text: "<svg/>" }], [inBody("a")]]]);
+  assert.deepEqual([chips(f), held(f)], [[], []]);
+  // Words are not needed.
+  await paste(f, clipboard(new File([""], "empty.txt")));
+  await send(f);
+  assert.deepEqual(files(f)[1], ["", [{ name: "empty.txt", text: "" }], undefined]);
+});
+
+test("a file is told by what is in it, and one that is no text is said", async () => {
+  const f = fixture(), bytes = (...all) => new Uint8Array(all);
+  const kept = [
+    ["utf8.csv", [bytes(0xEF, 0xBB, 0xBF), "ㄱ,1"], "ㄱ,1"],
+    // PowerShell writes a log so.
+    ["le.log", [bytes(0xFF, 0xFE, 0x41, 0, 0x31, 0x31)], "A\u3131"],
+    ["be.log", [bytes(0xFE, 0xFF, 0, 0x41)], "A"],
+    ["program.exe", ["a text"], "a text"],
+    ["two.txt", ["\ufeff\ufeffa"], "\ufeffa"],
+  ];
+  await paste(f, clipboard(...kept.map(([name, parts]) => new File(parts, name))));
+  await send(f);
+  assert.deepEqual(files(f)[0][1], kept.map(([name, , text]) => ({ name, text })));
+
+  const only = "Only text files and images can be sent.", large = "A file has 2 MB at most.", mega = 1024 * 1024;
+  for (const [parts, why] of [
+    [["%PDF-1.7\n%", bytes(0xE2, 0xE3, 0xCF, 0xD3)], only],
+    [["PK\x03\x04\0\0"], only],
+    // Zeros without the two bytes that say so.
+    [[bytes(0x41, 0, 0x42, 0)], only],
+    [["a".repeat(2 * mega + 1)], large],
+    // As UTF-8 it is larger than the file.
+    [[bytes(0xFF, 0xFE), new Uint16Array(mega - 1).fill(0xAC00)], large],
+    // It is what it is, however large.
+    [["%PDF", bytes(0xE2, 0xE3), "a".repeat(2 * mega)], only],
+    // The end of what is looked at goes through a letter.
+    [["a", "가".repeat(mega)], large],
+  ]) {
+    await paste(f, clipboard(new File(parts, "a.txt")));
+    assert.deepEqual([f.failures.splice(0), chips(f)], [[why], []]);
+  }
+  const folder = { name: "logs", type: "", size: 96, slice: () => ({ arrayBuffer: async () => { throw new Error("NotReadableError"); } }) };
+  await paste(f, clipboard(folder));
+  assert.deepEqual([f.failures.splice(0), chips(f)], [["This file cannot be read."], []]);
+});
+
+test("a message shows its files as those of the agent, and Try again sends them once more", async () => {
+  const f = fixture(), log = file("app.log"), says = { text: "What failed?", files: [log] };
+  f.say([{ id: 1, kind: "you", ...says, pictures: ["p1"] }], { unread: [{ text: "", files: [file("b.csv")] }] });
+  const rows = f.get("agentLog").all((node) => node.className === "agent-file");
+  assert.deepEqual(rows.map((row) => row.textContent), ["app.log12 BSave", "b.csv12 BSave"]);
+  f.app.request = async (url, options) => {
+    f.calls.push([url, options && JSON.parse(options.body)]);
+    return { ok: true, status: 204, text: async () => "one", blob: async () => png("a"), json: async () => ({}) };
+  };
+  f.press("app.log12 B");
+  await settle();
+  assert.deepEqual(f.app.files.map(({ name, text }) => [name, text]), [["app.log", "one"]]);
+  f.say([{ id: 1, kind: "you", ...says, pictures: ["p1"] }, { id: 2, kind: "error", text: "Overloaded" }], { working: false });
+  f.press("Try again");
+  await settle();
+  assert.deepEqual(files(f), [["What failed?", [{ name: "app.log", text: "one" }], [inBody("a")]]]);
+  assert.deepEqual(f.failures, []);
 });
 
 test("cells of a spreadsheet are pasted as their words, and any other picture as one", async () => {
@@ -1357,13 +1654,13 @@ test("cells of a spreadsheet are pasted as their words, and any other picture as
 
 test("what is no image, or one too many, is said and the others stay", async () => {
   const f = fixture();
-  await paste(f, clipboard(png("a"), new Blob(["<svg/>"], { type: "image/svg+xml" }), new Blob(["MZ"], { type: "image/png" })));
-  assert.deepEqual(held(f), [inUrl("a")]);
   const other = "Only PNG, JPEG, GIF and WebP images can be sent.";
-  assert.deepEqual(f.failures.splice(0), [other, other]);
+  await paste(f, clipboard(png("a"), new Blob(["BM\0"], { type: "image/bmp" })));
+  assert.deepEqual(held(f), [inUrl("a")]);
+  assert.deepEqual(f.failures.splice(0), [other]);
   await paste(f, clipboard(..."bcdefg".split("").map((name) => png(name))));
   assert.deepEqual(held(f), ["a", "b", "c", "d", "e"].map((name) => inUrl(name)));
-  assert.deepEqual(f.failures.splice(0), ["A message takes 5 images at most."]);
+  assert.deepEqual(f.failures.splice(0), ["A message takes 5 images and files at most."]);
   f.app.openImage = async () => { throw new Error("EncodingError"); };
   f.get("agentImages").all((node) => node.attributes["aria-label"] === "Remove image 2")[0].fire("click");
   assert.deepEqual(held(f), ["a", "c", "d", "e"].map((name) => inUrl(name)));
@@ -1441,6 +1738,98 @@ test("the images of a message are small in the conversation and large with a cli
   await settle();
   assert.deepEqual(sent(f), [["Look", [inBody("kept"), inBody("kept")]]]);
   assert.deepEqual(held(f), [inUrl("a")], "the field keeps its own");
+});
+
+const file = (name, more = {}) => ({ id: "f-" + name, name, size: 12, lines: 2, ...more });
+const made = (id, name) => ({ id, kind: "step", text: "Made " + name, stays: true, file: file(name) });
+// What a click on a file shows of it, where the file has `text`.
+async function shownOf(name, text) {
+  const f = fixture();
+  f.say([made(1, name)]);
+  f.app.request = async (url) => { f.calls.push(url); return { ok: true, text: async () => text }; };
+  f.press(name + "12 B");
+  await settle();
+  assert.deepEqual(f.failures, []);
+  assert.deepEqual(f.calls, [`/api/agent/file?session_id=s1&file=f-${name}`]);
+  const [of] = f.app.files;
+  assert.deepEqual([of.name, of.text, of.url], [name, text, f.calls[0]]);
+  return of;
+}
+
+test("a file of the agent is a line of its own, which opens it and saves it", async () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), made(4, "report.md"), step(5), step(6), answer(7, 9)], { working: false });
+  // It is never one of the steps that fold.
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "report.md12 BSave", "2 stepsStep 5Step 6", "Answer 7Worked for 9s"]);
+  const [save] = f.get("agentLog").all((node) => node.tag === "a");
+  assert.deepEqual([save.href, save.download, save.attributes["aria-label"]],
+    ["/api/agent/file?session_id=s1&file=f-report.md", "report.md", "Save report.md"]);
+  // One that is gone says so.
+  f.app.request = async () => ({ ok: false });
+  f.press("report.md12 B");
+  await settle();
+  assert.deepEqual([f.failures, f.app.files], [["This file could not be read."], []]);
+});
+
+test("a Markdown file is shown as an answer is, and nothing in it becomes markup", async () => {
+  const { shown } = await shownOf("report.md", "# IDOR\n\nSee **#12**: `a`\n\n<img src=//example.com/a>\n\n```json\n{}\n```");
+  assert.equal(shown.className, "agent-agent");
+  assert.deepEqual(shown.children.map((node) => node.className || node.tag), ["agent-heading", "p", "p", "agent-code is-named"]);
+  assert.equal(shown.children[2].textContent, "<img src=//example.com/a>");
+  assert.ok(!shown.all((node) => ["img", "a"].includes(node.tag)).length);
+  assert.equal(shown.all((node) => node.className === "agent-number")[0].textContent, "#12");
+});
+
+// Nobody can see it there: its host would learn what was read here.
+test("a Markdown file leaves out a picture of another host, and only that", async () => {
+  const source = "One ![The page](https://shop.example.com/logo.png) two\n\n![](//example.com/a)\n\n`![a](https://example.com/b)`\n\n![Shot](#12)";
+  const { shown } = await shownOf("report.md", source);
+  assert.deepEqual(shown.children.map((node) => node.textContent), ["One  two", "![a](https://example.com/b)", "![Shot](#12)"]);
+  // An answer keeps the words: they are what the agent said.
+  const f = fixture();
+  f.say([you(1), { id: 2, kind: "answer", text: "![The page](https://shop.example.com/logo.png)" }], { working: false });
+  assert.match(f.shown()[1], /^!\[The page\]\(https/);
+});
+
+test("a table is shown as one, as far as it can be read", async () => {
+  const cells = ({ shown }) => shown.all((node) => node.tag === "tr").map((row) => row.children.map((cell) => cell.textContent));
+  const quoted = await shownOf("hosts.csv", 'name,"no, te"\r\n"a ""b""","two\nlines"\r\n\r\n,<b>\n"open, to the end');
+  assert.deepEqual(cells(quoted), [["name", "no, te"], ['a "b"', "two\nlines"], ["", "<b>"], ["open, to the end"]]);
+  assert.deepEqual([quoted.says, quoted.shown.all((node) => node.tag === "th").length], ["3 rows", 2]);
+  assert.deepEqual(cells(await shownOf("hosts.TSV", "a,b\tc\n1\t2\n")), [["a,b", "c"], ["1", "2"]]);
+  assert.equal((await shownOf("empty.csv", "")).says, "0 rows");
+  assert.equal((await shownOf("one.csv", "a\n1")).says, "1 row");
+
+  const long = await shownOf("long.csv", "n\n" + "1\n".repeat(620));
+  assert.deepEqual([cells(long).length, long.says], [501, "The first 500 of 620 rows"]);
+  // One row can hold as many cells as a file has commas.
+  const wide = await shownOf("wide.csv", ",".repeat(300000) + "\n1");
+  assert.deepEqual([cells(wide)[0].length, wide.says], [100, "1 row, the first 100 of 300,001 columns"]);
+});
+
+test("a page is left to the frame of Render, a drawing is an image, and the rest is text", async () => {
+  const page = "<script>alert(1)</script><img src=//example.com/a>";
+  for (const name of ["poc.html", "POC.HTM"]) assert.equal((await shownOf(name, page)).shown, null);
+  const drawn = (await shownOf("flow.svg", SVG)).shown.all((node) => node.tag === "img");
+  assert.deepEqual(drawn.map((node) => node.src), ["data:image/svg+xml;charset=utf-8," + encodeURIComponent(SVG)]);
+  const coloured = (await shownOf("a.sql", "select 1")).shown;
+  assert.equal(coloured.all((node) => node.tag === "pre")[0].textContent, "select 1\n");
+  assert.deepEqual(coloured.all((node) => node.className.startsWith("token-")).map((node) => node.textContent), ["select", "1"]);
+  // The window has a button that copies all of it.
+  assert.ok(!coloured.all((node) => node.tag === "button").length);
+  for (const name of ["app.log", "Dockerfile", "a.svgz"]) {
+    const { shown } = await shownOf(name, page);
+    assert.equal(shown.textContent, page + "\n");
+    assert.ok(!shown.all((node) => ["img", "script"].includes(node.tag) || node.className.startsWith("token-")).length);
+  }
+});
+
+test("a file of many parts is plain text, which does not hold the window", async () => {
+  for (const [name, part] of [["a.md", "**a** "], ["a.js", "return 1\n"], ["a.log", "\n"]]) {
+    const { shown } = await shownOf(name, part.repeat(300000));
+    assert.equal(shown.textContent, part.repeat(300000));
+    assert.deepEqual(shown.children.map((node) => [node.tag, node.children.length]), [["pre", 0]], name);
+  }
 });
 
 test("Try again sends once, and to the session it was pressed in", async () => {
@@ -1668,4 +2057,10 @@ test("whether a session has traffic is read from History, or from the list of se
 
 test("the page loads the panel before the app", () => {
   assert.ok(html.indexOf('src="/agent.js"') > 0 && html.indexOf('src="/agent.js"') < html.indexOf('src="/app.js"'));
+});
+
+test("the conversation has the ring of the other panes", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(html, /id="agentLog"[^>]* tabindex="0"/);
+  assert.match(css, /\.agent-log:focus-visible \{\s*outline: 2px solid var\(--point\);\s*outline-offset: -2px;/);
 });

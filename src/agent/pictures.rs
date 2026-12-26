@@ -11,7 +11,7 @@ use std::{
 use base64::Engine as _;
 use uuid::Uuid;
 
-use super::{Agents, Choice, Kind, Message, Place, Read, Said, What};
+use super::{files, Agents, Choice, File, Kind, Message, Place, Read, Said, What};
 
 /// Beside `agent.json`, whose lines name the files in it.
 const FOLDER: &str = "agent-pictures";
@@ -106,24 +106,22 @@ pub(super) struct Picture {
     pub data: String,
 }
 
-impl Said {
-    fn pictures(&self) -> impl Iterator<Item = Uuid> + '_ {
-        let named = self.items.iter().map(|item| match item {
-            What::You { pictures, .. } => pictures.as_slice(),
-            _ => &[],
-        });
-        named.flatten().copied()
-    }
-}
-
-/// Removes what none of the conversations of a session names.
+/// Removes the pictures and the files that none of the conversations of a
+/// session names.
 pub(super) fn sweep<'a>(session: &Path, kept: impl Iterator<Item = &'a Said>) {
-    let named: HashSet<_> = kept
-        .flat_map(Said::pictures)
-        .map(|id| id.to_string())
-        .collect();
-    let files = std::fs::read_dir(session.join(FOLDER));
-    for file in files.into_iter().flatten().flatten() {
+    // What that conversation names is not known.
+    if session.join(super::kept::UNREAD).exists() {
+        return;
+    }
+    let mut named = HashSet::new();
+    for line in kept.flat_map(|said| &said.items) {
+        if let What::You { pictures, .. } = line {
+            named.extend(pictures.iter().map(Uuid::to_string));
+        }
+        named.extend(files::of(line).iter().map(|file| file.id.to_string()));
+    }
+    let folders = [FOLDER, files::FOLDER].map(|folder| std::fs::read_dir(session.join(folder)));
+    for file in folders.into_iter().flatten().flatten().flatten() {
         if !file
             .file_name()
             .to_str()
@@ -148,23 +146,33 @@ fn write(folder: &Path, files: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The same off the runtime, which it would hold up.
+pub(super) async fn keep(folder: PathBuf, files: Vec<(PathBuf, Vec<u8>)>) -> anyhow::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || write(&folder, &files)).await?
+}
+
 impl Agents {
-    fn pictures_of(&self, session: Uuid) -> Option<PathBuf> {
+    /// Where a session has its pictures or its files.
+    pub(super) fn folder_of(&self, session: Uuid, name: &str) -> Option<PathBuf> {
         let folder = self.folder.as_ref()?;
-        Some(folder.join(session.to_string()).join(FOLDER))
+        Some(folder.join(session.to_string()).join(name))
     }
 
-    /// Gives the agent what the person wrote, with the pictures they put
-    /// beside it. The error is for the person, who has it all still.
+    /// Gives the agent what the person wrote, with the pictures and the files
+    /// they put beside it. The error is for the person, who has it all still.
     pub async fn say(
         self: &Arc<Self>,
         session: Uuid,
         mut message: Message,
         pictures: Vec<Vec<u8>>,
+        files: Vec<(File, String)>,
         last: Choice,
         place: Place,
     ) -> Result<Uuid, String> {
-        if pictures.is_empty() {
+        if pictures.is_empty() && files.is_empty() {
             return self.message(session, message, last, place);
         }
         let chosen = self
@@ -173,31 +181,48 @@ impl Agents {
             .and_then(|it| it.choice.clone());
         let choice = chosen.unwrap_or_else(|| last.clone());
         // These two say which models take pictures, once they were asked.
-        if matches!(choice.agent, Kind::Codex | Kind::Omp)
+        if !pictures.is_empty()
+            && matches!(choice.agent, Kind::Codex | Kind::Omp)
             && !self.programs.has_listed(choice.agent)
         {
             self.installed(Read::Old, &place.folder).await;
         }
         // A no can be an old one, or come from a question that failed.
-        if choice.agent == Kind::Omp && self.programs.refuses_pictures(&choice).is_some() {
+        if !pictures.is_empty()
+            && choice.agent == Kind::Omp
+            && self.programs.refuses_pictures(&choice).is_some()
+        {
             self.programs.ask_omp(Duration::ZERO, &place.folder).await;
         }
-        let folder = self.pictures_of(session).ok_or("No image is kept here.")?;
+        let folder = |name| self.folder_of(session, name).ok_or("Nothing is kept here.");
+        let (images, texts) = (folder(FOLDER)?, folder(files::FOLDER)?);
         message.pictures = pictures.iter().map(|_| Uuid::new_v4()).collect();
         let paths = message
             .pictures
             .iter()
-            .map(|id| folder.join(id.to_string()));
-        let files: Vec<_> = paths.zip(pictures).collect();
-        let written: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+            .map(|id| images.join(id.to_string()));
+        let pictures: Vec<_> = paths.zip(pictures).collect();
+        let paths = files
+            .iter()
+            .map(|(file, _)| texts.join(file.id.to_string()));
+        let paths: Vec<_> = paths.collect();
+        let (named, files): (_, Vec<_>) = files.into_iter().unzip();
+        message.files = named;
+        let files = paths
+            .into_iter()
+            .zip(files.into_iter().map(String::into_bytes));
+        let files: Vec<_> = files.collect();
+        let written = pictures.iter().chain(&files);
+        let written: Vec<_> = written.map(|(path, _)| path.clone()).collect();
         // Held until the message names them: what nothing names is swept away
         // when a conversation is written.
         let _saving = self.saving.lock().await;
-        tokio::task::spawn_blocking(move || write(&folder, &files))
+        keep(images, pictures)
             .await
-            .map_err(anyhow::Error::from)
-            .and_then(|written| written)
             .map_err(|error| format!("The image was not kept: {error}"))?;
+        keep(texts, files)
+            .await
+            .map_err(|error| format!("The file was not kept: {error}"))?;
         let said = self.message(session, message, last, place);
         if said.is_err() {
             let remove = move || {
@@ -212,7 +237,11 @@ impl Agents {
 
     /// A picture that went with a message, by its name.
     pub async fn picture(&self, session: Uuid, id: Uuid) -> Option<Vec<u8>> {
-        let path = self.pictures_of(session)?.join(id.to_string());
+        self.read_kept(session, FOLDER, id).await
+    }
+
+    pub(super) async fn read_kept(&self, session: Uuid, folder: &str, id: Uuid) -> Option<Vec<u8>> {
+        let path = self.folder_of(session, folder)?.join(id.to_string());
         let read = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
         read.ok()?.ok()
     }

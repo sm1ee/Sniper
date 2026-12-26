@@ -1,0 +1,238 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+require("../web/at-once.js");
+const { METHODS, changeLine, finding, open, resultLine, rowLabels } = require("../web/check-change.js");
+
+const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+const sent = [
+  { does: "look", request: "r1", number: 11, status: 200 },
+  { does: "look", request: "r2", number: 12, status: 200 },
+  { does: "write", request: "r3", number: 13, status: 404 },
+  { does: "look", request: "r4", number: 14, status: 200 },
+];
+const changed = { verdict: "changed", changes: [{ at: "status", old: '"open"', new: '"cancelled"' }], more: 0, sent };
+
+test("the result names the old value and the new one, and each row", () => {
+  assert.equal(resultLine(changed), "Changed");
+  assert.equal(resultLine({ verdict: "refused" }), "Refused");
+  assert.equal(resultLine({ verdict: "unclear", why: "A list has another order" }), "Unclear: A list has another order");
+  assert.equal(resultLine({ verdict: "not_sent", why: "Not sent: the owner's GET answers 401." }), "Not sent: the owner's GET answers 401.");
+  assert.equal(changeLine(changed.changes[0]), 'status: "open" → "cancelled"');
+  assert.equal(changeLine({ at: "orders[0]", new: "{}" }), "orders[0]: {} is new");
+  assert.equal(changeLine({ at: "", old: "[]" }), "body: [] is gone");
+  assert.deepEqual(rowLabels(sent), ["Look 1 · 200", "Look 2 · 200", "Write · 404", "Look 3 · 200"]);
+  assert.deepEqual(rowLabels([{ does: "write" }]), ["Write · no answer"]);
+  assert.deepEqual(finding({ ...changed, more: 3 }, "PATCH http://shop.example.com/orders/7?token=abc", " as user B"), {
+    title: "PATCH http://shop.example.com/orders/7 takes effect as user B",
+    severity: "high",
+    note: 'status: "open" → "cancelled"\n3 more\nWrite: #13. Looks: #11, #12, #14.',
+  });
+});
+
+// As much of a page as the dialog asks for.
+class Node {
+  constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "", value: "" }); }
+  get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  setAttribute() {}
+  addEventListener(kind, run) { this.listeners[kind] = run; }
+  focus() { Node.focused = this; }
+  all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
+}
+
+const looks = [
+  { request: "r9", number: 9, path: "/orders/7?full=1", owner: "user B" },
+  { request: "r8", number: 8, path: "/orders/7", owner: "user A" },
+  { request: "r7", number: 7, path: "/orders" },
+];
+const plan = (asked) => ({
+  accounts: ["user A", "user B"], carries: "user A", planned: 5,
+  looks: looks.filter((look) => !asked.as || look.owner !== asked.as),
+});
+
+async function dialog(answer, preview = plan) {
+  const it = { asked: [], opened: [], found: [], closes: 0 };
+  open({
+    document: { createElement: (tag) => new Node(tag) },
+    sessionId: () => "s1",
+    request: async (to, { body, signal }) => {
+      const asked = JSON.parse(body);
+      it.asked.push([to, asked]);
+      it.signal = signal;
+      const given = await (asked.preview ? preview : answer)(asked, signal);
+      return given.ok === undefined ? { ok: true, status: 200, json: async () => given } : given;
+    },
+    openDialog: (backdrop, onClose) => {
+      it.page = backdrop;
+      return () => { it.closes += 1; onClose(); };
+    },
+    openRow: (id) => it.opened.push(id),
+    askForFinding: (...what) => it.found.push(what),
+  }, { send: { request: { method: "PATCH" }, source_transaction_id: "r0" }, summary: "PATCH http://shop.example.com/orders/7" });
+  await settle();
+  [it.as, it.look] = it.page.all("select");
+  it.button = (label) => it.page.all("button").find((button) => button.textContent === label);
+  it.says = () => it.page.all("p")[1];
+  it.choices = (list) => list.all("option").map((option) => option.textContent);
+  it.submit = async () => { it.page.all("form")[0].listeners.submit({ preventDefault() {} }); await settle(); };
+  return it;
+}
+
+test("it starts with another account than the request's, and with a look at what is not that account's", async () => {
+  const it = await dialog(() => changed);
+  assert.deepEqual(it.choices(it.as), ["user A", "user B", "Signed out", "As written"]);
+  assert.equal(it.as.value, "as:user B");
+  assert.deepEqual(it.choices(it.look), ["#8 /orders/7 · user A", "#7 /orders"]);
+  assert.equal(it.says().textContent, "At most 5 requests. This can change data.");
+  assert.equal(it.button("Send").disabled, false);
+  assert.ok(it.asked.every(([, asked]) => asked.preview));
+
+  it.look.value = "r7";
+  it.as.value = "written";
+  await it.as.listeners.change();
+  assert.deepEqual(it.asked.at(-1)[1], { session_id: "s1", request: { method: "PATCH" }, source_transaction_id: "r0", preview: true });
+  // The one that was chosen stays while it is there.
+  assert.equal(it.look.value, "r7");
+  it.as.value = "signed-out";
+  await it.as.listeners.change();
+  assert.equal(it.asked.at(-1)[1].signed_out, true);
+});
+
+test("the write goes out once, and what it changed opens and becomes a finding", async () => {
+  const it = await dialog(() => changed);
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1), ["/api/access/change", {
+    session_id: "s1", request: { method: "PATCH" }, source_transaction_id: "r0", as: "user B", look: "r8",
+  }]);
+  assert.equal(it.says().textContent, "Changed");
+  assert.deepEqual(it.page.all("li").map((line) => line.textContent), ['status: "open" → "cancelled"']);
+  // A second press must not send it again.
+  assert.equal(it.button("Send"), undefined);
+  assert.equal(it.as.disabled && it.look.disabled, true);
+  assert.equal(Node.focused.textContent, "Close");
+  it.button("Write · 404").listeners.click();
+  assert.deepEqual([it.opened, it.closes], [["r3"], 1]);
+  it.button("Add finding…").listeners.click();
+  assert.equal(it.found[0][0], "r3");
+  assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 takes effect as user B");
+});
+
+test("only a change is offered as a finding, and what did not go out can be sent again", async () => {
+  const refused = await dialog(() => ({ verdict: "refused", changes: [], more: 0, sent }));
+  await refused.submit();
+  assert.equal(refused.says().textContent, "Refused");
+  assert.equal(refused.button("Add finding…"), undefined);
+  assert.equal(refused.button("Send"), undefined);
+
+  const why = "Not sent: the owner's GET answers 401.";
+  const stopped = await dialog(() => ({ verdict: "not_sent", why, changes: [], more: 0, sent: sent.slice(0, 1) }));
+  await stopped.submit();
+  assert.equal(stopped.says().textContent, why);
+  assert.equal(stopped.button("Send").disabled, false);
+
+  const wrong = await dialog(() => ({ ok: false, status: 400, text: async () => "This request has no host." }));
+  await wrong.submit();
+  assert.equal(wrong.says().textContent, "This request has no host.");
+  assert.equal(wrong.button("Send").disabled, false);
+
+  // Nobody knows whether the write went.
+  const broke = await dialog(() => { throw new Error("The connection was lost."); });
+  await broke.submit();
+  assert.equal(broke.says().textContent, "The connection was lost.");
+  assert.equal(broke.button("Send"), undefined);
+});
+
+test("without a GET that shows it nothing goes out, and a closed dialog ends the check", async () => {
+  const nothing = "HTTP has no GET that shows this. Open the page that does, then try again.";
+  const none = await dialog(() => changed, () => ({ accounts: [], planned: 5, looks: [], no_look: nothing }));
+  assert.equal(none.as.value, "written");
+  assert.equal(none.says().textContent, nothing);
+  assert.equal(none.button("Send").disabled, true);
+  await none.submit();
+  assert.ok(none.asked.every(([, asked]) => asked.preview));
+
+  const it = await dialog((_asked, signal) => new Promise((_, failed) => {
+    signal.addEventListener("abort", () => failed(new Error("aborted")));
+  }));
+  await it.submit();
+  assert.equal(it.says().textContent, "Sending…");
+  const { length } = it.asked;
+  await it.submit();
+  assert.equal(it.asked.length, length);
+  it.button("Cancel").listeners.click();
+  await settle();
+  assert.equal(it.signal.aborted, true);
+  assert.equal(it.says().textContent, "Sending…");
+});
+
+// It said that HTTP has no GET of it, beside those that the choice before had.
+test("an account that would look at its own is told to choose another", async () => {
+  const own = "HTTP has only user A's own GETs of this. Send it as another account.";
+  const it = await dialog(() => changed, (asked) => {
+    const all = plan(asked);
+    return asked.as === "user A" ? { ...all, looks: [], no_look: own } : { ...all, no_look: null };
+  });
+  assert.equal(it.says().textContent, "At most 5 requests. This can change data.");
+  it.as.value = "as:user A";
+  await it.as.listeners.change();
+  assert.equal(it.says().textContent, own);
+  assert.equal(it.button("Send").disabled, true);
+});
+
+test("Replay offers it for a request that can change something", () => {
+  const menus = [], opened = [];
+  let tab;
+  const { showReplaySendMenu } = loadFunctions(["showReplaySendMenu"], {
+    SniperCheckChange: { METHODS }, els: {}, getActiveReplayTab: () => tab,
+    showChoiceMenu: (_button, [{ rows }]) => menus.push(rows),
+    checkReplayTabChange: (it) => opened.push(it), sendReplayTabsAtOnce() {},
+  });
+  for (const [text, offers] of [
+    ["PATCH /orders/7 HTTP/1.1", true], ["\r\nDELETE /orders/7", true], ["GET /orders/7 HTTP/1.1", false], ["", false],
+  ]) {
+    tab = { requestText: text };
+    showReplaySendMenu({ stopPropagation() {} });
+    assert.deepEqual(plain(menus.at(-1)).map((row) => row.label), ["Send at once…", ...(offers ? ["Check change…"] : [])], text);
+  }
+  menus[0][1].pick();
+  assert.equal(opened.length, 1);
+});
+
+test("the request goes as the tab has it, to its target", () => {
+  const opened = [], toasts = [];
+  const tab = { requestText: "/a", sourceTransactionId: "r1", httpVersionMode: "HTTP/2" };
+  const { checkReplayTabChange } = loadFunctions(["checkReplayTabChange", "replayTabSend", "replaySendLine", "replayDialogHost"], {
+    SniperCheckChange: { open: (app, what) => opened.push([app, what]) }, document: {}, currentSessionId() {}, jumpToTransaction() {}, askForFinding() {},
+    createDefaultEditableRequest: () => ({}), openOneUseDialog() {}, fetch() {},
+    parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "PUT", path: text, preview_truncated: text === "/cut" }),
+    getRepeaterTargetConfig: (it) => it.target, replayTargetOverridePayload: (_tab, _request, target) => target || null,
+    replayEffectiveHttpVersion: (_request, _text, mode) => mode, joinAuthority: (host, port) => `${host}:${port}`,
+    showToast: (text) => toasts.push(text), getActiveReplayTab: () => null, replayTargetFieldsAreValid: () => true,
+  });
+  checkReplayTabChange(tab);
+  const [app, what] = opened[0];
+  assert.equal(what.summary, "PUT https://shop.example.com/a");
+  assert.deepEqual(plain(what.send), {
+    request: { scheme: "https", host: "shop.example.com", method: "PUT", path: "/a", preview_truncated: false },
+    target: null, source_transaction_id: "r1", http_version: "HTTP/2",
+  });
+  assert.equal(typeof app.askForFinding, "function");
+  checkReplayTabChange({ ...tab, requestText: "/cut" });
+  assert.equal(opened.length, 1);
+  assert.match(toasts[0], /preview-truncated/);
+});
+
+test("the page loads the script before the app, and nothing captured becomes markup", () => {
+  const html = read("../web/index.html");
+  const at = (name) => html.indexOf(`src="/${name}"`);
+  assert.ok(at("at-once.js") > 0 && at("check-change.js") > at("at-once.js") && at("check-change.js") < at("app.js"));
+  assert.doesNotMatch(read("../web/check-change.js"), /innerHTML|insertAdjacentHTML/);
+  assert.match(read("../src/api.rs"), /\.route\("\/check-change\.js", script!\("check-change\.js"\)\)/);
+});

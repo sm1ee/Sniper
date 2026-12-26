@@ -27,6 +27,8 @@ sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
 sniper-cli capture browser open --yes
+sniper-cli capture http import traffic.har --dry-run
+sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -35,6 +37,9 @@ sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
+sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
@@ -44,14 +49,25 @@ El relé TCP y UDP está en `sniper-cli tcp`; consulta la
 
 ## Bloquear peticiones fuera del Scope
 
-`scope set-scope --block-out-of-scope true` es el interruptor **Block out-of-scope
-requests** de la pantalla Scope. Está apagado por defecto, se guarda en cada
-sesión y no bloquea nada mientras no haya un Scope. Encendido, ni el navegador,
-ni Replay, ni el Fuzzer, ni un escaneo, ni Recon, ni un relay TCP o UDP conectan
-con un host fuera del Scope; los hosts excluidos cuentan como fuera. Una petición
-bloqueada recibe un 403 con el motivo, y la primera de cada host queda en
-HTTP. Un túnel bloqueado queda en Logger. Las conexiones ya abiertas al
-encenderlo siguen abiertas.
+`scope set-scope --block-out-of-scope true` es el interruptor **Block
+out-of-scope requests** de la pantalla Scope. Está apagado por defecto,
+pertenece a una sola sesión y no bloquea nada mientras no haya un Scope.
+
+Encendido, la sesión no conecta con ningún host fuera de su Scope, lo pida quien
+lo pida: un navegador en el proxy, Replay, el Fuzzer, un escaneo, Recon o un
+relé TCP o UDP. Los hosts de **Out of scope** también cuentan como fuera. Scope
+se aplica por host, así que un patrón con ruta cubre el host entero.
+
+- Una petición bloqueada recibe un 403 con el motivo. La primera a cada host
+  aparece en HTTP.
+- Un túnel bloqueado, que no tiene ninguna petición que listar, queda en el
+  Logger.
+- Lo que cuenta es el servidor al que va la petición. Un `Host` cambiado en
+  Intercept, en Replay o con una regla Replace no la lleva a otro sitio, y solo
+  se rechaza si es un host de **Out of scope**.
+- Las conexiones ya abiertas al encender el interruptor siguen abiertas.
+- Un servidor OAST, los archivos públicos que consulta Recon y las descargas de
+  plantillas no son objetivos, y el interruptor no los detiene.
 
 ## Un puerto de proxy para cada sesión
 
@@ -80,9 +96,8 @@ sniper-cli session port close --id <session-uuid> --yes
   el mismo número. Como máximo puede haber 16 abiertos a la vez.
 - La sesión activa usa el listener principal del proxy y no obtiene puerto
   propio. No se puede cambiar a una sesión con un puerto abierto ni eliminarla:
-  cierra antes su puerto. `session switch` y `session delete` responden 409 en
-  ese caso, y la CLI solo informa ese estado, así que comprueba
-  `session port list`.
+  cierra antes su puerto. Mientras tanto, `session switch` y `session delete`
+  responden 409 con ese motivo.
 - `capture browser open --session-id` abre un navegador para esa sesión:
   conectado a su puerto —que abre si estaba cerrado— y con un perfil que no
   comparte ninguna otra sesión. Aside no se abre así, porque su comando no puede
@@ -95,8 +110,8 @@ sniper-cli session port close --id <session-uuid> --yes
   navegador apuntado al proxy manualmente no se detecta.
 - `session port list` también lista los listeners del relé TCP y UDP activos en
   cada sesión (`tcp`): puerto local, destino y si están corriendo. Una sesión
-  ejecuta sus listeners mientras recibe tráfico.
-  `tcp listeners add --session-id <session-uuid>` abre el puerto de la sesión si
+  ejecuta sus listeners mientras es la activa o tiene abierto su puerto. `tcp
+  listeners add --session-id <session-uuid>` abre el puerto de la sesión si
   estaba cerrado, y cerrar el puerto detiene los listeners de esa sesión.
 - Indica la sesión en cada comando con `--session-id <session-uuid>`.
 - Se puede escribir en una sesión mientras hay trabajo en curso en ella. Un
@@ -115,10 +130,11 @@ sniper-cli session port close --id <session-uuid> --yes
 - La lista de sesiones agrupa sesiones en grupos: desde el menú de la sesión
   («Move to …», «New group…»), desde «New group» encima de la lista o
   arrastrando una sesión a un grupo. El `+` de un grupo crea una sesión dentro
-  de él. Una sesión sin grupo aparece bajo «Default», que es el nombre visual de
-  la lista y no algo que fije la CLI. Para la CLI un grupo son las sesiones que
-  llevan ese nombre, así que al salir la última el grupo desaparece. La lista
-  conserva además un grupo creado o arrastrado allí mientras no tenga sesiones.
+  de él. Una sesión sin grupo aparece bajo «Default», el nombre que la lista da
+  a no tener grupo; la CLI trata ese nombre igual. Para la CLI, un grupo son las
+  sesiones que llevan su nombre, así que al salir la última el grupo desaparece.
+  La lista conserva además un grupo creado o arrastrado allí aunque no tenga
+  ninguna sesión.
 - El orden de sesiones y grupos, las sesiones fijadas, el criterio de
   ordenación, lo que muestra cada fila bajo el nombre y el ancho de la lista son
   solo de la UI y la CLI no los lee.
@@ -155,15 +171,46 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+La ventana y otros comandos también guardan el espacio de trabajo, con sus
+pestañas de Replay. `replay send` y `fuzzer run` lo intentan de nuevo cuando
+otro lo guardó antes, y solo fallan con `WORKSPACE_CONFLICT` si cambió su propia
+pestaña o su borrador; en ese caso no se envió nada. Si la petición o el ataque
+salió y no se pudo guardar el espacio de trabajo, el código es `PARTIAL_APPLY` y
+la respuesta está en `error.details.record` (`error.details.attack` con
+`--async`). No lo envíes otra vez por ese motivo.
+
 ## Hallazgos y registro de eventos
 
-Los comandos `findings` y `event-log`, salvo `findings retest`, `hide` y
-`unhide`, solo leen y no necesitan `--yes`. Leen la sesión activa, u otra con
-`--session-id <uuid>` sin cambiar a ella; `call` devuelve el ID usado en
-`meta.session_id`. Las listas devuelven las 100 entradas más recientes por
+Los comandos `findings` y `event-log`, salvo `findings retest`, `check-inputs`,
+`hide` y `unhide`, solo leen y no necesitan `--yes`. Leen la sesión activa, u
+otra con `--session-id <uuid>` sin cambiar a ella; `call` devuelve el ID usado
+en `meta.session_id`. Las listas devuelven las 100 entradas más recientes por
 defecto, `--limit` debe ser positivo y no hay paginación. `findings get`
-devuelve la evidencia tal como se capturó, sin redacción, así que revísala antes
-de pasarla a un agente o guardarla.
+devuelve la evidencia tal como se capturó, sin ocultar nada, así que revísala
+antes de pasarla a un agente o guardarla.
+
+`findings report` imprime hallazgos en Markdown, igual que los copia **Copy
+report** en [Findings](http-debugging.md#findings-in-the-history). Las
+credenciales de inicio de sesión se sustituyen por `[hidden]`, y también los
+secretos encontrados.
+
+`findings retest` envía de nuevo las peticiones de un hallazgo e imprime el
+resultado: `result` es `still_there`, `not_reproduced`, `gone`, `control_same` o
+`signed_out`, y `says` lo expresa con palabras. Funciona con un hallazgo que el
+agente escribió con un
+[control](../../integrations/agent-panel.md#checking-a-finding) (en inglés). Si
+su petición puede cambiar algo, como un POST, necesita `--once` y se envía una
+sola vez.
+
+`findings check-inputs --request <id or number>` es **Check inputs…** en el
+[menú de una petición](http-debugging.md#checking-the-values-of-a-request).
+`says` es el resultado, y cada elemento de `values` tiene `came`: `reacts`, con
+el `finding` que escribió, `nothing` o `unclear`. Una petición que puede cambiar
+datos, como un POST, necesita `--can-change`.
+
+`findings hide` saca un hallazgo de la lista y del recuento, y ningún nuevo
+análisis lo recupera. `findings list --hidden` lista los ocultos, y
+`findings unhide` devuelve uno a la lista.
 
 ## Skills de agente
 

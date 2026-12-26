@@ -74,3 +74,11 @@ test("comparison labels remain explicitly unknown if neither source has a number
   f.c.renderCompareModal();
   assert.equal(f.nodes.get("compareTitle").textContent, "#? GET example.com/base  vs  #? GET example.com/target");
 });
+
+test("the window of Compare is wide, and it alone", () => {
+  const web = (name) => require("node:fs").readFileSync(require("node:path").join(__dirname, "../web", name), "utf8");
+  const css = web("styles.css"), html = web("index.html") + web("service-map.js");
+  // Of two rules with one class each, the later one counts.
+  assert.ok(css.indexOf("\n.modal-card-wide {") > css.indexOf("\n.modal-card {"));
+  assert.deepEqual(html.match(/modal-card-wide.*aria-labelledby="\w+/g).map((tag) => tag.split('"').pop()), ["compareTitle"]);
+});

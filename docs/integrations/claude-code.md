@@ -125,7 +125,7 @@ full transaction record, tagged `"notes": ["Sent from Replay."]`.
 `findings list`, `findings get --id <uuid>`, `findings count` and `event-log list`
 only read and need no `--yes`. Lists return the newest 100 entries by default, and
 `--session-id` reads another session without switching to it. `findings retest`
-sends requests and needs `--yes`. See the
+and `findings check-inputs` send requests and need `--yes`. See the
 [CLI contract](../guides/cli.md#reads-writes-and-the-manifest).
 
 ## What needs your approval

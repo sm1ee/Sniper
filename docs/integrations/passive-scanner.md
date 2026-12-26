@@ -1,5 +1,7 @@
 # Passive scanner configuration
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 The `scanner` commands manage the passive checks on captured response body
 previews and on request and response headers. They send no traffic, and pass
 over what a browser sent by itself, such as a request for an update, unless the
@@ -60,12 +62,23 @@ and `delete` match the exact ID, and `create` rejects a duplicate ID. Writes
 keep custom rule order and unrelated settings. Stored patterns and text can hold
 sensitive values, so review `list` and `get` output before you share it.
 
+## One finding for one cause
+
+A host has one finding of a kind, such as a missing header, whatever the number
+of its pages. A key, a JWT or an API description that several hosts of a site
+give out is one finding too. Its description ends with **Also at**, which lists
+up to 20 of the other addresses, and **In scope only** keeps it while one of
+them is in Scope.
+
+A severity says what the captured traffic shows. What is only a hint, such as a
+missing header, an internal address or a JWT without `exp`, is **Info**.
+
 ## JWTs signed with a known secret
 
 The `jwt` rule also tries a list of secrets on the HS256, HS384 and HS512 tokens
 it sees: the empty secret, the examples of jwt.io and of common libraries and
 frameworks, defaults that servers ship with, and plain words. Each is tried as
-text and as Base64. Nothing is sent. A match is one **High** finding for each host
+text and as Base64. Nothing is sent. A match is one **High** finding for each site
 and secret, with the secret in it. To use one, paste the token into **Tools ▸
 JWT**, edit it, and enter the secret as the **Signing key**: **Sign** gives the
 token with a new signature.
@@ -97,6 +110,50 @@ request to another site, and `Sign-in link sent to another site` is a **Medium**
 finding for the site that gets such an address of a host in Scope. The evidence
 names the parameter and the page, without the value. The identity provider, hosts
 in a Scope that you set, and requests you send from Sniper do not count.
+
+## Errors of the server
+
+The `error` rule names the debug page of Django, Werkzeug, Laravel, Symfony,
+Rails and ASP.NET, a stack trace of Node.js, Go, Ruby, PHP, Java, .NET and
+Python, and an error of a database or a template engine such as Jinja2 or Twig.
+A page that was served counts only when the request sent a sign that breaks a
+query or a template, such as `'` or `{{`: an article quotes these errors too.
+
+## Keys and personal data
+
+The `disclosure` rule knows the keys of more than fifty services by their form. An
+AWS key ID counts only with its secret beside it, and the temporary credentials
+that Cognito gives an app are **Low**. A Korean resident registration number is
+told by its date and its last digit; one is **Medium**, those of more people are
+**High**, and the finding does not repeat it. The numbers given out since October
+2020 have no such digit and are not found. The `jwt` rule names the claims of a
+token that hold a password, a key or a password hash.
+
+## Files, storage and hosts left behind
+
+The `info` rule names a file by its address and by how it begins, so a server
+that gives its home page for every address causes none: a Git, Subversion or
+Mercurial repository, `.DS_Store`, `web.config`, and the backup copy of a script
+or its settings. It also names a source map that has the code of the app, a
+GraphQL server that suggests the names of fields, a Firebase database that
+answered without a sign-in, a bucket whose access list lets anyone write, and a
+host that leads to a service, such as Amazon S3 or GitHub Pages, where nobody
+has it any more.
+
+## Who else gets it
+
+The `auth` rule looks at answers to signed-in requests:
+
+- `Answer for one person from a shared cache` is **Medium**: the answer sets the
+  cookie of a session or has an email address, a phone number or a date of
+  birth, and `X-Cache: HIT` or `Age` says that a cache had it.
+- `Personal data behind a number that can be counted up` is **Info**: the answer
+  has the same, and its address has a number, as `/users/42` does. Check access
+  sends it with your other sign-ins.
+
+It also reads the first request of an OAuth sign-in: one without `state`, PKCE
+or `nonce`, one that goes back over HTTP, and one that returns the token in the
+address. Requests you send from Sniper do not count.
 
 ## `call` operations
 
@@ -134,3 +191,5 @@ that changes nothing returns `changed: false` without saving.
 `POST /api/scanner-config` needs complete `enabled`, `rules` and `custom_rules`
 fields plus `expected_config_token` from the session's latest GET. It returns
 `200` with the saved config.
+
+<!-- {% endraw %} -->

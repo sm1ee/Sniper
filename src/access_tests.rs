@@ -15,11 +15,40 @@ use crate::{
 };
 
 // No key that a scanner of this repository could take for a real one.
-const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
-const BOB: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
+pub(super) const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
+pub(super) const BOB: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
+
+const ADAS_TOKEN: &str = "3f9a8b7c-of-ada";
+const BOBS_TOKEN: &str = "9c8b7a6d-of-bob";
+
+/// Asks each operation of GraphQL for its own check, or for none.
+fn graphql(who: Option<&str>, token: Option<&str>, asks: &str) -> axum::response::Response {
+    let answer = |body: Value| Json(body).into_response();
+    let error = |why: &str| answer(json!({ "errors": [{ "message": why }], "data": null }));
+    let own = match who {
+        Some("ada") => ADAS_TOKEN,
+        _ => BOBS_TOKEN,
+    };
+    if token.is_some_and(|token| token != own) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let order = json!({ "id": 1001, "owner": "ada", "street": "1 Main Street" });
+    let asks: Value = serde_json::from_str(asks).unwrap_or_default();
+    let text = asks["query"].as_str().unwrap_or_default();
+    match (text.split(['{', '(', ' ']).nth(1), who) {
+        (_, None) => error("Sign in first"),
+        (Some("GetOrder"), Some("ada")) => answer(json!({ "data": { "order": order } })),
+        (Some("GetOrder"), _) => answer(json!({
+            "errors": [{ "message": "This is not your order" }], "data": { "order": null }
+        })),
+        (Some("GetInvoice"), _) => answer(json!({ "data": { "invoice": order } })),
+        (Some("Broken"), _) => error("Something went wrong"),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
 
 /// A shop in which each path is right or wrong in its own way.
-async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
+async fn shop(headers: HeaderMap, uri: Uri, body: String) -> axum::response::Response {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
     let who = match cookie {
@@ -31,6 +60,10 @@ async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
     let given = |data: Value| Json(data).into_response();
     let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
     match (uri.path(), who) {
+        ("/graphql", _) => {
+            let token = headers.get("x-csrf-token");
+            graphql(who, token.map(|it| it.to_str().unwrap()), &body)
+        }
         ("/slow", _) => std::future::pending().await,
         ("/news", _) => given(json!({ "news": "We are open" })),
         // Public, and its head says who is signed in.
@@ -86,11 +119,11 @@ fn page(who: Option<&str>, text: &str) -> axum::response::Response {
     axum::response::Html(page).into_response()
 }
 
-struct App {
-    state: Arc<AppState>,
-    session: Arc<SessionContext>,
+pub(super) struct App {
+    pub(super) state: Arc<AppState>,
+    pub(super) session: Arc<SessionContext>,
     data_dir: PathBuf,
-    shop: SocketAddr,
+    pub(super) shop: SocketAddr,
 }
 
 impl Drop for App {
@@ -101,6 +134,10 @@ impl Drop for App {
 
 impl App {
     async fn new() -> Self {
+        Self::with(axum::Router::new().fallback(shop)).await
+    }
+
+    pub(super) async fn with(shop: axum::Router) -> Self {
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let data_dir = std::env::temp_dir().join(format!("sniper-access-{}", Uuid::new_v4()));
         let config = AppConfig {
@@ -114,7 +151,6 @@ impl App {
         let state = Arc::new(AppState::new(config).unwrap());
         let listener = tokio::net::TcpListener::bind(any).await.unwrap();
         let shop_at = listener.local_addr().unwrap();
-        let shop = axum::Router::new().fallback(shop);
         tokio::spawn(async move { axum::serve(listener, shop).await.unwrap() });
         Self {
             session: state.session().await,
@@ -125,7 +161,7 @@ impl App {
     }
 
     /// Puts a request of a browser in History.
-    async fn walk(&self, path: &str, headers: &[(&'static str, &str)]) -> Uuid {
+    pub(super) async fn walk(&self, path: &str, headers: &[(&'static str, &str)]) -> Uuid {
         let headers: HeaderMap = headers
             .iter()
             .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
@@ -150,7 +186,20 @@ impl App {
         id
     }
 
-    async fn save(&self, name: &str, cookie: &str) {
+    /// The same for a request of GraphQL.
+    async fn ask_graphql(&self, asks: Value, headers: &[(&'static str, &str)]) -> Uuid {
+        let id = self.walk("/", headers).await;
+        let mut record = self.session.store.get(id).await.unwrap();
+        record.id = Uuid::new_v4();
+        (record.method, record.path) = ("POST".to_string(), "/graphql".to_string());
+        record.request.body_preview = asks.to_string();
+        record.request.body_size = record.request.body_preview.len();
+        let id = record.id;
+        self.session.store.insert(record).await;
+        id
+    }
+
+    pub(super) async fn save(&self, name: &str, cookie: &str) {
         let id = self.walk("/", &[("cookie", cookie)]).await;
         let record = self.session.store.get(id).await.unwrap();
         let sign_ins = &self.state.sign_ins;
@@ -160,18 +209,18 @@ impl App {
             .unwrap();
     }
 
-    async fn ask(&self, body: Value) -> Result<Value, ApiError> {
+    pub(super) async fn ask(&self, body: Value) -> Result<Value, ApiError> {
         let mut asked = json!({ "session_id": self.session.id() });
         let fields = asked.as_object_mut().unwrap();
         fields.extend(body.as_object().unwrap().clone());
         let asked = serde_json::from_value(asked).unwrap();
         let state = State(Arc::clone(&self.state));
-        start(state, HeaderMap::new(), Json(asked))
+        start(state, None, HeaderMap::new(), Json(asked))
             .await
             .map(|it| it.0)
     }
 
-    async fn check(&self, body: Value) -> AccessCheck {
+    pub(super) async fn check(&self, body: Value) -> AccessCheck {
         let started = self.ask(body).await.unwrap();
         let id = started["id"].as_str().unwrap().parse().unwrap();
         for _ in 0..3_000 {
@@ -185,7 +234,7 @@ impl App {
     }
 
     /// The notes of the rows that were sent, and what each signed in with.
-    async fn sent(&self) -> Vec<(TransactionRecord, Vec<(String, String)>)> {
+    pub(super) async fn sent(&self) -> Vec<(TransactionRecord, Vec<(String, String)>)> {
         let mut sent = Vec::new();
         for row in self.session.store.list(&Default::default()).await {
             let record = self.session.store.get(row.id).await.unwrap();
@@ -300,6 +349,106 @@ async fn the_answers_that_others_get_too_stand_out() {
 }
 
 #[tokio::test]
+async fn each_operation_of_graphql_is_asked_as_the_others() {
+    use Verdict::*;
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let query = |name: &str, id: u32| {
+        let text = format!("query {name}($id: ID!) {{ order(id: $id) {{ id }} }}");
+        json!({ "query": text, "variables": { "id": id } })
+    };
+    let mut ids = Vec::new();
+    for (name, id) in [
+        ("GetOrder", 1000),
+        ("GetOrder", 1001),
+        ("GetInvoice", 7),
+        ("Broken", 1),
+    ] {
+        ids.push(app.ask_graphql(query(name, id), &[("cookie", ADA)]).await);
+    }
+    let hash = json!({ "extensions": { "persistedQuery": { "sha256Hash": "9f86d0818" } } });
+    for asks in [
+        json!({ "query": "mutation PayOrder { pay }" }),
+        json!([query("GetOrder", 1001), { "query": "mutation PayOrder { pay }" }]),
+        hash,
+    ] {
+        ids.push(app.ask_graphql(asks, &[("cookie", ADA)]).await);
+    }
+    let body = json!({ "requests": ids, "as": ["bob"], "signed_out": true });
+    let check = app.check(body).await;
+    let rows = check.rows.iter().map(|row| {
+        let bob = row.accounts.get("bob");
+        let why = bob
+            .and_then(|it| it.why.as_deref())
+            .or(row.not_judged.as_deref());
+        (
+            row.operation.as_deref().unwrap(),
+            bob.and_then(|it| it.verdict),
+            why,
+            row.stands_out,
+        )
+    });
+    let rows: Vec<_> = rows.collect();
+    let expected = [
+        ("query GetInvoice", Some(Same), None, true),
+        (
+            "query GetOrder",
+            Some(Refused),
+            Some("This is not your order"),
+            false,
+        ),
+        // Two equal errors are not the same data.
+        ("query Broken", None, Some("The owner gets an error"), false),
+    ];
+    assert_eq!(rows, expected);
+    let nobody = check.rows[1].signed_out.as_ref().unwrap();
+    assert_eq!(
+        (nobody.verdict, nobody.why.as_deref()),
+        (Some(Refused), Some("Sign in first"))
+    );
+    let left_out = [
+        (LeftOut::Duplicate, 1),
+        (LeftOut::Mutation, 2),
+        (LeftOut::NoText, 1),
+    ];
+    assert_eq!(check.summary.left_out, BTreeMap::from(left_out));
+    // The owner twice and each of the others once, and nothing but queries.
+    let sent = app.sent().await;
+    assert_eq!(sent.len(), 9);
+    assert!(sent
+        .iter()
+        .all(|(it, _)| it.graphql.as_ref().unwrap().does == crate::graphql::Kind::Query));
+
+    // An older version reads this file too, and knows no such reason.
+    let kept = json!(app.session.access.snapshot());
+    assert_eq!(
+        kept[0]["left_out"],
+        json!({ "duplicate": 1, "mutation": 2, "method": 1 })
+    );
+}
+
+#[tokio::test]
+async fn an_account_is_asked_with_its_own_token_or_nothing_is_said_of_its_refusal() {
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let asks = json!({ "query": "query GetInvoice { invoice { id } }" });
+    let owners = [("cookie", ADA), ("x-csrf-token", ADAS_TOKEN)];
+    let id = app.ask_graphql(asks, &owners).await;
+    let body = json!({ "requests": [id], "as": ["bob"] });
+    let check = app.check(body.clone()).await;
+    let bob = &check.rows[0].accounts["bob"];
+    let why = (bob.verdict, bob.status, bob.why.as_deref());
+    assert_eq!(why, (Some(Verdict::Unclear), Some(403), Some(OWNERS_TOKEN)));
+
+    app.walk("/me", &[("cookie", BOB), ("x-csrf-token", BOBS_TOKEN)])
+        .await;
+    let check = app.check(body).await;
+    assert_eq!(check.rows[0].accounts["bob"].verdict, Some(Verdict::Same));
+}
+
+#[tokio::test]
 async fn the_request_of_one_account_does_not_stand_for_that_of_another() {
     let app = App::new().await;
     app.save("bob", BOB).await;
@@ -384,6 +533,30 @@ async fn nothing_goes_out_before_it_is_asked_for() {
     assert!(app.sent().await.is_empty() && app.session.access.list().is_empty());
 }
 
+// A check of a host leaves out what Sniper guessed. Whoever points at one of
+// them asks for it.
+#[tokio::test]
+async fn a_guess_that_is_chosen_by_itself_goes_out() {
+    let app = App::new().await;
+    let seen = app.walk("/orders/1001", &[("cookie", ADA)]).await;
+    let mut guess = app.session.store.get(seen).await.unwrap();
+    (guess.id, guess.path, guess.status) = (Uuid::new_v4(), "/admin/users".into(), Some(403));
+    guess.notes = vec![crate::model::ACCESS_NOTE.to_string()];
+    let id = guess.id;
+    app.session.store.insert(guess).await;
+    let guessed = BTreeMap::from([(LeftOut::Guess, 1)]);
+    for (requests, path, left_out) in [
+        (vec![seen, id], "/orders/1001", guessed),
+        (vec![id], "/admin/users", BTreeMap::new()),
+    ] {
+        let asked = json!({ "requests": requests, "signed_out": true });
+        let check = app.check(asked).await;
+        assert_eq!(check.summary.left_out, left_out);
+        let paths: Vec<_> = check.rows.iter().map(|row| &*row.path).collect();
+        assert_eq!(paths, [path]);
+    }
+}
+
 #[tokio::test]
 async fn nothing_goes_out_where_nobody_else_is_asked() {
     let app = App::new().await;
@@ -443,11 +616,11 @@ async fn an_owner_who_gets_nothing_is_no_measure() {
     assert_eq!(why(2), "The owner gets 404");
     assert!(why(1).to_lowercase().contains("timed out"), "{}", why(1));
     // Nobody else is asked then.
-    assert_eq!(check.summary.sent, 3);
+    assert_eq!((check.summary.sent, check.summary.failed), (2, 1));
     let log = app.session.event_log.list(Some(1)).await;
     assert_eq!(
         log[0].message,
-        "3 requests sent, 0 of 3 endpoints stand out, 3 not judged"
+        "2 of 3 requests sent, 1 failed, 0 of 3 endpoints stand out, 3 not judged"
     );
     assert_eq!(check.summary.stand_out, 0);
     assert!(check
@@ -525,7 +698,10 @@ async fn a_rule_that_changes_the_sign_in_says_nothing_of_the_account() {
 async fn a_rule_that_changes_the_host_sends_no_sign_in_there() {
     let app = App::new().await;
     app.save("bob", BOB).await;
-    let id = app.walk("/invoices/7", &[("cookie", ADA)]).await;
+    let shop = app.shop.to_string();
+    let id = app
+        .walk("/invoices/7", &[("host", &shop), ("cookie", ADA)])
+        .await;
     let rule = json!({
         "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
         "target": "header_value", "search": "127.0.0.1", "replace": "localhost", "regex": false,
@@ -536,7 +712,7 @@ async fn a_rule_that_changes_the_host_sends_no_sign_in_there() {
     let check = app.check(json!({ "requests": [id], "as": ["bob"], "signed_out": true }));
     let check = check.await;
     let why = check.rows[0].not_judged.as_deref().unwrap_or_default();
-    assert!(why.contains("somewhere else"), "{why:?}");
+    assert!(why.contains("would change the host"), "{why:?}");
     assert_eq!(check.summary.sent, 0);
     assert!(app.sent().await.is_empty());
 }
@@ -664,4 +840,17 @@ async fn scope_holds_for_what_is_sent() {
         .await
         .unwrap_err();
     assert_eq!(why, "There is nothing to check: left out 1 outside Scope.");
+}
+
+#[test]
+fn a_refusal_in_a_sentence_ends_once() {
+    let refusal = "a.example.com is out of scope. Sniper blocked the request.";
+    assert_eq!(
+        with_why("Not sent", refusal),
+        format!("Not sent: {refusal}")
+    );
+    assert_eq!(
+        with_why("Stopped", "it timed out"),
+        "Stopped: it timed out."
+    );
 }

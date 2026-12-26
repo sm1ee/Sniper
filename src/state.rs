@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -16,11 +16,11 @@ use anyhow::Result;
 use reqwest::StatusCode;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
-    agent::hidden::{encoded, Text, Unseen},
+    agent::hidden::{encoded, Text, Unseen, SHORTEST},
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
     event_log::{EventAbout, EventLevel},
@@ -142,6 +142,23 @@ enum SessionActivationOutcome {
     },
 }
 
+/// See `AppState::workspace_update_guard`. The session is taken off the list
+/// before the lock goes, so whoever is on it has the lock.
+pub(crate) struct WorkspaceUpdateGuard {
+    updates: Arc<std::sync::Mutex<HashSet<uuid::Uuid>>>,
+    id: uuid::Uuid,
+    _lock: OwnedMutexGuard<()>,
+}
+
+impl Drop for WorkspaceUpdateGuard {
+    fn drop(&mut self) {
+        self.updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
@@ -184,6 +201,8 @@ pub struct AppState {
     pub startup_settings_lock: Arc<AsyncMutex<()>>,
     /// Serializes session operations so inactive writes and deletion cannot race each other.
     session_operation_locks: Arc<AsyncMutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
+    /// The sessions whose operation lock a save of the workspace has.
+    workspace_updates: Arc<std::sync::Mutex<HashSet<uuid::Uuid>>>,
     /// One load of a session's files at a time, held by the load and not by
     /// its caller; see `load_session_files`.
     session_load_locks: Arc<std::sync::Mutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
@@ -371,6 +390,7 @@ impl AppState {
             proxy_rebind_lock: Arc::new(AsyncMutex::new(())),
             startup_settings_lock: Arc::new(AsyncMutex::new(())),
             session_operation_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            workspace_updates: Arc::default(),
             session_load_locks: Arc::default(),
             session_activation_lock: Arc::new(AsyncMutex::new(())),
             session_contexts: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -782,6 +802,16 @@ impl AppState {
         let either = |value: &str| wanted(value) || wanted(&encoded(value));
         let mut values = session.store.sign_in_values(either).await;
         values.extend(self.sign_ins.values(either));
+        // One that is held has no record yet.
+        for held in session.intercepts.list().await {
+            if let Some(held) = session.intercepts.get(held.id).await {
+                let request = &held.request;
+                let unnamed = crate::service_map_auth::unnamed(&request.path, &request.headers);
+                values.extend(unnamed.into_iter().filter(|value| either(value)));
+            }
+        }
+        // The encoded form of a short one can be guessed as well as itself.
+        values.retain(|value| value.len() >= SHORTEST);
         let written: Vec<_> = values.iter().map(|value| encoded(value)).collect();
         values.extend(written);
         Unseen(values)
@@ -790,11 +820,7 @@ impl AppState {
     /// Those that a text has.
     pub async fn unseen_in(&self, session: &SessionContext, text: &str) -> Unseen {
         let text = Text::new(text);
-        let is_there = |value: &str| {
-            let text = text.as_ref();
-            text.is_ok_and(|text| !text.find(value).is_empty())
-        };
-        self.unseen(session, is_there).await
+        self.unseen(session, |value| text.may_have(value)).await
     }
 
     pub async fn session(&self) -> Arc<SessionContext> {
@@ -907,8 +933,28 @@ impl AppState {
             .clone()
     }
 
-    pub async fn workspace_update_lock(&self, id: uuid::Uuid) -> Arc<AsyncMutex<()>> {
-        self.session_operation_lock(id).await
+    /// The session's operation lock for a save of its workspace, which can take
+    /// as long as the disk is busy.
+    pub(crate) async fn workspace_update_guard(&self, id: uuid::Uuid) -> WorkspaceUpdateGuard {
+        let lock = self.session_operation_lock(id).await.lock_owned().await;
+        self.workspace_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id);
+        WorkspaceUpdateGuard {
+            updates: self.workspace_updates.clone(),
+            id,
+            _lock: lock,
+        }
+    }
+
+    /// Whether a save of the session's workspace has its operation lock. Then
+    /// no delete and no switch has it, and the next one looks for work first.
+    pub(crate) fn workspace_is_updated(&self, id: uuid::Uuid) -> bool {
+        self.workspace_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&id)
     }
 
     #[cfg(test)]
@@ -1930,6 +1976,16 @@ impl AppState {
                     "this session records from its own port {port}; close that port before the proxy records into it"
                 )));
             }
+            // Whatever asks for the active session waits while it is locked, each
+            // request to the main port too, and a large session takes seconds to
+            // save. So it is saved first, and under the lock only what came since.
+            // Ahead of the operation locks, which a read of the next session takes,
+            // and of the wait for proxy work: a request that came during the save
+            // would refuse the switch.
+            let current = self.session().await;
+            if current.id() != id {
+                self.persist_session_context(&current).await?;
+            }
             let operation_lock = self.session_operation_lock(id).await;
             let operation_guard = operation_lock.lock_owned().await;
             if !self.sessions.contains_session(id) {
@@ -1948,6 +2004,11 @@ impl AppState {
             } else {
                 None
             };
+            // Its files are read ahead of the lock as well. Not for a session with
+            // work and no context: that one is refused below.
+            if !crate::proxy::session_has_active_proxy_work(id) {
+                self.session_context_for_id_operation_locked(id).await?;
+            }
             // Give in-flight proxy work a moment to finish rather than refusing on the
             // spot — an ordinary request is done in milliseconds. This runs before the
             // active-session write lock is taken, so the rest of the app keeps serving
@@ -2056,7 +2117,9 @@ impl AppState {
                         "cannot switch sessions while proxy activity is still running ({busy})"
                     );
                 }
-                self.persist_session_context(&current).await?;
+                if current.persist_since_full_save().await.is_err() {
+                    self.persist_session_context(&current).await?;
+                }
                 {
                     let mut contexts = self.session_contexts.lock().await;
                     current.was_read.store(true, Ordering::Relaxed);
@@ -7063,6 +7126,117 @@ mod tests {
         }
     }
 
+    // A request to the main port waits for whoever holds the active session, and
+    // a move held it for as long as a large session takes to save.
+    #[tokio::test]
+    async fn a_move_saves_the_old_session_before_it_locks_the_active_one() {
+        for journal_is_full in [false, true] {
+            let (data_dir, state) = activation_commit_test_state();
+            let original = state.session().await;
+            let target = state
+                .sessions
+                .create_session(Some("Synthetic target".to_owned()))
+                .unwrap();
+            let row = |path: &str| {
+                let body = path.repeat(20);
+                let request =
+                    MessageRecord::from_headers_and_body(&Default::default(), body.as_bytes(), 200);
+                TransactionRecord::http(
+                    chrono::Utc::now(),
+                    "POST".into(),
+                    "http".into(),
+                    "example.com".into(),
+                    path.into(),
+                    Some(200),
+                    1,
+                    request,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            };
+            let (before, meanwhile) = (row("/before"), row("/meanwhile"));
+            original.store.insert(before.clone()).await;
+            let (entered, resume) =
+                original.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
+            let switch = tokio::spawn({
+                let state = state.clone();
+                async move { state.activate_session(target.id).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                state.active_session.try_read().is_ok(),
+                "the active session is locked while its file is written"
+            );
+
+            let journal = original.storage_dir().join("transactions.journal");
+            let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+            if journal_is_full {
+                full_disks().push(journal.clone());
+            }
+            original.store.insert(meanwhile.clone()).await;
+            full_disks().retain(|full| *full != journal);
+            original
+                .store
+                .update_annotations(before.id, None, Some(Some("a note".into())))
+                .await
+                .unwrap();
+            original
+                .event_log
+                .push(crate::event_log::EventLevel::Info, "synthetic", "Late", "")
+                .await;
+            resume.send(()).unwrap();
+            switch.await.unwrap().unwrap();
+            assert_eq!(state.session().await.id(), target.id);
+
+            // Another full save only for what the journal did not take.
+            assert_eq!(original.journal_replay_bytes() == 0, journal_is_full);
+            // As it is here, and as a start after a crash finds it.
+            let restarted = state.sessions.load_context_read_only(original.id());
+            for session in [original, restarted.unwrap()] {
+                assert_eq!(session.event_log.list(None).await[0].title, "Late");
+                assert_eq!(session.store.len().await, 2);
+                for sent in [&before, &meanwhile] {
+                    let kept = session.store.get(sent.id).await.unwrap();
+                    assert_eq!(kept.request.body_preview, sent.request.body_preview);
+                    let note = (sent.id == before.id).then_some("a note");
+                    assert_eq!(kept.user_note.as_deref(), note);
+                }
+            }
+            drop(state);
+            std::fs::remove_dir_all(data_dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_reads_the_next_session_before_it_locks_the_active_one() {
+        let (data_dir, state) = activation_commit_test_state();
+        let target = state
+            .sessions
+            .create_session(Some("Synthetic target".to_owned()))
+            .unwrap();
+        let (entered, resume) = state.sessions.pause_next_context_load();
+        let switch = tokio::spawn({
+            let state = state.clone();
+            async move { state.activate_session(target.id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let is_free = state.active_session.try_read().is_ok();
+        resume.send(()).unwrap();
+        switch.await.unwrap().unwrap();
+        assert!(is_free, "the active session is locked while files are read");
+        assert_eq!(state.session().await.id(), target.id);
+        drop(state);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
     #[tokio::test]
     async fn activation_commit_old_snapshot_error_never_switches_target() {
         for after in [false, true] {
@@ -7169,6 +7343,8 @@ mod tests {
             assert_eq!(state.sessions.active_session_id(), original.id());
             assert!(Arc::ptr_eq(&original, &state.session().await));
             drop(activation_guard);
+            // The save of the old session goes on without its caller.
+            drop(original.owned_persist_guard().await);
             drop(original);
             drop(state);
             std::fs::remove_dir_all(data_dir).unwrap();

@@ -63,7 +63,7 @@ function element() {
 }
 function fixture() {
   let session = SESSION, stream = true;
-  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(key => [key, element()]));
+  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(key => [key, element()]));
   const requests = [], doc = { activeElement: null, body: {}, querySelector: () => null };
   const controller = map.createController({ elements: els, document: doc, getSessionId: () => session, getEventStreamReady: () => stream, formatTime: value => `time of ${value}`,
     request(url, options) { const wait = pending(); requests.push({ url, options, ...wait }); return wait.promise; } });

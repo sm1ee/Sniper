@@ -58,3 +58,23 @@ test("a target chosen after the URL stays while the rest is edited", () => {
   f.type(whole.replace("/a", "/b"));
   assert.equal(f.goesTo(), "http://127.0.0.1:9");
 });
+
+// A new tab has no captured request behind it, and Host was asked for although
+// the server stood beside the text.
+test("a request to a server that is given needs no Host, and may have any", () => {
+  const f = setup();
+  vm.runInContext(source("replayTabSend"), f.context);
+  f.context.replayTargetOverridePayload = (_tab, _request, target) => target;
+  f.context.replayEffectiveHttpVersion = () => "HTTP/1.1";
+  const sent = (line, server) => {
+    Object.assign(f.a, { baseRequest: null, requestText: `GET /a HTTP/1.1\n${line}\n`, targetHost: "", targetPort: "", ...server });
+    return f.context.replayTabSend(f.a);
+  };
+  const given = { targetHost: "127.0.0.1", targetPort: "9" };
+  for (const [line, value] of [["", undefined], ["Host:\n", ""], ["Host: evil.example/@127.0.0.1\n", "evil.example/@127.0.0.1"], ["Host: a.example\n", "a.example"]]) {
+    const { request, target } = sent(line, given);
+    assert.equal(request.headers.find(({ name }) => name === "Host")?.value, value);
+    assert.deepEqual([request.host, target.host, target.port], [value === "a.example" ? value : "127.0.0.1:9", "127.0.0.1", "9"], line);
+  }
+  assert.throws(() => sent("", {}), /missing a Host header/);
+});

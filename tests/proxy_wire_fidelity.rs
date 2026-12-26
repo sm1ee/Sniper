@@ -537,15 +537,149 @@ async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
     assert_eq!(
         names.collect::<Vec<_>>(),
         [
-            "user-agent",
-            "host",
-            "x-twice",
-            "x-twice",
-            "connection",
+            "User-Agent",
+            "hOst",
+            "X-Twice",
+            "X-TWICE",
+            "Connection",
             "x-low",
-            "accept"
+            "ACCEPT"
         ]
     );
+}
+
+/// The one rule of the session, for the header names of its requests.
+async fn name_rule(state: &AppState, search: &str, replace: &str) {
+    let rule = serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "enabled": true, "description": "One",
+        "scope": "request", "target": "header_name", "search": search,
+        "replace": replace, "regex": false, "case_sensitive": true,
+    });
+    let rules = vec![serde_json::from_value(rule).unwrap()];
+    state.session().await.match_replace.replace_all(rules).await;
+}
+
+// To the rules every name of a proxied request was in lower case: one that knows
+// the case did nothing to `X-Tok`, and what a rule wrote went out as `x-new`.
+#[tokio::test]
+async fn a_rule_sees_and_writes_header_names_as_the_client_wrote_them() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-rule-names").await;
+    let target = origin.addr;
+    let head = |line: &str, rest: &str| {
+        format!("{line} HTTP/1.1\r\nhOst: {target}\r\nX-Tok: a\r\nx-low: 1\r\n{rest}\r\n")
+    };
+    for (path, (search, replace), wanted) in [
+        ("/named", ("X-Tok", "X-Other"), ("X-Tok", "X-Other")),
+        ("/unlike", ("x-tok", "X-Other"), ("", "")),
+        (
+            "/added",
+            ("", "X-New: 1"),
+            ("x-low: 1", "x-low: 1\r\nX-New: 1"),
+        ),
+    ] {
+        name_rule(&state, search, replace).await;
+        let line = format!("GET http://{target}{path}");
+        through_proxy(proxy, head(&line, "Connection: close\r\n")).await;
+        let (from, to) = wanted;
+        let wanted = head(&format!("GET {path}"), "");
+        let wanted = match from {
+            "" => wanted,
+            from => wanted.replace(from, to),
+        };
+        assert_eq!(origin.request(path).await, wanted);
+        let row = record_for(&state, path).await;
+        let names = row.request.headers.iter().map(|it| format!("{}:", it.name));
+        let names = names.collect::<Vec<_>>().join(" ");
+        for line in to.lines().filter(|line| line.contains("X-")) {
+            assert!(
+                names.contains(line.split(':').next().unwrap()),
+                "{path}: {names}"
+            );
+        }
+    }
+}
+
+// The row had both lines of a `Host` that a rule added, and a `Connection` with
+// what it names. The server got the first `Host` and neither of the others.
+#[tokio::test]
+async fn what_a_rule_writes_of_host_and_connection_goes_out() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-rule-host").await;
+    let target = origin.addr;
+    for (path, added, kept) in [
+        ("/host", "Host: second.example.com", "Connection: close\r\n"),
+        (
+            "/hop",
+            "Connection: X-Foo",
+            "Connection: close\r\nX-Foo: 1\r\n",
+        ),
+    ] {
+        name_rule(&state, "", added).await;
+        let page = format!("GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\n{kept}\r\n");
+        through_proxy(proxy, page).await;
+        let wanted = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\n{kept}{added}\r\n\r\n");
+        assert_eq!(origin.request(path).await, wanted);
+        let row = record_for(&state, path).await;
+        let listed = row.request.headers.iter();
+        let listed: String = listed
+            .map(|it| format!("{}: {}\r\n", it.name, it.value))
+            .collect();
+        assert!(wanted.contains(&format!("\r\n{listed}\r\n")), "{listed}");
+    }
+}
+
+// What the client itself names in `Connection` is for the proxy and stays here,
+// and the row had it with no word of that.
+#[tokio::test]
+async fn the_row_says_which_headers_connection_kept_from_the_server() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-hop").await;
+    let target = origin.addr;
+    for (path, connection, said) in [
+        ("/named", "close, X-Foo, X-Absent", true),
+        ("/plain", "close, TE, Keep-Alive", false),
+    ] {
+        let page = format!("GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\nConnection: {connection}\r\nKeep-Alive: 5\r\nX-Foo: 1\r\n\r\n");
+        through_proxy(proxy, page).await;
+        let kept = if said { "" } else { "X-Foo: 1\r\n" };
+        let wanted = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\n{kept}\r\n");
+        assert_eq!(origin.request(path).await, wanted);
+        let mut notes = record_for(&state, path).await.notes;
+        notes.retain(|note| note.starts_with("Not sent"));
+        let wanted =
+            "Not sent: X-Foo. The Connection header names it, so it was for the proxy alone.";
+        assert_eq!(notes, vec![wanted; said.into()]);
+    }
+}
+
+// The handshake is written from the row, which has text alone: a byte that is not
+// UTF-8 went out as U+FFFD, where a page has it as the client wrote it.
+#[tokio::test]
+async fn an_upgrade_keeps_the_bytes_that_are_not_utf_8() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-upgrade-bytes").await;
+    let target = origin.addr;
+    let own = b"X-L: caf\xe9\r\nx-l: caf\xe8\r\nCookie: a=\xe9\r\nX-Word: caf\xc3\xa9\r\n";
+    for (path, added) in [("/own", ""), ("/rule", "X-New: 1\r\n")] {
+        if !added.is_empty() {
+            name_rule(&state, "", added.trim_end()).await;
+        }
+        let line = format!("GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\n");
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        let sent = [line.as_bytes(), own, upgrade.as_bytes(), b"\r\n"].concat();
+        stream.write_all(&sent).await.unwrap();
+        origin.request(path).await;
+        let came = origin.seen.lock().unwrap().pop().unwrap();
+        let line = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\n");
+        let wanted = [line.as_bytes(), own, upgrade.as_bytes(), added.as_bytes()];
+        let wanted = [&wanted.concat()[..], b"\r\n"].concat();
+        assert_eq!(
+            came.escape_ascii().to_string(),
+            wanted.escape_ascii().to_string()
+        );
+    }
 }
 
 // What came after a chunked body was dropped: the client did not get it, and
@@ -1190,6 +1324,7 @@ async fn a_request_of_a_stopped_attack_keeps_its_row() {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         },
     )
     .await

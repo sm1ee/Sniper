@@ -51,6 +51,23 @@ pub struct HeaderRecord {
     pub value: String,
 }
 
+/// The places that the `unspaced` headers of `was` have in `now`, after a rule
+/// or Sniper took one out. Of several with one name none is told from the others
+/// once their number changed: those are left out.
+pub fn places_in(now: &[HeaderRecord], was: &[HeaderRecord], unspaced: &[usize]) -> Vec<usize> {
+    let of = |headers: &[HeaderRecord], name: &str| -> Vec<usize> {
+        let is_it = |place: &usize| headers[*place].name == name;
+        (0..headers.len()).filter(is_it).collect()
+    };
+    let place = |place: &usize| {
+        let name = &was.get(*place)?.name;
+        let (now, was) = (of(now, name), of(was, name));
+        let nth = was.iter().position(|at| at == place)?;
+        (now.len() == was.len()).then(|| now[nth])
+    };
+    unspaced.iter().filter_map(place).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditableRequest {
     pub scheme: String,
@@ -123,6 +140,19 @@ pub struct RequestTargetOverride {
 }
 
 impl EditableRequest {
+    /// Which headers have no space after the colon in the text that this was read
+    /// from, by their place. No `HeaderRecord` says it, and it goes out as typed.
+    pub fn unspaced_in(&self, text: &str) -> Vec<usize> {
+        let lines = text.trim_start_matches(['\r', '\n']).lines().skip(1);
+        let headers = lines.take_while(|line| !line.is_empty()).zip(&self.headers);
+        let unspaced = headers.enumerate().filter(|(_, (line, header))| {
+            let value = line.strip_prefix(&*header.name);
+            let value = value.and_then(|rest| rest.strip_prefix(':'));
+            value.is_some_and(|value| !value.starts_with(' '))
+        });
+        unspaced.map(|(place, _)| place).collect()
+    }
+
     pub fn from_headers_and_body(
         scheme: impl Into<String>,
         host: impl Into<String>,
@@ -251,9 +281,23 @@ impl EditableRequest {
         }) && !self.body_begins_as_json()
     }
 
+    pub(crate) fn has_json_body(&self) -> bool {
+        let json_type = || {
+            self.content_type()
+                .is_some_and(|it| it.to_ascii_lowercase().contains("json"))
+        };
+        self.body_begins_as_json() || json_type()
+    }
+
     /// `{{name}}` is a variable of a Sequence.
-    pub(crate) fn body_begins_as_json(&self) -> bool {
-        let body = self.body_bytes();
+    fn body_begins_as_json(&self) -> bool {
+        let body = match self.body_encoding {
+            BodyEncoding::Utf8 => self.body_bytes(),
+            // With positions of the Fuzzer it is Base64 piece by piece.
+            BodyEncoding::Base64 => {
+                crate::fuzzer::base64_body_originals(&self.body).unwrap_or_default()
+            }
+        };
         let body = body.trim_ascii_start();
         body.starts_with(b"[") || body.starts_with(b"{") && !body.starts_with(b"{{")
     }
@@ -620,6 +664,14 @@ pub struct TransactionRecord {
     /// Why Sniper could not read this CONNECT tunnel's TLS, where it was to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<crate::unread::UnreadTls>,
+    /// The GraphQL operations that it asks for. The store fills it in, and the
+    /// rows of older versions have none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::graphql::if_known"
+    )]
+    pub graphql: Option<crate::graphql::Operations>,
 }
 
 /// The note a row sent from Replay carries.
@@ -636,8 +688,19 @@ pub const LEGACY_TEMPLATE_SCAN_NOTE: &str = "Sent by Template Scan.";
 /// The note a row a Fuzzer attack sent carries.
 pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 
+/// The note a row that a step of a sequence sent carries. Older ones have
+/// that of Replay.
+pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
+
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
+
+/// The note a row carries of a script that Sniper got because another one names
+/// it.
+pub const SCRIPT_NOTE: &str = "Sent by Get scripts.";
+
+/// The note a row carries that came in from a file. Sniper did not send it.
+pub const IMPORTED_NOTE: &str = "Imported";
 
 /// The note a row the agent beside the session sent carries. The event log
 /// says which agent.
@@ -706,7 +769,9 @@ impl TransactionRecord {
                 TEMPLATE_SCAN_NOTE,
                 LEGACY_TEMPLATE_SCAN_NOTE,
                 FUZZER_NOTE,
+                SEQUENCE_NOTE,
                 ACCESS_NOTE,
+                SCRIPT_NOTE,
                 AGENT_NOTE,
             ]
             .contains(&note.as_str())
@@ -764,6 +829,7 @@ impl TransactionRecord {
             observed_socket_peer: None,
             client_address: None,
             unread: None,
+            graphql: None,
         }
     }
 
@@ -840,6 +906,7 @@ impl TransactionRecord {
             observed_socket_peer: None,
             client_address: None,
             unread: None,
+            graphql: None,
         }
     }
 
@@ -874,6 +941,7 @@ impl TransactionRecord {
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
             browser_request: self.is_a_browser_request(),
+            operation: self.graphql.as_ref().and_then(|it| it.title()),
             header_search_text: self.header_search_text(),
         }
     }
@@ -896,13 +964,28 @@ impl TransactionRecord {
     }
 
     pub fn editable_request(&self) -> EditableRequest {
+        // The line of a CONNECT names its host, and the row has no path.
+        let path = match self.kind {
+            TrafficKind::Tunnel => &self.host,
+            TrafficKind::Http => &self.path,
+        };
         EditableRequest::from_message_record(
             self.scheme.clone(),
             self.host.clone(),
             self.method.clone(),
-            self.path.clone(),
+            path.clone(),
             &self.request,
         )
+    }
+
+    /// The row with the answer to its CONNECT, which was a status and nothing
+    /// else where none is kept.
+    pub(crate) fn with_answered_connect(mut self) -> Self {
+        if matches!(self.kind, TrafficKind::Tunnel) && self.status.is_some() {
+            let nothing = || MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+            self.response.get_or_insert_with(nothing);
+        }
+        self
     }
 
     pub fn is_websocket(&self) -> bool {
@@ -963,6 +1046,9 @@ pub struct TransactionSummary {
     /// See `TransactionRecord::is_the_browsers_own`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub browser_request: bool,
+    /// `query GetOrder +3`: what a GraphQL request asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// Complete current request/response header lines for history filtering.
     /// This is derived from the record, never persisted as a second header copy.
     /// A preview cap would silently hide matches in long or later headers.
@@ -1390,6 +1476,34 @@ fn utf8_preview_len(sample: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_typed_without_a_space_is_counted() {
+        let text = "\r\nGET / HTTP/1.1\r\nHost:a.example.com\r\nX-A: 1\r\nX-B:  2\r\nX-C:\t3\r\nX-D:\r\n\r\nX-E:4";
+        let named = |names: &[&str]| -> Vec<HeaderRecord> {
+            let header = |name: &&str| serde_json::json!({ "name": name });
+            let headers = names.iter().map(header).collect::<Vec<_>>();
+            serde_json::from_value(headers.into()).unwrap()
+        };
+        let typed = ["Host", "X-A", "X-B", "X-C", "X-D", "X-E"];
+        let mut request: EditableRequest = serde_json::from_value(serde_json::json!({
+            "scheme": "http", "host": "", "method": "GET", "path": "/",
+        }))
+        .unwrap();
+        request.headers = named(&typed);
+        assert_eq!(request.unspaced_in(text), [0, 3, 4]);
+        // A text that is not of these headers says nothing of them.
+        request.headers = named(&["Host", "X-A", "X-B", "X-New", "X-C"]);
+        assert_eq!(request.unspaced_in(text), [0]);
+
+        let was = named(&typed);
+        let now = named(&["X-B", "Host", "X-D", "X-A"]);
+        assert_eq!(places_in(&now, &was, &[0, 3, 4, 9]), [1, 2]);
+        // Which of two was taken out is not known.
+        let (two, one) = (named(&["X-A", "X-A", "X-B"]), named(&["X-A", "X-B"]));
+        assert_eq!(places_in(&one, &two, &[0, 2]), [1]);
+        assert_eq!(places_in(&two, &two, &[1]), [1]);
+    }
 
     #[test]
     fn a_request_is_the_browsers_own_by_three_headers_together() {

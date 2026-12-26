@@ -33,7 +33,6 @@ test("Findings toolbar and both groups wrap without automatic content-width floo
   for (const rule of [filters, actions]) assert.equal(rule["max-width"], "100%");
   assert.equal(filters.flex, "1 1 auto");
   assert.equal(actions.flex, "0 1 auto");
-  assert.equal(actions["margin-left"], "auto");
   assert.equal(toolbar["flex-shrink"], "0", "wrapped rows keep their control height");
 });
 
@@ -118,7 +117,7 @@ test("the wrapping toolbar retains one ordered copy of every existing control", 
   const markup = html.slice(start, end);
   assert.deepEqual([...markup.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]), ids);
   for (const id of ids) assert.equal(html.split(`id="${id}"`).length - 1, 1, id);
-  // The same outlined pill buttons as HTTP's In scope and Capturing.
+  // The same outlined pill buttons as HTTP's In scope.
   for (const id of ["findingsInScopeOnly", "scannerQuickToggle"]) {
     assert.match(markup, new RegExp(`<button class="scope-pill[^"]*" id="${id}" type="button" aria-pressed="(true|false)"`));
   }
@@ -209,4 +208,25 @@ test("existing filter controls keep their selection and debounce through repeate
     assert.deepEqual(renders.at(-1), ["low", "match"]);
   }
   assert.equal(c.findingsData, saved);
+});
+
+test("a finding that hosts of a site share is found by each of them", () => {
+  const els = { findingsFilterSearch: { value: "" }, findingsFilterSeverity: { value: "" },
+    findingsFilterCategory: { value: "" }, findingsInScopeOnly: { classList: { contains: () => inScope } } };
+  let inScope = true;
+  const c = loadFunctions(["getFilteredFindings"], {
+    els, findingsSortKey: "title", findingsSortDir: "asc",
+    findingsData: [
+      { id: "shared", severity: "high", category: "jwt", title: "A", host: "cdn.example.net", path: "/",
+        also_at: ["api.example.com/v1/docs"] },
+      { id: "outside", severity: "high", category: "jwt", title: "B", host: "cdn.example.net", path: "/" },
+    ],
+    SEVERITY_ORDER: { high: 1 }, BUILTIN_RULE_LABELS: {}, ensureFindingsCategoryOption() {},
+    isInScopeHost: host => host === "api.example.com",
+  });
+  const ids = () => Array.from(c.getFilteredFindings(), row => row.id);
+  assert.deepEqual(ids(), ["shared"]);
+  inScope = false;
+  els.findingsFilterSearch.value = "api.example.com";
+  assert.deepEqual(ids(), ["shared"]);
 });

@@ -22,7 +22,7 @@ function fixture(kind) {
     matchReplaceHost: input(''), matchReplacePath: input(''), matchReplaceAnnotationNote: input(''), matchReplaceAnnotationColor: input(''), matchReplaceRegex: { checked: false }, matchReplaceCaseSensitive: { checked: false } };
   const context = loadFunctions(['currentSessionId', 'expectedActiveSessionIdForWrite', 'sessionWritePath',
     'sessionQueryPath', 'saveTargetScope', 'postRuntimeSettings', 'saveMatchReplaceRules', 'formatScopePatternsText', 'jsonArray',
-    'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'readMatchReplaceRules', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'getSelectedMatchReplaceRule', 'flushTargetScopeDraft', 'flushMatchReplaceDraft',
+    'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'readMatchReplaceRules', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'getSelectedMatchReplaceRule',
     'loadTargetSiteMap', 'syncTargetScopeDraft', 'deleteSelectedMatchReplaceRule', 'canLeaveSessionAfterDraftPreflight',
     'preserveActiveHttpReplayDraftBeforeSessionChange', 'getRenderedHttpReplayDraftOwner', 'saveMatchReplaceSwitch',
     'matchReplaceRuleUnsaved'], {
@@ -46,10 +46,9 @@ function fixture(kind) {
   const draft = () => kind === 'scope' ? state.targetScopeDraft : state.matchReplaceRules[0].case_sensitive;
   const dirty = () => kind === 'scope' ? state.targetScopeDirty : state.matchReplaceDirty;
   const save = options => kind === 'scope' ? context.saveTargetScope({ skipReload: true, ...options }) : context.saveMatchReplaceRules(options);
-  const flush = () => kind === 'scope' ? context.flushTargetScopeDraft() : context.flushMatchReplaceDraft();
   const success = (index, body) => requests[index].resolve({ ok: true, json: async () => body ?? (kind === 'scope'
     ? { scope_patterns: ['example.com'], excluded_scope_patterns: [], http_capture_enabled: true } : [{ ...rule }]) });
-  return { context, state, els, requests, toasts, renders, rule, edit, draft, dirty, save, flush, success };
+  return { context, state, els, requests, toasts, renders, rule, edit, draft, dirty, save, success };
 }
 test('a refused scope save says why and keeps the text', async () => {
   const f = fixture('scope'), saving = f.save();
@@ -140,11 +139,6 @@ for (const kind of ['scope', 'rules']) {
     body.resolve(kind === 'scope' ? { scope_patterns: ['example.com'] } : [{ ...f.rule }]);
     assert.equal(await saving, false); assert.equal(f.draft(), newer); assert.equal(f.dirty(), true);
   });
-  test(`${kind}: flush wrapper propagates superseded false instead of permitting reset`, async () => {
-    const f = fixture(kind), flushing = f.flush(); f.edit(newer); f.success(0);
-    assert.equal(await flushing, false); assert.equal(f.draft(), newer); assert.equal(f.dirty(), true);
-    assert.match(f.toasts[0][0], earlierSaveMessage);
-  });
   test(`${kind}: rejected save preserves a newer draft and identical error`, async () => {
     const f = fixture(kind), error = new Error('Synthetic rejected save');
     const saving = f.save().then(() => null, caught => caught); f.edit(newer); f.requests[0].reject(error);
@@ -213,20 +207,16 @@ for (const kind of ['scope', 'rules']) {
     const f = fixture(kind), saving = f.save(); f.edit(kind === 'scope' ? 'example.com' : false);
     f.success(0); assert.notEqual(await saving, false); assert.equal(f.toasts.length, 0);
   });
-  test(`${kind}: current flush rejection keeps existing error feedback and refuses navigation`, async () => {
-    const f = fixture(kind), flushing = f.flush(); f.requests[0].reject(new Error('Synthetic original failure'));
-    assert.equal(await flushing, false); assert.equal(f.toasts[0][0], 'Synthetic original failure'); assert.equal(f.dirty(), true);
-  });
 }
-for (const changed of [false, true]) test(`rules: Delete ${changed ? 'preserves a later edit without false success' : 'retains its normal success feedback'}`, async () => {
+for (const changed of [false, true]) test(`rules: Delete ${changed ? 'keeps a later edit, not saved yet' : 'retains its normal success feedback'}`, async () => {
   const f = fixture('rules'); f.state.matchReplaceRules.unshift({ ...f.rule, id: 'synthetic-deleted' });
+  f.state.matchReplaceSavedRules = f.state.matchReplaceRules.map(rule => ({ ...rule }));
   f.state.selectedMatchReplaceRuleId = 'synthetic-deleted'; const deleting = f.context.deleteSelectedMatchReplaceRule();
   assert.equal(f.state.matchReplaceDraftVersion, 1);
   assert.equal(JSON.parse(f.requests[0].options.body).rules.every(rule => !rule.enabled && !rule.search && !rule.replace), true);
   if (changed) f.edit(true);
   f.success(0); await deleting; assert.equal(f.toasts.length, 1);
-  if (changed) { assert.match(f.toasts[0][0], earlierSaveMessage); assert.equal(f.draft(), true); assert.equal(f.dirty(), true); }
-  else assert.equal(f.toasts[0][0], 'Rule deleted');
+  assert.equal(f.toasts[0][0], 'Rule deleted'); assert.equal(f.draft(), changed); assert.equal(f.dirty(), changed);
 });
 // One click took the rule for good.
 test('rules: Undo puts a deleted rule back in its place and saves it', async () => {
@@ -252,29 +242,29 @@ test('rules: Undo leaves a rule that was not saved yet unsaved', async () => {
   const f = fixture('rules'), typed = { ...f.rule, id: 'synthetic-typed', search: 'half ty' };
   f.state.matchReplaceSavedRules = [{ ...f.rule }];
   f.state.matchReplaceRules.unshift(typed); f.state.selectedMatchReplaceRuleId = typed.id;
-  const deleting = f.context.deleteSelectedMatchReplaceRule(); f.success(0); await deleting;
+  await f.context.deleteSelectedMatchReplaceRule();
+  assert.equal(f.state.matchReplaceDirty, false);
   await f.toasts[0][2]();
-  assert.equal(f.requests.length, 1); assert.equal(f.state.matchReplaceDirty, true);
+  assert.equal(f.requests.length, 0, 'the server never had it'); assert.equal(f.state.matchReplaceDirty, true);
   assert.equal(f.state.matchReplaceRules[0].search, 'half ty');
 });
-for (const kind of ['scope', 'rules']) for (const changed of [false, true]) {
-  test(`${kind}: external reload ${changed ? 'stops on a retained newer edit' : 'keeps a rightful unchanged bypass save'}`, async () => {
-    const f = fixture(kind), later = [];
-    f.state[kind === 'scope' ? 'matchReplaceDirty' : 'targetScopeDirty'] = false;
-    vm.runInContext(appSource.match(/^async function handleExternalSessionChanged\([^]*?^\}/m)[0], f.context);
-    Object.assign(f.context, { flushSequenceDraftBeforeExternalSessionReload: async () => true,
-      flushAllPendingAnnotations: async () => later.push('annotations'), hasPendingWorkspaceStateSave: () => false,
-      cleanupWsReplayTabsBeforeStateReset: async () => later.push('cleanup'), reloadSessionWorkspace: async () => later.push('reload') });
-    f.context[kind === 'scope' ? 'flushMatchReplaceDraft' : 'flushTargetScopeDraft'] = async () => true;
-    const reloading = f.context.handleExternalSessionChanged('session-a'); await tick();
-    if (kind === 'scope') assert.equal(JSON.parse(f.requests[0].options.body).expected_active_session_id, null);
-    else assert.equal(new URL(f.requests[0].url, 'http://example.com').searchParams.has('expected_active_session_id'), false);
-    if (changed) f.edit(kind === 'scope' ? 'new.example.com' : true);
-    f.success(0); await reloading;
-    assert.deepEqual(later, changed ? [] : ['annotations', 'cleanup', 'reload']);
-    assert.equal(f.dirty(), changed); assert.equal(f.requests.length, 1);
-  });
-}
+// Undo put the edit back unsaved, and the rule that was saved was gone.
+test('rules: Undo of an edited rule brings back the saved one, with the edit unsaved', async () => {
+  const f = fixture('rules'), saved = { ...f.rule, id: 'synthetic-deleted', search: 'saved' };
+  const half = { ...f.rule, id: 'synthetic-half', search: 'or' };
+  const sent = () => JSON.parse(f.requests.at(-1).options.body).rules.map(rule => rule.search);
+  f.state.matchReplaceSavedRules = [{ ...f.rule }, saved];
+  f.state.matchReplaceRules = [half, { ...f.rule }, { ...saved, search: 'edited' }]; f.state.selectedMatchReplaceRuleId = saved.id;
+  const deleting = f.context.deleteSelectedMatchReplaceRule();
+  assert.deepEqual(sent(), [''], 'the other rule that is half typed stays here');
+  f.success(0); await deleting;
+  assert.deepEqual(Array.from(f.state.matchReplaceRules, rule => rule.search), ['or', '']); assert.equal(f.dirty(), true);
+  const undoing = f.toasts[0][2]();
+  assert.deepEqual(sent(), ['', 'saved']);
+  f.success(1, [{ ...f.rule }, saved]); await undoing;
+  assert.deepEqual(Array.from(f.state.matchReplaceRules, rule => rule.search), ['or', '', 'edited']);
+  assert.deepEqual(Array.from(f.state.matchReplaceSavedRules, rule => rule.search), ['', 'saved']); assert.equal(f.dirty(), true);
+});
 for (const changed of [false, true]) test(`scope: ordinary loader ${changed ? 'ignores a prior generation' : 'retains its existing manual read behavior'}`, async () => {
   const f = fixture('scope'); f.state.targetScopeDirty = false;
   const reading = f.context.loadTargetSiteMap(true); if (changed) f.context.workspaceStateGeneration++;

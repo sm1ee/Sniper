@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::{
     agent::Step,
     api,
-    event_log::{count_of, EventLevel},
+    event_log::{count_of, requests_sent, EventLevel},
     model::{EditableRequest, RequestTargetOverride},
     proxy::{self, SentFrom},
     session::SessionContext,
@@ -137,9 +137,9 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    /// The connection that is there already, for a request that HTTP/2 can say.
-    /// It leads to the target for the host it was made for alone, and a rule
-    /// may have given this request another: any other name is looked up.
+    /// The connection that is there already, for a request that HTTP/2 can say
+    /// and that names the same `host`: a rule may have given this one another,
+    /// and a client is made for the server and what is named to it.
     pub(crate) fn client(&self, host: &str) -> Option<Client> {
         let now = self.moment.now();
         let lane = now.lanes.get(self.lane)?;
@@ -368,6 +368,20 @@ pub struct AtOnceRequest {
     pub target: Option<RequestTargetOverride>,
     pub source_transaction_id: Option<Uuid>,
     pub http_version: Option<String>,
+    /// As in a send of Replay.
+    #[serde(default)]
+    pub unspaced: Vec<usize>,
+}
+
+impl AtOnceRequest {
+    /// Whether Replay can send it.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        api::normalize_replay_http_version(self.http_version.as_deref())?;
+        if let Some(target) = &self.target {
+            api::validate_request_target_override_for_request(&self.request, target)?;
+        }
+        api::validate_runnable_editable_request(&self.request)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,11 +408,7 @@ impl AtOncePayload {
             return Err(format!("Send 2 to {MOST} requests at once."));
         }
         for sent in &self.requests {
-            api::normalize_replay_http_version(sent.http_version.as_deref())?;
-            if let Some(target) = &sent.target {
-                api::validate_request_target_override_for_request(&sent.request, target)?;
-            }
-            api::validate_runnable_editable_request(&sent.request)?;
+            sent.check()?;
         }
         let all = self.requests.iter().cycle().take(count);
         Ok(all.cloned().collect())
@@ -432,6 +442,10 @@ pub struct SentAtOnce {
     /// that is why some were not sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_takes: Option<usize>,
+    /// How many did not go out: over what the server takes, or behind a first
+    /// one that got no connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_sent: Option<usize>,
     /// The most frequent first.
     pub answers: Vec<AnswerKind>,
 }
@@ -508,6 +522,7 @@ pub(crate) async fn send(
                 sent.http_version,
                 from,
                 Some(&place),
+                &sent.unspaced,
             );
             (slot, sent.await)
         }
@@ -603,6 +618,7 @@ pub(crate) async fn send(
     if sends.iter().any(differs) {
         what += &format!(" and {}", count_of(asked - 1, "other"));
     }
+    let not_sent = Some(asked - ended.len()).filter(|not_sent| *not_sent > 0);
     let answers = kinds(ended);
     let sent = SentAtOnce {
         session_id: session.id(),
@@ -611,6 +627,7 @@ pub(crate) async fn send(
         answered_early,
         over,
         server_takes,
+        not_sent,
         answers,
     };
     log(session, &what, &sent).await;
@@ -626,7 +643,7 @@ fn shares_connection(one: &AtOnceRequest, other: &AtOnceRequest) -> bool {
             (request.scheme.clone(), request.host.clone()),
             target.map(|it| (it.scheme.clone(), it.host.clone(), it.port.clone())),
             sent.http_version.clone(),
-            crate::as_written::is_for_http1(request),
+            crate::as_written::is_for_http1(request, &sent.unspaced),
         )
     };
     to(one) == to(other)
@@ -669,14 +686,14 @@ async fn log(session: &SessionContext, what: &str, sent: &SentAtOnce) {
             Some(status) => format!("{} × {status}", kind.count),
             None => format!("{} × no answer", kind.count),
         })
+        .chain(sent.not_sent.map(|count| format!("{count} not sent")))
         .collect();
     let message = format!(
-        "{} of {} at the same moment, {what}: {}",
-        sent.together,
-        sent.asked,
+        "{} at the same moment, {what}: {}",
+        requests_sent(sent.together, 0, sent.asked),
         answers.join(", ")
     );
-    let title = "Requests sent at once";
+    let title = "Send at once";
     let log = &session.event_log;
     match sent.row() {
         Some(row) => {
@@ -710,9 +727,9 @@ pub async fn start(
     let sent = send(&state, &session, sends, by_agent).await;
     if let Some(token) = api::agent_token(&headers) {
         let to = crate::agent::acts::origins(&asked.requests);
-        let (went, all) = (sent.together, sent.asked);
+        let went = requests_sent(sent.together, 0, sent.asked);
         let step = Step {
-            text: format!("{went} of {all} requests sent at the same moment to {to}"),
+            text: format!("{went} at the same moment to {to}"),
             record_id: sent.row(),
             screen: Some("replay".to_string()),
             ..Step::default()

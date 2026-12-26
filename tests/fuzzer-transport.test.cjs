@@ -15,11 +15,13 @@ const parserNames = ['parseFuzzerRequestTemplate', 'parseEditableRawRequest', 's
   'normalizeRepeaterTargetInput', 'normalizeFuzzerTargetOverride', 'normalizeFuzzerTargetAuthority',
   'fuzzerRequestAuthorityFromText', 'fuzzerAuthorityFromSavedValue', 'activeFuzzerTargetForRequest',
   'fuzzerTargetAuthorityFromRequestText', 'fuzzerTargetAuthorityFromEditableRequest', 'joinAuthority'];
-const transportNames = ['fuzzerTransportState', 'renderFuzzerTransport', 'setFuzzerTransport', 'clearFuzzerTarget',
+const transportNames = ['fuzzerTransportState', 'renderFuzzerTransport', 'setFuzzerTransport', 'setFuzzerServer', 'clearFuzzerTarget',
+  'validateManualRepeaterTargetInput', 'isLikelyIpv6Literal', 'explicitAuthorityPort', 'fuzzerRunControls', 'targetStatesEquivalent', 'bindFuzzerTarget',
   'fuzzerRequestTextForAction', 'fuzzerSetupNode', 'markFuzzerDraftChanged'];
 function control() {
   const classes = new Set(), listeners = {};
-  return { value: '', disabled: false, textContent: '', listeners,
+  return { value: '', disabled: false, textContent: '', listeners, attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
     addEventListener(type, callback) { listeners[type] = callback; },
     classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); }, contains: name => classes.has(name) } };
 }
@@ -27,7 +29,8 @@ function fixture(extraNames = []) {
   const state = { activeSession: { id: 'session-a' }, fuzzerBaseRequest: null, fuzzerTarget: null,
     fuzzerTargetRequestText: null, fuzzerRequestText: rawRequest(), fuzzerPayloadsText: 'one',
     fuzzerDraftVersion: 0, fuzzerRunToken: 3, fuzzerRunning: false };
-  const nodes = { fuzzerTransportSelect: control(), fuzzerTransportHelp: control(), fuzzerClearTargetButton: control() };
+  const nodes = { fuzzerTransportSelect: control(), fuzzerTransportHelp: control(), fuzzerClearTargetButton: control(),
+    fuzzerHostInput: control(), fuzzerPortInput: control() };
   const els = { fuzzerPayloadsEditor: { value: 'one' } };
   let saves = 0, renders = 0;
   const c = loadFunctions([...parserNames, ...transportNames, ...extraNames], {
@@ -41,7 +44,7 @@ function fixture(extraNames = []) {
   });
   return { c, state, nodes, els, get saves() { return saves; }, get renders() { return renders; },
     model: () => workflow.preflight(c.parseFuzzerRequestTemplate(state.fuzzerRequestText), ['one'],
-      { target: c.activeFuzzerTargetForRequest(state.fuzzerRequestText), attackType: 'sniper' }),
+      { target: c.activeFuzzerTargetForRequest(state.fuzzerRequestText), attackType: 'sniper', namesAServer: c.namesARequestHost }),
     override(target = { scheme: 'https', host: '127.0.0.1', port: '8443' }) {
       state.fuzzerTarget = target; state.fuzzerTargetRequestText = c.fuzzerTargetAuthorityFromRequestText(state.fuzzerRequestText);
       return target;
@@ -108,22 +111,14 @@ test('materialized default override port is preserved; a scheme-only override ke
   assert.equal(f.model().effectiveTarget, 'http://example.com:80');
 });
 
-test('changing a draft scheme does not reactivate an old inactive target override', () => {
-  const f = fixture();
-  f.state.fuzzerTarget = { scheme: 'https', host: '127.0.0.1', port: '9443' };
-  f.state.fuzzerTargetRequestText = 'http://example.com:8080';
-  assert.equal(f.c.activeFuzzerTargetForRequest(f.state.fuzzerRequestText), null);
-  f.c.setFuzzerTransport('http');
-  assert.equal(f.state.fuzzerTarget, null); assert.equal(f.state.fuzzerTargetRequestText, null);
-  assert.equal(f.model().effectiveTarget, 'http://example.com:8080');
-});
-
-test('an override for an old host is also retired rather than carried into a new transport choice', () => {
-  const f = fixture(); f.override();
-  f.state.fuzzerRequestText = f.state.fuzzerRequestText.replace('Host: example.com', 'Host: other.example.com');
-  f.c.setFuzzerTransport('http');
-  assert.equal(f.state.fuzzerTarget, null); assert.equal(f.state.fuzzerTargetRequestText, null);
-  assert.equal(f.model().effectiveTarget, 'http://other.example.com:8080');
+test('an override that was chosen beside another scheme or Host is used, and takes a new transport', () => {
+  for (const beside of ['http://example.com:8080', 'https://other.example.com:8080']) {
+    const f = fixture(); f.override();
+    f.state.fuzzerTargetRequestText = beside;
+    assert.equal(f.model().effectiveTarget, 'https://127.0.0.1:8443');
+    f.c.setFuzzerTransport('http');
+    assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:8443');
+  }
 });
 
 test('an override stays, and is shown with its ×, when another Host is typed', () => {
@@ -150,10 +145,9 @@ test('marking the Host value keeps the connection target chosen in Replay', () =
   assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(marked)), chosen);
   // What a run saves beside the target is the host itself, marks or not.
   assert.equal(f.c.fuzzerTargetAuthorityFromRequestText(marked), f.c.fuzzerTargetAuthorityFromRequestText(f.state.fuzzerRequestText));
-  // Another Host that is typed is asked of the same server. One that comes with
-  // a loaded draft is still another host.
+  // Another Host is asked of the same server.
   const other = marked.replace('example.com', 'other.example.com');
-  assert.equal(f.c.activeFuzzerTargetForRequest(other), null);
+  assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(other)), chosen);
   f.c.updateFuzzerRequestText(other, { userEdit: true });
   assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(other)), chosen);
 });
@@ -183,7 +177,7 @@ for (const override of [false, true]) test(`existing workspace round-trip restor
 for (const payloads of ['', 'a'.repeat(65537)]) test(`actual setup render keeps valid request transport editable with ${payloads ? 'invalid' : 'missing'} payloads and no markers`, () => {
   const f = fixture(['renderFuzzerSetup', 'renderFuzzerPayloadImportStatus', 'fuzzerSetupPreflight','fuzzerRunControls',
     'fuzzerPayloadCount', 'splitFuzzerPayloadLines', 'replayHttpVersionFromText', 'escapeHtml']);
-  for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice', 'fuzzerTargetSummary', 'startFuzzerButton']) f.nodes[id] = control();
+  for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice', 'fuzzerHostInput', 'fuzzerPortInput', 'startFuzzerButton']) f.nodes[id] = control();
   f.c.renderFuzzerMarkerControl = () => {};
   f.state.fuzzerRequestText = rawRequest().replace('§x§', 'x'); f.state.fuzzerPayloadsText = payloads;
   f.c.renderFuzzerSetup();
@@ -191,7 +185,7 @@ for (const payloads of ['', 'a'.repeat(65537)]) test(`actual setup render keeps 
   assert.equal(f.nodes.fuzzerTransportSelect.disabled, false);
   assert.equal(f.c.setFuzzerTransport('http'), true); f.c.renderFuzzerSetup();
   assert.equal(f.nodes.fuzzerTransportSelect.value, 'http');
-  assert.match(f.nodes.fuzzerTargetSummary.textContent, /^example\.com:8080 · /);
+  assert.deepEqual([f.nodes.fuzzerHostInput.value, f.nodes.fuzzerPortInput.value], ['example.com', '8080']);
 });
 
 test('handler rechecks a request changed to absolute-form since its last render', () => {
@@ -334,4 +328,204 @@ test('the URL in the request line decides the transport only where the request g
   line('https', 'Host: shop.example.com');
   assert.equal(f.c.setFuzzerTransport('http'), true);
   assert.equal(f.c.parseFuzzerRequestTemplate(f.state.fuzzerRequestText).scheme, 'http');
+});
+
+test('the server of a draft is changed beside its transport, as in Replay, and Host stays as it is', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes, request = f.state.fuzzerRequestText;
+  f.c.renderFuzzerTransport();
+  assert.deepEqual([host.value, port.value, host.disabled], ['example.com', '8080', false]);
+  f.c.document.activeElement = host;
+  host.value = '127.0.0.1'; f.c.setFuzzerServer();
+  assert.equal(f.model().effectiveTarget, 'https://127.0.0.1:8080');
+  f.c.document.activeElement = port;
+  port.value = '8443'; f.c.setFuzzerServer();
+  assert.equal(f.model().effectiveTarget, 'https://127.0.0.1:8443');
+  assert.equal(f.nodes.fuzzerClearTargetButton.classList.contains('hidden'), false);
+  assert.equal(f.state.fuzzerRequestText, request);
+  assert.equal(f.saves, 2);
+  // What is empty is the Host's again, and says so once it is left.
+  f.c.document.activeElement = host;
+  host.value = ''; f.c.setFuzzerServer();
+  assert.equal(f.model().effectiveTarget, 'https://example.com:8443');
+  assert.deepEqual([host.value, host.placeholder, port.value], ['', 'example.com:8080', '8443']);
+  f.c.document.activeElement = null; f.c.renderFuzzerTransport();
+  assert.equal(host.value, 'example.com');
+});
+
+test('a port that is emptied is that of the Host, or the usual one where the Host has none', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  const empty = server => { host.value = server; port.value = ''; f.c.setFuzzerServer(); return f.model().effectiveTarget; };
+  assert.equal(empty('example.com'), 'https://example.com:8080');
+  assert.equal(empty('127.0.0.1'), 'https://127.0.0.1:8080');
+  f.state.fuzzerRequestText = f.state.fuzzerRequestText.replace('example.com:8080', 'example.com');
+  assert.equal(empty('127.0.0.1'), 'https://127.0.0.1:443');
+});
+
+test('a server that is emptied and typed anew keeps the port and transport of the draft', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  f.state.fuzzerRequestText = rawRequest(''); f.override({ scheme: 'http', host: '127.0.0.1', port: '8080' });
+  f.c.renderFuzzerTransport(); f.c.document.activeElement = host;
+  for (const typed of ['', '1', '127.0.0.2']) { host.value = typed; f.c.setFuzzerServer(); }
+  assert.equal(f.model().effectiveTarget, 'http://127.0.0.2:8080');
+  assert.deepEqual([f.nodes.fuzzerTransportSelect.value, port.value], ['http', '8080']);
+});
+
+test('a request without a Host goes to the server that is given, and is refused without one', () => {
+  for (const line of ['', 'Host:\r\n', 'Host: a b\r\n']) {
+    const f = fixture(['updateFuzzerRequestText']), { fuzzerHostInput: host, fuzzerPortInput: port, fuzzerTransportSelect: transport } = f.nodes;
+    f.state.fuzzerRequestText = `GET /?q=§x§ HTTP/1.1\r\n${line}\r\n`;
+    f.c.renderFuzzerTransport(f.state.fuzzerRequestText, null);
+    assert.deepEqual([host.disabled, port.disabled, transport.disabled, f.nodes.fuzzerTransportHelp.textContent], [false, false, false, ''], line);
+    if (!line.includes('a b')) assert.throws(() => f.model(), /missing a Host header/);
+    // In any order, each when it is left.
+    port.value = '8080'; f.c.setFuzzerServer();
+    assert.equal(port.value, '8080');
+    host.value = '127.0.0.1'; f.c.setFuzzerServer(); f.c.setFuzzerTransport('http');
+    const model = f.model(), [{ request }] = model.samples;
+    assert.deepEqual([model.valid, model.effectiveTarget, request.host], [true, 'http://127.0.0.1:8080', '127.0.0.1:8080'], line);
+    assert.deepEqual(plain(request.headers.map(header => header.value)), line ? [line.slice(5).trim()] : []);
+    assert.equal(f.nodes.fuzzerClearTargetButton.classList.contains('hidden'), false);
+    // The port that is emptied is the usual one: no Host says another.
+    port.value = ''; f.c.setFuzzerServer();
+    assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:80');
+    // A Host that is typed then is what is sent, and moves nothing.
+    const without = f.state.fuzzerRequestText;
+    f.c.updateFuzzerRequestText(without.replace(`1.1\r\n${line}`, '1.1\r\nHost: example.com\r\n'), { userEdit: true });
+    assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:80');
+    f.c.updateFuzzerRequestText(without, { userEdit: true });
+    f.c.clearFuzzerTarget();
+    if (!line.includes('a b')) assert.throws(() => f.model(), /missing a Host header/);
+  }
+});
+
+test('a port that is typed where the payloads name the server goes with each of them', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  const type = (field, ...values) => { f.c.document.activeElement = field; for (const value of values) { field.value = value; f.c.setFuzzerServer(); } };
+  const goes = () => { const { samples: [sample], errors } = f.model(); return sample?.effectiveTarget || errors; };
+  f.state.fuzzerRequestText = rawRequest('').replace('§x§', 'x').replace('Host: example', 'Host: §example§');
+  f.c.renderFuzzerTransport();
+  type(port, '8443');
+  assert.equal(goes(), 'https://one.com:8443');
+  f.c.document.activeElement = null; f.c.renderFuzzerTransport();
+  assert.deepEqual([host.value, port.value, f.nodes.fuzzerClearTargetButton.classList.contains('hidden')], ['', '8443', false]);
+  // Neither field takes the transport along when it is emptied.
+  f.c.setFuzzerTransport('http'); type(port, '', '8080');
+  assert.equal(goes(), 'http://one.com:8080');
+  type(host, '127.0.0.1');
+  assert.equal(goes(), 'http://127.0.0.1:8080');
+  type(host, '', '127.0.0.2');
+  assert.equal(goes(), 'http://127.0.0.2:8080');
+  // Without the marks, the empty field is that of the Host's name.
+  type(host, ''); f.c.document.activeElement = null;
+  f.state.fuzzerRequestText = rawRequest(''); f.c.renderFuzzerTransport();
+  assert.deepEqual([host.value, port.value, f.model().effectiveTarget], ['example.com', '8080', 'http://example.com:8080']);
+  f.c.clearFuzzerTarget();
+  assert.equal(f.state.fuzzerTarget, null);
+});
+
+test('a server that cannot be one keeps the attack back, and stays as it was typed', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  f.c.renderFuzzerTransport();
+  host.value = 'api.example.com/v1'; f.c.setFuzzerServer();
+  assert.match(f.c.fuzzerRunControls().error, /must not include path/);
+  assert.deepEqual([host.value, host.attributes['aria-invalid'], port.attributes['aria-invalid']], ['api.example.com/v1', 'true', 'false']);
+  assert.equal(f.saves, 0);
+  host.value = 'api.example.com'; f.c.setFuzzerServer();
+  assert.equal(f.c.fuzzerRunControls().error, undefined);
+  assert.equal(f.model().effectiveTarget, 'https://api.example.com:8080');
+  // Another draft does not get what was typed for this one.
+  port.value = '99999'; f.c.setFuzzerServer();
+  assert.ok(f.c.fuzzerRunControls().error);
+  f.state.fuzzerDraftVersion += 1; f.c.renderFuzzerTransport();
+  assert.deepEqual([port.value, f.c.fuzzerRunControls().error], ['8080', undefined]);
+});
+
+test('no server is shown where the payloads name it', () => {
+  const f = fixture(), { fuzzerHostInput: host } = f.nodes;
+  // By a payload that is the name of a header, as the preview finds.
+  f.c.renderFuzzerTransport(undefined, undefined, true);
+  assert.equal(host.value, '');
+  f.state.fuzzerRequestText = f.state.fuzzerRequestText.replace('Host: example.com', 'Host: §example§.com');
+  f.c.renderFuzzerTransport();
+  assert.deepEqual([host.value, host.placeholder], ['', '§example§.com:8080']);
+  host.value = 'example.com'; f.c.setFuzzerServer();
+  assert.equal(f.model().effectiveTarget, 'https://example.com:443');
+});
+
+// Reset beside what opens a draft: a captured request, or a paste into none.
+function resetFixture() {
+  const f = fixture(['resetFuzzer', 'invalidateFuzzerRun', 'updateFuzzerRequestText', 'openFuzzerFromRecord', 'keepFuzzerBase', 'bodyCharset',
+    'applyFuzzerWorkspace', 'readFuzzerWorkspace', 'snapshotFuzzerWorkspace', 'cloneEditableRequest', 'workspaceSnapshotValueChanged']);
+  Object.assign(f.c, { openedCharsets: new WeakMap(), isRequestPreviewTruncated: () => false, setActiveTool() {}, renderToolPanels() { f.c.renderFuzzerTransport(); },
+    editableRequestFromRecord: record => ({ ...f.c.createDefaultEditableRequest(), ...record.request }), setFuzzerAttackRecord() {}, hydrateFuzzerAttackRecordById() {} });
+  const type = (host, port) => { Object.assign(f.nodes.fuzzerHostInput, { value: host }); if (port) f.nodes.fuzzerPortInput.value = port; f.c.setFuzzerServer(); };
+  const paste = text => { f.c.updateFuzzerRequestText(text, { userEdit: true }); f.c.renderFuzzerTransport(); };
+  const shown = () => [f.nodes.fuzzerTransportSelect.value, f.nodes.fuzzerHostInput.value, f.nodes.fuzzerPortInput.value];
+  return Object.assign(f, { type, paste, shown });
+}
+const captured = (host, over = {}) => ({ id: 'row', kind: 'http', request: { method: 'GET', scheme: 'http', path: '/a', body: '',
+  host, headers: [{ name: 'Host', value: host }], ...over } });
+
+test('Reset lets go of the server of a pasted request, so that the next one goes to its own Host', () => {
+  const f = resetFixture();
+  f.state.fuzzerRequestText = ''; f.paste(rawRequest(''));
+  f.type('127.0.0.1');
+  assert.equal(f.model().effectiveTarget, 'https://127.0.0.1:443');
+  f.c.resetFuzzer();
+  f.paste(rawRequest('').replace('example.com', 'other.example.com'));
+  assert.equal(f.model().effectiveTarget, 'https://other.example.com:443');
+  assert.deepEqual(f.shown(), ['https', 'other.example.com', '443']);
+});
+
+test('Reset puts back the server and transport that a captured request came with', () => {
+  for (const [request, server] of [
+    [captured('example.com:8080'), ['http', 'example.com', '8080']],
+    // Read through a tunnel to an address, under a name of another server.
+    [captured('192.0.2.10:8443', { scheme: 'https', headers: [{ name: 'Host', value: 'shop.example.com' }] }), ['https', '192.0.2.10', '8443']],
+    // From a file: HTTP/2 without a Host header, so the text has the one of the base.
+    [captured('example.com:8080', { http_version: 'HTTP/2.0', headers: [] }), ['http', 'example.com', '8080']],
+  ]) {
+    const f = resetFixture(); f.state.fuzzerPayloadsText = ''; f.c.openFuzzerFromRecord(request);
+    const text = f.state.fuzzerRequestText, opened = plain(f.c.snapshotFuzzerWorkspace(f.state));
+    assert.deepEqual(f.shown(), server);
+    f.c.setFuzzerTransport(server[0] === 'http' ? 'https' : 'http'); f.c.resetFuzzer();
+    assert.deepEqual(f.shown(), server);
+    f.type('127.0.0.1', '9443'); f.paste(text.replace(/Host: .*/i, 'Host: other.example.com')); f.c.resetFuzzer();
+    assert.equal(f.state.fuzzerRequestText, text);
+    assert.deepEqual(f.shown(), server);
+    assert.deepEqual(plain(f.c.snapshotFuzzerWorkspace(f.state)), opened);
+    // A server that was refused goes too, with no other change.
+    f.type('127.0.0.1/v1'); assert.ok(f.c.fuzzerRunControls().error);
+    f.c.resetFuzzer();
+    assert.deepEqual([f.c.fuzzerRunControls().error, ...f.shown()], [undefined, ...server]);
+  }
+});
+
+test('Reset puts back the server that a saved draft came with', () => {
+  const f = resetFixture(); f.c.openFuzzerFromRecord(captured('example.com:8080')); f.type('127.0.0.1');
+  const saved = plain(f.c.snapshotFuzzerWorkspace(f.state));
+  const g = resetFixture(); g.c.applyFuzzerWorkspace(g.c.readFuzzerWorkspace(saved), 'session-a'); g.c.renderFuzzerTransport();
+  g.type('127.0.0.2'); g.c.resetFuzzer();
+  assert.deepEqual(g.shown(), ['http', '127.0.0.1', '8080']);
+});
+
+test('what was refused as the server of one draft is not said of another that is loaded or replaces it', () => {
+  const load = (f, saved, options) => {
+    f.c.applyFuzzerWorkspace(f.c.readFuzzerWorkspace(saved), 'session-a', options); f.c.renderFuzzerTransport();
+  };
+  for (const replaced of [false, true]) {
+    const f = resetFixture(); f.c.openFuzzerFromRecord(captured('example.com:8080')); f.type('127.0.0.1');
+    const saved = plain(f.c.snapshotFuzzerWorkspace(f.state));
+    f.type('127.0.0.1/v1'); assert.ok(f.c.fuzzerRunControls().error);
+    // A run of sniper-cli is no other draft: what is typed stays.
+    load(f, { ...saved, attack_record_id: 'run' }, { keepShownRun: true });
+    assert.equal(f.nodes.fuzzerHostInput.value, '127.0.0.1/v1');
+    if (replaced) load(f, { ...saved, target: { ...saved.target, host: '127.0.0.3' } }, { keepShownRun: true });
+    else {
+      // Another session is shown and left again. Its draft is empty.
+      load(f, {}); f.nodes.fuzzerHostInput.value = ''; load(f, saved);
+    }
+    assert.equal(f.c.fuzzerRunControls().error, undefined);
+    assert.deepEqual(f.shown(), ['http', replaced ? '127.0.0.3' : '127.0.0.1', '8080']);
+  }
 });

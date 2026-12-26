@@ -31,7 +31,8 @@ function fixture() {
     return el;
   }
   const button = node(); document.activeElement = button;
-  document.getElementById = id => id === "clearHistoryButton" ? button : null;
+  // The ring of the row in the ⋯ menu turns on the ⋯: one button stands for both.
+  document.getElementById = id => ["clearHistoryButton", "historyMoreButton"].includes(id) ? button : null;
   document.querySelector = () => button;
   document.body = { appendChild() {} };
   document.createElement = () => {
@@ -77,7 +78,7 @@ function fixture() {
   });
   // Clean initialized sessions have no drafts to flush. Keep the production
   // transition/reset and session-list adoption, omitting unrelated painters.
-  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "flushTargetScopeDraft", "flushMatchReplaceDraft"]) c[name] = async () => true;
+  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "keepUnsavedEdits", "restoreUnsavedEdits"]) c[name] = async () => true;
   for (const name of ["flushAllPendingAnnotations", "cleanupWsReplayTabsBeforeStateReset"]) c[name] = async () => {};
   for (const name of [
     "clearReplaySendInFlight", "createHistoryPagingState", "createWebsocketPagingState", "clearHistoryBackfill",

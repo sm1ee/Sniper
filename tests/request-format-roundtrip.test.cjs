@@ -113,9 +113,10 @@ test('OPTIONS * keeps its request target in cURL, and the formats that cannot se
   assert.equal(c.parseCurlCommand(c.recordToFormat(record, 'curl')).path, '*');
 });
 
-test('explicit empty GET bodies retain their existing Fetch warning', () => {
+test('Fetch refuses a GET with a body, and a blank line at its end is none', () => {
   const raw = 'GET / HTTP/1.1\nHost: example.com\n\n';
-  assert.equal(c.replayRequestToFormat('fetch', tab(raw)), '');
+  assert.match(c.replayRequestToFormat('fetch', tab(raw)), /^fetch\("https:\/\/example.com\/"\)/);
+  assert.equal(c.replayRequestToFormat('fetch', tab(raw + 'a=1')), '');
   assert.match(toasts.at(-1)[0], /GET or HEAD requests with a body/);
 });
 

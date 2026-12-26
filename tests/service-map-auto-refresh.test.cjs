@@ -41,7 +41,7 @@ function fixture() {
   let now = 0, serial = 0, session = 'session-one', filter = {}, hiddenKinds = ['frame', 'script', 'static'], display = { groupSites: true, expandedSites: [], hidden: [] };
   const timers = new Map(), requests = [], root = events();
   const doc = { ...events(), hidden: false, activeElement: null, body: {}, querySelector: () => null };
-  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'focusSelection', 'graphDiagnostics', 'siteControls'].map(key => [key, node()]));
+  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'focusSelection', 'siteControls'].map(key => [key, node()]));
   els.canvas.style.setProperty = () => els.canvas.styleWrites++;
   const context = vm.createContext({ URL, URLSearchParams, AbortController, console, ...root,
     setTimeout(callback, ms) { const id = ++serial; timers.set(id, { callback, due: now + ms }); return id; },
@@ -127,6 +127,28 @@ test('clean cached snapshots preserve DOM, selection, scroll and filters while c
   await f.finish(snapshot('enriched', 5, { complete: true, enriched: true }));
   assert.equal(f.state.snapshot.origins[0].front_technologies[0].version, '3.7.1');
   await f.advance(5000); assert.equal(f.maps().length, 4); assert.equal(fresh(f.maps().at(-1)), null);
+  f.controller.destroy();
+});
+
+test('a map that is not whole yet says so and is asked for again soon; a whole one every five seconds', async () => {
+  const f = fixture();
+  f.els.alert = node();
+  const answer = (rows, waiting) => ({ ...response(snapshot(`map-${rows}`, rows)), headers: { get: name => name === 'x-sniper-service-map-waiting' ? waiting : null } });
+  await f.advance(5000); f.maps().at(-1).resolve(answer(1, '12345')); await tick();
+  assert.equal(f.els.alert.textContent, 'Reading responses… 12,345 left');
+  assert.equal(f.els.alert.classList.contains('hidden'), false);
+  await f.advance(200); assert.equal(f.maps().length, 2, 'the next map reads the rest');
+  assert.equal(f.els.alert.textContent, 'Reading responses… 12,345 left', 'and the line stays meanwhile');
+  f.maps().at(-1).resolve(answer(2, null)); await tick();
+  assert.equal(f.els.alert.textContent, '');
+  assert.equal(f.els.alert.classList.contains('hidden'), true);
+  await f.advance(4999); assert.equal(f.maps().length, 2);
+  await f.advance(1); assert.equal(f.maps().length, 3);
+  // A failed read says so itself, and is no reason to ask again soon.
+  f.maps().at(-1).resolve(answer(3, '7')); await tick();
+  await f.advance(200); f.maps().at(-1).resolve(fail()); await tick();
+  assert.doesNotMatch(f.els.alert.textContent, /Reading/);
+  assert.equal(f.state.waitingBodies, 0);
   f.controller.destroy();
 });
 

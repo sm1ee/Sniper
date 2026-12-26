@@ -10,7 +10,7 @@ function setup() {
   f.pendingResponse = deferred(); f.sent = [];
   Object.assign(f.context, {
     AbortController, REPEATER_HISTORY_LIMIT: 100,
-    flushWorkspaceStateForReplayAction: async () => 10,
+    saveWorkspaceBesideReplay() {},
     renderReplayResponseOnly() {}, scheduleRefresh() {}, formatStatus: status => String(status),
     fetch: async (_url, options) => {
       f.sent.push(JSON.parse(options.body));
@@ -23,7 +23,7 @@ function setup() {
     'redirectTargetsSameOrigin', 'isRedirectCredentialHeader', 'isRedirectRequestBodyHeader',
     'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',
     'replaySentDraftUnchanged', 'applyReplaySentDraftIfUnchanged', 'targetStatesEquivalent',
-    'replayTargetOverridePayload', 'recordRepeaterHistory',
+    'replayTargetOverridePayload', 'recordRepeaterHistory', 'isUnsentReplayEntry',
   ]) vm.runInContext(source(name), f.context);
   f.a.responseRecord = { id: 'redirect', status: 302, request: {},
     response: { headers: [{ name: 'location', value: '/next' }] } };
@@ -89,8 +89,9 @@ test('cancelling a Hex redirect keeps its draft and ignores a late response', as
 });
 
 test('a definite workspace conflict restores the pre-redirect Hex draft and both byte caches', async () => {
-  const f = setup(); const preflight = deferred(); const errors = [];
-  f.context.flushWorkspaceStateForReplayAction = () => preflight.promise;
+  const f = setup(); const errors = [];
+  const conflict = vm.runInContext('new WorkspaceStateConflictError({ revision: 11 })', f.context);
+  f.context.saveWorkspaceBesideReplay = () => { assert.match(f.a.requestText, /^GET \/next /); throw conflict; };
   f.context.handleWorkspaceActionError = error => errors.push(error);
   for (const name of ['restoreReplayTabState', 'restoreReplayTabConflictState']) {
     vm.runInContext(source(name), f.context);
@@ -99,9 +100,7 @@ test('a definite workspace conflict restores the pre-redirect Hex draft and both
   const bytes = Array.from(f.a.requestBytes);
   const originalBytes = Array.from(f.a.requestOriginalBytes);
   const displayed = f.cv().getContent();
-  const pending = f.start(); assert.match(f.a.requestText, /^GET \/next /);
-  const conflict = vm.runInContext('new WorkspaceStateConflictError({ revision: 11 })', f.context);
-  preflight.reject(conflict); await pending;
+  await f.start();
   assert.equal(f.sent.length, 0); assert.equal(errors[0], conflict);
   assert.equal(f.a.requestText, original);
   assert.deepEqual(Array.from(f.a.requestBytes), bytes);

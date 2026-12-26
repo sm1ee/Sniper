@@ -39,6 +39,30 @@ test("IPv4 invalid decimal clears prior network calculations and later valid inp
   assert.equal(calc.isIpValid(), true);
 });
 
+// The address stopped at the x or at the first dot, and 0.0.0.0 or 0.0.0.10
+// was the answer without a word.
+test("a hexadecimal address is read whole, and a part of an address is none", () => {
+  const { elements } = fixture();
+  for (const [input, octets] of [
+    ["0x0a000001", "10.0.0.1"], [" 0XFFFFFFFF ", "255.255.255.255"], ["167772161", "10.0.0.1"],
+    ["0x1ffffffff", "Invalid IP"], ["10.0.0", ""], ["10 apples", ""], ["0x", ""], ["0x0a00000g", ""],
+  ]) assert.equal(elements.net2.calculate(input), octets, input);
+});
+
+test("the masks of one address, of two and of all have their hosts", () => {
+  const { update } = fixture();
+  for (const [input, ...expected] of [
+    ["192.0.2.42/30", "192.0.2.40/255.255.255.252", "192.0.2.41", "192.0.2.42", "192.0.2.43", "2"],
+    ["192.0.2.43/31", "192.0.2.42/255.255.255.254", "192.0.2.42", "192.0.2.43", "192.0.2.43", "2"],
+    ["192.0.2.42/32", "192.0.2.42/255.255.255.255", "192.0.2.42", "192.0.2.42", "192.0.2.42", "1"],
+    ["192.0.2.42/0", "0.0.0.0/0.0.0.0", "0.0.0.1", "255.255.255.254", "255.255.255.255", "4294967294"],
+  ]) {
+    const shown = update("net", input);
+    assert.deepEqual(["net5", "net6", "net7", "net8", "net9"].map((id) => shown[id]), expected, input);
+  }
+  assert.equal(update("net", "192.0.2.42/255.0.255.0").net5, "Invalid netmask");
+});
+
 test("Net updates clear stale outputs at the IPv4 boundary and recover", () => {
   const { update, values } = fixture();
   const subnet = update("net", "192.0.2.42/24");

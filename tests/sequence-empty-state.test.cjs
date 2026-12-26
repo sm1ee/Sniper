@@ -66,7 +66,7 @@ test("a selected zero-step sequence names the next action without adding control
   const before = JSON.stringify(f.state.editingSequence);
   f.c.renderSequencePanel();
   const markup = f.el("sequenceStepsContainer").innerHTML;
-  assert.equal(markup, '<p class="empty-copy">No steps yet.</p>');
+  assert.equal(markup, '<p class="empty-copy">No steps yet</p>');
   assert.doesNotMatch(markup, /<button|<textarea|<summary|\{\{variable\}\}/);
   assert.equal(hidden(f, "sequenceEmpty"), true);
   assert.equal(hidden(f, "sequenceLayout"), false);

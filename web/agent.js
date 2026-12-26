@@ -1,6 +1,6 @@
 (function (root) {
   "use strict";
-  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask before risky changes"], ["never", "Never ask"]];
+  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask when risky"], ["never", "Never ask"]];
   const EFFORTS = { xhigh: "Extra high" };
   // Offered after a turn that sent something.
   const NEXT = ["Write up as finding", "Check other endpoints"];
@@ -32,16 +32,29 @@
       ["M9 6v12M15 6v12", "Intercept requests like this"],
     ],
   };
+  const PAGE = "M14 4H7v16h11V8zM14 4v4h4";
+  // What a table shows of a file: one can have a million cells.
+  const TABLE = { rows: 500, columns: 100 };
+  // Characters of a file that are read for their Markdown or their colours. The
+  // nodes of a longer one hold the window for seconds.
+  const READ_FOR_LOOKS = 256 * 1024;
   const plain = (line) => line.replace("…", "");
   const BUTTONS = [...NEXT, ...Object.values(STARTS).flat().map(([, line]) => plain(line))];
   // Characters of a request in its card; the Replay tab has the rest.
   const CARD_TEXT = 6000;
-  // Every program takes a picture of this size, and this many of them. The
-  // server refuses what is much larger (src/agent/pictures.rs). One of more
-  // pixels than the last is not read at all.
+  // Every program takes a picture of this size, and this many of them: files
+  // count as well. The server refuses what is much larger
+  // (src/agent/pictures.rs). One of more pixels than the last is not read at all.
   const PICTURES = { most: 5, side: 1568, bytes: 500 * 1024, pixels: 50e6 };
   // What it is by its first bytes, as the server tells it.
   const PICTURE_KINDS = [[/^\x89PNG/, "image/png"], [/^\xff\xd8\xff/, "image/jpeg"], [/^GIF8/, "image/gif"], [/^RIFF[^]{4}WEBP/, "image/webp"]];
+  // Of a text file, as UTF-8. The server refuses a larger one (src/agent/files.rs).
+  const TEXT_BYTES = 2 * 1024 * 1024;
+  async function pictureKind(file) {
+    const head = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
+    return PICTURE_KINDS.find(([starts]) => starts.test(head))?.[1];
+  }
+  const ONLY_PICTURES = "Only PNG, JPEG, GIF and WebP images can be sent.";
   // How one that is too large is drawn again, the best first.
   const DRAWN_AS = [["image/png"], ...[0.8, 0.7, 0.55, 0.4].map((quality) => ["image/jpeg", quality])];
   // What a drawing may be made of. Each part is shown once, so it costs what its
@@ -89,25 +102,54 @@
     }).filter(Boolean);
   }
 
+  // Steps that stand together in one line. Only the words that Sniper itself
+  // begins a step with tell what it was, and never what was captured.
+  function whatWasDone(steps) {
+    const of = (test) => {
+      const found = steps.filter(test);
+      return [found.length, new Set(found.map((step) => step.record_id)).size];
+    };
+    const [reads, read] = of(({ text, record_id: id }) => id && text.startsWith("Read ") && !text.startsWith("Read the finding "));
+    const [searches] = of(({ text }) => text.startsWith("Searched "));
+    const [sends, sent] = of(({ record_id: id, tab_id: tab }) => id && tab);
+    const more = steps.length - reads - searches - sends;
+    const count = (number, word) => `${number} ${word}${number === 1 ? "" : "s"}`;
+    if (more === steps.length) return count(more, "step");
+    const says = [
+      read && "read " + count(read, "request"),
+      searches && "searched " + count(searches, "time"),
+      sent && "sent " + count(sent, "request"),
+      more && count(more, "more step"),
+    ].filter(Boolean).join(", ");
+    return says[0].toUpperCase() + says.slice(1);
+  }
+
   // `number`, `picture` and `code` make the nodes of a request's number, of the
   // picture it got, and of a block of code, where these do something. `code`
-  // also gets the word after the fence, and nothing while the block is still
-  // being written.
-  function prose(text, make, { number, picture, code = (text) => make("pre", "", text) } = {}) {
-    const words = (text) => inline(text, make, { number, picture });
+  // also gets the word after the fence, and whether the block is whole. A file
+  // is a page of its own: a picture of another host, which is not loaded, is no
+  // part of it.
+  function prose(text, make, { number, picture, code = (text) => make("pre", "", text), isFile } = {}) {
+    const words = (text) => inline(isFile
+      ? text.replace(/`[^`\n]+`|!\[[^[\]\n]*\]\((?!#)[^()\n]*\)/g, (part) => (part[0] === "`" ? part : ""))
+      : text, make, { number, picture });
     const lines = text.split("\n"), blocks = [];
     // A bar that belongs to a cell is written with a backslash.
     const cells = (line) => line.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|")
       .map((cell) => cell.trim().replace(/\0/g, "|"));
+    // The line under the head of a table. Each letter is looked at once, or a
+    // line that is made for it holds the window for minutes.
+    const isRule = (line = "") => /^[\s:|-]+$/.test(line) && line.includes("-");
     // The lists the last item was in, the outermost first.
     let lists = [], paragraph = [];
     const endParagraph = () => {
-      if (paragraph.length) blocks.push(make("p", "", words(paragraph.join("\n"))));
+      const parts = words(paragraph.join("\n"));
+      if (parts.length) blocks.push(make("p", "", parts));
       paragraph = [];
     };
     for (let at = 0; at < lines.length; at += 1) {
       const line = lines[at];
-      const item = line.match(/^(\s*)(?:[-*•]|(\d{1,4})[.)])\s+(.*)$/);
+      const item = line.match(/^(\s*)(?:[-*•]|(\d{1,4})[.)])\s+([^]*)$/);
       if (item) {
         endParagraph();
         const tag = item[2] ? "ol" : "ul", indent = item[1].length;
@@ -141,8 +183,13 @@
         // Without the indent of the item it is in, which is no part of the code.
         const inside = new RegExp(`^\\s{0,${line.search(/\S/)}}`);
         for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) block.push(lines[at].replace(inside, ""));
-        blocks.push(code(block.join("\n"), at < lines.length ? line.match(/```\s*(\S*)/)[1].toLowerCase() : ""));
-      } else if (/^\s*\|/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[at + 1] || "")) {
+        const whole = at < lines.length;
+        // Not half of it, which can be the name of another language.
+        const word = whole || block.length ? line.match(/```\s*(\S*)/)[1].toLowerCase() : "";
+        // The half of the fence that ends it.
+        if (!whole && /^\s*`{1,2}$/.test(block.at(-1))) block.pop();
+        blocks.push(code(block.join("\n"), word, whole));
+      } else if (/^\s*\|/.test(line) && isRule(lines[at + 1])) {
         endParagraph();
         const row = (tag, source) => make("tr", "", cells(source).map((cell) => make(tag, "", words(cell))));
         const rows = [row("th", line)];
@@ -173,9 +220,8 @@
   // small enough, and else drawn again, which leaves one frame of a moving one.
   // `open` gives its size and draws it, if it has not too many pixels.
   async function fitImage(file, open) {
-    const head = String.fromCharCode(...new Uint8Array(await file.slice(0, 12).arrayBuffer()));
-    const [, type] = PICTURE_KINDS.find(([starts]) => starts.test(head)) || [];
-    if (!type) throw new Error("Only PNG, JPEG, GIF and WebP images can be sent.");
+    const type = await pictureKind(file);
+    if (!type) throw new Error(ONLY_PICTURES);
     const image = await open(new Blob([file], { type }), PICTURES.pixels).catch(() => ({}));
     if (image.width * image.height > PICTURES.pixels) throw new Error("An image can have 50 million pixels at most.");
     const longest = Math.max(image.width, image.height);
@@ -188,6 +234,23 @@
       }
     }
     throw new Error("This image cannot be read.");
+  }
+
+  // What goes beside a message: an image as above, or the text of a file. Its
+  // bytes say which it is, and not its name.
+  async function readFile(file, open) {
+    const unreadable = () => { throw new Error("This file cannot be read."); };
+    if (await pictureKind(file).catch(unreadable)) return { isImage: true, url: await fitImage(file, open) };
+    // The beginning of a large one is enough to say why it is not taken.
+    const isLarge = file.size > TEXT_BYTES;
+    const bytes = new Uint8Array(await (isLarge ? file.slice(0, 65536) : file).arrayBuffer().catch(unreadable));
+    // What Windows writes with two bytes for a letter says so at its beginning.
+    const mark = bytes[0] * 256 + bytes[1], as = { 0xFFFE: "utf-16le", 0xFEFF: "utf-16be" }[mark] || "utf-8";
+    let text = "\0";
+    try { text = new TextDecoder(as, { fatal: true }).decode(bytes, { stream: isLarge }); } catch { /* It is no text. */ }
+    if (text.includes("\0")) throw new Error(file.type.startsWith("image/") ? ONLY_PICTURES : "Only text files and images can be sent.");
+    if (isLarge || new Blob([text]).size > TEXT_BYTES) throw new Error("A file has 2 MB at most.");
+    return { isImage: false, text };
   }
 
   // A drawing as it can be shown, or nothing where it is made of more than the
@@ -215,6 +278,32 @@
     return fits(drawing) ? new root.XMLSerializer().serializeToString(drawing) : null;
   }
 
+  // The rows of a CSV file. A quoted cell can hold the separator, the end of a
+  // line and, written twice, a quote.
+  function rowsOf(text, separator) {
+    const ends = new RegExp(`[${separator}\\r\\n]|$`, "g"), rows = [];
+    let row = [];
+    for (let at = 0; at < text.length; at += 1) {
+      let cell = "";
+      if (text[at] === '"') {
+        let end = at - 1;
+        do end = text.indexOf('"', end + 2); while (end >= 0 && text[end + 1] === '"');
+        if (end < 0) end = text.length;
+        cell = text.slice(at + 1, end).replace(/""/g, '"');
+        at = Math.min(end + 1, text.length);
+      }
+      ends.lastIndex = at;
+      const end = ends.exec(text).index;
+      row.push(cell + text.slice(at, end));
+      at = end;
+      if (text[at] === separator) continue;
+      if (row.length > 1 || row[0]) rows.push(row);
+      row = [];
+    }
+    if (row.length) rows.push(row);
+    return rows;
+  }
+
   // The files of a paste or a drop. A browser can give them twice, or in the
   // second of these alone.
   function filesOf(data) {
@@ -230,8 +319,8 @@
     const panel = $("agentPanel"), toggle = $("agentToggle"), log = $("agentLog"), text = $("agentText");
     const start = $("agentStart"), working = $("agentWorking"), next = $("agentNext"), about = $("agentAbout"), end = $("agentEnd");
     const asks = text.placeholder;
-    // What is in the field of each session: its words, and its pictures.
-    const items = new Map(), drafts = new Map(), pictures = new Map();
+    // What is in the field of each session: its words, and the images and files.
+    const items = new Map(), drafts = new Map(), beside = new Map();
     // What the person wrote and the agent has not come to.
     let unread = [];
     let session = null, conversation = null, mode = "ask", choice = null, busy = false;
@@ -285,7 +374,8 @@
     function cardRequest(item) {
       const tab = app.tab(item.tab_id);
       const whole = tab?.text || item.method + " " + item.url;
-      const more = whole.length - CARD_TEXT;
+      // Of one that can hold another, the end is what to look at.
+      const more = item.holds_another ? 0 : whole.length - CARD_TEXT;
       return {
         origin: tab?.origin || item.url.split("/", 3).join("/"),
         text: more > 0 ? `${whole.slice(0, CARD_TEXT)}\n… ${more.toLocaleString("en-US")} more characters in Replay` : whole,
@@ -319,8 +409,9 @@
       const { item } = entry, name = asWhom(entry);
       const { origin, text: shown } = cardRequest(item);
       const whom = name ? " as " + name : "";
-      const again = ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
-      return { title: "Send this request to " + origin + whom + "?", text: shown, button: "Send", again };
+      const again = !item.holds_another && ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
+      const note = item.holds_another && "Its body can hold a second request. Read it to the end.";
+      return { title: "Send this request to " + origin + whom + "?", note, text: shown, button: "Send", again };
     }
 
     async function answer(entry, reply) {
@@ -351,6 +442,7 @@
           ended: change ? "Not done: " + change : "Not sent: " + what,
         }[item.state];
         entry.node.className = line ? "agent-step" : "hidden";
+        entry.node.title = line || "";
         entry.node.replaceChildren(...(line ? [make("span", "", line)] : []));
         return;
       }
@@ -363,6 +455,7 @@
       cardAt = Date.now();
       entry.node.className = "agent-card";
       const parts = [make("div", "agent-card-title", card.title)];
+      if (card.note) parts.push(make("div", "agent-card-note", card.note));
       if (card.text) parts.push(make("pre", "", card.text));
       if (card.again) {
         const box = make("input", "switch-input");
@@ -382,10 +475,11 @@
       entry.node.replaceChildren(...parts);
     }
 
+    // `text` gives it when it is pressed: a block grows while it stands there.
     function copyButton(text) {
       const copy = button("agent-copy", "", async () => {
         try {
-          await app.copy(text);
+          await app.copy(text());
         } catch (error) {
           return app.fail(error);
         }
@@ -396,11 +490,48 @@
       copy.setAttribute("aria-label", "Copy");
       return copy;
     }
-    const codeBlock = (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]);
+    // A block of code, in the colours of its language. It keeps its lines while
+    // it grows: with each word the last one alone is read, drawn and laid out.
+    function codeBlock(text, word, kept = {}) {
+      if (kept.word !== word) {
+        const language = root.SniperAgentCode?.codeLanguage(word, app.code), pre = make("pre");
+        const name = language ? [make("span", "agent-code-name", language.name)] : [];
+        const node = make("div", "agent-code" + (language ? " is-named" : ""), [...name, pre, copyButton(() => kept.text)]);
+        Object.assign(kept, { word, language, pre, node, lines: [] });
+      }
+      const { language, pre, lines } = kept, next = text.split("\n");
+      const changed = lines.findIndex((line, at) => line.text !== next[at]);
+      for (const { node } of changed < 0 ? [] : lines.splice(changed)) node.remove();
+      for (const text of next.slice(lines.length)) {
+        const { tokens, open } = language?.read(text, lines.at(-1)?.open) || { tokens: [] };
+        const parts = [];
+        let at = 0;
+        for (const { cls, from, to } of tokens) {
+          parts.push(document.createTextNode(text.slice(at, from)), make("span", cls, text.slice(from, to)));
+          at = to;
+        }
+        const node = make("span", "", [...parts, document.createTextNode(text.slice(at) + "\n")]);
+        pre.append(node);
+        lines.push({ text, open, node });
+      }
+      kept.text = text;
+      return kept.node;
+    }
+    // Leaves what is in its place already where it is: taken out and put back,
+    // a block of code would lose where it is scrolled to.
+    function place(node, children) {
+      children.forEach((child, at) => {
+        const now = node.children[at];
+        if (!now) node.append(child);
+        else if (now !== child) now.replaceWith(child);
+      });
+      for (const rest of [...node.children].slice(children.length)) rest.remove();
+    }
     // What the parts of an answer are here. An image stays the same node while
-    // the answer goes on, or it would be text again for a moment with each word.
-    function answers(images) {
-      let at = 0;
+    // the answer goes on, or it would be text again for a moment with each word,
+    // and so does a block of code.
+    function answers({ images, blocks }) {
+      let at = 0, nth = 0;
       const kept = (text, made) => {
         const key = at++ + text;
         if (!images.has(key)) images.set(key, made());
@@ -410,7 +541,7 @@
         number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
         picture: (part, words, number) => kept(part, () => shows(
           make("span", "", part), "agent-shown", `/api/agent/captured/${number}?session_id=${session}`, words || "Image")),
-        code: (text, kind) => (kind === "svg" ? kept(text, () => drawing(text)) : codeBlock(text)),
+        code: (text, word, whole) => (word === "svg" && whole ? kept(text, () => drawing(text)) : codeBlock(text, word, blocks[nth++] ||= {})),
       };
     }
 
@@ -418,9 +549,9 @@
     // browser runs nothing of it and reads nothing from elsewhere.
     function drawing(text) {
       const drawn = drawable(text);
-      if (!drawn) return codeBlock(text);
+      if (!drawn) return codeBlock(text, "svg");
       const source = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(drawn);
-      return make("div", "", [shows(codeBlock(text), "agent-shown is-drawing", source, "Drawing", text)]);
+      return make("div", "", [shows(codeBlock(text, "svg"), "agent-shown is-drawing", source, "Drawing", text)]);
     }
 
     // The images that were loaded since the last frame. One by one, each would have
@@ -468,9 +599,53 @@
       mark.setAttribute("data-actor", name);
       return mark;
     }
-    const written = ({ about, text, from, pictures = [] }) => [
+    // A file of the conversation: a click shows it, and Save gives it as it is.
+    const fileUrl = (id) => `/api/agent/file?session_id=${session}&file=${id}`;
+    function fileParts(file) {
+      const url = fileUrl(file.id);
+      const open = button("agent-file-open", "", () => openFile(file, url).catch(app.fail)), save = make("a", "", "Save");
+      open.append(glyph(PAGE), make("span", "", file.name), make("small", "", app.size(file.size)));
+      Object.assign(save, { href: url, download: file.name });
+      save.setAttribute("aria-label", "Save " + file.name);
+      return [open, save];
+    }
+    async function readKept(url) {
+      const response = await app.request(url);
+      if (!response.ok) throw new Error("This file could not be read.");
+      return response.text();
+    }
+    async function openFile({ name }, url) {
+      const text = await readKept(url);
+      app.showFile({ name, text, url, ...view(name, text) });
+    }
+    // What a file is shown as, by its ending. A page has nothing here: the
+    // window draws it as Render does.
+    function view(name, text) {
+      const ending = name.split(".").pop().toLowerCase();
+      if (["html", "htm"].includes(ending)) return { shown: null };
+      if (["csv", "tsv"].includes(ending)) return table(rowsOf(text, ending === "csv" ? "," : "\t"));
+      if (text.length > READ_FOR_LOOKS) return { shown: make("div", "agent-code", [make("pre", "", text)]) };
+      if (["md", "markdown"].includes(ending)) {
+        return { shown: make("div", "agent-agent", prose(text, make, { ...answers({ images: new Map(), blocks: [] }), isFile: true })) };
+      }
+      if (ending === "svg") return { shown: drawing(text) };
+      const kept = {};
+      codeBlock(text, ending, kept);
+      return { shown: make("div", "agent-code", [kept.pre]) };
+    }
+    function table(rows) {
+      const { length } = rows, count = Math.max(0, length - 1), columns = rows.reduce((most, row) => Math.max(most, row.length), 0);
+      const said = (all, most, word) => (all > most ? `the first ${most} of ` : "") + `${all.toLocaleString()} ${word}${all === 1 ? "" : "s"}`;
+      const says = [said(count, TABLE.rows, "row"), ...(columns > TABLE.columns ? [said(columns, TABLE.columns, "column")] : [])].join(", ");
+      const nodes = rows.slice(0, TABLE.rows + 1).map((row, at) => make("tr", "",
+        row.slice(0, TABLE.columns).map((cell) => make(at ? "td" : "th", "", cell))));
+      return { shown: make("div", "agent-table", [make("table", "", nodes)]), says: says[0].toUpperCase() + says.slice(1) };
+    }
+
+    const written = ({ about, text, from, pictures = [], files = [] }) => [
       ...(about ? [make("span", "agent-about", about)] : []),
       ...(pictures.length ? [make("div", "agent-images", pictures.map((id, at) => picture(pictureUrl(id), at)))] : []),
+      ...files.map((file) => make("div", "agent-file", fileParts(file))),
       ...(from ? [sender(from)] : []),
       make("span", "", text),
     ];
@@ -478,11 +653,17 @@
     function draw(entry) {
       const { item, node } = entry;
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
-      node.className = "agent-" + item.kind;
+      node.className = "agent-" + (item.file ? "file" : item.kind);
+      // Its line can be cut.
+      if (item.kind === "step") node.title = item.text;
       if (item.kind === "agent") {
         // The answer a turn ended with can be copied as the agent wrote it.
-        const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(item.text)])];
-        node.replaceChildren(...prose(item.text, make, answers(entry.images ||= new Map())), ...done);
+        const done = item.took === undefined ? []
+          : [make("div", "agent-done", [copyButton(() => item.text), make("span", "", "Worked for " + duration(item.took))])];
+        entry.kept ||= { images: new Map(), blocks: [] };
+        place(node, [...prose(item.text, make, answers(entry.kept)), ...done]);
+      } else if (item.file) {
+        node.replaceChildren(...fileParts(item.file));
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {
@@ -490,31 +671,63 @@
       }
     }
 
-    // The steps of a turn that is over go into one line, where the first one
-    // was, which opens on them.
-    function foldTurn(turn) {
-      const steps = turn.filter(({ item }) => item.kind === "step" && !item.stays);
-      const took = turn.find(({ item }) => item.took !== undefined)?.item.took;
-      // Without a time one line would only take the place of another.
-      if (steps.length < (took === undefined ? 2 : 1)) return;
+    // Steps that stand together go into one line where they stood, which opens on
+    // them, once something else was said, asked or written after them. What
+    // calls the result has moved the rest by then: that slides from where it was.
+    function foldSteps(slides) {
+      const over = [];
+      let steps = [];
+      const end = () => {
+        // One alone would only change places with the line. The keyboard can be
+        // on a step, and would lose its place.
+        const more = steps.length > 1 && steps.length >= (steps[0].fold?.children.length || 0);
+        if (more && !steps.some(({ node }) => node.querySelector?.(":focus-visible"))) over.push(steps);
+        steps = [];
+      };
+      for (const entry of items.values()) {
+        if (entry.item.kind === "step" && !entry.item.stays) steps.push(entry);
+        // A card that was sent has no line of its own.
+        else if (entry.node.className !== "hidden") end();
+      }
+      if (!busy) end();
+      if (!over.length || isChosen()) return () => {};
+      const settle = slides ? app.trackMoves(log, ":scope > *", (node) => node) : () => {};
+      for (const steps of over) foldInto(steps);
+      return settle;
+    }
+    function foldInto(steps) {
       const [first] = steps;
       if (!first.fold) {
-        first.fold = make("details", "agent-fold");
-        first.fold.addEventListener("toggle", drawEnd);
-        log.insertBefore(first.fold, first.node);
+        const fold = first.fold = make("details", "agent-fold", [make("summary")]);
+        fold.open = app.keepsSteps();
+        // As the person puts it, it stays.
+        fold.children[0].addEventListener("click", () => { first.byHand = true; });
+        fold.addEventListener("toggle", drawEnd);
+        log.insertBefore(fold, first.node);
       }
-      if (first.fold.children.length > steps.length) return;
-      const says = took === undefined ? steps.length + " steps" : "Worked for " + duration(took);
-      first.fold.replaceChildren(make("summary", "", says), ...steps.map(({ node }) => node));
+      const [summary] = first.fold.children, says = whatWasDone(steps.map(({ item }) => item));
+      summary.replaceChildren(make("span", "", says));
+      summary.title = says;
+      first.fold.append(...steps.slice(first.fold.children.length - 1).map(({ node }) => node));
+      // What a card kept apart from these had a line of its own.
+      for (const step of steps.slice(1)) {
+        step.fold?.remove();
+        step.fold = null;
+      }
     }
-    function foldTurns() {
-      let turn = [];
-      for (const entry of items.values()) {
-        if (entry.item.kind !== "you") { turn.push(entry); continue; }
-        foldTurn(turn);
-        turn = [];
-      }
-      if (!busy) foldTurn(turn);
+    // Whether some of the log is selected, which a line that folds would take away.
+    function isChosen() {
+      const chosen = document.getSelection?.();
+      return !!chosen && !chosen.isCollapsed && log.contains(chosen.anchorNode);
+    }
+    // What is read stays where it is on screen.
+    function openSteps() {
+      const follow = atEnd(), top = log.getBoundingClientRect().top;
+      const read = [...log.children].find((node) => node.getBoundingClientRect().bottom > top);
+      const was = read?.getBoundingClientRect().top;
+      for (const { fold, byHand } of items.values()) if (fold && !byHand) fold.open = app.keepsSteps();
+      if (follow) toEnd();
+      else if (read) log.scrollTop += read.getBoundingClientRect().top - was;
     }
 
     function drawUnread(now = []) {
@@ -550,10 +763,11 @@
     // The last message once more, about the request it was about and not the one
     // on screen now. What was said names that by its label alone.
     function tryAgain() {
-      const { text: words, from, about: label, pictures: ids = [] } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
+      const { text: words, from, about: label, pictures: ids = [], files = [] } = [...items.values()].map(({ item }) => item).filter((item) => item.kind === "you").pop();
       const [, kind, number] = label?.match(/^(#|Replay )(\d+)/) || [];
       const at = kind ? { label, [kind === "#" ? "request" : "tab"]: Number(number) } : null;
-      say(words, at, ids.map((id) => ({ url: pictureUrl(id) })), from);
+      const shown = [...ids.map((id) => ({ isImage: true, url: pictureUrl(id) })), ...files.map(({ id, name }) => ({ name, url: fileUrl(id) }))];
+      say(words, at, shown, from);
     }
 
     // An image as it is sent. One in the field has its bytes in its address,
@@ -638,10 +852,10 @@
         draw(entry);
       }
       // Not under who has scrolled up to read them.
-      if (follow) foldTurns();
+      const settle = follow && foldSteps(live);
       drawUnread(changes.unread);
       render();
-      if (follow) toEnd();
+      if (follow) { toEnd(); settle(); }
       else drawEnd();
       // Only what it does now: what it did before moves nothing.
       for (const step of done) {
@@ -828,7 +1042,8 @@
     function fit(follow = atEnd()) {
       if (!text.value) wrote.delete(session);
       text.style.height = "auto";
-      text.style.height = Math.min(text.scrollHeight, 160) + "px";
+      // It leaves out the part of a pixel, for which a scrollbar would come.
+      text.style.height = Math.min(text.scrollHeight + 1, 160) + "px";
       if (follow) toEnd();
       drawSend();
     }
@@ -848,21 +1063,23 @@
       return true;
     }
 
-    const held = (of = session) => pictures.get(of) || [];
+    const held = (of = session) => beside.get(of) || [];
     function hold(of, now) {
-      pictures.set(of, now);
+      beside.set(of, now);
       if (of === session) drawHeld();
     }
 
     function drawHeld() {
-      const now = held(), row = $("agentImages"), follow = atEnd();
-      row.replaceChildren(...now.map((each, at) => {
+      const now = held(), row = $("agentImages"), follow = atEnd(), images = now.filter((each) => each.isImage);
+      row.replaceChildren(...now.map((each) => {
+        const at = images.indexOf(each);
         const remove = button("", "×", () => {
           hold(session, held().filter((other) => other !== each));
           text.focus();
         });
-        remove.title = "Remove image " + (at + 1);
+        remove.title = "Remove " + (each.isImage ? "image " + (at + 1) : each.name);
         remove.setAttribute("aria-label", remove.title);
+        if (!each.isImage) return make("span", "agent-chip", [make("span", "", each.name), remove]);
         // Its place is there while it is read.
         return make("span", "", [...(each.url ? [picture(each.url, at)] : []), remove]);
       }));
@@ -872,11 +1089,11 @@
 
     function add(files) {
       const of = session, room = PICTURES.most - held().length;
-      if (files.length > room) app.fail(new Error(`A message takes ${PICTURES.most} images at most.`));
+      if (files.length > room) app.fail(new Error(`A message takes ${PICTURES.most} images and files at most.`));
       const more = files.slice(0, room).map((file) => {
-        const each = {};
-        each.ready = fitImage(file, app.openImage).then((url) => {
-          each.url = url;
+        const each = { name: file.name, isImage: file.type.startsWith("image/") };
+        each.ready = readFile(file, app.openImage).then((its) => {
+          Object.assign(each, its);
           hold(of, held(of));
           return true;
         }).catch((error) => {
@@ -888,7 +1105,7 @@
       hold(of, [...held(), ...more]);
     }
 
-    // What is in the field. An Enter can come before a picture is read. With one
+    // What is in the field. An Enter can come before a file is read. With one
     // that cannot be, all of it stays; one that comes later is for the next.
     async function sayField() {
       const of = session, shown = held();
@@ -904,7 +1121,8 @@
       try {
         // The agent reads the tab as it was saved.
         if (at?.tab) await app.save();
-        const images = await Promise.all(shown.map(bytesOf));
+        const images = await Promise.all(shown.filter((each) => each.isImage).map(bytesOf));
+        const files = await Promise.all(shown.filter((each) => !each.isImage).map(async ({ name, text, url }) => ({ name, text: text ?? await readKept(url) })));
         await post(owner, "message", {
           text: words,
           from,
@@ -912,6 +1130,7 @@
           // The words of a button are English, whatever the person speaks.
           language: !from && (!words.trim() || BUTTONS.some((each) => words.includes(each))) ? app.language : undefined,
           pictures: images.length ? images : undefined,
+          files: files.length ? files : undefined,
         });
         hold(owner, held(owner).filter((each) => !shown.includes(each)));
         if (owner === session) {
@@ -953,7 +1172,10 @@
     const moreMenu = () => [{ rows: [
       ...(items.size ? [{ label: "New conversation", pick: () => tell("new") }] : []),
       ...(previous ? [{ label: "Previous conversation", pick: () => tell("previous") }] : []),
-    ] }, { rows: [{ label: "Add image", pick: () => $("agentImageFile").click() }] }].filter(({ rows }) => rows.length);
+    ] }, { rows: [
+      { label: "Add file", pick: () => $("agentAddFile").click() },
+      { label: "Keep steps open", on: app.keepsSteps(), check: true, pick: () => { app.keepSteps(!app.keepsSteps()); openSteps(); } },
+    ] }].filter(({ rows }) => rows.length);
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
@@ -981,38 +1203,48 @@
       if (stops()) tell("stop");
       else sayField();
     });
-    $("agentImageFile").addEventListener("change", () => {
-      add([...$("agentImageFile").files]);
+    $("agentAddFile").addEventListener("change", () => {
+      add([...$("agentAddFile").files]);
       // The same file can be chosen again.
-      $("agentImageFile").value = "";
+      $("agentAddFile").value = "";
       text.focus();
     });
-    // Words are pasted as ever, also those that come with a file that is none.
-    // A spreadsheet gives a picture of its cells beside them.
+    // Words are pasted as ever, also those that come with a file: a spreadsheet
+    // gives a picture of its cells beside them, and a document a page. A copied
+    // file can have its own name as words.
     panel.addEventListener("paste", (event) => {
       const data = event.clipboardData, files = filesOf(data);
-      if (!files.some((file) => file.type.startsWith("image/"))) return;
-      if (/<table\b/i.test(data.getData("text/html")) && data.getData("text/plain")) return;
+      if (!files.length) return;
+      const words = data.getData("text/plain"), isImage = files.some((file) => file.type.startsWith("image/"));
+      const areNames = words.trim().split(/\s*\n/).every((line) => files.some(({ name }) => name && line.endsWith(name)));
+      if (words && (isImage ? /<table\b/i.test(data.getData("text/html")) : !areNames)) return;
       event.preventDefault();
       add(files);
     });
     // A file that is dropped beside the panel would open in the place of
-    // Sniper. An editor takes one as its text.
+    // Sniper, also on a field that cannot be written in. An editor takes one as
+    // its text.
     for (const kind of ["dragover", "drop"]) {
       document.addEventListener(kind, (event) => {
         const { target, dataTransfer: data } = event;
         const here = !!target?.closest?.("#agentPanel");
-        if (![...(data?.types || [])].includes("Files") || !here && target?.closest?.("input, textarea, [contenteditable]")) return;
+        if (![...(data?.types || [])].includes("Files") || !here && target?.closest?.(":read-write")) return;
         event.preventDefault();
         data.dropEffect = here ? "copy" : "none";
         if (here && kind === "drop") add(filesOf(data));
       });
     }
+    // A frame with a page would take the file, and has no script to refuse it. A
+    // file comes from outside the window and no mouse moves with it, so a frame
+    // is left out from when the pointer leaves until it moves here again.
+    const page = document.documentElement;
+    page.addEventListener("mouseleave", () => page.classList.toggle("is-pointer-away", true));
+    document.addEventListener("mousemove", () => page.classList.toggle("is-pointer-away", false));
     log.addEventListener("scroll", drawEnd);
     end.addEventListener("click", () => {
-      const card = waitingCard();
-      foldTurns();
+      const card = waitingCard(), settle = foldSteps(true);
       if (card) toCard(card); else toEnd();
+      settle();
       // It goes out of sight, and the keys that answer the card are the field's.
       text.focus({ preventScroll: true });
     });
@@ -1054,6 +1286,7 @@
       start: () => read().catch(() => {}),
       toggle: () => open(!isOpen()),
       isWorking: () => busy,
+      openSteps,
       isThere: () => agents.length > 0,
       // Opens beside what is on screen, to be asked about it.
       ask() {

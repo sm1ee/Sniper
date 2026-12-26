@@ -10,7 +10,7 @@ use hyper_util::rt::TokioIo;
 #[cfg(feature = "default-tls")]
 use native_tls_crate::{TlsConnector, TlsConnectorBuilder};
 use pin_project_lite::pin_project;
-use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
+use tower::util::{BoxCloneSyncServiceLayer, MapRequest, MapRequestLayer};
 use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
 use tower_service::Service;
 
@@ -32,6 +32,9 @@ use crate::proxy::{Intercepted, Matcher as ProxyMatcher};
 use sealed::{Conn, Unnameable};
 
 pub(crate) type HttpConnector = hyper_util::client::legacy::connect::HttpConnector<DynResolver>;
+
+/// Sniper: the server to connect to in place of the one in a URI, if another.
+pub type Dials = Arc<dyn Fn(&Uri) -> Option<Uri> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) enum Connector {
@@ -428,6 +431,16 @@ where {
         self.verbose.2 = holds;
     }
 
+    // Sniper
+    pub(crate) fn set_connects_to(&mut self, server: Option<Uri>) {
+        self.verbose.3 = server;
+    }
+
+    // Sniper
+    pub(crate) fn set_dials(&mut self, dials: Option<Dials>) {
+        self.verbose.4 = dials;
+    }
+
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "default-tls")]
@@ -545,7 +558,12 @@ impl Inner {
 
 impl ConnectorService {
     #[cfg(feature = "socks")]
-    async fn connect_socks(mut self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
+    async fn connect_socks(
+        mut self,
+        dst: Uri,
+        server: Uri,
+        proxy: Intercepted,
+    ) -> Result<Conn, BoxError> {
         let dns = match proxy.uri().scheme_str() {
             Some("socks4") | Some("socks5") => socks::DnsResolve::Local,
             Some("socks4a") | Some("socks5h") => socks::DnsResolve::Proxy,
@@ -563,7 +581,7 @@ impl ConnectorService {
                         .ok_or("no host in url")?
                         .trim_matches(['[', ']'])
                         .to_string();
-                    let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
+                    let conn = socks::connect(proxy, server, dns, &self.resolver, http).await?;
                     let conn = TokioIo::new(conn);
                     let conn = TokioIo::new(conn);
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
@@ -588,7 +606,7 @@ impl ConnectorService {
                         .ok_or("no host in url")?
                         .trim_matches(['[', ']'])
                         .to_string();
-                    let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
+                    let conn = socks::connect(proxy, server, dns, &self.resolver, http).await?;
                     let conn = TokioIo::new(conn);
                     let conn = TokioIo::new(conn);
                     let server_name =
@@ -607,7 +625,7 @@ impl ConnectorService {
             }
             #[cfg(not(feature = "__tls"))]
             Inner::Http(http) => {
-                let conn = socks::connect(proxy, dst, dns, &self.resolver, http).await?;
+                let conn = socks::connect(proxy, server, dns, &self.resolver, http).await?;
                 return Ok(Conn {
                     inner: self.verbose.wrap(TokioIo::new(conn)),
                     is_proxy: false,
@@ -618,7 +636,7 @@ impl ConnectorService {
 
         let resolver = &self.resolver;
         let http = self.inner.get_http_connector();
-        socks::connect(proxy, dst, dns, resolver, http)
+        socks::connect(proxy, server, dns, resolver, http)
             .await
             .map(|tcp| Conn {
                 inner: self.verbose.wrap(TokioIo::new(tcp)),
@@ -628,11 +646,18 @@ impl ConnectorService {
             .map_err(Into::into)
     }
 
-    async fn connect_with_maybe_proxy(self, dst: Uri, is_proxy: bool) -> Result<Conn, BoxError> {
+    // Sniper: `server` is what is dialed, and TLS asks for `dst`.
+    async fn connect_with_maybe_proxy(
+        self,
+        dst: Uri,
+        server: Uri,
+        is_proxy: bool,
+    ) -> Result<Conn, BoxError> {
+        let to_server = move |_: Uri| server.clone();
         match self.inner {
             #[cfg(not(feature = "__tls"))]
-            Inner::Http(mut http) => {
-                let io = http.call(dst).await?;
+            Inner::Http(http) => {
+                let io = MapRequest::new(http, to_server).call(dst).await?;
                 Ok(Conn {
                     inner: self.verbose.wrap(io),
                     is_proxy,
@@ -651,6 +676,7 @@ impl ConnectorService {
                 }
 
                 let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
+                let http = MapRequest::new(http, to_server);
                 let mut http = hyper_tls::HttpsConnector::from((http, tls_connector));
                 let io = http.call(dst).await?;
 
@@ -689,6 +715,7 @@ impl ConnectorService {
                     http.set_nodelay(true);
                 }
 
+                let http = MapRequest::new(http, to_server);
                 let mut http = hyper_rustls::HttpsConnector::from((http, tls.clone()));
                 let io = http.call(dst).await?;
 
@@ -798,13 +825,18 @@ impl ConnectorService {
         }
     }
 
-    async fn connect_via_proxy(self, dst: Uri, proxy: Intercepted) -> Result<Conn, BoxError> {
+    async fn connect_via_proxy(
+        self,
+        dst: Uri,
+        server: Uri,
+        proxy: Intercepted,
+    ) -> Result<Conn, BoxError> {
         log::debug!("proxy({proxy:?}) intercepts '{dst:?}'");
 
         #[cfg(feature = "socks")]
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
             "socks4" | "socks4a" | "socks5" | "socks5h" => {
-                return self.connect_socks(dst, proxy).await
+                return self.connect_socks(dst, server, proxy).await
             }
             _ => (),
         }
@@ -816,10 +848,15 @@ impl ConnectorService {
         #[cfg(feature = "__tls")]
         let misc = proxy.custom_headers().clone();
 
+        // Sniper: a proxy that reads a request goes to the host in it, so one for
+        // another server is in a tunnel without TLS too.
+        #[cfg(feature = "__tls")]
+        let is_https = dst.scheme() == Some(&Scheme::HTTPS);
+
         match &self.inner {
             #[cfg(feature = "default-tls")]
             Inner::DefaultTls(http, tls) => {
-                if dst.scheme() == Some(&Scheme::HTTPS) {
+                if is_https || server != dst {
                     log::trace!("tunneling HTTPS over proxy");
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let inner =
@@ -841,7 +878,14 @@ impl ConnectorService {
                     }
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
-                    let tunneled = tunnel.call(dst.clone()).await?;
+                    let tunneled = tunnel.call(server).await?;
+                    if !is_https {
+                        return Ok(Conn {
+                            inner: self.verbose.wrap(tunneled),
+                            is_proxy: false,
+                            tls_info: false,
+                        });
+                    }
                     let tls_connector = tokio_native_tls::TlsConnector::from(tls.clone());
                     let io = tls_connector
                         .connect(dst.host().ok_or("no host in url")?, TokioIo::new(tunneled))
@@ -861,7 +905,7 @@ impl ConnectorService {
                 tls,
                 tls_proxy,
             } => {
-                if dst.scheme() == Some(&Scheme::HTTPS) {
+                if is_https || server != dst {
                     use rustls_pki_types::ServerName;
                     use std::convert::TryFrom;
                     use tokio_rustls::TlsConnector as RustlsConnector;
@@ -885,7 +929,14 @@ impl ConnectorService {
                     }
                     // We don't wrap this again in an HttpsConnector since that uses Maybe,
                     // and we know this is definitely HTTPS.
-                    let tunneled = tunnel.call(dst.clone()).await?;
+                    let tunneled = tunnel.call(server).await?;
+                    if !is_https {
+                        return Ok(Conn {
+                            inner: self.verbose.wrap(tunneled),
+                            is_proxy: false,
+                            tls_info: false,
+                        });
+                    }
                     let host = dst
                         .host()
                         .ok_or("no host in url")?
@@ -910,7 +961,8 @@ impl ConnectorService {
             Inner::Http(_) => (),
         }
 
-        self.connect_with_maybe_proxy(proxy_dst, true).await
+        self.connect_with_maybe_proxy(proxy_dst.clone(), proxy_dst, true)
+            .await
     }
 
     #[cfg(any(unix, target_os = "windows"))]
@@ -948,6 +1000,12 @@ impl Service<Uri> for ConnectorService {
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        // Sniper: before a proxy, a lookup or TLS reads the name.
+        let dst = self.verbose.3.clone().unwrap_or(dst);
+        // Sniper: where the connection goes. TLS still asks for the name in `dst`.
+        let dials = self.verbose.4.as_ref();
+        let server = dials.and_then(|dials| dials(&dst));
+        let server = server.unwrap_or_else(|| dst.clone());
         log::debug!("starting new connection: {dst:?}");
         let timeout = self.simple_timeout;
 
@@ -961,16 +1019,16 @@ impl Service<Uri> for ConnectorService {
         }
 
         for prox in self.proxies.iter() {
-            if let Some(intercepted) = prox.intercept(&dst) {
+            if let Some(intercepted) = prox.intercept(&server) {
                 return Box::pin(with_timeout(
-                    self.clone().connect_via_proxy(dst, intercepted),
+                    self.clone().connect_via_proxy(dst, server, intercepted),
                     timeout,
                 ));
             }
         }
 
         Box::pin(with_timeout(
-            self.clone().connect_with_maybe_proxy(dst, false),
+            self.clone().connect_with_maybe_proxy(dst, server, false),
             timeout,
         ))
     }
@@ -1973,16 +2031,19 @@ mod verbose {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    pub(super) const OFF: Wrapper = Wrapper(false, None, None);
+    pub(super) const OFF: Wrapper = Wrapper(false, None, None, None, None);
 
     // Sniper: the second is what an HTTP/1 connection carries, and the third
     // keeps back a part of it, whichever way it was made: every one passes
-    // here.
+    // here. The fourth is the server that every connection goes to, and the fifth
+    // tells where one is dialed instead.
     #[derive(Clone)]
     pub(super) struct Wrapper(
         pub(super) bool,
         pub(super) Option<crate::as_written::AsWritten>,
         pub(super) Option<crate::HoldsEach>,
+        pub(super) Option<http::Uri>,
+        pub(super) Option<super::Dials>,
     );
 
     impl Wrapper {
@@ -2008,8 +2069,11 @@ mod verbose {
                     id: crate::util::fast_random() as u32,
                     inner: conn,
                 })
-            } else {
+            } else if conn.connected().is_negotiated_h2() {
                 Box::new(conn)
+            } else {
+                // Sniper
+                Box::new(crate::answer::AnswerConn::new(conn))
             }
         }
     }

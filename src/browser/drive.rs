@@ -469,7 +469,16 @@ impl Page {
     }
 
     /// One part of the text, whole lines of it, and where the next one begins.
+    /// It begins where a line does or a part of a long one ends: the agent could
+    /// have any other place be in the middle of a hidden value.
     pub fn part(&self, from: usize) -> (String, usize) {
+        let before = self.text.chars().take(from).enumerate();
+        let line = before.filter(|(_, letter)| *letter == '\n').last();
+        let line = line.map_or(0, |(at, _)| at + 1);
+        let from = match from < self.text.chars().count() {
+            true => from - (from - line) % PART,
+            false => from,
+        };
         let text: Vec<char> = self.text.chars().skip(from).take(PART + 1).collect();
         let more = text.len() > PART;
         let whole = text.iter().take(PART).rposition(|letter| *letter == '\n');
@@ -945,5 +954,16 @@ mod tests {
             (format!("{CUT}{}", "가".repeat(5)), PART + 5)
         );
         assert_eq!(page.part(99_999), (String::new(), 99_999));
+        // Nor does it begin in the middle of a value because the agent says so.
+        let page = Page::made_up(
+            "",
+            &format!("one\nsid=0123456789\n{}", "a".repeat(PART + 9)),
+        );
+        for (from, begins, next) in [(0, "one\n", 19), (12, "sid=", 19), (30, "aaa", 19 + PART)] {
+            let (part, at) = page.part(from);
+            assert!(part.starts_with(begins) && at == next, "{from}: {at}");
+        }
+        let last = page.part(19 + PART + 5);
+        assert_eq!(last, (format!("{CUT}{}", "a".repeat(9)), 19 + PART + 9));
     }
 }

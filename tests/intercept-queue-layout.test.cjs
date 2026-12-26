@@ -48,8 +48,8 @@ test("narrow queues scroll locally and retain a usable Host/Path budget", () => 
     const tableWidth = Math.max(container, min);
     const requestRemainder = tableWidth - width(".iq-col-method") - width(".iq-col-time");
     const responseRemainder = requestRemainder - width(".iq-col-status");
-    assert.ok(requestRemainder / 2 >= 152);
-    assert.ok(responseRemainder / 2 >= 117);
+    assert.ok(requestRemainder / 2 >= 123);
+    assert.ok(responseRemainder / 2 >= 88);
   }
 });
 

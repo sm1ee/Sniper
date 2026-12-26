@@ -7,9 +7,14 @@
 use std::process::Stdio;
 
 use sniper::{
-    agent::{acts, hidden::Unseen},
+    agent::{
+        acts,
+        hidden::{tells, Unseen},
+    },
+    model::places_in,
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
     session::SessionListing,
+    tcp_capture::{Direction, Protocol, TcpConnection, TcpSource},
 };
 
 use super::*;
@@ -38,6 +43,8 @@ const NOT_OFFERED: &[&str] = &[
     "capture.http.get",
     "capture.http.compare",
     "capture.http.search",
+    // It names a file of this machine.
+    "capture.http.import",
     "capture.http.replay",
     "capture.http.fuzzer",
     // One it opened could not be driven: browser_do opens its own.
@@ -52,6 +59,8 @@ const NOT_OFFERED: &[&str] = &[
     "sign_in.save",
     "sign_in.update",
     "sign_in.remove",
+    // Only the person can bring the file back.
+    "target.service_map.definition.remove",
     "target.service_map.get",
     "tcp.raw",
 ];
@@ -63,6 +72,7 @@ const NOT_TAKEN: &[&str] = &[
     "files",
     "request_file",
     "response_file",
+    "output_file",
     "stdin",
     "token",
     "token_stdin",
@@ -98,9 +108,31 @@ const CONTENT: &[(&str, &str)] = &[
     ),
 ];
 
-/// Operations that print all they have, a tab with the bodies it holds. The
-/// agent reads them as rows, and `from` goes on.
-const LISTS: &[&str] = &["session.list", "replay.list"];
+/// Operations that print all they have: a tab with the bodies it holds, a
+/// connection as pieces of base64. The agent reads them in parts, and these
+/// fields, which the command line does not have, go on.
+const READ_ON: &[(&str, &[(&str, &str)])] = &[
+    ("session.list", ROW),
+    ("replay.list", ROW),
+    ("tcp.list", ROW),
+    (
+        "tcp.get",
+        &[
+            (
+                "turn",
+                "Read on from this turn, as the last line of an answer says.",
+            ),
+            (
+                "from",
+                "With `turn`: read on in it from this character, or byte of a binary one.",
+            ),
+        ],
+    ),
+];
+const ROW: &[(&str, &str)] = &[(
+    "from",
+    "The row to read on from, as the last line of an answer says.",
+)];
 /// Rows of a list in one answer.
 const LIST_ROWS: usize = 100;
 
@@ -118,9 +150,12 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     ("--clear-color", "`clear_color`"),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
+    ("findings.get", "findings_read"),
+    (" findings.list with hidden names them.", ""),
     (
-        "bytes as base64 chunks",
-        "chunks, as text or the first bytes as hex,",
+        "its captured bytes as base64 chunks in the order they were read, each with its \
+         direction and offset, and the reads intercept held",
+        "what each side sent, in turns, as text or as hex, and what Intercept changed or dropped",
     ),
     (
         "the bytes as base64",
@@ -187,6 +222,11 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     (
         "capture.proxy.",
         "the upstream proxy",
+        Some("capture-settings"),
+    ),
+    (
+        "capture.connect_elsewhere.",
+        "Connect elsewhere",
         Some("capture-settings"),
     ),
     ("capture.oast.", "OAST", Some("oast")),
@@ -359,7 +399,7 @@ pub(super) fn tool_list() -> Vec<Value> {
                 "payloads": texts("The values to put in."),
                 "payload_lists": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "In place of payloads: a list for each position, in their order. The first request takes the first value of each list, and so on until the shortest list ends. For pairs, such as a user and the password that goes with it." },
                 "one_at_a_time": { "type": "boolean", "description": "With several positions, change one and leave the others as they are. Otherwise all take the same value." },
-                "url_encode": { "type": "boolean", "description": "Whether to percent-encode values that go into the URL or a form body. Elsewhere, JSON and headers too, they go in as they are. On unless false." },
+                "url_encode": { "type": "boolean", "description": "Whether a value goes in as its place needs it: percent-encoded in the URL or a form body, escaped in a string of a JSON body. Elsewhere, headers and JSON outside a string too, it goes in as it is. On unless false: that is for a value that must end the string, or is escaped already." },
                 "concurrency": number("Requests at the same time. 1 unless given."),
                 "delay_ms": number("Wait this long before each request."),
                 "stop_on": text("Stop when a response contains this text."),
@@ -382,25 +422,56 @@ pub(super) fn tool_list() -> Vec<Value> {
         tool(
             "action_help",
             true,
-            "How to use one operation of `action`: what it does, its fields and examples.",
-            json!({ "operation": text("Such as capture.auto_replace.set.") }),
+            "How to use an operation of `action`: what it does, its fields and examples. Of a \
+             group, the fields of each.",
+            json!({ "operation": text("Such as capture.auto_replace.set, or a group, such as tcp.") }),
             &["operation"],
         ),
     ]
 }
 
+/// Claude Code cuts what a tool says of itself after 2,048 characters, and what
+/// stood behind the cut was not there for the agent. So the names stand here
+/// alone, by the word they begin with, and `action_help` has the rest.
 fn action_text() -> String {
-    let mut text = "Uses the rest of Sniper as the person could. Sniper asks the person before a \
-         change, so do not ask in the chat first: call it when they want it done. It always works \
-         on this session. Where an id of a captured request goes, its number in HTTP can stand, \
-         and a Replay tab goes by its number too. The operations, with their fields:\n"
-        .to_string();
-    for spec in manifest_operations() {
-        if is_offered(spec.operation) {
-            text += &format!("{}({})\n", spec.operation, fields(&spec).join(", "));
+    let mut text =
+        "Uses the rest of Sniper as the person could. Sniper asks them before a change, \
+         so do not ask in the chat first. It works on this session. A captured request goes by \
+         its number in HTTP as its id, and a Replay tab by its number. Ask action_help for the \
+         fields first: of one operation, or of a group, such as tcp. The operations, where \
+         “tcp: list” is tcp.list:"
+            .to_string();
+    let mut before = "";
+    for operation in all_offered() {
+        let (group, name) = grouped(operation);
+        if group != before {
+            text += &format!("\n{group}:");
+            before = group;
         }
+        text += &format!(" {name}");
     }
     text
+}
+
+/// The names of the operations, those of a group beside each other.
+fn all_offered() -> Vec<&'static str> {
+    let names = manifest_operations().into_iter().map(|spec| spec.operation);
+    let mut names: Vec<_> = names.filter(|name| is_offered(name)).collect();
+    names.sort_by_key(|name| grouped(name).0);
+    names
+}
+
+/// The group of an operation, and its name in it. `capture` and `target` have
+/// groups of their own.
+fn grouped(operation: &str) -> (&str, &str) {
+    let dots = match operation.starts_with("capture.") || operation.starts_with("target.") {
+        true => 1,
+        false => 0,
+    };
+    let at = operation.match_indices('.').nth(dots);
+    at.map_or(("", operation), |(at, _)| {
+        (&operation[..at], &operation[at + 1..])
+    })
 }
 
 fn is_offered(operation: &str) -> bool {
@@ -410,7 +481,30 @@ fn is_offered(operation: &str) -> bool {
 fn offered(operation: &str) -> Result<CliOperationSpec> {
     operation_spec(operation.trim())
         .filter(|spec| is_offered(spec.operation))
-        .with_context(|| format!("there is no operation {operation}"))
+        .with_context(|| {
+            format!(
+                "there is no operation {operation}. The nearest: {}",
+                nearest(operation).join(", ")
+            )
+        })
+}
+
+/// The three operations whose names have the most in common with this one, by
+/// the letters that stand beside each other.
+fn nearest(asked: &str) -> Vec<&'static str> {
+    let pairs = |name: &str| -> HashSet<(char, char)> {
+        let name = name.trim().to_lowercase().replace(['_', '-', ' '], ".");
+        name.chars().zip(name.chars().skip(1)).collect()
+    };
+    let asked = pairs(asked);
+    let likeness = |name: &str| {
+        let own = pairs(name);
+        2_000 * own.intersection(&asked).count() / (own.len() + asked.len())
+    };
+    let mut names = all_offered();
+    names.sort_by_cached_key(|name| Reverse(likeness(name)));
+    names.truncate(3);
+    names
 }
 
 /// The fields of an operation that the agent may give.
@@ -425,8 +519,17 @@ fn fields(spec: &CliOperationSpec) -> Vec<String> {
                 || ["tab_id", "label", "group"].contains(&name.as_str())
         })
         .cloned()
-        .chain(LISTS.contains(&spec.operation).then(|| "from".to_string()))
+        .chain(
+            read_on(spec.operation)
+                .iter()
+                .map(|(name, _)| name.to_string()),
+        )
         .collect()
+}
+
+fn read_on(operation: &str) -> &'static [(&'static str, &'static str)] {
+    let found = READ_ON.iter().find(|(name, _)| *name == operation);
+    found.map_or(&[], |(_, fields)| fields)
 }
 
 fn takes_content(operation: &str) -> Option<&'static str> {
@@ -471,8 +574,8 @@ fn help_text(spec: &CliOperationSpec) -> String {
     let required = schema["required"].as_array();
     let mut text = format!("{}\n\nFields:\n", spec.description);
     for name in fields(spec) {
-        if name == "from" && LISTS.contains(&spec.operation) {
-            text += "- from: The row to read on from, as the last line of an answer says.\n";
+        if let Some((_, what)) = read_on(spec.operation).iter().find(|(own, _)| *own == name) {
+            text += &format!("- {name}: {what}\n");
             continue;
         }
         let property = &schema["properties"][&name];
@@ -519,10 +622,32 @@ fn help_text(spec: &CliOperationSpec) -> String {
     for example in examples {
         text += &format!("Example `input`: {example}\n");
     }
+    in_its_words(text)
+}
+
+fn in_its_words(mut text: String) -> String {
     for (words, instead) in COMMAND_LINE_WORDS {
         text = text.replace(words, instead);
     }
     text
+}
+
+/// Every operation whose name begins with these words, with its fields and the
+/// first thing it says of itself.
+fn group_help(start: &str) -> Option<String> {
+    let within = |name: &&str| {
+        let rest = name.strip_prefix(start);
+        rest.is_some_and(|rest| rest.starts_with('.'))
+    };
+    let line = |name: &str| {
+        let spec = operation_spec(name)?;
+        let about = in_its_words(spec.description.to_string());
+        let about = about.split(". ").next()?.trim_end_matches('.');
+        Some(format!("{name}({}): {about}.\n", fields(&spec).join(", ")))
+    };
+    let names = all_offered().into_iter().filter(within);
+    let text: String = names.filter_map(line).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Writes `<id>` for an id in an example. It is nobody's, and one that a
@@ -583,15 +708,6 @@ fn mark(text: &str, shown: &str, positions: &[String]) -> Result<String> {
     Ok(marked + &text[end..])
 }
 
-fn walk(value: &mut Value, change: &mut impl FnMut(&mut String) -> Result<()>) -> Result<()> {
-    match value {
-        Value::String(text) => change(text),
-        Value::Array(items) => items.iter_mut().try_for_each(|item| walk(item, change)),
-        Value::Object(fields) => fields.values_mut().try_for_each(|item| walk(item, change)),
-        _ => Ok(()),
-    }
-}
-
 impl Tools {
     async fn step_at(&self, text: &str, screen: Option<&str>) {
         self.say(json!({ "text": text, "screen": screen })).await;
@@ -644,8 +760,12 @@ impl Tools {
         let mut step = step;
         step["text"] = json!(format!("Went to {text}"));
         step["show"] = json!(true);
-        self.say(step).await;
-        Ok("The person sees it now.".to_string())
+        Ok(match self.say(step).await {
+            true => "The person sees it now.".to_string(),
+            false => {
+                format!("No window shows this session now, so name it in your answer: {text}.")
+            }
+        })
     }
 
     /// The request an attack or a step starts from.
@@ -658,10 +778,13 @@ impl Tools {
             (Some(number), None) => {
                 let record = self.record(number).await?;
                 let mut request = record.editable_request();
+                // None for the HTTP/3 of an imported row, which cannot be sent.
+                let version = normalize_http_version(record.http_version.as_deref());
                 let going = Outgoing {
                     target: keep_captured_target(&mut request)?,
                     request,
-                    http_version: record.http_version.clone(),
+                    http_version: version.map(str::to_string),
+                    unspaced: Vec::new(),
                 };
                 Ok((going, Some(record.id)))
             }
@@ -719,16 +842,20 @@ impl Tools {
         step: StepSave,
         had: Option<&SequenceDefinition>,
     ) -> Result<SequenceStep> {
-        let mut made = match (step.step, step.request, step.tab) {
-            (Some(number), None, None) => had
-                .context("`step` needs the `id` of a sequence")?
-                .steps
-                .get(number.wrapping_sub(1))
-                .cloned()
-                .with_context(|| format!("the sequence has no step {number}"))?,
+        let (mut made, unspaced) = match (step.step, step.request, step.tab) {
+            (Some(number), None, None) => {
+                let step = had
+                    .context("`step` needs the `id` of a sequence")?
+                    .steps
+                    .get(number.wrapping_sub(1))
+                    .cloned()
+                    .with_context(|| format!("the sequence has no step {number}"))?;
+                let unspaced = step.unspaced();
+                (step, unspaced)
+            }
             (None, request, tab) => {
                 let (going, source) = self.start(request, tab).await?;
-                SequenceStep {
+                let step = SequenceStep {
                     id: Uuid::new_v4(),
                     label: String::new(),
                     request: going.request,
@@ -738,7 +865,8 @@ impl Tools {
                     request_text: None,
                     request_parse_error: None,
                     extractions: Vec::new(),
-                }
+                };
+                (step, going.unspaced)
             }
             _ => bail!("give one of `request`, `tab` and `step`"),
         };
@@ -750,18 +878,21 @@ impl Tools {
             ..Default::default()
         };
         let host = made.request.host.clone();
+        let typed = made.request.headers.clone();
         change(&mut made.request, &open, None, &self.secrets)?;
         // A step whose target is not its host can name that host in the URL.
         let whole = open.url.as_deref().map(str::trim);
         if made.request.host != host || whole.is_some_and(is_absolute_http_url) {
             made.target = None;
         }
-        // One that is given another `Host` still goes where it went.
-        if made.target.is_none() {
-            made.target = keep_captured_target(&mut made.request)?;
-        }
-        // It would win over the request that was just changed.
-        made.request_text = None;
+        keep_step_server(&mut made)?;
+        // The old one would win over the request that was just changed. It alone
+        // says which headers have no space after the colon.
+        let unspaced = places_in(&made.request.headers, &typed, &unspaced);
+        let text =
+            build_editable_raw_request_with_version(&made.request, made.http_version.as_deref());
+        let text = without_space(&text, &made.request, &unspaced);
+        made.request_text = Some(text).filter(|_| !unspaced.is_empty());
         made.request_parse_error = None;
         if let Some(label) = step.label {
             made.label = label;
@@ -805,6 +936,10 @@ impl Tools {
         if run.positions.iter().any(|text| text.contains(HIDDEN)) {
             bail!("a hidden value cannot be a position");
         }
+        let mut payloads = run.payload_lists.iter().flatten().chain(&run.payloads);
+        if let Some(text) = payloads.find(|text| text.contains(HIDDEN)) {
+            bail!("{text} would go out as this text: take a payload that you know");
+        }
         let _alone = self.sending.lock().await;
         let (going, source) = self.start(run.request, run.tab).await?;
         let version = going.http_version.as_deref();
@@ -817,12 +952,15 @@ impl Tools {
         let mut lists: Vec<_> = run.positions.iter().zip(run.payload_lists).collect();
         lists.sort_by_key(|(position, _)| text.find(position.as_str()));
         run.payload_lists = lists.into_iter().map(|(_, list)| list).collect();
+        // Not before: the agent names its positions as it was shown the request.
+        let text = without_space(&text, &going.request, &going.unspaced);
         let template = parse_fuzzer_template(&text, Some(&going.request))?;
         let payload = FuzzerRunPayload {
             session_id: Some(self.session),
             expected_active_session_id: None,
             expected_workspace_revision: None,
             template: template.request.clone(),
+            unspaced: template.request.unspaced_in(&text),
             payloads: run.payloads.clone(),
             payload_lists: run.payload_lists.clone(),
             source_transaction_id: source,
@@ -992,7 +1130,11 @@ impl Tools {
     }
 
     pub(super) fn action_help(&self, help: ActionHelp) -> Result<String> {
-        Ok(help_text(&offered(&help.operation)?))
+        let name = help.operation.trim().trim_end_matches(['.', ':', '*']);
+        match group_help(name) {
+            Some(group) if operation_spec(name).is_none() => Ok(group),
+            _ => Ok(help_text(&offered(name)?)),
+        }
     }
 
     pub(super) async fn action(&self, action: Action) -> Result<String> {
@@ -1009,7 +1151,19 @@ impl Tools {
         if Value::Object(input.clone()).to_string().contains(HIDDEN) {
             bail!("a hidden value cannot be given here: leave the field out");
         }
-        self.name_ids(&mut input).await?;
+        let mut places = HashMap::new();
+        for (name, _) in read_on(operation) {
+            if let Some(place) = input.remove(*name) {
+                let place = place.as_u64();
+                let place = place.with_context(|| format!("`{name}` is a number"))?;
+                places.insert(*name, usize::try_from(place)?);
+            }
+        }
+        let going_on = |name: &str| places.get(name).copied();
+        // The id of a template is a name, which may be digits alone.
+        if !operation.starts_with("templates.") {
+            self.name_ids(operation, &mut input).await?;
+        }
         let properties = &spec.input_schema["properties"];
         if properties.get("session_id").is_some() {
             input.insert("session_id".to_string(), json!(self.session));
@@ -1034,13 +1188,27 @@ impl Tools {
             }
             None => None,
         };
-        let mut data = match LISTS.contains(&operation) {
-            true => json!(self.list(operation, input.get("from")).await?),
-            false => {
+        let (from, turn) = (going_on("from"), going_on("turn"));
+        if operation.starts_with("session.") {
+            let sessions: Vec<Value> = self.get("/api/sessions/activity").await?;
+            let ids = sessions.iter().filter_map(|session| session["id"].as_str());
+            let mut secrets = self.secrets.lock().unwrap();
+            secrets.sessions.extend(ids.map(str::to_string));
+        }
+        let mut data = match operation {
+            "session.list" | "replay.list" | "tcp.list" => {
+                json!(self.list(operation, input, from.unwrap_or(0)).await?)
+            }
+            _ => {
                 self.operate(operation, &Value::Object(input), content)
                     .await?
             }
         };
+        if let "tcp.get" | "tcp.replay" = operation {
+            let connection = serde_json::from_value(data)?;
+            let read = self.connection(&connection, turn.unwrap_or(1), from.unwrap_or(0));
+            data = json!(read.await?);
+        }
         if operation == "capture.browser.list" {
             let shared: Value = self.get("/api/browser/share-sign-ins").await?;
             data = json!({ "share_sign_ins": shared["enabled"], "browsers": data });
@@ -1074,13 +1242,22 @@ impl Tools {
         })
     }
 
-    /// The Replay tabs or the sessions, one line each.
-    async fn list(&self, operation: &str, from: Option<&Value>) -> Result<String> {
-        let from = match from {
-            Some(from) => from.as_u64().context("`from` is a number")? as usize,
-            None => 0,
-        };
-        let rows: Vec<String> = if operation == "session.list" {
+    /// The Replay tabs, the sessions or the relayed connections, one line each.
+    async fn list(
+        &self,
+        operation: &str,
+        input: serde_json::Map<String, Value>,
+        from: usize,
+    ) -> Result<String> {
+        let mut note = "";
+        let rows: Vec<String> = if operation == "tcp.list" {
+            let mut found = self.operate(operation, &Value::Object(input), None).await?;
+            if found["truncated"] == true {
+                note = "\nThe search stopped at its limit: older connections were not searched.";
+            }
+            let found: Vec<TcpConnection> = serde_json::from_value(found["connections"].take())?;
+            found.iter().map(connection_text).collect()
+        } else if operation == "session.list" {
             let mut sessions: Vec<SessionListing> = self.get("/api/sessions").await?;
             let doing: Vec<Value> = self.get("/api/sessions/activity").await?;
             // What captured last, as the list in the window sorts by use.
@@ -1107,7 +1284,7 @@ impl Tools {
         let total = rows.len();
         let shown: Vec<_> = rows.into_iter().skip(from).take(LIST_ROWS).collect();
         let end = from + shown.len();
-        Ok(match (total, shown.len()) {
+        let text = match (total, shown.len()) {
             (0, _) => "There is none.".to_string(),
             (_, 0) => format!("There are {total}."),
             _ if end < total => format!(
@@ -1115,7 +1292,118 @@ impl Tools {
                 shown.join("\n")
             ),
             _ => shown.join("\n"),
-        })
+        };
+        Ok(text + note)
+    }
+
+    /// What was relayed on one connection, in turns: all that one side sent
+    /// until the other did. A value can lie across two reads, so a turn is
+    /// looked at whole before a part of it is shown.
+    async fn connection(
+        &self,
+        connection: &TcpConnection,
+        turn: usize,
+        from: usize,
+    ) -> Result<String> {
+        // No text has it, once it is taken out.
+        const END: &str = "\n\u{e000}\n";
+        let side = |direction| match direction {
+            Direction::ClientToServer => "to the server",
+            Direction::ServerToClient => "back",
+        };
+        let mut turns: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut last = None;
+        for chunk in &connection.chunks {
+            let bytes = STANDARD.decode(&chunk.data_base64)?;
+            // A datagram is one by itself.
+            let goes_on = last == Some(chunk.direction) && connection.protocol == Protocol::Tcp;
+            match turns.last_mut().filter(|_| goes_on) {
+                Some((_, sent)) => sent.extend(bytes),
+                None => turns.push((side(chunk.direction).to_string(), bytes)),
+            }
+            last = Some(chunk.direction);
+        }
+        for event in &connection.intercept_events {
+            let did = match event.edited {
+                true => "changed",
+                false if event.state == "dropped" => "dropped",
+                false => continue,
+            };
+            let held = event.original_base64.as_deref().unwrap_or_default();
+            let way = side(event.direction);
+            let what = format!("{way}, {did} in Intercept, as it was before");
+            turns.push((what, STANDARD.decode(held)?));
+        }
+        let mut text = connection_text(connection) + "\n";
+        if turns.is_empty() {
+            return Ok(text + "No bytes were recorded.");
+        }
+        let first = turn.max(1) - 1;
+        if first >= turns.len() {
+            bail!("it has {} turns", turns.len());
+        }
+        let (mut room, mut texts, mut binary) = (BODY_PART, Vec::new(), Vec::new());
+        let mut page = Vec::new();
+        for (at, (what, bytes)) in turns.iter().enumerate().skip(first) {
+            if room == 0 || from > 0 && !page.is_empty() {
+                break;
+            }
+            let plain = std::str::from_utf8(bytes).ok().filter(|text| {
+                !text.contains(|it: char| it.is_control() && !matches!(it, '\t' | '\r' | '\n'))
+            });
+            let takes = match plain {
+                Some(plain) => {
+                    let plain = plain.replace('\u{e000}', "\u{fffd}");
+                    let answer = plain.trim();
+                    let asked = at
+                        .checked_sub(1)
+                        .and_then(|before| asks_for(&turns[before].1));
+                    texts.push(match asked.is_some_and(|name| tells(&name, answer, true)) {
+                        true => plain.replace(answer, &self.stand_in(answer)),
+                        false => self.raw_text(&plain, true),
+                    });
+                    plain.chars().count()
+                }
+                None => {
+                    binary.push(bytes.clone());
+                    // A row of hex is about five times as long.
+                    bytes.len().clamp(16, BYTES_PART) * 6
+                }
+            };
+            page.push((what, bytes.len(), plain.is_some(), room));
+            room = room.saturating_sub(takes);
+        }
+        let texts = self.hide(&texts.join(END)).await?;
+        let mut texts = texts.split(END);
+        let mut binary = self.bytes_text(&binary, from).await?.into_iter();
+        for (at, (what, length, is_text, room)) in page.iter().enumerate() {
+            let number = first + at + 1;
+            let (part, end, total) = if *is_text {
+                let whole = texts.next().unwrap_or_default();
+                let part: String = whole.chars().skip(from).take(*room).collect();
+                let end = from + part.chars().count();
+                (part, end, whole.chars().count())
+            } else {
+                let part = binary.next().unwrap_or_default();
+                (part, from.saturating_add(BYTES_PART).min(*length), *length)
+            };
+            text += &format!("\n{number}. {what}, {length} bytes:\n{part}\n");
+            if end < total {
+                text += &format!("[`turn`: {number} with `from`: {end} goes on in it.]\n");
+            }
+        }
+        if connection.capture_truncated {
+            text += "\nSniper recorded only the beginning of this connection.\n";
+        }
+        let end = first + page.len();
+        if end < turns.len() {
+            text += &format!(
+                "\n[{end} of {} turns. `turn`: {} goes on.]",
+                turns.len(),
+                end + 1
+            );
+        }
+        Ok(text)
     }
 
     /// Runs one operation of this program in a process of its own: it prints
@@ -1173,8 +1461,14 @@ impl Tools {
         }
     }
 
-    /// The numbers the person sees, as the ids the operations take.
-    async fn name_ids(&self, input: &mut serde_json::Map<String, Value>) -> Result<()> {
+    /// The numbers the person sees, as the ids the operations take, and a
+    /// finding by what findings_read says of its id.
+    async fn name_ids(
+        &self,
+        operation: &str,
+        input: &mut serde_json::Map<String, Value>,
+    ) -> Result<()> {
+        let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
         for (name, value) in input {
             match name.as_str() {
                 "id" | "ids" | "transaction_id" => {
@@ -1183,17 +1477,16 @@ impl Tools {
                         value => std::slice::from_mut(value),
                     };
                     for value in values {
-                        if let Some(number) = value.as_u64() {
+                        if operation.starts_with("findings.") {
+                            *value = json!(self.finding_id(operation, value).await?);
+                        } else if let Some(number) = number(value) {
                             *value = json!(self.record(number).await?.id);
                         }
                     }
                 }
                 "tab_id" => {
-                    let number = value
-                        .as_u64()
-                        .or_else(|| value.as_str()?.parse().ok())
-                        .and_then(|number| usize::try_from(number).ok());
-                    if let Some(number) = number {
+                    let number = number(value).map(usize::try_from);
+                    if let Some(Ok(number)) = number {
                         let tab = self.tab(|tab| tab.sequence == number).await?;
                         let (_, tab) =
                             tab.with_context(|| format!("there is no Replay tab {number}"))?;
@@ -1206,8 +1499,20 @@ impl Tools {
         Ok(())
     }
 
+    async fn finding_id(&self, operation: &str, given: &Value) -> Result<Uuid> {
+        let given = given.as_str().map_or(given.to_string(), str::to_string);
+        if let Ok(id) = Uuid::parse_str(given.trim()) {
+            return Ok(id);
+        }
+        let hidden = operation == "findings.unhide";
+        let path = format!("/api/findings?hidden={hidden}");
+        let path = session_query_path(&path, Some(self.session));
+        let findings: Vec<FindingSummary> = self.get(&path).await?;
+        Ok(finding_of(&findings, &given)?.id)
+    }
+
     /// `content` with the values that were not shown: only ones that what it
-    /// changes holds already.
+    /// changes holds already, each in the same field.
     async fn put_back(
         &self,
         operation: &str,
@@ -1224,24 +1529,28 @@ impl Tools {
             "capture.intercept.forward" => (format!("/api/intercepts/{id}"), false),
             _ => (format!("/api/response-intercepts/{id}"), false),
         };
-        let mut now: Value = self
+        let now: Value = self
             .get(&session_query_path(&path, Some(self.session)))
             .await?;
-        let mut held = Vec::new();
-        walk(&mut now, &mut |text| {
-            held.push(text.clone());
-            Ok(())
-        })?;
-        let back = |text: &str| self.secrets.lock().unwrap().put_back(text, &held);
-        if !json {
-            return back(&content);
+        // `mask` takes numbers for what it hides.
+        let secrets = self.secrets.lock().unwrap().clone();
+        if json {
+            let content: Value = serde_json::from_str(&content).context("`content` is not JSON")?;
+            let mask = |text: &str| {
+                let mut value = serde_json::from_str(text).unwrap_or_default();
+                self.mask_all(&mut value, &mut Vec::new());
+                value.to_string()
+            };
+            return secrets.put_back(&content.to_string(), &[now.to_string()], &mask);
         }
-        let mut content: Value = serde_json::from_str(&content).context("`content` is not JSON")?;
-        walk(&mut content, &mut |text| {
-            *text = back(text)?;
-            Ok(())
-        })?;
-        Ok(content.to_string())
+        let message = now.get("request").unwrap_or(&now["response"]);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let mut held = format!("{} {}\n", text(&message["method"]), text(&message["path"]));
+        for header in message["headers"].as_array().into_iter().flatten() {
+            held += &format!("{}: {}\n", text(&header["name"]), text(&header["value"]));
+        }
+        held += &format!("\n{}", text(&message["body"]));
+        secrets.put_back(&content, &[held], &|text| self.raw_text(text, false))
     }
 
     /// Hides what signs in where the shape of an answer shows it. The rest is
@@ -1257,21 +1566,25 @@ impl Tools {
             Value::Object(fields) => fields,
             _ => return,
         };
-        if let (Some(name), Some(header)) = (
-            fields.get("name").and_then(Value::as_str),
-            fields.get("value").and_then(Value::as_str),
-        ) {
-            let shown = mask(name, header, &|value| self.stand_in(value));
-            fields.insert("value".to_string(), json!(shown));
-        }
-        // A parameter, with a few of the values it was sent with.
+        // The name is a field of its own: a header, a parameter with a few of
+        // the values it was sent with, a field that answers had.
         if let Some(name) = fields.get("name").and_then(Value::as_str) {
             let name = name.to_string();
-            let sent = fields.get_mut("examples").and_then(Value::as_array_mut);
-            for value in sent.into_iter().flatten() {
-                if let Some(text) = value.as_str() {
-                    *value = json!(mask(&name, text, &|value| self.stand_in(value)));
+            let is_header = fields.len() == 2;
+            let place = fields.get("location").and_then(Value::as_str);
+            let typed = place.is_some_and(|place| matches!(place, "query" | "form"));
+            // A field that answers had has its value once more, as JSON.
+            let its_json = fields.get("value").map(Value::to_string);
+            let is_twice =
+                its_json.is_some() && fields.get("text") == its_json.map(Value::from).as_ref();
+            for field in ["value", "examples"] {
+                if let Some(value) = fields.get_mut(field) {
+                    self.mask_named(&name, value, is_header, typed);
                 }
+            }
+            if is_twice {
+                let shown = fields["value"].to_string();
+                fields.insert("text".to_string(), json!(shown));
             }
         }
         leave_out_taken(fields);
@@ -1297,6 +1610,27 @@ impl Tools {
             } else if matches!(name.as_str(), "request_text" | "raw_data" | "replace") {
                 *text = self.raw_text(text, name == "raw_data");
             }
+        }
+    }
+
+    /// A value, or each of a list, by a name that stands in another field.
+    fn mask_named(&self, name: &str, value: &mut Value, is_header: bool, typed: bool) {
+        let text = match value {
+            Value::Array(items) => {
+                return items
+                    .iter_mut()
+                    .for_each(|item| self.mask_named(name, item, is_header, typed))
+            }
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => return,
+        };
+        let shown = match !is_header && tells(name, &text, typed) {
+            true => self.stand_in(&text),
+            false => mask(name, &text, &|value| self.stand_in(value)),
+        };
+        if shown != text {
+            *value = json!(shown);
         }
     }
 
@@ -1365,6 +1699,56 @@ fn tab_text(tab: &ReplayTabState) -> String {
         text += ", pinned";
     }
     text
+}
+
+/// What a prompt at the end of a turn asks for, as in `Password: `.
+fn asks_for(turn: &[u8]) -> Option<String> {
+    let end = &turn[turn.len().saturating_sub(80)..];
+    let end = String::from_utf8_lossy(end);
+    let words = end.trim_end().strip_suffix(':')?;
+    words.split_whitespace().next_back().map(str::to_string)
+}
+
+/// A relayed connection in a list, without its bytes.
+fn connection_text(of: &TcpConnection) -> String {
+    let protocol = match of.protocol {
+        Protocol::Tcp => "TCP",
+        Protocol::Udp => "UDP",
+    };
+    let mut facts = Vec::new();
+    match of.source {
+        TcpSource::Listener if of.local_port != 0 => {
+            facts.push(format!("listener port {}", of.local_port));
+        }
+        TcpSource::Listener | TcpSource::Unknown => {}
+        TcpSource::Replay => facts.push("sent from Sniper".to_string()),
+        TcpSource::Connect => facts.push("a CONNECT tunnel".to_string()),
+        TcpSource::Passthrough => facts.push("a passthrough tunnel".to_string()),
+    }
+    if of.client_tls || of.server_tls {
+        facts.push("TLS".to_string());
+    }
+    facts.push(match &of.failure {
+        Some(why) => format!(
+            "{} ({})",
+            of.status,
+            json!(why).as_str().unwrap_or_default()
+        ),
+        None => of.status.clone(),
+    });
+    let time = of.started_at.format("%Y-%m-%d %H:%M:%S UTC");
+    let from = match of.source {
+        TcpSource::Replay => String::new(),
+        _ => format!(" from {}", of.peer),
+    };
+    format!(
+        "{protocol} {}{from}: {}, {} bytes to the server, {} back, {time}, id {}",
+        of.target,
+        facts.join(", "),
+        of.client_bytes,
+        of.server_bytes,
+        of.id
+    )
 }
 
 /// An origin as History writes it, with no default port.
@@ -1565,21 +1949,63 @@ mod tests {
         assert!(evidence.contains(r#"{"evidence_id":"<evidence_id>","variant":"current"}"#));
     }
 
+    // It was cut in the middle: what stood after `capture.` was not there.
+    #[test]
+    fn the_list_of_operations_is_whole_and_leads_on() {
+        for tool in super::super::tool_list() {
+            let length = tool["description"].as_str().unwrap().chars().count();
+            assert!(length <= 2_048, "{}: {length}", tool["name"]);
+        }
+        let text = action_text();
+        let listed: Vec<String> = (text.lines().skip(1))
+            .flat_map(|line| {
+                let (group, names) = line.split_once(": ").unwrap();
+                names.split(' ').map(move |name| format!("{group}.{name}"))
+            })
+            .collect();
+        assert_eq!(listed, all_offered(), "{text}");
+        assert!(listed.len() > 100);
+
+        let group = group_help("tcp").unwrap();
+        assert!(group.contains("tcp.list(contains, kind, from): List recorded connections"));
+        assert!(group.contains("tcp.intercept.get("), "{group}");
+        assert_eq!(group_help("tcp.intercept").unwrap().lines().count(), 2);
+        // `capture.intercept_rule` is another one.
+        let group = group_help("capture.intercept").unwrap();
+        assert!(!group.contains("intercept_rule"), "{group}");
+        assert!(group_help("tc").is_none() && group_help("tcp.list").is_none());
+
+        for (asked, first) in [
+            ("tcp.connections.list", "tcp.list"),
+            ("tcp_get", "tcp.get"),
+            ("websocket.get", "capture.websocket.get"),
+            ("capture.auto-replace.set", "capture.auto_replace.set"),
+            ("proxy.configure", "capture.proxy.configure"),
+        ] {
+            let error = offered(asked).map(|_| ()).unwrap_err().to_string();
+            let near = error.split("The nearest: ").nth(1).unwrap();
+            let near: Vec<_> = near.split(", ").collect();
+            assert!(near.contains(&first) && near.len() == 3, "{error}");
+        }
+    }
+
     #[test]
     fn what_is_offered_leads_to_no_file_and_no_other_session() {
-        let text = action_text();
         for operation in [
-            "scope.set(",
-            "capture.intercept.on(",
-            "capture.http.unread(",
-            "sequence.run(",
-            "session.create(",
+            "scope.set",
+            "capture.intercept.on",
+            "capture.http.unread",
+            "sequence.run",
+            "session.create",
+            "tcp.list",
         ] {
-            assert!(text.contains(operation), "{operation}");
+            assert!(offered(operation).is_ok(), "{operation}");
         }
         for operation in [
             "replay.send",
             "capture.browser.open",
+            "capture.http.import",
+            "target.service_map.definition.remove",
             "skills.install",
             "saved.v1",
             "schema",

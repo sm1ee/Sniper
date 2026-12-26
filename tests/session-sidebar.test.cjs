@@ -1184,8 +1184,8 @@ test("a row begins with what the session is doing: a job running, one that ended
     assert.equal(row(id).match(/session-sidebar-status/g).length, 1, id);
     assert.doesNotMatch(row(id), /session-sidebar-running|session-sidebar-finished/, id);
   }
-  // Which port is still said at the row's other end.
-  assert.match(row("busy"), /<span class="session-sidebar-port"[^>]*>:18082<\/span><\/button>/);
+  // Which port is still said, at the end of the second line.
+  assert.match(row("busy"), /<span class="session-sidebar-port"[^>]*>:18082<\/span><\/span><\/span><\/button>/);
 
   // When HTTP capture is paused, a fed session shows the amber paused dot instead of green.
   f.state.sessionActivity.set("main", activity({ active: true, capturePaused: true }));
@@ -1302,6 +1302,16 @@ test("a row shows the port a session relays TCP from, and its tooltip where to",
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
   assert.match(css, /^\.session-sidebar-tcp \{[^}]*color: var\(--text-dim\);[^}]*font-size: var\(--font-xs\);[^}]*font-variant-numeric: tabular-nums;/m);
   assert.match(css, /^\.session-sidebar-tcp\.failed \{\s*color: var\(--danger\);/m);
+});
+
+test("the name has the first line, with only what is held beside it: the ports stand under it", () => {
+  const f = fixture({ sessions: [session("a", "01")], activeId: "a" });
+  f.state.settings = { proxy_addr: "127.0.0.1:8080" };
+  f.context.applySessionActivity([{ id: "a", name: "Session a", running: [], held: 6, active: true,
+    tcp: [{ local_port: 9000, target: "example.com:7000", udp: false, running: true }] }]);
+  const [, first, second] = f.els.sessionSidebarList.innerHTML.split('<span class="session-sidebar-line">');
+  assert.match(first, /^<span class="session-sidebar-name">Session a<\/span><span class="findings-badge session-sidebar-held" title="6 held in Intercept">6<\/span><\/span>$/);
+  assert.match(second, />tcp:9000<.*>:8080</);
 });
 
 // ── a pin under the pointer ──

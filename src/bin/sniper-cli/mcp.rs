@@ -7,24 +7,24 @@
 //! and sign-in headers. The requests it makes carry them all the same.
 
 use std::{
+    cell::RefCell,
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, named, Text, CUT},
-        pictures,
+        hidden::{encoded, from_its_key, in_headers, named, tells, Text, CUT, SHORTEST},
+        pictures, File,
     },
     browser::drive,
     model::MessageRecord,
-    not_called::{NotCalled, NotCalledList},
+    not_called::NotCalledList,
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
-    service_map_auth::mask,
-    sign_ins,
+    service_map_auth, sign_ins,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -113,7 +113,9 @@ pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<
                 let (tools, answers) = (tools.clone(), answers.clone());
                 let name = id.to_string();
                 let call = tokio::spawn(async move {
-                    let (text, picture, failed) = match tools.call(&message["params"]).await {
+                    let called = tools.call(&message["params"]);
+                    let called = READ_AT.scope(RefCell::default(), called).await;
+                    let (text, picture, failed) = match called {
                         Ok((text, picture)) => (text, picture, false),
                         Err(error) => (format!("{error:#}"), None, true),
                     };
@@ -172,7 +174,8 @@ fn tool_list() -> Vec<Value> {
             true,
             "Requests captured in this session, newest first: number, method, URL, status, type and size. \
              To read client code, search `mime` javascript for what matters in it, such as postMessage, innerHTML or location, \
-             then give `request` for every place in one file.",
+             then give `request` for every place in one file. \
+             What was relayed over TCP and UDP is in `action`: tcp.list and tcp.get.",
             json!({
                 "contains": text("Text to find in URLs, headers and bodies. Shows where it is, and which request had it first."),
                 "query": text("Text to find in the method, host, path, status or type, or the beginning of a URL."),
@@ -185,6 +188,7 @@ fn tool_list() -> Vec<Value> {
                 "around": number("Characters to show on either side of `contains`, 40 unless given, 400 at most."),
                 "request": number("Looks for `contains` in the bodies of this request alone and gives every place, with its position for request_read."),
                 "from": number("With `request`: go on from this place."),
+                "browser_requests": { "type": "boolean", "description": "Also what the browser sent by itself, for updates and its own services. Left out unless true." },
             }),
             &[],
         ),
@@ -193,7 +197,8 @@ fn tool_list() -> Vec<Value> {
             true,
             "One captured request with its response and what Sniper changed in them, or the request in a Replay tab. \
              A long body comes in parts. A response that is a picture comes with the picture. \
-             The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
+             The values of cookies and sign-in headers are hidden and numbered: the same number is the same value. \
+             A number that begins with 0 is of a value under 16 characters, and says nothing about two of them.",
             json!({
                 "request": number("Its number in HTTP."),
                 "compared_to": number("The number of another request: gives only what differs between the response of that one and of this one."),
@@ -235,7 +240,8 @@ fn tool_list() -> Vec<Value> {
                     "type": "object",
                     "additionalProperties": { "type": ["string", "array", "null"], "items": { "type": "string" } },
                     "description": "Headers to set. A text sets the header once, a list as many times as it has texts, and null removes it. \
-                        Where you want a hidden value back, write what stands for it.",
+                        In the field where a hidden value stood, write what stands for it. One whose number begins with 0 \
+                        goes back only to the host it was read at.",
                 },
                 "body": text("The new body. Content-Length follows it."),
                 "sign_in_from": {
@@ -299,6 +305,31 @@ fn tool_list() -> Vec<Value> {
             &["request", "title", "severity", "detail"],
         ),
         tool(
+            "file_write",
+            false,
+            "Makes a text file that the person can look at and save. Use it for a report, a table or a page \
+             that they ask for as a file, such as Markdown, CSV or HTML, and not for a short answer. \
+             What stands for a hidden value stays in it as it is.",
+            json!({
+                "name": text("Its name, such as report.md."),
+                "text": text("All that is in it."),
+            }),
+            &["name", "text"],
+        ),
+        tool(
+            "file_read",
+            true,
+            "A text file of this conversation, in parts: one that the person sent, or one you made. \
+             Its values that sign in are hidden.",
+            json!({
+                "file": text("Its name. Of two with the same name it is the last one."),
+                "from_line": number("Read on from this line."),
+                "lines": number("How many lines at most."),
+                "from_character": number("Read on in a line that is longer than a part."),
+            }),
+            &["file"],
+        ),
+        tool(
             "browser_read",
             true,
             "The page you have open in the browser, as text. What can be used has a mark such as @21.",
@@ -357,7 +388,8 @@ struct Tools {
     /// Held while a request waits for the person and goes out: the tab they
     /// look at stays as it is, and one card is up at a time.
     sending: tokio::sync::Mutex<()>,
-    /// The tabs this run opened, by number. It changes and sends no other.
+    /// The agent's tabs that this run opened or used, by number. It changes and
+    /// sends no other.
     opened: Mutex<HashMap<usize, String>>,
     /// What to keep out of bodies and messages too.
     secrets: Mutex<Secrets>,
@@ -366,22 +398,84 @@ struct Tools {
     fuzzer_text: Mutex<Option<String>>,
 }
 
-/// The number of each value the agent was told is hidden.
-#[derive(Default)]
-struct Secrets(HashMap<String, usize>);
+tokio::task_local! {
+    /// The place of the request that a call shows, once it knows it.
+    static READ_AT: RefCell<String>;
+}
+
+/// From here on, what a call hides was read at the place of a request.
+fn read_at(place: Result<String, String>) {
+    let _ = READ_AT.try_with(|at| at.replace(place.unwrap_or_default()));
+}
+
+/// What stands for each value that the agent was told is hidden.
+#[derive(Clone, Default)]
+struct Secrets {
+    /// The number of a long value, the same in every answer.
+    numbers: HashMap<String, usize>,
+    /// The short ones, each as often as it was shown, with the place where it
+    /// was read. A guess can be one of those, so no number says that two places
+    /// have the same.
+    short: Vec<(String, String)>,
+    /// The ids of Sniper's own sessions, which sign in nowhere.
+    sessions: HashSet<String>,
+}
 
 impl Secrets {
-    /// What stands for a value, in every answer.
+    /// What stands for a value. The number of a short one begins with 0, and is
+    /// as long as the next one: a part of a body begins where the last one ended.
     fn stand_in(&mut self, value: &str) -> String {
-        let next = self.0.len() + 1;
-        let number = *self.0.entry(value.to_string()).or_insert(next);
+        if value.len() < SHORTEST {
+            let place = READ_AT.try_with(|at| at.borrow().clone());
+            self.short
+                .push((value.to_string(), place.unwrap_or_default()));
+            return format!("{HIDDEN}: value 0{:05}]", self.short.len());
+        }
+        let next = self.numbers.len() + 1;
+        let number = *self.numbers.entry(value.to_string()).or_insert(next);
         format!("{HIDDEN}: value {number}]")
     }
 
-    /// The values that have a number, as they are and encoded.
+    /// The value that something stands for.
+    fn behind(&self, shown: &str) -> Option<&String> {
+        let number = shown.strip_prefix(HIDDEN)?.strip_prefix(": value ")?;
+        let number = number.strip_suffix(']')?;
+        let at: usize = number.parse().ok()?;
+        match number.starts_with('0') {
+            true => self.short.get(at.checked_sub(1)?).map(|(value, _)| value),
+            false => self
+                .numbers
+                .iter()
+                .find_map(|(value, number)| (*number == at).then_some(value)),
+        }
+    }
+
+    /// Refuses a short value in a header of a request to a place where it was
+    /// not read, whatever it is. It can be the agent's own guess, shown to it
+    /// with a number, and a check of that would tell whether it is right.
+    fn stay_at(&self, place: &str, written: &str) -> Result<()> {
+        for part in written.split(HIDDEN).skip(1) {
+            let number = part.split(']').next().unwrap_or_default();
+            let short = number.strip_prefix(": value 0").and_then(|at| {
+                let at = at.parse::<usize>().ok()?.checked_sub(1)?;
+                self.short.get(at)
+            });
+            if short.is_some_and(|(_, at)| at.is_empty() || at != place) {
+                bail!(
+                    "{HIDDEN}{number}] goes back only to the host it was read at with request_read. \
+                     To take the sign-in of a captured request to another host, start `from` it \
+                     and leave the header out."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The values that have a number of their own, as they are and encoded.
     fn known(&self) -> impl Iterator<Item = String> + '_ {
-        self.0
+        self.numbers
             .keys()
+            .filter(|value| !self.sessions.contains(*value))
             .flat_map(|value| [value.clone(), encoded(value)])
     }
 
@@ -389,28 +483,23 @@ impl Secrets {
     /// that their names tell. `session` is Sniper's own id of the session.
     fn hide(&mut self, text: &str, mut values: HashSet<String>, session: &str) -> Result<String> {
         let mut named = named(text);
+        let is_all = |at: &std::ops::Range<usize>| at.len() == text.len();
         named.retain(|at| {
             let value = &text[at.clone()];
-            value != session && !value.contains(HIDDEN)
+            let is_own = value == session || self.sessions.contains(value);
+            is_all(at) || !is_own && !value.contains(HIDDEN)
         });
         let whole = |at: &std::ops::Range<usize>| {
-            !text[at.end..].starts_with(CUT) && !text[..at.start].ends_with(CUT)
+            !is_all(at) && !text[at.end..].starts_with(CUT) && !text[..at.start].ends_with(CUT)
         };
         let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
         values.extend(named.iter().map(|at| text[at.clone()].to_string()));
         values.extend(self.known());
-        let within = Text::new(text)?;
-        let mut found: Vec<_> = values
-            .iter()
-            .flat_map(|value| {
-                within
-                    .find(value)
-                    .into_iter()
-                    .map(move |at| (at, value.as_str()))
-            })
-            .chain(named.into_iter().map(|at| (at.clone(), &text[at])))
-            .chain(parts.into_iter().map(|at| (at, "")))
-            .collect();
+        // What stands for one is no value, though a site can send it back.
+        values.retain(|value| !value.contains(HIDDEN));
+        let mut found = Text::new(text).find_all(&values);
+        found.extend(named.into_iter().map(|at| (at.clone(), &text[at])));
+        found.extend(parts.into_iter().map(|at| (at, "")));
         // A value can be the beginning of another: the longer one goes. One that
         // is known is told by its number.
         found.sort_by_key(|(at, value)| {
@@ -432,23 +521,109 @@ impl Secrets {
     }
 
     /// A text the agent wrote, with the values it was not shown. Each has to
-    /// be in one of `held`: a value goes back to where it was, and to no
-    /// other place.
-    fn put_back(&self, text: &str, held: &[String]) -> Result<String> {
+    /// stand in one of `held` in the same field: a value goes back to where it
+    /// was, and to no other place. A short one goes to where some value is hidden
+    /// in that field, for a refusal would tell that another one stands there.
+    /// `mask` hides what the shape of an answer shows, as the answer that shows
+    /// this text will.
+    fn put_back(
+        &self,
+        text: &str,
+        held: &[String],
+        mask: &dyn Fn(&str) -> String,
+    ) -> Result<String> {
         let (mut whole, mut rest) = (String::new(), text);
+        let mut put = Vec::new();
+        let as_shown = |text: &str| self.clone().hide(&mask(text), HashSet::new(), "");
+        let mut held_shown = None;
         while let Some(at) = rest.find(HIDDEN) {
             let end = rest[at..].find(']').map(|end| at + end + 1);
             let shown = &rest[at..end.unwrap_or(rest.len())];
-            let value = self.0.iter().find_map(|(value, number)| {
-                (shown == format!("{HIDDEN}: value {number}]")).then_some(value)
-            });
-            let value = value.filter(|value| held.iter().any(|text| text.contains(*value)));
+            let value = self.behind(shown).with_context(|| not_its_field(shown))?;
             whole += &rest[..at];
-            whole += value.with_context(|| format!("{shown} was not here before"))?;
+            let field = field_before(&whole);
+            // JSON can have it with escapes.
+            let escaped = json!(value).to_string();
+            let escaped = escaped[1..escaped.len() - 1].to_string();
+            let is_there = |text: &str, value: &str| {
+                let mut places = text.match_indices(value);
+                places.any(|(at, _)| field_before(&text[..at]) == field)
+            };
+            let value = if value.len() < SHORTEST {
+                if held_shown.is_none() {
+                    let shown: Result<Vec<_>> = held.iter().map(|text| as_shown(text)).collect();
+                    held_shown = Some(shown?);
+                }
+                let mut held = held_shown.iter().flatten();
+                let as_json = serde_json::from_str::<String>(&format!("\"{value}\""));
+                let is_json = field.1.ends_with('"') && as_json.is_err();
+                let value = if is_json { &escaped } else { value };
+                held.any(|text| is_there(text, HIDDEN)).then_some(value)
+            } else {
+                let mut forms = [value, &escaped].into_iter();
+                forms.find(|value| held.iter().any(|text| is_there(text, value)))
+            };
+            let value = value.with_context(|| not_its_field(shown))?;
+            whole += value;
+            put.push((shown, value.clone()));
             rest = &rest[at + shown.len()..];
         }
-        Ok(whole + rest)
+        whole += rest;
+        if put.is_empty() {
+            return Ok(whole);
+        }
+        // The field alone does not say that it is hidden there: `password` is
+        // a label when it has several words.
+        let (had, answer) = (as_shown(text)?, as_shown(&whole)?);
+        for (shown, value) in put {
+            if times_shown(&answer, &value) > times_shown(&had, &value) {
+                bail!(not_its_field(shown));
+            }
+        }
+        Ok(whole)
     }
+}
+
+fn not_its_field(shown: &str) -> String {
+    format!(
+        "{shown} did not stand there: a hidden value goes back only into the field that had it, \
+         written as it was shown"
+    )
+}
+
+/// The field that a value stands in, by the text before it: its name, the signs
+/// behind that, and what it has before the value, such as `Bearer`.
+fn field_before(text: &str) -> (String, String, String) {
+    // No name is longer, and a text can have a value very many times.
+    let text = &text[text.ceil_char_boundary(text.len().saturating_sub(1024))..];
+    let in_name = |letter: char| letter.is_alphanumeric() || "_-.$%".contains(letter);
+    let begins = text.trim_end_matches(|letter| in_name(letter) || letter == ' ');
+    let named = begins.trim_end_matches(|letter| !in_name(letter));
+    let name = &named[named.trim_end_matches(in_name).len()..];
+    let mut inner = text[begins.len()..].trim_start();
+    // An address in it has fields of its own, and the others can change.
+    let lower = inner.to_ascii_lowercase();
+    let ends = ["%26", "%3f", "%3b", "%2526", "%253f", "%253b"];
+    let ends = ends
+        .iter()
+        .filter_map(|end| Some(lower.rfind(end)? + end.len()));
+    if let Some(end) = ends.max().filter(|end| *end < inner.len()) {
+        inner = &inner[end..];
+    }
+    (
+        name.to_ascii_lowercase(),
+        begins[named.len()..].split_whitespace().collect(),
+        inner.to_string(),
+    )
+}
+
+/// How often a value is in a text beside what stands for hidden ones.
+fn times_shown(text: &str, value: &str) -> usize {
+    let mut parts = text.split(HIDDEN);
+    let first = parts.next().unwrap_or_default();
+    let others = parts.filter_map(|part| Some(part.split_once(']')?.1));
+    let parts = std::iter::once(first).chain(others);
+    parts.map(|part| part.matches(value).count()).sum()
 }
 
 #[derive(Deserialize)]
@@ -465,6 +640,8 @@ struct HistorySearch {
     around: Option<usize>,
     request: Option<u64>,
     from: Option<usize>,
+    #[serde(default)]
+    browser_requests: bool,
 }
 
 impl HistorySearch {
@@ -484,6 +661,7 @@ impl HistorySearch {
             mime: self.mime.clone(),
             before_sequence: self.before,
             limit: Some(self.limit.unwrap_or(50).clamp(1, 200)),
+            hide_browser_requests: !self.browser_requests,
             page: true,
             ..Default::default()
         }
@@ -607,6 +785,32 @@ struct FindingAdd {
     shows: Option<Vec<Shows>>,
 }
 
+impl HeaderTexts {
+    fn each(&self) -> &[String] {
+        match self {
+            Self::One(text) => std::slice::from_ref(text),
+            Self::Each(texts) => texts,
+        }
+    }
+}
+
+/// The server says what is wrong with it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileWrite {
+    name: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRead {
+    file: String,
+    from_line: Option<usize>,
+    lines: Option<usize>,
+    from_character: Option<usize>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrowserRead {
@@ -661,6 +865,8 @@ impl Tools {
             "replay_open" => self.replay_open(input(params)?).await,
             "replay_send" => self.replay_send(input(params)?).await,
             "finding_add" => self.finding_add(input(params)?).await,
+            "file_write" => self.file_write(input(params)?).await,
+            "file_read" => self.file_read(input(params)?).await,
             "browser_read" => self.browser_read(input(params)?).await,
             "browser_do" => self.browser_do(input(params)?).await,
             "show" => self.show(input(params)?).await,
@@ -679,14 +885,16 @@ impl Tools {
             .await;
     }
 
-    async fn say(&self, mut step: Value) {
+    /// Whether a window shows it.
+    async fn say(&self, mut step: Value) -> bool {
         // The next program is told these lines too.
         let text = step["text"].as_str().unwrap_or_default();
         let Ok(text) = self.hide(text).await else {
-            return;
+            return false;
         };
         step["text"] = json!(cut(&text, 300));
-        let _ = self.api.post_status("/api/agent/step", &step).await;
+        let said = self.api.post_json("/api/agent/step", &step).await;
+        said.unwrap_or(false)
     }
 
     /// A read with no time limit: a search of a long session takes its time.
@@ -731,7 +939,7 @@ impl Tools {
             None => "Searched HTTP".to_string(),
         };
         self.step(&step, None, None).await;
-        Ok(text + &self.tunnels_text(&search).await?)
+        Ok(text + &self.left_out_text(&search).await?)
     }
 
     /// Every place in the bodies of one request that has a text, in parts.
@@ -794,10 +1002,11 @@ impl Tools {
     async fn search(&self, search: &HistorySearch) -> Result<(String, bool)> {
         let args = search.rows();
         let limit = args.limit.unwrap_or_default();
-        let without_tunnels = match &search.method {
+        let mut without = match &search.method {
             Some(method) if method.trim().eq_ignore_ascii_case("connect") => "",
             _ => "&hide_connect=true",
-        };
+        }
+        .to_string();
         if let Some(value) = &search.contains {
             let args = HistorySearchArgs {
                 query: args.query,
@@ -814,13 +1023,17 @@ impl Tools {
                 byte_budget: Some(1 << 30),
                 ..Default::default()
             };
+            if !search.browser_requests {
+                without += "&hide_browser_requests=true";
+            }
             let path = history_search_path(Some(self.session), &args);
-            let found: Value = self.get(&(path + without_tunnels)).await?;
+            let mut found: Value = self.get(&(path + &without)).await?;
+            self.mask_places(&mut found);
             let matched = found["records_considered"] != 0;
             return Ok((matches_text(&found, limit, search.around()), matched));
         }
         let path = history_list_path(Some(self.session), &args)?;
-        let rows = page_rows(self.get(&(path + without_tunnels)).await?);
+        let rows = page_rows(self.get(&(path + &without)).await?);
         if rows.is_empty() {
             return Ok(("Nothing in HTTP matches.\n".to_string(), false));
         }
@@ -832,31 +1045,70 @@ impl Tools {
         Ok((text, true))
     }
 
-    /// What a search says of the CONNECT tunnels it left out, as the History
-    /// screen leaves them out.
-    async fn tunnels_text(&self, search: &HistorySearch) -> Result<String> {
-        if search.method.is_some() {
-            return Ok(String::new());
+    /// Hides what the server says is hidden in the words around each hit. Those
+    /// in headers are read by their lines, which `around_in_headers` does.
+    fn mask_places(&self, found: &mut Value) {
+        let hits = found["transactions"].as_array_mut().into_iter().flatten();
+        for place in hits.flat_map(|hit| hit["matches"].as_array_mut().into_iter().flatten()) {
+            let side = place["side"].as_str().unwrap_or_default();
+            let hidden = place.get("hidden").filter(|_| !side.ends_with("headers"));
+            let Some(hidden) = hidden.and_then(Value::as_array) else {
+                continue;
+            };
+            let mut words = place["context"].as_str().unwrap_or_default().to_string();
+            for it in hidden.iter().rev() {
+                let at = |end: &str| it[end].as_u64().unwrap_or_default() as usize;
+                let shown = self.stand_in(&words[at("start")..at("end")]);
+                words.replace_range(at("start")..at("end"), &shown);
+            }
+            place["context"] = json!(words);
         }
-        let args = HistoryListArgs {
-            method: Some("CONNECT".to_string()),
-            limit: Some(1),
-            before_sequence: None,
-            // In the order of capture the server stops at the limit, and
-            // knows no total.
-            sort_key: Some("host".to_string()),
-            ..search.rows()
+    }
+
+    /// What a search says of the rows it left out, as the History screen leaves
+    /// them out: the CONNECT tunnels, and what the browser sent by itself.
+    async fn left_out_text(&self, search: &HistorySearch) -> Result<String> {
+        let page = |hide_browser_requests: bool| {
+            let args = HistoryListArgs {
+                limit: Some(1),
+                before_sequence: None,
+                hide_browser_requests,
+                // In the order of capture the server stops at the limit, and
+                // knows no total.
+                sort_key: Some("host".to_string()),
+                ..search.rows()
+            };
+            async move {
+                let path = history_list_path(Some(self.session), &args)?;
+                self.get::<Value>(&(path + "&hide_connect=true")).await
+            }
         };
-        let path = history_list_path(Some(self.session), &args)?;
-        let page: Value = self.get(&path).await?;
-        let left_out = match page["filtered_total"].as_u64().unwrap_or_default() {
-            0 => return Ok(String::new()),
-            1 => "1 CONNECT tunnel is".to_string(),
-            count => format!("{count} CONNECT tunnels are"),
+        let count = |page: &Value, of: &str| page[of].as_u64().unwrap_or_default();
+        let left_out = |count: u64, one: &str, more: &str, how: &str| match count {
+            0 => String::new(),
+            1 => format!("1 {one} is left out: {how} gives it.\n"),
+            count => format!("{count} {more} are left out: {how} gives them.\n"),
         };
-        Ok(format!(
-            "{left_out} left out: `method`: CONNECT gives them.\n"
-        ))
+        let all = page(false).await?;
+        let mut text = match search.method {
+            Some(_) => String::new(),
+            None => left_out(
+                count(&all, "hidden_connect_total"),
+                "CONNECT tunnel",
+                "CONNECT tunnels",
+                "`method`: CONNECT",
+            ),
+        };
+        if !search.browser_requests {
+            let rest = page(true).await?;
+            text += &left_out(
+                count(&all, "filtered_total").saturating_sub(count(&rest, "filtered_total")),
+                "request that the browser sent by itself",
+                "requests that the browser sent by itself",
+                "`browser_requests`: true",
+            );
+        }
+        Ok(text)
     }
 
     async fn rows(&self, args: &HistoryListArgs) -> Result<Vec<TransactionSummary>> {
@@ -910,6 +1162,7 @@ impl Tools {
                     .with_context(|| format!("there is no Replay tab {number}"))?;
                 let label = replay_tab_label(&tab, &workspace.replay.tabs);
                 let going = outgoing(&tab)?;
+                read_at(sign_ins::place(&going.request, going.target.as_ref()));
                 let request = going.request;
                 let read = format!("Read Replay tab “{label}”");
                 self.step(&read, None, Some(&tab.id)).await;
@@ -932,15 +1185,16 @@ impl Tools {
             let before = self.record(number).await?;
             return Ok((self.compared(&before, &record).await?, None));
         }
+        read_at(sign_ins::place_of(&record));
         let record = as_text(record);
         let number = record.sequence;
+        let request = record.editable_request();
         self.step(
-            &format!("Read {} {}", record.method, record.path),
+            &format!("Read {} {}", request.method, request.path),
             Some(record.id),
             None,
         )
         .await;
-        let request = record.editable_request();
         let whole = self.request_text(&request, 0).await?;
         let response = self.response_text(&record, 0).await?;
         let whole_response = from_request.is_none() && from_response.unwrap_or(0) == 0;
@@ -1026,12 +1280,16 @@ impl Tools {
                 continue;
             };
             let head = |line: String, message: &sniper::model::MessageRecord| {
-                let headers = message
-                    .headers
-                    .iter()
-                    .map(|header| self.header_text(header));
-                [line + "\n"].into_iter().chain(headers).collect::<Vec<_>>()
+                // Beside what is shown of it, by which nothing is compared.
+                let headers = message.headers.iter().map(|header| {
+                    let line = format!("{}: {}", header.name, header.value.trim());
+                    (line, self.header_text(header))
+                });
+                let line = (line.clone(), line + "\n");
+                [line].into_iter().chain(headers).collect::<Vec<_>>()
             };
+            let is_in =
+                |lines: &[(String, String)], line: &str| lines.iter().any(|it| it.0 == line);
             let line = |method: &str, path: &str| format!("{method} {path} HTTP/1.1");
             let status = |status: Option<u16>| format!("Response {}", status.unwrap_or_default());
             let (had, has) = match side {
@@ -1049,11 +1307,11 @@ impl Tools {
             };
             let (had, has) = (head(had, was), head(has, is));
             text += &format!("Sniper changed this {side}. What it was (-) and is now (+):\n");
-            for line in had.iter().filter(|line| !has.contains(line)) {
-                text += &format!("- {line}");
+            for (_, shown) in had.iter().filter(|it| !is_in(&has, &it.0)) {
+                text += &format!("- {shown}");
             }
-            for line in has.iter().filter(|line| !had.contains(line)) {
-                text += &format!("+ {line}");
+            for (_, shown) in has.iter().filter(|it| !is_in(&had, &it.0)) {
+                text += &format!("+ {shown}");
             }
             if was.body_preview == is.body_preview && was.body_encoding == is.body_encoding {
                 continue;
@@ -1068,14 +1326,15 @@ impl Tools {
                         .await?
                 }
                 // Before they are cut: a value can lie across the end.
-                false => part_that_differs(
-                    &self
-                        .hide(&marked(&was.body_preview, was.preview_truncated))
-                        .await?,
-                    &self
-                        .hide(&marked(&is.body_preview, is.preview_truncated))
-                        .await?,
-                ),
+                false => {
+                    let was = marked(&was.body_preview, was.preview_truncated);
+                    let is = marked(&is.body_preview, is.preview_truncated);
+                    let (was, is) = (self.hide(&was).await?, self.hide(&is).await?);
+                    match [unnumbered(&was), unnumbered(&is)] {
+                        [was, is] if was == is => "(something that is hidden)".to_string(),
+                        [was, is] => part_that_differs(&was, &is),
+                    }
+                }
             };
             text += &format!("Where the body differs, it was:\n{part}\n");
         }
@@ -1142,6 +1401,9 @@ impl Tools {
         // Before it is cut: a value can lie across two parts.
         let body = self.hide(&marked(body, is_cut)).await?;
         let total = body.chars().count();
+        if from >= total {
+            return Ok(format!("(It ends at character {total}.)"));
+        }
         let part: String = body.chars().skip(from).take(BODY_PART).collect();
         let end = from + part.chars().count();
         if end >= total {
@@ -1167,7 +1429,7 @@ impl Tools {
             let start = from.min(data.len());
             let part = start..data.len().min(start + BYTES_PART.min(room));
             room = room.saturating_sub(part.len().next_multiple_of(ROW));
-            let first = part.start.saturating_sub(AROUND);
+            let first = from_its_key(data, part.start.saturating_sub(AROUND));
             let around = &data[first..data.len().min(part.end + AROUND)];
             // A text of two bytes a character has a zero in each.
             let narrow: Vec<u8> = around.iter().copied().filter(|byte| *byte != 0).collect();
@@ -1258,9 +1520,14 @@ impl Tools {
         if whole {
             let read = |origin: &str| map.origins.iter().any(|it| it.origin == origin);
             named.endpoints.retain(|it| read(&it.origin));
+            let origin = |url: &str| sniper::service_map::canonical_origin(url);
+            named
+                .scripts
+                .retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
         }
         self.step("Read the service map", None, None).await;
-        Ok(map_text(&map, &runtime, whole) + &not_called_text(&named.endpoints, whole))
+        let named = not_called_text(&named, whole) + &not_loaded_text(&named);
+        Ok(map_text(&map, &runtime, whole) + &named)
     }
 
     async fn findings_read(&self, read: FindingsRead) -> Result<String> {
@@ -1278,11 +1545,7 @@ impl Tools {
             }
             return Ok(text);
         };
-        let id = id.trim().to_ascii_lowercase();
-        let finding = findings
-            .iter()
-            .find(|finding| id.len() >= 8 && finding.id.to_string().starts_with(&id))
-            .with_context(|| format!("there is no finding {id}"))?;
+        let finding = finding_of(&findings, &id)?;
         let path = format!("/api/findings/{}", finding.id);
         let finding: ScannerFinding = self
             .get(&session_query_path(&path, Some(self.session)))
@@ -1298,11 +1561,17 @@ impl Tools {
             Ok(record) => format!("request #{}", record.sequence),
             Err(_) => "its request is no longer in HTTP".to_string(),
         };
+        let returned = finding.title.strip_suffix(" comes back unescaped");
         // The check of a cookie's flags quotes its whole header.
         let evidence = match finding.rule_id.is_empty() && finding.category == "cookie" {
             true => mask("set-cookie", &finding.evidence, &|value| {
                 self.stand_in(value)
             }),
+            // What came back is a value, and its name is in the title alone.
+            _ if returned.is_some_and(|name| tells(name, &finding.evidence, true)) => {
+                let count = finding.evidence.chars().count();
+                format!("({count} characters of the page. Read the response to see it.)")
+            }
             false => actions::shown_evidence(
                 !finding.rule_id.is_empty(),
                 finding
@@ -1329,8 +1598,12 @@ impl Tools {
                 Err(_) => String::new(),
             };
         }
+        let also_at = match finding.also_at.is_empty() {
+            true => String::new(),
+            false => format!("\nAlso at: {}", finding.also_at.join(", ")),
+        };
         Ok(format!(
-            "{}{request}{check}\n\n{}\n\nEvidence:\n{evidence}",
+            "{}{request}{also_at}{check}\n\n{}\n\nEvidence:\n{evidence}",
             finding_text(&finding.summary()),
             finding.detail,
         ))
@@ -1415,13 +1688,82 @@ impl Tools {
 
     /// An answer of the server, or its own words on why there is none.
     async fn told<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
+        let text = self.told_text(request).await?;
+        serde_json::from_str(&text).context("Sniper's answer cannot be read")
+    }
+
+    async fn told_text(&self, request: reqwest::RequestBuilder) -> Result<String> {
         let response = request.send().await.context("Sniper did not answer")?;
         let done = response.status().is_success();
         let text = response.text().await.context("Sniper did not answer")?;
         if !done {
             bail!(text);
         }
-        serde_json::from_str(&text).context("Sniper's answer cannot be read")
+        Ok(text)
+    }
+
+    /// The panel shows the file itself, so no step says it.
+    async fn file_write(&self, write: FileWrite) -> Result<String> {
+        let path = self.api.url("/api/agent/file");
+        let request = self.api.long_client.post(path).json(&write);
+        let file: File = self.told(request).await?;
+        Ok(format!(
+            "Made {} ({} lines, {} bytes). The person has it in the conversation, and can save it.",
+            file.name, file.lines, file.size
+        ))
+    }
+
+    /// A part of a file, which says how to read on.
+    async fn file_read(&self, read: FileRead) -> Result<String> {
+        let name = &read.file;
+        let request = self.api.long_client.get(self.api.url("/api/agent/file"));
+        let request = request.query(&[("session_id", &self.session.to_string()), ("file", name)]);
+        let (whole, mut text, mut end) = (self.told_text(request).await?, String::new(), 0);
+        for at in in_headers(&whole) {
+            text += &whole[end..at.start];
+            text += &self.stand_in(&whole[at.clone()]);
+            end = at.end;
+        }
+        // Before it is cut: a value can lie across two parts.
+        let text = self.hide(&(text + &whole[end..])).await?;
+        self.step(&format!("Read {name}"), None, None).await;
+        let lines: Vec<_> = text.lines().collect();
+        let total = lines.len();
+        if total == 0 {
+            return Ok(format!("{name} is empty."));
+        }
+        let first = read.from_line.unwrap_or(1).max(1);
+        if first > total {
+            bail!("{name} has {total} lines");
+        }
+        let (mut part, mut room) = (String::new(), BODY_PART);
+        let mut last = first;
+        let mut skipped = read.from_character.unwrap_or(0);
+        let mut goes_on = String::new();
+        let most = read.lines.unwrap_or(total).max(1);
+        for (line, number) in lines[first - 1..].iter().zip(first..).take(most) {
+            let from = std::mem::take(&mut skipped);
+            let length = line.chars().skip(from).count();
+            if length > room && part.is_empty() {
+                part.extend(line.chars().skip(from).take(room));
+                let end = from + room;
+                goes_on = format!(" `from_line`: {number}, `from_character`: {end} goes on.");
+                break;
+            }
+            if length > room {
+                break;
+            }
+            part.extend(line.chars().skip(from).chain(['\n']));
+            room = room.saturating_sub(length + 1);
+            last = number;
+        }
+        if goes_on.is_empty() && last < total {
+            goes_on = format!(" `from_line`: {} goes on.", last + 1);
+        }
+        Ok(format!(
+            "{name}, {total} lines\n\n{}\n[Lines {first} to {last} of {total}.{goes_on}]",
+            part.strip_suffix('\n').unwrap_or(&part)
+        ))
     }
 
     /// The first Replay tab that is meant, with the workspace it is in.
@@ -1434,19 +1776,27 @@ impl Tools {
         Ok(tab.map(|tab| (workspace, tab)))
     }
 
-    /// A tab this run opened, as it is now.
+    /// A tab of the agent, as it is now.
     async fn own_tab(&self, number: usize) -> Result<(WorkspaceStateSnapshot, ReplayTabState)> {
-        let id = self.own(number)?;
-        self.tab(|tab| tab.id == id)
-            .await?
-            .with_context(|| format!("the person closed tab {number}"))
+        if let Some(id) = self.own(number) {
+            let tab = self.tab(|tab| tab.id == id).await?;
+            return tab.with_context(|| format!("the person closed tab {number}"));
+        }
+        // The run before opened it, and the person stopped that one.
+        let me = env::var("SNIPER_ACTOR").ok();
+        let is_own = |tab: &ReplayTabState| {
+            tab.sequence == number && tab.opened_by.is_some() && tab.opened_by == me
+        };
+        let found = self.tab(is_own).await?.with_context(|| {
+            format!("you did not open tab {number}: `from_tab` in replay_open makes a copy of it")
+        })?;
+        let id = found.1.id.clone();
+        self.opened.lock().unwrap().insert(number, id);
+        Ok(found)
     }
 
-    fn own(&self, number: usize) -> Result<String> {
-        let id = self.opened.lock().unwrap().get(&number).cloned();
-        id.with_context(|| {
-            format!("you did not open tab {number}: `from_tab` in replay_open makes a copy of it")
-        })
+    fn own(&self, number: usize) -> Option<String> {
+        self.opened.lock().unwrap().get(&number).cloned()
     }
 
     async fn change_workspace<T>(
@@ -1473,6 +1823,8 @@ impl Tools {
         let mut tab = ReplayTabState::default();
         // What an own tab held when it was read.
         let mut held = String::new();
+        // Where a tab of an agent went, which can have typed what is in it.
+        let mut went_to = None;
         let (mut request, version) = if let Some(number) = open.from {
             let record = self.record(number).await?;
             tab.source_transaction_id = Some(record.id);
@@ -1487,6 +1839,9 @@ impl Tools {
                     .1
             };
             let going = outgoing(&source)?;
+            if source.opened_by.is_some() {
+                went_to = Some(sign_ins::place(&going.request, going.target.as_ref()));
+            }
             held = source.request_text;
             tab.source_transaction_id = source.source_transaction_id;
             tab.target_scheme = source.target_scheme;
@@ -1531,12 +1886,36 @@ impl Tools {
             .as_deref()
             .map(normalize_replay_tab_label)
             .unwrap_or_default();
-        // Whatever it was made of: the person can send it, and is not asked.
         let going = outgoing(&tab)?;
-        let going = json!({ "request": going.request, "target": going.target });
+        let place = sign_ins::place(&going.request, going.target.as_ref());
+        for texts in open.headers.values().flatten() {
+            for text in texts.each() {
+                let to = place.as_deref().unwrap_or_default();
+                self.secrets.lock().unwrap().stay_at(to, text)?;
+            }
+        }
+        // Not of the text: the name of a header can have another one in it.
+        let mut came_with = request.headers;
+        let is_named = |header: &HeaderRecord, name: &String| {
+            header.name.trim().eq_ignore_ascii_case(name.trim())
+        };
+        came_with.retain(|header| !open.headers.keys().any(|name| is_named(header, name)));
+        if let Some(went_to) = went_to.filter(|_| sign_in.is_none()) {
+            if went_to != place && sign_ins::have_a_short_one(&came_with) {
+                bail!(
+                    "This tab signs in with a value under 16 characters, which does not go to \
+                     another host with it. Start `from` a captured request, or write the header."
+                );
+            }
+            came_with.clear();
+        }
+        // Whatever it was made of: the person can send it, and is not asked.
+        let going = json!({
+            "request": going.request, "target": going.target, "came_with": came_with,
+        });
         self.api.post_status("/api/agent/open", &going).await?;
 
-        let own = open.tab.map(|number| self.own(number)).transpose()?;
+        let own = open.tab.and_then(|number| self.own(number));
         tab.id = own.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
         let (number, label) = self
             .change_workspace(|workspace| {
@@ -1574,6 +1953,7 @@ impl Tools {
         let done = if own.is_some() { "Changed" } else { "Opened" };
         self.step(&format!("{done} Replay tab “{label}”"), None, Some(&tab.id))
             .await;
+        read_at(place);
         Ok(format!(
             "{done} tab {number}. Nothing is sent yet. It goes to {}://{}:{}.\n\n{}",
             tab.target_scheme,
@@ -1612,7 +1992,7 @@ impl Tools {
     }
 
     async fn replay_send(&self, send: ReplaySend) -> Result<String> {
-        self.own(send.tab)?;
+        self.own_tab(send.tab).await?;
         let _alone = self.sending.lock().await;
         let (_, tab) = self.own_tab(send.tab).await?;
         let asked = tab.request_text.clone();
@@ -1620,7 +2000,8 @@ impl Tools {
 
         // What goes out is the tab as it is once the person has pressed Send:
         // they may have edited it while it waited.
-        let mut tries = 0;
+        // The rule of `send_out_of_workspace`, whose future is no `Send`.
+        let (mut tries, mut tried) = (1, None);
         let (tab, going, sent) = loop {
             let (workspace, tab) = self.own_tab(send.tab).await?;
             let going = outgoing(&tab)?;
@@ -1632,9 +2013,24 @@ impl Tools {
                 target: going.target.clone(),
                 source_transaction_id: tab.source_transaction_id,
                 http_version: going.http_version.clone(),
+                unspaced: going.unspaced.clone(),
             };
+            let revision = payload.expected_workspace_revision;
+            let is_another = |tried| {
+                let tried = ReplaySendPayload {
+                    expected_workspace_revision: revision,
+                    ..tried
+                };
+                tried != payload
+            };
+            if tried.is_some_and(is_another) {
+                bail!("the person changed this tab just now, so nothing was sent: send it again");
+            }
             match self.api.send_replay(&payload, Some(&grant)).await {
-                Err(error) if tries < 5 && is_workspace_conflict(&error) => tries += 1,
+                Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
+                    (tries, tried) = (tries + 1, Some(payload));
+                    pause_after_conflict().await;
+                }
                 sent => break (tab, going, sent?),
             }
         };
@@ -1675,6 +2071,7 @@ impl Tools {
         if !notice.is_empty() {
             bail!("{sent}\n{notice}");
         }
+        read_at(sign_ins::place_of(&record));
         let mut answer = format!("{sent}\n\n");
         if tab.request_text != asked {
             answer += &format!(
@@ -1707,16 +2104,18 @@ struct Outgoing {
     request: EditableRequest,
     target: Option<RequestTargetOverride>,
     http_version: Option<String>,
+    /// The headers that the tab has without a space after the colon.
+    unspaced: Vec<usize>,
 }
 
 fn outgoing(tab: &ReplayTabState) -> Result<Outgoing> {
     ensure_http_replay_tab(tab, &tab.sequence.to_string())?;
-    let parsed =
-        parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+    let (request, target, http_version) = replay_tab_request(tab)?;
     Ok(Outgoing {
-        http_version: replay_send_http_version(tab, &parsed),
-        target: replay_send_target_for_tab(tab, &parsed.request)?,
-        request: parsed.request,
+        unspaced: request.unspaced_in(&tab.request_text),
+        request,
+        target,
+        http_version,
     })
 }
 
@@ -1739,6 +2138,16 @@ fn picture_text(bytes: &[u8]) -> Option<String> {
     Some(format!(
         "({kind}, {width} × {height} pixels, {length} bytes{why})"
     ))
+}
+
+/// The value of a header as the agent sees it. A short password is told by the
+/// name alone, and nothing finds it later where the name is not beside it.
+fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> String {
+    let shown = service_map_auth::mask(name, value, stand_in);
+    match shown == value.trim() && tells(name, &shown, true) {
+        true => stand_in(&shown),
+        false => shown,
+    }
 }
 
 fn cut(text: &str, longest: usize) -> String {
@@ -1789,12 +2198,13 @@ fn row_text(row: &TransactionSummary) -> String {
     // The preview is of the person's own note where there is one.
     let note = row.note_preview.as_ref().filter(|_| !row.has_user_note);
     format!(
-        "#{} {} {}://{}{} {} {} {} B{}{}{}\n",
+        "#{} {} {}://{}{}{} {} {} {} B{}{}{}\n",
         row.sequence,
         row.method,
         row.scheme,
         row.host,
         cut(&row.path, 300),
+        operation_text(&row.operation),
         status.as_deref().unwrap_or("no response"),
         mime.split(';').next().unwrap_or(mime),
         row.response_bytes,
@@ -1857,10 +2267,24 @@ fn header_line(line: &str) -> String {
     match line.split_once(':') {
         Some((name, value)) => {
             let shown = mask(name, value, &|_| format!("{HIDDEN}]"));
-            format!("{name}: {shown}")
+            // Not written anew: `192.0.2.10:443` in a note is no header.
+            match shown == value.trim() {
+                true => line.to_string(),
+                false => format!("{name}: {shown}"),
+            }
         }
         None => line.to_string(),
     }
+}
+
+/// Without the numbers of short hidden values, by which two texts that are the
+/// same differ.
+fn unnumbered(text: &str) -> String {
+    static SHORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let shown = format!(r"({}): value 0\d+", regex::escape(HIDDEN));
+        regex::Regex::new(&shown).expect("a valid pattern")
+    });
+    SHORT.replace_all(text, "$1").into_owned()
 }
 
 /// The words around a hit in headers, with what signs in hidden by the name of
@@ -1972,6 +2396,17 @@ fn matches_text(found: &Value, limit: usize, around: usize) -> String {
         Some(first) => text + &format!("First: #{}\n", first["sequence"]),
         None => text,
     }
+}
+
+/// The one that an id means, or as much of it as `finding_text` shows.
+fn finding_of<'a>(findings: &'a [FindingSummary], id: &str) -> Result<&'a FindingSummary> {
+    let id = id.trim().to_ascii_lowercase();
+    let is_it =
+        |finding: &&FindingSummary| id.len() >= 8 && finding.id.to_string().starts_with(&id);
+    findings
+        .iter()
+        .find(is_it)
+        .with_context(|| format!("there is no finding {id}: findings_read lists them"))
 }
 
 fn finding_text(finding: &FindingSummary) -> String {
@@ -2128,9 +2563,10 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
         for endpoint in origin.endpoints.iter().take(endpoints) {
             let statuses: Vec<_> = endpoint.statuses.iter().map(u16::to_string).collect();
             text += &format!(
-                "  {} {} {} ×{}\n",
+                "  {} {}{} {} ×{}\n",
                 endpoint.method,
                 cut(&endpoint.path, 200),
+                operation_text(&endpoint.operation),
                 statuses.join(","),
                 endpoint.request_count
             );
@@ -2145,72 +2581,88 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
     text
 }
 
-fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
+/// The GraphQL operation that stands behind a path.
+fn operation_text(operation: &Option<String>) -> String {
+    let operation = operation.as_ref().map(|name| format!(" · {name}"));
+    operation.unwrap_or_default()
+}
+
+fn not_called_text(list: &NotCalledList, whole: bool) -> String {
+    let endpoints = &list.endpoints;
     if endpoints.is_empty() {
-        return String::new();
+        let none = "\nNamed but never called: none in the part that Sniper read.\n";
+        return none.repeat(usize::from(list.partial));
     }
     let shown = if whole { 200 } else { 40 };
     let mut text = "\nNamed but never called\n".to_string();
     for it in endpoints.iter().take(shown) {
         let method = it.method.iter().map(|method| format!("{method} "));
         let url = format!("{}{}", it.origin, it.path);
-        let named_in = it.named_in_url.splitn(4, '/').last().unwrap_or("");
-        text += &format!(
-            "  {}{}, in #{} /{}\n",
-            method.collect::<String>(),
-            cut(&url, 200),
-            it.named_in_sequence,
-            cut(named_in, 60),
-        );
+        let named_in = match it.named_in_sequence {
+            Some(number) => {
+                let path = it.named_in_url.splitn(4, '/').last().unwrap_or("");
+                format!("#{number} /{}", cut(path, 60))
+            }
+            None => cut(&it.named_in_url, 60),
+        };
+        let method = method.collect::<String>();
+        let operation = operation_text(&it.operation);
+        text += &format!("  {method}{}{operation}, in {named_in}\n", cut(&url, 200));
     }
     if endpoints.len() > shown {
         text += &format!("  and {} more\n", endpoints.len() - shown);
     }
+    if list.partial {
+        text += "  There can be more that Sniper does not list.\n";
+    }
     text
+}
+
+fn not_loaded_text(list: &NotCalledList) -> String {
+    let scripts = &list.scripts;
+    if scripts.is_empty() {
+        return String::new();
+    }
+    let hosts = scripts.iter().filter_map(|it| {
+        url::Url::parse(&it.url)
+            .ok()?
+            .host_str()
+            .map(str::to_string)
+    });
+    let hosts: Vec<_> = hosts.collect::<BTreeSet<_>>().into_iter().collect();
+    format!(
+        "\nScripts that the app names and did not load: {}{}, at {}. What they name is not listed \
+         before action target.service_map.scripts.get has got them.\n",
+        if list.partial { "at least " } else { "" },
+        scripts.len(),
+        cut(&hosts.join(", "), 200)
+    )
 }
 
 /// A header the agent wrote, with each value it was not shown put back from
 /// the headers the request had.
-fn restored(
-    name: &str,
-    value: &str,
-    had: &[HeaderRecord],
-    stand_in: &dyn Fn(&str) -> String,
-) -> Result<String> {
+fn restored(name: &str, value: &str, had: &[HeaderRecord], secrets: &Secrets) -> Result<String> {
     if !value.contains(HIDDEN) {
         return Ok(value.to_string());
     }
-    let mut same = had
+    let line = |value: &str| format!("{name}: {}", value.trim());
+    let same = had
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case(name));
-    if name.eq_ignore_ascii_case("cookie") {
-        let real: HashMap<_, _> = same
-            .flat_map(|header| header.value.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .collect();
-        let pairs: Option<Vec<_>> = value
-            .split(';')
-            .map(|pair| match pair.trim().split_once('=') {
-                Some((cookie, hidden)) if hidden.starts_with(HIDDEN) => real
-                    .get(cookie)
-                    .filter(|value| stand_in(value.trim()) == hidden)
-                    .map(|value| format!("{cookie}={value}")),
-                _ => (!pair.contains(HIDDEN)).then(|| pair.trim().to_string()),
-            })
-            .collect();
-        if let Some(pairs) = pairs {
-            return Ok(pairs.join("; "));
-        }
-    } else if let Some(header) =
-        same.find(|header| mask(name, &header.value, stand_in) == value.trim())
-    {
-        return Ok(header.value.clone());
-    }
-    bail!(
-        "The value of {name} is hidden, and the request this starts from does not have it. \
-         Leave the header out to keep it as it is, or take the sign-in of a captured request with \
-         `sign_in_from`."
-    )
+    let held: Vec<_> = same.map(|header| line(&header.value)).collect();
+    let value_of = |line: &str| line[name.len() + 2..].to_string();
+    let numbers = RefCell::new(secrets.clone());
+    let stand_in = |value: &str| numbers.borrow_mut().stand_in(value);
+    let masked = |text: &str| line(&mask(name, &value_of(text), &stand_in));
+    let whole = secrets.put_back(&line(value), &held, &masked);
+    let whole = whole.with_context(|| {
+        format!(
+            "The value of {name} is hidden, and the request this starts from does not have it there. \
+             Leave the header out to keep it as it is, or take the sign-in of a captured request with \
+             `sign_in_from`."
+        )
+    })?;
+    Ok(value_of(&whole))
 }
 
 /// Sets where a tab goes. Nothing but a whole URL moves a request, also one
@@ -2226,6 +2678,17 @@ fn aim(tab: &mut ReplayTabState, open: &ReplayOpen, request: &EditableRequest) -
     Ok(())
 }
 
+/// What the agent wrote for the head of a request. A line end there makes a body
+/// of the headers below it, where no name tells which of them sign in.
+fn in_one_line<'a>(field: &str, text: &'a str) -> Result<&'a str> {
+    if text.contains(['\r', '\n']) {
+        bail!(
+            "`{field}` has a line end, which would begin another header or the body: take it out"
+        );
+    }
+    Ok(text)
+}
+
 /// Makes the changes the agent named. The rest of the request stays as it is,
 /// the values it was not shown included.
 fn change(
@@ -2234,11 +2697,10 @@ fn change(
     sign_in: Option<&[HeaderRecord]>,
     secrets: &Mutex<Secrets>,
 ) -> Result<()> {
-    let stand_in = |value: &str| secrets.lock().unwrap().stand_in(value);
     // A value of the URL goes back to the URL, and one of the body to the body.
-    let given_back = |text: &str, had: &str| {
+    let given_back = |text: &str, had: &[String]| {
         let secrets = secrets.lock().unwrap();
-        secrets.put_back(text, &[had.to_string()])
+        secrets.put_back(text, had, &|text| text.to_string())
     };
     let named = |headers: &mut Vec<HeaderRecord>, name: &str, values: Vec<String>| {
         let is_it = |header: &HeaderRecord| header.name.eq_ignore_ascii_case(name);
@@ -2256,10 +2718,11 @@ fn change(
         headers.splice(end..end, more);
     };
     if let Some(method) = &open.method {
-        request.method = method.trim().to_string();
+        request.method = in_one_line("method", method.trim())?.to_string();
     }
     if let Some(written) = open.url.as_deref().map(str::trim) {
-        let url = given_back(written, &request.path)?;
+        let whole = format!("{}://{}{}", request.scheme, request.host, request.path);
+        let url = given_back(in_one_line("url", written)?, &[request.path.clone(), whole])?;
         if is_absolute_http_url(&url) {
             // Read as a request line, which keeps the path as it is written.
             let line = format!("GET {url} HTTP/1.1");
@@ -2280,7 +2743,7 @@ fn change(
         }
     }
     if let Some(body) = &open.body {
-        let body = given_back(body, &request.body)?;
+        let body = given_back(body, std::slice::from_ref(&request.body))?;
         // They told of the old body.
         request.headers.retain(|header| {
             !["content-length", "content-encoding", "transfer-encoding"]
@@ -2300,14 +2763,12 @@ fn change(
     }
     let had = request.headers.clone();
     for (name, texts) in &open.headers {
-        let texts = match texts {
-            None => &[],
-            Some(HeaderTexts::One(text)) => std::slice::from_ref(text),
-            Some(HeaderTexts::Each(texts)) => texts.as_slice(),
-        };
+        in_one_line("headers", name)?;
+        let texts = texts.as_ref().map_or(&[][..], HeaderTexts::each);
+        let secrets = secrets.lock().unwrap();
         let texts = texts
             .iter()
-            .map(|text| restored(name, text, &had, &stand_in))
+            .map(|text| restored(name, in_one_line("headers", text)?, &had, &secrets))
             .collect::<Result<_>>()?;
         named(&mut request.headers, name.trim(), texts);
     }
@@ -2334,6 +2795,101 @@ mod tests {
         let text = cut(&page_text(&page, 0), ANSWER);
         assert!(text.contains("button \"Save\" @21"));
         assert!(text.contains("browser_read with from=18"));
+    }
+
+    // Sniper reads the text on a card by itself. Where the two read one text in
+    // two ways, a yes would send nothing.
+    #[test]
+    fn a_tab_sends_the_request_that_its_card_showed() {
+        use sniper::{agent::shown::Written, api::names_a_server};
+
+        let base = |host: &str, encoding: &BodyEncoding| EditableRequest {
+            scheme: "http".to_string(),
+            host: host.to_string(),
+            method: "PUT".to_string(),
+            path: "/base".to_string(),
+            headers: Vec::new(),
+            body: "a body that the text no longer has".to_string(),
+            body_encoding: encoding.clone(),
+            preview_truncated: true,
+        };
+        let texts = [
+            "GET / HTTP/1.1\nHost: example.com",
+            "GET /a?b=c d HTTP/2\nhost: example.com:443\n\n",
+            "\n\r\nget /a http/1.0\r\nHost:example.com\r\n\r\nQUJD\r\n\r\nQUJD",
+            "POST /a HTTP/1.1\nHost:  example.com \nX-Empty:\nX: a: b\t\r\n\nQUJD",
+            "POST /a\nHost: example.com:8080\nContent-Length: 3\n\nQUJD",
+            "GET /a HTTP/1.1\nHost: [::1]:8080\n\n\n",
+            "GET /a HTTP/1.1\nHost: Example.com\nHost: other.example.com",
+            "GET /a HTTP/1.1\nHost: a b\n",
+            "GET /a HTTP/1.1\nHost: {{host}}\n",
+            "GET /a HTTP/1.1\nX: no host",
+            "GET /a HTTP/3\nHost: example.com",
+            "GET\nHost: example.com",
+            "GET http://example.com:8080/a HTTP/1.1\nHost: example.com:8080",
+            "GET https://EXAMPLE.com/a HTTP/1.1\nHost: example.com",
+            "GET http://example.com/a HTTP/1.1",
+            "GET http://example.com/a HTTP/1.1\nHost: other.example.com",
+            "GET http://example.com/a HTTP/1.1\nHost: a b",
+            "GET //example.com/a HTTP/1.1\nHost: other.example.com",
+            "GET /a HTTP/1.1\n\u{e9}: \u{ac00}\nHost: example.com\n\n\u{ac00}",
+        ];
+        let targets = [
+            ("", "", ""),
+            ("https", "", ""),
+            ("", "", "8443"),
+            ("https", "example.com", "443"),
+            ("http", "EXAMPLE.com", ""),
+            ("http", "127.0.0.1", "8080"),
+            ("http", "::1", "8080"),
+        ];
+        let mut sent = Vec::new();
+        for text in texts {
+            for (scheme, host, port) in targets {
+                for (base_host, encoding) in [
+                    ("example.com", BodyEncoding::Utf8),
+                    ("base.example.com:81", BodyEncoding::Base64),
+                    ("", BodyEncoding::Utf8),
+                ] {
+                    for mode in ["", "HTTP/2", "http/1.0", "auto"] {
+                        let tab = ReplayTabState {
+                            base_request: Some(base(base_host, &encoding)),
+                            request_text: text.to_string(),
+                            http_version_mode: mode.to_string(),
+                            target_scheme: scheme.to_string(),
+                            target_host: host.to_string(),
+                            target_port: port.to_string(),
+                            ..Default::default()
+                        };
+                        // One that has nowhere to go is not sent.
+                        let going = outgoing(&tab);
+                        let going = going
+                            .ok()
+                            .filter(|going| names_a_server(&going.request.host));
+                        sent.extend(going.map(|going| (tab, going)));
+                    }
+                }
+            }
+        }
+        assert!(sent.len() > 1000, "{}", sent.len());
+        let is = |tab: &ReplayTabState, going: &Outgoing| {
+            let (target, version) = (going.target.as_ref(), going.http_version.as_deref());
+            Written::of(tab).is(&going.request, target, version, &going.unspaced)
+        };
+        for (tab, going) in &sent {
+            let (text, base) = (&tab.request_text, &tab.base_request);
+            assert!(is(tab, going), "{text:?} {base:?} {:?}", going.target);
+        }
+        // What two texts send is one only where all of it is.
+        let (first, _) = &sent[0];
+        let same = |other: &Outgoing| {
+            let own = outgoing(first).unwrap();
+            let whole = |it: &Outgoing| (it.request.clone(), it.http_version.clone());
+            whole(&own) == whole(other)
+        };
+        for (_, going) in &sent {
+            assert!(same(going) || !is(first, going), "{:?}", going.request);
+        }
     }
 
     #[test]
@@ -2386,6 +2942,15 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_nothing_to_hide_stays_as_it_is() {
+        for line in ["Connected to 192.0.2.10:443", "Accept:*/*", "no colon"] {
+            assert_eq!(header_line(line), line);
+        }
+        let hidden = format!("Cookie: session={HIDDEN}]");
+        assert_eq!(header_line("Cookie:session=s1"), hidden);
+    }
+
+    #[test]
     fn a_search_of_bodies_that_are_not_whole_says_so_and_does_not_send_on() {
         let hit = json!({ "sequence": 3, "method": "GET", "host": "example.com", "path": "/",
             "matches": [] });
@@ -2401,19 +2966,39 @@ mod tests {
     }
 
     #[test]
+    fn a_text_that_takes_too_long_to_read_is_hidden_whole() {
+        let lists = r"'a','a','token\':[\'a',".repeat(4_000);
+        // A site can write what stands for a value.
+        let text = format!("{lists}{HIDDEN}: value 1]");
+        let mut secrets = Secrets::default();
+        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        assert_eq!(shown, format!("{HIDDEN}]"));
+        assert!(secrets.numbers.is_empty());
+    }
+
+    #[test]
     fn a_hidden_value_has_one_number_and_a_part_of_it_none() {
         let mut secrets = Secrets::default();
-        assert_eq!(secrets.stand_in("dark"), format!("{HIDDEN}: value 1]"));
+        // A short one has another number at each place, all of one length.
+        for number in ["000001", "000002"] {
+            let shown = format!("{HIDDEN}: value {number}]");
+            assert_eq!(secrets.stand_in("dark"), shown);
+            assert_eq!(secrets.behind(&shown).unwrap(), "dark");
+        }
         // One begins with the other.
         let values = ["0123456789abcdef", "0123456789abcdefghij"].map(str::to_string);
         for (text, shown) in [
-            ("a 0123456789abcdefghij b dark", "a <: value 2]> b dark"),
-            ("a 0123456789abcdef b", "a <: value 3]> b"),
-            ("0123456789abcdefghij…", "<: value 2]>…"),
+            ("a 0123456789abcdefghij b dark", "a <: value 1]> b dark"),
+            ("a 0123456789abcdef b", "a <: value 2]> b"),
+            ("0123456789abcdefghij…", "<: value 1]>…"),
             ("id=0123456789abc… b", "id=<]>… b"),
-            ("…0123456789abcdefghij b", "…<: value 2]> b"),
-            // Two that lie over each other, and one that no name tells.
-            ("…56789abcdef:0123456789abcdefghij", "…<]>:<: value 2]>"),
+            ("…0123456789abcdefghij b", "…<: value 1]> b"),
+            // Which of the two the part is of is not said: what is behind it goes
+            // as far as the longer one would.
+            (
+                "…56789abcdef, and 0123456789abcdefghij",
+                "…<]>d <: value 1]>",
+            ),
             ("…3f9a8b7c6d5e4f3a2b1c b", "…<]> b"),
             ("a … b", "a … b"),
         ] {
@@ -2425,18 +3010,168 @@ mod tests {
             );
         }
         let held = ["a 0123456789abcdef b".to_string()];
-        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held);
-        assert_eq!(back("x <: value 3] y").unwrap(), "x 0123456789abcdef y");
+        let as_is = |text: &str| text.to_string();
+        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, &as_is);
+        assert_eq!(back("a <: value 2] y").unwrap(), "a 0123456789abcdef y");
         assert_eq!(back("x").unwrap(), "x");
-        // Another value of the session, a part of one, and none at all.
-        for text in ["<: value 1]", "<]", "<: value 9]", "<: value 3"] {
+        // Another value of the session, a part of one, none at all, and one that
+        // did not stand there.
+        for text in [
+            "<: value 1]",
+            "<: value 000001]",
+            "<]",
+            "<: value 9]",
+            "<: value 2",
+            "<: value 2]",
+        ] {
             assert!(back(text).is_err(), "{text}");
         }
         // A value with a number needs nobody to name it again.
         let shown = secrets
             .hide("a 0123456789abcdef b", HashSet::new(), "")
             .unwrap();
-        assert_eq!(shown, format!("a {HIDDEN}: value 3] b"));
+        assert_eq!(shown, format!("a {HIDDEN}: value 2] b"));
+        // What stands for one went out as text, and a site set it as a cookie.
+        let text = format!("Cookie: sid={HIDDEN}: value 2]; a=b");
+        let echoed = HashSet::from([format!("sid={HIDDEN}: value 2]")]);
+        assert_eq!(secrets.hide(&text, echoed, "").unwrap(), text);
+    }
+
+    #[test]
+    fn a_text_with_very_many_values_is_read_in_a_moment() {
+        // A list of tokens, each of them another one.
+        let many = 2 * 1024 * 1024 / 23;
+        let line = |value: &str| format!("token={value}&");
+        let text: String = (0..many)
+            .map(|at| line(&format!("{at:08x}3f9a8b7c")))
+            .collect();
+        let begun = std::time::Instant::now();
+        let mut secrets = Secrets::default();
+        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        let hidden: String = (1..=many)
+            .map(|number| line(&format!("{HIDDEN}: value {number}]")))
+            .collect();
+        assert!(shown == hidden, "{}", &shown[..200]);
+
+        // A page full of cuts, each beside what every token begins with.
+        let (many, begins) = (4_000, "a".repeat(16));
+        let text: String = (0..many)
+            .map(|at| line(&format!("{begins}{at:08x}")))
+            .chain((0..many).map(|_| format!("{}…", &begins[8..])))
+            .collect();
+        let shown = Secrets::default().hide(&text, HashSet::new(), "");
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        let parts = format!("{HIDDEN}]…").repeat(many);
+        assert!(shown
+            .unwrap()
+            .ends_with(&format!(": value {many}]&{parts}")));
+    }
+
+    #[test]
+    fn a_hidden_value_goes_back_to_its_own_field_alone() {
+        let secrets = Mutex::new(Secrets::default());
+        let v = secrets.lock().unwrap().stand_in("bobs-Secret-9");
+        let long = secrets.lock().unwrap().stand_in("0f3a9c71be5d4e26a8");
+        let json = r#"{"user":"bob","password":"V","ref":"L"}"#;
+        let form = "user=bob&password=V&ref=L";
+        let nested = "user=bob&next=%2Fa%3Fid%3D2%26token%3DL";
+        let deeper = "user=bob&next=b%253Fid%253D2%2526token%253DL";
+        let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
+        for (had, written, is_its_own) in [
+            (json, r#"{"user":"eve","password":"V","ref":"L"}"#, true),
+            (
+                json,
+                "{\n  \"password\": \"V\",\n  \"role\": \"admin\"\n}",
+                true,
+            ),
+            (json, r#"{"login":{"user":"bob","pw":"V"}}"#, false),
+            (json, r#"{"user":"V"}"#, false),
+            (json, r#"{"password":"L"}"#, false),
+            (json, r#"{"note":"L"}"#, false),
+            (json, "V", false),
+            // A text of several words is a label to who hides by the name.
+            (json, r#"{"password":"it is V"}"#, false),
+            (json, r#"{"password":"V it is"}"#, false),
+            // A guess beside it changes nothing in that.
+            (
+                json,
+                r#"{"password":"V it is","a":{"password":"bobs-Secret-9"}}"#,
+                false,
+            ),
+            // Another form would need it written in another way.
+            (json, "password=V", false),
+            (form, "password=V&user=eve", true),
+            (form, "user=V&password=V", false),
+            (form, "user=bob&pw=V", false),
+            (part, &part.replace("--b", "--c"), true),
+            (part, &part.replace("\"password\"", "\"nick\""), false),
+            ("Bearer L", "Bearer L", true),
+            ("Bearer L", "Basic L", false),
+            // An address within a field, with another field of that one.
+            (nested, "user=bob&next=%2Fa%3Fid%3D3%26token%3DL", true),
+            (nested, "user=bob&next=%2Fa%3Fid%3D2%26note%3DL", false),
+            (nested, "user=bob&back=%2Fa%3Fid%3D2%26token%3DL", false),
+            (nested, "user=bob&next=%2Fa%3Fid%3D2%26L", false),
+            (deeper, "user=bob&next=b%253Fid%253D3%2526token%253DL", true),
+            // The name is not hidden, though it is the same text.
+            ("user=V&password=V", "user=V&password=x", false),
+        ] {
+            let real = |text: &str| {
+                text.replace('V', "bobs-Secret-9")
+                    .replace('L', "0f3a9c71be5d4e26a8")
+            };
+            for in_url in [false, true] {
+                if in_url && !had.starts_with("user=") {
+                    continue;
+                }
+                let shown = written.replace('V', &v).replace('L', &long);
+                let had = real(had);
+                let mut request = EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "POST".to_string(),
+                    path: format!("/login?{had}"),
+                    headers: Vec::new(),
+                    body: if in_url { String::new() } else { had },
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                };
+                let open = ReplayOpen {
+                    url: in_url.then(|| format!("https://example.com/login?{shown}")),
+                    body: (!in_url).then_some(shown),
+                    ..Default::default()
+                };
+                let done = change(&mut request, &open, None, &secrets);
+                assert_eq!(done.is_ok(), is_its_own, "{written} in {in_url}: {done:?}");
+                let sent = match in_url {
+                    true => request.path.strip_prefix("/login?").unwrap(),
+                    false => &request.body,
+                };
+                if is_its_own {
+                    assert_eq!(sent, real(written));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_value_goes_back_whatever_stands_there() {
+        let mut secrets = Secrets::default();
+        let as_is = |text: &str| text.to_string();
+        // Shown as JSON has it, and as it is.
+        for value in ["7315", r#"a\"b"#, r#"a"b"#] {
+            let shown = secrets.stand_in(value);
+            let text = format!(r#"{{"user":"eve","pin":"1","password":"{shown}"}}"#);
+            let real = value.replace(r#"a"b"#, r#"a\"b"#);
+            for guess in ["7315", "7316"] {
+                let held = [format!(r#"{{"password":"{guess}"}}"#)];
+                let put = secrets.put_back(&text, &held, &as_is).unwrap();
+                assert_eq!(put, text.replace(&shown, &real));
+                let other = [format!(r#"{{"pin":"{guess}"}}"#)];
+                assert!(secrets.put_back(&text, &other, &as_is).is_err());
+            }
+        }
     }
 
     fn header(name: &str, value: &str) -> HeaderRecord {
@@ -2446,36 +3181,59 @@ mod tests {
         }
     }
 
-    fn stand_in(value: &str) -> String {
-        format!("{HIDDEN}: value {}]", value.len())
-    }
-
     #[test]
     fn a_hidden_value_comes_back_or_is_refused() {
+        const LONG: &str = "0f3a9c71be5d4e26a8";
         let had = [
             header("cookie", "session=s1; theme=dark"),
             header("authorization", "Bearer t1"),
+            // Hidden by a name in the value, and as a value of the session.
+            header(
+                "Referer",
+                &format!("https://example.com/cb?access_token={LONG}&page=2"),
+            ),
+            header("Vendor-Thing", &format!("a {LONG}")),
         ];
-        let back = |name: &str, value: String| restored(name, &value, &had, &stand_in);
-        let (two, six) = (stand_in("s1"), stand_in("s1-old"));
-        assert_eq!(
-            back("Cookie", format!("theme=light; session={two}")).unwrap(),
-            "theme=light; session=s1"
-        );
-        assert_eq!(
-            back("Authorization", format!("Bearer {two}")).unwrap(),
-            "Bearer t1"
-        );
-        assert_eq!(back("Accept", "*/*".to_string()).unwrap(), "*/*");
-        for (name, value) in [
-            ("Cookie", format!("other={two}")),
-            ("Cookie", format!("session=x{two}")),
-            // The number of another value, which this request does not have.
-            ("Cookie", format!("session={six}")),
-            ("Authorization", format!("Basic {two}")),
-            ("X-Api-Key", two.clone()),
+        let mut secrets = Secrets::default();
+        let [s1, dark, old, t1, long] =
+            ["s1", "dark", "s1-old-0f3a9c71be", "t1", LONG].map(|value| secrets.stand_in(value));
+        let back = |name: &str, value: &str| restored(name, value, &had, &secrets);
+        let referer = |page: u8| {
+            let (shown, real) = (&long, LONG);
+            [shown, real].map(|it| format!("https://example.com/cb?access_token={it}&page={page}"))
+        };
+        let [same, same_back] = referer(2);
+        let [next, next_back] = referer(3);
+        for (name, written, sent) in [
+            (
+                "Cookie",
+                format!("theme=light; session={s1}"),
+                "theme=light; session=s1",
+            ),
+            (
+                "Cookie",
+                format!("session={s1}; theme={dark}"),
+                "session=s1; theme=dark",
+            ),
+            ("Authorization", format!("Bearer {t1}"), "Bearer t1"),
+            ("Accept", "*/*".to_string(), "*/*"),
+            ("referer", same, &same_back),
+            ("Referer", next, &next_back),
+            ("Vendor-Thing", format!("a {long}"), &format!("a {LONG}")),
         ] {
-            assert!(back(name, value.clone()).is_err(), "{name}: {value}");
+            assert_eq!(back(name, &written).unwrap(), sent, "{name}: {written}");
+        }
+        for (name, value) in [
+            ("Cookie", format!("other={s1}")),
+            ("Cookie", format!("session=x{s1}")),
+            // The number of another value, which this request does not have.
+            ("Cookie", format!("session={old}")),
+            ("Authorization", format!("Basic {t1}")),
+            ("X-Api-Key", s1.clone()),
+            ("Referer", format!("https://example.com/cb?page={long}")),
+            ("X-Note", format!("a {long}")),
+        ] {
+            assert!(back(name, &value).is_err(), "{name}: {value}");
         }
     }
 }

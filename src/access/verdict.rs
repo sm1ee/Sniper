@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{
     model::TransactionRecord,
     response_changes::{compare, text, Change, Comparison, Part, Stopped},
-    sign_ins::looks_signed_out,
+    sign_ins::{is_against_forgery, looks_signed_out},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,13 +27,88 @@ pub enum Verdict {
 
 pub(super) const SIGNED_OUT: &str = "Looks signed out";
 pub(super) const CUT_OFF: &str = "The answer did not come whole";
-const OWN_DIFFER: &str = "The owner's own answers differ";
+pub(super) const OWNERS_TOKEN: &str = "The request has the owner's CSRF token";
+pub(super) const OWN_DIFFER: &str = "The owner's own answers differ";
+
+/// Whether an answer can be a refusal of the token against forgery that a
+/// request still has of the owner, and so say nothing of the account. Laravel
+/// answers 419.
+pub(super) fn may_be_the_token(token: bool, record: &TransactionRecord) -> bool {
+    let names_it = || graphql_error(record).is_some_and(|error| is_against_forgery(&error));
+    token && !looks_signed_out(record) && (matches!(record.status, Some(403 | 419)) || names_it())
+}
+
+/// The first error of a GraphQL answer that has nothing besides: such an answer
+/// is often a 200, and is the same for all who are refused.
+pub(super) fn graphql_error(record: &TransactionRecord) -> Option<String> {
+    const LONGEST: usize = 200;
+    fn is_nothing(data: &Value) -> bool {
+        match data {
+            Value::Null => true,
+            Value::Object(fields) => {
+                let mut fields = fields.iter().filter(|(name, _)| *name != "__typename");
+                fields.all(|(_, value)| is_nothing(value))
+            }
+            _ => false,
+        }
+    }
+    let body = text(record.response.as_ref())?;
+    let body: Value = match body.contains("\"errors\"") {
+        true => serde_json::from_str(&body).ok()?,
+        false => return None,
+    };
+    let first_of = |body: &Value| {
+        let is_empty = match body.get("data") {
+            Some(data) => is_nothing(data),
+            // Without it, another field can have what the answer gives.
+            None => {
+                let mut fields = body.as_object()?.keys();
+                fields.all(|name| matches!(name.as_str(), "errors" | "extensions"))
+            }
+        };
+        body["errors"]
+            .as_array()
+            .filter(|_| is_empty)?
+            .first()
+            .cloned()
+    };
+    let first = match body.as_array() {
+        // A batch is refused when each of its operations is.
+        Some(answers) => {
+            let errors: Option<Vec<_>> = answers.iter().map(first_of).collect();
+            errors?.into_iter().next()?
+        }
+        None => first_of(&body)?,
+    };
+    let told = first["message"].as_str().or(first.as_str()).unwrap_or("");
+    let told = told.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(match told.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &told[..end]),
+        None if told.is_empty() => "An error".to_string(),
+        None => told,
+    })
+}
 
 /// What `other` was given, by what the owner was given before it and after it:
 /// what differs between those two changes by itself. The owner's answers are
 /// 2xx, whole, and signed in. `nobody` when it is the answer to a request that is
 /// signed out.
 pub(super) fn judge(
+    owner: &TransactionRecord,
+    again: &TransactionRecord,
+    other: &TransactionRecord,
+    nobody: bool,
+) -> (Verdict, Option<String>) {
+    // A server that fails, or is asked too often, refuses nobody.
+    let is_told = matches!(other.status, Some(status) if status < 500 && status != 429);
+    if let Some(error) = graphql_error(other).filter(|_| is_told && !looks_signed_out(other)) {
+        return (Verdict::Refused, Some(error));
+    }
+    let (verdict, why) = compared(owner, again, other, nobody);
+    (verdict, why.map(str::to_string))
+}
+
+fn compared(
     owner: &TransactionRecord,
     again: &TransactionRecord,
     other: &TransactionRecord,
@@ -113,13 +188,13 @@ pub(super) fn judge(
 }
 
 /// The headers say who asked and when, and nothing of the data.
-fn in_body(found: &Comparison) -> impl Iterator<Item = &Change> {
+pub(super) fn in_body(found: &Comparison) -> impl Iterator<Item = &Change> {
     found.changes.iter().filter(|it| it.part == Part::Body)
 }
 
 /// Whether a change lies in what changes by itself. One of no length is
 /// something that is not there: what stands beside a clock is no part of it.
-fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
+pub(super) fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
     if own == change {
         return true;
     }
@@ -151,25 +226,29 @@ fn is_reordered(owner: Option<&str>, other: &TransactionRecord) -> bool {
     owner.is_some() && owner == text(other.response.as_ref()).and_then(|body| read(&body))
 }
 
-/// Whether a field says how long the answer took. Two answers have the same few
-/// milliseconds often enough, so what the owner got does not show that it moves.
-fn is_time_spent(at: &str) -> bool {
+/// Whether a field says how long the answer took, by the words in its name. Two
+/// answers have the same few milliseconds often enough, so what the owner got
+/// does not show that it moves. `duration` alone is how long a film is.
+pub(super) fn is_time_spent(at: &str) -> bool {
+    static SPENT: LazyLock<Regex> = LazyLock::new(|| {
+        let small = "(?:ms|msecs?|millis(?:econds)?|us|micros(?:econds)?|ns|nanos(?:econds)?)";
+        let of = "(?:response|execution|exec|processing|process|query|search|render|db)";
+        Regex::new(&format!(
+            "^(?:(?:{of}|request|server|total)?(?:time)?(?:took|elapsed|latency)(?:time)?(?:in)?\
+             (?:{small}|s|secs?|seconds)?\
+             |{of}(?:time|duration)(?:in)?(?:{small}|s|secs?|seconds)?\
+             |(?:request|server|total)(?:time|duration)(?:in)?{small}\
+             |(?:duration|timetaken)(?:in)?{small})$"
+        ))
+        .expect("a valid pattern")
+    });
     let name = at.rsplit('.').next().unwrap_or_default();
-    matches!(
-        &*plain(name),
-        "took"
-            | "elapsed"
-            | "elapsedms"
-            | "latency"
-            | "responsetime"
-            | "executiontime"
-            | "processingtime"
-    )
+    SPENT.is_match(&plain(name))
 }
 
 /// Whether a value is the token of a page or a form, by what is written beside
 /// it. Each session has its own, and it is no part of the data.
-fn is_of_a_form(body: &[u16], value: &Range<usize>) -> bool {
+pub(super) fn is_of_a_form(body: &[u16], value: &Range<usize>) -> bool {
     const NEAR: usize = 120;
     let ends = |unit: &u16| "<>{},;".encode_utf16().any(|end| end == *unit);
     let before = &body[value.start.saturating_sub(NEAR)..value.start];
@@ -218,6 +297,11 @@ fn blanked(body: &str, shapes: &[Regex]) -> String {
         }
     }
     rest
+}
+
+/// What a page shows, without its tags.
+pub(super) fn visible(body: &str) -> String {
+    blanked(body, &HIDDEN)
 }
 
 /// How many values are told once what changes by itself is taken away. Everybody
@@ -287,7 +371,7 @@ fn is_of_the_envelope(name: &str) -> bool {
 }
 
 /// `page_size` and `pageSize` are one name.
-fn plain(name: &str) -> String {
+pub(super) fn plain(name: &str) -> String {
     name.to_ascii_lowercase().replace(['_', '-'], "")
 }
 
@@ -308,6 +392,52 @@ mod tests {
 
     use super::*;
     use crate::model::{MessageRecord, CUT_OFF_NOTE};
+
+    #[test]
+    fn a_name_says_how_long_the_answer_took_by_its_words() {
+        for name in [
+            "took",
+            "tookMs",
+            "extensions.took_ms",
+            "elapsed",
+            "elapsedMs",
+            "elapsed_time",
+            "latency",
+            "latencyMs",
+            "dbLatencyMs",
+            "durationMs",
+            "duration_ms",
+            "responseTime",
+            "response_time_ms",
+            "executionTimeMs",
+            "processingTime",
+            "queryTimeMs",
+            "serverTimeMs",
+            "timeTakenMs",
+            "totalTimeMs",
+        ] {
+            assert!(is_time_spent(name), "{name}");
+        }
+        // A film, a race, a pill, an appointment: these are the data.
+        for name in [
+            "duration",
+            "durationMinutes",
+            "runtime",
+            "totalTime",
+            "time",
+            "timeMs",
+            "lapTimeMs",
+            "taken",
+            "tookPlaceAt",
+            "requestTime",
+            "latencyBudget",
+            "total",
+            "ms",
+            "took.id",
+        ] {
+            assert!(!is_time_spent(name), "{name}");
+        }
+    }
 
     fn answer(status: u16, kind: &str, body: &[u8]) -> TransactionRecord {
         let headers = [(http::header::CONTENT_TYPE, kind.parse().unwrap())];
@@ -685,13 +815,55 @@ mod tests {
     }
 
     #[test]
+    fn an_error_of_graphql_with_nothing_besides_is_a_refusal() {
+        use Verdict::*;
+        let order = json(200, r#"{"data":{"order":{"id":1001,"owner":"ada"}}}"#);
+        let told = |body: &str| judge(&order, &order, &json(200, body), false);
+        let refused = |why: &str| (Refused, Some(why.to_string()));
+        for body in [
+            r#"{"errors":[{"message":"Not yours"}]}"#,
+            r#"{"errors":[{"message":" Not\n yours "},{"message":"b"}],"data":null}"#,
+            r#"{"errors":["Not yours"],"data":{"order":null}}"#,
+            r#"{"errors":[{"message":"Not yours"}],"data":{"__typename":"Query","me":{"order":null}},"status":403}"#,
+            r#"[{"errors":[{"message":"Not yours"}]},{"errors":[{"message":"b"}],"data":null}]"#,
+        ] {
+            assert_eq!(told(body), refused("Not yours"), "{body}");
+        }
+        assert_eq!(told(r#"{"errors":[{}],"data":null}"#), refused("An error"));
+        // It has something, or it is no answer of GraphQL.
+        for body in [
+            r#"{"errors":[{"message":"No total"}],"data":{"order":{"id":1001,"total":null}}}"#,
+            r#"{"errors":[{"message":"a"}],"data":{"orders":[]}}"#,
+            r#"{"errors":[{"message":"a"}],"order":{"id":1001}}"#,
+            r#"{"errors":[],"data":null}"#,
+            r#"[{"errors":[{"message":"a"}]},{"data":{"me":{"id":7}}}]"#,
+        ] {
+            assert_eq!(told(body).0, Different, "{body}");
+        }
+        let error = r#"{"errors":[{"message":"Not yours"}]}"#;
+        let by = |status: u16| judge(&order, &order, &json(status, error), false);
+        assert_eq!(by(400), refused("Not yours"));
+        assert_eq!(by(403), refused("Not yours"));
+        for status in [429, 500, 503] {
+            assert_eq!(by(status).0, Unclear, "{status}");
+        }
+
+        let token = |status, body| may_be_the_token(true, &json(status, body));
+        assert!(token(419, "{}") && token(403, "{}") && !token(200, "{}") && !token(401, "{}"));
+        assert!(
+            token(200, r#"{"errors":[{"message":"Invalid CSRF token"}]}"#) && !token(200, error)
+        );
+        assert!(!may_be_the_token(false, &json(403, "{}")));
+    }
+
+    #[test]
     fn an_answer_that_is_not_all_there_is_unclear() {
         let order = json(200, r#"{"id":1001,"owner":"ada"}"#);
         let mut part = order.clone();
         part.notes = vec![format!("{CUT_OFF_NOTE} timed out")];
         assert_eq!(
             judge(&order, &order, &part, false),
-            (Verdict::Unclear, Some(CUT_OFF))
+            (Verdict::Unclear, Some(CUT_OFF.to_string()))
         );
 
         // Sniper keeps only the beginning of a long one.

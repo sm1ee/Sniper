@@ -82,15 +82,15 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3
 const HISTORY_COLUMN_RULES = {
   index: { default: 48, min: 40, max: 88 },
   host: { default: 320, min: 160, max: 720 },
-  method: { default: 110, min: 90, max: 180 },
+  method: { default: 110, min: 72, max: 180 },
   path: { default: 420, min: 180, max: 4096 },
-  status: { default: 110, min: 94, max: 180 },
-  length: { default: 104, min: 82, max: 180 },
-  mime: { default: 128, min: 100, max: 260 },
+  status: { default: 110, min: 64, max: 180 },
+  length: { default: 104, min: 72, max: 180 },
+  mime: { default: 128, min: 76, max: 260 },
   notes: { default: 220, min: 74, max: 640 },
   tls: { default: 92, min: 48, max: 140 },
   edited: { default: 96, min: 72, max: 160 },
-  started_at: { default: 176, min: 92, max: 260 },
+  started_at: { default: 176, min: 76, max: 260 },
 };
 const HISTORY_COLUMN_DEFS = {
   index: { label: "#", cssClass: "col-index", sortKey: "index" },
@@ -113,10 +113,12 @@ const HTTP_COLOR_TAG_OPTIONS = new Set(["red", "orange", "yellow", "green", "blu
 // Index order behind the Cmd+1~6 (tag) and Ctrl+Cmd+1~6 (filter) shortcuts.
 const HTTP_COLOR_TAG_ORDER = ["red", "orange", "yellow", "green", "blue", "purple"];
 const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status", "edited", "length", "mime", "notes", "tls", "started_at"];
+// The first to go where the table has no room for all of them.
+const HISTORY_COLUMNS_THAT_GO = ["tls", "edited", "mime", "notes", "started_at", "length"];
 // What Sniper notes on a row by itself, as the Notes column says it.
 const HISTORY_OWN_NOTES = [
-  ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent by the agent.", "Agent"], ["Sent by Active Scan.", "Active scan"],
-  ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
+  ["Sent by Check access.", "Access"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -155,13 +157,13 @@ const EVENT_LOG_LIMIT = 20_000;
 const EVENT_LOG_PAGE = 200;
 // A source by the name its place has in the app.
 const EVENT_LOG_PLACES = {
-  access: "Access", agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", match_replace: "Replace",
+  access: "Access", agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", map: "Map", match_replace: "Replace",
   oast: "OAST", proxy: "Proxy", replay: "Replay", runtime: "Sniper", scope: "Scope", sequence: "Sequence", settings: "Settings",
   templates: "Scan", websocket: "WebSocket",
 };
 // The screens an event can lead to, by their names in AGENT_SCREENS.
 const EVENT_LOG_LEADS = {
-  access: "Access", "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", oast: "OAST", replace: "Replace",
+  access: "Access", "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", map: "Map", oast: "OAST", replace: "Replace",
   scan: "Scan", scope: "Scope", sequence: "Sequence", websockets: "WebSocket",
 };
 const WS_REPLAY_MAX_LOADED_FRAMES = 10000;
@@ -730,6 +732,8 @@ const state = {
   sessionSort: "manual",
   // What a row says under its session's name; see `sessionRowDetailChoices`.
   sessionRowDetails: ["domains"],
+  // Whether the Agent panel leaves the steps that are over open.
+  agentStepsOpen: false,
   // What each session is doing, from /api/sessions/activity.
   sessionActivity: new Map(),
   // Sessions whose jobs ended while another session was open: id → job kinds.
@@ -777,6 +781,7 @@ const state = {
   historyColumnWidths: createDefaultHistoryColumnWidths(),
   historyColumnOrder: [...DEFAULT_HISTORY_COLUMN_ORDER],
   historyHiddenColumns: [],
+  _historyColumnsGone: [],
   wsColumnWidths: createDefaultWsColumnWidths(),
   filterSettings: createDefaultFilterSettings(),
   // Service Map's own display filter, as Burp keeps one for its site map.
@@ -967,7 +972,7 @@ const els = {
 };
 for (const id of `
   reconShell templatesShell accessShell dashboardShell
-  dashboardTiles dashboardDetail
+  dashboardDetail
   sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
   sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
   sessionOverviewDetail dashboardSessionsMore dashboardReloadSessionsButton dashboardSessionsBody
@@ -975,14 +980,14 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
-  historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  interceptTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
-  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
+  findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
   findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
@@ -1000,7 +1005,7 @@ for (const id of `
   historyRetentionRefresh requestView requestLines responseView responseLines requestViewCM
   responseViewCM responseRenderView replayResponseRenderView requestSearchInput responseSearchInput
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
-  responseInspectorResizer detailTitle detailTags summaryList inspectorRailButton
+  responseInspectorResizer summaryList inspectorRailButton
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
   notesPanel notesCard loggerTab displaySettingsModal
   openDisplaySettingsButton closeDisplaySettingsButton
@@ -1008,12 +1013,13 @@ for (const id of `
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
   displayRenderResourcesInput displayFindingsColorSelect certificateName
   certificateExpiry certificatePemPath certificateDerPath certificatePage dataDir
-  downloadPemButton downloadDerButton closeInspectorButton interceptStatus openFilterSettingsButton
+  downloadPemButton downloadDerButton interceptStatus openFilterSettingsButton
   filterModal closeFilterModalButton applyFilterSettingsButton resetFilterSettingsButton
   filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes filterOnlyNew filterOnlyNewLabel
   filterSearchTerm filterRegex filterCaseSensitive filterNegativeSearch filterMimeHtml
   filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
   filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
+  filterColorRed filterColorOrange filterColorYellow filterColorGreen filterColorBlue filterColorPurple
   filterHiddenExtensions filterHideBrowserRequests filterPort colorTagFilter interceptQueueShell
   interceptQueueSelectionStatus interceptTableBody interceptDetailPanel interceptDetailTitle interceptDetailRetryButton
   interceptDetailStatus interceptRequestHighlight interceptRequestEditor interceptMeta
@@ -1022,13 +1028,13 @@ for (const id of `
   interceptRequestEditorPanel interceptResponseEditorPanel interceptResponseHighlight
   interceptResponseEditor interceptRequestActions responseInterceptActions
   forwardResponseInterceptButton dropResponseInterceptButton interceptQueueTabRequest
-  interceptQueueTabResponse websocketMeta websocketSearchInput websocketTableBody
+  interceptQueueTabResponse websocketMeta wsHideClosed websocketSearchInput websocketTableBody
   websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
   frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
   websocketSplitResizer websocketStackResizer proxySettingWebsocketCapture
   proxySettingUpstreamInsecure proxySettingPassthroughHosts
-  proxyChainBypassHosts proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
+  proxyChainBypassHosts connectElsewhere connectElsewhereRows connectElsewhereAdd proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
   proxySettingPort proxySettingListenerHelp saveProxySettingsButton reloadProxySettingsButton
   openCertFolderButton proxySettingsNextProxyAddr
   proxySettingsCaptureCap proxySettingsStartupPath
@@ -1036,7 +1042,7 @@ for (const id of `
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
   curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton replaySendMenuButton
-  replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
+  replayBackButton replayForwardButton replayShowResponseButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
@@ -1049,15 +1055,15 @@ for (const id of `
   fuzzerResultMinMs fuzzerResultMaxMs
   fuzzerResultFilterCount fuzzerResultFilterBadge fuzzerResultFilterSummary
   fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareButton
-  fuzzerSavedRuns fuzzerShowRunningButton fuzzerSavedRunSelect fuzzerReuseRunButton fuzzerDetailClose fuzzerNoteHead
+  fuzzerSavedRunsButton fuzzerShowRunningButton fuzzerDetailClose fuzzerNoteHead
   fuzzerValueHead fuzzerValueName fuzzerValueRemove
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
-  wsSendButton wsMessageType wsHandshakeHeaders wsFrameList wsFrameCount wsFrameDetailPath
+  wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
   wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
   wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
@@ -1524,6 +1530,7 @@ function bindEvents() {
   }
 
   // Event delegation for HTTP history table rows (click & contextmenu)
+  els.historyTableBody.addEventListener("pointerdown", holdHistoryRows);
   els.historyTableBody.addEventListener("click", (event) => {
     const row = event.target.closest(".history-row");
     if (!row) return;
@@ -1780,8 +1787,9 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("clearHistoryButton")?.addEventListener("click", (e) => {
-    const button = e.currentTarget;
+  document.getElementById("clearHistoryButton")?.addEventListener("click", () => {
+    // Its row is gone with the menu, so the ring turns on the ⋯.
+    const button = document.getElementById("historyMoreButton");
     const sessionId = currentSessionId();
     const workspaceGeneration = workspaceStateGeneration;
     if (!sessionId) {
@@ -1794,7 +1802,7 @@ function bindEvents() {
       && workspaceGeneration === workspaceStateGeneration;
     const sessionName = state.activeSession?.id === sessionId && typeof state.activeSession.name === "string"
       ? state.activeSession.name.trim() || sessionId : sessionId;
-    // Irreversible and easy to hit beside Filter, so it asks first — through the
+    // Irreversible, so it asks first — through the
     // app's own dialog. window.confirm is useless here: the desktop webview
     // shows no native JS panel, so it returned false and Clear did nothing at
     // all. Every other destructive action in this file already uses this.
@@ -1878,6 +1886,8 @@ function bindEvents() {
   els.colorTagFilter.addEventListener("click", (event) => {
     const btn = event.target.closest(".color-dot-btn");
     if (!btn) return;
+    // The dot goes with its filter, and a key press must not lose its place.
+    if (document.activeElement === btn) els.openFilterSettingsButton.focus();
     toggleColorTagFilter(btn.dataset.color);
   });
 
@@ -1914,6 +1924,7 @@ function bindEvents() {
   wireTabIndicator(document.querySelector(".main-tabs"));
   wireTopStripFit(document.querySelector(".top-strip"));
   wireHistoryColumnFit();
+  wireReplayTabRows(els.replayTabStrip);
   document.fonts?.addEventListener?.("loadingdone", remeasureEditors);
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
@@ -1924,9 +1935,18 @@ function bindEvents() {
   });
 
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
+  const importInput = document.getElementById("importFile");
+  document.getElementById("importButton")?.addEventListener("click", () => importInput.click());
+  importInput?.addEventListener("change", () => {
+    const [file] = importInput.files;
+    // The same file again is a change too.
+    importInput.value = "";
+    if (file) withButtonProgress(document.getElementById("historyMoreButton"), () => importFile(file).catch(showImportError));
+  });
   els.historyFirst?.addEventListener("click", () => {
-    const first = historyBodySearch()?.first;
-    if (first) jumpToTransaction(first.id);
+    const search = historyBodySearch();
+    if (!search) searchHistoryBodies().catch(handleWorkspaceActionError);
+    else if (search.first) jumpToTransaction(search.first.id);
   });
   els.historySinceClear.addEventListener("click", () => {
     if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
@@ -2168,26 +2188,19 @@ function bindEvents() {
   els.clearEventLogButton.addEventListener("click", () => {
     const sessionId = currentSessionId();
     showConfirmDialog(
-      "Remove every entry of the event log in this session?\nThis cannot be undone.",
+      "Remove every entry in this session? This cannot be undone.",
       () => {
         if (sessionId !== currentSessionId()) {
-          showToast("The event log was not cleared because the session changed.", "error");
+          showToast("The Logger was not cleared because the session changed.", "error");
           return;
         }
         return withButtonProgress(els.clearEventLogButton, () => clearEventLog().catch((error) => {
           console.error(error);
-          showToast(error?.message || "Could not clear the event log.", "error");
+          showToast(error?.message || "Could not clear the Logger.", "error");
         }));
       },
-      { title: "Clear event log", confirmLabel: "Clear" },
+      { title: "Clear Logger", confirmLabel: "Clear" },
     );
-  });
-
-  els.closeInspectorButton?.addEventListener("click", () => {
-    const ownsFocus = els.closeInspectorButton.closest(".inspector-main")?.contains(document.activeElement);
-    state.inspectorCollapsed = true;
-    renderInspectorPanels();
-    if (ownsFocus) focusPaneCloseTarget(els.inspectorRailButton);
   });
 
   document.getElementById("addInterceptRuleButton").addEventListener("click", addInterceptRule);
@@ -2328,6 +2341,13 @@ function bindEvents() {
     return loadSettings()
       .then(renderProxySettings)
       .catch((error) => console.error(error));
+  });
+  els.connectElsewhereRows?.addEventListener("input", readConnectElsewhere);
+  els.connectElsewhereRows?.addEventListener("click", changeConnectElsewhereRow);
+  els.connectElsewhereAdd?.addEventListener("click", () => {
+    els.connectElsewhereRows.insertAdjacentHTML("beforeend", connectElsewhereRow());
+    slideIn(els.connectElsewhereRows.lastElementChild);
+    els.connectElsewhereRows.lastElementChild.querySelector("input").focus();
   });
   const captureSettings = document.getElementById("proxySettingsPanel");
   for (const type of ["input", "change"]) captureSettings?.addEventListener(type, syncCaptureSettingsForm);
@@ -2472,6 +2492,7 @@ function bindEvents() {
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
       else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
+      else if (action === "report-finding") copyFindingsReport(target);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
@@ -2550,6 +2571,7 @@ function bindEvents() {
   els.replayForwardButton.addEventListener("click", () => {
     navigateReplayHistory(1);
   });
+  els.replayShowResponseButton.addEventListener("click", showEarlierReplayResponse);
   els.replayFollowRedirectButton.addEventListener("click", () => {
     followRedirect().catch(handleReplayActionError);
   });
@@ -2837,14 +2859,14 @@ function bindEvents() {
             || (current.protobufEditRevision || 0) !== snapshot.revision
             || current.requestText !== snapshot.requestText
             || state.replayMessageViews.request !== "raw") throw new Error("stale-source");
-        const parsed = parseEditableRawRequest(current.requestText, current.baseRequest);
+        const parsed = parseEditableRawRequest(current.requestText, replayDraftBase(current));
         if (globalThis.SniperProtobufFields.editBlockReason(parsed, snapshot.format || "protobuf")) throw new Error("editing-blocked");
         let binary = "";
         for (const byte of bytes) binary += String.fromCharCode(byte);
         const { head } = splitRawHttpMessage(current.requestText);
         let next = `${head}\n\n${btoa(binary)}`;
         // Use the existing framing policy; auto-length off may reject a size change.
-        const updated = parseEditableRawRequest(next, current.baseRequest);
+        const updated = parseEditableRawRequest(next, replayDraftBase(current));
         next = updated._normalizedRawText || next;
         if (!acceptReplayRequestEdit(next, current)) throw new Error("The edited request exceeds Replay's save limit. Use a smaller request.");
         const shown = replayDraftShown(next, current);
@@ -2866,7 +2888,7 @@ function bindEvents() {
         if (!tab || tab.type === "websocket") return null;
         // Inspection never falls back to an older request after a parse error.
         if ((tab.requestText || "").length > 2 * 1024 * 1024) throw new Error("limit");
-        return parseEditableRawRequest(tab.requestText, tab.baseRequest);
+        return parseEditableRawRequest(tab.requestText, replayDraftBase(tab));
       },
       response: () => tab?.responseRecord?.response || null,
     };
@@ -3835,9 +3857,12 @@ function reportDesktopDownload(result) {
   else showToast(`Could not save ${result.place}.`, "error", 6000);
 }
 window.__sniperDownloadFinished = reportDesktopDownload;
+// Why a quit stopped when a dialog asks about it. That needs no notice too.
+const ASKED_BEFORE_QUIT = "Some edits are not saved.";
 // The desktop app stays open when it cannot save before it quits. With no
 // word from it, Cmd+Q looked ignored.
 function reportDesktopCloseBlocked(reason) {
+  if (reason === ASKED_BEFORE_QUIT) return;
   showToast(`Did not quit. ${reason}`, "error", 8000);
 }
 window.__sniperCloseBlocked = reportDesktopCloseBlocked;
@@ -3875,6 +3900,7 @@ async function performSelfUpdate() {
   // aria-disabled and not `disabled`: a disabled button may show no tooltip, and the
   // tooltip is where the percentage is.
   if (button.getAttribute("aria-disabled") === "true") return;
+  if (askAboutUnsavedEdits("Update", performSelfUpdate)) return;
   // Retire the previous failure before a retry captures its clean idle state.
   pendingSelfUpdateFailureReset?.();
   button.setAttribute("aria-disabled", "true");
@@ -4088,7 +4114,7 @@ async function reconcileSessionsAfterActionError(sessionId, workspaceGeneration)
   );
 }
 
-async function reconcileSessionsAfterCompletedAction() {
+async function reconcileSessionsAfterCompletedAction(done = "Done. This session is still open.") {
   const sessionId = currentSessionId();
   const workspaceGeneration = workspaceStateGeneration;
   let readFailed = false;
@@ -4102,7 +4128,7 @@ async function reconcileSessionsAfterCompletedAction() {
   showToast(
     readFailed
       ? "Done, but the list is old. Reload sessions."
-      : "Done. This session is still open.",
+      : done,
     readFailed ? "error" : "info",
     7000,
   );
@@ -4233,26 +4259,32 @@ function fuzzerDraftOptions(saved) {
 // The Fuzzer half of a saved workspace, read into the fields `state` keeps it in.
 function readFuzzerWorkspace(fuzzerWS) {
   const baseRequest = fuzzerWS.base_request ? cloneEditableRequest(fuzzerWS.base_request) : null;
-  let target = normalizeFuzzerTargetOverride(fuzzerWS.target);
-  const savedTargetAuthority = fuzzerWS.target_request_authority;
+  // An older CLI could save a marked Host as the target: that is none.
+  let target = String(fuzzerWS.target?.host || "").includes("§") ? null : normalizeFuzzerTargetOverride(fuzzerWS.target);
+  let savedTargetAuthority = fuzzerWS.target_request_authority;
+  if (target && baseRequest?.host.includes("§")) {
+    // It saved the marks beside a target too, and no URL reads them back.
+    const plain = baseRequest.host.replaceAll("§", "");
+    baseRequest.host = namesARequestHost(plain) ? plain : joinAuthority(target.host, target.port);
+    savedTargetAuthority = `${baseRequest.scheme}://${baseRequest.host}`;
+  }
   // Without a target, it says that the target was let go.
   let targetRequestText = normalizeFuzzerTargetAuthority(savedTargetAuthority);
-  if (target && !targetRequestText && !String(savedTargetAuthority || "").trim()) {
+  if (target && !targetRequestText) {
     targetRequestText = fuzzerTargetAuthorityFromRequestText(fuzzerWS.request_text || "", baseRequest)
       || fuzzerTargetAuthorityFromEditableRequest(baseRequest);
   }
-  if (target && !targetRequestText) target = null;
-  const named = (target || fuzzerWS.source_transaction_id)
-    && fuzzerRequestAuthorityFromText(fuzzerWS.request_text || "", baseRequest);
-  if (target && named?.host && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(targetRequestText), named)) {
-    // Saved beside another Host: an edit must not bring it back.
-    target = null;
-    targetRequestText = null;
-  } else if (!target && !targetRequestText && fuzzerWS.source_transaction_id && !named?.marked && fuzzerAuthoritiesMatch(baseRequest, named)) {
-    // The CLI and the agent save a captured request without the server that its
-    // Host names.
+  if (!target && !targetRequestText && fuzzerWS.source_transaction_id && baseRequest && !baseRequest.host.includes("§")) {
+    // The CLI, the agent and older windows save a captured request without the
+    // server that its Host named.
     target = normalizeFuzzerTargetOverride(authorityToTargetState(baseRequest.host, baseRequest.scheme));
     targetRequestText = fuzzerTargetAuthorityFromEditableRequest(baseRequest);
+  }
+  // A whole URL that is typed is where a draft goes. An older window left the
+  // target beside it.
+  const typed = target && targetRequestText && requestUrlTarget(baseRequest, fuzzerWS.request_text);
+  if (typed && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(targetRequestText), fuzzerRequestAuthorityFromText(fuzzerWS.request_text, baseRequest))) {
+    target = null;
   }
   const legacyAttackRecord = normalizeFuzzerAttackRecord(fuzzerWS.attack_record);
   return {
@@ -4278,6 +4310,8 @@ function applyFuzzerWorkspace(fields, sessionId, { keepShownRun = false } = {}) 
     ...snapshotFuzzerWorkspace(source), notice: "", attack_record_id: null,
   });
   if (workspaceSnapshotValueChanged(draft(state), draft({ ...state, ...rest }))) {
+    state._fuzzerServerError = null;
+    state._fuzzerOpenedServer = rest.fuzzerBaseRequest && { scheme: rest.fuzzerBaseRequest.scheme, host: rest.fuzzerBaseRequest.host, target: rest.fuzzerTarget };
     if (state._fuzzerFileGeneration) state._fuzzerFileGeneration += 1;
     const workflow = state.fuzzerResultsWorkflow;
     if (sessionId === currentSessionId() && workflow?.sessionId === sessionId) {
@@ -4543,8 +4577,8 @@ function adoptExternalReplayResult(existing, incoming, { resultOnly = false } = 
   const entries = Array.isArray(incoming.history_entries) ? incoming.history_entries : [];
   const sameLength = entries.length === (existing.historyEntries?.length || 0);
   const sameResponse = (incoming.response_record?.id ?? null) === (existing.responseRecord?.id ?? null);
-  // Length alone is not enough: sending from a point back in the history
-  // truncates and re-pushes, which can leave the count unchanged.
+  // Length alone is not enough: a history that is full keeps its count, and an
+  // older sniper-cli drops the newer entries first.
   if (sameLength && sameResponse) return requestAdopted;
 
   const fallbackRequest = incoming.base_request
@@ -4634,8 +4668,8 @@ function adoptExternalReplayRequest(existing, incoming) {
   return true;
 }
 
-// Toggle the history filter for one colour tag. Shared by the colour dots in
-// the toolbar and the Ctrl+Cmd+1~6 shortcuts.
+// Toggle the history filter for one colour tag. Shared by the dots of the chosen
+// colours in the toolbar and the Ctrl+Cmd+1~6 shortcuts.
 function toggleColorTagFilter(color) {
   if (!HTTP_COLOR_TAG_OPTIONS.has(color)) return;
   const button = els.colorTagFilter?.querySelector(`.color-dot-btn[data-color="${color}"]`);
@@ -4913,7 +4947,8 @@ function snapshotHttpReplayTab(tab) {
     notice: tab.notice || "",
     request_text: tab.requestText || "",
     http_version_mode: normalizeReplayHttpVersionMode(tab.httpVersionMode),
-    response_record: tab.responseRecord || null,
+    // The CLI and the agent read the two as a pair, so the answer to an earlier request stays out.
+    response_record: tab.responseRecord === tab.earlierResponse ? null : tab.responseRecord || null,
     target_scheme: tab.targetScheme || "https",
     target_host: tab.targetHost || "",
     target_port: normalizePortValue(tab.targetPort),
@@ -5268,6 +5303,8 @@ function boundWorkspaceSnapshotForSave(snapshot) {
     // snapshot.
     if (bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || totalBytes > WORKSPACE_SAVE_SAFE_BYTES) {
       totalBytes -= bytes;
+      // Or the tab says "No response yet" when it is opened again.
+      holder.notice = "The response was too large to keep here. It is in Capture ▸ HTTP.";
       dropped = true;
     } else {
       holder.response_record = record;
@@ -5500,6 +5537,14 @@ async function flushWorkspaceStateForReplayAction() {
   return state.workspaceRevision || 0;
 }
 
+// For a send of Replay, whose request has all that it needs. It does not wait
+// for the save: that takes as long as the disk and the person who types on,
+// and looked like a slow server. A conflict that is open already refuses it.
+function saveWorkspaceBesideReplay() {
+  if (workspaceSaveConflictPending) throw new WorkspaceStateConflictError(workspaceSaveConflictLatest);
+  flushWorkspaceState().catch((error) => console.error(error));
+}
+
 async function flushProxySettingsSaveBeforeClose() {
   const pendingSave = proxySettingsSavePromise;
   if (!pendingSave) {
@@ -5548,6 +5593,9 @@ async function drainWsReplayFramesBeforeHidden() {
 async function flushBeforeNativeClose({ closing = true } = {}) {
   await flushAllPendingAnnotations();
   await flushProxySettingsSaveBeforeClose();
+  if (closing && askAboutUnsavedEdits("Quit", () => window.ipc.postMessage("sniper:quit"))) {
+    throw new Error(ASKED_BEFORE_QUIT);
+  }
   if (await flushSequenceDraft({ preserveSelection: true }) === null) {
     throw new Error("The open sequence was changed elsewhere. Reload it before closing again.");
   }
@@ -5857,7 +5905,7 @@ function syncActiveWsReplayDraftFromDom() {
   }
   const nextMessageType = normalizeWsMessageType(els.wsMessageType?.value || tab.wsMessageType);
   const nextEditorText = els.wsMessageHighlight
-    ? (els.wsMessageHighlight.innerText || "")
+    ? wsMessageText()
     : (els.wsMessageEditor?.value ?? null);
   if (
     tab.wsMessageType !== nextMessageType
@@ -6251,8 +6299,8 @@ function canLeaveSessionAfterDraftPreflight({ externalSessionChanged = false } =
   // An editor whose save already finished can become dirty while a later phase
   // waits. Only outstanding work blocks the transition; edits acknowledged by a
   // later save are safe, even when their draft versions changed during preflight.
-  if (!state.targetScopeDirty && !state.matchReplaceDirty
-    && !(state.sequenceDirty && state.editingSequence)
+  // Scope, Replace and Settings are no work of the window's: see keepUnsavedEdits.
+  if (!(state.sequenceDirty && state.editingSequence)
     && !hasPendingWorkspaceStateSave() && !workspaceSaveConflictPending
     && !state._pendingAnnotations?.size && !state._annotationInFlight?.size) return true;
   showToast(
@@ -6288,6 +6336,88 @@ async function cleanupWsReplayTabsBeforeStateReset(options = {}) {
   }
   if (hasPendingWorkspaceStateSave()) {
     await flushWorkspaceState(options);
+  }
+}
+
+// What was typed in Scope, Replace and Capture settings and not saved, by
+// session. None of it is sent when the window shows another session: a rule
+// typed halfway would change what goes through the proxy. It is unsaved still
+// when the session is back on screen.
+const unsavedEdits = new Map();
+
+// Those of the session on screen.
+function currentUnsavedEdits() {
+  // A load that failed has not put the last ones back yet.
+  const kept = { ...unsavedEdits.get(currentSessionId()) };
+  if (state.targetScopeDirty) {
+    kept.scope = { patterns: state.targetScopeDraft, excluded: state.targetScopeExcludeDraft, began: state.targetScopeBegan };
+  }
+  if (state.matchReplaceDirty) {
+    kept.rules = { rules: state.matchReplaceRules, saved: state.matchReplaceSavedRules, selected: state.selectedMatchReplaceRuleId };
+  }
+  const filled = state.proxySettingsFilled;
+  if (filled && proxySettingsDirty()) {
+    kept.settings = { filled, form: [...filled].map(([input, { key }]) => [input, key, input[key]]), clearToken: state.oastTokenClearPending };
+  }
+  return kept;
+}
+
+function keepUnsavedEdits() {
+  const sessionId = currentSessionId();
+  const kept = currentUnsavedEdits();
+  if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+}
+
+// What the person let go. An edit after that is asked about again, for the quit
+// can still fail.
+let editsToLose = "";
+
+// Asks before the app ends with edits that are not saved, those of the sessions
+// not on screen too. Says whether it asked.
+function askAboutUnsavedEdits(verb, go) {
+  const current = currentSessionId();
+  const lines = [];
+  const edits = [];
+  for (const [id, { scope, rules, settings }] of new Map(unsavedEdits).set(current, currentUnsavedEdits())) {
+    const places = [scope && "Scope", rules && "Replace", settings && "Capture settings"].filter(Boolean).join(", ");
+    const other = id !== current && state.sessions.find((session) => session.id === id);
+    if (!places || !(other || id === current)) continue;
+    lines.push(other ? `${places} in “${other.name}”` : places);
+    edits.push(id, scope, rules, settings?.form.map(([, , value]) => value), settings?.clearToken);
+  }
+  const found = JSON.stringify(edits);
+  if (!lines.length || found === editsToLose) return false;
+  showConfirmDialog(`Not saved:${lines.length > 1 ? "\n" : " "}${lines.join("\n")}`, () => {
+    editsToLose = found;
+    go();
+  }, { title: `${verb} without saving?`, confirmLabel: verb });
+  return true;
+}
+
+function restoreUnsavedEdits() {
+  const { scope, rules, settings } = unsavedEdits.get(currentSessionId()) || {};
+  unsavedEdits.delete(currentSessionId());
+  // What was typed while the session loaded is newer.
+  if (scope && !state.targetScopeDirty) {
+    state.targetScopeDraft = scope.patterns;
+    state.targetScopeExcludeDraft = scope.excluded;
+    state.targetScopeDirty = scope.patterns !== formatScopePatternsText(state.runtime?.scope_patterns)
+      || scope.excluded !== formatScopePatternsText(state.runtime?.excluded_scope_patterns);
+    // A save tells by these whether the lists changed elsewhere meanwhile.
+    if (state.targetScopeDirty) state.targetScopeBegan = scope.began;
+    state.targetScopeDraftVersion = (state.targetScopeDraftVersion || 0) + 1;
+    renderTarget();
+  }
+  if (rules && !state.matchReplaceDirty) {
+    putRuleEditsOnTop(rules.rules, rules.saved, state.matchReplaceRules);
+    if (state.matchReplaceRules.some((rule) => rule.id === rules.selected)) state.selectedMatchReplaceRuleId = rules.selected;
+    renderMatchReplaceRules();
+  }
+  if (settings && !proxySettingsDirty()) {
+    for (const [input, key, value] of settings.form) input[key] = value;
+    state.proxySettingsFilled = settings.filled;
+    state.oastTokenClearPending = settings.clearToken;
+    renderProxySettings();
   }
 }
 
@@ -6432,6 +6562,7 @@ function resetSessionScopedUiState() {
   state.fuzzerSourceTransactionId = null;
   state.fuzzerTarget = null;
   state.fuzzerTargetRequestText = null;
+  state._fuzzerOpenedServer = null;
   state.fuzzerNotice = "";
   state.fuzzerRequestText = "";
   state.fuzzerPayloadsText = "";
@@ -6489,12 +6620,14 @@ function renderReplayClearedState() {
   updateReplaySearchPane("response", "Loading session…");
   syncReplayHistoryButtons(null);
   if (els.replayFollowRedirectButton) els.replayFollowRedirectButton.classList.add("hidden");
+  els.replayShowResponseButton?.classList.add("hidden");
 }
 
 async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   if (cleanupBeforeReset) {
     await cleanupWsReplayTabsBeforeStateReset();
   }
+  keepUnsavedEdits();
   resetSessionScopedUiState();
   // A newer reset owns subsequent reads; an old retry must never relabel it.
   let generation = workspaceStateGeneration;
@@ -6551,6 +6684,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   ]);
   if (!isCurrent()) return false;
   if (typeof reconcileInterceptQueueTab === "function") reconcileInterceptQueueTab();
+  restoreUnsavedEdits();
   connectEvents();
   renderToolPanels();
   // Reported last. The session is on screen whether or not every panel could
@@ -6589,14 +6723,6 @@ async function handleExternalSessionChanged(previousSessionId = currentSessionId
     handleSequenceActionError(error);
     return;
   }
-  if (!(await flushTargetScopeDraft(staleSessionWriteOptions))) {
-    return;
-  }
-  if (!ownsWorkspace()) return;
-  if (!(await flushMatchReplaceDraft(staleSessionWriteOptions))) {
-    return;
-  }
-  if (!ownsWorkspace()) return;
   try {
     await flushAllPendingAnnotations(staleSessionWriteOptions);
   } catch (error) {
@@ -6647,10 +6773,6 @@ async function createSession(nameInput = els.sessionSidebarCreateName, group = n
   // Another action may reload the workspace while these draft saves settle.
   // Stop before the next phase can consume that workspace's inputs or drafts.
   try {
-    const scopeSaved = await flushTargetScopeDraft();
-    if (!canContinuePreflight() || !scopeSaved) return;
-    const matchReplaceSaved = await flushMatchReplaceDraft();
-    if (!canContinuePreflight() || !matchReplaceSaved) return;
     const sequenceSaved = await flushSequenceDraft();
     if (!canContinuePreflight() || !sequenceSaved) return;
     await flushAllPendingAnnotations();
@@ -6722,10 +6844,6 @@ async function viewSessionById(id) {
   // Another action may reload the workspace while these draft saves settle.
   // Stop before the next phase can consume that workspace's inputs or drafts.
   try {
-    const scopeSaved = await flushTargetScopeDraft();
-    if (!canContinuePreflight() || !scopeSaved) return;
-    const matchReplaceSaved = await flushMatchReplaceDraft();
-    if (!canContinuePreflight() || !matchReplaceSaved) return;
     const sequenceSaved = await flushSequenceDraft();
     if (!canContinuePreflight() || !sequenceSaved) return;
     await flushAllPendingAnnotations();
@@ -6766,7 +6884,7 @@ async function viewSessionById(id) {
     actionSessionId, actionWorkspaceGeneration, actionWorkspaceSaveVersion,
     actionScopeDraftVersion, actionMatchReplaceDraftVersion, actionSequenceDraftVersion,
   )) {
-    await reconcileSessionsAfterCompletedAction();
+    await reconcileSessionsAfterCompletedAction("Something changed here while the other session loaded. Click it again to open it.");
     return;
   }
   state.viewedSessionId = id;
@@ -7009,15 +7127,19 @@ async function searchHistoryBodies() {
   renderHistoryFirst();
 }
 
-// Beside the count: that the bodies are being searched, then where the text was
-// first. A search that stopped never came to the oldest, so it cannot tell that.
+// Beside the count: a search of the bodies, as rows that were found read as all
+// there are, then that it runs, then where the text was first. A search that
+// stopped never came to the oldest, so it cannot tell that.
 function renderHistoryFirst() {
-  const { running, first, complete } = (state.query && historyBodySearch()) || {};
-  const shown = running || (first && state._historyEntries?.length > 0);
-  els.historyFirst.classList.toggle("hidden", !shown);
+  const search = state.query && historyBodySearch();
+  const { running, first, complete } = search || {};
+  const rows = state._historyEntries?.length > 0;
+  const offered = !!state.query && !search && rows;
+  const shown = running || (first && rows);
+  els.historyFirst.classList.toggle("hidden", !shown && !offered);
   els.historyFirst.disabled = !!running;
-  els.historyFirst.textContent = running ? "Searching bodies…" : shown ? `First in #${first.sequence}` : "";
-  els.historyFirst.title = !running && shown
+  els.historyFirst.textContent = running ? "Searching bodies…" : offered ? "Search bodies" : shown ? `First in #${first.sequence}` : "";
+  els.historyFirst.title = offered ? "Searched: hosts, paths and headers" : !running && shown
     ? `${first.method} ${first.host}${first.path}${complete ? "" : "\nSome bodies could not be searched."}` : "";
 }
 
@@ -9397,7 +9519,7 @@ async function clearEventLog() {
     && workspaceGeneration === workspaceStateGeneration;
   try {
     const response = await fetch(sessionWritePath("/api/event-log", sessionId), { method: "DELETE" });
-    await requireOkResponse(response, "Could not clear the event log.");
+    await requireOkResponse(response, "Could not clear the Logger.");
     if (!ownsWorkspace()) return;
     _eventLogMutationGeneration += 1;
     _eventLogClearGeneration += 1;
@@ -9461,6 +9583,23 @@ function followMatchReplaceChange(event) {
   loadMatchReplaceRules().catch((error) => console.error(error));
 }
 
+// The rules as the server has them now, with what was edited since `before` and
+// is not saved on top. Those edits stay unsaved.
+function putRuleEditsOnTop(edited, before, rules) {
+  const edits = edited.filter((rule) => matchReplaceRuleUnsaved(rule, before));
+  const merged = rules.map((rule) => {
+    const edit = edits.find((item) => item.id === rule.id) || {};
+    const saved = before.find((item) => item.id === rule.id) || {};
+    return { ...rule, ...Object.fromEntries(Object.entries(edit)
+      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
+  });
+  state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
+  state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
+  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  state.matchReplaceEditorSessionId = currentSessionId();
+}
+
 // After a refused save: reads the rules again, puts what is not saved yet on top
 // and says so. False where the refusal had another reason than newer rules.
 async function adoptNewerMatchReplaceRules(response, write) {
@@ -9475,26 +9614,16 @@ async function adoptNewerMatchReplaceRules(response, write) {
   if (!matchReplaceWriteIsCurrent(write)) return true;
   const before = state.matchReplaceSavedRules;
   if (JSON.stringify(rules) === JSON.stringify(before)) return false;
-  const edits = state.matchReplaceRules.filter((rule) => matchReplaceRuleUnsaved(rule, before));
-  const merged = rules.map((rule) => {
-    const edit = edits.find((item) => item.id === rule.id) || {};
-    const saved = before.find((item) => item.id === rule.id) || {};
-    return { ...rule, ...Object.fromEntries(Object.entries(edit)
-      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
-  });
-  state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
-  state.matchReplaceSavedRules = rules;
   // A later switch must not go by the list that the refused saves were made of.
   state.matchReplaceSaveOwner = null;
-  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
-  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
-  state.matchReplaceEditorSessionId = write.owner.sessionId;
+  putRuleEditsOnTop(state.matchReplaceRules, before, rules);
   if (!getSelectedMatchReplaceRule()) state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   renderMatchReplaceRules();
   showToast("The rules changed elsewhere, so nothing was saved. Review them and try again.", "error", 7000);
   return true;
 }
 
+// With `rules` it saves that list, and what is typed in the editor stays unsaved.
 async function saveMatchReplaceRules(options = {}) {
   const sessionId = options.sessionId || currentSessionId();
   if (!sessionId) return;
@@ -9507,7 +9636,8 @@ async function saveMatchReplaceRules(options = {}) {
   }
   const draftVersion = state.matchReplaceDraftVersion || 0;
   const submittedRules = JSON.stringify(state.matchReplaceRules);
-  const payload = matchReplaceRulesPayload(JSON.parse(submittedRules));
+  const payload = matchReplaceRulesPayload(JSON.parse(options.rules ? JSON.stringify(options.rules) : submittedRules));
+  const before = state.matchReplaceSavedRules;
   const write = beginMatchReplaceWrite(payload);
   try {
     const response = await fetch(sessionWritePath("/api/match-replace", sessionId, options), {
@@ -9520,6 +9650,11 @@ async function saveMatchReplaceRules(options = {}) {
     const rules = readMatchReplaceRules(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
+    if (options.rules) {
+      putRuleEditsOnTop(state.matchReplaceRules, before, rules);
+      renderMatchReplaceRules();
+      return true;
+    }
     // Acknowledged server state is distinct from a newer unsaved editor draft.
     if (draftVersion !== (state.matchReplaceDraftVersion || 0)
       || write.token !== state.matchReplaceSaveToken
@@ -9537,19 +9672,6 @@ async function saveMatchReplaceRules(options = {}) {
     return true;
   } finally {
     finishMatchReplaceWrite(write, payload);
-  }
-}
-
-async function flushMatchReplaceDraft(options = {}) {
-  if (!state.matchReplaceDirty) {
-    return true;
-  }
-  try {
-    return (await saveMatchReplaceRules(options)) !== false;
-  } catch (error) {
-    console.error(error);
-    showToast(error?.message || "Could not save the Replace rule.", "error");
-    return false;
   }
 }
 
@@ -9579,22 +9701,6 @@ function syncTargetScopeDraft(force = false) {
     if (force) {
       state.targetScopeEditorSessionId = null;
     }
-  }
-}
-
-async function flushTargetScopeDraft(options = {}) {
-  if (!state.targetScopeDirty) {
-    return true;
-  }
-  try {
-    return (await saveTargetScope({
-      ...options,
-      skipReload: true,
-    })) !== false;
-  } catch (error) {
-    console.error(error);
-    showToast(error?.message || "Could not save the scope.", "error");
-    return false;
   }
 }
 
@@ -10906,6 +11012,7 @@ function summaryQuickSearchHaystack(item) {
     formatSize(length),
     startedAt,
     formattedTime,
+    item.operation || "",
   ].join(" ").toLowerCase();
 }
 
@@ -11397,11 +11504,9 @@ function renderDashboard({ selectedRow = null } = {}) {
     state.selectedSessionId = activeSession.id;
   }
   const current = state.sessions.find((s) => s.id === state.selectedSessionId) || activeSession;
-  // What every session adds up to, and what the selected one holds: enough to
-  // know a session and what was done in it without opening it.
+  // What the selected session holds: enough to know it and what was done in it
+  // without opening it.
   const SEVERITIES = ["critical", "high", "medium", "low", "info"];
-  const severityLine = (findings) => SEVERITIES.filter((name) => findings?.[name])
-    .map((name) => `${Number(findings[name]).toLocaleString()} ${name}`).join(" · ");
   const more = (shown, total) => (total > shown ? ` +${total - shown}` : "");
   const tile = (label, value, note) => `<div class="dashboard-tile"><div class="dashboard-tile-value">${value}</div>`
     + `<div class="dashboard-tile-label">${label}</div>${note ? `<div class="dashboard-tile-note">${note}</div>` : ""}</div>`;
@@ -11428,7 +11533,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       KINDS[entry.kind] || escapeHtml(entry.kind),
       entry.status && entry.status !== "completed" ? escapeHtml(entry.status) : "", escapeHtml(entry.target),
       entry.matched != null ? `${Number(entry.matched).toLocaleString()} matched` : "",
-      escapeHtml(formatTimestamp(entry.started_at)),
+      escapeHtml(formatTimestamp(entry.started_at)).replaceAll(" ", "&nbsp;"),
     ].filter(Boolean).join(" · "));
     const findingBadges = SEVERITIES.filter((name) => overview.findings?.[name])
       .map((name) => `<span class="dashboard-severity"><span class="severity-badge severity-${name}">${severityLabel(name)}</span>${Number(overview.findings[name]).toLocaleString()}</span>`)
@@ -11444,7 +11549,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
     return sections ? `<div class="dashboard-detail-grid">${sections}</div>`
-      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet.</p>';
+      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -11481,7 +11586,7 @@ function renderDashboard({ selectedRow = null } = {}) {
   els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current, true)}` : "";
 
   // Keep the original button under the pointer for the second click of a
-  // double-click. Selection changes neither the sort nor the totals.
+  // double-click. Selection does not change the sort.
   const body = els.dashboardSessionsBody;
   if (selectedRow && selectedRow.dataset.id === current?.id && body.contains?.(selectedRow)) {
     const previous = body.querySelector("tr.selected");
@@ -11491,31 +11596,6 @@ function renderDashboard({ selectedRow = null } = {}) {
     selectedRow.querySelector(".session-select-button")?.setAttribute("aria-pressed", "true");
     return;
   }
-
-  const totals = { bytes: 0, requests: 0, websockets: 0, tcp: 0, tcpUnknown: false, findings: {}, latest: null };
-  for (const session of state.sessions) {
-    totals.bytes += Number(session.storage_bytes) || 0;
-    totals.requests += Number(session.request_count) || 0;
-    totals.websockets += Number(session.websocket_count) || 0;
-    totals.tcp += Number(session.tcp_connection_count) || 0;
-    totals.tcpUnknown ||= session.tcp_connection_count === null;
-    for (const name of SEVERITIES) {
-      totals.findings[name] = (totals.findings[name] || 0) + (Number(session.overview?.findings?.[name]) || 0);
-    }
-    const at = session.overview?.last_captured_at;
-    if (at && (!totals.latest || new Date(at) > new Date(totals.latest.at))) totals.latest = { at, name: session.name };
-  }
-  const sessionCount = state.sessions.length;
-  const findingTotal = SEVERITIES.reduce((sum, name) => sum + totals.findings[name], 0);
-  els.dashboardTiles.innerHTML = sessionCount ? [
-    tile("On disk", formatSize(totals.bytes), `${sessionCount} session${sessionCount === 1 ? "" : "s"}`),
-    tile("Requests", totals.requests.toLocaleString(),
-      [totals.websockets ? `${totals.websockets.toLocaleString()} WebSocket` : "",
-        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
-    tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
-    totals.latest ? tile("Last HTTP capture", escapeHtml(formatTimestamp(totals.latest.at)), escapeHtml(totals.latest.name)) : "",
-  ].join("") : "";
-  const largest = Math.max(1, ...state.sessions.map((session) => Number(session.storage_bytes) || 0));
 
   // Sort sessions
   const sortedSessions = getSortedSessions();
@@ -11534,6 +11614,10 @@ function renderDashboard({ selectedRow = null } = {}) {
         arrow.setAttribute("aria-hidden", "true");
         arrow.textContent = state.sessionSortDir === "asc" ? "↑" : "↓";
         th.querySelector(".session-sort-button").appendChild(arrow);
+      }
+      if (th.dataset.sortKey === "storage_bytes") {
+        const bytes = state.sessions.reduce((sum, session) => sum + (Number(session.storage_bytes) || 0), 0);
+        th.title = `${formatSize(bytes)} in ${state.sessions.length} session${state.sessions.length === 1 ? "" : "s"}`;
       }
     });
   }
@@ -11555,7 +11639,7 @@ function renderDashboard({ selectedRow = null } = {}) {
               ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(session.name)}" spellcheck="false" autocomplete="off" />`
               : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}</td>
             <td class="session-group-cell"${session.group ? ` title="${escapeHtml(session.group)}"` : ""}>${session.group ? escapeHtml(session.group) : '<span class="dashboard-dim">Default</span>'}</td>
-            <td><div class="session-size"><span class="session-size-bar"><span style="width:${Math.max(2, Math.round((Number(session.storage_bytes) || 0) / largest * 100))}%"></span></span>${formatSize(session.storage_bytes)}</div></td>
+            <td>${formatSize(session.storage_bytes)}</td>
             <td>${formatCappedCount(session.request_count)}</td>
             <td>${formatCappedCount(session.websocket_count, retainedEntriesCap())}</td>
             <td title="${session.tcp_connection_count == null ? "TCP count unavailable" : "Retained TCP connections"}">${session.tcp_connection_count == null ? "—" : Number(session.tcp_connection_count).toLocaleString()}</td>
@@ -11574,7 +11658,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="10">No sessions yet.</td>
+          <td colspan="10">No sessions yet</td>
         </tr>
       `;
 
@@ -11843,15 +11927,16 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
   return `<li ${item}><button class="session-sidebar-row${active ? " active" : ""}" type="button" data-id="${escapeHtml(session.id)}"`
     + `${active ? ' aria-current="true"' : ""} tabindex="${active ? 0 : -1}" aria-label="${escapeHtml(label)}">`
     + `<span class="session-sidebar-status${status ? ` ${status}` : ""}"${status ? ` title="${escapeHtml(statusTitle)}"` : ""}></span>`
-    + `<span class="session-sidebar-text"><span class="session-sidebar-name">${sessionMakerMark(session)}${name}</span>`
-    + `${searching ? `<span class="session-sidebar-identity">${escapeHtml(session.group || "Default")}</span>`
-      : detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}</span>`
+    // The name has its line to itself: the ports stand under it, where the hosts give way.
+    + `<span class="session-sidebar-text"><span class="session-sidebar-line"><span class="session-sidebar-name">${sessionMakerMark(session)}${name}</span>`
+    + `${held ? `<span class="findings-badge session-sidebar-held" title="${heldLabel}">${held.toLocaleString()}</span>` : ""}</span>`
+    + `<span class="session-sidebar-line">${searching ? `<span class="session-sidebar-identity">${escapeHtml(session.group || "Default")}</span>`
+      : detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}`
     + `${relay ? `<span class="session-sidebar-tcp${relays.some((listener) => !listener.running) ? " failed" : ""}" title="${escapeHtml(relayLines.join("\n"))}">`
       + `${relay.udp ? "udp" : "tcp"}:${relay.port}${relays.length > 1 ? `+${relays.length - 1}` : ""}</span>` : ""}`
     + `${browser ? `<span class="session-sidebar-browser"${activity.browserColor ? ` style="--browser-color: ${activity.browserColor}"` : ""} title="${browser}"></span>` : ""}`
     + `${port ? `<span class="session-sidebar-port" title="${portTitle}">${escapeHtml(port)}</span>` : ""}`
-    + `${held ? `<span class="findings-badge session-sidebar-held" title="${heldLabel}">${held.toLocaleString()}</span>` : ""}`
-    + "</button>"
+    + "</span></span></button>"
     // Keep pin clicks separate from opening the session.
     + `<button class="session-sidebar-pin" type="button" data-pin="${escapeHtml(session.id)}" tabindex="-1" aria-pressed="${pinned}"`
     + ` aria-label="${pinned ? "Unpin" : "Pin"} ${name}" title="${pinned ? "Unpin" : "Pin"}"></button></li>`;
@@ -12826,9 +12911,17 @@ function bindAgentPanel() {
     },
     fail: handleWorkspaceActionError,
     slideIn,
+    trackMoves,
+    keepsSteps: () => state.agentStepsOpen,
+    keepSteps(open) {
+      state.agentStepsOpen = open;
+      scheduleUiSettingsSave();
+    },
     copy: copyTextToClipboard,
     openImage,
     showImage,
+    showFile,
+    size: formatSize,
     menu: showChoiceMenu,
     pick: showModelPicker,
     pointed: agentPointedAt,
@@ -12840,6 +12933,7 @@ function bindAgentPanel() {
     openScreen: openAgentScreen,
     changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
     signedInAs: async (id) => window.SniperSignIns.controller.nameOf(replayTabById(id)),
+    code: { line: codeLineTokens, mode: inferBodyHighlightMode },
     tab(id) {
       const tab = replayTabById(id);
       if (!tab) return null;
@@ -12955,7 +13049,6 @@ async function reloadForAgent(screen) {
   else if (screen === "capture-settings") await loadRuntimeSettings();
   else if (screen === "replace") await loadMatchReplaceRules();
   else if (screen === "sessions") await loadSessions();
-  else if (screen === "fuzzer") await refreshFuzzerSavedRuns();
   else if (screen === "sequence") await refreshSequences();
   else if (screen === "access") accessController?.refresh();
   else if (screen === "intercept") {
@@ -13040,21 +13133,27 @@ async function openImage(blob, most = Infinity) {
   };
 }
 
-// An image of the agent panel, large and over everything. `drawing` is the
-// text of one that the agent drew.
+// An image or a file of the agent panel, large and over everything.
+function openAgentView(view, name, kind, focus = view) {
+  const backdrop = document.createElement("div");
+  backdrop.className = `modal-backdrop ${kind}-backdrop`;
+  view.setAttribute("role", "dialog");
+  view.setAttribute("aria-modal", "true");
+  view.setAttribute("aria-label", name);
+  backdrop.append(view);
+  const close = openOneUseDialog(backdrop);
+  focus.tabIndex = 0;
+  focus.focus();
+  return { backdrop, close };
+}
+
+// `drawing` is the text of an image that the agent drew.
 function showImage(source, name, drawing) {
-  const backdrop = document.createElement("div"), image = new Image();
-  backdrop.className = "modal-backdrop image-backdrop";
+  const image = new Image();
   image.src = source;
   image.alt = name;
-  image.tabIndex = 0;
   image.classList.toggle("is-drawing", !!drawing);
-  image.setAttribute("role", "dialog");
-  image.setAttribute("aria-modal", "true");
-  image.setAttribute("aria-label", name);
-  backdrop.append(image);
-  openOneUseDialog(backdrop);
-  image.focus();
+  const { backdrop } = openAgentView(image, name, "image");
   backdrop.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -13062,6 +13161,41 @@ function showImage(source, name, drawing) {
     const pointer = { getBoundingClientRect: () => at, focus: () => image.focus() };
     showChoiceMenu(pointer, [{ rows: [{ label: "Copy image", pick: () => copyImage(source, drawing) }] }]);
   });
+}
+
+// `shown` is what the panel makes of the file, and `says` a word on it. A page
+// has none: the agent wrote it, but can have been told what to write by a site,
+// so it is drawn as Render draws what a site sent.
+function showFile({ name, text, url, shown, says = "" }) {
+  const card = document.createElement("div");
+  card.className = "modal-card";
+  card.innerHTML = `
+    <header class="modal-header"><h2 class="file-name"></h2><button class="modal-close" type="button" aria-label="Close">&times;</button></header>
+    <div class="modal-body"></div>
+    <footer class="modal-actions"><span class="file-says"></span>
+      <button class="secondary-action file-copy" type="button">Copy</button><a class="secondary-action file-save">Save</a></footer>`;
+  const part = (of) => card.querySelector(of);
+  let view = shown;
+  if (!view) {
+    const { html, draws } = sandboxedResponseDocument(text, { ownPicturesOnly: true });
+    view = document.createElement("iframe");
+    view.className = "render-frame";
+    view.title = name;
+    view.setAttribute("sandbox", "");
+    view.referrerPolicy = "no-referrer";
+    view.srcdoc = html;
+    if (!draws) says = "Nothing to show: this page is drawn by its scripts, which do not run here.";
+  }
+  part(".file-name").textContent = name;
+  part(".file-says").textContent = says;
+  part(".modal-body").replaceChildren(view);
+  Object.assign(part(".file-save"), { href: url, download: name });
+  part(".file-copy").addEventListener("click", () => copyTextToClipboard(text)
+    .then(() => showToast("File copied.", "success"), handleWorkspaceActionError));
+  const { close } = openAgentView(card, name, "file", part(".modal-body"));
+  part(".modal-close").addEventListener("click", close);
+  // The number of a request opens it, in the window under this one.
+  card.addEventListener("click", ({ target }) => { if (target.closest(".agent-number")) close(); });
 }
 
 async function copyImage(source, drawing) {
@@ -13191,7 +13325,7 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
 async function deleteSessionById(id) {
   const session = state.sessions.find((s) => s.id === id);
   const name = session ? session.name : id;
-  showConfirmDialog(`Delete session "${name}"?\nThis will permanently remove all session data.`, async () => {
+  showConfirmDialog("Everything in it is deleted. This cannot be undone.", async () => {
     const actionSessionId = currentSessionId();
     const actionWorkspaceGeneration = workspaceStateGeneration;
     try {
@@ -13211,7 +13345,7 @@ async function deleteSessionById(id) {
     if (id === currentSessionId()) {
       await showDefaultSessionAfterDelete(id).catch(handleWorkspaceActionError);
     }
-  });
+  }, { title: `Delete “${name}”?` });
 }
 
 function moveSessionSelection(offset) {
@@ -13310,7 +13444,7 @@ const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
 // The word for a finding's category in the row, the detail and the filter. One
 // from a rule of the person is as it was written.
-const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", nuclei: "Nuclei", you: "You" }));
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", nuclei: "Nuclei", you: "You" }));
 
 function findingCategoryName(category) {
   return FINDING_CATEGORY_NAMES.get(category) || category;
@@ -13434,6 +13568,7 @@ function commitFindingsBadgeCount(counts, read) {
   findingsBadgeCount = counts.count;
   findingsBadgeSevere = counts.severe;
   state._findingsHiddenCount = counts.hidden || 0;
+  state._findingsCountKnown = true;
   return true;
 }
 
@@ -13472,7 +13607,9 @@ function updateFindingsBadge() {
   els.findingsBadge.title = atCap
     ? `The newest ${count}. Older ones were dropped.`
     : "";
-  els.findingsBadge.classList.toggle("hidden", count === 0);
+  // The tabs after it move aside for a number. Until the one of this session is
+  // read they stay where they are.
+  if (count || state._findingsCountKnown) els.findingsBadge.classList.toggle("hidden", count === 0);
   els.findingsBadge.classList.toggle("severe", findingsBadgeSevere);
   const hidden = state._findingsHiddenCount;
   els.findingsHiddenButton?.classList.toggle("hidden", !hidden || Boolean(state._hiddenFindings));
@@ -13556,7 +13693,6 @@ function clearFindingDetail() {
     els.findingsDetailContent.classList.add("hidden");
   }
   if (els.findingsDetailTitle) els.findingsDetailTitle.textContent = "";
-  if (els.findingsDetailCategory) els.findingsDetailCategory.textContent = "";
   if (els.findingsDetailDesc) els.findingsDetailDesc.textContent = "";
   if (getCMView("findingsReq")) updateCodePaneCM("findingsReq", els.findingsReqCM, "", { mode: "http" });
   if (getCMView("findingsRes")) updateCodePaneCM("findingsRes", els.findingsResCM, "", { mode: "http" });
@@ -13587,30 +13723,14 @@ function openFindingDetailPane() {
   if (index >= 0) keepFindingInView(index);
 }
 
+// The last finding stays on screen until this one has come, so that nothing
+// moves in between. What would act on it is off: a check of it that ends now
+// must not draw it again either.
 function renderFindingDetailLoading() {
+  state._findingCheck = null;
   setFindingDetailActionsEnabled(false);
-  showFindingCheck(null, null);
-  openFindingDetailPane();
-  if (els.findingsDetailSeverity) {
-    els.findingsDetailSeverity.className = "severity-badge";
-    els.findingsDetailSeverity.textContent = "";
-  }
-  if (els.findingsDetailCategory) els.findingsDetailCategory.textContent = "";
-  if (els.findingsDetailTitle) els.findingsDetailTitle.textContent = "Loading finding…";
-  if (els.findingsDetailDesc) els.findingsDetailDesc.textContent = "";
-  if (els.findingsReqCM) {
-    updateCodePaneCM("findingsReq", els.findingsReqCM, "Loading finding detail…", { mode: "http" });
-  } else if (els.findingsReqView) {
-    els.findingsReqView.innerHTML = '<span class="code-line code-line-empty">Loading finding detail…</span>';
-    if (els.findingsReqLines) els.findingsReqLines.textContent = "";
-  }
-  if (els.findingsResCM) {
-    updateCodePaneCM("findingsRes", els.findingsResCM, "", { mode: "http" });
-  } else if (els.findingsResView) {
-    els.findingsResView.innerHTML = "";
-    if (els.findingsResLines) els.findingsResLines.textContent = "";
-  }
-  resetFindingsSearchUi({ lineCount: 1 });
+  showFindingSending();
+  if (els.findingsDetailHide) els.findingsDetailHide.disabled = true;
 }
 
 function resetFindingsUiState() {
@@ -13633,6 +13753,7 @@ function resetFindingsUiState() {
   state._findingsEntries = [];
   state._hiddenFindings = null;
   state._findingsHiddenCount = 0;
+  state._findingsCountKnown = false;
   state._findingsOpenGroups?.clear();
   clearFindingDetail();
   renderFindings();
@@ -13666,7 +13787,7 @@ const historyFindingEvidence = new Map();
 const historyFindingEvidencePending = new Set();
 let historyFindingEvidenceSessionId = null;
 
-// HTTP's Findings pill and the Findings tab's "Mark in HTTP" share one setting.
+// "Mark findings" in HTTP's ⋯ and "Mark in HTTP" in that of Findings share one setting.
 function toggleHistoryFindings() {
   state.httpShowFindings = !state.httpShowFindings;
   scheduleUiSettingsSave();
@@ -13675,9 +13796,9 @@ function toggleHistoryFindings() {
 }
 
 function refreshHistoryFindings() {
-  const pill = document.getElementById("httpFindingsToggle");
-  if (pill) setToggleButton(pill, Boolean(state.httpShowFindings));
-  document.getElementById("findingsHistoryToggle")?.setAttribute("aria-checked", String(Boolean(state.httpShowFindings)));
+  for (const id of ["httpFindingsToggle", "findingsHistoryToggle"]) {
+    document.getElementById(id)?.setAttribute("aria-checked", String(Boolean(state.httpShowFindings)));
+  }
   const color = state.displaySettings?.findingsColor || "severity";
   let marks = null;
   if (state.httpShowFindings && findingsData.length) {
@@ -13798,12 +13919,11 @@ function getFilteredFindings(listed = findingsData) {
   for (let i = 0; i < listed.length; i += 1) {
     const f = listed[i];
     if (inScopeOnly) {
-      const hostKey = f.host || "";
-      let allowed = scopeCache.get(hostKey);
-      if (allowed === undefined) {
-        allowed = isInScopeHost(f.host);
-        scopeCache.set(hostKey, allowed);
-      }
+      // One that a site's hosts share is listed at the host that was seen first.
+      const allowed = [f.host || "", ...(f.also_at || []).map((address) => address.split("/")[0])].some((host) => {
+        if (!scopeCache.has(host)) scopeCache.set(host, isInScopeHost(host));
+        return scopeCache.get(host);
+      });
       if (!allowed) continue;
     }
     if (sevFilter) {
@@ -13812,7 +13932,7 @@ function getFilteredFindings(listed = findingsData) {
     }
     if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
-      const haystack = `${f.title} ${f.host} ${f.path} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
+      const haystack = `${f.title} ${f.host} ${f.path} ${(f.also_at || []).join(" ")} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
       if (!haystack.includes(searchTerm)) continue;
     }
     filtered.push(f);
@@ -13930,7 +14050,7 @@ async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) 
     });
     await requireOkResponse(response, hidden ? "Could not hide the finding." : "Could not show the finding again.");
     const changed = jsonArray((await response.json()).ids);
-    if (hidden) {
+    if (hidden && changed.length) {
       showActionToast(changed.length === 1 ? "Finding hidden" : `${changed.length.toLocaleString()} findings hidden`,
         "Undo", () => hideFindings(changed, false, sessionId), "toast-success", 10000);
     }
@@ -13956,6 +14076,42 @@ async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) 
   }
 }
 
+// The server writes it, for the CLI and the agent too, and hides what signs in.
+async function copyFindingsReport({ findings, sessionId, clipboardSessionGeneration }) {
+  const isCurrent = createRecordClipboardOwner(sessionId, clipboardSessionGeneration);
+  try {
+    const response = await fetch(sessionQueryPath(`/api/findings/report?ids=${findings}`, sessionId));
+    await requireOkResponse(response, "The report could not be written.");
+    await copyTextToClipboard(await response.json(), { isCurrent });
+    if (isCurrent()) showToast(findings.length > 1 ? `Copied report of ${findings.length} findings` : "Copied report");
+  } catch (error) {
+    if (isCurrent()) handleClipboardActionError(error);
+  }
+}
+
+// Opens a finding from another screen, also where a filter leaves it out.
+async function openFinding(id) {
+  const sessionId = currentSessionId();
+  if (state._hiddenFindings) showHiddenFindings(false);
+  openAgentScreen("findings");
+  await loadFindings();
+  const isIn = (list) => list?.some((finding) => finding.id === id);
+  if (sessionId === currentSessionId() && !isIn(findingsData)) {
+    await showHiddenFindings(true);
+    // Not hidden either: it stands past the end of the list.
+    if (sessionId === currentSessionId() && !isIn(state._hiddenFindings)) await showHiddenFindings(false);
+  }
+  if (sessionId !== currentSessionId()) return;
+  if (!isIn(state._findingsEntries)) {
+    for (const filter of [els.findingsFilterSeverity, els.findingsFilterCategory, els.findingsFilterSearch]) if (filter) filter.value = "";
+  }
+  selectedFindingId = id;
+  renderFindings();
+  if (selectedFindingId !== id) return;
+  updateFindingsSelection(id);
+  loadFindingDetail(id);
+}
+
 // The list shows the hidden ones in place of the others.
 function showHiddenFindings(on) {
   state._hiddenFindings = on ? [] : null;
@@ -13965,8 +14121,9 @@ function showHiddenFindings(on) {
   return loadFindings();
 }
 
-// Asks for a finding of the person's own, about one request.
-function askForFinding(recordId) {
+// Asks for a finding of the person's own, about one request. `filled` has what
+// its fields begin with.
+function askForFinding(recordId, filled = {}) {
   const sessionId = currentSessionId();
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
@@ -13988,6 +14145,9 @@ function askForFinding(recordId) {
   `;
   const form = backdrop.querySelector("form");
   const { title, severity, note } = form.elements;
+  if (filled.title) title.value = filled.title;
+  if (filled.severity) severity.value = filled.severity;
+  if (filled.note) note.value = filled.note;
   const save = async () => {
     if (!title.value.trim()) return title.focus();
     return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
@@ -14260,13 +14420,12 @@ function showFindingDetail(finding, record) {
   // A finding outlives its request, but the buttons need it.
   const cleared = state._clearedFindingId === finding.id;
   setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
+  if (els.findingsDetailHide) els.findingsDetailHide.disabled = false;
   openFindingDetailPane();
 
   // Header info
-  els.findingsDetailSeverity.className = `severity-badge ${severityClass(finding.severity)}`;
-  els.findingsDetailSeverity.textContent = severityLabel(finding.severity);
-  els.findingsDetailCategory.textContent = findingCategoryName(finding.category);
   els.findingsDetailTitle.textContent = finding.title;
+  els.findingsDetailTitle.title = [finding.title, severityLabel(finding.severity), findingCategoryName(finding.category)].join(" · ");
 
   // Description + evidence
   renderFindingDescription(finding);
@@ -14314,7 +14473,6 @@ function showFindingDetail(finding, record) {
       renderFindingsCodePane(els.findingsResView, els.findingsResLines, resText, evidence, "response", finding);
     }
     const fallbackLocation = fallbackFindingLocationFromPaneResults(finding, requestPaneResult, responsePaneResult);
-    renderFindingDescription(finding, fallbackLocation);
     scrollFindingLocationIntoView(finding.location || fallbackLocation);
   } else {
     const reqNote = cleared ? "This request is no longer in HTTP." : "Could not read this request.";
@@ -14379,7 +14537,8 @@ async function compareFindingCheck() {
     const ids = [check.last?.control_id || check.control_id, check.last?.attack_id || captured];
     const [control, attack] = await Promise.all(ids.map(async (id) => {
       const response = await fetch(transactionPath(id, sessionId));
-      await requireOkResponse(response, "The response is no longer in HTTP.");
+      if (response.status === 404) throw new Error("The response is no longer in HTTP.");
+      await requireOkResponse(response, "Could not read the response.");
       return response.json();
     }));
     const { changes, note } = await compareResponses(control, attack);
@@ -14449,6 +14608,7 @@ async function sendFindingAgain({ id, title }, sessionId, once = "") {
 function showFindingSending() {
   const isSending = Boolean(state._findingsSending?.has(state._findingCheck?.finding.id));
   const { findingsDetailRetest: button, findingsDetailJump: jump } = els;
+  if (!button) return;
   button.disabled = isSending || jump.disabled;
   for (const name of ["is-working", "is-working-shown"]) button.classList.toggle(name, isSending);
 }
@@ -14488,23 +14648,20 @@ function updateFindingsCodePaneCM(key, container, text, evidence, finding, searc
   };
 }
 
-function renderFindingDescription(finding, fallbackLocation = null) {
+function renderFindingDescription(finding) {
   if (!els.findingsDetailDesc) return;
-  const location = normalizeFindingLocation(finding.location || fallbackLocation);
-  const locationLabel = formatFindingLocationLabel(location);
-  const locationHtml = locationLabel
-    ? `<span class="findings-location-chip">${escapeHtml(locationLabel)}</span>`
-    : "";
   // A known-vulnerability finding lists its advisories, and a template its
   // references, below a first line: they open from it instead of hiding past
   // the two-line clamp.
-  const detail = String(finding.detail || "");
+  let detail = String(finding.detail || "");
+  const others = finding.also_at || [];
+  if (others.length) detail += ` Also at ${others.length === 1 ? "1 other address" : `${others.length} other addresses`}.\n${others.join("\n")}`;
   const lineBreak = detail.indexOf("\n");
   const text = lineBreak < 0
     ? `<span class="findings-desc-text">${escapeHtml(detail)}</span>`
     : `<details class="findings-desc-more"><summary class="findings-desc-summary">${escapeHtml(detail.slice(0, lineBreak))}</summary><div class="findings-desc-rest">${escapeHtml(detail.slice(lineBreak + 1))}</div></details>`;
   // A person may add a finding without a note.
-  els.findingsDetailDesc.innerHTML = detail ? `${locationHtml}${text}` : locationHtml;
+  els.findingsDetailDesc.innerHTML = detail ? text : "";
 }
 
 function normalizeFindingLocation(location) {
@@ -14514,21 +14671,8 @@ function normalizeFindingLocation(location) {
   const line = Number(location.line);
   return {
     side,
-    section: String(location.section || "").toLowerCase(),
     line: Number.isFinite(line) && line > 0 ? Math.trunc(line) : null,
   };
-}
-
-function formatFindingLocationLabel(location) {
-  if (!location) return "";
-  const side = location.side === "request" ? "Request" : "Response";
-  const section = location.section
-    ? location.section.replace(/_/g, " ")
-    : "";
-  if (location.line) {
-    return section ? `${side} line ${location.line} · ${section}` : `${side} line ${location.line}`;
-  }
-  return section ? `${side} ${section}` : side;
 }
 
 function fallbackFindingLocationFromPaneResults(finding, requestPaneResult, responsePaneResult) {
@@ -14538,13 +14682,13 @@ function fallbackFindingLocationFromPaneResults(finding, requestPaneResult, resp
   const preferRequest = String(finding.category || "") === "auth"
     || String(finding.evidence || "").toLowerCase().startsWith("authorization:");
   if (preferRequest && requestLine) {
-    return { side: "request", section: "match", line: requestLine };
+    return { side: "request", line: requestLine };
   }
   if (responseLine) {
-    return { side: "response", section: "match", line: responseLine };
+    return { side: "response", line: responseLine };
   }
   if (requestLine) {
-    return { side: "request", section: "match", line: requestLine };
+    return { side: "request", line: requestLine };
   }
   return null;
 }
@@ -14707,6 +14851,68 @@ function extractFindingKeywords(finding) {
   if (title.includes("cookie") && !keywords.length) keywords.push("set-cookie", "cookie");
 
   return keywords;
+}
+
+// Sniper tells what the file is by its content.
+async function importFile(file, { base = "", sessionId = currentSessionId() } = {}) {
+  if (file.size > 64 * 1024 * 1024) throw new Error("Choose a file of at most 64 MiB.");
+  const response = await fetch(sessionWritePath(`/api/import?${new URLSearchParams({ name: file.name, base })}`, sessionId), {
+    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+  });
+  await requireOkResponse(response, "Could not import the file.");
+  const { kind, count, unread, repeated, last_id: lastId, needs_base: needsBase, suggested_base: suggested } = await response.json();
+  if (needsBase) return askForBaseAddress(file, suggested || "", sessionId);
+  showToast(`Imported ${count.toLocaleString()} ${kind === "endpoints" ? "endpoint" : "request"}${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}${repeated ? `, ${repeated.toLocaleString()} more at an address listed already` : ""}`);
+  if (sessionId !== currentSessionId()) return;
+  if (kind === "endpoints") showNotCalledEndpoints();
+  else jumpToTransaction(lastId);
+}
+
+function showImportError(error) {
+  console.error(error);
+  showToast(error?.message || "Could not import the file.", "error");
+}
+
+// An API definition can leave out at which host the API is.
+function askForBaseAddress(file, suggested, sessionId) {
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Import API definition">
+      <header class="modal-header"><h2>Import API definition</h2></header>
+      <div class="modal-body">
+        <label class="settings-field"><span>Base address</span><input name="base" type="text" inputmode="url" placeholder="https://example.com/api" autocomplete="off" spellcheck="false" /></label>
+      </div>
+      <footer class="modal-footer">
+        <button class="secondary-action" data-close type="button">Cancel</button>
+        <button class="primary-action" type="submit">Import</button>
+      </footer>
+    </form>
+  `;
+  const form = backdrop.querySelector("form");
+  const { base } = form.elements;
+  base.value = suggested;
+  const save = async () => {
+    if (!base.value.trim()) return base.focus();
+    return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
+      try {
+        await importFile(file, { base: base.value.trim(), sessionId });
+        close();
+      } catch (error) {
+        showImportError(error);
+      }
+    });
+  };
+  const close = openOneUseDialog(backdrop, save);
+  form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
+  backdrop.querySelector("[data-close]").addEventListener("click", close);
+  base.focus();
+}
+
+function showNotCalledEndpoints() {
+  openAgentScreen("map");
+  setActiveTargetView("apis");
+  targetServiceMapController?.showNotCalled();
 }
 
 function jumpToTransaction(recordId) {
@@ -15397,28 +15603,26 @@ async function loadOastCallbacks() {
 }
 
 // The status before the payload: off, missing its server, why the last poll failed,
-// registered, or the custom server it polls. Provider names are the Settings select's.
+// not registered, or the server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
-  if (!runtime?.oast_enabled) return { text: "Turn on OAST", registered: false };
+  if (!runtime?.oast_enabled) return { text: "Turn on OAST" };
   // Callbacks are polled for one session only.
   if (sessionFeed(currentSessionId()).kind !== "main") {
-    return { text: "Polled only in the session the proxy records into", registered: false };
+    return { text: "Polled only in the session the proxy records into" };
   }
   const provider = { interactsh: "Interactsh", boast: "BOAST", custom: "Custom" }[status?.provider] || "Custom";
-  if (status.last_failure) return { text: `${provider} · ${status.last_failure}`, registered: false };
-  if (status.registered) {
-    return { text: `${provider} · Registered (${status.payload_domain || status.correlation_id || ""})`, registered: true };
-  }
+  if (status.last_failure) return { text: `${provider} · ${status.last_failure}` };
   const server = String(runtime.oast_server_url || "").trim();
-  if (!server) return { text: `${provider} · No server URL`, registered: false };
-  if (provider !== "Custom") return { text: `${provider} · Not registered`, registered: false };
+  if (!server) return { text: `${provider} · No server URL` };
+  if (provider !== "Custom" && !status.registered) return { text: `${provider} · Not registered` };
   let host = server;
   try {
     host = new URL(server).host || server;
   } catch (_error) {
     // Shown as typed; Settings reports a URL it cannot use.
   }
-  return { text: `${provider} · ${host}`, registered: false };
+  const name = status.registered && (status.payload_domain || status.correlation_id);
+  return { text: `${provider} · ${host}`, ...(name ? { title: `Registered as ${name}` } : {}) };
 }
 
 function openCaptureSettings(sectionId) {
@@ -15427,12 +15631,11 @@ function openCaptureSettings(sectionId) {
   document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
 }
 
-function showOastStatus({ text, registered }) {
+function showOastStatus({ text, title = text }) {
   const status = document.getElementById("oastStatusText");
   if (!status) return;
   status.textContent = text;
-  status.title = `${text}\nOpen its settings`;
-  status.classList.toggle("registered", registered);
+  status.title = `${title}\nOpen its settings`;
 }
 
 function bindOastTable() {
@@ -15480,7 +15683,8 @@ function toggleOastSort(key) {
 }
 
 function selectOastCallback(id) {
-  if (state.selectedOastId !== id) renderOastDetailLoading();
+  // The row has what the title says; the data comes with the read.
+  if (state.selectedOastId !== id) showOastDetail(state.oastCallbacks.find((cb) => cb.id === id), "");
   state.selectedOastId = id;
   loadOastDetail(id).catch(handleOastActionError);
   renderOastCallbacks();
@@ -15515,7 +15719,7 @@ function renderOastCallbacks() {
           <td>${escapeHtml(cb.correlation_id)}</td>
         </tr>`;
       }).join("")
-    : '<tr class="empty-row"><td colspan="4">No callbacks yet.</td></tr>');
+    : '<tr class="empty-row"><td colspan="4">No callbacks yet</td></tr>');
   renderOastBar();
 }
 
@@ -15535,21 +15739,17 @@ function updateOastBadge(count = state.oastCallbacks.length) {
 }
 
 // With no callback selected the list has all the room.
-function showOastDetail(title, text, time = "") {
+function showOastDetail(cb, text) {
   if (!els.oastDetailView) return;
-  els.oastDetailTitle.textContent = title;
-  els.oastDetailTitle.title = time;
+  els.oastDetailTitle.textContent = cb ? `${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}` : "";
+  els.oastDetailTitle.title = cb?.received_at || "";
   els.oastSentIn.replaceChildren();
   els.oastDetailView.textContent = text;
-  els.oastDetail.hidden = !title;
+  els.oastDetail.hidden = !cb;
 }
 
 function clearOastDetail() {
-  showOastDetail("", "");
-}
-
-function renderOastDetailLoading() {
-  showOastDetail("Loading callback", "Loading…");
+  showOastDetail(null, "");
 }
 
 function resetOastUiState() {
@@ -15562,7 +15762,7 @@ function resetOastUiState() {
   renderOastCallbacks();
   updateOastBadge();
   clearOastDetail();
-  showOastStatus({ text: "OAST", registered: false });
+  showOastStatus({ text: "OAST" });
 }
 
 function handleOastActionError(error) {
@@ -15574,28 +15774,20 @@ async function loadOastDetail(id) {
   const sessionId = currentSessionId();
   const generation = (state._oastDetailGeneration || 0) + 1;
   state._oastDetailGeneration = generation;
-  const response = await fetch(sessionQueryPath(`/api/oast/callbacks/${id}`, sessionId));
-  if (sessionId !== currentSessionId()
-    || state.selectedOastId !== id
-    || state._oastDetailGeneration !== generation) {
+  const isCurrent = () => sessionId === currentSessionId()
+    && state.selectedOastId === id && state._oastDetailGeneration === generation;
+  let cb;
+  try {
+    const response = await fetch(sessionQueryPath(`/api/oast/callbacks/${id}`, sessionId));
+    await requireOkResponse(response, "Could not load the callback.");
+    cb = await response.json();
+  } catch (error) {
+    if (isCurrent()) els.oastDetailView.textContent = error?.message || "Could not load the callback.";
     return;
   }
-  if (!response.ok) {
-    state.selectedOastId = null;
-    clearOastDetail();
-    renderOastCallbacks();
-    return;
-  }
-  const cb = await response.json();
-  if (sessionId !== currentSessionId()
-    || state.selectedOastId !== id
-    || state._oastDetailGeneration !== generation) {
-    return;
-  }
-  showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}`,
-    cb.raw_data || "No data.", cb.received_at);
-  await showOastSentIn(cb, () => sessionId === currentSessionId()
-    && state.selectedOastId === id && state._oastDetailGeneration === generation);
+  if (!isCurrent()) return;
+  showOastDetail(cb, cb.raw_data || "No data");
+  await showOastSentIn(cb, isCurrent);
 }
 
 // The requests that carried the payload which called back. Replay and the
@@ -16144,8 +16336,14 @@ function sessionProxyAddress(sessionId) {
 // A full disk leaves the requests in the list as they were, and a crash then
 // loses them. So the window says it for as long as it lasts.
 function renderUnsavedCapture() {
+  const activity = state.sessionActivity?.get(currentSessionId());
+  // What is held hangs until somebody looks: the Intercept tab has a dot.
+  if (els.interceptTab) {
+    els.interceptTab.classList.toggle("is-warning", activity?.held > 0);
+    els.interceptTab.title = activity?.held ? `${activity.held.toLocaleString()} held` : "";
+  }
   if (!els.captureUnsaved) return;
-  const reason = state.sessionActivity?.get(currentSessionId())?.unsaved;
+  const reason = activity?.unsaved;
   els.captureUnsaved.classList.toggle("hidden", !reason);
   // Written only when it changes: a screen reader reads each write.
   const text = reason ? `Capture is not being saved: ${reason}` : "";
@@ -16373,6 +16571,29 @@ async function passHostThrough(sessionId, host) {
   await loadUnreadHosts();
 }
 
+// The rows stay while one of them is pressed. Leaving a note draws them again,
+// as a new request does, and a row replaced before the button is up gets no click.
+function holdHistoryRows(event) {
+  if (event.button !== 0) return;
+  const press = state._historyPress = { redraw: Boolean(state._historyPress?.redraw) };
+  const release = () => { if (state._historyPress === press) state._historyPress = null; };
+  const letGo = () => {
+    window.removeEventListener("pointerup", letGo, true);
+    window.removeEventListener("pointercancel", letGo, true);
+    window.removeEventListener("blur", letGo);
+    // The click comes after the button is up, and draws the row it selects.
+    window.setTimeout(() => {
+      window.removeEventListener("click", release, true);
+      release();
+      if (press.redraw && !state._historyPress) renderHistory({ preserveNoteEditor: true });
+    }, 0);
+  };
+  window.addEventListener("click", release, true);
+  window.addEventListener("pointerup", letGo, true);
+  window.addEventListener("pointercancel", letGo, true);
+  window.addEventListener("blur", letGo);
+}
+
 function renderHistory(options = {}) {
   if (state._historyNoteEditWindow) currentHistoryNoteEditWindow();
   const visibleEntries = getVisibleEntries();
@@ -16422,6 +16643,10 @@ function renderHistory(options = {}) {
     noteInput.dataset.historyRenderPending = "true";
     return;
   }
+  if (state._historyPress) {
+    state._historyPress.redraw = true;
+    return;
+  }
 
   if (!visibleEntries.length) {
     // A session with nothing in it yet is the one moment someone is looking for
@@ -16433,7 +16658,7 @@ function renderHistory(options = {}) {
     const actions = nothingCaptured ? emptySessionActions()
       : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>'
         : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>` : "";
-    const emptyMarkup = `
+    const emptyMarkup = message && `
       <tr class="empty-row">
         <td colspan="${shownHistoryColumns().length}">
           ${escapeHtml(message)}
@@ -16553,6 +16778,8 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
     return `HTTP filter error: ${state.historyListError}`;
   }
   if (!paging.fullyLoaded || paging.loading || paging.hasMore) {
+    // Until the first page is here nobody knows what matches.
+    if (!paging.total) return "";
     return paging.loading
       ? "No loaded traffic matches yet. Older history is still loading."
       : "No loaded traffic matches yet. Older history will load as needed.";
@@ -17128,7 +17355,7 @@ async function runMenuEdit(action) {
   if (action === "paste") {
     try {
       const pasted = await navigator.clipboard.readText();
-      if (getCMView(key)?.view === view) view.dispatch({ ...view.state.replaceSelection(pasted), userEvent: "input.paste" });
+      if (getCMView(key)?.view === view) view.dispatch({ ...lineEndings.pasted(view.state, pasted), userEvent: "input.paste" });
     } catch (_) {
       showToast(`Could not read the clipboard. Press ${formatShortcut("mod+v")} to paste.`, "error");
     }
@@ -17241,7 +17468,7 @@ function scheduleHistoryDetailLoading(id, message = "Loading the request…", op
 }
 
 function renderDetail(record, options = {}) {
-  if (!els.detailTitle) return;
+  if (!els.summaryList) return;
   cancelHistoryDetailLoading();
   state.loadingDetailId = null;
   state.historyDetailError = "";
@@ -17249,8 +17476,6 @@ function renderDetail(record, options = {}) {
     state.showOriginal.request = false;
     state.showOriginal.response = false;
   }
-  els.detailTitle.textContent = "Inspector";
-  els.detailTags.innerHTML = "";
 
   const request = record.request || {};
   const response = record.response || null;
@@ -17258,13 +17483,11 @@ function renderDetail(record, options = {}) {
   const responseHeaders = normalizedHeaders(response?.headers);
   const notes = Array.isArray(record.notes) ? record.notes : [];
 
+  // What the Request pane does not say. Its Host names no scheme.
   const attributes = [
-    { label: "Method", value: record.method },
-    { label: "Path", value: record.path || "/" },
     ["Started", formatTimestamp(record.started_at)],
     ["Duration", `${record.duration_ms} ms`],
-    ["Host", `${record.scheme}://${displayHost(record.host, record.scheme)}`],
-    ["Protocol", recordProtocol(record)],
+    ["Protocol", `${recordProtocol(record)}${record.scheme === "https" ? " over TLS" : ""}`],
     ["Request size", formatSize(request.body_size)],
     ["Response size", formatSize(response?.body_size ?? 0)],
     ["MIME type", response?.content_type || request.content_type || "n/a"],
@@ -17278,7 +17501,7 @@ function renderDetail(record, options = {}) {
   els.requestHeadersBody.innerHTML = renderHeaderList(requestHeaders);
   els.responseHeadersBody.innerHTML = response
     ? renderHeaderList(responseHeaders)
-    : "<p class=\"empty-copy\">No response headers.</p>";
+    : "<p class=\"empty-copy\">No response headers</p>";
 
   const shownNotes = [record.user_note, ...notes].filter(Boolean);
   els.notesCard.innerHTML = shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join("");
@@ -17293,8 +17516,6 @@ function renderEmptyDetail(errorMessage = "") {
   state.selectedRecord = null;
   state.loadingDetailId = null;
   state.historyDetailError = errorMessage;
-  els.detailTitle.textContent = "Inspector";
-  els.detailTags.innerHTML = "";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
   // With no error the panes are blank: see .is-empty.
@@ -17310,8 +17531,6 @@ function renderLoadingDetail(message = "Loading the request…") {
   state.selectedRecord = null;
   state.loadingDetailId = state.selectedId;
   state.historyDetailError = "";
-  els.detailTitle.textContent = "Inspector";
-  els.detailTags.innerHTML = "";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
   els.summaryList.innerHTML = renderSummaryRows([
@@ -17362,7 +17581,7 @@ function createPacketViewerController({ panes, bindControls = true, onMode, onVa
         if (side === "response" && tab.dataset.view === "render") tab.hidden = !responseRenders(renderSubject?.response);
       }
       if (pane.notice) { pane.notice.textContent = notice; pane.notice.classList.toggle("hidden", !notice); }
-      if (side === "response") renderResponsePreview({ view: pane.render, editor: pane.cm?.closest?.(".editor-shell"), search: pane.search }, mode === "render", renderSubject || { note: "No response selected." });
+      if (side === "response") renderResponsePreview({ view: pane.render, editor: pane.cm?.closest?.(".editor-shell"), search: pane.search }, mode === "render", renderSubject || { note: "No response selected" });
       return result;
     },
     destroy() {
@@ -17743,9 +17962,11 @@ async function downloadResponseBody(response, url) {
 // stylesheets that way; without it every <link> is gone before CSP applies.
 const RESPONSE_RENDER_CSP = "default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline' data:";
 
-function sandboxedResponseDocument(html) {
+function sandboxedResponseDocument(html, { ownPicturesOnly = false } = {}) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   sanitizeRenderDocument(doc);
+  // The frame loads no other, and would show the mark of a broken one.
+  if (ownPicturesOnly) doc.querySelectorAll('img:not([src^="data:" i])').forEach((image) => image.remove());
   return { html: serializeRenderDocument(doc), draws: Boolean(doc.body && renderDocumentDraws(doc.body)) };
 }
 
@@ -18458,6 +18679,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
     Boolean(state.websocketPaging?.hasMore),
     Boolean(state.websocketPaging?.capReached),
   );
+  els.wsHideClosed.hidden = !sortedEntries.length && !websocketFilterIsActive();
 
   updateWebsocketSortIndicators();
 
@@ -18709,7 +18931,7 @@ function renderWebsocketFrameTable(options = {}) {
         .join("") + frameBottomSpacer
     : `
         <tr class="empty-row">
-          <td colspan="5">No frames recorded yet.</td>
+          <td colspan="5">No frames recorded yet</td>
         </tr>
       `;
 
@@ -19208,6 +19430,8 @@ function renderUpstreamPeerSettings() {
   const saved = settings.saved;
   const blocked = saved?.status.blocked_reason;
   const retryDurability = blocked === "persistence_uncertain" && !settings.dirty;
+  // A session that does not receive has no answer for it, which is no fault.
+  els.upstreamPeerSection.classList.toggle("hidden", !saved && Boolean(settings.refused || (settings.loading && !settings.error)));
   els.upstreamPeerEnabled.checked = settings.draft;
   els.upstreamPeerEnabled.disabled = !saved || blocked === "invalid_configuration";
   els.upstreamPeerError.textContent = settings.error;
@@ -19504,6 +19728,53 @@ function fillProxySetting(input, saved) {
   filled.set(input, { key, value: input[key] });
 }
 
+// Connect elsewhere: the rows are drawn from, and read back into, one hidden
+// field of the form, so that the list is filled, compared and saved as any other.
+function connectElsewhereRow({ host = "", server = "" } = {}) {
+  return `<div class="connect-elsewhere-row">
+    <input value="${escapeHtml(host)}" placeholder="app.example.com or *.example.com" aria-label="Host" autocomplete="off" spellcheck="false" />
+    <span aria-hidden="true">→</span>
+    <input value="${escapeHtml(server)}" placeholder="192.0.2.10 or staging.example.com:8443" aria-label="Server" autocomplete="off" spellcheck="false" />
+    <button type="button" data-elsewhere-up title="Move up" aria-label="Move up">&uarr;</button>
+    <button type="button" data-elsewhere-remove title="Remove" aria-label="Remove">&times;</button>
+  </div>`;
+}
+
+// A row left blank is no entry.
+function connectElsewhereRowsValue() {
+  const entries = [...(els.connectElsewhereRows.children || [])].map((row) => {
+    const [host, server] = [...row.querySelectorAll("input")].map((input) => input.value.trim());
+    return { host, server };
+  });
+  return JSON.stringify(entries.filter(({ host, server }) => host || server));
+}
+
+function readConnectElsewhere() {
+  els.connectElsewhere.value = connectElsewhereRowsValue();
+}
+
+function renderConnectElsewhere() {
+  if (connectElsewhereRowsValue() === els.connectElsewhere.value) return;
+  els.connectElsewhereRows.innerHTML = JSON.parse(els.connectElsewhere.value).map(connectElsewhereRow).join("");
+}
+
+function changeConnectElsewhereRow(event) {
+  const button = event.target.closest("button");
+  const row = button?.closest(".connect-elsewhere-row");
+  if (!row) return;
+  if ("elsewhereUp" in button.dataset) {
+    row.previousElementSibling?.before(row);
+    // The first row's button is hidden, and takes no focus.
+    (row.previousElementSibling ? button : row.querySelector("input")).focus();
+  } else {
+    (row.nextElementSibling || row.previousElementSibling)?.querySelector("input").focus();
+    row.remove();
+    if (!els.connectElsewhereRows.children.length) els.connectElsewhereAdd.focus();
+  }
+  readConnectElsewhere();
+  syncCaptureSettingsForm();
+}
+
 function renderProxySettings() {
   if (els.upstreamPeerSection) renderUpstreamPeerSettings();
   if (els.historyRetentionSection) renderHistoryRetentionSettings();
@@ -19529,6 +19800,8 @@ function renderProxySettings() {
   fillProxySetting(els.proxySettingUpstreamInsecure, state.runtime.upstream_insecure !== false);
   fillProxySetting(els.proxySettingPassthroughHosts, (state.runtime.passthrough_hosts || []).join("\n"));
   fillProxySetting(els.proxyChainBypassHosts, (state.runtime.upstream_bypass_hosts || []).join("\n"));
+  fillProxySetting(els.connectElsewhere, JSON.stringify(state.proxySettingsShown.connect_elsewhere));
+  renderConnectElsewhere();
   if (startup) {
     fillProxySetting(els.proxySettingBindHost, startup.proxy_bind_host);
     fillProxySetting(els.proxySettingPort, String(startup.proxy_port));
@@ -19550,9 +19823,9 @@ function renderProxySettings() {
 
 // The proxy form as it stands, in the shape proxySettingsFromRuntime gives,
 // so a form left alone compares equal to what was loaded.
-function proxySettingsFormValues() {
-  const value = (id) => document.getElementById(id)?.value ?? "";
-  const checked = (id) => Boolean(document.getElementById(id)?.checked);
+function proxySettingsFormValues(field = (input) => input) {
+  const value = (id) => field(document.getElementById(id))?.value ?? "";
+  const checked = (id) => Boolean(field(document.getElementById(id))?.checked);
   const list = (id) => value(id).split("\n").map((line) => line.trim()).filter(Boolean);
   return {
     websocket_capture_enabled: checked("proxySettingWebsocketCapture"),
@@ -19565,11 +19838,45 @@ function proxySettingsFormValues() {
     },
     passthrough_hosts: list("proxySettingPassthroughHosts"),
     upstream_bypass_hosts: list("proxyChainBypassHosts"),
+    connect_elsewhere: JSON.parse(value("connectElsewhere") || "[]"),
     oast_enabled: checked("proxySettingOastEnabled"),
     oast_provider: value("proxySettingOastProvider") || "custom",
     oast_server_url: value("proxySettingOastServerUrl"),
     oast_polling_interval_secs: Number(value("proxySettingOastInterval").trim()) || 5,
   };
+}
+
+// What the person changed in a list since it was filled, on top of what is
+// stored now. An entry that another client added keeps its place before the one
+// it stood above, as the first that fits a host decides.
+function listOnTopOfStored(filled, form, stored) {
+  const has = (list, entry) => list.some((other) => JSON.stringify(other) === JSON.stringify(entry));
+  const list = form.filter((entry) => !has(filled, entry) || has(stored, entry));
+  let at = list.length;
+  for (const entry of [...stored].reverse()) {
+    const place = list.findIndex((other) => (other.host ?? other) === (entry.host ?? entry));
+    if (place >= 0) at = place;
+    else if (!has(filled, entry)) list.splice(at, 0, entry);
+  }
+  return list;
+}
+
+// A write replaces these whole, and sniper-cli may have changed them since the
+// form was filled.
+async function putChangesOnTopOfStored(update, sessionId) {
+  const lists = ["passthrough_hosts", "upstream_bypass_hosts", "connect_elsewhere"].filter((key) => update[key]);
+  if (!lists.length && !update.upstream_proxy) return;
+  const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
+  await requireOkResponse(response, "Could not load the runtime settings.");
+  const stored = proxySettingsFromRuntime(await response.json());
+  const filled = proxySettingsFormValues((input) => {
+    const { key, value } = state.proxySettingsFilled?.get(input) || {};
+    return { [key]: value };
+  });
+  for (const key of lists) update[key] = listOnTopOfStored(filled[key], update[key], stored[key]);
+  for (const key of Object.keys(update.upstream_proxy || {})) {
+    if (update.upstream_proxy[key] === filled.upstream_proxy[key]) update.upstream_proxy[key] = stored.upstream_proxy[key];
+  }
 }
 
 function proxySettingsDirty() {
@@ -19609,6 +19916,7 @@ function proxySettingsFromRuntime(runtime) {
     },
     passthrough_hosts: list(runtime?.passthrough_hosts),
     upstream_bypass_hosts: list(runtime?.upstream_bypass_hosts),
+    connect_elsewhere: (runtime?.connect_elsewhere || []).map(({ host, server }) => ({ host, server })),
     oast_enabled: Boolean(runtime?.oast_enabled),
     oast_provider: runtime?.oast_provider || "custom",
     oast_server_url: runtime?.oast_server_url || "",
@@ -19705,10 +20013,10 @@ function renderReplay(options = {}) {
     els.replayPortInput.value = "";
     els.replaySchemeSelect.value = "https";
     setReplayTargetInputValidity({ hostError: "", portError: "" });
-    els.replayResponseMeta.textContent = "";
-    renderReplayResponseView("No response yet.");
+    renderEarlierReplaySend(null);
+    renderReplayResponseView("No response yet");
     updateReplaySearchPane("request", "");
-    updateReplaySearchPane("response", "No response yet.");
+    updateReplaySearchPane("response", "No response yet");
     els.sendReplayButton.disabled = true;
     if (els.replaySendMenuButton) els.replaySendMenuButton.disabled = true;
     syncReplayHistoryButtons(null);
@@ -19823,8 +20131,7 @@ function renderReplay(options = {}) {
   const isRedirect = [301, 302, 303, 307, 308].includes(tab.responseRecord.status);
   const hasLocation = normalizedHeaders(tab.responseRecord.response?.headers).some((h) => headerNameEquals(h, "location"));
   els.replayFollowRedirectButton.classList.toggle("hidden", !(isRedirect && hasLocation));
-
-  els.replayResponseMeta.textContent = ""; // The response says its status; its foot, the time.
+  renderEarlierReplaySend(tab);
 
   const rawResponseText = buildRawResponse(tab.responseRecord);
   const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
@@ -20054,13 +20361,53 @@ function followReplayRequestUrl(tab, previousText) {
   tab.targetPort = named.port;
 }
 
+// The send whose response a tab had, once its request is another than was sent.
+function earlierReplaySend(tab) {
+  const entry = tab?.historyEntries?.[tab.historyIndex];
+  return entry?.responseRecord && !_replaySendControllers.has(tab.id) && !replayTabIsAt(tab, entry) ? entry : null;
+}
+
+const REPLAY_REQUEST_CHANGED = "The request changed since its response";
+
+function renderEarlierReplaySend(tab) {
+  const earlier = earlierReplaySend(tab);
+  const shown = !!earlier && tab.responseRecord?.id === earlier.responseRecord.id;
+  els.replayResponseMeta.textContent = shown ? REPLAY_REQUEST_CHANGED : ""; // The response says its status; its foot, the time.
+  els.replayShowResponseButton?.classList.toggle("hidden", !earlier || shown || !!tab.notice);
+  // Its redirect would be followed with the request as it is now.
+  if (shown) els.replayFollowRedirectButton.classList.add("hidden");
+}
+
+function showEarlierReplayResponse() {
+  const tab = getActiveReplayTab();
+  const earlier = earlierReplaySend(tab);
+  if (!earlier) return;
+  tab.responseRecord = tab.earlierResponse = earlier.responseRecord;
+  renderReplayResponseOnly(tab);
+  renderReplayViewTabs();
+  scheduleWorkspaceStateSave();
+  // The button is gone, and the focus would go with it.
+  _replayResponseCMView?.view.focus();
+}
+
 function clearReplayResponseForDraftChange(tab) {
   if (!tab || tab.type === "websocket") return;
-  const hadResponseState = !!tab.responseRecord || !!tab.notice;
-  tab.responseRecord = null;
-  tab.notice = "";
-  if (hadResponseState && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
-    renderReplayEmptyResponse(tab);
+  const { responseRecord, notice, earlierResponse } = tab;
+  const entry = tab.historyEntries?.[tab.historyIndex];
+  if (entry && !_replaySendControllers.has(tab.id) && replayTabIsAt(tab, entry)) {
+    // The request that was sent is back, and so is what came of it.
+    tab.responseRecord = entry.responseRecord || null;
+    tab.notice = entry.notice || "";
+    tab.earlierResponse = undefined;
+  } else {
+    // One that was asked for stays beside the edits, until the next send.
+    if (!responseRecord || responseRecord !== earlierResponse) tab.responseRecord = null;
+    tab.notice = "";
+  }
+  if ((responseRecord !== tab.responseRecord || notice !== tab.notice || earlierResponse !== tab.earlierResponse)
+    && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
+    renderReplayResponseOnly(tab);
+    if (tab.responseRecord) renderReplayViewTabs();
   }
   // Its line can be about the values that were in the request.
   globalThis.SniperSignIns?.controller?.sync();
@@ -20190,7 +20537,7 @@ function accessHost() {
       setActiveTool("access");
       renderToolPanels();
     },
-    menu: (event, id) => openContextMenu(event.clientX, event.clientY, id),
+    menu: (event, id, answered) => openContextMenu(event.clientX, event.clientY, id, answered),
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
     toast: showToast,
     record: loadTransactionRecordById,
@@ -20261,8 +20608,8 @@ function syncReplayResponsePreview(placeholder) {
 }
 
 function renderReplayEmptyResponse(tab) {
-  const notice = tab?.notice || "No response yet.";
-  els.replayResponseMeta.textContent = tab?.notice || "";
+  const notice = tab?.notice || (earlierReplaySend(tab) ? REPLAY_REQUEST_CHANGED : "No response yet");
+  renderEarlierReplaySend(tab);
   renderReplayResponseView(notice);
   updateReplaySearchPane("response", notice);
   els.replayFollowRedirectButton.classList.add("hidden");
@@ -20278,7 +20625,7 @@ function renderReplayResponseOnly(tab) {
   const isRedirect = [301, 302, 303, 307, 308].includes(tab.responseRecord.status);
   const hasLocation = normalizedHeaders(tab.responseRecord.response?.headers).some((h) => headerNameEquals(h, "location"));
   els.replayFollowRedirectButton.classList.toggle("hidden", !(isRedirect && hasLocation));
-  els.replayResponseMeta.textContent = ""; // The response says its status; its foot, the time.
+  renderEarlierReplaySend(tab);
   const rawResponseText = buildRawResponse(tab.responseRecord);
   const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
   let responseText;
@@ -20841,6 +21188,7 @@ async function openEventLogEntry(entry) {
     else showToast("This request is no longer in HTTP.", "info");
     return;
   }
+  if (screen === "map") return showNotCalledEndpoints();
   openAgentScreen(screen, ["access", "fuzzer", "sequence"].includes(screen) ? id : undefined);
   if (screen === "intercept" && id) {
     const queue = state.responseIntercepts.some((item) => item.id === id) ? "response" : "request";
@@ -20927,6 +21275,7 @@ function eventLogNode(row, lead) {
 // the pointer's row and the place that is read.
 function drawEventLog() {
   const list = els.eventLogList, view = eventLogView, top = list.scrollTop;
+  els.clearEventLogButton.hidden = !state.eventLog.length;
   const isSeen = (node) => node.offsetTop + node.offsetHeight > top && node.offsetTop < top + list.clientHeight;
   // At the top with nothing chosen the log is followed. Else a row in sight
   // stays where it is: the chosen one, or the first.
@@ -20963,7 +21312,7 @@ function drawEventLog() {
   if (!list.firstChild) {
     const empty = document.createElement("p");
     empty.className = "event-log-empty";
-    empty.textContent = state.eventLog.length ? "No matches" : "No events yet.";
+    empty.textContent = state.eventLog.length ? "No matches" : "No events yet";
     list.append(empty);
   }
   // By its key: a row that others join is drawn again.
@@ -21124,7 +21473,7 @@ function renderMatchReplaceRules() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="4">No rules yet.</td>
+          <td colspan="4">No rules yet</td>
         </tr>
       `;
 
@@ -21207,6 +21556,7 @@ function initializeTargetWorkspace() {
       more: document.getElementById("serviceMapMore"),
       moreButton: document.getElementById("serviceMapMoreButton"),
       moreReload: document.getElementById("serviceMapMoreReload"),
+      moreProducts: document.getElementById("serviceMapMoreProducts"),
       search: document.getElementById("serviceMapSearch"),
       scope: document.getElementById("serviceMapScopeOnly"),
       mapControls: document.getElementById("serviceMapViewControls"),
@@ -21220,7 +21570,6 @@ function initializeTargetWorkspace() {
       focusSelection: document.getElementById("serviceMapFocusSelection"),
       canvas: document.getElementById("serviceMapCanvas"),
       viewport: document.getElementById("serviceMapViewport"),
-      zoomControls: document.getElementById("serviceMapZoomControls"),
       zoomOut: document.getElementById("serviceMapZoomOut"),
       zoomReset: document.getElementById("serviceMapZoomReset"),
       zoomIn: document.getElementById("serviceMapZoomIn"),
@@ -21230,7 +21579,6 @@ function initializeTargetWorkspace() {
       alert: document.getElementById("serviceMapAlert"),
       detailsSummary: document.getElementById("serviceMapDetailsSummary"),
       boundsDetails: document.getElementById("serviceMapBoundsDetails"),
-      graphDiagnostics: document.getElementById("serviceMapGraphDiagnostics"),
       overlayStatus: document.getElementById("serviceMapBodyOverlay"),
       detail: document.getElementById("serviceMapDetail"),
       content: document.getElementById("serviceMapContent"),
@@ -21270,14 +21618,23 @@ function initializeTargetWorkspace() {
       const ownsAction = () => isCurrent() && state.activeTool === "map"
         && dialogGeneration === compareLoadGeneration
         && sessionId === currentSessionId() && generation === workspaceStateGeneration;
-      return loadTransactionRecordById(id, sessionId)
+      return (id ? loadTransactionRecordById(id, sessionId) : Promise.resolve(null))
         .then((record) => {
           if (!ownsAction()) return;
-          if (record?.id !== id) throw new Error("The request could not be loaded.");
+          if (id && record?.id !== id) throw new Error("The request could not be loaded.");
           if (change) openLikeRequestInReplay(record, change, ownsAction);
           else openTransactionRecordInReplay(record);
         })
         .catch((error) => { if (ownsAction()) showToast(error?.message || "Could not open Replay.", "error"); });
+    },
+    removeDefinition: async (id) => {
+      try {
+        await requireOkResponse(await fetch(sessionWritePath(`/api/import/${id}`, currentSessionId()), { method: "DELETE" }), "Could not remove the file.");
+        return true;
+      } catch (error) {
+        showToast(error?.message || "Could not remove the file.", "error");
+        return false;
+      }
     },
     openInHistory: (id) => jumpToTransaction(id),
     // The desktop app hands an external page to the default browser.
@@ -21386,7 +21743,7 @@ function renderTarget() {
           // tree on a large session, and unfolding draws them from the site map.
           const drawnPaths = expanded ? paths : [];
           return `
-            <section class="target-host-card">
+            <section class="target-host-card${host.in_scope ? "" : " out-of-scope"}">
               <button
                 class="target-host-toggle ${expanded ? "expanded" : ""}"
                 type="button"
@@ -21395,10 +21752,10 @@ function renderTarget() {
               >
                 <div class="target-host-copy">
                   <div class="target-host-title">${escapeHtml(hostName)}</div>
-                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"}${clear.length ? ` · ${clear.join(", ")}` : ""}</div>
+                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"}${paths.length ? ` · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"}` : ""}${clear.length ? ` · ${clear.join(", ")}` : ""}</div>
                 </div>
                 <div class="target-host-actions">
-                  ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="detail-chip none">Out of scope</span>'}
+                  ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="target-path-meta">Out of scope</span>'}
                   <span class="target-host-chevron" aria-hidden="true">▾</span>
                 </div>
               </button>
@@ -21720,9 +22077,9 @@ function renderFuzzer() {
     attackRecord.running ? `Sending… ${sent.toLocaleString()} of ${planned.toLocaleString()} requests`
       : cut ? `Cut off after at least ${sent.toLocaleString()} of ${planned.toLocaleString()} requests: Sniper ended`
       : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
-        : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
-    ...(attackRecord.running || attackRecord.stopped || (attackRecord.status || "completed") === "completed" ? [] : [attackRecord.status]),
-  ].join(" · ") + fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results));
+        : (attackRecord.status || "completed") === "completed" ? "" : attackRecord.status,
+    fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results)),
+  ].filter(Boolean).join(" · ");
   renderFuzzerResultsVirtual();
 }
 
@@ -21742,7 +22099,7 @@ function fuzzerResultsWorkflowState() {
 // A request that failed has a result too, so the number of results alone does
 // not say how many were sent.
 function fuzzerFailedText(results, failed) {
-  return failed ? ` · ${(results - failed).toLocaleString()} sent, ${failed.toLocaleString()} failed` : "";
+  return failed ? `${(results - failed).toLocaleString()} sent, ${failed.toLocaleString()} failed` : "";
 }
 
 function fuzzerFailedCount(results) {
@@ -22024,29 +22381,8 @@ function initFuzzerResultsWorkflow() {
     event.preventDefault();
     event.target.click();
   });
-  // A closed list takes each arrow key as a choice where it does not open. The
-  // run is shown at Enter or once the keys rest, not one after another.
-  let keyAt = 0;
-  els.fuzzerSavedRunSelect?.addEventListener("keydown", (event) => {
-    keyAt = Date.now();
-    if (event.key === "Enter") return readFuzzerSavedRun("view");
-  });
-  els.fuzzerSavedRunSelect?.addEventListener("change", () => {
-    const workflow = fuzzerResultsWorkflowState();
-    workflow.selectedRunId = els.fuzzerSavedRunSelect.value;
-    workflow.readGeneration += 1;
-    workflow.readBusy = false;
-    workflow.notice = "";
-    renderFuzzerResultsWorkflow();
-    if (Date.now() - keyAt > 100) return readFuzzerSavedRun("view");
-    const generation = workflow.readGeneration;
-    setTimeout(() => {
-      if (workflow === state.fuzzerResultsWorkflow && workflow.readGeneration === generation) readFuzzerSavedRun("view");
-    }, 500);
-  });
-  els.fuzzerSavedRuns?.addEventListener("toggle", () => els.fuzzerSavedRuns.open && refreshFuzzerSavedRuns());
+  els.fuzzerSavedRunsButton?.addEventListener("click", openFuzzerSavedRuns);
   els.fuzzerShowRunningButton?.addEventListener("click", () => openAgentAttack(state.fuzzerRunningAttackId));
-  els.fuzzerReuseRunButton?.addEventListener("click", () => readFuzzerSavedRun("reuse"));
   els.fuzzerCompareButton?.addEventListener("click", () => compareSelectedFuzzerResult());
   // The row stays selected, so its request can still be compared or sent on.
   els.fuzzerDetailClose?.addEventListener("click", () => {
@@ -22118,28 +22454,37 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
     els.fuzzerCompareButton.classList.toggle("hidden", !label);
     if (label) els.fuzzerCompareButton.textContent = label;
   }
-  if (els.fuzzerSavedRunSelect) {
-    const severalHosts = new Set(workflow.runs.map((run) => run.host)).size > 1;
-    const options = '<option value="">Choose a saved run</option>' + workflow.runs.map((run) => {
-      const ended = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
-      const payloads = run.payload_count ?? run.result_count ?? 0;
-      const label = [
-        run.started_at ? formatTimestamp(run.started_at) : "Saved run",
-        `${severalHosts ? run.host || "" : ""}${run.path || ""}`,
-        `${payloads} payload${payloads === 1 ? "" : "s"}`,
-        ...(ended === "completed" ? [] : [ended]),
-        ...(run.failed_count ? [`${run.failed_count.toLocaleString()} failed`] : []),
-      ].join(" · ");
-      return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
-    }).join("");
-    if (els.fuzzerSavedRunSelect.innerHTML !== options) els.fuzzerSavedRunSelect.innerHTML = options;
-    els.fuzzerSavedRunSelect.value = workflow.selectedRunId;
-    els.fuzzerSavedRunSelect.disabled = !workspaceLoaded || !!state.fuzzerRunning;
-  }
-  if (els.fuzzerReuseRunButton) {
-    els.fuzzerReuseRunButton.disabled = !workspaceLoaded || !workflow.selectedRunId || workflow.readBusy || !!state.fuzzerRunning;
-  }
+  if (els.fuzzerSavedRunsButton) els.fuzzerSavedRunsButton.disabled = !workspaceLoaded || !!state.fuzzerRunning;
   if (els.fuzzerSavedRunNotice) els.fuzzerSavedRunNotice.textContent = workflow.notice;
+}
+
+// A line for each saved run, the one on screen marked, and what can be done
+// with that one.
+function fuzzerSavedRunMenu({ runs }) {
+  const severalHosts = new Set(runs.map((run) => run.host)).size > 1;
+  const read = (id, action) => () => {
+    fuzzerResultsWorkflowState().selectedRunId = id;
+    return readFuzzerSavedRun(action);
+  };
+  const shown = state.fuzzerAttackRecordId;
+  const rows = runs.map((run) => {
+    const ended = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
+    const payloads = run.payload_count ?? run.result_count ?? 0;
+    const label = [
+      run.started_at ? formatTimestamp(run.started_at) : "Saved run",
+      `${severalHosts ? run.host || "" : ""}${run.path || ""}`,
+      `${payloads} payload${payloads === 1 ? "" : "s"}`,
+      ...(ended === "completed" ? [] : [ended]),
+      ...(run.failed_count ? [`${run.failed_count.toLocaleString()} failed`] : []),
+    ].join(" · ");
+    return { label, on: run.id === shown, pick: read(run.id, "view") };
+  });
+  return [...(rows.some((row) => row.on) ? [{ rows: [{ label: "Reuse setup", pick: read(shown, "reuse") }] }] : []), { rows }];
+}
+
+async function openFuzzerSavedRuns() {
+  if (!await refreshFuzzerSavedRuns() || state.activeTool !== "fuzzer") return;
+  showChoiceMenu(els.fuzzerSavedRunsButton, fuzzerSavedRunMenu(fuzzerResultsWorkflowState()));
 }
 
 function cancelPendingFuzzerComparison() {
@@ -22189,6 +22534,7 @@ function fuzzerSavedReadOwner(workflow, generation, field) {
     && (state.fuzzerDraftVersion || 0) === draftVersion && (state.fuzzerRunToken || 0) === runToken;
 }
 
+// Says whether there are any to choose from.
 async function refreshFuzzerSavedRuns() {
   const workflow = fuzzerResultsWorkflowState();
   if (!workflow.sessionId) return;
@@ -22218,8 +22564,9 @@ async function refreshFuzzerSavedRuns() {
     if (!preserveReadNotice || selectionUnavailable) {
       workflow.notice = workflow.runs.length
         ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another." : ""
-        : "No saved runs yet.";
+        : "No saved runs yet";
     }
+    return workflow.runs.length > 0;
   } catch (error) {
     if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Could not list the saved Fuzzer runs.";
   } finally {
@@ -22351,6 +22698,7 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerTarget = target;
           state.fuzzerTargetRequestText = null;
           if (target) bindFuzzerTarget(requestText);
+          state._fuzzerOpenedServer = { scheme: baseRequest.scheme, host: baseRequest.host, target };
           clearFuzzerAttackRecord();
           state.fuzzerNotice = `Check the ${target ? "" : "target and the "}HTTP version before you start.`;
           scheduleWorkspaceStateSave();
@@ -22741,7 +23089,7 @@ async function showFuzzerResultDetail(transactionId, selectionKey = `tx:${transa
     const resp = await fetch(transactionPath(transactionId, sessionId));
     if (!ownsSelection()) return;
     if (!resp.ok) {
-      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Could not load the request: ${resp.status}`, { mode: "http" });
+      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, resp.status === 404 ? "This request is no longer in HTTP." : `Could not load the request: ${resp.status}`, { mode: "http" });
       clearFuzzerResponsePane();
       if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
       return;
@@ -23203,13 +23551,15 @@ async function deleteSelectedMatchReplaceRule() {
   const index = state.matchReplaceRules.findIndex((rule) => rule.id === state.selectedMatchReplaceRuleId);
   if (index < 0) return;
   const rule = state.matchReplaceRules[index];
-  const unsaved = matchReplaceRuleUnsaved(rule);
+  const savedIndex = state.matchReplaceSavedRules.findIndex((item) => item.id === rule.id);
+  const savedRule = state.matchReplaceSavedRules[savedIndex];
   state.matchReplaceRules = state.matchReplaceRules.filter((rule) => rule.id !== state.selectedMatchReplaceRuleId);
   state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
   state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
+  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
   renderMatchReplaceRules();
-  const saved = await saveMatchReplaceRules();
-  if (saved === false) return;
+  // Neither Delete nor Undo saves what is typed in a rule, this one or another.
+  if (savedRule && await saveMatchReplaceRules({ rules: state.matchReplaceSavedRules.filter((item) => item !== savedRule) }) === false) return;
   showActionToast("Rule deleted", "Undo", async () => {
     if (sessionId !== currentSessionId()) throw new Error("The rule was not restored: it is in another session.");
     if (state.matchReplaceRules.some((item) => item.id === rule.id)) return;
@@ -23220,7 +23570,10 @@ async function deleteSelectedMatchReplaceRule() {
     state.matchReplaceDirty = true;
     state.matchReplaceEditorSessionId = sessionId;
     renderMatchReplaceRules();
-    if (!unsaved) await saveMatchReplaceRules();
+    if (!savedRule) return;
+    const rules = [...state.matchReplaceSavedRules];
+    rules.splice(savedIndex, 0, savedRule);
+    await saveMatchReplaceRules({ rules });
   }, "toast-success", 8000);
 }
 
@@ -23483,7 +23836,13 @@ function fuzzerRequestTextForAction() {
   return String(visible);
 }
 
-function parseFuzzerRequestTemplate(text, fallback = state.fuzzerBaseRequest || createDefaultEditableRequest()) {
+/** What the draft's text does not say, as replayDraftBase. */
+function fuzzerDraftBase() {
+  const { host = "", port = "" } = normalizeFuzzerTargetOverride(state.fuzzerTarget) || {};
+  return replayDraftBase({ baseRequest: state.fuzzerBaseRequest, targetHost: host, targetPort: port });
+}
+
+function parseFuzzerRequestTemplate(text, fallback = fuzzerDraftBase()) {
   const raw = String(text || "");
   const binaryMime = /^content-type:\s*application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/im;
   const split = splitRawHttpMessage(raw);
@@ -23608,6 +23967,8 @@ function fuzzerRunControls() {
   if (delayText && (!range || min > max || max > 60000)) {
     return { error: "Delay is milliseconds up to 60000: 500, or a range such as 200-800." };
   }
+  const typed = fuzzerServerError();
+  if (typed) return { error: typed.hostError || typed.portError };
   const text = String(state.fuzzerStopMatchText || "").trim();
   return {
     delay: max ? { min_ms: min, max_ms: max } : null,
@@ -23621,26 +23982,46 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
   if (!raw.trim()) return { ...unavailable, help: "Paste a request to choose transport." };
   try {
     if (new TextEncoder().encode(raw).length > 2 * 1024 * 1024) throw new Error("Request too large");
-    if (template === undefined) template = parseFuzzerRequestTemplate(raw);
-    if (!template) throw new Error("Invalid request");
+    if (!template) template = parseFuzzerRequestTemplate(raw);
     const target = activeFuzzerTargetForRequest(raw);
     const scheme = target?.scheme || template.scheme;
     if (scheme !== "http" && scheme !== "https") throw new Error("Invalid transport");
+    const { host } = template;
     if (!target && requestUrlTarget(state.fuzzerBaseRequest, raw)) {
-      return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
+      return { scheme, host, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
-    return { scheme, disabled: false, help: "", target };
-  } catch (_) {
+    return { scheme, host, disabled: false, help: "", target };
+  } catch (error) {
+    // The one thing it lacks is what the fields beside the transport give it.
+    if (error.needsServer) {
+      const target = activeFuzzerTargetForRequest(raw);
+      return { ...unavailable, scheme: target?.scheme || state.fuzzerBaseRequest?.scheme || "https", disabled: false, target };
+    }
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
 }
 
-function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = undefined) {
+// `varies`: the payloads name the server, so the fields have none to show.
+function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = undefined, varies = false) {
   const select = fuzzerSetupNode("fuzzerTransportSelect");
   if (!select) return;
   const transport = fuzzerTransportState(raw, template);
   select.value = transport.scheme;
   select.disabled = transport.disabled;
+  const { target, host = "" } = transport;
+  const own = varies || /§|\$payload\$/.test(host) ? { host: "", port: "" } : normalizeRepeaterTargetInput(host, "", transport.scheme);
+  const typed = fuzzerServerError();
+  for (const [id, value, error, hint] of [
+    ["fuzzerHostInput", target?.host || own.host, typed?.hostError, host || "api.example.com"],
+    ["fuzzerPortInput", target?.port || own.port, typed?.portError, "443"],
+  ]) {
+    const input = fuzzerSetupNode(id);
+    if (!input) continue;
+    input.placeholder = hint;
+    input.disabled = transport.disabled;
+    input.setAttribute("aria-invalid", String(!!error));
+    if (!typed && document.activeElement !== input && input.value !== value) input.value = value;
+  }
   fuzzerSetupNode("fuzzerClearTargetButton")?.classList.toggle("hidden", !transport.target);
   const help = fuzzerSetupNode("fuzzerTransportHelp");
   if (help) {
@@ -23660,6 +24041,42 @@ function clearFuzzerTarget() {
   renderFuzzer();
 }
 
+// What was typed as the server and cannot be one, until the draft changes.
+function fuzzerServerError() {
+  const typed = state._fuzzerServerError;
+  return typed && typed.sessionId === currentSessionId() && typed.draftVersion === (state.fuzzerDraftVersion || 0) ? typed : null;
+}
+
+// The server beside the menu, as in Replay: a field left empty is the Host's.
+function setFuzzerServer() {
+  const { disabled, scheme } = fuzzerTransportState();
+  if (disabled) return;
+  const [host, port] = ["fuzzerHostInput", "fuzzerPortInput"].map((id) => fuzzerSetupNode(id).value.trim());
+  const { valid, hostError, portError } = validateManualRepeaterTargetInput(host, port);
+  if (!valid) {
+    state._fuzzerServerError = { hostError, portError, sessionId: currentSessionId(), draftVersion: state.fuzzerDraftVersion || 0 };
+    renderFuzzer();
+    return;
+  }
+  state._fuzzerServerError = null;
+  if (!host && !port) {
+    clearFuzzerTarget();
+    setFuzzerTransport(scheme);
+    return;
+  }
+  // A field may be emptied to type another value, and the rest stays as it is.
+  // Where payloads name the server, the port and transport go with each.
+  const named = fuzzerRequestAuthorityFromText(fuzzerRequestTextForAction());
+  const own = !named || named.marked || !namesARequestHost(named.host) || named.host.includes("$payload$")
+    ? {} : authorityToTargetState(named.host, scheme);
+  state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host: host || own.host || "", port: port || own.port || "" });
+  state.fuzzerTargetRequestText = null;
+  bindFuzzerTarget(fuzzerRequestTextForAction());
+  markFuzzerDraftChanged();
+  scheduleWorkspaceStateSave();
+  renderFuzzer();
+}
+
 function setFuzzerTransport(scheme) {
   const transport = fuzzerTransportState();
   if (transport.disabled || (scheme !== "http" && scheme !== "https") || scheme === transport.scheme) {
@@ -23673,13 +24090,12 @@ function setFuzzerTransport(scheme) {
   } else {
     const raw = fuzzerRequestTextForAction();
     const current = fuzzerRequestAuthorityFromText(raw);
-    const letGo = !state.fuzzerTarget && state.fuzzerTargetRequestText;
-    const same = state.fuzzerTarget && fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current);
+    const bound = state.fuzzerTarget || state.fuzzerTargetRequestText;
     keepFuzzerBase({ ...(state.fuzzerBaseRequest || createDefaultEditableRequest()), scheme });
-    // A previously inactive override must not revive when the scheme matches again.
-    state.fuzzerTarget = same ? normalizeFuzzerTargetOverride(authorityToTargetState(current.host, scheme)) : null;
+    // It is the server that the Host names.
+    if (state.fuzzerTarget) state.fuzzerTarget = normalizeFuzzerTargetOverride(authorityToTargetState(current.host, scheme));
     state.fuzzerTargetRequestText = null;
-    if (same || letGo) bindFuzzerTarget(raw);
+    if (bound) bindFuzzerTarget(raw);
   }
   // Like typing in the request, this changes the next draft, not the active run.
   // The draft version fences a pending Start and preserves edits on completion.
@@ -23721,10 +24137,12 @@ function renderFuzzerSetup() {
   } catch (failure) {
     error = failure?.message || "Review the request template.";
   }
-  if (fuzzerSetupNode("fuzzerTransportSelect")) renderFuzzerTransport(raw, template);
+  if (fuzzerSetupNode("fuzzerTransportSelect")) {
+    renderFuzzerTransport(raw, template, !!model?.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget));
+  }
   // Nothing to choose from, or nothing yet to preview, is not shown at all.
   fuzzerSetupNode("fuzzerValueRow")?.classList?.toggle("hidden", candidates.length === 0);
-  fuzzerSetupNode("fuzzerPreviewDisclosure")?.classList?.toggle("hidden", !raw.trim());
+  for (const id of ["fuzzerPreviewDisclosure", "fuzzerPreviewBody"]) fuzzerSetupNode(id)?.classList?.toggle("hidden", !raw.trim());
   if (select && select._fuzzerCandidateKey !== candidateKey) {
     select.innerHTML = `<option value="">Choose a value</option>` + candidates.map((candidate, index) =>
       `<option value="${index}">${escapeHtml(candidate.label)}</option>`).join("");
@@ -23782,8 +24200,6 @@ function renderFuzzerSetup() {
   }
   const summary = fuzzerSetupNode("fuzzerPreflightSummary");
   const notice = fuzzerSetupNode("fuzzerPreflightNotice");
-  const targetSummary = fuzzerSetupNode("fuzzerTargetSummary");
-  if (targetSummary) targetSummary.textContent = "";
   const samples = fuzzerSetupNode("fuzzerPreviewSamples");
   const previewNotes = fuzzerSetupNode("fuzzerPreviewNotes");
   if (!workspaceLoaded) {
@@ -23791,7 +24207,7 @@ function renderFuzzerSetup() {
     notice.textContent = state.workspaceLoadError || "Loading session…";
     notice.classList?.toggle("fuzzer-notice-error", !!state.workspaceLoadError);
     if (previewNotes) previewNotes.textContent = "";
-    if (samples) samples.textContent = "Preview is available after the session loads.";
+    if (samples) samples._drawn = samples.textContent = "Preview is available after the session loads.";
     return;
   }
   if (!model) {
@@ -23799,22 +24215,12 @@ function renderFuzzerSetup() {
     notice.textContent = raw.trim() ? error : "";
     notice.classList?.toggle("fuzzer-notice-error", !!raw.trim() && !!error);
     if (previewNotes) previewNotes.textContent = "";
-    if (samples) samples.textContent = "Add a valid request and payloads to preview.";
+    if (samples) samples._drawn = samples.textContent = "Add a valid request and payloads to preview.";
     return;
   }
-  const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
   summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}${
     model.shortest == null || !model.requestCount ? "" : ` · the list of §${model.shortest + 1} ends first`}`;
-  if (targetSummary) {
-    // The scheme is in the menu beside it. A connection to another host than
-    // the Host header names shows its whole address.
-    const [, scheme, authority] = /^(\w+):\/\/(.*)$/.exec(destination) || [];
-    const named = template?.headers?.find((header) => /^host$/i.test(header.name))?.value || template?.host || "";
-    const shown = authority ? displayHost(authority, scheme) : "";
-    const address = shown && (!model.target || shown === displayHost(named, scheme)) ? shown : destination;
-    targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${address || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
-  }
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
@@ -23827,12 +24233,24 @@ function renderFuzzerSetup() {
   }
   if (previewNotes) previewNotes.textContent = (model.warnings || []).join(" ");
   if (samples) {
-    samples.innerHTML = (model.samples || []).map((sample) => {
+    const short = (value) => (value.length > 120 ? `${value.slice(0, 120)}…` : value);
+    const lines = (model.samples || []).map(({ request }) => short(`${request.method} ${request.path}`));
+    const drawn = (model.samples || []).map((sample, at) => {
       // A binary body shows as in the editor.
       const text = buildEditableRawRequest(sample.request, false, { bytes: true, opened: state.fuzzerBaseRequest });
       const preview = text.slice(0, 16384);
-      return `<details class="fuzzer-request-sample"><summary>Request ${sample.index + 1}${authorityMayChange ? ` · ${escapeHtml(sample.effectiveTarget || destination || "")}` : ""}${text.length > preview.length ? " · cut short here" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
+      const name = [
+        lines[at],
+        // A value in a header or the body: the line does not tell them apart.
+        ...(lines.indexOf(lines[at]) === lines.lastIndexOf(lines[at]) ? [] : [short([sample.payload].flat().join(", "))]),
+        ...(authorityMayChange ? [sample.effectiveTarget || destination || ""] : []),
+        ...(text.length > preview.length ? ["cut short here"] : []),
+      ].join(" · ");
+      return `<details class="fuzzer-request-sample"${at ? "" : " open"}><summary>${escapeHtml(name)}</summary><pre>${escapeHtml(preview)}</pre></details>`;
     }).join("") || (model.samplesOmitted ? "Too large to preview." : "Mark a value and add a payload to preview.");
+    // Drawn anew, it would open and close what the person has closed and opened.
+    if (samples._drawn !== drawn) samples.innerHTML = drawn;
+    samples._drawn = drawn;
   }
 }
 
@@ -24060,12 +24478,18 @@ async function importFuzzerPayloadFile(file, mode = "append") {
     if (!ownsImport()) return false;
     if (bytes.byteLength > 4 * 1024 * 1024) throw new Error("Payload files cannot exceed 4 MiB.");
     // Fatal UTF-8 decoding rejects binary/invalid input rather than silently
-    // changing bytes. A BOM is preserved as a literal payload character.
+    // changing bytes. It takes off a BOM that the file begins with: Windows
+    // programs write one, and nobody sees it in the list.
     let text;
     try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     } catch (_error) {
-      throw new Error("Use a valid UTF-8 text file; invalid bytes were not imported.");
+      // What is written back differs from the first byte that could not be read.
+      const back = new TextEncoder().encode(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes));
+      const read = new Uint8Array(bytes);
+      const good = read.subarray(0, back.findIndex((byte, at) => byte !== read[at]));
+      const line = new TextDecoder().decode(good).split(/\r\n|\r|\n/).length;
+      throw new Error(`Use a valid UTF-8 text file. Line ${line} is not, so nothing was imported.`);
     }
     const payloads = fuzzerPayloadTextWithinLimits(text);
     if (!payloads.length) throw new Error("The selected file contains no payloads.");
@@ -24104,10 +24528,23 @@ function initFuzzerSetupControls() {
     if (!workspaceLoaded) return;
     try { callback(event); } catch (error) { fuzzerSetupError(error); }
   });
+  for (const id of ["fuzzerPreviewDisclosure", "fuzzerOptionsButton", "fuzzerResultFilterSummary"]) {
+    const button = fuzzerSetupNode(id);
+    button?.addEventListener("click", () => {
+      const part = fuzzerSetupNode(button.getAttribute("aria-controls"));
+      slideHeight(part, () => { part.hidden = !part.hidden; });
+      button.setAttribute("aria-expanded", String(!part.hidden));
+    });
+  }
   fuzzerSetupNode("fuzzerClearTargetButton")?.addEventListener("click", clearFuzzerTarget);
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
   });
+  for (const id of ["fuzzerHostInput", "fuzzerPortInput"]) {
+    fuzzerSetupNode(id)?.addEventListener("input", () => setFuzzerServer());
+    // A field that was left empty says again where the draft goes.
+    fuzzerSetupNode(id)?.addEventListener("blur", () => renderFuzzerSetup());
+  }
   // The value just marked stays selected, so the second click of a double click
   // would take the marks away again.
   bind("fuzzerMarkSelectionButton", (event) => { if (!(event?.detail > 1)) toggleFuzzerPosition(); });
@@ -24200,13 +24637,15 @@ async function openFuzzerFromReplay() {
   );
   setReplayTargetInputValidity(validation);
   if (!validation.valid) throw new Error(validation.hostError || validation.portError);
-  const request = parseEditableRawRequest(tab.requestText, tab.baseRequest);
+  const request = parseEditableRawRequest(tab.requestText, replayDraftBase(tab));
   const target = getRepeaterTargetConfig(tab, request);
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = tab.sourceTransactionId || null;
   state.fuzzerTarget = normalizeFuzzerTargetOverride(target);
-  state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromRequestText(tab.requestText);
+  state.fuzzerTargetRequestText = null;
+  bindFuzzerTarget(tab.requestText);
+  state._fuzzerOpenedServer = { scheme: request.scheme, host: request.host, target: state.fuzzerTarget };
   state.fuzzerNotice = "";
   state.fuzzerRequestText = tab.requestText;
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -24285,6 +24724,7 @@ function openFuzzerFromRecord(record) {
   state.fuzzerSourceTransactionId = record.id;
   state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
   state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
+  state._fuzzerOpenedServer = { scheme: request.scheme, host: request.host, target: state.fuzzerTarget };
   state.fuzzerNotice = isRequestPreviewTruncated(record)
     ? buildTruncatedBodyNotice(record, "Fuzzer")
     : "";
@@ -24460,10 +24900,17 @@ function initFuzzerResizers() {
   }
 }
 
+// The base with the server that the draft was opened with. A Host that is typed
+// goes into the base, and there an HTTP/2 request without the header has it from.
+function openedFuzzerBase() {
+  const { scheme, host } = state._fuzzerOpenedServer || state.fuzzerBaseRequest;
+  return { ...state.fuzzerBaseRequest, scheme, host };
+}
+
 function confirmFuzzerReset() {
   if (!workspaceLoaded || state.fuzzerRunning || state.fuzzerRunningAttackId) return false;
   const requestText = fuzzerRequestTextForAction();
-  const resetText = state.fuzzerBaseRequest ? buildEditableRawRequest(state.fuzzerBaseRequest) : "";
+  const resetText = state.fuzzerBaseRequest ? buildEditableRawRequest(openedFuzzerBase()) : "";
   const savedRequestText = state.fuzzerRequestText;
   const savedPayloadsText = state.fuzzerPayloadsText;
   const currentPayloadsText = () => String(els.fuzzerPayloadsEditor?.value ?? state.fuzzerPayloadsText ?? "");
@@ -24507,10 +24954,17 @@ function resetFuzzer() {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning || state.fuzzerRunningAttackId) return;
   invalidateFuzzerRun();
+  // A request that was pasted came with no server of its own.
+  const opened = state._fuzzerOpenedServer;
+  if (opened) keepFuzzerBase(openedFuzzerBase());
   updateFuzzerRequestText(
     state.fuzzerBaseRequest ? buildEditableRawRequest(state.fuzzerBaseRequest) : "",
     { userEdit: true },
   );
+  state._fuzzerServerError = null;
+  state.fuzzerTarget = opened?.target || null;
+  if (state.fuzzerTarget) bindFuzzerTarget(state.fuzzerRequestText);
+  else if (!state.fuzzerBaseRequest) state.fuzzerTargetRequestText = null;
   state.fuzzerPayloadsText = "";
   clearFuzzerAttackRecord();
   state.fuzzerNotice = "";
@@ -24526,8 +24980,8 @@ function resetFuzzer() {
 function followFuzzerRequestEdit(text) {
   const named = (request) => /^host[ \t]*:(.*)$/im.exec(splitRawHttpMessage(request || "").head)?.[1];
   if (urlTargetOfEdit(state.fuzzerBaseRequest, text, state.fuzzerRequestText)) {
+    // What it was chosen beside stays, as in clearFuzzerTarget.
     state.fuzzerTarget = null;
-    state.fuzzerTargetRequestText = null;
   } else if (state.fuzzerTarget && named(text) !== named(state.fuzzerRequestText)) {
     bindFuzzerTarget(text);
   }
@@ -24602,8 +25056,9 @@ function fuzzerRequestAuthorityFromText(requestText, fallbackRequest = state.fuz
     );
     // A marked value is still the value: marking the Host to try others on one
     // server must not let go of the server.
-    const host = String(request.host || "");
-    return { scheme: request.scheme || "https", host: host.replaceAll("§", ""), marked: host.includes("§") };
+    const marked = String(request.host || "").includes("§");
+    const host = String(request.host || "").replaceAll("§", "");
+    return { scheme: request.scheme || "https", host: marked && !namesARequestHost(host) ? "" : host, marked };
   } catch (_error) {
     return null;
   }
@@ -24629,20 +25084,20 @@ function fuzzerAuthorityFromSavedValue(value) {
   return fuzzerRequestAuthorityFromText(text);
 }
 
+// A saved one was read as a URL, which has its own way to write some names.
 function fuzzerAuthoritiesMatch(left, right) {
+  const host = (it) => fuzzerAuthorityFromSavedValue(`${it.scheme}://${it.host}`)?.host || it.host;
   return !!left && !!right && left.scheme === right.scheme
-    && httpRequestAuthoritiesEquivalent(left.host, right.host, right.scheme);
+    && httpRequestAuthoritiesEquivalent(host(left), host(right), right.scheme);
 }
 
-// The server a draft was opened with is kept, and is no target of its own while
-// the Host says the same.
+// The server a draft was opened with is kept under any Host, and is no target
+// of its own while the Host says the same.
 function activeFuzzerTargetForRequest(requestText) {
   if (!state.fuzzerTarget) return null;
-  if (!state.fuzzerTargetRequestText) return null;
   const current = fuzzerRequestAuthorityFromText(requestText);
-  if (!current || (current.host && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current))) return null;
   const target = normalizeFuzzerTargetOverride(state.fuzzerTarget);
-  return !current.marked && targetStatesEquivalent(target, authorityToTargetState(current.host, current.scheme)) ? null : target;
+  return current && !current.marked && targetStatesEquivalent(target, authorityToTargetState(current.host, current.scheme)) ? null : target;
 }
 
 function fuzzerTargetAuthorityFromRequestText(requestText, fallbackRequest) {
@@ -24686,19 +25141,11 @@ async function runFuzzerAttack() {
   state.fuzzerRunToken = runToken;
   state.fuzzerRunning = true;
   state.fuzzerNoticeError = false;
+  // What was said of the saved runs is not of this one.
+  if (state.fuzzerResultsWorkflow) state.fuzzerResultsWorkflow.notice = "";
   renderFuzzer();
   const draftVersion = state.fuzzerDraftVersion || 0;
   try {
-    const fallback = state.fuzzerBaseRequest || {
-      scheme: "https",
-      host: "",
-      method: "GET",
-      path: "/",
-      headers: [],
-      body: "",
-      body_encoding: "utf8",
-      preview_truncated: false,
-    };
     const fuzzerReqText = fuzzerRequestTextForAction();
     if (!fuzzerReqText.trim()) {
       clearFuzzerAttackRecord();
@@ -24710,7 +25157,7 @@ async function runFuzzerAttack() {
 
     let template;
     try {
-      template = parseFuzzerRequestTemplate(fuzzerReqText, fallback);
+      template = parseFuzzerRequestTemplate(fuzzerReqText);
     } catch (parseErr) {
       clearFuzzerAttackRecord();
       state.fuzzerNotice = parseErr.message || "Could not parse the request template.";
@@ -24763,6 +25210,7 @@ async function runFuzzerAttack() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
         expected_workspace_revision: expectedWorkspaceRevision,
         template,
+        unspaced: unspacedHeaders(fuzzerReqText),
         payloads: setupCheck.payloadLists ? [] : payloads,
         payload_lists: setupCheck.payloadLists || undefined,
         source_transaction_id: sourceTransactionId,
@@ -24874,7 +25322,6 @@ async function runFuzzerAttack() {
       state.fuzzerRunning = false;
       state.fuzzerRunningAttackId = null;
       renderFuzzer();
-      if (els.fuzzerSavedRuns?.open) refreshFuzzerSavedRuns();
     }
   }
 }
@@ -25324,6 +25771,8 @@ function renderSequenceStepNotes() {
     const unsetNote = card.querySelector(".step-unset");
     if (!step || !targetNote || !unsetNote) return;
     const { target, request } = step;
+    const scheme = card.querySelector(".step-scheme");
+    if (scheme) scheme.value = target?.scheme || request?.scheme || "https";
     const origin = target ? sequenceTargetOrigin(target.scheme, `${target.host}:${target.port}`) : "";
     targetNote.classList.toggle("hidden", !origin || origin === sequenceTargetOrigin(request?.scheme, request?.host));
     card.querySelector(".step-target-text").textContent = `Connects to ${origin}`;
@@ -25333,6 +25782,16 @@ function renderSequenceStepNotes() {
     unsetNote.textContent = `No earlier step sets ${unset.map((name) => `{{${name}}}`).join(", ")}`;
     for (const rule of step.extractions || []) known.add(String(rule.variable_name || "").trim());
   });
+}
+
+// The scheme of a step that is written by hand, which its text does not say.
+function setSequenceStepScheme(step, scheme) {
+  const { target, request } = step, before = target?.scheme || request.scheme;
+  if (scheme === before) return;
+  request.scheme = scheme;
+  if (!target) return;
+  if (String(target.port) === defaultHttpPortForScheme(before)) target.port = defaultHttpPortForScheme(scheme);
+  target.scheme = scheme;
 }
 
 // Another Host is asked of the server the captured request went to. A step
@@ -25361,6 +25820,27 @@ function sequenceStoredText(step, before, shown) {
   return charset ? rawRequestWithBase64Body(shown, charset) : shown;
 }
 
+// A text field makes every break "\n". This is the text with those of what is
+// pasted or dropped, for the sync of the input that follows.
+function keepSequencePaste(event) {
+  const area = event.target, dropped = event.inputType === "insertFromDrop" && area._dropped;
+  if (event.type === "drop") area._dropped = event.dataTransfer?.getData("text/plain");
+  const pasted = dropped || event.clipboardData?.getData("text/plain");
+  if (!pasted?.includes("\r") || !area.classList.contains("step-request-text")) return;
+  const step = state.editingSequence.steps[Number(area.closest(".sequence-step-card").dataset.stepIdx)];
+  const source = sequenceShownText(step, step.request_text ?? buildEditableRawRequest(step.request));
+  let { value, selectionStart: start, selectionEnd: end } = area;
+  if (dropped) {
+    // Its input alone says where it went: it is in the text and ends at the caret.
+    start = end - dropped.replace(/\r\n?/g, "\n").length;
+    value = value.slice(0, start) + value.slice(end);
+    end = start;
+  }
+  const shown = withLineEndingsOf(source, value);
+  const [from, to] = [start, end].map((at) => fuzzerRawOffsetForEditorOffset(shown, at));
+  area._pastedText = shown.slice(0, from) + pasted + shown.slice(to);
+}
+
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   if (!state.editingSequence) return;
   const container = document.getElementById("sequenceStepsContainer");
@@ -25372,11 +25852,19 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (!step) return;
     const labelInput = card.querySelector(".step-label");
     if (labelInput) step.label = labelInput.value;
+    const scheme = card.querySelector(".step-scheme")?.value;
+    if (scheme) setSequenceStepScheme(step, scheme);
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
       const previousText = step.request_text ?? buildEditableRawRequest(step.request);
+      const source = sequenceShownText(step, previousText);
+      // Undo and Redo bring back a text whose CRs the one before them lacks.
+      if (source.includes("\r")) reqTextarea._hadCr = source;
+      const back = reqTextarea._hadCr?.replace(/\r\n?/g, "\n") === reqTextarea.value;
+      const shown = reqTextarea._pastedText ?? (back ? reqTextarea._hadCr : source);
+      delete reqTextarea._pastedText;
       const text = step.binary_body_blocked ? reqTextarea.value
-        : sequenceStoredText(step, previousText, withLineEndingsOf(sequenceShownText(step, previousText), reqTextarea.value));
+        : sequenceStoredText(step, previousText, withLineEndingsOf(shown, reqTextarea.value));
       if (!step.binary_body_blocked) step.request_text = text;
       const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
@@ -25724,7 +26212,7 @@ function renderSequenceList() {
           <td><button type="button" class="seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}">&times;</button></td>
         </tr>`;
       }).join("")
-    : `<tr class="empty-row"><td colspan="3">No sequences yet.</td></tr>`;
+    : `<tr class="empty-row"><td colspan="3">No sequences yet</td></tr>`;
 
   listBody.querySelectorAll(".history-row").forEach((row) => {
     row.addEventListener("click", (e) => {
@@ -25866,8 +26354,9 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
       }).join("");
 
       return `<div class="sequence-step-card" data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}">
-        <div class="step-header">
+        <div class="step-header${step.source_transaction_id ? "" : " with-scheme"}">
           <span class="step-number">#${idx + 1}</span>
+          ${step.source_transaction_id ? "" : `<select class="step-scheme" aria-label="Step ${idx + 1} scheme"><option value="https">HTTPS</option><option value="http">HTTP</option></select>`}
           <input class="step-label" value="${escapeHtml(step.label)}" placeholder="Step label" aria-label="Step ${idx + 1} label" />
           <button class="step-move" type="button" data-move-step="${idx}" data-move-direction="-1" title="Move step ${idx + 1} up" aria-label="Move step ${idx + 1} up" aria-disabled="${idx === 0}">&uarr;</button>
           <button class="step-move" type="button" data-move-step="${idx}" data-move-direction="1" title="Move step ${idx + 1} down" aria-label="Move step ${idx + 1} down" aria-disabled="${idx === editing.steps.length - 1}">&darr;</button>
@@ -25885,7 +26374,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
           <button class="ext-add" type="button" data-add-ext="${idx}" aria-label="Save a value from the response of step ${idx + 1}">Save a value from the response</button>
         </div>
       </div>`;
-    }).join("") || '<p class="empty-copy">No steps yet.</p>';
+    }).join("") || '<p class="empty-copy">No steps yet</p>';
     renderSequenceStepNotes();
     play();
 
@@ -25895,6 +26384,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         syncSequenceStepFromDom({ allowInvalidRequests: true });
         markSequenceDraftDirty();
       };
+      for (const type of ["paste", "drop", "input"]) stepsContainer.addEventListener(type, keepSequencePaste);
       stepsContainer.addEventListener("input", markSequenceDirty);
       stepsContainer.addEventListener("change", markSequenceDirty);
     }
@@ -25943,8 +26433,9 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   renderSequenceRuns();
 }
 
+// A run that completed has nothing to say.
 function sequenceRunStatusLabel(status) {
-  return status === "completed" ? "Completed" : status === "failed" ? "Failed" : "Unknown";
+  return status === "completed" ? "" : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
 }
 
 function renderSequenceRuns() {
@@ -25956,8 +26447,8 @@ function renderSequenceRuns() {
   const own = state.sequencePastRuns.filter((past) => past.sequence_id === openId);
   const known = new Set(state.sequenceDefinitions.map((def) => def.id));
   const named = state.sequencePastRuns.filter((past) => past.sequence_id !== openId && !(openId && known.has(past.sequence_id)));
-  document.getElementById("sequenceRunMeta").textContent = run
-    ? `${run.sequence_id === openId ? "" : `${sequenceDisplayName(run.sequence_name)} · `}${sequenceRunStatusLabel(run.status)}` : "";
+  document.getElementById("sequenceRunMeta").innerHTML = run
+    ? [run.sequence_id === openId ? "" : escapeHtml(sequenceDisplayName(run.sequence_name)), sequenceRunStatusLabel(run.status)].filter(Boolean).join(" · ") : "";
   document.getElementById("sequenceRunResultsBody").innerHTML = run
     ? run.step_results.map((sr, i) => {
         const label = escapeHtml(sr?.label || `Step ${i + 1}`);
@@ -25976,7 +26467,7 @@ function renderSequenceRuns() {
         <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
       }).join("")
-    : own.length ? "" : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
+    : own.length ? "" : `<tr class="empty-row"><td colspan="4">No results yet</td></tr>`;
 
   document.getElementById("sequencePastRunsBody").innerHTML = [...own, ...named].map((r, index) =>
     `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
@@ -26159,6 +26650,7 @@ async function saveProxySettings() {
     },
     passthrough_hosts: passthroughHosts,
     upstream_bypass_hosts: bypassHosts,
+    connect_elsewhere: JSON.parse(els.connectElsewhere.value || "[]"),
     oast_enabled: document.getElementById("proxySettingOastEnabled")?.checked ?? false,
     oast_provider: oastProvider,
     oast_server_url: oastServerUrl,
@@ -26178,6 +26670,7 @@ async function saveProxySettings() {
   } else if (oastProvider !== "boast" && oastTokenValue && oastTokenValue !== OAST_TOKEN_REDACTION) {
     runtimeUpdate.oast_token = oastTokenValue;
   }
+  await putChangesOnTopOfStored(runtimeUpdate, sessionId);
 
   let startupResult = currentStartup;
   if (startupChanged) {
@@ -26661,7 +27154,7 @@ function interceptForwardPayload(queue, record, { text, bytes, edited }) {
     validateRawHttpBodyFraming(request.headers, editableRequestBodyLength(request.body, request.body_encoding));
     if (request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
   }
-  return { request, edited };
+  return { request, edited, unspaced: unspacedHeaders(text) };
 }
 
 async function forwardSelectedIntercept() {
@@ -26783,7 +27276,7 @@ function renderResponseIntercepts() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="5">No held responses.</td>
+          <td colspan="5">No held responses</td>
         </tr>
       `)) {
     Array.from(els.responseInterceptTableBody.querySelectorAll(".history-row")).forEach((row) => {
@@ -26984,9 +27477,9 @@ function cancelReplaySend() {
   if (tab && tab.type !== "websocket") {
     renderReplayEmptyResponse(tab);
   } else {
-    els.replayResponseMeta.textContent = "Cancelled.";
+    els.replayResponseMeta.textContent = "";
     els.replayFollowRedirectButton?.classList.add("hidden");
-    renderReplayResponseView("");
+    renderReplayResponseView("Cancelled.");
   }
 }
 
@@ -27067,7 +27560,7 @@ async function sendReplay() {
 
   let request, requestText, target;
   try {
-    const fallback = tab.baseRequest || createDefaultEditableRequest();
+    const fallback = replayDraftBase(tab);
     const replayReqText = tab.requestText || "";
     request = parseEditableRawRequest(replayReqText, fallback);
     if (request.preview_truncated) {
@@ -27095,7 +27588,7 @@ async function sendReplay() {
     tab.responseRecord = null;
     tab.notice = e.message || "Could not parse the request.";
     els.replayFollowRedirectButton?.classList.add("hidden");
-    els.replayResponseMeta.textContent = "Error";
+    els.replayResponseMeta.textContent = "";
     renderReplayResponseView(tab.notice);
     updateReplaySearchPane("response", tab.notice);
     scheduleWorkspaceStateSave();
@@ -27115,25 +27608,20 @@ async function sendReplay() {
   // Keep ownership until the body is decoded and applied, not just until
   // fetch resolves headers. Cancel/close may retire it at any await.
   try {
-    let expectedWorkspaceRevision;
     try {
-      expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+      saveWorkspaceBesideReplay();
     } catch (error) {
-      if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
-      if (error instanceof WorkspaceStateConflictError && !error.commitUncertain) {
-        restoreReplayTabConflictState(tab, conflictSnapshot);
-      }
+      if (!error.commitUncertain) restoreReplayTabConflictState(tab, conflictSnapshot);
       handleWorkspaceActionError(error);
       return;
     }
-    if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
 
     // Enter sending state after validation so only a valid send clears the response pane.
     tab.responseRecord = null;
     tab.notice = "";
     if (state.activeReplayTabId === sendingTabId) {
       els.replayFollowRedirectButton?.classList.add("hidden");
-      els.replayResponseMeta.textContent = "";
+      renderEarlierReplaySend(tab);
       renderReplayResponseView("");
     }
 
@@ -27149,11 +27637,11 @@ async function sendReplay() {
         body: JSON.stringify({
           session_id: sendingSessionId,
           expected_active_session_id: expectedActiveSessionIdForWrite(sendingSessionId),
-          expected_workspace_revision: expectedWorkspaceRevision,
           request,
           target: targetPayload,
           source_transaction_id: tab.sourceTransactionId,
           http_version: httpVersion,
+          unspaced: unspacedHeaders(requestText),
         }),
         signal: replayController.signal,
       });
@@ -27388,7 +27876,7 @@ async function followRedirect() {
   if (!locationHeader) return;
 
   // Build new request from current request
-  const fallback = tab.baseRequest || createDefaultEditableRequest();
+  const fallback = replayDraftBase(tab);
   const replayReqText = tab.requestText || "";
   let currentRequest;
   let httpVersion;
@@ -27396,9 +27884,7 @@ async function followRedirect() {
     currentRequest = parseEditableRawRequest(replayReqText, fallback);
     httpVersion = replayEffectiveHttpVersion(currentRequest, replayReqText, tab.httpVersionMode);
   } catch (e) {
-    const message = e?.message || "Could not parse the request.";
-    els.replayResponseMeta.textContent = "Error";
-    showToast(message, "error");
+    showToast(e?.message || "Could not parse the request.", "error");
     return;
   }
 
@@ -27589,19 +28075,13 @@ async function followRedirect() {
   // Keep ownership until the body is decoded and applied, not just until
   // fetch resolves headers. Cancel/close may retire it at any await.
   try {
-    let expectedWorkspaceRevision;
     try {
-      expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+      saveWorkspaceBesideReplay();
     } catch (error) {
-      if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
-      if (error instanceof WorkspaceStateConflictError && !error.commitUncertain) {
-        restoreReplayTabConflictState(tab, conflictSnapshot);
-      }
+      if (!error.commitUncertain) restoreReplayTabConflictState(tab, conflictSnapshot);
       handleWorkspaceActionError(error);
       return;
     }
-
-    if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
 
     // Send the follow request
     const target = { scheme: newScheme, host: newHost, port: newPort };
@@ -27614,7 +28094,6 @@ async function followRedirect() {
         body: JSON.stringify({
           session_id: followingSessionId,
           expected_active_session_id: expectedActiveSessionIdForWrite(followingSessionId),
-          expected_workspace_revision: expectedWorkspaceRevision,
           request: newRequest,
           target: replayTargetOverridePayload(tab, newRequest, target),
           source_transaction_id: null,
@@ -27725,30 +28204,46 @@ function openReconEndpointInReplay(endpoint, sourceIsCurrent = () => false) {
 }
 
 // A request that nobody made, with the headers of one to the same origin but
-// for those that are about its body and its answer.
-function openLikeRequestInReplay(record, { method, path, fields }, isCurrent) {
-  const like = editableRequestFromRecord(record);
+// for those that are about its body and its answer. `described` is what an API
+// description has for it, whose origin no request may have gone to, or the text
+// of an operation of GraphQL.
+function openLikeRequestInReplay(record, { method, path, fields, origin, request: described }, isCurrent) {
+  const { protocol, host } = record ? {} : new URL(origin);
+  const like = record ? editableRequestFromRecord(record)
+    : { scheme: protocol.slice(0, -1), host, headers: [{ name: "Host", value: host }] };
   if (fields) {
     const request = requestWithFields(like, fields);
     return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: record.id }, isCurrent, "opening a request");
   }
+  let headers = normalizedHeaders(described?.headers || []);
+  const isCookie = (header) => headerNameEquals(header, "cookie");
+  if (headers.some(isCookie)) {
+    // The example of a cookie goes beside those that sign the session in.
+    const cookiesOf = (list) => list.filter(isCookie).flatMap(({ value }) => value.split(/;\s*/)).filter(Boolean);
+    const nameOf = (cookie) => cookie.split("=")[0];
+    const own = cookiesOf(like.headers), names = new Set(own.map(nameOf));
+    const more = cookiesOf(headers).filter((cookie) => !names.has(nameOf(cookie)));
+    headers = headers.filter((header) => !isCookie(header)).concat({ name: "Cookie", value: [...own, ...more].join("; ") });
+  }
+  const its = new Set(headers.map(({ name }) => name.toLowerCase()));
   const request = {
-    ...like, method, path, body: "", body_encoding: "utf8", preview_truncated: false,
-    headers: like.headers.filter(({ name }) => !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)),
+    ...like, method, path: described?.path || path, body: described?.body || "", body_encoding: "utf8", preview_truncated: false,
+    headers: like.headers.filter(({ name }) => !its.has(name.toLowerCase()) && !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)).concat(headers),
   };
   return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: null }, isCurrent, "opening a request");
 }
 
 // The request with these names and values in its body, which is not written
-// anew: a number too long for JavaScript would come out as another one. The
-// third of a field says that it goes beside the `user` of `{"user": {…}}`.
+// anew: a number too long for JavaScript would come out as another one. So is
+// each value the JSON text of it. The third of a field says that it goes beside
+// the `user` of `{"user": {…}}`.
 function requestWithFields(request, fields) {
   const body = request.body || "";
   const type = headerValue(request.headers, "content-type") || (body ? "" : "application/json");
   const text = request.body_encoding !== "base64" && !request.preview_truncated;
   let changed = null;
   if (text && /^application\/x-www-form-urlencoded/i.test(type)) {
-    const more = new URLSearchParams(fields.map(([name, value]) => [name, typeof value === "string" ? value : JSON.stringify(value)]));
+    const more = new URLSearchParams(fields.map(([name, value]) => [name, value.startsWith('"') ? JSON.parse(value) : value]));
     changed = body + (body ? "&" : "") + more;
   } else if (text && /json/i.test(type)) {
     let sent = {};
@@ -27761,7 +28256,7 @@ function requestWithFields(request, fields) {
         [inner[0], /\}\s*\}\s*$/, fields.filter(([, , beside]) => wrapped && !beside)],
         [sent, /\}\s*$/, fields.filter(([, , beside]) => !wrapped || beside)],
       ]) {
-        const more = some.map(([name, value]) => `${JSON.stringify(name)}:${JSON.stringify(value)}`).join(",");
+        const more = some.map(([name, value]) => `${JSON.stringify(name)}:${value}`).join(",");
         if (more) changed = changed.replace(end, (rest) => `${Object.keys(object).length ? "," : ""}${more}${rest}`);
       }
     }
@@ -27828,7 +28323,7 @@ function duplicateActiveReplayTab() {
   }
 
   if (!preserveActiveHttpReplayDraftBeforeNavigation(tab, "duplicating this tab")) return;
-  const fallback = tab.baseRequest || createDefaultEditableRequest();
+  const fallback = replayDraftBase(tab);
   const requestText = tab.requestText ?? buildEditableRawRequest(fallback);
   let request = cloneEditableRequest(fallback);
   try {
@@ -27916,7 +28411,7 @@ function replayRequestEditCandidate(tab, newText) {
       && Boolean(document.getElementById("proxySettingAutoContentLength")?.checked);
     request = parseEditableRawRequest(
       newText,
-      tab.baseRequest || createDefaultEditableRequest(),
+      replayDraftBase(tab),
       false,
       { autoContentLength },
     );
@@ -28162,7 +28657,50 @@ function showReplaySendMenu(event) {
   if (!tab || tab.type === "websocket") return;
   // The document closes a menu on a click that reaches it.
   event.stopPropagation();
-  showChoiceMenu(els.replaySendMenuButton, [{ rows: [{ label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) }] }]);
+  const [method] = (tab.requestText || "").trimStart().split(/\s/, 1);
+  showChoiceMenu(els.replaySendMenuButton, [{ rows: [
+    { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
+    ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
+  ] }]);
+}
+
+// The request of a tab as the server takes it for a send.
+function replayTabSend(tab) {
+  const request = parseEditableRawRequest(tab.requestText || "", replayDraftBase(tab));
+  if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
+  return {
+    request,
+    target: replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request)),
+    source_transaction_id: tab.sourceTransactionId,
+    http_version: replayEffectiveHttpVersion(request, tab.requestText || "", tab.httpVersionMode),
+  };
+}
+
+function replaySendLine({ request, target }) {
+  const host = target ? joinAuthority(target.host, target.port) : request.host;
+  return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}`;
+}
+
+// What a dialog of Replay, or one like it, asks of the window.
+function replayDialogHost() {
+  return {
+    document,
+    request: (path, options) => fetch(path, options),
+    sessionId: currentSessionId,
+    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
+    openRow: jumpToTransaction,
+    askForFinding,
+  };
+}
+
+function checkReplayTabChange(tab) {
+  if (tab === getActiveReplayTab() && !replayTargetFieldsAreValid()) return;
+  try {
+    const send = replayTabSend(tab);
+    SniperCheckChange.open(replayDialogHost(), { send, summary: replaySendLine(send) });
+  } catch (error) {
+    showToast(error.message || "Could not parse the request.", "error");
+  }
 }
 
 // Each of `tabs` once, or a single one many times.
@@ -28171,29 +28709,12 @@ function sendReplayTabsAtOnce(tabs, summary) {
   let requests;
   try {
     if (tabs.length > SniperAtOnce.MOST) throw new Error(`No more than ${SniperAtOnce.MOST} requests go out at once.`);
-    requests = tabs.map((tab) => {
-      const request = parseEditableRawRequest(tab.requestText || "", tab.baseRequest || createDefaultEditableRequest());
-      if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
-      return {
-        request,
-        target: replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request)),
-        source_transaction_id: tab.sourceTransactionId,
-        http_version: replayEffectiveHttpVersion(request, tab.requestText || "", tab.httpVersionMode),
-      };
-    });
+    requests = tabs.map((tab) => ({ ...replayTabSend(tab), unspaced: unspacedHeaders(tab.requestText) }));
   } catch (error) {
     showToast(error.message || "Could not parse the request.", "error");
     return;
   }
-  const [{ request, target }] = requests;
-  const host = target ? joinAuthority(target.host, target.port) : request.host;
-  SniperAtOnce.open({
-    document,
-    request: (path, options) => fetch(path, options),
-    sessionId: currentSessionId,
-    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
-    openRow: jumpToTransaction,
-  }, { requests, summary: summary || `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}` });
+  SniperAtOnce.open(replayDialogHost(), { requests, summary: summary || replaySendLine(requests[0]) });
 }
 
 // Each item is its label and what a click on it does. The click then reaches
@@ -28858,6 +29379,23 @@ function toggleReplayTabPin(id) {
 }
 
 
+// A row of tabs shows no scroll bar, as the tabs above it: its room was an empty
+// band. The edge fades while more tabs lie past it.
+function wireReplayTabRows(strip) {
+  const fade = () => strip.querySelectorAll(".replay-tab-list").forEach((row) =>
+    row.classList.toggle("has-more", row.scrollWidth - row.clientWidth - row.scrollLeft > 1));
+  strip.addEventListener("scroll", fade, { passive: true, capture: true });
+  new MutationObserver(fade).observe(strip, { childList: true, subtree: true });
+  new ResizeObserver(fade).observe(strip.parentElement);
+  // The wheel of a mouse turns one way only.
+  strip.addEventListener("wheel", (event) => {
+    const row = event.target.closest(".replay-tab-list");
+    if (!row || row.scrollWidth <= row.clientWidth || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    event.preventDefault();
+    row.scrollLeft += event.deltaY * (event.deltaMode ? 16 : 1);
+  }, { passive: false });
+}
+
 function scrollActiveReplayTabIntoView() {
   revealReplayTab(els.replayTabStrip.querySelector(".replay-tab.active"));
 }
@@ -29176,10 +29714,15 @@ function replayTabLabel(tab) {
 }
 
 // The button cuts a name at its end, and the end of a path is what tells two
-// tabs apart: a long one is cut in the middle instead.
+// tabs apart: the end of the host goes instead, and the start of the path only
+// when that is not enough.
 function replayTabStripLabel(tab) {
   const label = replayTabLabel(tab);
-  return tab.customLabel || label.length <= 28 ? label : `${label.slice(0, 14)}…${label.slice(-13)}`;
+  const over = label.length - 28;
+  if (tab.customLabel || over <= 0) return label;
+  const place = label.indexOf(" ", label.indexOf(" ") + 1) + 1;
+  const cut = Math.max(place, label.indexOf("/") - over - 1);
+  return `${label.slice(0, cut)}…${label.slice(cut + over + 1)}`;
 }
 
 function replayTabTooltipLabel(tab) {
@@ -29213,8 +29756,16 @@ function replayTabAutoLabel(tab) {
   return `${tab.sequence}. ${method} ${place}`;
 }
 
+// What the text of a tab does not say. A server that was given beside it is where
+// the request goes, so the text needs no Host for that, and may hold any.
+function replayDraftBase(tab) {
+  const base = tab.baseRequest || createDefaultEditableRequest();
+  if (!tab.targetHost || namesARequestHost(base.host || "")) return base;
+  return { ...base, host: joinAuthority(tab.targetHost, tab.targetPort) };
+}
+
 function deriveRepeaterRequest(tab) {
-  const fallback = tab.baseRequest || createDefaultEditableRequest();
+  const fallback = replayDraftBase(tab);
   try {
     return parseEditableRawRequest(tab.requestText, fallback);
   } catch (_error) {
@@ -29659,6 +30210,7 @@ function cloneRepeaterHistoryEntry(entry) {
     httpVersionMode: replayHttpVersionState(entry.request, entry.requestText, entry.httpVersionMode),
     responseRecord: cloneTransactionRecord(entry.responseRecord),
     notice: entry.notice || "",
+    unsent: !!entry.unsent,
     targetScheme: normalizedTarget.scheme,
     targetHost: normalizedTarget.host,
     targetPort: normalizedTarget.port,
@@ -29781,27 +30333,70 @@ function recordRepeaterHistory(tab, snapshot) {
 
   const baseEntries = Array.isArray(tab.historyEntries) ? tab.historyEntries : [];
   const currentIndex = normalizeRepeaterHistoryIndex(tab.historyIndex, baseEntries.length);
-  const trimmedEntries = currentIndex == null ? baseEntries : baseEntries.slice(0, currentIndex + 1);
-  trimmedEntries.push(entry);
-  if (trimmedEntries.length > REPEATER_HISTORY_LIMIT) {
-    trimmedEntries.splice(0, trimmedEntries.length - REPEATER_HISTORY_LIMIT);
-  }
-
-  tab.historyEntries = trimmedEntries;
-  tab.historyIndex = trimmedEntries.length - 1;
+  // The newer entries stay behind an older one that is sent again. An edit that
+  // was kept there is what goes out now.
+  const entries = baseEntries.filter((kept, index) => index !== currentIndex || !isUnsentReplayEntry(kept));
+  entries.push(entry);
+  tab.historyEntries = entries.slice(-REPEATER_HISTORY_LIMIT);
+  tab.historyIndex = tab.historyEntries.length - 1;
 }
 
-function restoreRepeaterHistoryEntry(tab, entry) {
+// Only what this window kept counts. One without an answer may have been sent:
+// 0.5.0 saved it so when the answer was too large.
+function isUnsentReplayEntry(entry) {
+  return !!entry.unsent;
+}
+
+function replayEntryTarget(entry) {
   const fallbackTarget = authorityToTargetState(entry.request.host, entry.request.scheme);
-  const normalizedTarget = normalizeRepeaterTargetInput(
+  return normalizeRepeaterTargetInput(
     entry.targetHost || fallbackTarget.host,
     entry.targetPort || fallbackTarget.port,
     entry.targetScheme || entry.request.scheme || "https",
   );
+}
+
+// The tab has the request and the target of this entry.
+function replayTabIsAt(tab, entry) {
+  return replayRequestTextsEquivalent(tab.requestText, entry.requestText || buildEditableRawRequest(entry.request))
+    && targetStatesEquivalent(getRepeaterTargetConfig(tab), replayEntryTarget(entry));
+}
+
+// An edit that was not sent becomes the newest entry before < or > leaves it, or
+// it would be gone from the screen without a word. > leads back to it.
+function keepUnsentReplayEdit(tab) {
+  const entry = tab.historyEntries[tab.historyIndex];
+  const target = getRepeaterTargetConfig(tab);
+  if (replayTabIsAt(tab, entry)) return;
+  const edit = {
+    request: cloneEditableRequest(tab.baseRequest || createDefaultEditableRequest()),
+    requestText: tab.requestText || "",
+    httpVersionMode: tab.httpVersionMode,
+    responseRecord: null,
+    notice: "",
+    unsent: true,
+    targetScheme: target.scheme,
+    targetHost: target.host,
+    targetPort: target.port,
+  };
+  if (isUnsentReplayEntry(entry)) {
+    tab.historyEntries[tab.historyIndex] = edit;
+    return;
+  }
+  tab.historyEntries.push(edit);
+  if (tab.historyEntries.length > REPEATER_HISTORY_LIMIT) {
+    tab.historyEntries.shift();
+    tab.historyIndex -= 1;
+  }
+}
+
+function restoreRepeaterHistoryEntry(tab, entry) {
+  const normalizedTarget = replayEntryTarget(entry);
   tab.baseRequest = cloneEditableRequest(entry.request);
   tab.requestText = entry.requestText || buildEditableRawRequest(entry.request);
   tab.httpVersionMode = replayHttpVersionState(entry.request, tab.requestText, entry.httpVersionMode);
   tab.responseRecord = entry.responseRecord || null;
+  tab.earlierResponse = undefined;
   tab.notice = entry.notice || "";
   tab.targetScheme = normalizedTarget.scheme;
   tab.targetHost = normalizedTarget.host;
@@ -30141,6 +30736,7 @@ function navigateReplayHistory(direction) {
     return;
   }
 
+  keepUnsentReplayEdit(tab);
   const nextIndex = clamp(tab.historyIndex + direction, 0, tab.historyEntries.length - 1);
   const entry = tab.historyEntries[nextIndex];
   if (!entry) {
@@ -30293,7 +30889,10 @@ function wireTopStripFit(strip) {
 // the text size changes the height of the header row.
 function wireHistoryColumnFit() {
   const resizes = new ResizeObserver(() => applyHistoryColumnWidths());
-  resizes.observe(els.historyTable.parentElement);
+  // As wide as the list, with no height: the fit takes the sideways scroll bar
+  // away, and a height that changes in the callback makes the browser report a
+  // loop.
+  resizes.observe(document.getElementById("historyColumnResizeHelp"));
   resizes.observe(els.historyTable.tHead);
 }
 
@@ -30341,26 +30940,12 @@ function bindVulndataControls() {
     document.getElementById("vulndataImportFile")?.click();
   });
   document.getElementById("vulndataImportFile")?.addEventListener("change", (event) => importVulndataFiles(event.target));
-  document.getElementById("vulndataLicenses")?.addEventListener("click", showVulndataLicenses);
   onClickWithProgress(document.getElementById("vulndataRescan"), async () => {
     const at = Date.now();
     if (!await rescanFindings()) return;
     vulndataScannedAt = at;
     renderVulndataStatus(vulndataStatus);
   });
-}
-
-function showVulndataLicenses() {
-  const backdrop = document.createElement("div");
-  backdrop.className = "modal-backdrop";
-  backdrop.innerHTML = `
-    <div class="modal-card vulndata-licenses" role="dialog" aria-modal="true" aria-label="Licenses">
-      <header class="modal-header"><h2>Licenses</h2><button class="modal-close" type="button" aria-label="Close">&times;</button></header>
-      <dl class="modal-list modal-body">${(vulndataStatus?.sources || []).map((source) => `<dt>${escapeHtml(source.name)}</dt><dd>${escapeHtml(source.license)}</dd>`).join("")}</dl>
-    </div>`;
-  const close = openOneUseDialog(backdrop);
-  backdrop.querySelector(".modal-close").addEventListener("click", close);
-  backdrop.querySelector(".modal-close").focus();
 }
 
 function loadVulndataStatus() {
@@ -30418,7 +31003,7 @@ function renderVulndataStatus(status) {
         : source.origin === "import" ? `Imported ${certificateDay(source.fetched_at)} · not verified`
           : formatTimestamp(source.fetched_at).replace(/:\d\d$/, "");
       const failed = source.error ? `<span class="vulndata-error">Last update failed: ${escapeHtml(source.error)}</span>` : "";
-      return `<li><strong>${escapeHtml(source.name)}</strong><span class="vulndata-facts">${escapeHtml(facts)}</span>${failed}</li>`;
+      return `<li><strong>${escapeHtml(source.name)}</strong><span class="vulndata-facts">${escapeHtml(facts)}</span><span class="vulndata-facts">${escapeHtml(source.license)}</span>${failed}</li>`;
     }).join("");
   }
   document.getElementById("vulndataRescan")?.classList.toggle("hidden",
@@ -30717,6 +31302,7 @@ function openFilterModal(target) {
   els.filterOnlyNew?.closest?.("label")?.classList.toggle("hidden", forMap);
   // The map never has them.
   els.filterHideBrowserRequests?.closest?.("label")?.classList.toggle("hidden", forMap);
+  els.filterColorRed?.closest?.("section")?.classList.toggle("hidden", forMap);
   filterSettingsReturnFocus = document.activeElement;
   filterSettingsEditedControls.clear();
   hydrateFilterForm();
@@ -31004,12 +31590,15 @@ function saveHistoryColumnWidths() {
 
 // The defaults together are wider than most windows, and the last columns were
 // out of sight. A column at its default, which nobody has set, gives way until
-// the table fits: the short ones first, then Host and URL. What is over goes to
-// the URL.
+// the table fits: the short ones first, then Host and URL, and then those that
+// are read least go. What is over goes to the URL.
 function fittedHistoryColumnWidths() {
   const shown = Object.fromEntries(Object.entries(state.historyColumnWidths).filter(([key]) => !state.historyHiddenColumns.includes(key)));
   const room = els.historyTable.parentElement?.clientWidth;
-  if (!room) return shown;
+  if (!room) {
+    state._historyColumnsGone.forEach((key) => delete shown[key]);
+    return shown;
+  }
   const { sizePx } = state.displaySettings;
   const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
   const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
@@ -31029,7 +31618,18 @@ function fittedHistoryColumnWidths() {
     if (over <= 0 || !most) continue;
     keys.forEach((key) => { shown[key] -= Math.ceil(give(key) * Math.min(1, over / most)); });
   }
-  const last = isSet("path") || !shown.path ? shownHistoryColumns().at(-1) : "path";
+  // Host and URL give 40 more each before another column goes. None goes where
+  // the table scrolls without them too.
+  const giving = wide.filter((key) => shown[key] && !isSet(key));
+  const going = HISTORY_COLUMNS_THAT_GO.filter((key) => shown[key] && !isSet(key) && key !== state.sortKey);
+  const fits = total() - 40 * giving.length - going.reduce((sum, key) => sum + shown[key], 0) <= room;
+  for (const key of fits ? going : []) {
+    if (total() - 40 * giving.length <= room) break;
+    delete shown[key];
+  }
+  const over = Math.max(0, total() - room);
+  giving.forEach((key) => { shown[key] -= Math.min(40, Math.ceil(over / giving.length)); });
+  const last = giving.includes("path") ? "path" : state.historyColumnOrder.filter((key) => key in shown).at(-1);
   shown[last] += Math.max(0, room - total());
   return shown;
 }
@@ -31040,6 +31640,18 @@ function applyHistoryColumnWidths(held = null) {
   }
 
   const widths = held || fittedHistoryColumnWidths();
+  const gone = HISTORY_COLUMNS_THAT_GO.filter((key) => !state.historyHiddenColumns.includes(key) && !(key in widths));
+  if (gone.join() !== state._historyColumnsGone.join()) {
+    // An open note keeps its rows as they are, so the head waits with them.
+    const noteInput = els.historyTableBody?.querySelector("input.note-inline-input");
+    if (noteInput) {
+      noteInput.dataset.historyRenderPending = "true";
+      return;
+    }
+    state._historyColumnsGone = gone;
+    renderHistoryHeader();
+    renderHistory({ preserveNoteEditor: true });
+  }
   let totalWidth = 0;
   Object.entries(widths).forEach(([key, width]) => {
     els.historyTable.style.setProperty(`--history-col-${key}`, `${width}px`);
@@ -31087,7 +31699,7 @@ function sanitizeHistoryColumnOrder(candidate) {
 }
 
 function shownHistoryColumns() {
-  return state.historyColumnOrder.filter((key) => !state.historyHiddenColumns.includes(key));
+  return state.historyColumnOrder.filter((key) => !state.historyHiddenColumns.includes(key) && !state._historyColumnsGone.includes(key));
 }
 
 // A table with no column at all would have no header to bring one back from.
@@ -31104,6 +31716,12 @@ function redrawHistoryColumns() {
 }
 
 function toggleHistoryColumn(key) {
+  // Asked for where there is no room, it stays: a width that is set gives no way.
+  if (state._historyColumnsGone.includes(key)) {
+    state.historyColumnWidths[key] = HISTORY_COLUMN_RULES[key].min;
+    redrawHistoryColumns();
+    return;
+  }
   const hidden = state.historyHiddenColumns.includes(key)
     ? state.historyHiddenColumns.filter((other) => other !== key)
     : [...state.historyHiddenColumns, key];
@@ -31122,7 +31740,7 @@ function resetHistoryColumns() {
 function showHistoryColumnMenu(anchor) {
   showChoiceMenu(anchor, () => [
     { rows: state.historyColumnOrder.map((key) => ({
-      label: HISTORY_COLUMN_DEFS[key].label, on: !state.historyHiddenColumns.includes(key), keep: true, pick: () => toggleHistoryColumn(key),
+      label: HISTORY_COLUMN_DEFS[key].label, on: shownHistoryColumns().includes(key), keep: true, pick: () => toggleHistoryColumn(key),
     })) },
     { rows: [{ label: "Reset columns", pick: resetHistoryColumns }] },
   ]);
@@ -31185,7 +31803,7 @@ function renderHistoryCell(colKey, item, entry) {
     case "method":
       return `<td><span class="method-pill ${methodTone(item.method)}">${escapeHtml(item.method)}</span></td>`;
     case "path":
-      return `<td class="cell-url">${escapeHtml(item.path || "(CONNECT tunnel)")}</td>`;
+      return `<td class="cell-url">${escapeHtml([item.path || "(CONNECT tunnel)", item.operation].filter(Boolean).join(" · "))}</td>`;
     case "status":
       return `<td><span class="status-pill-row ${statusTone(item.status)}">${escapeHtml(formatStatus(item.status))}</span></td>`;
     case "length":
@@ -31603,6 +32221,8 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.sessionPinned = strings(snapshot?.session_pinned);
   state.sessionSort = typeof snapshot?.session_sort === "string" ? snapshot.session_sort : "manual";
   state.sessionRowDetails = Array.isArray(snapshot?.session_row_details) ? strings(snapshot.session_row_details) : ["domains"];
+  state.agentStepsOpen = snapshot?.agent_steps_open === true;
+  agentController?.openSteps();
   els.replayTabStrip?.classList?.toggle("wrap", state.replayTabsWrap);
   if (els.replayTabsWrapInput) els.replayTabsWrapInput.checked = state.replayTabsWrap;
   state.autoContentLength = snapshot?.auto_content_length !== false;
@@ -31703,6 +32323,7 @@ function snapshotUiSettings() {
     session_pinned: state.sessionPinned,
     session_sort: state.sessionSort,
     session_row_details: state.sessionRowDetails,
+    agent_steps_open: Boolean(state.agentStepsOpen),
     websocket_stack_height: state.websocketStackHeight > 0 ? state.websocketStackHeight : null,
     ws_replay_left_width: state.wsReplayLeftWidth > 0 ? state.wsReplayLeftWidth : null,
     ws_replay_frame_detail_height: state.wsReplayFrameDetailHeight > 0 ? state.wsReplayFrameDetailHeight : null,
@@ -31746,7 +32367,7 @@ function mergeWindowPreferences(saved) {
   if (els.searchInput) state.query = els.searchInput.value.trim();
   const local = snapshotUiSettings();
   const preferences = Object.keys(local).filter((key) => key.startsWith("session_"));
-  preferences.push("active_tool", "active_proxy_tab", "auto_content_length");
+  preferences.push("agent_steps_open", "active_tool", "active_proxy_tab", "auto_content_length");
   // Leave network access to the saved setting.
   const display = ["theme", "size_px", "ui_font", "mono_font", "findings_color"];
   // A partial acknowledgement cannot distinguish an edit from a missing default.
@@ -32179,11 +32800,9 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   if (!pill) return;
   const unconfirmed = state.httpCaptureUnconfirmedSessions?.has(currentSessionId()) || false;
   const capturing = state.runtime?.http_capture_enabled !== false;
-  // Recording is on and nothing arrives: "Capturing" would not be true.
   const idle = capturing && !unconfirmed && sessionFeed(currentSessionId()).kind === "none";
-  pill.classList.toggle("active", capturing && !unconfirmed && !idle);
-  pill.classList.toggle("paused", !capturing && !unconfirmed);
-  pill.textContent = unconfirmed ? "Capture unconfirmed" : idle ? "Not receiving" : capturing ? "Capturing" : "Paused";
+  pill.setAttribute("aria-checked", String(capturing));
+  document.getElementById("httpCaptureState").textContent = unconfirmed ? "Capture unconfirmed" : capturing ? "" : "Paused";
   if (unconfirmed) {
     pill.title = `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`;
     return;
@@ -32196,6 +32815,10 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   const currentActivity = state.sessionActivity?.get?.(currentSessionId());
   if (currentActivity && !unconfirmed) currentActivity.capturePaused = !capturing;
   if (redrawSidebar && typeof renderSessionSidebar === "function") renderSessionSidebar();
+}
+
+function filterColorInput(color) {
+  return els[`filterColor${color[0].toUpperCase()}${color.slice(1)}`];
 }
 
 function hydrateFilterForm({ preserveDraft = false } = {}) {
@@ -32231,6 +32854,7 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterHiddenExtensions, filters.hiddenExtensions);
   update(els.filterHideBrowserRequests, filters.hideBrowserRequests);
   update(els.filterPort, filters.port);
+  for (const color of HTTP_COLOR_TAG_ORDER) update(filterColorInput(color), filters.colorTags.has(color));
   syncColorTagFilterUI();
 }
 
@@ -32286,17 +32910,18 @@ function applyFilterSettings() {
     port: els.filterPort.value.trim(),
   };
   if (state.filterModalTarget === "serviceMap") {
-    // Scope and colour tags stay with the map toggle and History's colour dots.
+    // Scope has a toggle on the map, and colour tags are HTTP's.
     state.serviceMapFilterSettings = { ...next, inScopeOnly: false, colorTags: new Set() };
     closeFilterModal();
     serviceMapFilterApplied();
     return;
   }
-  state.filterSettings = { ...next, colorTags: state.filterSettings.colorTags };
+  state.filterSettings = { ...next, colorTags: new Set(HTTP_COLOR_TAG_ORDER.filter((color) => filterColorInput(color).checked)) };
   if (els.filterOnlyNew.checked !== Boolean(historySince())) {
     setHistorySince(els.filterOnlyNew.checked ? new Date().toISOString() : "");
   }
   closeFilterModal();
+  syncColorTagFilterUI();
   syncHttpInScopePill();
   syncHttpCapturePill();
   scheduleUiSettingsSave();
@@ -32734,6 +33359,7 @@ function openFuzzerFromPacket(source, captured) {
   state.fuzzerSourceTransactionId = null;
   state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
   state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
+  state._fuzzerOpenedServer = { scheme: request.scheme, host: request.host, target: state.fuzzerTarget };
   state.fuzzerNotice = "";
   state.fuzzerRequestText = packetRequestText(request);
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -33232,7 +33858,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   }
 
   if (!host) {
-    throw new Error("Request is missing a Host header");
+    throw Object.assign(new Error("Request is missing a Host header"), { needsServer: true });
   }
 
   const legacyBinary = binarySafe && normalizedHeaders(fallback?.headers).some(h =>
@@ -33293,6 +33919,13 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     });
   }
   return request;
+}
+
+// Which headers of a request text have no space after the colon, by their place.
+// A parsed header cannot say it, and they go out as they are typed.
+function unspacedHeaders(text) {
+  const lines = splitRawHttpMessage(text).head.split("\n").filter((line) => line.length > 0).slice(1);
+  return lines.flatMap((line, index) => (line[line.indexOf(":") + 1] === " " ? [] : [index]));
 }
 
 // Whether a request can go to what its Host says. One that names no server is a
@@ -33467,7 +34100,6 @@ function hideFrameDetail() {
   state.selectedFrameIdx = null;
   els.frameDetailResizer.classList.add("hidden");
   els.frameDetailPanel.classList.add("hidden");
-  els.websocketFramesBody.querySelectorAll(".ws-frame-bubble.selected").forEach((r) => r.classList.remove("selected"));
   els.websocketFramesBody.querySelectorAll(".frame-selected").forEach((r) => r.classList.remove("frame-selected"));
 }
 
@@ -35104,9 +35736,16 @@ function updateWsHandshakeSearch() {
   }
 }
 
+// The message in the editor. A last line that is empty has a break of the
+// editor's own behind it, or the caret could not stand there, and so has an
+// editor that was emptied. That break is no part of the message.
+function wsMessageText() {
+  return els.wsMessageHighlight.innerText.replace(/\n$/, "");
+}
+
 function setWsMessageHighlightText(text) {
   if (!els.wsMessageHighlight) return;
-  els.wsMessageHighlight.textContent = text;
+  els.wsMessageHighlight.textContent = text.endsWith("\n") ? `${text}\n` : text;
   applyWsMessageJsonHighlight();
 }
 
@@ -35160,7 +35799,7 @@ function scheduleWsMessageJsonHighlight(text) {
   if (wsMessageHighlightTimer) return;
   wsMessageHighlightTimer = window.setTimeout(() => {
     wsMessageHighlightTimer = null;
-    if (els.wsMessageHighlight && els.wsMessageHighlight.innerText === wsMessageHighlightPendingText) {
+    if (els.wsMessageHighlight && wsMessageText() === wsMessageHighlightPendingText) {
       applyWsMessageJsonHighlight();
     }
   }, 120);
@@ -35168,7 +35807,7 @@ function scheduleWsMessageJsonHighlight(text) {
 
 function renderHeaderList(headers) {
   if (!headers.length) {
-    return "<p class=\"empty-copy\">No headers.</p>";
+    return "<p class=\"empty-copy\">No headers</p>";
   }
 
   return headers
@@ -35191,7 +35830,7 @@ function renderSummaryRows(rows) {
       const isHtml = !Array.isArray(row) && row.html === true;
       return `
         <dt>${escapeHtml(String(label))}</dt>
-        <dd>${isHtml ? value : escapeHtml(String(value))}</dd>
+        <dd>${isHtml ? value : escapeHtml(String(value)).replaceAll("/", "/<wbr>")}</dd>
       `;
     })
     .join("");
@@ -35999,6 +36638,7 @@ async function wsConnect() {
   tab.wsStatus = "connecting";
   tab.wsConnectedAt = Date.now();
   tab.wsError = null;
+  tab.wsNotes = "";
   tab.wsSetupPending = Array.isArray(tab.wsSetupQueue)
     && tab.wsSetupQueue.some((item) => item.autoSend && !item.sent);
   tab.wsSetupRunning = false;
@@ -36177,13 +36817,14 @@ function parseWsHandshakeHeaders(tab) {
         continue;
       }
       const colonIdx = line.indexOf(":");
-      const name = colonIdx > 0 ? line.slice(0, colonIdx).trim() : "";
-      if (!name) {
+      // It goes out as it is written, spaces too.
+      const name = line.slice(0, Math.max(colonIdx, 0));
+      if (!name.trim()) {
         throw new Error(`Invalid WebSocket handshake header: ${line.trim()}`);
       }
       headers.push({
         name,
-        value: line.slice(colonIdx + 1).trim(),
+        value: line.slice(colonIdx + 1).replace(/^ /, ""),
       });
     }
   }
@@ -36234,7 +36875,13 @@ function refreshWsHandshakeHeadersForTarget(tab) {
   tab.wsHandshakeText = "";
 }
 
-async function wsSend() {
+function wsSend() {
+  const sending = sendWsMessage();
+  state._wsSending = Promise.allSettled([state._wsSending, sending]);
+  return sending;
+}
+
+async function sendWsMessage() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket" || tab.wsStatus !== "connected") return;
 
@@ -36287,6 +36934,9 @@ async function wsDisconnect() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket") return;
 
+  // A message sent a moment ago may still wait for the save before it, and goes
+  // out before the close.
+  await state._wsSending;
   await cleanupWsReplayTab(tab, {
     markDisconnected: true,
     removeBackend: tab.wsStatus === "connecting",
@@ -36498,9 +37148,9 @@ function startWsPoll(tab) {
           const text = await resp.text().catch(() => "");
           if (!tab.wsPollTimer || tab.wsPollGeneration !== generation || !isWsReplayTabAlive(tab, lifecycleToken)) return;
           tab.wsStatus = resp.status === 404 ? "disconnected" : "error";
-          tab.wsError = text || (resp.status === 404
+          tab.wsError = resp.status === 404
             ? "WebSocket replay connection is no longer available."
-            : "WebSocket replay session changed.");
+            : text || "WebSocket replay session changed.";
           stopWsPoll(tab);
           scheduleWorkspaceStateSave();
           if (state.activeReplayTabId === tab.id) {
@@ -36547,6 +37197,13 @@ function startWsPoll(tab) {
 }
 
 function applyWsReplayFramePollResponse(tab, data, sinceIndex) {
+  const notes = (data?.notes || []).join("\n");
+  if (notes !== (tab.wsNotes || "")) {
+    tab.wsNotes = notes;
+    if (state.activeReplayTabId === tab.id) {
+      renderWsStatus();
+    }
+  }
   const incomingFrames = normalizeWebsocketFrames(data?.frames);
   const firstRetainedIndex = Number(data?.first_retained_index);
   const serverGap = typeof data?.gap === "boolean"
@@ -36830,6 +37487,10 @@ function renderWsStatus() {
   if (els.wsHandshakeHeaders) {
     els.wsHandshakeHeaders.disabled = targetLocked;
   }
+  if (els.wsHandshakeNotes) {
+    els.wsHandshakeNotes.textContent = tab.wsNotes || "";
+    els.wsHandshakeNotes.hidden = !tab.wsNotes;
+  }
 }
 
 function wsReplayFrameWindowMaxStart(frames) {
@@ -36944,7 +37605,6 @@ function renderWsFrameList() {
 
   const frames = getWsReplayFrames(tab);
   tab.wsFrames = frames;
-  els.wsFrameCount.textContent = frames.length ? `${frames.length} frame${frames.length === 1 ? "" : "s"}` : "";
   const previousFrameListScrollTop = els.wsFrameList.scrollTop;
   const wasNearBottom = els.wsFrameList.scrollHeight - els.wsFrameList.scrollTop - els.wsFrameList.clientHeight < 24;
   const hasSelectedFrame = tab.wsSelectedFrameIndex != null && tab.wsSelectedFrameIndex >= 0;
@@ -36966,24 +37626,26 @@ function renderWsFrameList() {
   const tailWindowUnpinned = !hasSelectedFrame && !hasPreferredFrameWindow;
   tab.wsFrameWindowStart = tailWindowUnpinned && windowAtTail ? null : frameWindow.start;
 
-  els.wsFrameList.innerHTML = renderedFrames.map((frame) => {
+  // The rows of Capture ▸ WebSocket. A kind is named where it is not plain text.
+  els.wsFrameList.innerHTML = `<table class="mini-table frame-table">
+    <thead><tr><th>#</th><th></th><th>Size</th><th>Time</th><th>Preview</th></tr></thead>
+    <tbody>${renderedFrames.map((frame) => {
     const isClient = frame.direction === "client_to_server";
-    const dirClass = isClient ? "client" : "server";
-    const dirLabel = isClient ? "you" : "server";
-    const selected = tab.wsSelectedFrameIndex === frame.index ? "selected" : "";
-    const rawBody = frame.body_encoding === "base64"
-      ? `[binary ${formatWsFrameSize(frame.body_size)}]`
-      : (frame.body || "").substring(0, 120);
+    const way = isClient ? "To the server" : "From the server";
+    const kind = frame.kind && frame.kind !== "text" ? `[${frame.kind}] ` : "";
+    const body = frame.body_encoding === "base64" ? "" : (frame.body || "").slice(0, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS);
     const time = frame.captured_at
       ? new Date(frame.captured_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
       : "";
-    const size = formatWsFrameSize(frame.body_size);
 
-    return `<div class="ws-frame-bubble ${dirClass} ${selected}" data-frame-index="${frame.index}">
-      <div class="ws-frame-bubble-meta"><span>${dirLabel}</span><span>${size} · ${time}</span></div>
-      <div class="ws-frame-bubble-body">${escapeHtml(rawBody)}</div>
-    </div>`;
-  }).join("");
+    return `<tr class="history-row${tab.wsSelectedFrameIndex === frame.index ? " frame-selected" : ""}" data-frame-index="${frame.index}">
+      <td class="cell-narrow">${frame.index + 1}</td>
+      <td class="cell-narrow ${isClient ? "dir-client" : "dir-server"}"><span role="img" aria-label="${way}" title="${way}">${isClient ? "→" : "←"}</span></td>
+      <td class="cell-narrow">${formatWsFrameSize(frame.body_size)}</td>
+      <td class="cell-narrow">${time}</td>
+      <td class="cell-url">${escapeHtml(`${kind}${body}` || "(empty)")}</td>
+    </tr>`;
+  }).join("")}</tbody></table>`;
 
   if ((wasNearBottom && windowAtTail) || (tailWindowUnpinned && windowAtTail)) {
     els.wsFrameList.scrollTop = els.wsFrameList.scrollHeight;
@@ -37007,20 +37669,20 @@ function renderWsFrameList() {
 
   els.wsFrameList.onclick = (event) => {
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-    const bubble = target?.closest(".ws-frame-bubble");
-    if (!bubble || !els.wsFrameList.contains(bubble)) return;
-    const idx = parseInt(bubble.dataset.frameIndex, 10);
+    const row = target?.closest(".history-row");
+    if (!row || !els.wsFrameList.contains(row)) return;
+    const idx = parseInt(row.dataset.frameIndex, 10);
     tab.wsSelectedFrameIndex = idx;
     scheduleWorkspaceStateSave();
-    els.wsFrameList.querySelectorAll(".ws-frame-bubble").forEach((node) => node.classList.remove("selected"));
-    bubble.classList.add("selected");
+    els.wsFrameList.querySelectorAll(".frame-selected").forEach((node) => node.classList.remove("frame-selected"));
+    row.classList.add("frame-selected");
     renderWsFrameDetail();
   };
   els.wsFrameList.ondblclick = (event) => {
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-    const bubble = target?.closest(".ws-frame-bubble");
-    if (!bubble || !els.wsFrameList.contains(bubble)) return;
-    const idx = parseInt(bubble.dataset.frameIndex, 10);
+    const row = target?.closest(".history-row");
+    if (!row || !els.wsFrameList.contains(row)) return;
+    const idx = parseInt(row.dataset.frameIndex, 10);
     const frame = frames.find((item) => item.index === idx);
     if (frame && frame.direction === "client_to_server") {
       if (frame.preview_truncated) {
@@ -37269,10 +37931,10 @@ function bindWsReplayEvents() {
   });
   els.wsMessageHighlight.addEventListener("compositionend", () => {
     wsMessageHighlightComposing = false;
-    scheduleWsMessageJsonHighlight(els.wsMessageHighlight.innerText || "");
+    scheduleWsMessageJsonHighlight(wsMessageText());
   });
   els.wsMessageHighlight.addEventListener("input", () => {
-    const plainText = els.wsMessageHighlight.innerText || "";
+    const plainText = wsMessageText();
     els.wsMessageEditor.value = plainText;
 	    const tab = getActiveReplayTab();
     if (tab && tab.type === "websocket") {
@@ -37594,7 +38256,8 @@ let contextMenuAnchor = { x: 0, y: 0 };
 let contextMenuSessionId = null;
 let contextMenuRecordTarget = null;
 
-function openContextMenu(x, y, transactionId) {
+// `answered` is the method and the status of a row that HTTP may not have read.
+function openContextMenu(x, y, transactionId, answered = getHistoryItem(transactionId)) {
   contextMenuTargetId = transactionId;
   contextMenuSessionId = currentSessionId();
   contextMenuRecordTarget = createTransactionRecordMenuTarget(transactionId, contextMenuSessionId);
@@ -37603,6 +38266,7 @@ function openContextMenu(x, y, transactionId) {
 
   const item = getHistoryItem(transactionId);
   const currentColor = item?.color_tag || "";
+  els.tryAroundButton?.classList.toggle("hidden", !SniperAround.fits(answered));
 
   menu.querySelectorAll(".color-dot").forEach((dot) => {
     dot.classList.toggle("active", dot.dataset.color === currentColor);
@@ -37683,10 +38347,10 @@ const SHORTCUT_REFERENCE = [
     ["up / down", "Previous or next request"],
     ["mod+a", "Select the whole message pane"],
   ]],
-  ["WebSocket history", [
+  ["WebSocket", [
     ["mod+r", "Send the selected frame to Replay"],
-    ["up / down", "Previous or next session or frame"],
-    ["esc", "Back from frames to sessions"],
+    ["up / down", "Previous or next connection or frame"],
+    ["esc", "Back from frames to connections"],
   ]],
   ["Intercept", [
     ["mod+enter", "Forward"],
@@ -38016,6 +38680,7 @@ async function beginNoteEdit(cell, transactionId) {
   // Then compare against each queued save, so reverting after autosave still
   // writes the changed value (including clearing the field back to empty).
   let lastSaved = input.value.trim();
+  const opened = lastSaved;
   input.hasPendingNoteEdit = () => !settled && (composing || compositionFinishing
     || truncateUtf8(input.value, MAX_ANNOTATION_NOTE_BYTES).trim() !== lastSaved);
   const noteEdit = { cell, input, sessionId, closed: false, removed: null };
@@ -38048,6 +38713,7 @@ async function beginNoteEdit(cell, transactionId) {
     if (cell.isConnected) {
       cell.innerHTML = previous;
       if (currentSessionId() === sessionId && input.dataset.historyRenderPending === "true") {
+        applyHistoryColumnWidths();
         renderHistory({ preserveNoteEditor: true });
       }
     }
@@ -38070,6 +38736,14 @@ async function beginNoteEdit(cell, transactionId) {
     const value = readValue();
     closeEditor(true);
     save(value);
+    noteEdit.committing = false;
+    releaseHistoryNoteEdit(noteEdit);
+  };
+  // What is typed is saved on the way, so the note as it was is written again.
+  const cancel = () => {
+    if (settled || lastSaved === opened) return closeEditor();
+    closeEditor(true);
+    updateAnnotations(transactionId, { user_note: current || null }, sessionId, noteEdit);
     noteEdit.committing = false;
     releaseHistoryNoteEdit(noteEdit);
   };
@@ -38122,7 +38796,7 @@ async function beginNoteEdit(cell, transactionId) {
       commit();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      closeEditor();
+      cancel();
     }
   });
   input.addEventListener("blur", commit);
@@ -38496,11 +39170,12 @@ document.querySelectorAll("kbd[data-shortcut]").forEach((kbd) => {
 // The desktop app shows no title, so a button that is only a glyph says its name
 // here, in the Map's popup. Once one is out, the next comes with the pointer, as
 // in any Mac app. The title is off the button until then: a browser shows its own.
+// Text that its column cuts is said whole in the same way.
 function bindButtonNames() {
-  let popup = null, timer = null, over = null, name = "", left = 0;
+  let popup = null, timer = null, over = null, named = false, name = "", left = 0;
   const hide = () => {
     clearTimeout(timer);
-    if (over && !over.title) over.title = name;
+    if (named && over && !over.title) over.title = name;
     if (popup) popup.hidden = true;
   };
   const leave = () => {
@@ -38525,15 +39200,19 @@ function bindButtonNames() {
     popup.style.left = `${at.left}px`;
     popup.style.top = `${at.top}px`;
   };
+  const isCut = (text) => text.scrollWidth > text.clientWidth && !text.closest("[title]")
+    && getComputedStyle(text).textOverflow === "ellipsis" && !!text.textContent.trim();
   const come = (event) => {
     const button = event.target.closest?.("button[title], summary[title]");
+    const next = button || (isCut(event.target) ? event.target : null);
     // A pressed one stays quiet until the pointer has left it.
-    if (!button || button === over) return;
+    if (!next || next === over) return;
     if (over) leave();
-    if (!button.title || /[\p{L}\p{N}]/u.test(button.textContent)) return;
-    over = button;
-    name = button.title;
-    button.title = "";
+    if (button && (!button.title || /[\p{L}\p{N}]/u.test(button.textContent))) return;
+    over = next;
+    named = !!button;
+    name = named ? button.title : next.textContent.trim().slice(0, 1000);
+    if (named) button.title = "";
     if (Date.now() - left < 300) show();
     else timer = setTimeout(show, 500);
   };
@@ -38692,6 +39371,10 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       agentController?.ask();
     } else if (action === "check-access") {
       accessController?.ask(targetId);
+    } else if (action === "try-around") {
+      SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
+    } else if (action === "check-inputs") {
+      SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "add-finding") {
       askForFinding(targetId);
     } else if (action === "save-sign-in") {
@@ -38879,6 +39562,7 @@ function showReplayContextMenu(event) {
   const menu = getReplayContextMenu();
   // A finding is about a request that went out.
   menu.querySelector('[data-replay-action="add-finding"]')?.classList.toggle("hidden", !tab.responseRecord?.id);
+  menu.querySelector('[data-replay-action="toggle-body"]').textContent = /\r?\n\r?\n/.test(tab.requestText || "") ? "Remove body" : "Add body";
   const { clientX, clientY } = event;
   const place = () => {
     menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
@@ -39055,7 +39739,8 @@ function parseRequestForExport(rawText, scheme, host, port) {
   }
   const headerLines = bodyIdx === -1 ? rest : rest.slice(0, bodyIdx);
   const body = bodyIdx === -1 ? "" : lines.slice(bodyIdx + (rest[bodyIdx] === "" ? 2 : 1)).join("\n");
-  const bodyProvided = bodyIdx !== -1;
+  // Send gives these no Content-Length for a blank line alone.
+  const bodyProvided = bodyIdx !== -1 && (body !== "" || !/^(GET|HEAD|DELETE|OPTIONS)$/.test(method));
   const headers = headerLines.map((h) => parseHeaderLineForExport(h)).filter(Boolean);
   // A copy loses the blank at an end of a name, and curl reads a file for an @.
   const oddHeader = headerLines.map((line) => /^(?:\s[^:]*|[^:]*\s|@[^:]*)(?=:)/.exec(line)?.[0]).find(Boolean);
@@ -40562,7 +41247,7 @@ function mapTokenClass(legacyCls) {
 }
 
 /** Parse an HTML-highlighted line into [{cls, start, end}] token ranges. */
-function extractTokenRanges(htmlStr, plainText) {
+function extractTokenRanges(htmlStr, plainText, classOf = mapTokenClass) {
   const ranges = [];
   const tagRe = /<span class="([^"]+)">([^<]*)<\/span>/g;
   const entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#039;": "'", "&nbsp;": "\u00a0" };
@@ -40576,7 +41261,7 @@ function extractTokenRanges(htmlStr, plainText) {
     textOffset += decodeText(htmlStr.slice(htmlOffset, m.index)).length;
     const text = decodeText(m[2]);
     const end = textOffset + text.length;
-    const cls = mapTokenClass(m[1]);
+    const cls = classOf(m[1]);
     if (cls && text && plainText.slice(textOffset, end) === text) {
       ranges.push({ cls, from: textOffset, to: end });
     }
@@ -40584,6 +41269,14 @@ function extractTokenRanges(htmlStr, plainText) {
     htmlOffset = tagRe.lastIndex;
   }
   return ranges;
+}
+
+/** The tokens of a line of code in the agent's answers, as HTTP and Replay have them. */
+function codeLineTokens(line, mode) {
+  const html = mode === "request" || mode === "response" ? highlightStartLine(line, mode)
+    : mode === "header" ? highlightHeaderLine(line) : highlightBodyLine(line, mode);
+  // A comment is a comment in every language there, and not in the colour of a word.
+  return extractTokenRanges(html, line, (cls) => (cls === "token-meta" ? "token-version" : cls));
 }
 
 // A body line longer than this, such as minified JSON, is coloured in parts.
@@ -41244,6 +41937,26 @@ function createBaseExtensions(options = {}) {
     // is then forwarded or sent.
     const editing = CM.defaultKeymap.filter(({ key }) => key !== "Mod-Enter" && key !== "Mod-i");
     exts.push(CM.keymap.of([...editing, ...CM.historyKeymap]));
+    // CodeMirror's own paste makes every break "\n". It keeps the text without a
+    // CR, which has nothing to lose.
+    exts.push(CM.EditorView.domEventHandlers({
+      paste(event, view) {
+        const text = event.clipboardData?.getData("text/plain");
+        if (!text?.includes("\r")) return false;
+        view.dispatch({ ...lineEndings.pasted(view.state, text), userEvent: "input.paste", scrollIntoView: true });
+        return true;
+      },
+      // CodeMirror takes a file itself, and a drag inside the editor, which has no CR.
+      drop(event, view) {
+        const text = event.dataTransfer?.files.length ? "" : event.dataTransfer?.getData("text/plain");
+        if (!text?.includes("\r")) return false;
+        const at = view.posAtCoords({ x: event.clientX, y: event.clientY }, false);
+        const edit = lineEndings.pasted(view.state.update({ selection: { anchor: at } }).state, text);
+        view.focus();
+        view.dispatch({ ...edit, selection: { anchor: at, head: edit.selection.main.head }, userEvent: "input.drop" });
+        return true;
+      },
+    }));
   }
   if (options.placeholder) {
     exts.push(CM.placeholder(options.placeholder));
@@ -41270,7 +41983,8 @@ const setSearchQuery = CM.StateEffect.define();
 // CRLF, and file bytes hold lone CR and LF. Each break that came in is kept as
 // a mark over its newline, mapped through edits and written back. A break the
 // user types takes the ending of the next break, as the line it splits had;
-// after the last break, the ending of the one before.
+// after the last break, the ending of the one before. So does a break in a
+// pasted text without a CR; one with a CR keeps its own.
 function createLineEndingTracker() {
   // The history maps these marks when it joins two edits into one Undo step.
   // A change kept out of the history would map them by the wrong positions.
@@ -41284,18 +41998,19 @@ function createLineEndingTracker() {
     },
   });
   const kinds = new Map(["\r\n", "\r", "\n"].map(ending => [ending, CM.Decoration.mark({ ending })]));
-  /** `text`'s line endings, placed in the document CodeMirror makes of it. */
-  const marks = text => {
+  /** `text`'s line endings, placed where CodeMirror has them once it stands at `start`. */
+  const breaksOf = (text, start) => {
     const found = [], breaks = /\r\n|\r|\n/g;
-    let at = 0, last = 0, match;
+    let at = start, last = 0, match;
     while ((match = breaks.exec(text))) {
       at += match.index - last;
       found.push(kinds.get(match[0]).range(at, at + 1));
       at += 1;
       last = match.index + match[0].length;
     }
-    return CM.Decoration.set(found);
+    return found;
   };
+  const marks = text => CM.Decoration.set(breaksOf(text, 0));
   /** Each line break's ending, in document order. */
   const endings = state => {
     const marks = state.field(field, false);
@@ -41321,6 +42036,13 @@ function createLineEndingTracker() {
     /** The effect that records `text`'s line endings, sent with its insertion. */
     record: text => record.of(marks(text)),
     recorded: transaction => transaction.effects.some(effect => effect.is(record)),
+    /** The edit that puts `text` in place of the selection. */
+    pasted(state, text) {
+      const edit = state.replaceSelection(text);
+      if (!text.includes("\r")) return edit;
+      const around = state.field(field).map(edit.changes);
+      return { ...edit, effects: record.of(around.update({ add: breaksOf(text, state.selection.main.from) })) };
+    },
     /** The document with each line break written as it came in. */
     text(state) {
       const marks = state.field(field, false);

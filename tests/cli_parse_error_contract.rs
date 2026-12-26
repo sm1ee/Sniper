@@ -446,3 +446,46 @@ fn saved_discovery_and_skill_help_explain_read_only_workflows_offline() {
     }
     std::fs::remove_dir(root).unwrap();
 }
+
+// These answer without what clap says, which can have a bit of a value in it.
+// The name of an argument is Sniper's own.
+#[test]
+fn an_argument_is_named_and_its_value_is_not() {
+    const VALUE: &str = "synthetic-private-value";
+    let map = ["scope", "service-map"];
+    let id = "00000000-0000-0000-0000-000000000000";
+    let look = "; inspect the command's --help or input schema.";
+    let omitted = " Argument values are omitted.";
+    for (args, says) in [
+        (
+            vec!["openapi"],
+            format!("Missing command arguments: --session-id <SESSION_ID>, --origin <ORIGIN>{look}"),
+        ),
+        (
+            vec!["parameters", "--session-id", id],
+            format!("Missing command arguments: --origin <ORIGIN>, --method <METHOD>, --path <PATH>{look}"),
+        ),
+        (
+            vec!["openapi", "--session-id", id, "--origin", VALUE],
+            format!("Invalid command arguments: --origin <ORIGIN>{look}{omitted}"),
+        ),
+        (
+            vec!["openapi", "--session-id", VALUE, "--origin", "https://example.com"],
+            format!("Invalid command arguments: --session-id <SESSION_ID>{look}{omitted}"),
+        ),
+        // What was typed is no argument of Sniper's.
+        (
+            vec!["openapi", "--synthetic-private-value"],
+            format!("Invalid command arguments{look}{omitted}"),
+        ),
+        (
+            vec![VALUE],
+            format!("Invalid command arguments{look}{omitted}"),
+        ),
+    ] {
+        let error = parse_error(&[&map[..], &args].concat());
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&says), "{args:?}: {message}");
+        assert!(!error.to_string().contains("private"), "{args:?}: {error}");
+    }
+}

@@ -64,13 +64,27 @@ test("a click on Cancel cancels, and the second click of a double click does not
   assert.deepEqual(f.calls, ["cancel", "send"], "the keyboard's click has no count");
 });
 
-test("the arrows of the history come with a second send, and keep their place", () => {
-  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
-  assert.match(css, /\.keeps-place\[hidden\] \{\s*display: inline-flex;\s*visibility: hidden;/);
+// Behind the address, so that no gap stands between Send and the address before,
+// and in a place of their own, so that no field moves when they come.
+test("the arrows of the history come with a second send, behind the address, and move nothing", () => {
+  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+  const at = ["sendReplayButton", "replayHostInput", "replayBackButton", "replayForwardButton"].map((id) => html.indexOf(`id="${id}"`));
+  assert.ok(at[0] > 0);
+  assert.deepEqual(at, [...at].sort((left, right) => left - right));
+  for (const id of ["replayBackButton", "replayForwardButton"]) assert.match(html, new RegExp(`keeps-place" id="${id}"[^>]* hidden`));
   for (const [entries, index, hidden, back, forward] of [[[], null, true, true, true], [[{}], 0, true, true, true], [[{}, {}], 1, false, false, true]]) {
     const f = setup({ entries, index });
     f.context.syncReplayHistoryButtons(f.tab);
     assert.deepEqual([f.els.replayBackButton.hidden, f.els.replayForwardButton.hidden], [hidden, hidden]);
     assert.deepEqual([f.els.replayBackButton.disabled, f.els.replayForwardButton.disabled], [back, forward]);
   }
+});
+
+test("what a response adds to its head comes behind the tabs that are always there", () => {
+  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+  const head = html.slice(html.indexOf("<h2>Response</h2>", html.indexOf('id="httpReplayWorkbench"')), html.indexOf('id="replayResponseCM"'));
+  const at = ["<h2>", 'data-replay-view="pretty"', 'data-replay-view="hex"', 'data-fields-target="response"', 'data-replay-view="render"',
+    'id="replayChanges"', 'id="replayResponseMeta"', 'id="replayFollowRedirectButton"'].map((part) => head.indexOf(part));
+  assert.equal(at[0], 0);
+  assert.deepEqual(at, [...at].sort((left, right) => left - right));
 });

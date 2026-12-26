@@ -121,21 +121,20 @@ test("a session's menu offers what its feed allows, and nothing the server would
     "rename=Rename session", "folder=Open session folder", "pin=Pin", "-", "new-group=New group…"]);
 });
 
-test("Capture says a session that records but receives nothing is not receiving", () => {
-  const pill = element();
+test("Capture's title says that a session that records receives nothing", () => {
+  const pill = element(), word = element();
   const run = (shown, runtime) => {
-    const f = fixture(["syncHttpCapturePill"], { shown, extra: { document: { getElementById: () => pill } } });
+    const f = fixture(["syncHttpCapturePill"], { shown, extra: { document: { getElementById: (id) => id === "httpCaptureState" ? word : pill } } });
     f.state.runtime = runtime;
     f.context.syncHttpCapturePill();
-    return pill.textContent;
+    return `${pill.getAttribute("aria-checked")} ${word.textContent}`;
   };
-  assert.equal(run("main", { http_capture_enabled: true }), "Capturing");
-  assert.equal(run("agent", { http_capture_enabled: true }), "Capturing");
-  assert.equal(run("idle", { http_capture_enabled: true }), "Not receiving");
-  assert.equal(pill.classes.has("active"), false);
+  assert.equal(run("main", { http_capture_enabled: true }), "true ");
+  assert.equal(run("agent", { http_capture_enabled: true }), "true ");
+  assert.equal(run("idle", { http_capture_enabled: true }), "true ");
   assert.match(pill.title, /no traffic reaches this session/i);
   // Paused is still what the session is set to.
-  assert.equal(run("idle", { http_capture_enabled: false }), "Paused");
+  assert.equal(run("idle", { http_capture_enabled: false }), "false Paused");
 });
 
 test("an empty history says where the proxy records and where to point a client", () => {
@@ -228,6 +227,26 @@ test("the window says that capture is not saved for as long as it is not", () =>
   f.state.viewedSessionId = "agent";
   f.context.updateProxyStatusIndicator();
   assert.equal(notice.classes.has("hidden"), false);
+});
+
+test("the Intercept tab has a dot while something of the session on screen is held", () => {
+  const f = fixture(["applySessionActivity", "updateProxyStatusIndicator"], {
+    extra: { sessionListRefresh: null, loadSessions: () => new Promise(() => {}), renderSessionSidebar() {}, renderSessionFeed() {} },
+  });
+  const tab = f.els.interceptTab = element();
+  const poll = (main, agent) => {
+    f.context.applySessionActivity([
+      { id: "main", name: "Session main", running: [], held: main, active: true },
+      { id: "agent", name: "Session agent", running: [], held: agent, active: false, proxy_port: 18081, proxy_port_open: true },
+    ]);
+    return [tab.classes.has("is-warning"), tab.title];
+  };
+  assert.deepEqual(poll(6, 0), [true, "6 held"]);
+  assert.deepEqual(poll(0, 2), [false, ""], "that of another session is on its row");
+  f.state.activeSession = f.sessions[1];
+  f.state.viewedSessionId = "agent";
+  f.context.updateProxyStatusIndicator();
+  assert.deepEqual([tab.classes.has("is-warning"), tab.title], [true, "2 held"]);
 });
 
 test("the table of all sessions marks the session on screen and offers only what can be done", () => {

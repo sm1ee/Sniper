@@ -20,17 +20,22 @@ use uuid::Uuid;
 use crate::{
     model::{url_as_written, EditableRequest, RequestTargetOverride},
     scope::{is_host_in_scope, normalize_host_for_matching},
+    workspace::ReplayTabState,
 };
 
 pub mod acts;
+pub mod files;
 pub mod hidden;
 mod kept;
 pub mod pictures;
 mod progress;
 mod run;
+pub mod shown;
 
 use acts::{Act, Destination};
+pub use files::File;
 pub use run::{Installed, Message, Model, Place, Read, Turn, KEPT};
+use shown::Written;
 
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -183,6 +188,8 @@ pub struct Outgoing {
     /// Each host it names or connects to. A server behind a shared front is
     /// reached by the name in the request, so both have to be in Scope.
     hosts: Vec<String>,
+    /// Whether its body can hold a second request. The person looks at each.
+    pub holds_another: bool,
 }
 
 impl Changes {
@@ -217,14 +224,20 @@ impl Outgoing {
             method: request.method.clone(),
             url: url_as_written(&acts::origin(request, target), &request.path),
             hosts,
+            holds_another: false,
         }
     }
 
-    fn out_of_scope(&self) -> String {
+    fn out_of_scope(&self, (include, exclude): &(Vec<String>, Vec<String>)) -> String {
+        let out = self
+            .hosts
+            .iter()
+            .filter(|host| !is_host_in_scope(host, include, exclude));
+        let out: Vec<_> = out.map(String::as_str).collect();
         format!(
             "Out of scope, so nothing is sent: {}. When the person asked for this host, ask them \
              to let you add it to Scope.",
-            self.hosts.join(", ")
+            out.join(", ")
         )
     }
 
@@ -271,6 +284,8 @@ pub enum What {
         /// The names of the pictures that went with it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pictures: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<File>,
     },
     /// What the agent answered.
     Agent {
@@ -279,6 +294,8 @@ pub enum What {
         #[serde(skip_serializing_if = "Option::is_none")]
         took: Option<u64>,
     },
+    // The line of a file had this name before it was in a release.
+    #[serde(alias = "file")]
     Step(Step),
     /// A request that waits for the person, or did.
     Ask {
@@ -290,6 +307,9 @@ pub enum What {
         /// The name of the saved sign-in it carries.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sign_in: Option<String>,
+        /// Whether its body can hold a second request, which the card says.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        holds_another: bool,
         state: AskState,
     },
     /// A change that waits for the person, or did. Its requests are many, or
@@ -304,9 +324,7 @@ pub enum What {
         state: AskState,
     },
     /// Why a run ended, in the agent's words.
-    Error {
-        text: String,
-    },
+    Error { text: String },
 }
 
 /// What the agent did, and where a click on it leads.
@@ -330,6 +348,10 @@ pub struct Step {
     /// view when it folds a turn.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
+    /// A file that the agent made. It has no kind of its own: an older version
+    /// reads no conversation with one that it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<File>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +399,8 @@ pub struct Unread {
     pub about: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File>,
 }
 
 /// The person's answer to a request that waits.
@@ -395,6 +419,34 @@ struct Waiting {
     about: Vec<String>,
     /// The permission to send, or nothing when the person skips.
     answer: oneshot::Sender<Option<Uuid>>,
+}
+
+/// What a card showed that the person let through.
+#[derive(Debug)]
+pub struct Shown {
+    /// The Replay tab. A change has none.
+    tab: Option<String>,
+    /// The request in it then. None when the tab was closed.
+    request: Option<Written>,
+    /// Whether it said that the body can hold a second request.
+    holds_another: bool,
+}
+
+impl Shown {
+    /// The yes is to the request on the card, whoever makes the call that sends
+    /// one. The error is for the agent.
+    pub fn lets_out(
+        &self,
+        request: &EditableRequest,
+        target: Option<&RequestTargetOverride>,
+        http_version: Option<&str>,
+        unspaced: &[usize],
+    ) -> Result<(), String> {
+        let its = self.request.as_ref();
+        its.filter(|its| its.is(request, target, http_version, unspaced))
+            .map(|_| ())
+            .ok_or_else(|| NOT_SHOWN.to_string())
+    }
 }
 
 enum Asked {
@@ -445,9 +497,9 @@ struct Conversation {
     jobs: Vec<Job>,
     /// The cards that wait: helpers work side by side.
     waiting: Vec<Waiting>,
-    /// The permissions to send one request each, and whether the person gave
-    /// it and not the mode.
-    grants: HashMap<Uuid, bool>,
+    /// The permissions to send one request each, with what the person saw where
+    /// they gave it and not the mode.
+    grants: HashMap<Uuid, Option<Shown>>,
     /// What the person said not to ask about again: hosts, which are in small
     /// letters, and kinds of changes, which are not.
     no_ask: HashSet<String>,
@@ -528,6 +580,7 @@ impl Conversation {
                 from: it.from,
                 about: it.about,
                 pictures: it.pictures,
+                files: it.files,
             };
             self.push(you, revision);
             self.asked_at = Instant::now();
@@ -549,7 +602,11 @@ impl Conversation {
                  for the person."
                     .to_string(),
             ),
-            (_, Reach::Outside) => Decision::Refuse(request.out_of_scope()),
+            (_, Reach::Outside) => Decision::Refuse(request.out_of_scope(scope)),
+            (Mode::Never, _) if request.holds_another => {
+                Decision::Refuse(acts::HOLDS_ANOTHER.to_string())
+            }
+            _ if request.holds_another => Decision::Ask,
             (Mode::Scope, Reach::Inside) | (Mode::Any | Mode::Never, _) => Decision::Send,
             _ if matches!(request.method.as_str(), "GET" | "HEAD")
                 && request.hosts.iter().all(|host| self.no_ask.contains(host)) =>
@@ -574,7 +631,7 @@ impl Conversation {
         let going: Vec<_> = act.sends.iter().map(Destination::outgoing).collect();
         let reaches = |reach| going.iter().position(|to| to.reach(scope) == reach);
         if let Some(at) = reaches(Reach::Outside) {
-            return Decision::Refuse(going[at].out_of_scope());
+            return Decision::Refuse(going[at].out_of_scope(scope));
         }
         if let (Mode::Never, Some(why)) = (self.mode, act.needs_person) {
             return Decision::Refuse(why.to_string());
@@ -651,6 +708,9 @@ impl Conversation {
 /// The step that says that a turn was stopped.
 const STOPPED: &str = "Stopped";
 const RUN_ENDED: &str = "This agent run has ended.";
+const ASK_AGAIN: &str = "The person has to allow this request now. Ask again.";
+const NOT_SHOWN: &str = "This is not the request that the card showed, so nothing is sent: ask \
+                         again, and send what the Replay tab has then.";
 
 /// One agent for each session.
 pub struct Agents {
@@ -850,6 +910,7 @@ impl Agents {
             url: request.url.clone(),
             host: request.hosts.join(", "),
             sign_in,
+            holds_another: request.holds_another,
             state: AskState::Waiting,
         };
         self.settle_or_ask(token, decide, card, request.hosts.clone())
@@ -886,7 +947,7 @@ impl Agents {
             Decision::Refuse(why) => Err(why),
             Decision::Send => {
                 let id = Uuid::new_v4();
-                conversation.grants.insert(id, false);
+                conversation.grants.insert(id, None);
                 Ok(Asked::Settled(id))
             }
             Decision::Ask => {
@@ -933,6 +994,17 @@ impl Agents {
 
     /// The person's answer to a card. False when nothing waits under it.
     pub fn answer(&self, session: Uuid, item: u64, answer: Answer) -> bool {
+        self.answer_tab(session, item, answer, None)
+    }
+
+    /// The same for a card that shows a Replay tab, with that tab as they saw it.
+    pub fn answer_tab(
+        &self,
+        session: Uuid,
+        item: u64,
+        answer: Answer,
+        shown: Option<&ReplayTabState>,
+    ) -> bool {
         self.change(|sessions, revision| {
             let Some(conversation) = sessions.get_mut(&session) else {
                 return false;
@@ -948,17 +1020,56 @@ impl Agents {
             if matches!(answer, Answer::SendAndStopAsking) {
                 conversation.no_ask.extend(waiting.about);
             }
+            let line = conversation.items.iter().find(|line| line.id == item);
+            let (tab, holds_another) = match line.map(|line| &line.what) {
+                Some(What::Ask {
+                    tab_id,
+                    holds_another,
+                    ..
+                }) => (Some(tab_id.clone()), *holds_another),
+                _ => (None, false),
+            };
             let id = Uuid::new_v4();
-            conversation.grants.insert(id, true);
+            let shown = Shown {
+                tab,
+                request: shown.map(Written::of),
+                holds_another,
+            };
+            conversation.grants.insert(id, Some(shown));
             conversation.settle(item, AskState::Sent, revision);
             let _ = waiting.answer.send(Some(id));
             true
         })
     }
 
+    /// Comes before the agent saves another request in these tabs. What the
+    /// person reads on a card has to be what goes out, so none that waits
+    /// changes, and one that they let through is let through no more. The error
+    /// is for the agent.
+    pub fn change_tabs(&self, token: &str, tabs: &[String]) -> Result<(), String> {
+        let refused = self.change_run(token, |conversation, _| {
+            let waits = conversation.items.iter().any(|line| {
+                matches!(&line.what, What::Ask { tab_id, state: AskState::Waiting, .. }
+                    if tabs.contains(tab_id))
+            });
+            if waits {
+                let why = "This tab stays as it is while a card shows it to the person. Wait for \
+                           their answer, or open another tab.";
+                return Err(why.to_string());
+            }
+            conversation.grants.retain(|_, shown| {
+                let tab = shown.as_ref().and_then(|shown| shown.tab.as_ref());
+                !tab.is_some_and(|tab| tabs.contains(tab))
+            });
+            Ok(())
+        });
+        refused.unwrap_or_else(|| Err(RUN_ENDED.to_string()))
+    }
+
     /// Uses up the permission to send, just before the request goes out. The
     /// tab, Scope and the mode can have changed since it was given, so they
-    /// are looked at again as they are now. The error is for the agent.
+    /// are looked at again as they are now. Whose it is, and what the person let
+    /// through if there was a card. The error is for the agent.
     pub fn take_grant(
         &self,
         token: &str,
@@ -966,14 +1077,18 @@ impl Agents {
         grant: Option<Uuid>,
         request: &Outgoing,
         scope: &(Vec<String>, Vec<String>),
-    ) -> Result<Kind, String> {
+    ) -> Result<(Kind, Option<Shown>), String> {
         if self.session_of(token) != Some(session) {
             return Err(RUN_ENDED.to_string());
         }
-        self.use_up(token, grant, |conversation| {
+        let (kind, shown) = self.use_up(token, grant, |conversation| {
             conversation.decide(request, scope)
-        })
-        .map(|(kind, _)| kind)
+        })?;
+        // The person can have made one of it, but the card did not say so.
+        if request.holds_another && !shown.as_ref().is_some_and(|shown| shown.holds_another) {
+            return Err(ASK_AGAIN.to_string());
+        }
+        Ok((kind, shown))
     }
 
     /// The same for a change. True when the person let it through on a card.
@@ -987,7 +1102,7 @@ impl Agents {
         self.use_up(token, Some(grant), |conversation| {
             conversation.decide_act(act, scope)
         })
-        .map(|(_, by_person)| by_person)
+        .map(|(_, shown)| shown.is_some())
     }
 
     fn use_up(
@@ -995,19 +1110,17 @@ impl Agents {
         token: &str,
         grant: Option<Uuid>,
         decide: impl FnOnce(&Conversation) -> Decision,
-    ) -> Result<(Kind, bool), String> {
+    ) -> Result<(Kind, Option<Shown>), String> {
         self.change_run(token, |conversation, _| {
-            let by_person = grant
+            let shown = grant
                 .and_then(|grant| conversation.grants.remove(&grant))
                 .ok_or("Nothing is sent without asking first.")?;
             match decide(conversation) {
                 Decision::Refuse(why) => Err(why),
-                Decision::Ask if !by_person => {
-                    Err("The person has to allow this request now. Ask again.".to_string())
-                }
+                Decision::Ask if shown.is_none() => Err(ASK_AGAIN.to_string()),
                 _ => {
                     let run = conversation.run.as_ref();
-                    Ok((run.map_or(Kind::Claude, |run| run.kind), by_person))
+                    Ok((run.map_or(Kind::Claude, |run| run.kind), shown))
                 }
             }
         })
@@ -1402,7 +1515,10 @@ mod tests {
             ),
             decide(&named, None),
         ] {
-            assert!(matches!(refused, Decision::Refuse(_)), "{refused:?}");
+            let Decision::Refuse(why) = refused else {
+                panic!("{refused:?}");
+            };
+            assert!(why.contains("nothing is sent: other.example.com."), "{why}");
         }
     }
 
@@ -1428,7 +1544,8 @@ mod tests {
         assert!(agents
             .take_grant(&token, Uuid::new_v4(), Some(grant), &get, &unset)
             .is_err());
-        assert_eq!(take(Some(grant)), Ok(Kind::Codex));
+        let taken = take(Some(grant)).map(|(kind, shown)| (kind, shown.is_some()));
+        assert_eq!(taken, Ok((Kind::Codex, true)));
         assert!(take(Some(grant)).is_err(), "a grant is good once");
         assert!(!agents.answer(session, card, Answer::Send));
     }
@@ -1465,6 +1582,15 @@ mod tests {
             let refused = agents.take_grant(&token, session, Some(grant), request, &now);
             assert!(refused.unwrap_err().contains("Scope"));
         }
+
+        // The card did not say that a second request can be in it.
+        let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        assert!(agents.answer(session, card, Answer::Send));
+        let grant = task.await.unwrap().unwrap();
+        let mut two = get.clone();
+        two.holds_another = true;
+        let refused = agents.take_grant(&token, session, Some(grant), &two, &unset);
+        assert!(refused.unwrap_err().contains("Ask again"));
 
         // Look only closes the card.
         let (task, _) = asking(&agents, session, &token, get.clone(), unset.clone()).await;

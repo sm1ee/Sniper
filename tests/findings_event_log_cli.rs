@@ -858,15 +858,29 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
             operation.starts_with("findings.") || operation.starts_with("event_log.")
         })
         .collect();
-    // The one that sends and the two that change something ask first.
-    let (reads, writes): (Vec<&str>, _) =
+    // A report is a text. The others send or change something, and ask first.
+    let (reads, others): (Vec<&str>, _) =
         (names.into_iter()).partition(|operation| OPERATIONS.contains(operation));
     assert_eq!(
-        writes,
-        ["findings.hide", "findings.unhide", "findings.retest"]
+        others,
+        [
+            "findings.hide",
+            "findings.unhide",
+            "findings.report",
+            "findings.retest",
+            "findings.check_inputs"
+        ]
     );
     let of = |name: &str| (operations.iter().find(|spec| spec["operation"] == name)).unwrap();
-    for name in writes {
+    let report = of("findings.report");
+    assert_eq!(report["side_effect"], "read");
+    assert_eq!(report["output_schema"]["type"], "string");
+    for name in [
+        "findings.hide",
+        "findings.unhide",
+        "findings.retest",
+        "findings.check_inputs",
+    ] {
         assert_eq!(of(name)["side_effect"], "write", "{name}");
         assert_eq!(of(name)["requires_confirmation"], true, "{name}");
     }

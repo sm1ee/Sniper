@@ -49,7 +49,10 @@ pub struct ReconJob {
 pub struct ReconSource {
     pub source: String,
     pub status: String,
+    /// Those that count towards the budget, and those of them that got no answer.
     pub requests: usize,
+    #[serde(default)]
+    pub failed: usize,
     pub discovered: usize,
     pub truncated: bool,
     pub warnings: Vec<String>,
@@ -134,6 +137,21 @@ impl ReconStore {
             sources: Vec::new(),
             error: None,
         });
+    }
+
+    /// Finds the address at its own host, as a source does.
+    #[cfg(test)]
+    pub(crate) fn find_for_test(&self, url: &str, source: &str) {
+        let found = Discovery {
+            url: url.into(),
+            method: "GET".into(),
+            kind: "history".into(),
+            location: "fixture".into(),
+            timestamp: None,
+            status: None,
+        };
+        let scope = ReconScope::new(url, false).unwrap();
+        self.merge(Uuid::new_v4(), &scope, source, vec![found], 0);
     }
 
     /// Project only the metadata needed by Target's site map, leaving full raw
@@ -623,6 +641,7 @@ pub async fn start(
                 source: source.clone(),
                 status: "queued".into(),
                 requests: 0,
+                failed: 0,
                 discovered: 0,
                 truncated: false,
                 warnings: Vec::new(),
@@ -814,6 +833,7 @@ async fn run(
             }
             .into();
             s.requests = report.requests;
+            s.failed = report.failed;
             s.truncated |= report.truncated;
             for warning in report.warnings {
                 if !s.warnings.contains(&warning) {
@@ -898,6 +918,7 @@ fn checkpoint_source_progress(
 ) {
     session.recon.update_source(id, source, |s| {
         s.requests = report.requests;
+        s.failed = report.failed;
         s.discovered += added;
         s.truncated |= truncated || report.truncated;
         for warning in &report.warnings {
@@ -1246,6 +1267,7 @@ async fn crawl(
         let response = match client.get(url.clone()).send().await {
             Ok(response) => response,
             Err(_) => {
+                report.failed += 1;
                 report.truncated = true;
                 let warning = "A scoped crawl request failed (network/TLS/timeout).";
                 if !report.warnings.iter().any(|item| item == warning) {
@@ -1255,6 +1277,11 @@ async fn crawl(
             }
         };
         successful_responses += 1;
+        let led = url.as_str().parse().ok().and_then(|uri| client.dials(&uri));
+        let note = led.as_ref().and_then(crate::proxy::connected_note);
+        if let Some(note) = note.filter(|note| !report.warnings.contains(note)) {
+            report.warnings.push(note);
+        }
         let status = response.status().as_u16();
         let (added, truncated) = session.recon.merge_with_cancel(
             id,
@@ -1795,6 +1822,7 @@ mod tests {
                 source: "crawler".into(),
                 status: "queued".into(),
                 requests: 0,
+                failed: 0,
                 discovered: 0,
                 truncated: false,
                 warnings: vec![],
@@ -1852,6 +1880,7 @@ mod tests {
                 source: "wayback".into(),
                 status: "running".into(),
                 requests: 0,
+                failed: 0,
                 discovered: 0,
                 truncated: false,
                 warnings: vec![],
@@ -1882,6 +1911,7 @@ mod tests {
                 ],
                 &SourceReport {
                     requests: 1,
+                    failed: 0,
                     truncated: true,
                     warnings: vec!["Known provider limit".into()],
                     ..SourceReport::default()
@@ -1897,6 +1927,7 @@ mod tests {
                 &[found("retained", "page two")],
                 &SourceReport {
                     requests: 2,
+                    failed: 0,
                     ..SourceReport::default()
                 },
                 1,
@@ -2986,6 +3017,7 @@ mod tests {
                         source: source.into(),
                         status: "running".into(),
                         requests: 0,
+                        failed: 0,
                         discovered,
                         truncated: false,
                         warnings: vec![],
@@ -3013,6 +3045,30 @@ mod tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    // "1 request" was said of a crawl that could not connect.
+    #[tokio::test]
+    async fn a_request_that_could_not_connect_is_counted_as_failed() {
+        let dir = std::env::temp_dir().join(format!("sniper-recon-failed-{}", Uuid::new_v4()));
+        let (_, session) = crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+        let request: StartRecon = serde_json::from_value(serde_json::json!({
+            "session_id": session.id(), "target_url": "http://127.0.0.1:1/", "sources": ["crawler"]
+        }))
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let report = crawl(
+            &session,
+            Uuid::new_v4(),
+            &request,
+            &validate(&request).unwrap(),
+            false,
+            &client,
+            &AtomicBool::new(false),
+        )
+        .await;
+        // The page, robots.txt and sitemap.xml.
+        assert_eq!((report.requests, report.failed), (3, 3), "{report:?}");
     }
 
     #[tokio::test]

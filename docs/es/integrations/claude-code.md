@@ -7,6 +7,10 @@ la interfaz gráfica. Una skill incluida le enseña los comandos, que las
 escrituras requieren `--dry-run` antes de `--yes`, y que las capturas contienen
 credenciales reales.
 
+Para preguntar a Claude Code desde dentro de Sniper, usa el
+[panel Agent](../../integrations/agent-panel.md) (en inglés). No necesita
+ninguna skill.
+
 ## Instalar la skill
 
 ```bash
@@ -96,8 +100,9 @@ sniper-cli scope set-scope --pattern '*.example.com' --dry-run
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-Scope filtra vistas y retenciones; no detiene la captura. Los patrones se
-normalizan: `127.0.0.1:18913` se guarda como `127.0.0.1`.
+Scope filtra las vistas y qué peticiones retiene Intercept; no detiene la captura. Los patrones se
+normalizan: `127.0.0.1:18913` se guarda como `127.0.0.1`. Para que además no
+salgan peticiones a otros hosts, añade `--block-out-of-scope true`.
 
 **«Retén la próxima petición para verla antes de que salga.»**
 
@@ -126,9 +131,10 @@ forma independiente a la cabecera `Host:` del texto de la petición.
 `"notes": ["Sent from Replay."]`.
 
 `findings list`, `findings get --id <uuid>`, `findings count` y `event-log list`
-solo leen y no requieren `--yes`. `findings retest` envía peticiones y requiere
-`--yes`. Las listas devuelven las 100 entradas más recientes por defecto, y
-`--session-id` lee otra sesión sin cambiar a ella. Ver el
+solo leen y no requieren `--yes`. Las listas devuelven las 100 entradas más
+recientes por defecto, y `--session-id` lee otra sesión sin cambiar a ella.
+`findings retest` y `findings check-inputs` envían peticiones y requieren
+`--yes`. Ver el
 [contrato de la CLI](../guides/cli.md#reads-writes-and-the-manifest).
 
 ## Qué requiere tu aprobación

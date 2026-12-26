@@ -56,7 +56,7 @@ function event(title, { source = "proxy", level = "info", message = "", about, d
 function fixture(log = []) {
   const state = { eventLog: log, activeTool: "logger", intercepts: [], responseIntercepts: [], items: [] };
   const list = new Node("div"), went = [], toasts = [];
-  const els = { eventLogList: list, eventLogSearch: { value: "" }, eventLogProblems: new Node("button") };
+  const els = { eventLogList: list, eventLogSearch: { value: "" }, eventLogProblems: new Node("button"), clearEventLogButton: new Node("button") };
   const context = loadFunctions([
     "newEventLogView", "eventLogFacts", "eventLogRows", "eventLogDay", "eventLogLead", "eventLogTimes", "eventLogNode", "eventLogMessage", "drawEventLog",
     "markEventLogSelection", "selectEventLogRow", "moveEventLogSelection", "toggleEventLogGroup", "openEventLogEntry",
@@ -85,6 +85,14 @@ test("a day is a heading, and a row has the time alone", () => {
   const f = fixture([event("c"), event("b", { days: 1 }), event("a", { days: 30 })]);
   assert.deepEqual(f.list.children.filter(node => node._row.day).map(node => node.textContent), ["Today", "Yesterday", "Nov 23"]);
   assert.match(text(f.rows()[0], "event-log-time"), /^14:00:00$/);
+});
+
+test("Clear is there while there is something to clear", () => {
+  const f = fixture([event("a")]);
+  assert.equal(f.els.clearEventLogButton.hidden, false);
+  f.state.eventLog = [];
+  f.context.renderEventLog();
+  assert.equal(f.els.clearEventLogButton.hidden, true);
 });
 
 test("entries that follow each other and say the same are one row with a count, which opens", () => {
@@ -168,7 +176,7 @@ test("the search, the problems and a source narrow what is shown", () => {
   assert.deepEqual(shown({ place: "Settings" }), ["Settings changed"]);
   assert.deepEqual(shown({ search: "nothing" }), []);
   assert.deepEqual(f.texts(), ["No matches"]);
-  assert.deepEqual(fixture().texts(), ["No events yet."]);
+  assert.deepEqual(fixture().texts(), ["No events yet"]);
 });
 
 test("a row leads to what it is about, and one without looks as if it did not", async () => {

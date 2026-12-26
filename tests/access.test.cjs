@@ -103,7 +103,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     },
     async shownRequests() { return { ids: shown, more: false }; },
     showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
-    menu: (event, id) => menus.push(id),
+    menu: (event, id, answered) => menus.push([id, answered]),
     restoreFocus: () => {},
     toast: (...said) => toasts.push(said),
     record: async (id) => ({ id, status: 200, response: {} }),
@@ -118,7 +118,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
 }
 
 test("the lines say how many requests there are and why the rest is left out", () => {
-  assert.equal(countsLine({ chosen: 143, endpoints: 61 }), "143 requests, 61 after duplicates, GET and HEAD only");
+  assert.equal(countsLine({ chosen: 143, endpoints: 61 }), "143 requests, 61 after duplicates, GET, HEAD and GraphQL queries");
   assert.equal(countsLine({ chosen: 1, endpoints: 0 }), "1 request, none to check");
   assert.equal(leftOutLine({ static_file: 12, duplicate: 40, out_of_scope: 1 }), "40 duplicates, 12 static files, 1 outside Scope");
   assert.equal(leftOutLine({ static_file: 1 }), "1 static file");
@@ -126,8 +126,17 @@ test("the lines say how many requests there are and why the rest is left out", (
   const plan = read("../src/access/plan.rs");
   const snake = (name) => name.replace(/(?!^)([A-Z])/g, "_$1").toLowerCase();
   const words = [...plan.matchAll(/Self::(\w+) => "([^"]+)"/g)];
-  assert.equal(words.length, 11);
+  assert.equal(words.length, 13);
   for (const [, name, text] of words) assert.equal(leftOutLine({ [snake(name)]: 2 }), `2 ${text}`);
+});
+
+test("the lines say how many requests a cache takes, and what they leave there", () => {
+  const leaves = "A hit leaves a copy of your page in the cache under a random name. Use a test account.";
+  assert.equal(countsLine({ chosen: 1, endpoints: 1 }, 2, 17), `Sends at most 21 requests. ${leaves}`);
+  assert.equal(
+    countsLine({ chosen: 143, endpoints: 61 }, 1, 1037),
+    `143 requests, 61 after duplicates, GET, HEAD and GraphQL queries. At most 1,037 more through a cache. ${leaves}`,
+  );
 });
 
 test("a cell says the verdict, and why nothing is said", () => {
@@ -144,6 +153,19 @@ test("a cell says the verdict, and why nothing is said", () => {
   assert.equal(columnOf(invoice, ["owner", "as:bob", "signed_out"]), "as:bob");
   assert.equal(columnOf(ROWS[1], ["owner", "as:bob", "signed_out"]), "as:bob");
   assert.equal(columnOf(unread, ["owner", "as:bob", "signed_out"]), "owner");
+});
+
+test("a check at work says what it sent, and what failed apart from it", async () => {
+  const line = async (more) => {
+    const f = fixture({ checks: [{ ...summary({ running: true, sent: 1, ...more }), rows: [] }] });
+    f.app.showScreen();
+    await settle();
+    return f.get("accessMeta").textContent;
+  };
+  assert.equal(await line({ failed: 2 }), "0 of 2 endpoints, 1 request sent, 2 failed");
+  assert.equal(await line({ failed: 0 }), "0 of 2 endpoints, 1 request sent");
+  // One of an older Sniper.
+  assert.equal(await line({}), "0 of 2 endpoints, 1 request sent");
 });
 
 test("the rows keep the server's order until a head is pressed", () => {
@@ -176,7 +198,7 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   const [one, all] = f.get("accessWhich").querySelectorAll("input");
   all.send("change");
   await settle();
-  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET and HEAD only");
+  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET, HEAD and GraphQL queries");
   one.send("change");
   await settle();
   assert.deepEqual(f.sent.at(-1).requests, ["q2"]);
@@ -187,6 +209,46 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   assert.deepEqual(f.sent.at(-1), { session_id: "s1", requests: ["q2"], signed_out: false, as: ["bob"] });
   assert.equal(f.get("accessModal").classList.contains("hidden"), true);
   assert.equal(f.app.screens, 2);
+});
+
+test("a cache is asked signed out, and only where the server saw one", async () => {
+  const f = fixture({ preview: { cache_requests: 15 } });
+  await f.controller.ask("q2");
+  const boxes = f.get("accessWhom").querySelectorAll("input"), [, nobody, cache] = boxes;
+  assert.deepEqual(boxes.map((box) => [box.value, box.checked]), [["as:bob", false], ["signed_out", true], ["cache", false]]);
+  const press = (box, on) => {
+    box.checked = on;
+    f.get("accessWhom").send("change", { target: box });
+  };
+  press(nobody, false);
+  press(cache, true);
+  assert.equal(nobody.checked, true);
+  assert.match(f.get("accessCounts").textContent, /^Sends at most 18 requests\. A hit leaves a copy /);
+  press(nobody, false);
+  assert.equal(cache.checked, false);
+  assert.equal(f.get("accessStart").disabled, true);
+  press(cache, true);
+  f.get("accessForm").send("submit");
+  await settle();
+  const { signed_out, as, through_cache } = f.sent.at(-1);
+  assert.deepEqual([signed_out, as, through_cache], [true, [], true]);
+});
+
+test("a check has a column for what a cache gives away", async () => {
+  const given = row(4, "/me", {
+    stands_out: true, signed_out: answer("refused", 300, 401), cache: { ...answer("same", 301), why: "Anybody can read it at /me;k3f9.css" },
+  });
+  const rows = [given, row(5, "/news", { signed_out: answer("same", 302) })];
+  const f = fixture({ checks: [{ ...summary({ accounts: [], through_cache: true }), rows }] });
+  f.app.showScreen();
+  await settle();
+  const heads = f.get("accessHead").querySelectorAll("th").map((head) => head.textContent.split(" ↕")[0].trim());
+  assert.deepEqual(heads, ["Method", "Endpoint", "Owner", "Signed out", "Cache"]);
+  assert.equal(columnOf(given, ["owner", "signed_out", "cache"]), "cache");
+  assert.deepEqual(cellOf(given, "cache"), { text: "Same", verdict: "same", title: "Anybody can read it at /me;k3f9.css. Answered 200" });
+  assert.equal(cellOf(rows[1], "cache").text, "—");
+  // It opens with what stands out, though no account was asked.
+  assert.equal(f.get("accessRows").querySelectorAll("tr").length, 1);
 });
 
 test("a request with nothing to check cannot be sent", async () => {
@@ -227,10 +289,10 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   f.document.send("keydown");
   await settle();
   assert.deepEqual(f.painted.at(-1), ["r103", "r204"]);
-  // The menu is that of the answer under the pointer.
+  // The menu is that of the answer under the pointer, which HTTP may not list.
   second.children[3].send("contextmenu");
   second.children[1].send("contextmenu");
-  assert.deepEqual(f.menus, ["r203", "q3"]);
+  assert.deepEqual(f.menus, [["r203", { method: "GET", status: 200 }], ["q3", undefined]]);
 
   f.app.session = "s2";
   f.controller.syncSession();
@@ -261,12 +323,33 @@ test("a check that was stopped at once does not say that nothing stands out", as
   assert.deepEqual(await said({ rows: [ROWS[1]], ended: ["bob"] }), ["", "Nothing stands out. bob looks signed out."]);
 });
 
+test("no head is marked as signed out before there is a check", async () => {
+  const { controller, get } = fixture();
+  controller.setVisible(true);
+  await settle();
+  const marked = () => get("accessHead").querySelectorAll(".access-ended").length;
+  assert.equal(marked(), 0);
+  // The mark went on and off with each time the heads were drawn.
+  get("accessHead").querySelector("[data-access-sort]").send("click");
+  assert.equal(marked(), 0);
+});
+
 test("the reason that is met most often is told", () => {
   const rows = ["No answer", "Looks signed out", "Looks signed out", undefined].map((not_judged) => ({ not_judged }));
   assert.equal(nothingLine({ rows, ended: [] }), "Nothing stands out. 3 of 4 endpoints were not judged, most often: Looks signed out.");
   assert.equal(nothingLine({ rows: [{ not_judged: "Nothing is sent." }], ended: [] }), "Nothing stands out. 1 of 1 endpoint was not judged: Nothing is sent.");
   assert.equal(nothingLine({ rows, running: true }), "Checking…");
   assert.equal(nothingLine({ rows: [], ended: [] }), "");
+});
+
+test("what was not judged is told beside a row that stands out too", async () => {
+  const limited = [8, 9].map((number) => row(number, `/orders/${number}`, { not_judged: "The owner gets 429" }));
+  const f = fixture({ checks: [{ ...summary({ endpoints: 4 }), rows: [...ROWS, ...limited] }] });
+  f.controller.setVisible(true);
+  await settle();
+  assert.equal(f.table().length, 1);
+  const left = "2 of 4 endpoints were not judged: The owner gets 429. Left out: 2 duplicates, 1 signing out";
+  assert.equal(f.get("accessLeftOut").textContent, left);
 });
 
 test("a check that sniper-cli or the agent starts comes on screen, and one a person chose stays", async (t) => {

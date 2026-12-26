@@ -258,6 +258,17 @@ pub(crate) fn count_of(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
+/// "8 of 11 requests sent, 3 failed", as every tool that sends counts: one that
+/// got no answer is not called sent.
+pub(crate) fn requests_sent(sent: usize, failed: usize, planned: usize) -> String {
+    let planned = count_of(planned.max(sent + failed), "request");
+    let sent = format!("{sent} of {planned} sent");
+    match failed {
+        0 => sent,
+        failed => format!("{sent}, {failed} failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

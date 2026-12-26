@@ -61,13 +61,16 @@ function fixture() {
     "syncCaptureSettingsForm", "proxySettingsDirty", "proxySettingsFormValues",
     "postRuntimeSettings", "currentSessionId", "strictIntegerInRange", "isValidIpLiteral",
     "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings",
+    "putChangesOnTopOfStored", "listOnTopOfStored", "requireOkResponse",
   ], {
+    sessionQueryPath: (url) => url,
     state, els, document,
     localStorage: { getItem: () => null }, OAST_TOKEN_REDACTION: "********",
     renderUpstreamPeerSettings() {}, renderHistoryRetentionSettings() {}, formatSize: String, formatTimestamp: String,
     expectedActiveSessionIdForWrite: (id) => id, renderInterceptStatus() {}, invalidateVisibleEntriesCache() {},
     scheduleRefresh() {}, loadSettings: async () => {}, URL,
     fetch: async (url, init) => {
+      if (!init) return { ok: true, json: async () => structuredClone(state.runtime) };
       const body = JSON.parse(init.body);
       posts.push({ url, body });
       return { ok: true, json: async () => ({ ...state.runtime, ...body }) };
@@ -189,6 +192,63 @@ test("a field typed in Settings is sent even when the form was redrawn under it"
   assert.deepEqual(sent.upstream_proxy, { enabled: true, url: "http://proxy.example.com:3128", username: "", password: "" });
 });
 
+// The rows of Connect elsewhere are one field of the form: they come from the
+// saved list, stay as they were typed, and go out whole and in their order.
+test("the list of Connect elsewhere is drawn, kept while it is typed and saved as it stands", async () => {
+  const f = fixture();
+  f.c.escapeHtml = String;
+  const rows = f.element("connectElsewhereRows");
+  // As the page parses what it is given.
+  let html = "";
+  Object.defineProperty(rows, "innerHTML", { get: () => html, set(next) {
+    html = next;
+    rows.children = next.split("<div ").slice(1).map((row) => {
+      const inputs = [...row.matchAll(/<input value="([^"]*)"/g)].map(([, value]) => ({ value }));
+      return { querySelectorAll: () => inputs };
+    });
+  } });
+  const saved = [{ host: "app.example.com", server: "192.0.2.10" }, { host: "*.example.com", server: "staging.example.com:8443" }];
+  f.state.runtime.connect_elsewhere = saved;
+  f.c.renderProxySettings();
+  assert.equal(rows.children.length, 2);
+  assert.equal(f.c.proxySettingsDirty(), false, "a list as it is saved is no change");
+
+  const [server] = rows.children[0].querySelectorAll().slice(1);
+  server.value = " 192.0.2.20 ";
+  rows.children.push({ querySelectorAll: () => [{ value: "" }, { value: " " }] });
+  vm.runInContext("readConnectElsewhere()", f.c);
+  f.c.renderProxySettings();
+  assert.equal(server.value, " 192.0.2.20 ", "a redraw leaves what is typed");
+  assert.equal(rows.children.length, 3, "and a row that is still blank");
+  await f.c.saveProxySettings();
+  const sent = f.posts[0].body;
+  assert.deepEqual(sent.connect_elsewhere, [{ host: "app.example.com", server: "192.0.2.20" }, saved[1]]);
+  assert.equal(Object.hasOwn(sent, "upstream_proxy"), false);
+});
+
+// The first row has nowhere to go: its button is hidden and takes no focus.
+test("a row that is moved up keeps the focus, at the top in its Host", () => {
+  const { changeConnectElsewhereRow } = loadFunctions(["changeConnectElsewhereRow"], {
+    els: {}, readConnectElsewhere() {}, syncCaptureSettingsForm() {},
+  });
+  let rows, focused;
+  rows = ["a", "b", "c"].map((name) => {
+    const row = {
+      get previousElementSibling() { return rows[rows.indexOf(row) - 1]; },
+      before(moved) { rows = rows.filter((other) => other !== moved); rows.splice(rows.indexOf(row), 0, moved); },
+      querySelector: () => ({ focus() { focused = `Host of ${name}`; } }),
+    };
+    row.name = name;
+    row.up = { dataset: { elsewhereUp: "" }, closest: (selector) => (selector === "button" ? row.up : row),
+      focus() { if (row.previousElementSibling) focused = `Move up of ${name}`; } };
+    return row;
+  });
+  const press = (row) => { focused = null; changeConnectElsewhereRow({ target: row.up }); return [rows.map(({ name }) => name).join(""), focused]; };
+  const last = rows[2];
+  assert.deepEqual(press(last), ["acb", "Move up of c"]);
+  assert.deepEqual(press(last), ["cab", "Host of c"]);
+});
+
 // Both have a screen of their own, and a second editor here could put back
 // what was changed there.
 test("Scope and the Intercept switch are not in this form, and a save does not send them", async () => {
@@ -253,7 +313,8 @@ function serverFixture() {
   const server = { ...f.state.settings, runtime: { ...f.state.runtime, oast_token: "********" }, active_session: { id: "s-1" }, proxy_online: true };
   const other = loadFunctions(["loadSettings", "_applySettings", "renderProxySettings", "renderOastSettingsControls", "proxySettingsFromRuntime",
     "saveProxySettings", "syncCaptureSettingsForm", "proxySettingsDirty", "proxySettingsFormValues", "postRuntimeSettings", "currentSessionId",
-    "strictIntegerInRange", "isValidIpLiteral", "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings"], {
+    "strictIntegerInRange", "isValidIpLiteral", "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings",
+    "putChangesOnTopOfStored", "listOnTopOfStored", "requireOkResponse"], {
     ...Object.fromEntries(["renderUpstreamPeerSettings", "renderHistoryRetentionSettings", "renderInterceptStatus", "invalidateVisibleEntriesCache",
       "scheduleRefresh", "syncHttpCapturePill", "updateProxyStatusIndicator", "updateRemoteUiIndicator", "renderDashboard", "renderSessionFeed",
       "resetFindingsUiState"].map(name => [name, () => {}])),
@@ -261,7 +322,7 @@ function serverFixture() {
     formatSize: String, formatTimestamp: String, escapeHtml: String, expectedActiveSessionIdForWrite: (id) => id,
     sessionQueryPath: (path) => path, URL, WorkspaceSessionMismatchError: class extends Error {},
     fetch: async (url, init) => {
-      if (!init) return { ok: true, json: async () => structuredClone(server) };
+      if (!init) return { ok: true, json: async () => structuredClone(url === "/api/runtime" ? server.runtime : server) };
       const body = JSON.parse(init.body);
       f.posts.push({ url, body });
       if (url === "/api/startup-settings") {
@@ -339,7 +400,40 @@ test("a new read of the settings keeps what was typed and shows what others chan
   assert.equal(f.value("proxyChainBypassHosts"), "agent.example.com");
   await f.c.saveProxySettings();
   const { session_id, expected_active_session_id, ...sent } = f.posts[0].body;
-  assert.deepEqual(sent, { upstream_insecure: false, passthrough_hosts: ["typed.example.com"] });
+  assert.deepEqual(sent, { upstream_insecure: false, passthrough_hosts: ["typed.example.com", "other.example.com"] });
+});
+
+// `sniper-cli` adds to a list while the screen is open. The form was filled
+// before that, and its Save put back the old list with one more entry.
+test("a save changes a list that another client changed, and does not put the old one back", async () => {
+  const f = serverFixture();
+  const to = (host, server = "192.0.2.10") => ({ host, server });
+  f.server.runtime.connect_elsewhere = [to("one.example.com"), to("two.example.com"), to("*.example.com")];
+  f.server.runtime.passthrough_hosts = ["one.example.com"];
+  f.server.runtime.upstream_bypass_hosts = ["one.example.com", "two.example.com"];
+  Object.assign(f.element("connectElsewhereRows"), { children: [] });
+  await f.c.loadSettings();
+  const elsewhere = f.element("connectElsewhere");
+  // Here: the first goes to another server, the second goes away, one is added.
+  elsewhere.value = JSON.stringify([to("one.example.com", "192.0.2.20"), to("*.example.com"), to("mine.example.org")]);
+  f.element("proxySettingPassthroughHosts").value = "one.example.com\nmine.example.com";
+  f.element("proxyChainBypassHosts").value = "two.example.com";
+  f.element("proxyChainEnabled").checked = true;
+  // There: two are added, one of them above the pattern that would take it.
+  Object.assign(f.server.runtime, {
+    connect_elsewhere: [to("one.example.com"), to("two.example.com"), to("cli.example.com"), to("*.example.com"), to("cli.example.org")],
+    passthrough_hosts: ["one.example.com", "cli.example.com"],
+    upstream_bypass_hosts: ["one.example.com", "two.example.com", "cli.example.com"],
+    upstream_proxy: { enabled: false, url: "http://proxy.example.com:3128", username: "cli", password: "********" },
+  });
+  await f.c.saveProxySettings();
+  assert.deepEqual(f.server.runtime.connect_elsewhere, [to("one.example.com", "192.0.2.20"), to("cli.example.com"), to("*.example.com"),
+    to("mine.example.org"), to("cli.example.org")]);
+  assert.deepEqual(f.server.runtime.passthrough_hosts, ["one.example.com", "mine.example.com", "cli.example.com"]);
+  assert.deepEqual(f.server.runtime.upstream_bypass_hosts, ["two.example.com", "cli.example.com"]);
+  assert.deepEqual(f.server.runtime.upstream_proxy, { enabled: true, url: "http://proxy.example.com:3128", username: "cli", password: "********" });
+  assert.equal(f.value("proxySettingPassthroughHosts"), "one.example.com\nmine.example.com\ncli.example.com", "the form shows what is stored");
+  assert.equal(f.c.proxySettingsDirty(), false);
 });
 
 test("Revert drops what was typed, and typing during a save is not part of it", async () => {
@@ -354,4 +448,31 @@ test("Revert drops what was typed, and typing during a save is not part of it", 
   assert.deepEqual(f.server.runtime.upstream_bypass_hosts, ["saved.example.com"]);
   assert.equal(f.value("proxySettingPassthroughHosts"), "later.example.com");
   assert.equal(f.c.proxySettingsDirty(), true);
+});
+
+// They were thrown away without a word when the window showed another session.
+test("settings that were not saved are unsaved on the way back to their session, and in no other", () => {
+  const f = fixture();
+  f.c.unsavedEdits = new Map();
+  for (const name of ["currentUnsavedEdits", "keepUnsavedEdits", "restoreUnsavedEdits"]) vm.runInContext(appSource.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"))[0], f.c);
+  const show = (id) => {
+    f.c.keepUnsavedEdits();
+    f.state.proxySettingsFilled = null; // As the reset does.
+    f.state.activeSession = { id };
+    f.c.renderProxySettings();
+    f.c.restoreUnsavedEdits();
+  };
+  const hosts = f.element("proxySettingPassthroughHosts");
+  f.c.renderProxySettings();
+  hosts.value = "pay.example.com";
+  show("s-2");
+  assert.equal(hosts.value, "");
+  assert.equal(f.c.proxySettingsDirty(), false);
+  // Another client saved a setting that was not touched here.
+  f.state.runtime.upstream_bypass_hosts = ["cdn.example.com"];
+  show("s-1");
+  assert.equal(hosts.value, "pay.example.com");
+  assert.equal(f.element("proxyChainBypassHosts").value, "cdn.example.com");
+  assert.equal(f.c.proxySettingsDirty(), true, "Save and Revert are there");
+  assert.equal(f.posts.length, 0);
 });

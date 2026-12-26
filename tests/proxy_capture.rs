@@ -66,7 +66,7 @@ async fn proxy_captures_basic_http_exchange() {
         .request
         .headers
         .iter()
-        .any(|header| header.name == "host"));
+        .any(|header| header.name == "Host"));
     assert_eq!(detail.response.unwrap().body_preview, "world");
 
     proxy_handle.abort();
@@ -1165,6 +1165,10 @@ async fn passthrough_connect_returns_bad_gateway_when_upstream_dial_fails() {
         .notes
         .iter()
         .any(|note| note.contains("failed to connect to upstream")));
+    // The row has the answer that the client read, and both say why.
+    let answer = record.response.as_ref().expect("the answer is kept");
+    assert!(answer.body_preview.contains("os error"), "{answer:?}");
+    assert!(response.ends_with(&answer.body_preview), "{response}");
 
     proxy_handle.abort();
 }
@@ -1273,6 +1277,123 @@ async fn answers_with(answer: &'static [u8]) -> std::net::SocketAddr {
         }
     });
     address
+}
+
+/// A server that sends each request the answer to its path, on one connection.
+async fn answers_by_path(answer: fn(&str) -> String) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                loop {
+                    let request = read_until(&mut socket, "\r\n\r\n").await;
+                    let Some(path) = request.split(' ').nth(1) else {
+                        break;
+                    };
+                    let _ = socket.write_all(answer(path).as_bytes()).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+/// What a client of the proxy gets, and the answer in the row of a Replay.
+async fn both_ways(
+    state: &Arc<AppState>,
+    proxy: std::net::SocketAddr,
+    address: std::net::SocketAddr,
+    path: &str,
+) -> (String, sniper::model::TransactionRecord) {
+    let mut client = send_through(proxy, plain_get(address, path)).await;
+    let mut answer = Vec::new();
+    let read = client.read_to_end(&mut answer);
+    let _ = tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .expect("the connection ends");
+    let request = serde_json::from_value(serde_json::json!({
+        "scheme": "http", "host": address.to_string(), "method": "GET", "path": path,
+        "headers": [{ "name": "Host", "value": address.to_string() }], "body": "",
+    }))
+    .unwrap();
+    let sent = sniper::proxy::send_replay_request(state.clone(), request, None, None, None).await;
+    let replayed = match &sent {
+        Ok(record) => record.clone(),
+        Err(_) => rows(state, 1).await.remove(0),
+    };
+    (String::from_utf8_lossy(&answer).into_owned(), replayed)
+}
+
+// A line break that a parameter puts into a head makes a line that is no
+// header. The client got a 502, and the row had not what the server sent.
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_is_in_its_row_as_it_came() {
+    const INJECTED: &str = "HTTP/1.1 302 Toy\r\nLocation: /x\r\ninjected\r\n\
+        Set-Cookie: sid=toy-value\r\nContent-Length: 4\r\n\r\nbody";
+    let (state, proxy, handle) = start_proxy("unread-answer").await;
+    let address = answers_by_path(|path| match path {
+        "/injected" => INJECTED.to_string(),
+        _ => "HTTP/1.1 200 OK\r\nX-First: one\r\nContent-Length: 5\r\n\r\nfirst".to_string(),
+    })
+    .await;
+    // The next answer on the connection is not shown with this one's.
+    let (first, _) = both_ways(&state, proxy, address, "/first").await;
+    assert!(first.starts_with("HTTP/1.1 200 OK"), "{first}");
+    let (answer, _) = both_ways(&state, proxy, address, "/injected").await;
+    // A page could read a cookie in it that is kept from scripts.
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert!(!answer.contains("Location: /x"), "{answer}");
+
+    let rows = rows(&state, 4).await;
+    let unread: Vec<_> = rows.iter().filter(|row| row.path == "/injected").collect();
+    assert_eq!(unread.len(), 2);
+    for row in unread {
+        assert_eq!(row.status, Some(502));
+        let shown = &row.response.as_ref().unwrap().body_preview;
+        assert!(shown.starts_with("Upstream request failed: "), "{shown}");
+        assert!(shown.ends_with(&format!("\n\n{INJECTED}")), "{shown}");
+        assert!(sniper::scanner::response_is_snipers_own(row), "{shown}");
+    }
+    let session = state.session().await;
+    let log = serde_json::to_string(&session.event_log.list(None).await).unwrap();
+    assert!(!log.contains("toy-value"), "{log}");
+    handle.abort();
+}
+
+// What curl and browsers read: a value that goes on in the next line, a space
+// before the colon, and more headers than hyper's 100.
+#[tokio::test]
+async fn an_answer_with_an_untidy_head_is_read() {
+    let (state, proxy, handle) = start_proxy("untidy-answer").await;
+    let address = answers_by_path(|path| {
+        let more = match path {
+            "/folded" => "X-Long: one,\r\n two\r\n".to_string(),
+            "/spaced" => "X-Long : one, two\r\n".to_string(),
+            _ => (0..150).map(|n| format!("X-{n}: {n}\r\n")).collect(),
+        };
+        format!("HTTP/1.1 200 OK\r\n{more}Content-Length: 5\r\n\r\nhello")
+    })
+    .await;
+    for (path, name, value) in [
+        ("/folded", "x-long", "one, two"),
+        ("/spaced", "x-long", "one, two"),
+        ("/many", "x-149", "149"),
+    ] {
+        let (answer, replayed) = both_ways(&state, proxy, address, path).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+        let line = format!("\r\n{name}: {value}\r\n");
+        assert!(answer.to_lowercase().contains(&line), "{path}: {answer}");
+        assert_eq!(replayed.status, Some(200), "{path}: {:?}", replayed.notes);
+        let headers = &replayed.response.as_ref().unwrap().headers;
+        assert!(
+            headers
+                .iter()
+                .any(|it| it.name == name && it.value == value),
+            "{path}: {headers:?}"
+        );
+    }
+    handle.abort();
 }
 
 const CUT_ANSWER: &[u8] =
@@ -1509,6 +1630,9 @@ async fn a_server_that_greets_late_through_connect_is_still_relayed() {
     handle.abort();
 }
 
+// Clients send UTF-8 in a URL as it is, and a sign-in link can be longer than
+// the part of a request line that tells what a tunnel carries. Both went to TCP
+// history, past Intercept and the Replace rules.
 #[tokio::test]
 async fn plain_http_through_connect_is_recorded_as_http() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1518,42 +1642,39 @@ async fn plain_http_through_connect_is_recorded_as_http() {
         axum::serve(upstream, app).await.unwrap();
     });
     let (state, proxy, handle) = start_proxy("connect-http").await;
-    let mut tunnel = open_tunnel(proxy, target).await;
-    tunnel
-        .write_all(
-            format!("GET /hello HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    let response = String::from_utf8_lossy(&response);
-    assert!(
-        response.starts_with("HTTP/1.1 200") && response.ends_with("\r\n\r\nworld"),
-        "{response}"
-    );
-
-    let session = state.session().await;
-    let mut found = None;
-    for _ in 0..1_200 {
-        found = session
-            .store
-            .snapshot(Some(10))
+    let long = format!("/hello?next={}", "a".repeat(9_000));
+    for path in ["/hello", "/hello?q=한글", &long] {
+        let mut tunnel = open_tunnel(proxy, target).await;
+        tunnel
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .await
-            .into_iter()
-            .find(|record| record.method == "GET" && record.path == "/hello");
-        if found.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("\r\n\r\nworld"),
+            "{response}"
+        );
     }
-    let record = found.expect("the request inside the tunnel is in HTTP history");
-    assert_eq!(record.scheme, "http");
-    assert_eq!(record.status, Some(200));
+
+    // A CONNECT row and a GET row for each.
+    let rows = rows(&state, 6).await;
+    for path in ["/hello", "/hello?q=한글", &long] {
+        let record = rows
+            .iter()
+            .find(|record| record.method == "GET" && record.path == path)
+            .expect("the request inside the tunnel is in HTTP history");
+        assert_eq!(record.scheme, "http");
+        assert_eq!(record.status, Some(200));
+    }
+    let session = state.session().await;
     assert!(session.tcp_capture.summaries().await.is_empty());
     handle.abort();
     upstream_handle.abort();
@@ -1593,7 +1714,9 @@ async fn a_passthrough_tunnel_lands_in_tcp_history() {
     handle.abort();
 }
 
-const UPGRADE_HEADERS: &str = "Connection: keep-alive, Upgrade\r\n\
+const UPGRADE_HEADERS: &str = "Connection: keep-alive, X-Hop, Upgrade\r\n\
+     X-Hop: 1\r\n\
+     Proxy-Authorization: Basic x\r\n\
      Upgrade: websocket\r\n\
      User-Agent: test/1.0\r\n\
      Sec-WebSocket-Version: 13\r\n\
@@ -1682,20 +1805,19 @@ async fn an_upgrade_is_sent_in_the_same_bytes() {
         true,
     )
     .await;
+    // As its client wrote it, but for what is the proxy's and for what would
+    // press the frames together.
+    let mut written = UPGRADE_HEADERS.replace("dGhlIHNhbXBsZSBub25jZQ==", "<key>");
+    for kept in [
+        "X-Hop: 1\r\n",
+        "Proxy-Authorization: Basic x\r\n",
+        "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+    ] {
+        written = written.replace(kept, "");
+    }
     assert_eq!(
         sent,
-        "GET /live?x=1 HTTP/1.1\r\n\
-         Host: <host>\r\n\
-         Connection: Upgrade\r\n\
-         Upgrade: websocket\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: <key>\r\n\
-         user-agent: test/1.0\r\n\
-         Origin: http://example.com\r\n\
-         cookie: a=1; b=2\r\n\
-         x-two: one\r\n\
-         x-two: two\r\n\
-         Sec-WebSocket-Protocol: chat, superchat\r\n\r\n"
+        format!("GET /live?x=1 HTTP/1.1\r\nHost: <host>\r\n{written}\r\n")
     );
     handle.abort();
 }
@@ -1754,11 +1876,86 @@ async fn a_refused_upgrade_keeps_its_whole_body() {
         assert_eq!(row.response.unwrap().body_size, body.len(), "{framing}");
         assert_eq!(
             row.notes,
-            ["Upstream WebSocket handshake returned HTTP 403 Forbidden"],
+            [
+                "Not sent: X-Hop. The Connection header names it, so it was for the proxy alone.",
+                "Not sent: Sec-WebSocket-Extensions. Sniper reads frames that no extension changed.",
+                "Upstream WebSocket handshake returned HTTP 403 Forbidden",
+            ],
             "{framing}"
         );
         handle.abort();
     }
+}
+
+/// The notes of the one row, and what the Logger says of it.
+async fn why_no_websocket(state: &AppState) -> (String, String) {
+    let session = state.session().await;
+    let row = session.store.list(&ListFilters::default()).await[0].id;
+    let mut notes = session.store.get(row).await.unwrap().notes;
+    notes.retain(|note| !note.starts_with("Not sent: "));
+    let notes = notes.join(" | ");
+    let logged = session.event_log.snapshot(None).await;
+    let logged: Vec<_> = (logged.into_iter())
+        .filter(|entry| entry.title == "WebSocket connect failed")
+        .map(|entry| entry.message)
+        .collect();
+    (notes, logged.join(" | "))
+}
+
+// The row said "upstream WebSocket handshake failed" and nothing else, and the
+// Logger had no line.
+#[tokio::test]
+async fn a_websocket_that_does_not_open_says_why() {
+    for (answer, noted, logged) in [
+        (
+            "",
+            "WebSocket connect failed: the server closed the connection",
+            "the server closed the connection",
+        ),
+        (
+            "HTTP/1.1 403 Origin not allowed\r\nContent-Length: 0\r\n\r\n",
+            "Upstream WebSocket handshake returned HTTP 403 Origin not allowed",
+            "",
+        ),
+        (
+            "SSH-2.0-example\r\n",
+            "WebSocket connect failed: WebSocket protocol error: httparse error: \
+             invalid HTTP version. The server answered \"SSH-2.0-example\"",
+            "WebSocket protocol error: httparse error: invalid HTTP version",
+        ),
+    ] {
+        let answer = vec![answer.as_bytes().to_vec()];
+        let (_, mut client, state, handle) =
+            upgrade_answered_with("websocket-why", |_| answer, true).await;
+        read_head(&mut client).await;
+        let (notes, line) = why_no_websocket(&state).await;
+        handle.abort();
+        assert_eq!(notes, noted);
+        if logged.is_empty() {
+            assert_eq!(line, "");
+            continue;
+        }
+        // Where it went, and nothing of its query.
+        let place = line
+            .strip_prefix(logged)
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(place.starts_with(", for ws://127.0.0.1:"), "{line}");
+        assert!(place.ends_with("/live?…"), "{line}");
+    }
+
+    // Nobody listens there.
+    let (state, proxy, handle) = start_proxy("websocket-refused-port").await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let request =
+        format!("GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{UPGRADE_HEADERS}\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    read_head(&mut client).await;
+    let (notes, line) = why_no_websocket(&state).await;
+    for text in [&notes, &line] {
+        assert!(text.contains("Upstream connection failed: "), "{text}");
+        assert!(text.contains("os error"), "{text}");
+    }
+    handle.abort();
 }
 
 // RFC 6455 asks for an `Upgrade` token in Connection, not for that value alone.
@@ -1867,6 +2064,39 @@ async fn a_websocket_with_much_data_both_ways_does_not_hang() {
         assert!(echo.into_data() == vec![index; MORE_THAN_THE_BUFFERS]);
     }
     sending.await.unwrap();
+    handle.abort();
+}
+
+// The library takes 16 MiB in one frame if nobody says otherwise. An upload in a
+// larger one ended the connection, and without Sniper it arrives.
+#[tokio::test]
+async fn a_websocket_frame_of_17_mib_goes_both_ways() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+
+    let takes_all = Some(WebSocketConfig::default().max_frame_size(None));
+    let (_state, proxy, handle) = start_proxy("websocket-large-frame").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let echo = tokio_tungstenite::accept_async_with_config(socket, takes_all);
+        let mut echo = echo.await.unwrap();
+        while let Some(Ok(message)) = echo.next().await {
+            if message.is_binary() {
+                echo.send(message).await.unwrap();
+            }
+        }
+    });
+    let tunnel = open_tunnel(proxy, target).await;
+    let url = format!("ws://{target}/live");
+    let socket = tokio_tungstenite::client_async_with_config(url, tunnel, takes_all);
+    let (mut socket, _) = socket.await.unwrap();
+    let frame = vec![7; 17 << 20];
+    socket.send(Message::binary(frame.clone())).await.unwrap();
+    let echo = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+    let echo = echo.expect("the frame comes back").unwrap().unwrap();
+    assert!(echo.into_data() == frame);
     handle.abort();
 }
 
@@ -2005,6 +2235,198 @@ async fn rows(state: &Arc<AppState>, count: usize) -> Vec<sniper::model::Transac
         records.push(session.store.get(row.id).await.unwrap());
     }
     records
+}
+
+// The row had each name in lower case, and Replay sent them so.
+#[tokio::test]
+async fn a_row_has_the_names_of_headers_as_the_client_wrote_them() {
+    let (state, proxy, handle) = start_proxy("names-as-written").await;
+    let address = answers_by_path(|_| "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+    let session = state.session().await;
+    let names = |message: &sniper::model::MessageRecord| -> Vec<String> {
+        message.headers.iter().map(|it| it.name.clone()).collect()
+    };
+    let request = |path: &str, more: &str| {
+        format!(
+            "GET http://{address}{path} HTTP/1.1\r\nHost: {address}\r\nUser-Agent: a\r\n\
+             X-toKEN: b\r\nx-small: c\r\nx-Twice: 1\r\nX-Twice: 2\r\n{more}\r\n"
+        )
+    };
+    let written = [
+        "Host",
+        "User-Agent",
+        "X-toKEN",
+        "x-small",
+        "x-Twice",
+        "X-Twice",
+    ];
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+
+    let mut client = send_through(proxy, request("/plain", "")).await;
+    read_until(&mut client, "\r\n\r\n").await;
+    let mut client = send_through(proxy, request("/socket", UPGRADE)).await;
+    read_until(&mut client, "\r\n\r\n").await;
+    // With what a rule changed, and what the client had sent.
+    let rule = replace_rule("request", "header_value", "b", "changed");
+    session
+        .match_replace
+        .replace_all(vec![serde_json::from_value(rule).unwrap()])
+        .await;
+    let mut client = send_through(proxy, request("/ruled", "")).await;
+    read_until(&mut client, "\r\n\r\n").await;
+    session.match_replace.replace_all(Vec::new()).await;
+    // One that Intercept drops, and one whose client goes while it is held.
+    let on = serde_json::json!({ "intercept_enabled": true, "intercept_scope_only": false });
+    session
+        .runtime
+        .update(serde_json::from_value(on).unwrap())
+        .await
+        .unwrap();
+    let held = || async {
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mut client = send_through(proxy, request("/dropped", "")).await;
+    held().await;
+    session.intercepts.drop_all().await;
+    read_until(&mut client, "\r\n\r\n").await;
+    let client = send_through(proxy, request("/gone", "")).await;
+    held().await;
+    drop(client);
+
+    let rows = rows(&state, 5).await;
+    assert_eq!(rows.len(), 5);
+    for row in &rows {
+        assert_eq!(names(&row.request)[..6], written, "{}", row.path);
+    }
+    let row = |path: &str| rows.iter().find(|row| row.path == path).unwrap();
+    assert_eq!(names(&row("/socket").request)[8], "Sec-WebSocket-Key");
+    let ruled = row("/ruled");
+    assert_eq!(ruled.request.header_value("x-token"), Some("changed"));
+    let original = ruled.original_request.as_ref().unwrap();
+    assert_eq!(names(original), written);
+    assert_eq!(original.header_value("x-token"), Some("b"));
+    handle.abort();
+}
+
+// `printf ... | nc` says that it sends no more as soon as the request is out.
+// hyper takes that for a client that left, and drops the request: before the
+// server had it, nothing told that there was one.
+#[tokio::test]
+async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
+    let (state, proxy, handle) = start_proxy("left-at-once").await;
+    let session = state.session().await;
+    // Answers nobody, and has a word when somebody asks.
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = site.local_addr().unwrap();
+    let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = site.accept().await {
+            let asked = asked.clone();
+            tokio::spawn(async move {
+                let head = read_until(&mut socket, "\r\n\r\n").await;
+                asked.send(head).unwrap();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    const NOT_SENT: &str = "Not sent: the client's connection ended first.";
+    const HELD: &str = "Not sent: the connection ended while Intercept held this request.";
+    const SENT: &str = "The client's connection ended before the server's answer was read; the request may have reached the server.";
+    let request = |line: &str, more: &str| format!("{line} HTTP/1.1\r\nHoST: {address}\r\n{more}");
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    // Written and closed before Sniper reads any of it.
+    let at_once = [
+        format!("GET http://{address}/plain"),
+        "GET /named".to_string(),
+        format!("GET ws://{address}/socket"),
+    ];
+    for line in at_once {
+        let more = if line.contains("/socket") {
+            UPGRADE
+        } else {
+            "\r\n"
+        };
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(request(&line, more).as_bytes())
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut nothing = Vec::new();
+        client.read_to_end(&mut nothing).await.unwrap();
+    }
+    // Sniper refuses these itself, and a poller has no row for each.
+    let blocks = serde_json::json!({ "scope_patterns": ["127.0.0.1"], "block_out_of_scope": true });
+    let blocks = serde_json::from_value(blocks).unwrap();
+    session.runtime.update(blocks).await.unwrap();
+    for path in ["/one", "/two"] {
+        let poll = format!("GET {path} HTTP/1.1\r\nHost: out.example.com\r\n\r\n");
+        let mut client = send_through(proxy, poll).await;
+        client.shutdown().await.unwrap();
+        let mut nothing = Vec::new();
+        client.read_to_end(&mut nothing).await.unwrap();
+    }
+    let mut tunnel = open_tunnel(proxy, address).await;
+    let inside = request("GET /tunnel", "\r\n");
+    tunnel.write_all(inside.as_bytes()).await.unwrap();
+    tunnel.shutdown().await.unwrap();
+
+    // Later: when the server has it, and while Intercept holds it.
+    let mut client = send_through(proxy, plain_get(address, "/sent")).await;
+    let had = tokio::time::timeout(Duration::from_secs(30), was_asked.recv()).await;
+    assert!(
+        had.unwrap().unwrap().starts_with("GET /sent "),
+        "no other got there"
+    );
+    client.shutdown().await.unwrap();
+    let on = serde_json::json!({ "intercept_enabled": true, "intercept_scope_only": false });
+    let on = serde_json::from_value(on).unwrap();
+    session.runtime.update(on).await.unwrap();
+    let mut client = send_through(proxy, plain_get(address, "/held")).await;
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client.shutdown().await.unwrap();
+
+    let told = [
+        ("/held", HELD),
+        ("/named", NOT_SENT),
+        ("/plain", NOT_SENT),
+        ("/sent", SENT),
+        ("/socket", NOT_SENT),
+        ("/tunnel", NOT_SENT),
+    ];
+    // And the CONNECT of the tunnel.
+    rows(&state, told.len() + 1).await;
+    // A second row for one of them would come now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut rows = rows(&state, told.len() + 1).await;
+    rows.retain(|row| row.method != "CONNECT");
+    rows.sort_by(|one, other| one.path.cmp(&other.path));
+    let had = rows.iter().map(|row| (&*row.path, &*row.notes[0]));
+    assert_eq!(had.collect::<Vec<_>>(), told);
+    for row in rows {
+        assert_eq!(
+            (row.status, &row.host),
+            (None, &address.to_string()),
+            "{}",
+            row.path
+        );
+        let host = row.request.headers.iter().find(|it| it.value == row.host);
+        let written = if ["/held", "/sent"].contains(&&*row.path) {
+            "Host"
+        } else {
+            "HoST"
+        };
+        assert_eq!(host.unwrap().name, written, "{}", row.path);
+        assert!(row.client_address.is_some(), "{}", row.path);
+    }
+    handle.abort();
 }
 
 #[tokio::test]

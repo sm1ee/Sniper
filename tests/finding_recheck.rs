@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 const ALICE: &str = "session=a11ce0a7d2b8e6053112233445566778";
 const ALICE_AGAIN: &str = "session=a11ce1b8c3d4e5f60718293a4b5c6d7e";
+const BOB: &str = "session=b0b5e55107d2b8e60531122334455667";
 
 /// How the shop answers for an order of somebody else.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +40,10 @@ enum Shop {
     Answers(u16, u16),
     /// Everybody is asked to sign in, by a page with status 200.
     LoginPage,
+    /// One page with status 200 for everything.
+    BackSoon,
+    /// An error with status 200 for everything.
+    SaysError,
 }
 
 struct Toy {
@@ -71,6 +76,12 @@ async fn order(
     }
     if now == Shop::LoginPage {
         return r#"<form method="post"><input name="p" type="password"></form>"#.into_response();
+    }
+    if now == Shop::BackSoon {
+        return axum::response::Html("<h1>Back soon</h1>").into_response();
+    }
+    if now == Shop::SaysError {
+        return r#"{"error":"maintenance"}"#.into_response();
     }
     let owner = if id == 1001 { "alice" } else { "bob" };
     if let Shop::Answers(mine, bobs) = now {
@@ -252,6 +263,19 @@ impl Fixture {
             (200, text) => Ok(serde_json::from_str(&text).unwrap()),
             (_, text) => Err(text),
         }
+    }
+
+    /// The error that `sniper-cli findings retest` gives.
+    async fn retest_by_cli(&self, id: Uuid) -> Value {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .env("SNIPER_DATA_DIR", &self.dir)
+            .args(["--output", "compact", "--api", &self.api])
+            .args(["findings", "retest", "--yes", "--id", &id.to_string()])
+            .output()
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        answer["error"].clone()
     }
 
     async fn says(&self, id: Uuid) -> String {
@@ -479,6 +503,51 @@ async fn one_card_lets_the_agent_send_the_attack_three_times_and_the_control_onc
     assert_eq!(fixture.seen().len(), 0);
 }
 
+// The attack and the control are often the same request, and only who sends them
+// is different.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_says_of_each_request_as_whom_it_goes() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let same = fixture.capture("GET", 1001, ALICE).await;
+    let nobody = fixture.capture("GET", 1002, "").await;
+    let bobs = fixture.capture("GET", 1002, BOB).await;
+    let old = fixture.capture("GET", 1002, ALICE_AGAIN).await;
+    fixture.save_sign_in(attack, "alice").await;
+    fixture.save_sign_in(bobs, "bob").await;
+    let shop = &fixture.shop;
+    let line = |order: u64| format!("GET http://{shop}/orders/{order}");
+    let (one, other) = (line(1002), line(1001));
+    for (control, card) in [
+        (
+            same,
+            format!("As alice\n3 × {one}\n1 × {other}, the control"),
+        ),
+        (
+            nobody,
+            format!("3 × {one}, as alice\n1 × {one}, the control, signed out"),
+        ),
+        (
+            bobs,
+            format!("3 × {one}, as alice\n1 × {one}, the control, as bob"),
+        ),
+        (
+            old,
+            format!("3 × {one}, as alice\n1 × {one}, the control, with an unsaved sign-in"),
+        ),
+    ] {
+        let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+        let finding = fixture.finding(attack, control, shows);
+        let id = fixture.add(&token, finding).await.unwrap();
+        let (_, asked) = tokio::join!(
+            fixture.retest(Some(&token), id, ""),
+            fixture.answer(Answer::Skip)
+        );
+        assert_eq!(asked.1, card);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_check_says_what_came_of_it() {
     let fixture = Fixture::start().await;
@@ -507,6 +576,27 @@ async fn the_check_says_what_came_of_it() {
             assert_eq!(fixture.says(id).await, says);
         }
     }
+}
+
+// A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_of_http_3_go_out_over_what_the_server_speaks() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let store = &fixture.state.session().await.store;
+    let mut rows = Vec::new();
+    for order in [1002, 1001] {
+        let row = fixture.capture("GET", order, ALICE).await;
+        let mut row = store.get(row).await.unwrap();
+        (row.id, row.http_version) = (Uuid::new_v4(), Some("HTTP/3".to_string()));
+        rows.push(row.id);
+        store.insert(row).await;
+    }
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(rows[0], rows[1], shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(told["says"], "Still there");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -611,6 +701,11 @@ async fn a_request_that_can_change_something_goes_once_and_only_for_the_person()
         told,
         "DELETE can change something each time it is sent. Confirm that it goes out once more."
     );
+    // For the CLI the confirmation is a flag, and nothing was sent yet.
+    let error = fixture.retest_by_cli(id).await;
+    let message = error["message"].as_str().unwrap();
+    assert!(message.ends_with("once more. Add --once to send it once."));
+    assert_eq!(error["hint"], Value::Null, "{error}");
     assert_eq!(fixture.seen().len(), 0);
 
     let told = fixture.retest(None, id, "&once=true").await.unwrap();
@@ -929,6 +1024,10 @@ async fn the_control_tells_a_repair_from_a_server_that_fails() {
         ("u=17", was(200), Shop::Answers(401, 401), FAILS),
         (ALICE, was(200), Shop::Answers(401, 401), "Signed out"),
         (ALICE, was(200), Shop::LoginPage, "Signed out"),
+        // A 200 can say so too.
+        (ALICE, was(200), Shop::BackSoon, FAILS),
+        (ALICE, was(200), Shop::SaysError, FAILS),
+        (VISITOR, was(200), Shop::LoginPage, FAILS),
         // The repair itself fails, for the attack alone.
         (ALICE, was(200), Shop::Answers(200, 500), "Gone (500)"),
         // Nobody was signed in, so 401 is the repair.
@@ -957,6 +1056,13 @@ async fn the_control_tells_a_repair_from_a_server_that_fails() {
             Err(why) => why,
         };
         assert_eq!(told, says, "{cookie} {captured:?} {now:?}");
+        // The same status as a refusal, but the requests went out.
+        if says.starts_with("The server answered") {
+            let error = fixture.retest_by_cli(id).await;
+            assert_eq!(error["details"]["status"], 409, "{error}");
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("may have partially applied"), "{hint}");
+        }
     }
 }
 
@@ -1049,7 +1155,6 @@ async fn gone_is_said_only_of_what_was_reproduced() {
 // Another account can have the name since: the values say who it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_that_went_to_another_account_is_not_taken() {
-    const BOB: &str = "session=b0b5e55107d2b8e60531122334455667";
     let fixture = Fixture::start().await;
     let token = fixture.agent();
     let mine = fixture.capture("GET", 1001, ALICE).await;

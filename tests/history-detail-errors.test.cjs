@@ -35,7 +35,7 @@ function fixture() {
     };
   };
   const els = {};
-  for (const name of ["historyTableBody", "trafficRegion", "detailTitle", "detailTags", "notesPanel",
+  for (const name of ["historyTableBody", "trafficRegion", "notesPanel",
     "requestHeaderCount", "responseHeaderCount", "summaryList", "requestHeadersBody", "responseHeadersBody", "notesCard",
     "requestView", "requestLines", "responseView", "responseLines", "requestSearchInput", "responseSearchInput",
     "requestSearchMeta", "responseSearchMeta", "requestMrToggle", "responseMrToggle", "historyMeta", "lowerWorkbench"]) els[name] = node();

@@ -136,7 +136,7 @@ test('Fields applies the deepest supported group scalar and clearly rejects over
 test('edit asset and app source guard ownership revision and framing before applying',()=>{
  const app=fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8');
  assert.match(app,/current !== snapshot.owner/);assert.match(app,/current.protobufEditRevision/);assert.match(app,/current.requestText !== snapshot.requestText/);
- assert.match(app,/const updated = parseEditableRawRequest\(next, current.baseRequest\)/);
+ assert.match(app,/const updated = parseEditableRawRequest\(next, replayDraftBase\(current\)\)/);
  const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8'); assert.ok(html.includes('/protobuf-edit.js')); assert.ok(html.indexOf('/protobuf-wire.js') < html.indexOf('/protobuf-edit.js')); assert.ok(html.indexOf('/protobuf-edit.js') < html.indexOf('/protobuf-fields.js'));
 });
 

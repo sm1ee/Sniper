@@ -166,11 +166,12 @@ async fn run(
     let until = Instant::now() + if round.opened { STARTS } else { Duration::ZERO };
     let answer = loop {
         let answer = ask(command, server, &script, &mark).await?;
-        let begun = answer
-            .as_ref()
-            .filter(|it| it.stopped.as_deref() != Some("not_ready"));
-        if begun.is_some() || Instant::now() >= until {
-            break answer.ok_or(NO_ANSWER)?;
+        let begun = (answer.as_ref()).is_ok_and(|it| it.stopped.as_deref() != Some("not_ready"));
+        if begun || Instant::now() >= until {
+            break answer.map_err(|said| match &*said {
+                "" => NO_ANSWER.to_string(),
+                said => format!("{NO_ANSWER} It said: {said}"),
+            })?;
         }
         sleep(Duration::from_secs(1)).await;
     };
@@ -190,21 +191,21 @@ fn literal(value: &Value) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Runs the script. Nothing when it did not come to its steps, as while ego
-/// starts.
+/// Runs the script. The error inside is what ego said last where the script did
+/// not come to its steps, as while ego starts.
 async fn ask(
     command: &Path,
     server: &str,
     script: &str,
     mark: &str,
-) -> Result<Option<Answer>, String> {
+) -> Result<Result<Answer, String>, String> {
     let work = async {
         let mut child = Command::new(command)
             .arg(format!("--ego-server-name={server}"))
             .arg("nodejs")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         // Not as an argument: other users of this machine read those.
@@ -215,17 +216,21 @@ async fn ask(
         child.wait_with_output().await
     };
     let slow = "ego lite took too long. Read the page to see how far it came.";
-    let Ok(output) = timeout(ROUND, work).await.map_err(|_| slow)? else {
-        return Ok(None);
+    let output = match timeout(ROUND, work).await.map_err(|_| slow)? {
+        Ok(output) => output,
+        Err(error) => return Ok(Err(error.to_string())),
     };
-    // ego's own lines are around those of the script.
-    let printed = String::from_utf8_lossy(&output.stdout);
-    let mut lines = printed.lines().filter_map(|line| line.strip_prefix(mark));
-    let Some(last) = lines.next_back() else {
-        return Ok(None);
+    // ego's own lines are around those of the script. Which of the two it
+    // writes them to differs from version to version.
+    let printed =
+        [output.stdout, output.stderr].map(|it| String::from_utf8_lossy(&it).into_owned());
+    let lines = || printed.iter().flat_map(|it| it.lines());
+    let Some(last) = lines().filter_map(|line| line.strip_prefix(mark)).last() else {
+        let said = lines().map(str::trim).rfind(|line| !line.is_empty());
+        return Ok(Err(said.unwrap_or_default().chars().take(200).collect()));
     };
     let answer = serde_json::from_str(last);
-    answer.map(Some).map_err(|_| BROKE.to_string())
+    answer.map(Ok).map_err(|_| BROKE.to_string())
 }
 
 fn outcome(answer: Answer, drive: &mut Drive, round: Round<'_>) -> Result<Outcome, String> {
@@ -927,7 +932,16 @@ mod tests {
         assert!(error.contains("older than Sniper needs"), "{error}");
         ego.change(|state| *state = json!({ "spaces": [], "silent": 1 }));
         let error = ego.round(&mut drive, Round::default()).await.unwrap_err();
-        assert_eq!(error, NO_ANSWER);
+        // Without its own words nobody could tell what to do about it.
+        assert_eq!(
+            error,
+            format!("{NO_ANSWER} It said: no server of this name")
+        );
+        // An earlier version wrote to the other of the two.
+        ego.change(|state| *state = json!({ "spaces": [], "prints_to_stdout": true }));
+        let error = ego.round(&mut drive, Round::default()).await.unwrap_err();
+        assert!(error.contains("no page open"), "{error}");
+        ego.change(|state| *state = json!({ "spaces": [] }));
         // What broke off in the middle is not done a second time.
         ego.change(|state| state["dies"] = json!(true));
         let round = Round {

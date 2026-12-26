@@ -23,6 +23,8 @@ struct Fixture {
     api: String,
     upstream: String,
     meanwhile: Meanwhile,
+    /// What it saves once the CLI has read the workspace.
+    after_a_read: Meanwhile,
     servers: [JoinHandle<()>; 2],
 }
 
@@ -74,16 +76,19 @@ impl Fixture {
             })
             .unwrap(),
         );
-        let meanwhile = Meanwhile::default();
-        let hook = meanwhile.clone();
+        let (meanwhile, after_a_read) = (Meanwhile::default(), Meanwhile::default());
+        let (hook, read_hook) = (meanwhile.clone(), after_a_read.clone());
         let (api, server) = serve(sniper::api::router(state).layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
-                let hook = hook.clone();
+                let is_read =
+                    request.uri().path() == "/api/workspace-state" && request.method() == "GET";
+                let hook = if is_read { &read_hook } else { &hook }.clone();
                 async move {
                     let sends = ["/api/replay/send", "/api/fuzzer/attacks"]
                         .contains(&request.uri().path())
                         && request.method() == "POST"
-                        || request.uri().path().starts_with("/api/transactions/");
+                        || request.uri().path().starts_with("/api/transactions/")
+                        || is_read;
                     let host = request.headers()["host"].to_str().unwrap().to_string();
                     let response = next.run(request).await;
                     let change = sends.then(|| hook.lock().unwrap().take()).flatten();
@@ -101,6 +106,7 @@ impl Fixture {
             api: format!("http://{api}"),
             upstream,
             meanwhile,
+            after_a_read,
             servers: [server, upstream_server],
         }
     }
@@ -133,6 +139,13 @@ impl Fixture {
     }
 
     async fn command(&self, args: &[&str]) -> Value {
+        let (code, value) = self.outcome(args).await;
+        assert_eq!(code, 0, "{args:?}: {value}");
+        value
+    }
+
+    /// The exit code, and the answer or the error.
+    async fn outcome(&self, args: &[&str]) -> (i32, Value) {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
             .env("SNIPER_DATA_DIR", &self.dir)
             .args(["--output", "compact", "--api", &self.api])
@@ -140,14 +153,31 @@ impl Fixture {
             .output()
             .await
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{args:?}: {} / {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        value.get("data").unwrap_or(&value).clone()
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            let [out, err] =
+                [&output.stdout, &output.stderr].map(|text| String::from_utf8_lossy(text));
+            panic!("{args:?}: {out} / {err}")
+        });
+        let told = value.get("data").or(value.get("error")).unwrap_or(&value);
+        (output.status.code().unwrap(), told.clone())
+    }
+
+    /// A template for the upstream with one position, and one payload.
+    async fn draft_an_attack(&self) {
+        let file = self.dir.join("request.txt");
+        let template = format!("GET /$payload$ HTTP/1.1\r\nHost: {}\r\n\r\n", self.upstream);
+        std::fs::write(&file, template).unwrap();
+        let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
+        let file = ["--request-file", file.to_str().unwrap()];
+        self.command(&[&set[..], &file].concat()).await;
+        self.command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
+            .await;
+    }
+
+    async fn requests(&self) -> Vec<Value> {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{}/api/transactions", self.api);
+        client.get(url).send().await.unwrap().json().await.unwrap()
     }
 
     async fn send(&self, id: &str) -> Value {
@@ -284,41 +314,109 @@ async fn a_send_whose_tab_was_closed_meanwhile_is_not_to_be_repeated() {
         let tabs = workspace["replay"]["tabs"].as_array_mut().unwrap();
         tabs.remove(0);
     });
-    let record = fixture.send("sent").await;
-    assert_eq!(record["status"], 200);
+    let (code, error) = fixture
+        .outcome(&["replay", "send", "--tab-id", "sent", "--yes"])
+        .await;
+    let says = "the request was sent, but its tab does not show it: replay tab not found: sent";
     assert_eq!(
-        record["workspace_save_error"],
-        "the request was sent, but its tab does not show it: replay tab not found: sent"
+        (code, &error["code"]),
+        (5, &json!("PARTIAL_APPLY")),
+        "{error}"
     );
+    assert_eq!(error["message"], says);
+    assert_eq!(error["retryable"], false);
+    let details = &error["details"];
+    assert_eq!(details["workspace_save_error"], says);
+    assert_eq!(details["record"]["status"], 200);
+    assert_eq!(fixture.requests().await[0]["id"], details["record"]["id"]);
+}
+
+// An open window saves its layout all the time, and other tabs are sent beside
+// this one. Each such save refused the send with a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_is_refused_only_when_its_own_tab_changed() {
+    let fixture = Fixture::start().await;
+    fixture.open("sent", "/sent").await;
+    fixture.open("edited", "/before").await;
+    *fixture.after_a_read.lock().unwrap() = Some(|workspace| {
+        workspace["replay"]["tabs"][1]["request_text"] = json!("GET /after HTTP/1.1\r\n\r\n");
+    });
+    let record = fixture.send("sent").await;
+    assert!(fixture.after_a_read.lock().unwrap().is_none());
+    assert_eq!(
+        fixture.tab("sent").await["response_record"]["id"],
+        record["id"]
+    );
+
+    *fixture.after_a_read.lock().unwrap() = Some(|workspace| {
+        let tab = &mut workspace["replay"]["tabs"][0];
+        let text = tab["request_text"].as_str().unwrap();
+        tab["request_text"] = json!(text.replace("/sent", "/changed"));
+        tab["base_request"] = Value::Null;
+    });
+    let (code, error) = fixture
+        .outcome(&["replay", "send", "--tab-id", "sent", "--yes"])
+        .await;
+    assert_eq!(
+        (code, &error["code"]),
+        (5, &json!("WORKSPACE_CONFLICT")),
+        "{error}"
+    );
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the tab changed while it was read, so nothing was sent"),
+        "{message}"
+    );
+    assert_eq!(fixture.requests().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tabs_that_are_sent_at_the_same_time_each_show_their_answer() {
+    let fixture = Fixture::start().await;
+    let mut tabs = Vec::new();
+    for at in 0..8 {
+        let id = format!("tab-{at}");
+        fixture.open(&id, &format!("/{at}")).await;
+        tabs.push(id);
+    }
+    // One of them more often: its request does not change.
+    let sends = tabs.iter().chain(std::iter::repeat_n(&tabs[0], 5));
+    let sent = futures_util::future::join_all(sends.map(|id| async {
+        let record = fixture.send(id).await;
+        assert!(record["sequence"].as_u64().unwrap() > 0, "{record}");
+        (id.clone(), record["id"].clone())
+    }))
+    .await;
+    assert_eq!(fixture.requests().await.len(), 13);
+    for (id, record) in sent {
+        let tab = fixture.tab(&id).await;
+        let entries = tab["history_entries"].as_array().unwrap();
+        let mut records = entries.iter().map(|it| &it["response_record"]["id"]);
+        assert!(records.any(|it| *it == record), "{id}");
+        assert_eq!(entries.len(), if id == "tab-0" { 6 } else { 1 });
+    }
+}
+
+// It was the number before the row had one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_gives_the_number_that_history_has() {
+    let fixture = Fixture::start().await;
+    fixture.open("sent", "/sent").await;
+    for _ in 0..2 {
+        let record = fixture.send("sent").await;
+        let row = fixture.requests().await.remove(0);
+        assert_eq!(row["id"], record["id"]);
+        assert_eq!(row["sequence"], record["sequence"], "{record}");
+        assert!(row["sequence"].as_u64().unwrap() > 0);
+        let shown = fixture.tab("sent").await["response_record"]["sequence"].clone();
+        assert_eq!(shown, record["sequence"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attack_reaches_the_fuzzer_though_the_window_saved_meanwhile() {
     let fixture = Fixture::start().await;
-    let request_file = fixture.dir.join("request.txt");
-    std::fs::write(
-        &request_file,
-        format!(
-            "GET /$payload$ HTTP/1.1\r\nHost: {}\r\n\r\n",
-            fixture.upstream
-        ),
-    )
-    .unwrap();
-    let request_file = request_file.to_str().unwrap();
-    fixture
-        .command(&[
-            "fuzzer",
-            "set-template",
-            "--request-file",
-            request_file,
-            "--scheme",
-            "http",
-            "--yes",
-        ])
-        .await;
-    fixture
-        .command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
-        .await;
+    fixture.draft_an_attack().await;
     *fixture.meanwhile.lock().unwrap() = Some(|workspace| {
         workspace["replay"]["folded_groups"] = json!(["Later"]);
     });
@@ -327,4 +425,45 @@ async fn an_attack_reaches_the_fuzzer_though_the_window_saved_meanwhile() {
     let workspace = workspace(&fixture.api).await;
     assert_eq!(workspace["fuzzer"]["attack_record_id"], attack["id"]);
     assert_eq!(workspace["replay"]["folded_groups"], json!(["Later"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attack_is_refused_only_when_its_draft_changed() {
+    let fixture = Fixture::start().await;
+    fixture.draft_an_attack().await;
+    *fixture.after_a_read.lock().unwrap() = Some(|workspace| {
+        workspace["replay"]["folded_groups"] = json!(["Later"]);
+    });
+    let attack = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert!(fixture.after_a_read.lock().unwrap().is_none());
+    let saved = workspace(&fixture.api).await;
+    assert_eq!(saved["fuzzer"]["attack_record_id"], attack["id"]);
+
+    let changes: [fn(&mut Value); 3] = [
+        |workspace| workspace["fuzzer"]["payloads_text"] = json!("two"),
+        |workspace| {
+            let text = workspace["fuzzer"]["request_text"].as_str().unwrap();
+            let text = text.replace("GET /", "GET /other/");
+            workspace["fuzzer"]["request_text"] = json!(text);
+            workspace["fuzzer"]["base_request"] = Value::Null;
+        },
+        |workspace| {
+            let options = json!({
+                "attack_type": "battering_ram", "pitchfork": true, "url_encode": true,
+                "concurrency": 1, "delay": "", "stop_match": "", "stop_regex": false,
+            });
+            workspace["fuzzer"]["options"] = options;
+        },
+    ];
+    for change in changes {
+        *fixture.after_a_read.lock().unwrap() = Some(change);
+        let (code, error) = fixture.outcome(&["fuzzer", "run", "--yes"]).await;
+        assert!(fixture.after_a_read.lock().unwrap().is_none());
+        let told = (code, &error["code"]);
+        assert_eq!(told, (5, &json!("WORKSPACE_CONFLICT")), "{error}");
+        let message = error["message"].as_str().unwrap();
+        let says = "the Fuzzer draft changed while it was read, so nothing was sent";
+        assert!(message.starts_with(says), "{message}");
+    }
+    assert_eq!(fixture.requests().await.len(), 1);
 }

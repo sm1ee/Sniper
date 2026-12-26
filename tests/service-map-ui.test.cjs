@@ -40,7 +40,7 @@ function node() {
 function fixture(options = {}, more = {}) {
   let session = 'session-one';
   const requests = [];
-  const els = Object.fromEntries(['panel', 'apiDocs', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(name => [name, node()]));
+  const els = Object.fromEntries(['panel', 'apiDocs', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection', 'boundsDetails', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(name => [name, node()]));
   Object.assign(els, more);
   els.viewport.clientWidth = 620; els.viewport.clientHeight = 500;
   const document = { activeElement: null, body: {}, documentElement: node(), querySelector: () => null };
@@ -124,7 +124,7 @@ test('late map JSON parse cannot resurrect old session data', async () => {
 test('removal/gap invalidation clears counts and evidence immediately, rejects old map response', async () => {
   const f = fixture(); await f.load(); const old = f.controller.refresh();
   const current = f.controller.invalidate();
-  assert.equal(f.state.snapshot, null); assert.doesNotMatch(f.els.status.textContent, /4 requests considered/);
+  assert.equal(f.state.snapshot, null); assert.doesNotMatch(f.els.status.textContent, /requests read/);
   f.requests[1].resolve(response(snapshot())); await old;
   assert.equal(f.state.snapshot, null);
   f.requests[2].resolve(response(snapshot([]))); await current;
@@ -266,7 +266,7 @@ for (const boundary of ['reset', 'disconnect']) test(`${boundary} clears pending
 });
 test('refresh progress change preserves initial loading, stale summary and failure semantics', async () => {
   const f = fixture(); const initial = f.controller.refresh();
-  assert.equal(f.els.status.textContent, 'Loading retained HTTP metadata…');
+  assert.equal(f.els.status.textContent, 'Reading captured requests…');
   f.requests.at(-1).resolve(response(snapshot())); await initial;
   f.controller.markDirty(); const stale = f.els.status.textContent;
   assert.match(stale, /HTTP changed: counts are from the previous snapshot/);
@@ -280,7 +280,7 @@ test('refresh progress change preserves initial loading, stale summary and failu
 test('network errors keep prior map explicitly labelled; no payload text leaks', async () => {
   const f = fixture(); await f.load(); const pending = f.controller.refresh();
   f.requests.at(-1).reject(new Error('secret header body')); await pending;
-  assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 requests considered/);
+  assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 of 4 requests read/);
   assert.doesNotMatch(f.els.status.textContent, /secret/); assert.equal(f.els.refresh.disabled, false);
 });
 test('incomplete bounds and latest window are visible, graph capped independently of snapshot', async () => {
@@ -288,7 +288,7 @@ test('incomplete bounds and latest window are visible, graph capped independentl
   await f.load(snapshot(origins, 'session-one', { complete: false, retained_rows: 20000, considered_rows: 10000, stopped_by: ['max_records'], omitted_rows: 2 }));
   assert.equal((f.els.canvas.innerHTML.match(/data-service-origin=/g) || []).length, 24);
   assert.match(boundsText(f), /24 \/ 80/); assert.match(f.els.status.textContent, /max_records/);
-  assert.match(f.els.status.textContent, /20,000 retained/); assert.match(f.els.status.textContent, /2026-10-12T01/);
+  assert.match(f.els.status.textContent, /10,000 of 20,000 requests read · Incomplete: max_records · 2 omitted/); assert.match(f.els.status.textContent, /2026-10-12T01/);
   f.els.search.value = 'node79.'; f.els.search.dispatch('input'); assert.match(f.els.canvas.innerHTML, /node79/);
 });
 test('reference-only nodes carry no captured counts, no invented relationships; header direction is explicit', async () => {
@@ -582,7 +582,7 @@ test('bounded API previews preserve full escaped method and exact path in text a
   await f.load(snapshot([origin(originA, [endpoint(exactPath, method)])]));
   for (const html of [f.els.detail.innerHTML, f.els.catalog.innerHTML]) {
     assert.ok(html.includes(`title="${method}">${method}</span>`));
-    assert.ok(html.includes(`<span title="${escapedPath}">${escapedPath}</span>`));
+    assert.ok(html.includes(`<span title="${escapedPath}">${escapedPath.replaceAll("/", "/<wbr>")}</span>`));
     assert.doesNotMatch(html, /<safe>|title="[^"]*"quoted"/);
   }
   f.controller.selectOrigin(originA, 0);
@@ -604,7 +604,7 @@ test('map preview styles bound headers and long method/path rows without removin
 
 function redirect(target, target_path = '/', id = 'evidence-one') { return { target_origin: target, target_path, relationship: 'redirect_instruction', evidence: [id] }; }
 function header(source, relationship = 'origin_header', id = 'evidence-one') { return { source_origin: source, relationship, source: 'request_header_declaration', evidence: [id] }; }
-function boundsText(f) { return `${f.els.graphBounds.textContent} ${f.els.graphDiagnostics.textContent}`; }
+function boundsText(f) { return f.els.graphBounds.textContent; }
 function cardIds(f) { return [...f.els.canvas.innerHTML.matchAll(/data-service-origin="([^"]+)"/g)].map(match => match[1]); }
 function pin(f, id) { f.controller.selectOrigin(id); f.els.directRelations.dispatch('click'); }
 
@@ -672,16 +672,16 @@ test('search filters direct neighbors without hiding the anchor, with separate q
   assert.equal(cardIds(f).length, 24);
   assert.equal(cardIds(f)[0], originA);
   assert.match(boundsText(f), /30 known direct neighbors/);
-  assert.match(boundsText(f), /30 loaded neighbors · 0 query-hidden · 0 product\/version-hidden · 30 matching · 23 shown · 7 omitted by 24-card cap/);
+  assert.match(boundsText(f), /^23 \/ 30 .* · 7 omitted by 24-card cap$/);
   f.els.search.value = 'neighbor2'; f.els.search.dispatch('input');
   assert.equal(cardIds(f).length, 11);
   assert.equal(cardIds(f)[0], originA);
   assert.match(boundsText(f), /30 known direct neighbors/);
-  assert.match(boundsText(f), /30 loaded neighbors · 20 query-hidden · 0 product\/version-hidden · 10 matching · 10 shown · 0 omitted/);
+  assert.match(boundsText(f), /^10 \/ 30 .* · 20 hidden by query/); assert.doesNotMatch(boundsText(f), /omitted/);
   assert.match(boundsText(f), /Pinned anchor is outside the search query/);
   f.els.search.value = 'missing'; f.els.search.dispatch('input');
   assert.deepEqual(cardIds(f), [originA]);
-  assert.match(boundsText(f), /30 loaded neighbors · 30 query-hidden · 0 product\/version-hidden · 0 matching · 0 shown/);
+  assert.match(boundsText(f), /^0 \/ 30 .* · 30 hidden by query/);
   assert.doesNotMatch(boundsText(f), /No direct neighbors appear/);
   assert.equal(f.requests.length, 1);
 });
@@ -694,7 +694,7 @@ test('in-contract direct neighbors remain available beyond the global 100 and pa
   assert.equal(f.state.graphOriginsCache.length, 102);
   assert.equal(f.state.relationsByOrigin.get(originA).items.length, 30);
   assert.match(boundsText(f), /100 known direct neighbors/);
-  assert.match(boundsText(f), /100 loaded neighbors · 0 query-hidden · 0 product\/version-hidden · 100 matching · 23 shown · 77 omitted/);
+  assert.match(boundsText(f), /^23 \/ 100 .* · 77 omitted by 24-card cap$/);
   f.els.search.value = 'reference199'; f.els.search.dispatch('input');
   const extra = 'https://reference199.example.com';
   assert.deepEqual(cardIds(f), [originA, extra]);
@@ -723,20 +723,20 @@ test('direct arrows include only anchor-incident metadata, count distinct types,
   a.header_links = [header(c.origin, 'referer_header')];
   await f.load(snapshot([a, b, c])); pin(f, originA);
   assert.match(boundsText(f), /2 known direct neighbors/);
-  assert.match(boundsText(f), /Non-self distinct typed links: 1 incoming \/ 3 outgoing · 1 redirect \/ 1 Origin \/ 2 Referer/);
+  assert.match(boundsText(f), /1 incoming \/ 3 outgoing links/);
   // The redirects, Origin and Referer from A to B share one arrow.
-  assert.match(boundsText(f), /2 \/ 2 arrows between displayed cards \(cap 40\)/);
+  assert.equal((f.els.canvas.innerHTML.match(/marker-end=/g) || []).length, 2);
   assert.doesNotMatch(f.els.canvas.innerHTML, /api.example.com → https:\/\/third.example.com/);
   assert.match(f.els.detail.innerHTML, /api.example.com\/one/);
   assert.match(f.els.detail.innerHTML, /api.example.com\/two/);
 });
 
-test('direct arrow cap reports visible-card eligible arrows separately from off-card arrows', async () => {
+test('the direct arrow cap counts only the arrows between shown cards', async () => {
   const f = fixture(), app = origin(originA), peers = Array.from({ length: 30 }, (_, i) => origin(`https://peer${i}.example.com`));
   // Each peer and the anchor point at each other: two arrows a peer.
   peers.forEach(peer => { peer.header_links = [header(originA), header(originA, 'referer_header')]; peer.redirects = [redirect(originA)]; app.redirects.push(redirect(peer.origin)); });
   await f.load(snapshot([app, ...peers])); pin(f, originA);
-  assert.match(boundsText(f), /40 \/ 46 arrows between displayed cards \(cap 40\) · 14 arrows outside displayed cards/);
+  assert.match(boundsText(f), /6 arrows omitted by 40-arrow cap/);
   assert.equal((f.els.canvas.innerHTML.match(/marker-end=/g) || []).length, 40);
 });
 
@@ -933,27 +933,23 @@ test('routine projection advisories do not imply an incomplete direct neighborho
   data.warnings = ['Retained rows only.', 'Header declarations are not initiator proof.', 'Technology clues are not verified architecture.'];
   await f.load(data); pin(f, originA);
   assert.match(f.els.status.textContent, /3 metadata notice/);
-  assert.match(boundsText(f), /Loaded metadata only; no transitive links or confirmed calls/);
   assert.doesNotMatch(boundsText(f), /Known neighborhood is incomplete/);
   data.snapshot.complete = false; data.snapshot.stopped_by = ['max_records'];
   await f.load(data);
   assert.match(boundsText(f), /Known neighborhood is incomplete/);
 });
 
-test('direct primary summary stays compact while native disclosure retains all count and limit details', async () => {
+test('Limits says what was read, and of the cards only what was left out', async () => {
   const f = fixture(), app = origin(originA); app.redirects = [redirect(originB)];
   await f.load(snapshot([app, origin(originB)])); pin(f, originA);
   assert.equal(f.els.boundsDetails.classList.contains('hidden'), false);
   assert.match(f.els.graphBounds.textContent, /^1 \/ 1 known direct neighbors shown · 0 incoming \/ 1 outgoing links$/);
-  assert.doesNotMatch(f.els.graphBounds.textContent, /Non-self|typed|0 query-hidden|0 omitted|cap 40/);
-  assert.match(f.els.graphDiagnostics.textContent, /1 redirect \/ 0 Origin \/ 0 Referer/);
-  assert.match(f.els.graphDiagnostics.textContent, /1 \/ 1 arrows between displayed cards \(cap 40\)/);
-  assert.match(f.els.graphDiagnostics.textContent, /self-links are excluded/);
+  assert.match(f.els.status.textContent, /^4 of 4 requests read · 2026-10-12T01\S* to 2026-10-12T\S+ · Legacy/, 'no zeros');
   f.els.allOrigins.dispatch('click');
   assert.equal(f.els.boundsDetails.classList.contains('hidden'), false);
-  assert.match(f.els.graphDiagnostics.textContent, /2 loaded origins · 0 query-hidden · 0 product\/version-hidden · 2 matching/);
+  assert.equal(f.els.graphBounds.textContent, '', 'every origin is shown');
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.match(html, /<details[^>]*id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits<\/summary><p class="service-map-status" id="serviceMapStatus"><\/p><p id="serviceMapGraphBounds"><\/p><p id="serviceMapGraphDiagnostics"><\/p><\/details>/, 'counts and coverage sit under Limits');
+  assert.match(html, /<details[^>]*id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits<\/summary><p class="service-map-status" id="serviceMapStatus"><\/p><p id="serviceMapGraphBounds"><\/p><\/details>/, 'counts and coverage sit under Limits');
 });
 
 test('primary direct summary keeps meaningful omissions visible without opening details', async () => {
@@ -1499,7 +1495,6 @@ test('body arrows keep their type and metadata arrows merge per direction, with 
   await resolveBodyReferences(f, bodyReferences({ references: bodyTargets(peers.map(item => item.origin)), candidates_scanned: 23 })); clickOverlay(f);
   assert.match(boundsText(f), /23 known direct neighbors/);
   assert.match(boundsText(f), /69 metadata \/ 23 body URL links/);
-  assert.match(boundsText(f), /40 \/ 46 arrows/);
   assert.match(boundsText(f), /6 arrows omitted by 40-arrow cap/);
   const arrows = [...f.els.canvas.innerHTML.matchAll(/<path class="service-map-edge ([^"]*)" data-relationship="([^"]+)"(?: style="[^"]*")? d="([^"]+)"[^>]*><title>([^<]+)<\/title>/g)];
   assert.equal(arrows.length, 40);
@@ -1662,14 +1657,16 @@ test('a flow keeps its lanes, folds repeats, hides hidden kinds and draws a redi
   assert.equal(map.normalizeFlow(flowPayload('session-two'), 'session-one', originA), null, 'another session');
 });
 
-test('a flow draws method and status pills, each lane\'s requests and the time since the first request', () => {
+test('a flow keeps its pills for failures and repeats, and draws each lane\'s requests and the time since the first request', () => {
   const payload = flowPayload();
   payload.phases[0].steps[1].first_seen = '2026-10-20T00:00:01.500Z';
   payload.phases[1].steps[0].first_seen = '2026-10-20T00:01:05Z';
+  payload.phases[0].steps[0].status = 404;
   const markup = map.flowMarkup(map.flowLayout(map.normalizeFlow(payload, 'session-one', originA), ['static']));
-  assert.match(markup, /service-map-flow-pill method-get/);
-  assert.match(markup, /service-map-flow-pill status-ok/);
-  assert.match(markup, /service-map-flow-pill status-info/, 'the 302');
+  assert.match(markup, /service-map-flow-path method-get"[^>]*>GET</);
+  assert.match(markup, /service-map-flow-path status-ok"[^>]*>200</);
+  assert.match(markup, /service-map-flow-path status-info"[^>]*>302</);
+  assert.deepEqual([...markup.matchAll(/service-map-flow-pill([^"]*)"/g)].map((pill) => pill[1]), [' status-warn', ' count']);
   assert.match(markup, />×3</);
   assert.match(markup, />5 requests</, 'the client sent every shown request');
   assert.match(markup, />4 requests</, 'the API lane: the config three times and the login');
@@ -1679,10 +1676,10 @@ test('a flow draws method and status pills, each lane\'s requests and the time s
   assert.match(markup, /class="service-map-flow-head"/);
 });
 
-test('a flow names its phases in sentence case, as its Mermaid notes do', () => {
+test('a flow names a page load by its address alone', () => {
   const markup = map.flowMarkup(map.flowLayout(map.normalizeFlow(flowPayload(), 'session-one', originA), []));
-  assert.match(markup, /class="service-map-flow-kicker">Page load</);
-  assert.doesNotMatch(markup, /PAGE LOAD/);
+  assert.match(markup, /class="service-map-flow-place">api\.example\.com\/login</);
+  assert.doesNotMatch(markup, /page load/i);
 });
 
 test('a flow draws its lane headers last, on a backdrop, so they can stay in view', () => {
@@ -1698,12 +1695,12 @@ test('a flow draws its lane headers last, on a backdrop, so they can stay in vie
 
 test('Origins and Flow are the views; Direct relations and Copy Mermaid sit in the view they belong to', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  const toolbar = html.slice(html.indexOf('id="serviceMapViewControls"'), html.indexOf('id="serviceMapZoomControls"'));
+  const toolbar = html.slice(html.indexOf('id="serviceMapViewControls"'), html.indexOf('id="serviceMapAlert"'));
   assert.match(toolbar, /id="serviceMapAllOrigins"[^>]*>Origins</);
   assert.match(toolbar, /id="serviceMapFlow"/);
-  assert.doesNotMatch(toolbar, /serviceMapDirectRelations|serviceMapFocusSelection|serviceMapFlowMermaid/);
+  assert.doesNotMatch(toolbar, /serviceMapZoom|serviceMapDirectRelations|serviceMapFocusSelection|serviceMapFlowMermaid/);
   const legend = html.slice(html.indexOf('class="service-map-legend"'), html.indexOf('id="serviceMapResizer"'));
-  for (const id of ['serviceMapDirectRelations', 'serviceMapFocusSelection', 'serviceMapFlowMermaid']) assert.match(legend, new RegExp(`id="${id}"`), id);
+  for (const id of ['serviceMapZoomOut', 'serviceMapZoomReset', 'serviceMapZoomIn', 'serviceMapDirectRelations', 'serviceMapFocusSelection', 'serviceMapFlowMermaid']) assert.match(legend, new RegExp(`id="${id}"`), id);
   const f = fixture();
   await f.load(); f.controller.selectOrigin(originA);
   f.els.directRelations.dispatch('click');
@@ -1721,36 +1718,28 @@ test('Origins and Flow are the views; Direct relations and Copy Mermaid sit in t
   assert.equal(f.els.directRelations.classList.contains('hidden'), false);
 });
 
-test('the legend names only the lines the map draws', async () => {
+test('the map has no legend, and every arrow says what it is under the pointer', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.deepEqual([...html.matchAll(/class="service-map-legend-item" data-line="([\w-]+)"/g)].map(match => match[1]),
-    ['redirect', 'header-declaration', 'body-reference', 'link-declaration', 'preconnect-hint', 'peer-observation', 'client-request']);
-  const f = fixture();
-  const lines = ['redirect', 'header-declaration', 'client-request'].map(line => Object.assign(node(), { dataset: { line } }));
-  f.els.linkKinds.parentElement = Object.assign(node(), { querySelectorAll: () => lines });
-  const app = origin(originA); app.redirects = [redirect(originB)];
+  assert.doesNotMatch(html, /service-map-legend-|service-map-line/);
+  const f = fixture(), app = origin(originA); app.redirects = [redirect(originB)];
   await f.load(snapshot([app, origin(originB)]));
-  const drawn = [...f.els.canvas.innerHTML.matchAll(/class="service-map-edge ([\w-]+)/g)].map(match => match[1]);
-  assert.ok(drawn.length);
-  for (const item of lines) assert.equal(item.classList.contains('hidden'), !drawn.includes(item.dataset.line), item.dataset.line);
-  assert.ok(lines.some(item => item.classList.contains('hidden')));
+  const drawn = f.els.canvas.innerHTML.match(/class="service-map-edge /g).length;
+  const hits = [...f.els.canvas.innerHTML.matchAll(/<path class="service-map-hit"( data-service-edge="\d+")?[^>]*><title>([^<]+)</g)];
+  assert.equal(hits.length, drawn);
+  // One without an entry of its own is no button.
+  for (const [, opens, title] of hits) assert.equal(/Select to list/.test(title), !!opens, title);
 });
 
-test('in Flow the kind toggles count the flow\'s requests and the legend shows Flow lines', async () => {
+test('in Flow the kind toggles count the flow\'s requests', async () => {
   const f = fixture();
-  const legend = node();
-  f.els.linkKinds.parentElement = legend;
   await f.load(); f.controller.selectOrigin(originA);
   f.els.flow.dispatch('click');
   f.requests.at(-1).resolve(response(flowPayload()));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(f.els.linkKinds.innerHTML, /Requests:/);
   assert.match(f.els.linkKinds.innerHTML, /API calls 3/);
   assert.match(f.els.linkKinds.innerHTML, /Static files 2/);
-  assert.equal(legend.classList.contains('flow-active'), true);
   f.els.allOrigins.dispatch('click');
-  assert.doesNotMatch(f.els.linkKinds.innerHTML, /Requests:/);
-  assert.equal(legend.classList.contains('flow-active'), false);
+  assert.doesNotMatch(f.els.linkKinds.innerHTML, /API calls 3/);
 });
 
 test('Flow reads the selected origin and opens a step in HTTP history', async () => {
@@ -1942,7 +1931,7 @@ test('old-server absence and new empty technology arrays remain independently co
   const pending = f.controller.loadEvidence('evidence-one'); f.requests.at(-1).resolve(response(evidence())); assert.equal(await pending, true);
   assert.equal(f.state.evidence.technology_observations.length, 0); assert.doesNotMatch(f.els.detail.innerHTML, /Observed header clues/);
   assert.equal(f.state.snapshot.origins[0].technology_clues[0].name, 'nginx');
-  assert.doesNotMatch(f.els.detail.innerHTML, /Header-reported technologies|Reported version/);
+  assert.doesNotMatch(f.els.detail.innerHTML, /<h4>Technologies|Reported version/);
   value.origins[0].technology_observations = []; await f.load(value);
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 0);
 });
@@ -1961,7 +1950,7 @@ test('Apache plus PHP remains two source observations and no inferred stack rela
   const apache = technologyRow(technologyProducts[1], '2.4.62'), php = technologyRow(technologyProducts[6], '8.3.12', { product_span: { start: 14, end: 17 }, version_span: { start: 18, end: 24 } });
   const f = await technologyFixture(technologySnapshot([technologyAggregate(apache), technologyAggregate(php)]));
   assert.match(f.els.detail.innerHTML, /<strong>Apache 2\.4\.62<\/strong>/); assert.match(f.els.detail.innerHTML, /<strong>PHP 8\.3\.12<\/strong>/);
-  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 request/); assert.match(f.els.detail.innerHTML, /Language runtime · /);
+  assert.match(f.els.detail.innerHTML, /title="Web server · server header"[^>]*><span><strong>Apache 2\.4\.62<\/strong><\/span><span>1 request ›/); assert.match(f.els.detail.innerHTML, /title="Language runtime · /);
   assert.equal(f.requests.length, 1); assert.equal(await resolveTechnologySource(f, technologyEvidence([apache, php])), true);
   assert.deepEqual(JSON.parse(JSON.stringify(f.state.evidence.technology_observations)), [apache, php], 'both exact observations remain separate for the packet span adapter');
   assert.doesNotMatch(f.els.detail.innerHTML, /service-map-verified/);
@@ -1969,19 +1958,28 @@ test('Apache plus PHP remains two source observations and no inferred stack rela
   assert.equal(f.requests.length, 2); assert.doesNotMatch(f.requests.map(r => r.url).join(' '), /body-references|transactions|replay|scan|capture/);
 });
 
-test('conflicting versions stay separate, each with exact View source navigation', async () => {
+test('conflicting versions stay separate, each row opens its own request', async () => {
   const first = technologyAggregate(technologyRow(undefined, '1.24.0'));
   const second = technologyAggregate(technologyRow(undefined, '1.26.2'), { first_seen: technologyLast, last_seen: technologyLast, evidence: [technologyToken('2')] });
   const f = await technologyFixture(technologySnapshot([first, second]));
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 2);
   assert.match(f.els.detail.innerHTML, /<strong>nginx 1\.24\.0<\/strong>/); assert.match(f.els.detail.innerHTML, /<strong>nginx 1\.26\.2<\/strong>/);
-  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 request/);
+  assert.equal(f.els.detail.innerHTML.match(/title="Web server · server header"/g).length, 2);
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceRelationOrigin: originA, serviceRelationEvidence: technologyToken('2') } }) } });
   assert.equal(f.requests.length, 2); assert.equal(new URL(f.requests.at(-1).url, originA).searchParams.get('evidence_id'), technologyToken('2'));
   f.requests.at(-1).resolve(response(technologyEvidence([technologyRow()], technologyToken('2')))); await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.state.evidence.sequence, '2'); assert.equal(f.state.detailTab, 'evidence');
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 2);
   assert.doesNotMatch(f.requests.map(r => r.url).join(' '), /body-references|transactions/);
+});
+
+test('a technology seen in several requests is one row, and its tooltip numbers them', async () => {
+  const item = technologyAggregate(technologyRow(undefined, '1.26.2'), { row_count: 2, evidence: ['1', '2'].map(technologyToken) });
+  const f = await technologyFixture(technologySnapshot([item]));
+  const section = f.els.detail.innerHTML.split('<h4>Technologies</h4>')[1].split('</section>')[0];
+  assert.equal(section.match(/<button/g).length, 1);
+  assert.match(section, /title="Web server · server header · Requests 1, 2"/);
+  assert.ok(section.includes(`data-service-relation-evidence="${technologyToken('1')}"`));
 });
 
 for (const [status, product] of [
@@ -2288,11 +2286,13 @@ test('Fit is safe for empty, one-origin, and dense maps and never changes displa
   assert.equal(f.els.canvas.innerHTML, html); assert.match(f.els.graphBounds.textContent, /24 \/ 30.*40 \/ /);
 });
 
-test('a map without an origin shows no zoom controls and no legend', async () => {
+test('a map without an origin has no foot, which holds the zoom', async () => {
   const f = fixture(); f.els.linkKinds.parentElement = node();
-  const hidden = () => [f.els.zoomControls, f.els.linkKinds.parentElement].map(element => element.classList.contains('hidden'));
-  await f.load(snapshot([])); assert.deepEqual(hidden(), [true, true]);
-  await f.load(); assert.deepEqual(hidden(), [false, false]);
+  const hidden = () => f.els.linkKinds.parentElement.classList.contains('hidden');
+  const reading = f.controller.refresh(); assert.equal(hidden(), true, 'the foot comes with the map');
+  f.requests.at(-1).resolve(response(snapshot())); await reading; assert.equal(hidden(), false);
+  await f.load(snapshot([])); assert.equal(hidden(), true);
+  await f.load(); assert.equal(hidden(), false);
 });
 test('Reload in the menu of the toolbar reads the map again and closes the menu', async () => {
   const more = Object.assign(node(), { open: true }), moreReload = node();
@@ -2307,7 +2307,7 @@ test('zero-size, hidden, and API views cannot change zoom; resize and polling ne
   assert.equal(f.controller.fitGraph(), false); assert.equal(f.controller.setZoom(1.5), false);
   f.els.viewport.clientWidth = 350; observer.callback(); assert.equal(f.els.zoomReset.disabled, false); assert.equal(f.state.zoomScale, 0.7);
   f.controller.setVisible(false); assert.equal(f.controller.setZoom(1.5), false);
-  f.controller.setVisible(true, 'apis'); assert.equal(f.controller.fitGraph(), false); assert.equal(f.els.zoomControls.classList.contains('hidden'), true);
+  f.controller.setVisible(true, 'apis'); assert.equal(f.controller.fitGraph(), false);
   f.controller.setVisible(true, 'service-map'); assert.equal(f.state.zoomScale, 0.7);
   const count = f.requests.length, replacements = f.els.canvas.replacements;
   await f.load(); assert.equal(f.state.zoomScale, 0.7); assert.equal(f.requests.length, count + 1);
@@ -2412,7 +2412,7 @@ for (const items of [[], [technologyRow()]]) test(`token-budget partial scan is 
   assert.equal(f.state.evidence.technology_observations.length, items.length);
   assert.match(f.els.detail.innerHTML, /Header technology scan is partial: token candidate limit reached/);
   assert.match(f.els.detail.innerHTML, /Additional declarations may be omitted/);
-  if (!items.length) assert.doesNotMatch(f.els.detail.innerHTML, /Header-reported technologies|No technologies|No products/);
+  if (!items.length) assert.doesNotMatch(f.els.detail.innerHTML, /<h4>Technologies|No technologies|No products/);
   assert.equal(f.requests.length, 2); assert.equal(f.requests.some(request => /body-references|transactions|replay|scan|capture/.test(request.url)), false);
 });
 
@@ -3321,7 +3321,7 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
   f.requests.at(-1).resolve(answer([row('/admin/{id}?x=<img src=x>'), row('/refund', { method: 'POST' })]));
   await flush();
   const html = f.els.catalog.innerHTML;
-  assert.match(html, /\/admin\/<span class="service-map-path-id">\{id\}<\/span>\?x=&lt;img src=x&gt;/);
+  assert.match(html, /\/<wbr>admin\/<wbr><span class="service-map-path-id">\{id\}<\/span>\?x=&lt;img src=x&gt;/);
   assert.doesNotMatch(html, /<img/);
   assert.match(html, />POST</);
   assert.match(html, /<small[^>]*>app\.js<\/small>/, 'where it is named');
@@ -3329,9 +3329,21 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
   const click = (index) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: String(index) } }) } });
   click(0); click(1);
   assert.equal(JSON.stringify(sent.map(([id, , change]) => [id, change])), JSON.stringify([
-    ['newest', { method: 'GET', path: '/admin/{id}?x=<img src=x>' }],
-    ['newest', { method: 'POST', path: '/refund' }],
+    ['newest', { method: 'GET', path: '/admin/{id}?x=<img src=x>', origin: originA }],
+    ['newest', { method: 'POST', path: '/refund', origin: originA }],
   ]));
+
+  // Search looks at origins alone. A list that it or the path hides whole says
+  // which one does, as Called does, and not that there is none.
+  const search = (text) => { f.els.search.value = text; f.els.search.dispatch('input'); };
+  search('refund');
+  assert.match(f.els.catalog.innerHTML, />0 endpoints · 2 hidden by origin search<.*>No endpoints match</);
+  search('');
+  assert.equal(f.els.catalog.innerHTML, html);
+  const filterPath = (value) => f.els.panel.dispatch('input', { target: { value, dataset: { serviceEndpointFilter: 'path' } } });
+  filterPath('nowhere');
+  assert.match(f.els.catalog.innerHTML, />0 endpoints · 2 hidden by filter</);
+  filterPath('');
 
   // It is read again when the person comes back, since they may have called one.
   f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
@@ -3339,8 +3351,179 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
   await flush();
   assert.doesNotMatch(f.els.catalog.innerHTML, /admin/);
 
+  // A list that a limit cut to nothing is not the same as none.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  f.requests.findLast((it) => it.url.includes('not-called')).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], partial: true }));
+  await flush();
+  assert.match(f.els.catalog.innerHTML, />No endpoints in the part that was read</);
+
   f.els.called.dispatch('click');
   assert.equal(f.els.catalog.innerHTML, calledRows);
+});
+
+test('an imported file is named above its endpoints, and goes away with them', async () => {
+  const sent = [], removed = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args), removeDefinition: async (id) => { removed.push(id); return id === 'gone'; } },
+    { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.controller.showNotCalled();
+  const request = { path: '/orders/7', body: '{}' };
+  const answer = (definitions) => response({ schema_version: 1, session_id: 'session-one', definitions,
+    endpoints: [{ origin: originA, method: 'POST', path: '/orders/{id}', named_in_url: 'shop <b>.yaml', definition: 'gone', request }] });
+  f.requests.at(-1).resolve(answer([{ id: 'gone', name: 'shop <b>.yaml', endpoints: 1 }]));
+  await flush();
+  const html = f.els.catalog.innerHTML;
+  assert.match(html, /<span>shop &lt;b&gt;\.yaml<\/span><button type="button" data-service-definition="gone"/);
+  assert.match(html, /title="shop &lt;b&gt;\.yaml: 1 endpoint"/);
+  assert.doesNotMatch(html, /<b>/);
+  const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
+  click({ serviceNotCalled: '0' });
+  assert.equal(JSON.stringify(sent[0].filter((it) => typeof it !== 'function')), JSON.stringify([null, { method: 'POST', path: '/orders/{id}', origin: originA, request }]));
+
+  const reads = f.requests.length;
+  click({ serviceDefinition: 'stays' });
+  await flush();
+  assert.equal(f.requests.length, reads, 'nothing changed');
+  click({ serviceDefinition: 'gone' });
+  await flush();
+  assert.deepEqual(removed, ['stays', 'gone']);
+  assert.equal(f.requests.length, reads + 1, 'the list is read again');
+});
+
+test('each operation of GraphQL is a row, found and kept by its name', async () => {
+  const f = fixture();
+  const named = (operation, id) => ({ ...endpoint('/graphql', 'POST', id), operation });
+  const [order, pay] = [named('query GetOrder', 'e1'), named('mutation <b>Pay', 'e2')];
+  await f.load(snapshot([origin(originA, [order, pay])]));
+  f.controller.setVisible(true, 'apis');
+  assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · query GetOrder</);
+  assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · mutation &lt;b&gt;Pay</);
+  f.controller.selectOrigin(originA, 1);
+  const asked = () => new URL(f.parameterRequests.at(-1).url, originA).searchParams.get('operation');
+  assert.equal(asked(), 'mutation <b>Pay');
+  // A new operation came before it.
+  await f.load(snapshot([origin(originA, [named('query Added', 'e3'), order, pay])], undefined, { generation: 'generation-two' }));
+  assert.equal(f.controller.getState().endpointIndex, 2);
+  f.controller.selectOrigin(originA, 1);
+  assert.equal(asked(), 'query GetOrder');
+});
+
+test('an operation that nobody called opens in Replay with its body', async () => {
+  const sent = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args) }, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.els.notCalled.dispatch('click');
+  const row = { origin: originA, method: 'POST', path: '/graphql', operation: 'query {order, me}', request: { path: '/graphql', body: '{"query":"…"}' }, named_in_url: originA, like: 'newest' };
+  f.requests.at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [row] }));
+  await flush();
+  assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · query \{order, me\}</, 'not marked as a value of the path');
+  f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: '0' } }) } });
+  assert.equal(JSON.stringify(sent[0][2]), JSON.stringify({ method: 'POST', path: '/graphql', origin: originA, request: row.request }));
+});
+
+test('the scripts that the app did not load are fetched by one button, and Stop gives them up', async (t) => {
+  // What is left is asked for every two seconds; the timer and the clock run
+  // when the test says.
+  const timers = new Map();
+  let id = 0, clock = 0;
+  const { Date: itsDate } = vm.runInContext('({ Date })', context);
+  context.Date = class extends Date { static now() { return clock; } };
+  context.setTimeout = (run, wait) => { id += 1; if (wait === 2000) timers.set(id, run); return id; };
+  context.clearTimeout = (id) => timers.delete(id);
+  t.after(() => { delete context.setTimeout; delete context.clearTimeout; context.Date = itsDate; });
+  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.controller.showNotCalled();
+  const lists = () => f.requests.filter((it) => it.url.includes('/not-called?'));
+  const runs = () => f.requests.filter((it) => it.url === '/api/target/service-map/get-scripts');
+  const list = async (names, more = {}) => {
+    const scripts = names.map((url) => ({ url, named_in: 'source' }));
+    lists().at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], ...(names.length && { scripts }), ...more }));
+    await flush();
+  };
+  const wait = async (left) => {
+    assert.equal(timers.size, 1);
+    clock += 2000;
+    const [[key, run]] = timers;
+    timers.delete(key);
+    run();
+    const asked = f.requests.at(-1);
+    assert.equal(asked.url, '/api/target/service-map/get-scripts?session_id=session-one');
+    asked.resolve(response(left === null ? {} : { getting: left }));
+    await flush();
+  };
+  const line = () => f.els.catalog.innerHTML.match(/<div class="service-map-scripts"[^]*?<\/div>/)?.[0] || '';
+  const words = () => line().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
+
+  await list([]);
+  assert.equal(line(), '', 'nothing is said where nothing is missing');
+  f.els.notCalled.dispatch('click');
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originA}/js/1.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at app.example.com. Get it');
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originA}/js/1.js`, `${originA}/js/<b>.js`, `${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 3 scripts that were not loaded, at 2 hosts. Get them');
+  assert.match(line(), /title="app\.example\.com, api\.example\.com"/);
+
+  click({ serviceGetScripts: '' });
+  assert.equal(runs().length, 1);
+  assert.equal(runs()[0].options.method, 'POST');
+  assert.equal(runs()[0].options.body, '{"session_id":"session-one"}');
+  assert.equal(words(), 'Getting scripts… Stop');
+  await list([`${originA}/js/1.js`, `${originB}/js/2.js`], { getting: 2 });
+  assert.equal(words(), 'Getting scripts, 2 left Stop');
+  const read = lists().length;
+  await wait(2);
+  assert.equal(lists().length, read, 'no script came, so the list is not read');
+  await wait(1);
+  assert.equal(lists().length, read + 1, 'the list grows by itself');
+  // One that takes a second is read for a tenth of the time.
+  clock += 1000;
+  await list([`${originB}/js/2.js`], { getting: 1 });
+  assert.equal(words(), 'Getting scripts, 1 left Stop');
+  for (const left of [9, 8, 7, 6]) await wait(left);
+  assert.equal(words(), 'Getting scripts, 6 left Stop');
+  assert.equal(lists().length, read + 1);
+  await wait(5);
+  assert.equal(lists().length, read + 2);
+  await list([`${originB}/js/2.js`], { getting: 5 });
+
+  runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come' }));
+  await flush();
+  await list([]);
+  assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come');
+  assert.equal(timers.size, 0, 'and is left alone after it');
+
+  // Stop is the end of the request, and what was left is offered again.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it', 'what was said is not said for ever');
+  click({ serviceGetScripts: '' });
+  click({ serviceStopScripts: '' });
+  assert.equal(runs()[1].options.signal.aborted, true);
+  runs()[1].reject(new Error('aborted'));
+  await flush();
+  await list([`${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it');
+
+  // Somebody else's run has no Stop here, and a refusal is said as it is.
+  click({ serviceGetScripts: '' });
+  runs()[2].resolve({ ok: false, status: 409, text: async () => 'The scripts are being fetched already.' });
+  await flush();
+  await list([`${originB}/js/2.js`], { getting: 1 });
+  assert.equal(words(), 'Getting scripts, 1 left');
+  await wait(null);
+  await list([`${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it', 'it is over');
+  assert.equal(timers.size, 0);
+  // Another session: its scripts are its own.
+  f.setSession('session-two'); f.controller.reset();
+  assert.equal(line(), '');
 });
 
 test('an answer for the session before is not shown', async () => {
@@ -3362,21 +3545,22 @@ test('what the server returns and no request sends is one line, and what is chos
   f.controller.selectOrigin(originA, 0);
   const answer = { schema_version: 1, session_id: 'session-one', available: true, origin: originA, method: 'PATCH', path: '/me', rows: 1, more_rows: false, omitted_parameters: 0,
     parameters: [{ name: 'name', location: 'json', rows: 1, examples: ['A'] }], newest: 'newest',
-    returned: [{ name: 'is_admin', rows: 2, value: false, beside_wrapper: true }, { name: '<b>role', rows: 1, value: 'member' }] };
+    returned: [{ name: 'owner_id', rows: 2, value: 1766580123456789013, text: '1766580123456789013', beside_wrapper: true }, { name: '<b>role', rows: 1, value: 'member', text: '"member"' }] };
   f.parameterRequests.at(-1).resolve(response(answer));
   await flush();
   const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
   click({ serviceDetailTab: 'apis' });
   const line = () => f.els.detail.innerHTML.match(/Returned, never sent:[^]*?<\/p>/)?.[0] || '';
-  assert.match(line(), /is_admin[^]*&lt;b&gt;role/);
+  assert.match(line(), /owner_id[^]*&lt;b&gt;role/);
+  assert.match(line(), /title="1766580123456789013"/);
   assert.doesNotMatch(line(), /Open in Replay/, 'nothing is chosen');
-  click({ serviceReturned: 'is_admin' });
-  assert.match(line(), /data-service-returned="is_admin"[^>]*aria-pressed="true"/);
+  click({ serviceReturned: 'owner_id' });
+  assert.match(line(), /data-service-returned="owner_id"[^>]*aria-pressed="true"/);
   assert.match(line(), /Open in Replay/);
   click({ serviceReturned: '<b>role' });
   click({ serviceReturnedReplay: '' });
-  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['is_admin', false, true], ['<b>role', 'member', false]] }]));
+  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['owner_id', '1766580123456789013', true], ['<b>role', '"member"', false]] }]));
   click({ serviceReturned: '<b>role' });
-  click({ serviceReturned: 'is_admin' });
+  click({ serviceReturned: 'owner_id' });
   assert.doesNotMatch(line(), /Open in Replay/);
 });

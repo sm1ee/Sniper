@@ -502,6 +502,8 @@ pub struct AppUiSettingsSnapshot {
     /// the list's menu offers them. A file from before the choice has the
     /// domains, which is what a row showed then; an empty list shows nothing.
     pub session_row_details: Vec<String>,
+    /// Whether the Agent panel leaves the steps that are over open.
+    pub agent_steps_open: bool,
     pub websocket_stack_height: Option<u16>,
     pub ws_replay_left_width: Option<u16>,
     pub ws_replay_frame_detail_height: Option<u16>,
@@ -558,6 +560,7 @@ impl Default for AppUiSettingsSnapshot {
             session_pinned: Vec::new(),
             session_sort: "manual".to_string(),
             session_row_details: vec!["domains".to_string()],
+            agent_steps_open: false,
             websocket_stack_height: None,
             ws_replay_left_width: None,
             ws_replay_frame_detail_height: None,
@@ -665,6 +668,7 @@ impl AppUiSettingsSnapshot {
             .filter(|option| self.session_row_details.iter().any(|name| name == *option))
             .map(|option| option.to_string())
             .collect();
+        sanitized.agent_steps_open = self.agent_steps_open;
         sanitized.websocket_stack_height = self
             .websocket_stack_height
             .filter(|height| *height > 0)
@@ -2764,15 +2768,18 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).unwrap();
         let older = older.sanitized();
         assert!(older.service_map_group_sites);
+        assert!(!older.agent_steps_open);
         assert!(older.service_map_expanded_sites.is_empty());
         assert!(older.service_map_hidden.is_empty());
         let saved: super::AppUiSettingsSnapshot = serde_json::from_value(serde_json::json!({
+            "agent_steps_open": true,
             "service_map_group_sites": false,
             "service_map_expanded_sites": [" Example.COM ", "example.com", "", "bad entry"],
             "service_map_hidden": ["https://cdn.example.com", "example.net", "https://cdn.example.com"]
         }))
         .unwrap();
         let saved = saved.sanitized();
+        assert!(saved.agent_steps_open);
         assert!(!saved.service_map_group_sites);
         assert_eq!(saved.service_map_expanded_sites, ["example.com"]);
         assert_eq!(

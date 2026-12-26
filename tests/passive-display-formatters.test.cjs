@@ -120,7 +120,7 @@ test("history cells use the shared labels and refresh their derived time and siz
 test("Notes says in a word what Sniper noted, and the person's own note as it is", () => {
   const c = fixture(["renderHistoryCell"], { state: {} });
   const cell = (note_preview, has_user_note = false) => c.renderHistoryCell("notes", { note_preview, has_user_note, note_count: 1 }, {});
-  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent at the same moment as others.", "At once"],
+  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by Check access.", "Access"], ["Sent at the same moment as others.", "At once"],
     ["WebSocket upgrade proxied and mirrored into WebSockets history.", "WebSocket"]]) {
     assert.match(cell(note), new RegExp(`<span class="note-preview is-own">${word}</span>`));
     assert.ok(cell(note).includes(`title="${note}"`), "the sentence is in the tooltip");
@@ -147,13 +147,12 @@ test("optional decoded body size falls back to wire size while an explicit zero 
 
 test("HTTP inspector renders zero duration and a missing response without invalid metadata", () => {
   const els = Object.fromEntries([
-    "detailTitle", "detailTags", "summaryList", "requestHeaderCount",
+    "summaryList", "requestHeaderCount",
     "responseHeaderCount", "requestHeadersBody", "responseHeadersBody", "notesCard",
   ].map(key => [key, node()]));
   let notesHidden = null;
   els.notesPanel = { classList: { toggle(name, on) { assert.equal(name, "hidden"); notesHidden = on; } } };
-  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "recordProtocol",
-    "displayHost", "extractHostPort", "defaultSummaryPortForScheme"], {
+  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "recordProtocol"], {
     els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, renderViewTabs() {}, renderMessagePanes() {},
   });
   const record = Object.freeze({
@@ -165,13 +164,13 @@ test("HTTP inspector renders zero duration and a missing response without invali
   assert.match(els.summaryList.innerHTML, />Duration<[^]*?>0 ms</);
   assert.match(els.summaryList.innerHTML, />Request size<[^]*?>0 B</);
   assert.match(els.summaryList.innerHTML, />Response size<[^]*?>0 B</);
-  assert.match(els.summaryList.innerHTML, />MIME type<[^]*?>n\/a</);
-  assert.match(els.summaryList.innerHTML, />Host<[^]*?>https:\/\/example\.com</);
-  assert.match(els.summaryList.innerHTML, />Protocol<[^]*?>HTTP\/1\.1</);
+  assert.match(els.summaryList.innerHTML, />MIME type<[^]*?>n\/<wbr>a</);
+  assert.match(els.summaryList.innerHTML, />Protocol<[^]*?>HTTP\/<wbr>1\.1 over TLS</);
+  assert.doesNotMatch(els.summaryList.innerHTML, />(Method|Path|Host)</, "the Request pane beside it begins with them");
   assert.doesNotMatch(els.summaryList.innerHTML, />(Notes|User note)</);
   assert.equal(notesHidden, true, "a request without a note has no Notes section");
-  c.renderDetail({ ...record, host: "example.com:8443", user_note: "retry <as admin>", notes: ["Sent from Replay."] });
-  assert.match(els.summaryList.innerHTML, />https:\/\/example\.com:8443</);
+  c.renderDetail({ ...record, scheme: "http", user_note: "retry <as admin>", notes: ["Sent from Replay."] });
+  assert.match(els.summaryList.innerHTML, />HTTP\/<wbr>1\.1<\/dd>/);
   assert.equal(notesHidden, false);
   assert.equal(els.notesCard.innerHTML, "<p>retry &lt;as admin&gt;</p><p>Sent from Replay.</p>");
   assert.doesNotMatch(els.summaryList.innerHTML, /undefined|NaN|Infinity|Invalid Date/);
@@ -184,7 +183,7 @@ for (const [closed_at, duration_ms, expected] of [
   test(`WebSocket history presents optional duration as ${expected}`, () => {
     const session = Object.freeze({ id: "synthetic-session", host: "example.com", path: "/",
       status: null, frame_count: 0, started_at: "2026-10-19T12:34:56Z", closed_at, duration_ms });
-    const els = { websocketSearchInput: node(), websocketMeta: node(), websocketTableBody: node() };
+    const els = { websocketSearchInput: node(), websocketMeta: node(), wsHideClosed: node(), websocketTableBody: node() };
     const c = fixture(["renderWebsocketSessionTable"], {
       els, state: { websocketQuery: "", websocketSessions: [session] },
       websocketRenderedSessionWindow: entries => ({ renderedEntries: entries, topPadding: 0, bottomPadding: 0 }),
@@ -199,7 +198,7 @@ for (const [closed_at, duration_ms, expected] of [
 }
 
 test("drawing the WebSocket list again leaves the space just typed in its search", () => {
-  const els = { websocketSearchInput: node(), websocketMeta: node(), websocketTableBody: node() };
+  const els = { websocketSearchInput: node(), websocketMeta: node(), wsHideClosed: node(), websocketTableBody: node() };
   els.websocketSearchInput.value = "chat ";
   const state = { websocketQuery: "chat", websocketSessions: [] };
   const c = fixture(["renderWebsocketSessionTable"], {
@@ -209,9 +208,13 @@ test("drawing the WebSocket list again leaves the space just typed in its search
   });
   c.renderWebsocketSessionTable([]);
   assert.equal(els.websocketSearchInput.value, "chat ");
+  assert.equal(els.wsHideClosed.hidden, false, "a filter may be why there is none");
   state.websocketQuery = "other";
   c.renderWebsocketSessionTable([]);
   assert.equal(els.websocketSearchInput.value, "other");
+  c.websocketFilterIsActive = () => false;
+  c.renderWebsocketSessionTable([]);
+  assert.equal(els.wsHideClosed.hidden, true);
 });
 
 for (const duration_ms of [null, 0, 1250]) {

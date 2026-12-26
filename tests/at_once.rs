@@ -452,6 +452,31 @@ async fn no_more_go_than_the_server_takes() {
         &answer["server_takes"],
     ];
     assert_eq!(told, [&json!(20), &json!(8), &json!(8)], "{answer}");
+    assert_eq!(answer["not_sent"], 12, "{answer}");
+}
+
+// One that finds no connection keeps the others back, and nothing said so:
+// 4 were asked for and one came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ones_that_were_not_sent_are_counted() {
+    let bench = Bench::new().await;
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = gone.local_addr().unwrap();
+    drop(gone);
+    let answer = bench
+        .at_once(json!([request("http", closed, "/x", "")]), 4)
+        .await;
+    assert_eq!(answer["answers"][0]["count"], 1, "{answer}");
+    assert_eq!(answer["not_sent"], 3, "{answer}");
+    let log = bench.state.session().await.event_log.list(None).await;
+    let said = &log.iter().find(|it| it.source == "replay").unwrap().message;
+    assert!(said.ends_with("1 × no answer, 3 not sent"), "{said}");
+
+    let open = Origin::default().listen(None).await;
+    let answer = bench
+        .at_once(json!([request("http", open, "/", "")]), 4)
+        .await;
+    assert_eq!(answer.get("not_sent"), None, "{answer}");
 }
 
 /// The tabs of a group: each once, to whatever server it goes.
@@ -491,7 +516,7 @@ async fn each_of_several_requests_goes_once() {
     let log = bench.state.session().await.event_log.list(None).await;
     let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
     let said =
-        format!("3 of 4 at the same moment, POST {first}/a and 3 others: 3 × 200, 1 × no answer");
+        format!("3 of 4 requests sent at the same moment, POST {first}/a and 3 others: 3 × 200, 1 × no answer");
     assert_eq!(*line, said);
 }
 
@@ -508,7 +533,7 @@ async fn the_log_names_where_they_went() {
     bench.at_once(json!([tab]), 3).await;
     let log = bench.state.session().await.event_log.list(None).await;
     let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
-    let said = format!("3 of 3 at the same moment, POST {addr}/redeem: 3 × 200");
+    let said = format!("3 of 3 requests sent at the same moment, POST {addr}/redeem: 3 × 200");
     assert_eq!(*line, said);
 
     // The same request to two targets is not one address.
@@ -517,7 +542,8 @@ async fn the_log_names_where_they_went() {
     there["target"]["port"] = json!(other.port().to_string());
     bench.at_once(json!([tab, there]), 1).await;
     let log = bench.state.session().await.event_log.list(None).await;
-    let said = format!("2 of 2 at the same moment, POST {addr}/redeem and 1 other: 2 × 200");
+    let said =
+        format!("2 of 2 requests sent at the same moment, POST {addr}/redeem and 1 other: 2 × 200");
     let lines: Vec<_> = log.iter().map(|it| &it.message).collect();
     assert!(lines.contains(&&said), "{lines:?}");
 }

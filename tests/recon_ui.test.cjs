@@ -619,7 +619,7 @@ test("completed sources retain optional budget warnings and accurate counts", as
     warnings: ["Crawler request budget reached.", "Collection is partial; more evidence may exist."],
   }] }];
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /completed.*Crawler · 3 requests · 1 endpoint · partialCrawler request budget reached\.$/);
+  assert.match(f.node("Jobs").textContent, /^https:\/\/example\.com\/tags(?!.*completed).*Crawler · 3 requests · 1 endpoint · partialCrawler request budget reached\.$/);
   assert.match(f.node("Jobs").textContent, /request budget reached/);
   assert.match(f.node("InventoryMeta").textContent, /^1 endpoint · https:\/\/example\.com$/);
   assert.equal(descendants(f.node("Jobs")).some(item => item.dataset.stopJob), false);
@@ -636,14 +636,14 @@ test("a job gives one line to a source and one to its cause", async () => {
   const partial = "Collection is partial; more evidence may exist.";
   const job = { id: "j", status: "failed", target_url: "https://example.com/", started_at: "2026-12-24T05:38:00Z", finished_at: "2026-12-24T05:39:12Z",
     error: "One or more sources failed; retained results may be incomplete.", sources: [
-      { source: "crawler", status: "failed", requests: 1, discovered: 0, truncated: true, warnings: [
+      { source: "crawler", status: "failed", requests: 3, failed: 3, discovered: 0, truncated: true, warnings: [
         "An out-of-scope host was not requested: the session blocks those.", "A scoped crawl request failed (network/TLS/timeout).", said,
         "No crawl response was received; check target connectivity and TLS.", partial] },
       { source: "wayback", status: "completed", requests: 2, discovered: 40, warnings: [] }] };
   f.snapshots.a.jobs = [job];
   await f.controller.refresh();
   const lines = () => descendants(f.node("Jobs")).filter(node => node.tagName === "P").map(node => node.textContent);
-  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 1 request · 0 endpoints · partial",
+  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 0 of 3 requests sent, 3 failed · 0 endpoints · partial",
     "No answer from the target. Check the address and TLS.", "An out-of-scope host was not requested: the session blocks those.",
     "Wayback history · completed · 2 requests · 40 endpoints"]);
   // A quick one says when it started, and a crawl that went well nothing more.
@@ -784,7 +784,7 @@ test("an uncertain start cannot be repeated until a fresh snapshot reconciles th
   assert.equal(f.node("Start").disabled, true);
   assert.equal(f.calls.filter(call => call.method === "POST").length, 1);
   pending.succeed(f.snapshots.a); await read;
-  assert.match(f.node("Jobs").textContent, /completed/);
+  assert.match(f.node("Jobs").textContent, /^https:\/\/example\.com\//);
   assert.equal(f.node("LoadStatus").textContent, "");
   assert.equal(f.node("Start").disabled, false);
   f.controller.dispose();
@@ -1010,7 +1010,7 @@ for (const filter of ["Search", "Kind"]) {
     f.node(filter).value = filter === "Search" ? "no-synthetic-match" : "live";
     f.node(filter).emit(filter === "Search" ? "input" : "change");
     assert.equal(f.node("PageMeta").textContent, "");
-    assert.match(f.node("Endpoints").textContent, /No matching endpoints\./);
+    assert.match(f.node("Endpoints").textContent, /No matching endpoints/);
     assertSelectedEndpoint(f, selected, false);
     f.node(filter).value = "";
     f.node(filter).emit(filter === "Search" ? "input" : "change");
@@ -1066,7 +1066,7 @@ test("the details open with an endpoint and close by their ×, and a job shows u
   assert.equal(detailFields(f), null);
   f.snapshots.a.jobs = [{ id: "job-1", status: "completed", target_url: "https://example.com", sources: [] }];
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /https:\/\/example\.com.*completed/);
+  assert.match(f.node("Jobs").textContent, /https:\/\/example\.com/);
 });
 
 test("an empty current snapshot clears old detail and never substitutes a different endpoint", async () => {
@@ -1174,7 +1174,7 @@ for (const phase of ["fetch", "json", "error body"]) {
         reconController: f.controller, currentSessionId: () => f.session,
         // The full production reset is stopped immediately after its UI owner
         // hooks, before unrelated replay cleanup or state-saving machinery.
-        clearReplaySendInFlight() { throw reachedLegacyReset; }, takeBackReplaySends() {},
+        clearReplaySendInFlight() { throw reachedLegacyReset; }, takeBackReplaySends() {}, keepUnsavedEdits() {}, restoreUnsavedEdits() {},
         fetch: async path => {
           assert.ok(["/api/sessions", "/api/workspace-state?session_id=a"].includes(path));
           return { ok: true, json: async () => path === "/api/sessions"
@@ -1651,7 +1651,7 @@ test('scan layout lists every source under one Sources group without weakening c
 
 test('scan layout keeps runtime empty states concise while leaving errors available', () => {
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../web/recon.js'), 'utf8');
-  for (const copy of ['No endpoints yet.', 'No matching endpoints.']) assert.ok(source.includes(copy), copy);
+  for (const copy of ['No endpoints yet', 'No matching endpoints']) assert.ok(source.includes(copy), copy);
   assert.ok(!source.includes('Choose a target and start discovery.'));
   assert.match(source, /showNotice\(els.ActionStatus, actionMessage, actionError\)/);
 });

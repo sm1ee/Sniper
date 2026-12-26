@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    agent::{acts, hidden::CUT},
+    access::change::is_an_error,
+    agent::{
+        acts::{self, is_as_allowed, Allowed},
+        hidden::CUT,
+    },
     api::{
         agent_token, begin_session_proxy_operation, guard_session_write_operation,
-        resolve_session_for_optional_id, validate_runnable_editable_request,
+        resolve_session_for_optional_id, validate_runnable_editable_request, version_to_send_again,
     },
     model::{EditableRequest, TransactionRecord},
     proxy::{self, SentFrom},
@@ -100,6 +104,28 @@ pub enum Outcome {
     Gone,
     ControlSame,
     SignedOut,
+}
+
+impl Checked {
+    /// Of a finding that a check which looks for bugs has come upon again, by
+    /// the answers that show it.
+    pub(crate) fn found_again(
+        attack_id: Uuid,
+        control_id: Option<Uuid>,
+        sign_in: Option<String>,
+    ) -> Self {
+        let (result, says) = outcome(false, true, (1, 1), None, false, false);
+        Self {
+            at: Utc::now(),
+            result,
+            says,
+            sent: 1,
+            reproduced: 1,
+            sign_in,
+            attack_id,
+            control_id,
+        }
+    }
 }
 
 impl FindingCheck {
@@ -205,14 +231,14 @@ async fn holds(
     })
 }
 
-fn is_cut(record: &TransactionRecord) -> bool {
+pub(crate) fn is_cut(record: &TransactionRecord) -> bool {
     let response = record.response.as_ref();
     record.cut_off().is_some() || response.is_some_and(|it| it.preview_truncated)
 }
 
 /// Whether a page has a field for a password. A page to sign in on can come with
 /// status 200.
-fn asks_password(record: &TransactionRecord) -> bool {
+pub(crate) fn asks_password(record: &TransactionRecord) -> bool {
     let body = record.response.as_ref().map(|it| it.text_or_bytes());
     let body = body.unwrap_or_default().to_ascii_lowercase();
     let fields = ["type=\"password\"", "type='password'", "type=password"];
@@ -255,7 +281,7 @@ impl Going {
             request,
             source: id,
             asks_password: asks_password(&record),
-            http_version: record.http_version,
+            http_version: version_to_send_again(record.http_version.as_deref()),
             sign_in: now.map(|(name, _)| name),
         })
     }
@@ -269,8 +295,8 @@ pub(crate) struct Plan {
     /// None where a request can change something each time it is sent. The
     /// attack goes out once then, and only when the person has confirmed it.
     pub(crate) control: Option<Going>,
-    /// What the control was answered when it was captured.
-    control_status: Option<u16>,
+    /// The control as it was captured.
+    control_was: Option<TransactionRecord>,
 }
 
 impl Plan {
@@ -298,9 +324,16 @@ impl Plan {
             attack,
             times,
             control,
-            control_status: captured.and_then(|it| it.status),
+            control_was: captured,
             finding,
         })
+    }
+
+    /// The requests that go out, and whose sign-ins they get: the values can be
+    /// newer by the time they do.
+    pub(crate) fn reads(&self) -> serde_json::Value {
+        let going = [Some(&self.attack), self.control.as_ref()];
+        serde_json::json!(going.map(|it| it.map(|it| (it.source, &it.sign_in))))
     }
 
     /// Why it does not go out: the agent sends no request again that can change
@@ -321,7 +354,7 @@ impl Plan {
         let status = answer.status?;
         let is_of_the_server = match status {
             // To get past a limit is a bug too, and 429 its control.
-            429 => self.control_status != Some(429),
+            429 => self.control_was.as_ref().and_then(|it| it.status) != Some(429),
             502..=504 => true,
             // Beside a control, that one tells whether all of the server fails.
             408 | 500..=599 => self.control.is_none(),
@@ -330,6 +363,20 @@ impl Plan {
         is_of_the_server
             .then(|| format!("The server answered {status}, which says nothing of the finding."))
     }
+}
+
+/// Whether the control is answered as it was. A page that says "Back soon", a
+/// page to sign in on and an error can all come with 200.
+fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
+    let kind = |record: &TransactionRecord| {
+        let kind = record.response.as_ref()?.content_type.as_deref()?;
+        let kind = kind.split(';').next().unwrap_or_default();
+        Some(kind.trim().to_ascii_lowercase())
+    };
+    now.status == was.status
+        && kind(now) == kind(was)
+        && (asks_password(was) || !asks_password(now))
+        && !is_an_error(was, now)
 }
 
 /// `status` is the one of the last answer to the attack: 403 can be the repair,
@@ -391,6 +438,7 @@ async fn check(
                 Some(source),
                 version,
                 from,
+                &[],
             );
             let record = sent.await.map_err(|error| error.to_string())?;
             let shows = holds(&state, &session, &known.shows, &record).await;
@@ -426,8 +474,11 @@ async fn check(
     let signed_out = signed_out && sign_ins::says_who(&plan.attack.request.headers);
     // It fails with the attack where the server is down, or where the session has
     // ended and the app has another answer for that than 401.
-    let answers_as_it_did =
-        |(answer, _): &(TransactionRecord, bool)| answer.status == plan.control_status;
+    let answers_as_it_did = |(answer, _): &(TransactionRecord, bool)| {
+        plan.control_was
+            .as_ref()
+            .is_some_and(|was| is_like(was, answer))
+    };
     if reproduced == 0 && !signed_out && !control.iter().all(answers_as_it_did) {
         let why = "The control no longer answers as it did, which says nothing of the finding.";
         return Err(why.to_string());
@@ -470,11 +521,12 @@ struct Retest {
 
 async fn retest(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(query): Query<Retest>,
 ) -> Response {
-    match retested(&state, &headers, id, query).await {
+    match retested(&state, &allowed, &headers, id, query).await {
         Ok(checked) => Json(checked).into_response(),
         Err(response) => response,
     }
@@ -482,6 +534,7 @@ async fn retest(
 
 async fn retested(
     state: &Arc<AppState>,
+    allowed: &Allowed,
     headers: &HeaderMap,
     id: Uuid,
     query: Retest,
@@ -500,6 +553,7 @@ async fn retested(
         None => None,
     };
     let plan = Plan::of(state, &session, id).await.map_err(refuse)?;
+    is_as_allowed(allowed, || plan.reads()).map_err(refuse)?;
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
         return Err(refuse(why));

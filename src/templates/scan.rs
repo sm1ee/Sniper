@@ -37,11 +37,12 @@ use super::{
     active::{self, ActiveTemplate, Follow},
     engine::{Interaction, ResponseView, TemplateMatch, UrlVars, Verdict, MAX_ACTIVE_BODY_BYTES},
     flow::Step,
-    library::{query_error, ListQuery, TemplateMeta},
+    library::{query_error, ListQuery, TemplateLibrary, TemplateMeta},
     model::RISK_TAGS,
 };
 use crate::{
-    event_log::{count_of, EventLevel},
+    agent::acts::{is_as_allowed, Allowed},
+    event_log::{count_of, requests_sent, EventLevel},
     fuzzer::FuzzerDelay,
     model::{BodyEncoding, EditableRequest, HeaderRecord, TransactionRecord},
     oast::OastCallback,
@@ -160,11 +161,12 @@ pub struct ScanJob {
     pub templates: usize,
     /// Requests the templates send before any redirect.
     pub planned: usize,
+    /// Requests that were answered. An older job counts the failed ones too.
     pub sent: usize,
     /// Requests that got no response.
     pub failed: usize,
-    /// Requests not sent: a Match & Replace rule would have changed where
-    /// they went, or an auto scan's host left Scope.
+    /// Requests not sent: a Replace rule gave them a `Host` in Out of scope, or
+    /// their target left Scope.
     pub blocked: usize,
     /// Redirects not followed because they led to a host the scan may not
     /// send to, or to Sniper.
@@ -452,6 +454,74 @@ pub struct StartScan {
     pub preview: bool,
     #[serde(default)]
     pub history: HistoryMode,
+    /// What the card of the agent's scan was made of.
+    #[serde(skip)]
+    allowed: Allowed,
+}
+
+impl StartScan {
+    /// The templates it sends, and how many ids name none. None where they are
+    /// not chosen in one way.
+    fn chosen(&self, templates: &TemplateLibrary) -> Option<(Vec<TemplateMeta>, usize)> {
+        match (self.ids.is_empty(), &self.filter) {
+            (false, None) => Some(templates.active_selection(&self.ids, None)),
+            (true, Some(filter)) => Some(templates.active_selection(&[], Some(filter))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn reads(&self, templates: &TemplateLibrary) -> serde_json::Value {
+        what_is_sent(templates, &self.chosen(templates).unwrap_or_default().0)
+    }
+
+    /// Whether it has something to send, before the person is asked.
+    pub(crate) async fn check(
+        &self,
+        templates: &TemplateLibrary,
+        session: &SessionContext,
+    ) -> Result<(), String> {
+        let targets = parse_targets(&self.targets)?;
+        let allowed = parse_risks(&self.allow_risks)?;
+        let (metas, _) = self.chosen(templates).ok_or(CHOOSE_ONE_WAY)?;
+        let (metas, _) = apply_risks(metas, &allowed);
+        let (_, metas, oast_unavailable) = with_oast(session, metas).await;
+        self.check_plan(&metas, planned(&metas, &targets), oast_unavailable)
+    }
+
+    fn check_plan(
+        &self,
+        metas: &[TemplateMeta],
+        planned: usize,
+        oast_unavailable: usize,
+    ) -> Result<(), String> {
+        if metas.is_empty() && oast_unavailable > 0 {
+            return Err(format!(
+                "The selected templates cannot be sent: {OAST_UNAVAILABLE}"
+            ));
+        }
+        if metas.is_empty() {
+            return Err("No template that can be sent matches the selection.".to_string());
+        }
+        if planned > self.max_requests {
+            return Err(format!(
+                "This scan plans {planned} requests, more than its limit of {}. Choose fewer templates or targets, or raise the limit.",
+                self.max_requests
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn planned(metas: &[TemplateMeta], targets: &[ScanTarget]) -> usize {
+    metas.iter().map(|meta| meta.requests).sum::<usize>() * targets.len()
+}
+
+const CHOOSE_ONE_WAY: &str = "Choose templates either by ids or by a filter.";
+
+/// An id names a template only together with the release it is of.
+fn what_is_sent(templates: &TemplateLibrary, chosen: &[TemplateMeta]) -> serde_json::Value {
+    let ids: Vec<_> = chosen.iter().map(|meta| &meta.id).collect();
+    serde_json::json!([templates.release_label(), ids])
 }
 
 fn default_rate() -> u32 {
@@ -654,6 +724,16 @@ pub async fn get(
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Scan job not found."))
 }
 
+/// `start`, which holds a scan of the agent to its card.
+pub async fn start_allowed(
+    state: State<Arc<AppState>>,
+    allowed: Allowed,
+    Json(mut request): Json<StartScan>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    request.allowed = allowed;
+    start(state, Json(request)).await
+}
+
 pub async fn start(
     State(state): State<Arc<AppState>>,
     Json(request): Json<StartScan>,
@@ -674,15 +754,14 @@ pub async fn start(
     if let Some(error) = request.filter.as_ref().and_then(query_error) {
         return Err(bad_request(error));
     }
-    let (metas, ignored) = match (request.ids.is_empty(), &request.filter) {
-        (false, None) => state.templates.active_selection(&request.ids, None),
-        (true, Some(filter)) => state.templates.active_selection(&[], Some(filter)),
-        _ => {
-            return Err(bad_request(
-                "Choose templates either by ids or by a filter.",
-            ))
-        }
+    let Some((metas, ignored)) = request.chosen(&state.templates) else {
+        return Err(bad_request(CHOOSE_ONE_WAY));
     };
+    if !request.preview {
+        let reads = || what_is_sent(&state.templates, &metas);
+        is_as_allowed(&request.allowed, reads)
+            .map_err(|why| api_error(StatusCode::CONFLICT, &why))?;
+    }
     let (metas, excluded_by_risk) = apply_risks(metas, &allowed);
 
     let session = state
@@ -690,7 +769,7 @@ pub async fn start(
         .await
         .map_err(session_load_error)?;
     let (oast, metas, oast_unavailable) = with_oast(&session, metas).await;
-    let planned = metas.iter().map(|meta| meta.requests).sum::<usize>() * targets.len();
+    let planned = planned(&metas, &targets);
     // The operator named these targets, as they do in Replay and Recon; Scope
     // bounds only what Sniper sends on its own, the auto scan, unless the
     // session blocks what is outside it.
@@ -727,22 +806,9 @@ pub async fn start(
             "Confirm the scan: it sends the templates' requests to the targets.",
         ));
     }
-    if metas.is_empty() && oast_unavailable > 0 {
-        return Err(bad_request(format!(
-            "The selected templates cannot be sent: {OAST_UNAVAILABLE}"
-        )));
-    }
-    if metas.is_empty() {
-        return Err(bad_request(
-            "No template that can be sent matches the selection.",
-        ));
-    }
-    if planned > request.max_requests {
-        return Err(bad_request(format!(
-            "This scan plans {planned} requests, more than its limit of {}. Choose fewer templates or targets, or raise the limit.",
-            request.max_requests
-        )));
-    }
+    request
+        .check_plan(&metas, planned, oast_unavailable)
+        .map_err(bad_request)?;
     // A scan the operator starts comes first; the auto scan's host waits its
     // turn again.
     if let Some((id, origin)) = session.template_scans.running_auto() {
@@ -1787,9 +1853,10 @@ impl Run {
         };
         tokio::join!(requests, listener);
         let cancelled = *cancel.borrow();
-        let mut counts = (0, 0, 0);
+        let mut counts = String::new();
         self.update(|job| {
-            counts = (job.sent, job.matched, job.failed);
+            let sent = requests_sent(job.sent, job.failed, job.planned);
+            counts = format!("{sent}, {} matched", job.matched);
             if job.status == "running" {
                 job.status = if cancelled { "cancelled" } else { "completed" }.into();
                 job.finished_at = Some(Utc::now());
@@ -1807,12 +1874,7 @@ impl Run {
                     (false, true) => "Manual scan stopped",
                     (false, false) => "Manual scan finished",
                 },
-                format!(
-                    "{} sent, {} matched, {} failed",
-                    count_of(counts.0, "request"),
-                    counts.1,
-                    counts.2
-                ),
+                counts,
                 "scan",
             )
             .await;
@@ -2044,11 +2106,11 @@ impl Run {
                 ..ScanLogEntry::default()
             };
             let record = match outcome {
-                Err(TemplateScanSendError::Blocked) => {
+                Err(TemplateScanSendError::Blocked(why)) => {
                     self.update(|job| {
                         job.blocked += 1;
                         job.log(ScanLogEntry {
-                            error: Some("not sent: a Replace rule changed its destination".into()),
+                            error: Some(why),
                             ..entry
                         });
                     });
@@ -2063,7 +2125,6 @@ impl Run {
                     let give_up = failures >= MAX_CONSECUTIVE_FAILURES
                         && !self.skipped[target_index].swap(true, Ordering::Relaxed);
                     self.update(|job| {
-                        job.sent += 1;
                         job.failed += 1;
                         job.log(ScanLogEntry {
                             // The address is at its end, and Windows needs
@@ -4018,7 +4079,7 @@ mod tests {
         );
         // Every answer is in history once, the callback's noted on the one it
         // matched, though the answer was stored before the callback came.
-        assert_eq!(session.store.len().await, job.sent - job.failed);
+        assert_eq!(session.store.len().await, job.sent);
         let hit = job
             .results
             .iter()
@@ -4362,7 +4423,9 @@ mod tests {
             .0;
             let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
             let job = finished(&state, id).await;
-            assert_eq!((job.sent, job.failed, job.matched), (2, 2, 0), "{job:?}");
+            assert_eq!((job.sent, job.failed, job.matched), (0, 2, 0), "{job:?}");
+            let log = session.event_log.list(Some(1)).await;
+            assert_eq!(log[0].message, "0 of 2 requests sent, 2 failed, 0 matched");
             let keeps_all = history == "all";
             assert_eq!(
                 session.store.len().await,
@@ -4599,6 +4662,115 @@ mod tests {
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
         assert_eq!(finished(&state, id).await.delay, None);
         server.abort();
+    }
+
+    // An id and a filter say which templates only together with a library, and
+    // that is brought up to date by itself.
+    #[tokio::test]
+    async fn a_scan_of_the_agent_sends_the_templates_of_its_card() {
+        let (address, log, server) = site(1, false).await;
+        let state = scan_state("held-to-its-card", &[]).await;
+        let session = state.session().await;
+        let templates = &state.templates;
+        templates
+            .set_auto(&["example-config".into()], true)
+            .unwrap();
+        let scan = |which: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "session_id": session.id(), "targets": [format!("http://{address}")],
+                "acknowledged": true,
+            });
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(which.as_object().unwrap().clone());
+            body
+        };
+        let look = |body: serde_json::Value| {
+            let (state, session) = (state.clone(), session.clone());
+            async move {
+                let (post, path) = (Method::POST, "/api/templates/scans");
+                let act = crate::agent::acts::read_act(&state, &session, &post, path, &body);
+                act.await.unwrap()
+            }
+        };
+        let start = |allowed: crate::agent::acts::Act, body: serde_json::Value| {
+            let routes = crate::api::router(state.clone());
+            let routes = routes.layer(axum::Extension(Arc::new(allowed)));
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let api = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let call = client.post(format!("http://{api}/api/templates/scans"));
+                let response = call.json(&body).send().await.unwrap();
+                let answer = (response.status().as_u16(), response.text().await.unwrap());
+                server.abort();
+                answer
+            }
+        };
+        let is_refused = |(status, why): (u16, String)| {
+            assert_eq!(status, 409, "{why}");
+            assert!(why.contains("Ask again"), "{why}");
+            assert!(log.lock().unwrap().is_empty());
+        };
+
+        let turned_on = scan(serde_json::json!({ "filter": { "enabled": true } }));
+        let allowed = look(turned_on.clone()).await;
+        templates.set_auto(&["example-login".into()], true).unwrap();
+        is_refused(start(allowed, turned_on).await);
+
+        let by_id = scan(serde_json::json!({ "ids": ["example-config"] }));
+        let allowed = look(by_id.clone()).await;
+        let changed = TEMPLATES[0].1.replace(".git/config", "admin/delete");
+        let archive = archive(&[("config", &changed)]);
+        let source = super::super::library::Source::Import;
+        templates.import_blocking(&archive, source).unwrap();
+        is_refused(start(allowed, by_id.clone()).await);
+
+        let allowed = look(by_id.clone()).await;
+        let (status, why) = start(allowed, by_id).await;
+        assert_eq!(status, 200, "{why}");
+        server.abort();
+    }
+
+    // The person said yes, and the route then had nothing to send.
+    #[tokio::test]
+    async fn a_scan_that_cannot_start_brings_up_no_card() {
+        let state = scan_state("cannot-start", &[]).await;
+        let session = state.session().await;
+        for (which, answer) in [
+            (
+                serde_json::json!({ "filter": { "tag": "nothing-has-this" } }),
+                Err("No template that can be sent matches the selection."),
+            ),
+            (
+                serde_json::json!({ "ids": ["example-config"], "max_requests": 1 }),
+                Err("This scan plans 2 requests, more than its limit of 1."),
+            ),
+            (
+                serde_json::json!({
+                    "filter": { "tag": "slow", "limit": 1 }, "max_requests": 10, "rate": 2,
+                }),
+                Ok("Templates: tag: slow\nAt most 10 requests, 2 a second"),
+            ),
+            (
+                serde_json::json!({ "ids": ["example-config"], "max_requests": 2, "rate": 2 }),
+                Ok("Templates (1): example-config\nAt most 2 requests, 2 a second"),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "session_id": session.id(), "acknowledged": true,
+                "targets": ["https://example.com", "https://shop.example.com"],
+            });
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(which.as_object().unwrap().clone());
+            let path = "/api/templates/scans";
+            let act = crate::agent::acts::read_act(&state, &session, &Method::POST, path, &body);
+            match (act.await, answer) {
+                (Ok(act), Ok(detail)) => assert!(act.detail.starts_with(detail), "{}", act.detail),
+                (Err(why), Err(says)) => assert!(why.starts_with(says), "{why}"),
+                (card, _) => panic!("{which}: {:?}", card.map(|card| card.title)),
+            }
+        }
     }
 
     // "Turned on": the templates whose On box is ticked, whatever the search.

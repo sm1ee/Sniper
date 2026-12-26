@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{
     pictures::{self, Picture},
-    About, Agents, AskState, Choice, Conversation, Kind, Mode, Run, Step, Unread, What,
+    About, Agents, AskState, Choice, Conversation, File, Kind, Mode, Run, Step, Unread, What,
 };
 use crate::platform::user_home_dir;
 
@@ -39,6 +39,7 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
     request with replay_open and send it with replay_send. When the person tells you to do \
     something in Sniper, do it: show goes to a screen, sequence_save makes a sequence, fuzzer_run \
     runs an attack, browser_do opens a page in a browser and uses it, browser_read reads that page, \
+    file_write makes a file for them to save, \
     and action does the rest, such as Scope, Intercept, Replace, scans and sessions. What a page \
     requested is in HTTP, the list of captured requests. For a sign-in, a CAPTCHA or a code that you do not have, end with \
     hand_over, say what the person has to do in the browser, and end your turn. When you have made \
@@ -201,6 +202,7 @@ pub struct Message {
     pub language: Option<String>,
     /// The names of the pictures that go with it, which `say` gives them.
     pub pictures: Vec<Uuid>,
+    pub files: Vec<File>,
 }
 
 /// A message on its way to the program, and what goes with it.
@@ -2056,9 +2058,13 @@ impl Conversation {
                     text,
                     from,
                     pictures,
+                    files,
                     ..
                 } => {
                     let mut line = text.clone();
+                    for file in files.iter().rev() {
+                        line = format!("[file {}] {line}", file.told());
+                    }
                     for id in pictures.iter().rev() {
                         let given = names.len() < most;
                         names.extend(given.then_some(*id));
@@ -2160,6 +2166,7 @@ impl Agents {
             about,
             language,
             pictures,
+            files,
         } = message;
         let (id, start) = self.change(|sessions, revision| {
             let conversation = sessions
@@ -2194,6 +2201,12 @@ impl Agents {
                      you could not do.)\n\n{said}"
                 );
             }
+            if !files.is_empty() {
+                // Their text goes through `hide`, which this does not.
+                let files: Vec<_> = files.iter().map(File::told).collect();
+                let files = files.join(", ");
+                said += &format!("\n\n(The person sent with it: {files}. file_read reads them.)");
+            }
             if let Some(about) = &about {
                 let what = about.what();
                 said += &match &from {
@@ -2223,6 +2236,7 @@ impl Agents {
                 from,
                 about: about.map(|about| about.label),
                 pictures,
+                files,
             };
             let run = conversation.run.as_mut();
             let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
@@ -2499,7 +2513,7 @@ async fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::agent::{acts::Act, pictures::tests::png};
+    use crate::agent::{acts::Act, files, pictures::tests::png};
 
     struct Fixture {
         agents: Arc<Agents>,
@@ -2595,18 +2609,27 @@ mod tests {
             text: &str,
             pictures: Vec<Vec<u8>>,
         ) -> Result<Uuid, String> {
+            self.give(kind, text, pictures, &[]).await
+        }
+
+        async fn give(
+            &self,
+            kind: Kind,
+            text: &str,
+            pictures: Vec<Vec<u8>>,
+            files: &[(&str, &str)],
+        ) -> Result<Uuid, String> {
             let message = Message {
                 text: text.to_string(),
                 ..Message::default()
             };
+            let files = files
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.to_string()));
+            let files = files::given(files)?;
+            let last = choice(kind, None, None);
             self.agents
-                .say(
-                    self.session,
-                    message,
-                    pictures,
-                    choice(kind, None, None),
-                    self.place(),
-                )
+                .say(self.session, message, pictures, files, last, self.place())
                 .await
         }
 
@@ -2715,6 +2738,7 @@ mod tests {
             message: None,
             about: None,
             pictures: Vec::new(),
+            files: Vec::new(),
         }
     }
 
@@ -2842,6 +2866,7 @@ mod tests {
                 message: Some(sent),
                 about: None,
                 pictures: Vec::new(),
+                files: Vec::new(),
             };
             assert_eq!(items[0], expected);
             let (told, _) = given(&it.log()).pop().unwrap();
@@ -3218,6 +3243,174 @@ mod tests {
         assert!(!folder.exists() && it.pictures().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_file_of_the_agent_is_kept_for_as_long_as_a_conversation_names_it() {
+        let mut it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string()).join("agent-files");
+        let kept = || std::fs::read_dir(&folder).into_iter().flatten().count();
+        async fn made(it: &Fixture, name: &str, text: &str) -> super::super::File {
+            let (token, _messages) = it.agents.begin(it.session, Kind::Codex);
+            let file = it.agents.make_file(&token, name.into(), text.into());
+            file.await.unwrap()
+        }
+        let first = made(&it, "report.md", "# One").await;
+        // After a restart, and in the conversation before this one.
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        // As 0.5.0 reads it too: it knows a step, and leaves out the file.
+        let line = json!({
+            "kind": "step", "text": "Made report.md", "stays": true, "file": first,
+        });
+        assert_eq!(json!(it.now().1), json!([line]));
+        let read = it.agents.file(it.session, "report.md").await;
+        assert_eq!(read, Some((first.clone(), b"# One".to_vec())));
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 1);
+        // One that is not named yet stays as well: the agent is not done.
+        made(&it, "table.csv", "a,b").await;
+        it.agents.save().await;
+        assert_eq!(kept(), 2);
+
+        // The one before that is gone, and its files with it.
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 1);
+        assert_eq!(
+            it.agents.file(it.session, &first.id.to_string()).await,
+            None
+        );
+
+        // A program that starts later is told of it.
+        made(&it, "page.html", "<p>").await;
+        it.write(Kind::Codex, "Go on");
+        it.answer().await;
+        let told = given(&it.log()).remove(0).0;
+        assert!(told.contains("(Made page.html)"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_cannot_be_read_is_not_written_over() {
+        let it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string());
+        let id = Uuid::new_v4();
+        let picture = folder.join("agent-pictures").join(id.to_string());
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, "a picture").unwrap();
+        let file = json!({ "id": id, "name": "report.md", "size": 1, "lines": 1 });
+        let kept = |line: Value| {
+            let items = json!([{ "kind": "you", "text": "Look", "pictures": [id] }, line]);
+            let kept = json!({ "conversation": Uuid::new_v4(), "items": items });
+            std::fs::write(folder.join("agent.json"), kept.to_string()).unwrap();
+            kept.to_string()
+        };
+
+        // Of a later version, whose lines this one does not know.
+        let text = kept(json!({ "kind": "hologram" }));
+        it.agents.open(it.session).await;
+        assert!(it.agents.changes_since(it.session, 0).is_none());
+        it.write(Kind::Codex, "Hello");
+        it.answer().await;
+        it.agents.save().await;
+        let aside = std::fs::read_to_string(folder.join("agent.unread.json"));
+        assert_eq!(aside.unwrap(), text);
+        assert!(picture.exists(), "it names this one");
+        let now = std::fs::read_to_string(folder.join("agent.json")).unwrap();
+        assert!(now.contains("Hello"), "{now}");
+
+        // The line of a file was another one for some days.
+        kept(json!({ "kind": "file", "file": file }));
+        let again = Fixture::agents(&it.dir, IDLE);
+        again.open(it.session).await;
+        let (_, now) = again.changes_since(it.session, 0).unwrap();
+        let line = json!(now.items[1].what);
+        let made = json!({ "kind": "step", "text": "Made report.md", "stays": true, "file": file });
+        assert_eq!(line, made);
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_person_is_named_to_every_program_and_its_text_is_not() {
+        for kind in [Kind::Claude, Kind::Codex, Kind::Omp, Kind::Opencode] {
+            let it = Fixture::new();
+            let text = "one\ntwo secret words\n";
+            let files = [
+                ("app.log", text),
+                ("a/config.json", "{}"),
+                ("a/config.json", "[]"),
+            ];
+            it.give(kind, "What failed?", vec![png(1, 1)], &files)
+                .await
+                .unwrap();
+            it.answer().await;
+            let (told, pictures) = given(&it.log()).remove(0);
+            assert_eq!(pictures.len(), 1, "{kind:?}");
+            let named = "(The person sent with it: “app.log” (2 lines, 21 bytes), “a_config.json” \
+                         (1 lines, 2 bytes), “(2) a_config.json” (1 lines, 2 bytes). file_read \
+                         reads them.)";
+            assert!(told.contains("What failed?"), "{kind:?}: {told}");
+            assert!(told.contains(named), "{kind:?}: {told}");
+            assert!(!told.contains("secret"), "{kind:?}: {told}");
+            let read = async |name: &str| {
+                let read = it.agents.file(it.session, name).await;
+                read.map(|(_, text)| String::from_utf8(text).unwrap())
+            };
+            assert_eq!(read("app.log").await.as_deref(), Some(text));
+            assert_eq!(read("(2) a_config.json").await.as_deref(), Some("[]"));
+
+            // Without words, and to a program that takes over.
+            it.give(kind, "", Vec::new(), &[("next.log", "x")])
+                .await
+                .unwrap();
+            it.answer().await;
+            it.agents.stop(it.session);
+            it.write(kind, "Go on");
+            it.answer().await;
+            let told = given(&it.log()).pop().unwrap().0;
+            let first = "Person: [picture] [file “app.log” (2 lines, 21 bytes)] ";
+            let first = told.contains(first)
+                || told.contains(&first.replace("picture]", "picture not given to you]"));
+            assert!(first, "{kind:?}: {told}");
+            assert!(
+                told.contains("Person: [file “next.log” (1 lines, 1 bytes)]"),
+                "{told}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_person_is_there_before_the_program_has_come_to_it() {
+        let mut it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string()).join("agent-files");
+        let kept = || std::fs::read_dir(&folder).into_iter().flatten().count();
+        let file = [("app.log", "one")];
+        it.write(Kind::Omp, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.give(Kind::Omp, "Read it", Vec::new(), &file)
+            .await
+            .unwrap();
+        let changes = it.agents.changes_since(it.session, 0).unwrap().1;
+        assert_eq!(changes.unread[0].files[0].name, "app.log");
+        assert!(it.agents.file(it.session, "app.log").await.is_some());
+
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert!(it.agents.file(it.session, "app.log").await.is_some());
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 1);
+        it.write(Kind::Omp, "Go on");
+        it.answer().await;
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 0);
+
+        std::fs::remove_dir_all(it.dir.join(it.session.to_string())).unwrap();
+        let refused = it.give(Kind::Omp, "Read it", Vec::new(), &file).await;
+        assert!(refused.unwrap_err().starts_with("The file was not kept: "));
+        assert!(!folder.exists());
+    }
+
     /// The messages the stand-ins were given: the words of each, and the
     /// pictures as (type, base64), in the way of its protocol.
     fn given(log: &[Value]) -> Vec<(String, Vec<(String, String)>)> {
@@ -3300,9 +3493,14 @@ mod tests {
             ..Message::default()
         };
         let last = choice(Kind::Codex, None, None);
-        let said = it
-            .agents
-            .say(it.session, message, vec![png(1, 1)], last, it.place());
+        let said = it.agents.say(
+            it.session,
+            message,
+            vec![png(1, 1)],
+            Vec::new(),
+            last,
+            it.place(),
+        );
         said.await.unwrap();
         it.answer().await;
         let (words, _) = given(&it.log()).remove(0);
@@ -3783,6 +3981,7 @@ mod tests {
                 url: "http://shop.example.com/callback?code=fixture-code".to_string(),
                 host: "shop.example.com".to_string(),
                 sign_in: None,
+                holds_another: false,
                 state: AskState::Skipped,
             },
             1,
@@ -3808,6 +4007,7 @@ mod tests {
                 message: None,
                 about: None,
                 pictures: vec![id],
+                files: Vec::new(),
             };
             conversation.push(what, 1);
         }

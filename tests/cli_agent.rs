@@ -93,8 +93,9 @@ impl Fixture {
         let output = child.wait_with_output().await.unwrap();
         Said {
             exit: output.status.code().unwrap(),
+            // A file comes as it is.
             answer: serde_json::from_slice(&output.stdout)
-                .unwrap_or_else(|_| panic!("{args:?}: {output:?}")),
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&output.stdout))),
             errors: String::from_utf8(output.stderr).unwrap(),
         }
     }
@@ -312,6 +313,89 @@ async fn a_card_is_the_person_s_to_answer_and_the_wait_goes_on_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_names_the_files_that_were_made_for_it() {
+    let it = Fixture::start().await;
+    let (token, _messages) = it.state.agents.begin(it.session, Kind::Claude);
+    let agents = &it.state.agents;
+    let make = async |text: &str| {
+        let file = agents.make_file(&token, "report.md".to_string(), text.to_string());
+        json!(file.await.unwrap())
+    };
+    make("Of a message before").await;
+    it.claude(&["send", "Write it up", "--yes"]).await;
+    let made = [make("One").await, make("One\nTwo").await];
+    // Neither is a step of the agent.
+    let read = it.claude(&["read"]).await;
+    assert_eq!((&read["files"], &read["steps"]), (&json!(made), &json!(0)));
+    assert_eq!(made[1]["lines"], 2);
+}
+
+// The answer alone says little when the work is in a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_the_conversation_can_be_read_and_saved() {
+    let it = Fixture::start().await;
+    let other = it.state.sessions.create_session(None).unwrap().id;
+    let none = json!({ "session_id": it.session, "files": [] });
+    assert_eq!(it.claude(&["file"]).await, none);
+
+    let (token, _messages) = it.state.agents.begin(it.session, Kind::Claude);
+    let agents = &it.state.agents;
+    let make = async |name: &str, text: &str| {
+        let file = agents.make_file(&token, name.to_string(), text.to_string());
+        json!(file.await.unwrap())
+    };
+    let old = make("report.md", "One\n").await;
+    let new = make("report.md", "One\n두울\n").await;
+    let list = json!({ "session_id": it.session, "files": [old, new] });
+    assert_eq!(it.claude(&["file"]).await, list);
+
+    // The last one of a name, as the agent reads it, and any by its id.
+    let vars = [("CLAUDECODE", "1")];
+    for (which, text) in [
+        ("report.md", "One\n두울\n"),
+        (old["id"].as_str().unwrap(), "One\n"),
+    ] {
+        let said = it.command(&vars, "", &["file", which]).await;
+        assert_eq!((said.exit, &said.answer), (0, &json!(text)), "{said:?}");
+    }
+    let to = it.dir.join("saved.md");
+    let path = to.to_str().unwrap();
+    let saved = it
+        .claude(&["file", "report.md", "--output-file", path])
+        .await;
+    let expected = json!({ "session_id": it.session, "files": [new], "output_file": path });
+    assert_eq!(saved, expected);
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "One\n두울\n");
+
+    let other = other.to_string();
+    let nobody = Uuid::new_v4().to_string();
+    for (args, says) in [
+        (&["file", "notes.md"][..], "no file “notes.md”"),
+        (
+            &["file", "report.md", "--session-id", &other],
+            "no file “report.md”",
+        ),
+        (
+            &["file", "--session-id", &nobody],
+            "There is no such session",
+        ),
+        (
+            &[
+                "file",
+                "report.md",
+                "--output-file",
+                it.dir.to_str().unwrap(),
+            ],
+            "failed to write",
+        ),
+        (&["file", "--output-file", path], "<FILE>"),
+    ] {
+        let (_, why) = it.refused(args).await;
+        assert!(why.contains(says), "{args:?}: {why}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_is_not_active_has_its_own_agent() {
     let it = Fixture::start().await;
     let made = it
@@ -387,6 +471,8 @@ async fn the_agent_of_the_panel_cannot_write_to_itself() {
             &["send", "Hello", "--yes"][..],
             &["send", "Hello", "--new", "--yes"],
             &["read"],
+            &["file"],
+            &["file", "report.md"],
             &["stop", "--yes"],
         ] {
             let vars = [("SNIPER_AGENT_TOKEN", token), ("CLAUDECODE", "1")];

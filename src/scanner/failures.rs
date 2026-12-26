@@ -1,0 +1,492 @@
+//! What a server shows of itself when something in it fails: the debug page of
+//! a framework, a stack trace, an error of the database or of a template
+//! engine. The words alone are no failure. A page about programming quotes
+//! them, so a page counts when it is an error page, or when the request sent a
+//! sign that breaks a query or a template.
+
+use std::sync::LazyLock;
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use regex::Regex;
+
+use super::{
+    evidence_window, is_binary_body, is_html_page_response, javascript_or_css_response,
+    location_for_line, make_finding, response_mime_essence, returned_input::values,
+    truncate_evidence, ScannerFinding, Severity,
+};
+use crate::model::{MessageRecord, TransactionRecord};
+
+pub(super) const DATABASE: &str = "SQL error message in response";
+const TEMPLATE: &str = "Template engine error in response";
+
+/// A debug page: its name, how much it gives away, the texts that only it has,
+/// and what it shows. The first is the evidence.
+static DEBUG_PAGES: &[(&str, Severity, &[&str], &str)] = &[
+    (
+        "Werkzeug console exposed",
+        Severity::High,
+        &["The debugger caught an exception in your WSGI application", "EVALEX = true"],
+        "the source around each frame, and has a console that runs Python for whoever knows its PIN",
+    ),
+    (
+        "Werkzeug debug page in response",
+        Severity::Medium,
+        &["The debugger caught an exception in your WSGI application"],
+        "the source around each frame of the trace",
+    ),
+    (
+        "Django debug page in response",
+        Severity::Medium,
+        &["<code>DEBUG = True</code>"],
+        "its routes, or its settings and the source around each frame of the trace",
+    ),
+    (
+        "Laravel debug page in response",
+        Severity::Medium,
+        &["window.ignite"],
+        "the source around each frame of the trace, the queries and the environment",
+    ),
+    (
+        "Laravel debug page in response",
+        Severity::Medium,
+        &["Whoops! There was an error.", "Environment &amp; details"],
+        "the source around each frame of the trace, and the environment",
+    ),
+    (
+        "Symfony debug page in response",
+        Severity::Medium,
+        &["<title>Symfony Exception</title>"],
+        "the source around each frame of the trace",
+    ),
+    (
+        "Symfony debug page in response",
+        Severity::Medium,
+        &["Symfony Exception", "sf-dump"],
+        "the source around each frame of the trace",
+    ),
+    (
+        "Rails debug page in response",
+        Severity::Medium,
+        &["<title>Action Controller: Exception caught</title>"],
+        "the source around the error, the parameters and the session",
+    ),
+    (
+        "ASP.NET debug page in response",
+        Severity::Medium,
+        &["<b> Source File: </b>", "<b>Stack Trace:</b>"],
+        "the source around the error and the trace",
+    ),
+];
+
+/// A frame of a stack trace. Two of them make one.
+static FRAMES: LazyLock<[(&str, &str, Regex); 5]> = LazyLock::new(|| {
+    [
+        (
+            "Node.js stack trace in response",
+            "    at ",
+            // Of the server: a browser's frame has a URL.
+            r"\bat (?:async )?[^\n(<\\]+\((?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^)\n<]+:\d+:\d+\)",
+        ),
+        (
+            "Node.js stack trace in response",
+            "&nbsp;at ",
+            r"&nbsp;at (?:async )?[^\n(<\\]+\((?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^)\n<]+:\d+:\d+\)",
+        ),
+        (
+            "Go stack trace in response",
+            "goroutine ",
+            r"\bgoroutine \d+ \[[a-z ,0-9]{3,40}\]:|(?:/[\w.@-]+)+\.go:\d+ \+0x[0-9a-f]+",
+        ),
+        (
+            "Ruby stack trace in response",
+            ".rb:",
+            r"[\w./-]+\.rb:\d+:in (?:`|'|&#39;|&#x27;)",
+        ),
+        (
+            "PHP stack trace in response",
+            ".php(",
+            r"#\d+ (?:/|[A-Za-z]:\\{1,2})[^\n(<]+\.php\(\d+\): ",
+        ),
+    ]
+    .map(|(title, near, frame)| (title, near, Regex::new(frame).expect("valid frame")))
+});
+
+/// What a database says of a query it could not read.
+static SQL_ERRORS: &[&str] = &[
+    "You have an error in your SQL syntax",
+    "syntax error at or near \"",
+    "unterminated quoted string at or near",
+    "quoted string not properly terminated",
+    "SQL command not properly ended",
+    "Unclosed quotation mark after the character string",
+    "Incorrect syntax near ",
+    "SQLSTATE[42",
+    "SQLSTATE[HY",
+    "org.postgresql.util.PSQLException",
+    "java.sql.SQLSyntaxErrorException",
+    "SQLITE_ERROR",
+    "sqlite3.OperationalError",
+    "psycopg2.errors.",
+    "Microsoft OLE DB Provider for SQL Server",
+    "DB2 SQL Error: SQLCODE=",
+];
+
+/// What a template engine says of a template it could not read.
+static TEMPLATE_ERRORS: &[(&str, &str)] = &[
+    ("jinja2.exceptions.", "Jinja2"),
+    ("Twig\\Error\\", "Twig"),
+    ("Twig\\\\Error\\\\", "Twig"),
+    ("Twig_Error_", "Twig"),
+    ("FreeMarker template error", "FreeMarker"),
+    ("freemarker.core.", "FreeMarker"),
+    ("org.apache.velocity.exception.", "Velocity"),
+    ("org.thymeleaf.exceptions.", "Thymeleaf"),
+    ("mako.exceptions.", "Mako"),
+    ("Liquid syntax error", "Liquid"),
+    ("SmartyCompilerException", "Smarty"),
+    (
+        "org.springframework.expression.spel.",
+        "Spring's expression language",
+    ),
+    ("ognl.OgnlException", "OGNL"),
+];
+
+/// What the answer shows of a failure, the most telling first.
+pub(super) fn finding(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+) -> Option<ScannerFinding> {
+    let body = &response.body_preview;
+    // A model that writes about a trace sends it a word at a time.
+    if is_binary_body(response)
+        || javascript_or_css_response(record, response)
+        || response_mime_essence(response) == "text/event-stream"
+    {
+        return None;
+    }
+    let status = record.status.unwrap_or(0);
+    let (failed, page) = (status >= 400, is_html_page_response(response));
+    let odd = odd_input(record);
+    if page && !failed && odd.is_none() {
+        return None;
+    }
+    let shown = |severity: &Severity, title: &str, detail: String, at: usize, len: usize| {
+        let evidence = evidence_window(body, at, len, 0, 80);
+        let evidence = evidence.lines().next().unwrap_or("");
+        let evidence = truncate_evidence(evidence, 160);
+        let mut finding = make_finding(record, severity.clone(), "error", title, detail, evidence);
+        let line = body[..at].matches('\n').count() + response.headers.len() + 3;
+        finding.location = Some(location_for_line(record, "response", line));
+        Some(finding)
+    };
+
+    if failed && page {
+        let debug_page = DEBUG_PAGES
+            .iter()
+            .find(|(_, _, texts, _)| texts.iter().all(|text| body.contains(text)));
+        if let Some((title, severity, texts, shows)) = debug_page {
+            let detail =
+                format!("The server runs in debug mode, and its error page shows {shows}.");
+            return shown(
+                severity,
+                title,
+                detail,
+                body.find(texts[0])?,
+                texts[0].len(),
+            );
+        }
+    }
+
+    // One pass for all of them, and the regexes only where a frame may be.
+    static TEXTS: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
+        let frames = FRAMES.iter().map(|(_, near, _)| *near);
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(engines.chain(SQL_ERRORS.iter().copied()).chain(frames))
+            .expect("valid error texts")
+    });
+    let errors = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
+    let mut error: Option<aho_corasick::Match> = None;
+    let mut near = [false; 5];
+    for m in TEXTS.find_iter(body) {
+        match m.pattern().as_usize().checked_sub(errors) {
+            Some(frame) => near[frame] = true,
+            // A template that made a query is told by the engine's error.
+            None if error.is_none_or(|it| m.pattern() < it.pattern()) => error = Some(m),
+            None => {}
+        }
+    }
+    if let Some(m) = error {
+        let sent = odd.map_or(String::new(), |name| {
+            format!(" The request sent a sign in {name} that can break one.")
+        });
+        let (title, detail) = match TEMPLATE_ERRORS.get(m.pattern().as_usize()) {
+            Some((_, engine)) => (
+                TEMPLATE,
+                format!(
+                    "{engine} could not read a template, and the answer has its error. Input that \
+                     becomes a part of a template can run code on the server.{sent}"
+                ),
+            ),
+            None => (
+                DATABASE,
+                format!("A database could not read a query, and the answer has its error.{sent}"),
+            ),
+        };
+        return shown(&Severity::Medium, title, detail, m.start(), m.len());
+    }
+
+    FRAMES
+        .iter()
+        .zip(near)
+        .find_map(|((title, _, frame), near)| {
+            let mut frames = frame.find_iter(near.then_some(body)?);
+            let (first, _) = (frames.next()?, frames.next()?);
+            let detail = format!(
+            "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
+             and the libraries it uses."
+        );
+            shown(&Severity::Medium, title, detail, first.start(), first.len())
+        })
+}
+
+/// The name of the first value in the request that has a sign with which a
+/// person tries whether it ends up in a query or a template.
+fn odd_input(record: &TransactionRecord) -> Option<String> {
+    let odd = |value: &str| {
+        value.contains(['\'', '"', '\\', '`'])
+            || ["{{", "${", "#{", "<%", "{%"]
+                .iter()
+                .any(|sign| value.contains(sign))
+    };
+    let request = record.original_request.as_ref().unwrap_or(&record.request);
+    let mut sent = values(&record.path, request).into_iter();
+    sent.find(|(_, value)| odd(value))
+        .map(|(name, _)| truncate_evidence(&name, 60))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{scan_transaction, ScannerConfig};
+    use serde_json::json;
+
+    fn listed(status: u16, path: &str, kind: &str, body: &str) -> Vec<(String, Severity)> {
+        let answer = json!({
+            "headers": [{ "name": "Content-Type", "value": kind }],
+            "body_preview": body, "content_type": kind,
+        });
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            path.into(),
+            Some(status),
+            1,
+            serde_json::from_value(json!({})).unwrap(),
+            Some(serde_json::from_value(answer).unwrap()),
+            vec![],
+            None,
+            None,
+        );
+        let mut config = ScannerConfig::default();
+        for (rule, on) in &mut config.rules {
+            *on = rule == "error";
+        }
+        scan_transaction(&record, &config)
+            .into_iter()
+            .map(|it| (it.title, it.severity))
+            .collect()
+    }
+
+    const HTML: &str = "text/html; charset=utf-8";
+    const JSON: &str = "application/json";
+
+    #[test]
+    fn a_debug_page_is_told_by_its_framework() {
+        let wsgi = "The debugger caught an exception in your WSGI application.";
+        let console = format!("<script>var EVALEX = true;</script><p>{wsgi}");
+        let console_off = format!("<script>var EVALEX = false;</script><p>{wsgi}");
+        // Django explains itself at the end of a long page.
+        let django = format!(
+            "{}<p>because you have <code>DEBUG = True</code> in",
+            "x".repeat(90_000)
+        );
+        for (status, body, expected) in [
+            (
+                500,
+                console.as_str(),
+                Some(("Werkzeug console exposed", Severity::High)),
+            ),
+            (
+                500,
+                &console_off,
+                Some(("Werkzeug debug page in response", Severity::Medium)),
+            ),
+            (
+                404,
+                &django,
+                Some(("Django debug page in response", Severity::Medium)),
+            ),
+            (
+                500,
+                "<script>window.ignite = {}</script>",
+                Some(("Laravel debug page in response", Severity::Medium)),
+            ),
+            (
+                500,
+                "<title>Action Controller: Exception caught</title>",
+                Some(("Rails debug page in response", Severity::Medium)),
+            ),
+            (
+                500,
+                "<title>Symfony Exception</title>",
+                Some(("Symfony debug page in response", Severity::Medium)),
+            ),
+            (
+                500,
+                "<b> Source File: </b> c:\\a.cs<b>Stack Trace:</b>",
+                Some(("ASP.NET debug page in response", Severity::Medium)),
+            ),
+            // The manual of each says the same, and is served.
+            (200, &console, None),
+            (200, &django, None),
+            (200, "<script>window.ignite = {}</script>", None),
+            (200, "<title>Symfony Exception</title>", None),
+            // An error page that names a framework.
+            (
+                404,
+                "<h1>Not found</h1> Set <code>DEBUG = False</code>.",
+                None,
+            ),
+            (500, "<h1>Symfony Exception handling</h1>", None),
+            (500, "<b> Source File: </b> not shown", None),
+        ] {
+            let expected: Vec<_> = expected
+                .map(|(title, it)| (title.to_string(), it))
+                .into_iter()
+                .collect();
+            let found: Vec<_> = listed(status, "/", HTML, body);
+            let shown = &body[..body.len().min(80)];
+            assert_eq!(found, expected, "{status} {shown}");
+        }
+    }
+
+    #[test]
+    fn a_trace_of_the_server_counts_and_a_browsers_or_a_quoted_one_does_not() {
+        let node = "TypeError: x is undefined\n    at Layer.handle (/srv/app/node_modules/express/lib/router/layer.js:95:5)\n    at next (/srv/app/server.js:12:3)";
+        let as_json = json!({ "stack": node }).to_string();
+        let in_page = node
+            .replace('\n', "<br>")
+            .replace("    at", " &nbsp; &nbsp;at");
+        let browser = "TypeError\n    at f (https://example.com/app.js:1:2)\n    at g (https://example.com/app.js:3:4)";
+        let go =
+            "panic: x\n\ngoroutine 7 [running]:\nmain.show(0x1)\n\t/srv/app/main.go:12 +0x1d\n";
+        let ruby =
+            "app/models/order.rb:12:in `find'\napp/controllers/orders_controller.rb:7:in `show'";
+        let php =
+            "#0 /var/www/app/Order.php(12): find()\n#1 /var/www/public/index.php(5): show()\n";
+        let of = |title: &str| format!("{title} stack trace in response");
+        for (status, kind, body, expected) in [
+            (500, "text/plain", node, Some("Node.js")),
+            (500, JSON, &as_json, Some("Node.js")),
+            (200, JSON, &as_json, Some("Node.js")),
+            (500, HTML, &in_page, Some("Node.js")),
+            (500, "text/plain", go, Some("Go")),
+            (500, "text/plain", ruby, Some("Ruby")),
+            (500, "text/plain", php, Some("PHP")),
+            // A page that quotes one, an error that a browser reported, one
+            // frame, a script and the text of a model.
+            (200, HTML, &in_page, None),
+            (200, HTML, go, None),
+            (200, JSON, browser, None),
+            (
+                200,
+                "text/plain",
+                "see app/models/order.rb:12:in `find'",
+                None,
+            ),
+            (200, "application/javascript", node, None),
+            (200, "text/event-stream", node, None),
+            (200, "text/plain", "goroutine leaks in main.go", None),
+        ] {
+            let found: Vec<_> = listed(status, "/", kind, body)
+                .into_iter()
+                .map(|it| it.0)
+                .collect();
+            let expected: Vec<_> = expected.map(of).into_iter().collect();
+            assert_eq!(found, expected, "{status} {kind} {body}");
+        }
+    }
+
+    #[test]
+    fn an_error_of_a_query_or_a_template_counts_where_something_broke_it() {
+        let mysql = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version";
+        let page = format!("<p>{mysql}</p>");
+        let data = json!({ "error": mysql }).to_string();
+        let jinja = "jinja2.exceptions.TemplateSyntaxError: unexpected '}'";
+        let jinja_page = format!("<pre>{jinja}</pre>");
+        for (status, path, kind, body, expected) in [
+            (200, "/item?id=1%27", HTML, page.as_str(), Some(DATABASE)),
+            (200, "/item?id=1", JSON, &data, Some(DATABASE)),
+            (
+                500,
+                "/item?id=1",
+                HTML,
+                &page,
+                Some("SQL error message in error response"),
+            ),
+            (
+                500,
+                "/item",
+                JSON,
+                r#"{"message":"SQLSTATE[42S22]: Column not found"}"#,
+                Some(DATABASE),
+            ),
+            (500, "/hi?name=%7B%7B", HTML, &jinja_page, Some(TEMPLATE)),
+            (200, "/hi?name=%7B%7B", HTML, &jinja_page, Some(TEMPLATE)),
+            (
+                500,
+                "/hi",
+                JSON,
+                r#"{"message":"Twig\\Error\\SyntaxError"}"#,
+                Some(TEMPLATE),
+            ),
+            // An article about them, read as any other page is.
+            (200, "/blog/sql-injection", HTML, &page, None),
+            (200, "/questions?id=11", HTML, &jinja_page, None),
+            // A bundle that knows the texts, and words that are near.
+            (200, "/a.js?v=%27", "text/javascript", mysql, None),
+            (
+                200,
+                "/item?id=1%27",
+                JSON,
+                r#"{"error":"invalid id"}"#,
+                None,
+            ),
+            (
+                200,
+                "/hi?name=%7B%7B",
+                HTML,
+                "<p>Our templates use Jinja2.</p>",
+                None,
+            ),
+            (
+                400,
+                "/q",
+                JSON,
+                r#"{"error":"Your search has a syntax error"}"#,
+                None,
+            ),
+        ] {
+            let found: Vec<_> = listed(status, path, kind, body)
+                .into_iter()
+                .map(|it| it.0)
+                .collect();
+            let expected: Vec<_> = expected.map(str::to_string).into_iter().collect();
+            assert_eq!(found, expected, "{status} {path} {body}");
+        }
+    }
+}

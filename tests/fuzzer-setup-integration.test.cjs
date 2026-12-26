@@ -122,16 +122,23 @@ test('workspace text budget includes delimiters and a rejected load leaves the d
   assert.equal(f.state.fuzzerPayloadsText, 'x');
   assert.throws(() => f.c.fuzzerPayloadTextWithinLimits('\n'.repeat(5001)), /5000/);
 });
-test('UTF-8 file preserves BOM, bare CR GUI delimiters, empty entries and literal whitespace', async () => {
-  const f = fixture(), text = '\ufeffa\r\n \r\r$&\n';
+test('UTF-8 file loses the BOM it begins with, and keeps bare CR GUI delimiters, empty entries and literal whitespace', async () => {
+  const f = fixture(), text = '\ufeff\ufeffa\r\n \r\r$&\n\ufeffb\n';
   await f.c.importFuzzerPayloadFile({ size: Buffer.byteLength(text), arrayBuffer: async () => new TextEncoder().encode(text) }, 'replace');
-  assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), ['\ufeffa', ' ', '', '$&']);
+  assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), ['\ufeffa', ' ', '', '$&', '\ufeffb']);
+  // One that a person typed is theirs.
+  f.c.updateFuzzerPayloadsText('\ufeffc');
+  assert.equal(f.state.fuzzerPayloadsText, '\ufeffc');
 });
 test('invalid UTF-8 and oversized files are rejected without altering the draft', async () => {
   const f = fixture(); let read = false;
   await assert.rejects(f.c.importFuzzerPayloadFile({ size: 4194305, arrayBuffer: async () => { read = true; } }), /4 MiB/);
   assert.equal(read, false);
-  await assert.rejects(f.c.importFuzzerPayloadFile({ size: 2, arrayBuffer: async () => new Uint8Array([255, 255]) }), /UTF-8/);
+  for (const [text, line] of [['\xff\xff', 1], ['caf\xe9\nplain\n', 1], ['a\r\nb\rc\n\ncaf\xe9', 5], ['\xef\xbb\xbfa\n\xc3', 2]]) {
+    const bytes = new Uint8Array(Buffer.from(text, 'latin1'));
+    await assert.rejects(f.c.importFuzzerPayloadFile({ size: bytes.length, arrayBuffer: async () => bytes.buffer }),
+      new RegExp(`UTF-8.*Line ${line} is not`));
+  }
   assert.equal(f.state.fuzzerPayloadsText, 'x');
 });
 for (const boundary of ['draft', 'session', 'run-token', 'new-import']) for (const outcome of ['success', 'error']) {
@@ -182,6 +189,13 @@ test('unchanged run posts exactly one captured request with original protocol, s
   assert.equal(f.state.fuzzerRunning, false);
 });
 
+test('a run says which headers were typed without a space after the colon', async () => {
+  const f = fixture(); f.state.fuzzerRequestText = raw.replace('one', '$payload$').replace('Host: ', 'Host:');
+  const job = f.c.runFuzzerAttack(); f.pending.resolve(7); await job;
+  const { template, unspaced } = f.requests[0].body;
+  assert.deepEqual(unspaced.map((place) => template.headers[place].name), ['Host']);
+});
+
 test('a finished binary run keeps a base request whose body is still Base64', async () => {
   const f = fixture(), btoa = value => Buffer.from(value, 'binary').toString('base64');
   const marked = raw.replace('a=1', `${btoa('a=')}§${btoa('1')}§`);
@@ -220,7 +234,7 @@ test('a started attack is followed to its end with the chosen options, then show
 
 test('render enables exact candidates and recomputes safety when source flags change with identical raw text', () => {
   const f = fixture();
-  const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerTargetSummary', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerCandidateSelect'];
+  const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerHostInput', 'fuzzerPortInput', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerCandidateSelect'];
   const nodes = Object.fromEntries(ids.map(id => [id, { value: '', textContent: '', innerHTML: '', disabled: true, classList: { toggle() {} } }]));
   f.c.document.getElementById = id => nodes[id] || null;
   f.c.renderFuzzerSetup();
@@ -247,7 +261,7 @@ for (const outcome of ['success', 'error']) test(`rejected oversized replacement
 });
 
 function setupNodes(f) {
-  const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerTargetSummary', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerPreviewNotes', 'fuzzerCandidateSelect', 'fuzzerMarkCandidateButton', 'fuzzerRequestHelp'];
+  const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerHostInput', 'fuzzerPortInput', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerPreviewNotes', 'fuzzerCandidateSelect', 'fuzzerMarkCandidateButton', 'fuzzerRequestHelp'];
   const nodes = Object.fromEntries(ids.map(id => [id, { value: '', textContent: '', innerHTML: '', disabled: true, listeners: {},
     addEventListener(name, callback) { this.listeners[name] = callback; } }]));
   for (const node of Object.values(nodes)) node.classList = { toggle(name, on) { if (name === 'hidden') node.hidden = !!on; } };
@@ -323,13 +337,13 @@ for (const [prefix, line] of [['', 1], ['small\n', 2], ['\r\n', 2], [' \r\n\r\n'
   assert.equal(f.requests.length, 0);
 });
 
-test('ready setup keeps target, count and protocol visible with details off the main action path', () => {
+test('ready setup keeps the count visible with details off the main action path', () => {
   const f = fixture(), nodes = setupNodes(f);
   f.state.fuzzerRequestText = raw.replace('one', '$payload$');
   f.c.renderFuzzerSetup();
   assert.match(nodes.fuzzerPreflightSummary.textContent, /^1 request$/);
   assert.equal(nodes.fuzzerPositionCount.textContent, '1 position');
-  assert.match(nodes.fuzzerTargetSummary.textContent, /127\.0\.0\.1:8443.*HTTP\/1\.0/);
+
   assert.equal(nodes.fuzzerPreflightNotice.textContent, '');
   assert.equal(nodes.fuzzerPreviewNotes.textContent, '');
   f.state.matchReplaceSavedRules = [{ enabled: true, scope: 'response' }, { enabled: false, scope: 'request' }];
@@ -455,14 +469,31 @@ test('value action waits for a chosen value and is disabled again while running'
   assert.equal(nodes.fuzzerMarkCandidateButton.disabled, true);
 });
 
-for (const rawHeader of ['$payload$: new.example.com', 'Host: $payload$']) test(`authority-changing ${rawHeader} keeps a visible warning beside the template target`, () => {
+test('each preview is named by its request line, and by its payload where the lines are alike', () => {
+  const f = fixture(), nodes = setupNodes(f), samples = nodes.fuzzerPreviewSamples;
+  const names = text => {
+    f.state.fuzzerRequestText = text; f.c.renderFuzzerSetup();
+    return [...samples.innerHTML.matchAll(/<details class="fuzzer-request-sample"( open)?><summary>(.*?)<\/summary>/g)].map(([, open, name]) => (open ? 'open ' : '') + name);
+  };
+  f.state.fuzzerBaseRequest = { ...f.state.fuzzerBaseRequest, body: '' };
+  f.state.fuzzerPayloadsText = '1\n<b>';
+  assert.deepEqual(names('GET /orders/§7§ HTTP/1.1\r\nHost: example.com\r\n\r\n'), ['open GET /orders/1', 'GET /orders/%3Cb%3E']);
+  assert.deepEqual(names('GET /orders HTTP/1.1\r\nHost: example.com\r\nX-Id: §7§\r\n\r\n'), ['open GET /orders · 1', 'GET /orders · &lt;b&gt;']);
+  // The person closed the first one: another draw of the same leaves it so.
+  samples.innerHTML = 'closed'; f.c.renderFuzzerSetup();
+  assert.equal(samples.innerHTML, 'closed');
+  names('not a request');
+  assert.equal(names('GET /orders HTTP/1.1\r\nHost: example.com\r\nX-Id: §7§\r\n\r\n').length, 2, 'they come back after an error took their place');
+});
+
+for (const rawHeader of ['$payload$: new.example.com', 'Host: $payload$']) test(`authority-changing ${rawHeader} keeps a visible warning beside Start`, () => {
   const f = fixture(), nodes = setupNodes(f);
   f.state.fuzzerBaseRequest = { ...f.state.fuzzerBaseRequest, host: 'old.example.com', body: '' };
   f.state.fuzzerRequestText = `GET / HTTP/1.1\r\n${rawHeader}\r\n\r\n`;
   f.state.fuzzerPayloadsText = rawHeader.startsWith('$payload$') ? 'Host' : 'new.example.com';
   f.c.activeFuzzerTargetForRequest = () => null;
   f.c.renderFuzzerSetup();
-  assert.match(nodes.fuzzerTargetSummary.textContent, /Template target:/);
+
   assert.equal(nodes.fuzzerPreflightNotice.textContent, 'A position changes the host or length headers. Check the preview.');
   assert.match(nodes.fuzzerPreviewSamples.innerHTML, /https:\/\/new\.example\.com:443/);
 });
@@ -870,12 +901,3 @@ test('a length whose name has a blank is not the one that is set', () => {
   assert.deepEqual(plain(lengths), [{ name: 'Content-Length', value: '3' }, { name: 'Content-Length ', value: '99' }]);
 });
 
-test('the target drops its usual port, and shows whole where it is not what the Host header names', () => {
-  const f = fixture(), nodes = setupNodes(f), base = f.state.fuzzerBaseRequest;
-  f.c.activeFuzzerTargetForRequest = () => null;
-  f.state.fuzzerBaseRequest = { ...base, scheme: 'https', host: 'example.com', body: '' };
-  f.state.fuzzerRequestText = 'GET /?q=§x§ HTTP/1.1\r\nHost: example.com\r\n\r\n';
-  f.c.renderFuzzerSetup(); assert.match(nodes.fuzzerTargetSummary.textContent, /^example\.com · /);
-  f.c.activeFuzzerTargetForRequest = () => ({ scheme: 'https', host: 'api.example.com', port: 443 });
-  f.c.renderFuzzerSetup(); assert.match(nodes.fuzzerTargetSummary.textContent, /^https:\/\/api\.example\.com:443 · /);
-});

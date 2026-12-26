@@ -2177,7 +2177,12 @@ impl TcpCapture {
     }
     async fn upstream_proxy(&self) -> Option<crate::upstream_proxy::UpstreamProxy> {
         match self.runtime.get() {
-            Some(runtime) => Some(runtime.upstream_proxy().await),
+            // A listener has a target of its own, which no entry of Connect
+            // elsewhere changes.
+            Some(runtime) => Some(crate::upstream_proxy::UpstreamProxy {
+                connect_elsewhere: Vec::new(),
+                ..runtime.upstream_proxy().await
+            }),
             None => None,
         }
     }
@@ -6421,6 +6426,40 @@ mod tests {
             seen.recv().await.unwrap(),
             format!("CONNECT 127.1:{port} HTTP/1.1")
         );
+        capture.stop().await.unwrap();
+    }
+    // Connect elsewhere is for what names a host. A listener has a target of its
+    // own.
+    #[tokio::test]
+    async fn a_listener_s_target_is_not_led_elsewhere() {
+        let (proxy_port, mut seen) = connect_proxy(echo_server().await).await;
+        let capture = temporary();
+        let runtime = proxied(proxy_port, &[]);
+        let entry = crate::upstream_proxy::ConnectElsewhere {
+            host: "relay.example.com".into(),
+            server: "192.0.2.10:9".into(),
+        };
+        runtime
+            .update(crate::runtime::RuntimeSettingsUpdate {
+                connect_elsewhere: Some(vec![entry]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        capture.use_runtime(runtime);
+        let port = free_port();
+        let settings = TcpSettings {
+            local_port: port,
+            target_host: "relay.example.com".into(),
+            target_port: 443,
+            ..Default::default()
+        };
+        let enabled = true;
+        let added = capture.add_listener(TcpListenerInput { enabled, settings });
+        added.await.unwrap();
+        assert_eq!(echo_through(port, b"through").await, b"through");
+        let asked = seen.recv().await.unwrap();
+        assert_eq!(asked, "CONNECT relay.example.com:443 HTTP/1.1");
         capture.stop().await.unwrap();
     }
     #[tokio::test]

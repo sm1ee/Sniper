@@ -77,6 +77,10 @@ pub struct ReturnedField {
     pub rows: usize,
     /// As the newest of them had it.
     pub value: serde_json::Value,
+    /// The same as JSON text. The window reads a number as a double, and an ID
+    /// of 64 bits comes out as another one.
+    #[serde(default)]
+    pub text: String,
     /// It stood beside an object that the requests send, as `user` in
     /// `{"user": {…}}`, and not in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -527,6 +531,7 @@ impl ReturnedTally {
                 name: name.into(),
                 rows,
                 value: value.clone(),
+                text: value.to_string(),
                 beside_wrapper,
             })
             .collect();
@@ -817,6 +822,12 @@ mod tests {
                 "",
             ),
             (
+                "numbers of 64 bits",
+                vec![(json, r#"{"name":"A"}"#)],
+                vec![r#"{"name":"A","id":1766580123456789013,"rate":1.0}"#],
+                "id=1766580123456789013 rate=1.0",
+            ),
+            (
                 "no JSON",
                 vec![(json, r#"{"name":"A"}"#)],
                 vec!["<p>name</p>", "", r#""name""#, r#"["name"]"#],
@@ -833,7 +844,7 @@ mod tests {
             let found: Vec<_> = (tally.finish().iter())
                 .map(|it| {
                     let beside = if it.beside_wrapper { "+" } else { "" };
-                    format!("{beside}{}={}", it.name, it.value)
+                    format!("{beside}{}={}", it.name, it.text)
                 })
                 .collect();
             assert_eq!(found.join(" "), expected, "{why}");

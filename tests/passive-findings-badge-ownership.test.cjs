@@ -240,7 +240,8 @@ for (const kind of ["standalone", "list"]) {
         f.state.activeSession = { id: "session-b" }; f.context.resetFindingsUiState();
         f.state.activeSession = { id: "session-a" }; f.context.resetFindingsUiState();
       } else f.context.resetFindingsUiState();
-      assert.equal(f.snapshot().count, 0); assert.equal(f.snapshot().hidden, true);
+      // Its room stays until the count is read, so the tabs after it do too.
+      assert.equal(f.snapshot().count, 0); assert.equal(f.snapshot().text, ""); assert.equal(f.snapshot().hidden, false);
       const before = f.snapshot(), renderCount = f.rendered.length;
       body.resolve({ count: 9 }); await reading.promise;
       assert.deepEqual(f.snapshot(), before); assert.equal(f.rendered.length, renderCount);
@@ -276,4 +277,14 @@ test("count remains session-global and capped display remains unchanged", async 
   assert.equal(f.snapshot().text, "3+"); assert.match(f.snapshot().title, /^The newest 3\. Older ones were dropped\.$/);
   assert.equal(f.requests.length, 2);
   for (const request of f.requests) assert.doesNotMatch(request.url, /severity|category|search|scope/);
+});
+
+test("a badge that a session without findings hid stays hidden until there is a number", async () => {
+  const f = fixture();
+  await complete(f.standalone(), 0);
+  assert.equal(f.snapshot().hidden, true);
+  f.context.resetFindingsUiState();
+  assert.equal(f.snapshot().hidden, true, "the tabs would move twice for a session that has none");
+  await complete(f.standalone(), 3);
+  assert.deepEqual([f.snapshot().hidden, f.snapshot().text], [false, "3"]);
 });
