@@ -182,6 +182,12 @@ impl Named {
         &self.path
     }
 
+    /// Its origin, and its path without the query.
+    fn address(&self) -> (String, String) {
+        let path = self.path.split('?').next().unwrap_or("");
+        (self.origin.clone(), path.to_string())
+    }
+
     /// About, in bytes.
     fn size(&self) -> usize {
         let request = self.request.as_ref().map_or(0, Described::size);
@@ -695,6 +701,43 @@ impl TextsRead {
     }
 }
 
+/// What the captured requests asked GraphQL for.
+#[derive(Default)]
+struct Asked {
+    /// Each origin with the name of an operation, or with what it asks for first.
+    names: HashSet<(String, String)>,
+    /// The paths that a field was asked for at.
+    fields: HashMap<(String, String), BTreeSet<String>>,
+}
+
+impl Asked {
+    fn add(&mut self, origin: &str, path: &str, graphql: graphql::Operations) {
+        for field in &graphql.fields {
+            let paths = self.fields.entry((origin.to_string(), field.clone()));
+            paths.or_default().insert(path.to_string());
+        }
+        let names = graphql.names.into_iter().chain(graphql.fields);
+        self.names.extend(names.map(|it| (origin.to_string(), it)));
+    }
+
+    /// Whether one was asked for. A field of a schema was not when that went to
+    /// another GraphQL `of_a_schema`: two can have fields of one name.
+    fn has(&self, it: &Named, of_a_schema: &HashSet<(String, String)>) -> bool {
+        let Some(name) = it.asked_as() else {
+            return false;
+        };
+        let one = (it.origin.clone(), name);
+        if !it.by_field {
+            return self.names.contains(&one);
+        }
+        let own = it.address();
+        self.fields.get(&one).is_some_and(|paths| {
+            let mut paths = paths.iter().map(|path| (it.origin.clone(), path.clone()));
+            paths.any(|at| at == own || !of_a_schema.contains(&at))
+        })
+    }
+}
+
 /// What names an endpoint.
 enum By<'a> {
     Request(Uuid),
@@ -730,7 +773,9 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // The path that GraphQL last went to at each origin in Scope, and the
     // operations of each origin.
     let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
-    let (mut asked, mut untold) = (HashSet::new(), Vec::new());
+    let (mut asked, mut untold) = (Asked::default(), Vec::new());
+    // The newest request to each GraphQL.
+    let mut graphql_at = HashMap::new();
     // Of an older version, which did not keep what an operation asks for.
     let mut older = Vec::new();
     let mut loaded = HashSet::new();
@@ -761,8 +806,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             if graphql.fields.is_empty() && graphql.does != graphql::Kind::Unknown {
                 older.push((row.origin.clone(), id));
             }
-            let names = graphql.names.into_iter().chain(graphql.fields);
-            asked.extend(names.map(|name| (row.origin.clone(), name)));
+            asked.add(&row.origin, &row.path, graphql);
+            graphql_at.insert((row.origin.clone(), row.path.clone()), id);
             if row.in_scope {
                 asked_at.insert(row.origin.clone(), (row.path, id));
             }
@@ -903,16 +948,15 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let imported = definitions.iter().flat_map(|it| &it.endpoints);
     let of_a_schema = imported.chain(named.iter().map(|(it, _)| it));
     let of_a_schema = of_a_schema.filter(|it| it.by_field);
-    let of_a_schema: HashSet<_> = of_a_schema.map(|it| it.origin.clone()).collect();
+    let of_a_schema: HashSet<_> = of_a_schema.map(Named::address).collect();
+    let with_a_schema: HashSet<_> = of_a_schema.iter().map(|(origin, _)| origin).collect();
     let older = older.into_iter();
-    let older = older.filter_map(|(origin, id)| of_a_schema.contains(&origin).then_some(id));
-    let tell = |asked: &mut HashSet<_>, record: &TransactionRecord| {
-        let Some(graphql) = graphql::of_record(record) else {
-            return;
-        };
-        let origin = origin_of(record).unwrap_or_default();
-        let names = graphql.names.into_iter().chain(graphql.fields);
-        asked.extend(names.map(|name| (origin.clone(), name)));
+    let older = older.filter_map(|(origin, id)| with_a_schema.contains(&origin).then_some(id));
+    let tell = |asked: &mut Asked, record: &TransactionRecord| {
+        if let Some(graphql) = graphql::of_record(record) {
+            let path = record.path.split(['?', '#']).next().unwrap_or("");
+            asked.add(&origin_of(record).unwrap_or_default(), path, graphql);
+        }
     };
     let untold = untold.chain(older).collect();
     let told = session.store.visit_these(untold, asked, tell);
@@ -928,8 +972,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
     // Nothing is said of an operation when it could have been called.
     let all = all.chain(named).filter(|(it, _)| {
-        let one = it.asked_as().map(|name| (it.origin.clone(), name));
-        one.is_none_or(|one| asked.as_ref().is_some_and(|asked| !asked.contains(&one)))
+        it.operation.is_none() || (asked.as_ref()).is_some_and(|asked| !asked.has(it, &of_a_schema))
     });
     let (left, is_all) = not_called(all.collect(), &called);
     partial |= !is_all;
@@ -940,11 +983,13 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             By::File(file) => (None, Some(file)),
         };
         let row = named_in.map(|id| &from[&id]);
-        // It has the sign-in that GraphQL takes.
-        let graphql = asked_at.get(&it.origin).filter(|_| it.by_field);
+        // It has the sign-in that this GraphQL takes, or another one there.
+        let graphql = || asked_at.get(&it.origin).map(|(_, id)| *id);
+        let graphql = || graphql_at.get(&it.address()).copied().or_else(graphql);
+        let graphql = it.by_field.then(graphql).flatten();
         let newest = || newest.get(&it.origin).map(|newest| newest.1);
         NotCalled {
-            like: graphql.map(|(_, id)| *id).or_else(newest),
+            like: graphql.or_else(newest),
             origin: it.origin,
             method: it.method,
             path: it.path,
@@ -966,7 +1011,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .collect();
     // Nor of one in a script when no request says where GraphQL goes. One to a
     // host out of Scope does not.
-    let left = asked.filter(|_| !asked_at.is_empty()).map(|mut asked| {
+    let left = asked.filter(|_| !asked_at.is_empty()).map(|asked| {
+        let mut asked = asked.names;
         asked.retain(|(origin, _)| asked_at.contains_key(origin));
         graphql::not_called(written, &asked.into_iter().map(|(_, name)| name).collect())
     });
@@ -1591,6 +1637,55 @@ mod tests {
         session.store.insert(newest).await;
         let listed = list().await;
         assert_eq!((listed.len(), listed[0].1), (4, Some(file.id)));
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // One of an admin's GraphQL was gone from the list when the app of a customer
+    // had asked its own for the same field, and the rest of them opened with the
+    // sign-in of a customer.
+    #[tokio::test]
+    async fn each_graphql_of_a_host_is_listed_by_what_it_was_asked_for() {
+        let config = config();
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let asks = |path: &str, query: &str| {
+            let mut row = crate::store::tests::graphql_request(query);
+            row.path = path.into();
+            row
+        };
+        let answers = |path: &str| {
+            let mut row = asks(path, "{ __schema { types { name } } }");
+            let fields = json!([{ "name": "me" }, { "name": "orders" }, { "name": "users" }]);
+            let schema =
+                json!({ "__schema": { "types": [{ "name": "Query", "fields": fields }] } });
+            row.response = Some(message("application/json", &schema.to_string()));
+            row
+        };
+        let admin = answers("/admin/graphql");
+        let mine = asks("/graphql", "query Mine { me }");
+        for row in [
+            answers("/graphql"),
+            admin.clone(),
+            // No schema is known of this address, so it can be either of them.
+            asks("/graphql/orders", "{ orders }"),
+            mine.clone(),
+        ] {
+            session.store.insert(row).await;
+        }
+        let list = read(&session).await.endpoints.into_iter();
+        let list: Vec<_> = list
+            .map(|it| (it.path, it.operation.unwrap(), it.like))
+            .collect();
+        let row = |path: &str, name: &str, like: Uuid| (path.into(), name.into(), Some(like));
+        assert_eq!(
+            list,
+            [
+                row("/admin/graphql", "query me", admin.id),
+                row("/admin/graphql", "query users", admin.id),
+                row("/graphql", "query users", mine.id),
+            ]
+        );
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }
