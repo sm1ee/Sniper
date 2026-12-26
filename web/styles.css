@@ -8908,10 +8908,11 @@ button.utility-button.replay-tab-add {
 
 .primary-action,
 .secondary-action {
-  min-height: 40px;
-  padding: 0 16px;
+  min-height: var(--control-h);
+  padding: 4px 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
+  font-size: var(--font-xs);
   cursor: pointer;
 }
 
@@ -10960,8 +10961,7 @@ button.utility-button.replay-tab-add {
 .service-map-content, .service-map-api-catalog { flex: 1; }
 .service-map-toolbar { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 10px; min-height: var(--control-h); padding: 8px 14px; border-bottom: 1px solid var(--line); position: relative; }
 /* Every control in the row has the app's compact toolbar box, as in HTTP
-   history. The shared .secondary-action alone is a 40px dialog button, so the
-   zoom and Filter buttons stood a third taller than their neighbours. */
+   history. */
 .service-map-toolbar :is(.secondary-action, .scope-pill, .service-map-mode, .service-map-search, .service-map-product-filters > summary) { min-height: var(--control-h); padding: 4px 14px; font-size: var(--font-xs); border-radius: var(--radius-md); }
 .service-map-reload { flex: 0 0 auto; white-space: nowrap; }
 .service-map-reload.service-map-background-refresh:disabled { opacity: 1; cursor: default; }

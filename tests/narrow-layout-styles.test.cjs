@@ -84,3 +84,11 @@ test("a request and a response that lie one over the other get more than half of
   assert.match(css, /@container workspace \(max-width: 560px\) \{\s*\.proxy-shell \{/);
   assert.ok(css.lastIndexOf(".proxy-shell {") > css.indexOf("@media (max-height: 760px)"), "after the rules for a low window");
 });
+
+// TCP Replay, an empty Replay and the confirm window had taller ones each.
+test("a button is as tall as the field beside it unless its place says otherwise", () => {
+  assert.match(bodies(".primary-action").find((body) => /min-height/.test(body) && /cursor: pointer/.test(body)), /min-height: var\(--control-h\);\s*padding: 4px 14px;/);
+  const confirm = loadFunctions(["showConfirmDialog"]).showConfirmDialog.toString();
+  assert.match(confirm, /<div class="modal-actions">/);
+  assert.doesNotMatch(confirm, /<button[^>]* style=/);
+});

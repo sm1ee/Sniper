@@ -13326,16 +13326,16 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
   backdrop.className = "modal-backdrop confirm-dialog-backdrop";
   backdrop.innerHTML = `
     <div class="modal-card" role="alertdialog" aria-modal="true" aria-label="${escapeHtml(title)}" aria-describedby="confirm-dialog-message" style="width: min(400px, 90%);">
-      <div class="modal-header" style="padding: 16px 20px;">
+      <div class="modal-header">
         <h3 style="margin:0; font-size: var(--font-md);">${escapeHtml(title)}</h3>
       </div>
-      <div class="modal-body" style="padding: 16px 20px;">
+      <div class="modal-body">
         <p id="confirm-dialog-message" style="margin:0; white-space: pre-line; overflow-wrap: anywhere; color: var(--text-dim);">${escapeHtml(message)}</p>
       </div>
-      <div style="display:flex; justify-content:flex-end; gap:8px; padding: 12px 20px; border-top: 1px solid var(--line);">
-        <button class="secondary-action confirm-dialog-cancel" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(cancelLabel)}</button>
-        ${otherLabel ? `<button class="secondary-action confirm-dialog-other" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(otherLabel)}</button>` : ""}
-        <button class="${escapeHtml(confirmClass)} confirm-dialog-ok" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(confirmLabel)}</button>
+      <div class="modal-actions">
+        <button class="secondary-action confirm-dialog-cancel" type="button">${escapeHtml(cancelLabel)}</button>
+        ${otherLabel ? `<button class="secondary-action confirm-dialog-other" type="button">${escapeHtml(otherLabel)}</button>` : ""}
+        <button class="${escapeHtml(confirmClass)} confirm-dialog-ok" type="button">${escapeHtml(confirmLabel)}</button>
       </div>
     </div>
   `;
