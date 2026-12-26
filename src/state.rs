@@ -2100,8 +2100,7 @@ impl AppState {
                     SESSION_SWITCH_DRAIN_TIMEOUT
                 };
                 if current_id == id
-                    || self
-                        .left_session_is_quiet(current_id, force, first_look, &mut closing)
+                    || Self::left_session_is_quiet(current_id, force, first_look, &mut closing)
                         .await
                     || first_look.elapsed() >= limit
                 {
@@ -2298,7 +2297,6 @@ impl AppState {
     /// nothing new comes from the main listener. `closing` gets a close of relays
     /// that takes longer.
     async fn left_session_is_quiet(
-        &self,
         session_id: uuid::Uuid,
         force: bool,
         first_look: Instant,
@@ -2323,7 +2321,7 @@ impl AppState {
                     || overdue && !proxy::session_has_streamed_responses(session_id)
                     || first_look.elapsed() >= SESSION_SWITCH_FORCE_TIMEOUT * 2
                 {
-                    let cut = closing.get_or_insert_with(|| self.cut_session_carriers(session_id));
+                    let cut = closing.get_or_insert_with(|| Self::cut_session_carriers(session_id));
                     let left = until.saturating_duration_since(Instant::now());
                     if tokio::time::timeout(left, cut).await.is_ok() {
                         *closing = None;
@@ -2371,24 +2369,15 @@ impl AppState {
     /// requests that wait for an answer in them. In a task of its own: this part
     /// of a switch is dropped when its caller goes away, and a relay that was
     /// closed half way stays registered.
-    fn cut_session_carriers(&self, session_id: uuid::Uuid) -> tokio::task::JoinHandle<()> {
-        let state = self.clone();
+    fn cut_session_carriers(session_id: uuid::Uuid) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             // Relays first, through their own handles: one cut with its outer
             // task stays registered and refuses every later delete of the session.
-            let closed = crate::proxy::close_session_websocket_relays(
-                &state,
+            crate::proxy::close_session_websocket_relays_unsaved(
                 session_id,
                 "A forced session switch closed the live WebSocket relay.",
             )
             .await;
-            if let Err(error) = closed {
-                tracing::warn!(
-                    ?error,
-                    %session_id,
-                    "failed to save WebSocket relays closed for a forced session switch"
-                );
-            }
             let aborted = crate::proxy::abort_session_carriers(session_id);
             if aborted > 0 {
                 tracing::warn!(

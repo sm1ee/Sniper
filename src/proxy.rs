@@ -12079,6 +12079,29 @@ pub(crate) async fn close_session_websocket_relays(
     close_live_websocket_relays_where(state, note, |id| id == session_id).await
 }
 
+/// The same for a switch, which saves the session itself right after. A save
+/// here can be that of all the traffic, and takes seconds on a busy disk.
+pub(crate) async fn close_session_websocket_relays_unsaved(session_id: Uuid, note: &'static str) {
+    let relays = {
+        let relays = LIVE_WEBSOCKET_RELAYS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        relays
+            .iter()
+            .filter(|(_, relay)| relay.session.id() == session_id)
+            .map(|(relay_id, relay)| (*relay_id, relay.clone()))
+            .collect::<Vec<_>>()
+    };
+    for (relay_id, relay) in relays {
+        relay.abort.abort();
+        if let Some(recorder) = &relay.recorder {
+            relay.close_persist_pending.store(true, Ordering::Release);
+            recorder.close(note.to_string()).await;
+        }
+        forget_live_websocket_relay(relay_id);
+    }
+}
+
 async fn close_live_websocket_relays_where(
     state: &AppState,
     note: &'static str,
