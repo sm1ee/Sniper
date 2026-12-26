@@ -1,9 +1,10 @@
 //! Endpoints that a site's scripts, forms and API descriptions name and that no
-//! request went to. Read from what was captured and from the definitions that
+//! request went to, and the operations of a GraphQL schema that none asked for. Read from what was captured and from the definitions that
 //! were imported, when the list is opened. With them go the scripts that a
 //! captured one names and that are not in HTTP.
 
 mod requests;
+pub(crate) mod schema;
 pub(crate) mod scripts;
 
 use std::{
@@ -59,7 +60,7 @@ pub struct NotCalled {
     /// As it was named, with its query; `{id}` is where the script puts a value.
     pub path: String,
     /// `mutation ImpersonateUser`: one of GraphQL that a script or an imported
-    /// file has the text of.
+    /// file has the text of, or a field that a schema lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     /// The request that brought what names it.
@@ -119,6 +120,9 @@ pub struct Named {
     /// All those of GraphQL have one path, so its name tells it from another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) operation: Option<String>,
+    /// It is a field of a schema, which any operation can ask for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) by_field: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request: Option<Described>,
 }
@@ -159,8 +163,19 @@ impl Named {
             path: path + &query.unwrap_or_default(),
             whole,
             operation: None,
+            by_field: false,
             request: None,
         }
+    }
+
+    /// How `graphql::Operations` says that a request asked for it.
+    fn asked_as(&self) -> Option<String> {
+        let operation = self.operation.as_ref()?;
+        if !self.by_field {
+            return Some(operation.clone());
+        }
+        let (kind, field) = operation.split_once(' ')?;
+        Some(format!("{kind} {{{field}}}"))
     }
 
     pub(crate) fn path(&self) -> &str {
@@ -202,16 +217,18 @@ fn reads_as_a_path(path: &str) -> bool {
         && path.split('/').any(|part| !part.contains('{') && word(part))
 }
 
-/// What a captured text names, at an origin that is `known`.
+/// What a captured text names, at an origin that is `known`. A schema says
+/// nothing of where its GraphQL is.
 fn named_in(
     page: &Url,
+    graphql: Option<&Url>,
     content_type: &str,
     body: &str,
     known: impl Fn(&str) -> bool,
     cut: &Cell<bool>,
 ) -> Vec<Named> {
     let mut named = if content_type.contains("json") {
-        described_in(page, body, &known, cut)
+        described_in(page, graphql, body, &known, cut)
     } else {
         // A link is for the person, who sees it in the page.
         let read = extract_named(page, content_type, body).into_iter();
@@ -242,9 +259,10 @@ pub(crate) fn has_more_values(json: &[u8], most: usize) -> bool {
     count > most
 }
 
-/// What a captured OpenAPI or Swagger description lists.
+/// What a captured OpenAPI or Swagger description lists, or a schema.
 fn described_in(
     page: &Url,
+    graphql: Option<&Url>,
     body: &str,
     known: impl Fn(&str) -> bool,
     cut: &Cell<bool>,
@@ -256,6 +274,10 @@ fn described_in(
     let Ok(document) = serde_json::from_str(body) else {
         return Vec::new();
     };
+    if let Some(schema) = schema::of(&document) {
+        let listed = graphql.map(|at| schema::listed(schema, at, cut).0);
+        return listed.unwrap_or_default();
+    }
     let place = |address: &str| {
         let address = page.join(address).unwrap_or_else(|_| page.clone());
         if known(&address.origin().ascii_serialization()) {
@@ -500,6 +522,8 @@ struct Source {
     sequence: u64,
     referer: Option<Url>,
     script: bool,
+    /// Whether it answers GraphQL that asked for the schema.
+    is_schema: bool,
     /// Whether Get scripts brought it.
     is_got: bool,
     size: usize,
@@ -563,18 +587,23 @@ impl Source {
         let content_type = content_type.to_ascii_lowercase();
         let script = is_javascript_document(&url, &content_type);
         // A description is JSON among all the other JSON of an API: its URL
-        // says what it is.
-        let described = content_type.contains("json") && {
-            let path = url.path().to_ascii_lowercase();
-            ["openapi", "swagger", "api-docs", "schema"]
-                .iter()
-                .any(|word| path.contains(word))
-        };
+        // says what it is, and of a schema the request does.
+        let is_json = content_type.contains("json");
+        let graphql = record.graphql.as_ref();
+        let is_schema = is_json && graphql.is_some_and(|it| it.asks_for_the_schema());
+        let described = is_schema
+            || is_json && {
+                let path = url.path().to_ascii_lowercase();
+                ["openapi", "swagger", "api-docs", "schema"]
+                    .iter()
+                    .any(|word| path.contains(word))
+            };
         (script || described || content_type.contains("html")).then(|| Self {
             host: record.host.clone(),
             sequence: record.sequence,
             referer: (record.request.header_value("referer")).and_then(|it| Url::parse(it).ok()),
             script,
+            is_schema,
             is_got: record.notes.iter().any(|note| note == SCRIPT_NOTE),
             size: response.body_size,
             url,
@@ -595,6 +624,8 @@ struct TextRead {
     bodies: Option<Uuid>,
     /// What its addresses are of.
     page: Url,
+    /// Where the operations of a schema go.
+    graphql: Option<Url>,
     named: Vec<Named>,
     scripts: Vec<Url>,
     written: Vec<graphql::Written>,
@@ -608,7 +639,7 @@ impl TextRead {
     fn of(
         record: &TransactionRecord,
         bodies: Uuid,
-        (page, script): &(Url, Option<Url>),
+        (page, script, graphql): &(Url, Option<Url>, Option<Url>),
         known: impl Fn(&str) -> bool,
         mut left: usize,
     ) -> Option<Self> {
@@ -622,7 +653,9 @@ impl TextRead {
         let is_json = content_type.contains("json");
         let (body, cut, before) = (&response.body_preview, Cell::new(false), left);
         let known = |origin: &str| !is_json || known(origin);
-        let named = named_in(page, &content_type, body, known, &cut);
+        let named = named_in(page, graphql.as_ref(), &content_type, body, known, &cut);
+        // One of a schema goes to its own GraphQL, whatever else is known.
+        let is_for_now = is_json && !named.first().is_some_and(|it| it.by_field);
         let (mut scripts, mut written) = (Vec::new(), Vec::new());
         if !is_json {
             scripts = scripts::named(script.as_ref(), page, body, &cut);
@@ -630,8 +663,9 @@ impl TextRead {
         }
         Some(Self {
             // With nothing left, its GraphQL was not read to its end.
-            bodies: (!is_json && left > 0).then_some(bodies),
+            bodies: (!is_for_now && left > 0).then_some(bodies),
             page: page.clone(),
+            graphql: graphql.clone(),
             named,
             scripts,
             written,
@@ -697,6 +731,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // operations of each origin.
     let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
     let (mut asked, mut untold) = (HashSet::new(), Vec::new());
+    // Of an older version, which did not keep what an operation asks for.
+    let mut older = Vec::new();
     let mut loaded = HashSet::new();
     for (id, row) in ids.into_iter().flatten().zip(rows) {
         let Some(row) = row else { continue };
@@ -711,12 +747,21 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         }
         loaded.extend(row.script.map(|path| (row.origin.clone(), path)));
         if let Some(source) = row.source {
-            // The newest of each, and one of a page that there are many of.
-            let key = (row.origin.clone(), row.parts.join("/"));
-            sources.insert(key, (id, source));
+            // The newest of each, and one of a page that there are many of. GraphQL
+            // can have a page at its path.
+            let more = if source.is_schema { "?schema" } else { "" };
+            let key = (row.origin.clone(), row.parts.join("/") + more);
+            // An answer that refuses the schema, or has a part of it, is small.
+            let held = sources.get(&key).filter(|_| source.is_schema);
+            if held.is_none_or(|(_, held)| source.size >= held.size / 10) {
+                sources.insert(key, (id, source));
+            }
         }
         if let Some(graphql) = row.graphql {
-            let names = graphql.names.into_iter();
+            if graphql.fields.is_empty() && graphql.does != graphql::Kind::Unknown {
+                older.push((row.origin.clone(), id));
+            }
+            let names = graphql.names.into_iter().chain(graphql.fields);
             asked.extend(names.map(|name| (row.origin.clone(), name)));
             if row.in_scope {
                 asked_at.insert(row.origin.clone(), (row.path, id));
@@ -773,7 +818,17 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .iter()
         .map(|(_, id, source, page)| {
             let script = source.script.then(|| source.url.clone());
-            (*id, (page.clone(), script))
+            let mut graphql = source.url.clone();
+            graphql.set_query(None);
+            // A schema in a file is that of the GraphQL beside it.
+            let graphql = if source.is_schema {
+                Some(graphql)
+            } else {
+                let origin = source.url.origin().ascii_serialization();
+                let path = asked_at.get(&origin).filter(|_| !source.script);
+                path.and_then(|(path, _)| source.url.join(path).ok())
+            };
+            (*id, (page.clone(), script, graphql))
         })
         .collect();
     let from: HashMap<Uuid, (u64, String, Url)> = chosen
@@ -810,7 +865,10 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             }
             let kept = texts.all().get(&id).cloned();
             let kept = kept.filter(|text| {
-                text.bodies == Some(bodies) && text.page == pages[&id].0 && text.spent < *left
+                let (page, _, graphql) = &pages[&id];
+                text.bodies == Some(bodies)
+                    && (&text.page, &text.graphql) == (page, graphql)
+                    && text.spent < *left
             });
             let text = kept.or_else(|| {
                 let text = TextRead::of(&read()?, bodies, &pages[&id], &known, *left)?;
@@ -842,13 +900,22 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         let is_one = is_graphql(&origin, &path) || operations.contains(&(origin, path));
         is_one.then_some(id)
     });
+    let imported = definitions.iter().flat_map(|it| &it.endpoints);
+    let of_a_schema = imported.chain(named.iter().map(|(it, _)| it));
+    let of_a_schema = of_a_schema.filter(|it| it.by_field);
+    let of_a_schema: HashSet<_> = of_a_schema.map(|it| it.origin.clone()).collect();
+    let older = older.into_iter();
+    let older = older.filter_map(|(origin, id)| of_a_schema.contains(&origin).then_some(id));
     let tell = |asked: &mut HashSet<_>, record: &TransactionRecord| {
-        let names = graphql::of_record(record).map(|it| it.names);
+        let Some(graphql) = graphql::of_record(record) else {
+            return;
+        };
         let origin = origin_of(record).unwrap_or_default();
-        let names = names.into_iter().flatten();
+        let names = graphql.names.into_iter().chain(graphql.fields);
         asked.extend(names.map(|name| (origin.clone(), name)));
     };
-    let told = session.store.visit_these(untold.collect(), asked, tell);
+    let untold = untold.chain(older).collect();
+    let told = session.store.visit_these(untold, asked, tell);
     let asked = told.await.map(|(asked, _)| asked);
     let listed = definitions.iter().map(|it| Imported {
         id: it.id,
@@ -860,11 +927,11 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
     // Nothing is said of an operation when it could have been called.
-    let all = all.filter(|(it, _)| {
-        let one = it.operation.clone().map(|name| (it.origin.clone(), name));
+    let all = all.chain(named).filter(|(it, _)| {
+        let one = it.asked_as().map(|name| (it.origin.clone(), name));
         one.is_none_or(|one| asked.as_ref().is_some_and(|asked| !asked.contains(&one)))
     });
-    let (left, is_all) = not_called(all.chain(named).collect(), &called);
+    let (left, is_all) = not_called(all.collect(), &called);
     partial |= !is_all;
     let mut scripts = missing.scripts;
     let endpoints = left.into_iter().map(|(it, by)| {
@@ -873,8 +940,11 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             By::File(file) => (None, Some(file)),
         };
         let row = named_in.map(|id| &from[&id]);
+        // It has the sign-in that GraphQL takes.
+        let graphql = asked_at.get(&it.origin).filter(|_| it.by_field);
+        let newest = || newest.get(&it.origin).map(|newest| newest.1);
         NotCalled {
-            like: newest.get(&it.origin).map(|newest| newest.1),
+            like: graphql.map(|(_, id)| *id).or_else(newest),
             origin: it.origin,
             method: it.method,
             path: it.path,
@@ -960,6 +1030,21 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         getting: session.scripts_left.now(),
         partial,
     }
+}
+
+/// Where the GraphQL of a session is, if all of it in Scope went to one address.
+pub(crate) async fn graphql_address(session: &SessionContext) -> Option<String> {
+    let (include, exclude) = session.runtime.scope_lists().await;
+    let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
+    let address = |record: &TransactionRecord| {
+        record.graphql.as_ref()?;
+        let path = record.path.split(['?', '#']).next()?;
+        let origin = origin_of(record).filter(|_| !record.is_a_guess())?;
+        is_host_in_scope(&record.host, &include, &exclude).then(|| origin + path)
+    };
+    let rows = session.store.read_without_bodies(&ids, address).await;
+    let all: BTreeSet<_> = rows.into_iter().flatten().collect();
+    all.first().filter(|_| all.len() == 1).cloned()
 }
 
 pub(crate) async fn read_aside(
@@ -1157,7 +1242,7 @@ mod tests {
                 paths.entry(key).or_default().insert(method.to_string());
             }
             let known = |origin: &str| origin.ends_with(".example.com");
-            let named = named_in(&page, kind, text, known, &Cell::default()).into_iter();
+            let named = named_in(&page, None, kind, text, known, &Cell::default()).into_iter();
             let left: Vec<_> = not_called(named.map(|it| (it, ())).collect(), &paths)
                 .0
                 .into_iter()
@@ -1416,6 +1501,98 @@ mod tests {
             let list = list_of(vec![("/openapi.json".into(), "application/json", text)]).await;
             assert_eq!((list.partial, list.endpoints.len()), (partial, endpoints));
         }
+    }
+
+    // The app calls its operations as it likes, so a field was called when a
+    // request asked for it, under whatever name.
+    #[tokio::test]
+    async fn the_operations_of_a_schema_that_no_request_asked_for_are_listed() {
+        const JSON: &str = "application/json";
+        let config = config();
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let asks = crate::store::tests::graphql_request;
+        let answers = |query: &str, body: Value| {
+            let mut row = asks(query);
+            row.response = Some(message(JSON, &body.to_string()));
+            row
+        };
+        let list = || async {
+            let list = read(&session).await;
+            assert!(!list.partial);
+            let named = list.endpoints.into_iter();
+            named
+                .map(|it| (it.operation.unwrap(), it.named_in, it.like))
+                .collect::<Vec<_>>()
+        };
+        let names = |list: &[(String, Option<Uuid>, Option<Uuid>)]| {
+            let names: Vec<_> = list.iter().map(|it| it.0.clone()).collect();
+            names.join(", ")
+        };
+        // One of a version that did not keep what it asks for.
+        let mut old = asks("query Shown { owner { __typename } }");
+        old.graphql = graphql::of_record(&old).map(|it| graphql::Operations {
+            fields: Vec::new(),
+            ..it
+        });
+        session.store.replace_all(vec![old]).await;
+        let schema = answers(
+            "query Ask { __schema { types { name } } }",
+            schema::tests::shop(),
+        );
+        session.store.insert(schema.clone()).await;
+        // Its name is that of a mutation, and it asks for something else.
+        session
+            .store
+            .insert(asks("mutation deleteUsers { logout }"))
+            .await;
+        let newest = asks("query Mine($n: Int!) { mine: orders(first: $n) { id } }");
+        session.store.insert(newest.clone()).await;
+        let all = "mutation deleteUsers, mutation resetAll, query oldOrders";
+        let listed = list().await;
+        assert_eq!(names(&listed), all);
+        assert_eq!(
+            (listed[0].1, listed[0].2),
+            (Some(schema.id), Some(newest.id))
+        );
+        let kept = session.texts_read.all()[&schema.id].clone();
+
+        // The page that asks for the schema is at the same path, and the server
+        // refuses another account.
+        session
+            .store
+            .insert(answered("/graphql".into(), "text/html", "<p>"))
+            .await;
+        let refused = json!({ "errors": [{ "message": "no" }] });
+        session
+            .store
+            .insert(answers("{ __schema { types { name } } }", refused))
+            .await;
+        assert_eq!(names(&list().await), all);
+        assert!(Arc::ptr_eq(&kept, &session.texts_read.all()[&schema.id]));
+
+        session
+            .store
+            .insert(asks("mutation A { resetAll { name } }"))
+            .await;
+        assert_eq!(
+            names(&list().await),
+            "mutation deleteUsers, query oldOrders"
+        );
+
+        // A file with a schema is that of the GraphQL beside it.
+        let file = answered(
+            "/schema.json".into(),
+            JSON,
+            &schema::tests::shop().to_string(),
+        );
+        session.store.replace_all(vec![file.clone()]).await;
+        assert_eq!(list().await, [], "nothing says where GraphQL goes");
+        session.store.insert(newest).await;
+        let listed = list().await;
+        assert_eq!((listed.len(), listed[0].1), (4, Some(file.id)));
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
     }
 
     // Each operation comes with the fragments that it uses, and many can use

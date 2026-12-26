@@ -14894,8 +14894,8 @@ async function importFile(file, { base = "", sessionId = currentSessionId() } = 
     method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
   });
   await requireOkResponse(response, "Could not import the file.");
-  const { kind, count, unread, repeated, last_id: lastId, needs_base: needsBase, suggested_base: suggested } = await response.json();
-  if (needsBase) return askForBaseAddress(file, suggested || "", sessionId);
+  const { kind, count, unread, repeated, last_id: lastId, needs_base: needsBase, suggested_base: suggested, is_schema: isSchema } = await response.json();
+  if (needsBase) return askForBaseAddress(file, suggested || "", sessionId, isSchema);
   showToast(`Imported ${count.toLocaleString()} ${kind === "endpoints" ? "endpoint" : "request"}${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}${repeated ? `, ${repeated.toLocaleString()} more at an address listed already` : ""}`);
   if (sessionId !== currentSessionId()) return;
   if (kind === "endpoints") showNotCalledEndpoints();
@@ -14907,15 +14907,17 @@ function showImportError(error) {
   showToast(error?.message || "Could not import the file.", "error");
 }
 
-// An API definition can leave out at which host the API is.
-function askForBaseAddress(file, suggested, sessionId) {
+// An API definition can leave out at which host the API is, and a schema of
+// GraphQL always does.
+function askForBaseAddress(file, suggested, sessionId, isSchema = false) {
+  const title = isSchema ? "Import GraphQL schema" : "Import API definition";
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `
-    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Import API definition">
-      <header class="modal-header"><h2>Import API definition</h2></header>
+    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="${title}">
+      <header class="modal-header"><h2>${title}</h2></header>
       <div class="modal-body">
-        <label class="settings-field"><span>Base address</span><input name="base" type="text" inputmode="url" placeholder="https://example.com/api" autocomplete="off" spellcheck="false" /></label>
+        <label class="settings-field"><span>${isSchema ? "Address of GraphQL" : "Base address"}</span><input name="base" type="text" inputmode="url" placeholder="https://example.com/${isSchema ? "graphql" : "api"}" autocomplete="off" spellcheck="false" /></label>
       </div>
       <footer class="modal-footer">
         <button class="secondary-action" data-close type="button">Cancel</button>

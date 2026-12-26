@@ -398,7 +398,8 @@ knows are not read: such a time is taken for that of this computer.
 collection, as JSON or YAML. Its endpoints come into **Map ▸ APIs ▸ Not called**
 ([Service map](../integrations/service-map.md#api-lists-and-parameters)). When the
 file does not say at which host the API is, Sniper asks for the base address
-(`--base` in the CLI).
+(`--base` in the CLI). It takes a GraphQL schema too, the JSON that answers an
+introspection, and asks for the address of its GraphQL.
 
 ## Reading one transaction
 

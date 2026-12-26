@@ -28,7 +28,7 @@ use crate::{
     api::{begin_session_proxy_operation, resolve_session_for_optional_id},
     event_log::{count_of, EventLevel},
     model::{HeaderRecord, MessageRecord, TransactionRecord, IMPORTED_NOTE},
-    not_called::{has_more_values, Named},
+    not_called::{graphql_address, has_more_values, Named},
     proxy::store_record_and_scan_unconditionally,
     state::AppState,
 };
@@ -50,8 +50,11 @@ enum File {
     /// Those of an API definition, how many are not in it whole, and how many
     /// are left out because one of the same method and path is there.
     Endpoints(Vec<Named>, usize, usize),
-    /// A definition that does not say at which host its API is.
-    NoHost,
+    /// A definition that does not say at which host its API is. A schema of
+    /// GraphQL never does, and wants the whole address.
+    NoHost {
+        is_schema: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -224,7 +227,9 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
                 definition => Ok(definition),
             };
         }
-        return Err("This is no HAR file, API definition or Postman collection.".into());
+        return Err(
+            "This is no HAR file, API definition, GraphQL schema or Postman collection.".into(),
+        );
     };
     if requests.size > MAX_ROW_BYTES {
         return Err(format!(
@@ -343,15 +348,20 @@ pub async fn import(
     let (what, count, unread, repeated) = match &file {
         File::Requests(all) => ("request", all.records.len(), all.unread, 0),
         File::Endpoints(all, unread, repeated) => ("endpoint", all.len(), *unread, *repeated),
-        File::NoHost => {
+        File::NoHost { is_schema } => {
             // Only a host that stands there alone is surely the one that is meant.
             let (scope, _) = session.runtime.scope_lists().await;
             let host = scope
                 .first()
                 .filter(|it| scope.len() == 1 && !it.contains('*'));
+            let path = if *is_schema { "/graphql" } else { "" };
+            let mut suggested = host.map(|host| format!("https://{host}{path}"));
+            if *is_schema {
+                suggested = graphql_address(&session).await.or(suggested);
+            }
             return Json(json!({
                 "session_id": session.id(), "kind": "endpoints", "needs_base": true,
-                "suggested_base": host.map(|host| format!("https://{host}")),
+                "suggested_base": suggested, "is_schema": is_schema,
             }))
             .into_response();
         }
@@ -389,7 +399,7 @@ pub async fn import(
                 definitions::add(&session, new).await.map_err(not_saved)?;
                 "map"
             }
-            File::NoHost => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            File::NoHost { .. } => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         };
         let mut message = count_of(count, what);
         if unread > 0 {
@@ -537,11 +547,11 @@ mod tests {
             ),
             (
                 "{\"a\":1}",
-                "This is no HAR file, API definition or Postman collection.",
+                "This is no HAR file, API definition, GraphQL schema or Postman collection.",
             ),
             (
                 "Some notes.",
-                "This is no HAR file, API definition or Postman collection.",
+                "This is no HAR file, API definition, GraphQL schema or Postman collection.",
             ),
             ("\u{1}\0", "This file is neither XML, JSON nor YAML: "),
             (
@@ -678,6 +688,66 @@ mod tests {
             status,
             serde_json::from_slice(&body).unwrap_or_else(|_| text()),
         )
+    }
+
+    // The schema says nothing of its address. Another one of the same GraphQL is
+    // what the server has now, whatever its file is called.
+    #[tokio::test]
+    async fn an_imported_schema_takes_the_place_of_the_older_one_of_its_graphql() {
+        let config = config();
+        let state = Arc::new(AppState::new(config.clone()).unwrap());
+        let session = state.session().await;
+        let send = |name: &str, file: &Value, base: &str| {
+            let query = ImportQuery {
+                session_id: Some(session.id()),
+                expected_active_session_id: None,
+                name: name.into(),
+                base: base.into(),
+                dry_run: false,
+            };
+            let response = import(State(state.clone()), Query(query), file.to_string().into());
+            async move { answer_of(response.await).await }
+        };
+        let shop = crate::not_called::schema::tests::shop();
+        let (_, asks) = send("shop.json", &shop, "").await;
+        assert_eq!(
+            (&asks["needs_base"], &asks["is_schema"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(asks["suggested_base"], Value::Null);
+        let asked = crate::store::tests::graphql_request("query Me { me }");
+        session.store.insert(asked).await;
+        let (_, asks) = send("shop.json", &shop, "").await;
+        let at = "https://shop.example.com/graphql";
+        assert_eq!(asks["suggested_base"], at);
+
+        let (_, answer) = send("shop.json", &shop, at).await;
+        assert_eq!(
+            (&answer["count"], &answer["unread"]),
+            (&json!(5), &json!(1))
+        );
+        send("shop.json", &shop, "https://shop.example.com/admin/graphql").await;
+        let api = json!({ "openapi": "3.0.0", "paths": { "/a": { "get": {} } } });
+        send("shop.json", &api, "https://shop.example.com").await;
+        let newer = json!({ "__schema": { "types": [
+            { "name": "Query", "fields": [{ "name": "news" }, { "name": "me" }] },
+        ] } });
+        send("newer.json", &newer, at).await;
+        let list = crate::not_called::read(&session).await;
+        let names: Vec<_> = list
+            .definitions
+            .iter()
+            .map(|it| (&*it.name, it.endpoints))
+            .collect();
+        assert_eq!(
+            names,
+            [("shop.json", 5), ("shop.json", 1), ("newer.json", 2)]
+        );
+        let here = list.endpoints.iter().filter(|it| it.path == "/graphql");
+        let here: Vec<_> = here.map(|it| it.operation.as_deref().unwrap()).collect();
+        assert_eq!(here, ["query news"]);
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
     }
 
     // Not called is where they are read, and it has to have them after a

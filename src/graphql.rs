@@ -23,6 +23,8 @@ const LONGEST_IN_SCRIPT: usize = 32 * 1024;
 pub(crate) const MOST_READ: usize = if cfg!(test) { 1 << 24 } else { 1 << 28 };
 /// Operations of one batch that are kept by name.
 const MOST_NAMES: usize = 50;
+/// First fields that are kept of one request.
+const MOST_FIELDS: usize = 200;
 
 /// In the order of what each can do: of several, the last one counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -36,7 +38,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Self::Query => "query",
             Self::Subscription => "subscription",
@@ -53,6 +55,16 @@ pub struct Operations {
     pub names: Vec<String>,
     /// The most that one of them does.
     pub does: Kind,
+    /// What they ask for first, as `asked_for` says it. Empty for a hash, and in
+    /// a row of an older version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// `query {orders}`, as an operation without a name is called: a field of the
+/// schema and an operation can have one name.
+pub(crate) fn asked_for(kind: Kind, field: &str) -> String {
+    format!("{} {{{}}}", kind.word(), cut(field))
 }
 
 impl Operations {
@@ -65,15 +77,32 @@ impl Operations {
         })
     }
 
-    fn of(asked: Vec<(Kind, String)>) -> Option<Self> {
-        let does = asked.iter().map(|(kind, _)| *kind).max()?;
-        let mut names: Vec<String> = Vec::new();
-        for (_, name) in asked {
-            if !name.is_empty() && !names.contains(&name) && names.len() < MOST_NAMES {
-                names.push(name);
+    /// Whether the answer can have a schema. An older version did not keep what
+    /// an operation asks for, but most tools give this one the same name.
+    pub(crate) fn asks_for_the_schema(&self) -> bool {
+        let mut all = self.names.iter().chain(&self.fields);
+        all.any(|it| it.contains("__schema") || it.contains("ntrospection"))
+    }
+
+    fn of(asked: Vec<Asked>) -> Option<Self> {
+        let does = asked.iter().map(|it| it.does).max()?;
+        let (mut names, mut fields) = (Vec::new(), Vec::new());
+        let add = |to: &mut Vec<String>, it: String, most: usize| {
+            if !it.is_empty() && to.len() < most && !to.contains(&it) {
+                to.push(it);
+            }
+        };
+        for it in asked {
+            add(&mut names, it.name, MOST_NAMES);
+            for field in it.fields {
+                add(&mut fields, field, MOST_FIELDS);
             }
         }
-        Some(Self { names, does })
+        Some(Self {
+            names,
+            does,
+            fields,
+        })
     }
 }
 
@@ -113,6 +142,13 @@ pub fn of(path: &str, body: &str) -> Option<Operations> {
     Operations::of(asked)
 }
 
+/// What one text of a request comes to.
+struct Asked {
+    does: Kind,
+    name: String,
+    fields: Vec<String>,
+}
+
 /// One operation as a request asks for it.
 #[derive(Default)]
 struct Asks {
@@ -123,16 +159,20 @@ struct Asks {
 
 impl Asks {
     /// None when its text is no GraphQL: a search is often called "query" too.
-    fn does(&self, name: Option<&str>) -> Option<(Kind, String)> {
+    fn does(&self, name: Option<&str>) -> Option<Asked> {
         match &self.text {
             Some(text) => picked(text, name),
-            None => Some((Kind::Unknown, name.map(cut).unwrap_or_default())),
+            None => Some(Asked {
+                does: Kind::Unknown,
+                name: name.map(cut).unwrap_or_default(),
+                fields: Vec::new(),
+            }),
         }
     }
 }
 
 /// An `operationName`, if it can be one.
-fn name_of(name: &str) -> Option<String> {
+pub(crate) fn name_of(name: &str) -> Option<String> {
     let letters = |letter: char| letter == '_' || letter.is_ascii_alphanumeric();
     (is_name(name) && name.chars().all(letters)).then(|| name.to_string())
 }
@@ -191,7 +231,7 @@ fn has_hash(extensions: &Value) -> bool {
 
 /// What a text does under a name, and that name. Without one that is in it, a
 /// server refuses the text or picks for itself, so it does the most it can.
-fn picked(text: &str, name: Option<&str>) -> Option<(Kind, String)> {
+fn picked(text: &str, name: Option<&str>) -> Option<Asked> {
     let parts = parts(text)?;
     let mut operations = parts.iter().filter(|part| part.kind.is_some());
     let named = operations.clone().find(|part| Some(part.name) == name);
@@ -210,7 +250,53 @@ fn picked(text: &str, name: Option<&str>) -> Option<(Kind, String)> {
         ("", None) => cut(&format!("{{{}}}", part.fields.join(", "))),
         (own, _) => cut(own),
     };
-    Some((kind, format!("{} {own}", kind.word())))
+    Some(Asked {
+        does: kind,
+        name: format!("{} {own}", kind.word()),
+        fields: first_fields(&parts, named),
+    })
+}
+
+/// What the operation that runs asks for first, or each of them where nothing
+/// says which one runs. Relay has these fields in fragments.
+fn first_fields(parts: &[Part], runs: Option<&Part>) -> Vec<String> {
+    let fragments = parts.iter().filter(|it| it.kind.is_none());
+    let fragments: HashMap<_, _> = fragments.map(|it| (it.name, it)).collect();
+    // Thousands of operations can have the same long fragment.
+    let (mut found, mut left) = (Vec::new(), 50 * MOST_FIELDS);
+    for operation in parts {
+        let Some(kind) = operation.kind else { continue };
+        if runs.is_some_and(|it| !std::ptr::eq(it, operation)) {
+            continue;
+        }
+        let (mut from, mut at) = (vec![operation], 0);
+        while let Some(&part) = from.get(at) {
+            at += 1;
+            for field in &part.fields {
+                left -= 1;
+                if left == 0 || found.len() == MOST_FIELDS {
+                    return found;
+                }
+                let field = asked_for(kind, field);
+                if !found.contains(&field) {
+                    found.push(field);
+                }
+            }
+            for spread in &part.spreads {
+                left -= 1;
+                if left == 0 {
+                    return found;
+                }
+                let Some(fragment) = fragments.get(spread) else {
+                    continue;
+                };
+                if !from.iter().any(|it| std::ptr::eq(*it, *fragment)) {
+                    from.push(fragment);
+                }
+            }
+        }
+    }
+    found
 }
 
 fn cut(name: &str) -> String {
@@ -233,6 +319,8 @@ struct Part<'a> {
     fields: Vec<&'a str>,
     /// The fragments that it uses.
     uses: Vec<&'a str>,
+    /// Those of them that stand beside `fields`.
+    spreads: Vec<&'a str>,
 }
 
 /// The operations and the fragments of a text, or None for one that is no
@@ -261,6 +349,7 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
         variables: Vec::new(),
         fields: Vec::new(),
         uses: Vec::new(),
+        spreads: Vec::new(),
     };
     let mut token = tokens.next()?;
     if token != "{" {
@@ -307,7 +396,10 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
             }
             name if is_name(name) => {
                 match (before, spreads) {
-                    ("...", _) if name != "on" => found.uses.push(name),
+                    ("...", _) if name != "on" => {
+                        found.uses.push(name);
+                        found.spreads.extend((depth == 1).then_some(name));
+                    }
                     ("...", _) | ("on", true) | ("@", _) => {}
                     _ if depth == 1 => found.fields.push(name),
                     _ => {}
@@ -618,6 +710,42 @@ mod tests {
         // It is shown in lines of text, and a name has no line break.
         let strange = json!({ "query": "{ order }", "operationName": "A\nB" });
         assert_eq!(posted(strange).unwrap().0, "query {order}");
+    }
+
+    // Not called goes by these: an app calls its operations as it likes.
+    #[test]
+    fn a_request_is_kept_with_what_it_asks_for_first() {
+        let fields = |body: Value| of("/graphql", &body.to_string()).unwrap().fields;
+        for (query, expected) in [
+            (
+                "query Get($id: ID!) { mine: order(id: $id) { me } user @live { id } }",
+                "query {order} query {user}",
+            ),
+            ("mutation Pay { pay(id: 1) { order } }", "mutation {pay}"),
+            (
+                "query App { ...A } fragment A on Query { me ...B order { ...C } } \
+                 fragment B on Query { news ...A } fragment C on Order { id }",
+                "query {me} query {order} query {news}",
+            ),
+            // Nothing says which one of them runs.
+            ("query A { a } mutation B { b }", "query {a} mutation {b}"),
+        ] {
+            assert_eq!(fields(json!({ "query": query })).join(" "), expected);
+        }
+        let two = json!({ "query": "query A { a } mutation B { b }", "operationName": "A" });
+        assert_eq!(fields(two.clone()), ["query {a}"]);
+        let batch = json!([two, { "query": "{ a c }" }]);
+        assert_eq!(fields(batch), ["query {a}", "query {c}"]);
+        let hash = json!({ "extensions": { "persistedQuery": { "sha256Hash": "9f86d0818" } } });
+        assert!(fields(hash).is_empty());
+        let many: String = (0..5_000).map(|at| format!("...F{at} a{at} ")).collect();
+        let fragment = |at| format!("fragment F{at} on Query {{ ...F{} b{at} }} ", at + 1);
+        let fragments: String = (0..5_000).map(fragment).collect();
+        let query = format!("{{ {many} }} {fragments}");
+        assert_eq!(fields(json!({ "query": query })).len(), MOST_FIELDS);
+        let same =
+            "query { ...F } ".repeat(20_000) + "fragment F on Query { " + &"a ".repeat(300_000);
+        assert_eq!(fields(json!({ "query": same + "}" })), ["query {a}"]);
     }
 
     #[test]

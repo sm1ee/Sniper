@@ -13,10 +13,10 @@ use crate::model::HeaderRecord;
 const MAX_DEPTH: usize = 8;
 /// What the values of one request may take, about in bytes, and those of a
 /// whole description: one long example can stand behind every endpoint.
-const MAX_REQUEST: usize = 64 * 1024;
-const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+pub(super) const MAX_REQUEST: usize = 64 * 1024;
+pub(super) const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
 /// Of a path or an operation, and how many types a body can have.
-const MAX_PARAMETERS: usize = 200;
+pub(super) const MAX_PARAMETERS: usize = 200;
 /// An address or a path with its values: a server takes none that is longer.
 pub(super) const MAX_ADDRESS: usize = 8 * 1024;
 /// No text of a form has it.
@@ -366,14 +366,9 @@ impl<'a> Examples<'a> {
                 .unwrap_or(json!(1)),
             "boolean" => json!(true),
             "string" => match schema["format"].as_str().unwrap_or_default() {
-                "date" => json!("2026-01-01"),
-                "date-time" => json!("2026-01-01T00:00:00Z"),
-                "uuid" => json!("00000000-0000-0000-0000-000000000000"),
-                "email" => json!("user@example.com"),
-                "uri" | "url" => json!("https://example.com/"),
                 // A file.
                 "binary" => Value::Null,
-                _ => json!("string"),
+                format => json!(text_of(format)),
             },
             _ => return None,
         })
@@ -405,6 +400,18 @@ impl<'a> Examples<'a> {
     fn spend(&mut self, bytes: usize) -> bool {
         self.left_of_request = self.left_of_request.saturating_sub(bytes);
         self.left_of_request > 0
+    }
+}
+
+/// A text of a format, as OpenAPI or a scalar of GraphQL names it.
+pub(super) fn text_of(format: &str) -> &'static str {
+    match format {
+        "date" => "2026-01-01",
+        "date-time" | "datetime" => "2026-01-01T00:00:00Z",
+        "uuid" => "00000000-0000-0000-0000-000000000000",
+        "email" => "user@example.com",
+        "uri" | "url" => "https://example.com/",
+        _ => "string",
     }
 }
 
