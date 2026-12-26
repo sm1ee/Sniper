@@ -377,7 +377,7 @@ is one, which the agent sees when it reads that request.
 
 Sniper keeps the conversation and the one before it in the session's folder,
 beside the traffic, with their images and files, and deletes them with the session.
-It writes them every few seconds while the agent works, so if Sniper is killed the
+It writes them every ten seconds while the agent works, so if Sniper is killed the
 conversation is there up to then, and says that Sniper ended.
 What the agent may do is not kept: after a restart it asks before sending. OMP and OpenCode also save each conversation, so Sniper has
 OpenCode delete it and removes OMP's file when the program ends. If Sniper is

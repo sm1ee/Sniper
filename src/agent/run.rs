@@ -76,8 +76,9 @@ const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
 const CODEX_FAST: &str = "priority";
 /// How long a run without a question keeps its process.
 const IDLE: Duration = Duration::from_secs(10 * 60);
-/// How often what is said in a turn that goes on is written.
-const SAVES_EVERY: Duration = Duration::from_secs(3);
+/// How often what is said in a turn that goes on is written: all of the
+/// conversation each time, and an agent can work for hours.
+const SAVES_EVERY: Duration = Duration::from_secs(10);
 /// How long a process may take to leave once its input is closed. Claude Code
 /// can be renewing its sign-in then: ended in the middle of that, it leaves a
 /// sign-in on disk that no longer works, and the person is signed out.
