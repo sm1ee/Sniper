@@ -19,6 +19,7 @@ use crate::{
         around::TryAround,
         change::{CheckChange, NO_LOOK},
         inputs::CheckInputs,
+        params::{GuessParameters, Part},
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
@@ -1377,6 +1378,41 @@ async fn check_inputs(
     Ok(act)
 }
 
+/// One card for all the requests that carry the names of a guess.
+async fn guess_parameters(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: GuessParameters = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Guess parameters at {}?", plan.place),
+        "Send",
+        format!("Guessed the parameters of {}", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\n{} in {}\nAt most {}, one after the other",
+        count_of(plan.names(), "name"),
+        match plan.part {
+            Part::Query => "the query",
+            Part::Headers => "headers",
+        },
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
 /// One card for all the scripts that the app names and did not load.
 async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     let list = crate::not_called::read_aside(session.clone()).await;
@@ -2530,6 +2566,7 @@ pub async fn read_act(
         ("POST", ["access", "change"]) => change(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
         ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
+        ("POST", ["access", "params"]) => guess_parameters(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")
         }

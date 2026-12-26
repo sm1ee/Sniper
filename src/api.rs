@@ -14311,6 +14311,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guessed_parameters_have_one_card() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-params").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        let shop = axum::Router::new().fallback(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "Shoes" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        for method in ["GET", "POST"] {
+            let mut record = test_replay_response_record("/search?q=shoe", 200);
+            (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+            (record.scheme, record.host) = ("http".to_string(), host.clone());
+            record.request.headers.clear();
+            session.store.insert(record).await;
+        }
+        let path = "/api/access/params";
+        let asked = |request: &str, part: &str| {
+            serde_json::json!({
+                "session_id": it.session, "request": request, "in": part,
+            })
+        };
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+
+        // What it counts sends nothing, so it needs no card.
+        let mut counts = asked("1", "headers");
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert_eq!(status, 200, "{text}");
+        let counts: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let card = it.asked("POST", path, asked("1", "headers"), super::Answer::Skip);
+            let (title, detail, status, _) = card.await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Guess parameters at http://{host}?"));
+            let detail_is = format!(
+                "GET http://{host}/search?q=shoe\n{} names in headers\n\
+                 At most {} requests, one after the other",
+                counts["names"], counts["planned"]
+            );
+            assert_eq!(detail, detail_is);
+        }
+        it.state.agents.set_mode(it.session, Mode::Never);
+        let (status, why) = it.at_once("POST", path, asked("2", "query")).await;
+        let is_told = why.contains("Only a GET or HEAD is guessed at");
+        assert_eq!((status, is_told, sent()), (403, true, 0), "{why}");
+
+        it.state.agents.set_mode(it.session, Mode::Ask);
+        let card = it.asked("POST", path, asked("1", "headers"), super::Answer::Send);
+        let (_, _, status, text) = card.await;
+        assert_eq!((status, counts["usual"] == sent()), (200, true), "{text}");
+        assert!(text.contains("Nothing found."), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("history"));
+    }
+
+    #[tokio::test]
     async fn the_card_of_a_check_of_access_names_every_host() {
         let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let it = AgentActs::new("sniper-route-agent-access-hosts").await;
@@ -14592,6 +14653,7 @@ mod tests {
         for (at, (path, address, status)) in [
             ("/api/access/around", "/admin/users", 403),
             ("/api/access/inputs", "/search?q=shoe", 200),
+            ("/api/access/params", "/search?q=shoe", 200),
         ]
         .into_iter()
         .enumerate()
