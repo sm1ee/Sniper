@@ -29582,6 +29582,9 @@ function reopenClosedReplayTabs() {
 }
 
 async function closeRepeaterTab(id, pendingRename = null, close = { tabs: [] }) {
+  // A message sent a moment ago may still wait for the save before it, and goes
+  // out only while its tab is there.
+  if (state._wsSending && replayTabById(id)?.type === "websocket") await state._wsSending;
   const index = state.replayTabs.findIndex((tab) => tab.id === id);
   if (index === -1) {
     return;

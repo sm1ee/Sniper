@@ -115,3 +115,26 @@ test("a message is what was typed, without the break that the editor keeps on an
     assert.equal(typed(`x${editor.innerText}`), `x${message}`);
   }
 });
+
+test("a message goes out when its tab is closed right after Send", async () => {
+  const tab = { id: "a", type: "websocket", wsStatus: "connected", wsLifecycleToken: 0, wsSessionId: "s" };
+  const calls = [];
+  const state = { replayTabs: [tab], activeReplayTabId: "a", replayTabSequence: 1 };
+  let saved;
+  const save = new Promise((resolve) => { saved = resolve; });
+  const context = loadFunctions(["wsSend", "sendWsMessage", "isWsReplayTabAlive", "closeRepeaterTab", "replayTabById", "getActiveReplayTab"], {
+    state, els: { wsMessageEditor: { value: "bye" }, wsMessageType: { value: "text" } }, workspaceStateGeneration: 0,
+    workspacePendingReplayCloses: new Map(), _replaySendControllers: new Map(),
+    currentSessionId: () => "s", expectedActiveSessionIdForWrite: (id) => id, normalizeWsMessageType: (type) => type, wsReplayBodyForSend: (body) => body,
+    scheduleWorkspaceStateSave() {}, flushWorkspaceStateForReplayAction: () => save, flushWorkspaceState: async () => {},
+    preserveActiveHttpReplayDraftBeforeNavigation: () => true, shownReplayTabs: () => state.replayTabs, keepClosedReplayTab() {}, renderReplay() {}, renderReplayTabs() {},
+    refreshWsReplayFramesOnce: async () => {}, showToast: (text) => calls.push(text),
+    cleanupWsReplayTab: async () => { calls.push("disconnect"); }, fetch: async (path, options) => { calls.push(JSON.parse(options.body).body); return { ok: true }; },
+  });
+  const sent = context.wsSend();
+  const closed = context.closeRepeaterTab("a");
+  saved(4);
+  await Promise.all([sent, closed]);
+  assert.deepEqual(calls, ["bye", "disconnect"]);
+  assert.deepEqual(state.replayTabs, []);
+});
