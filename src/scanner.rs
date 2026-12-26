@@ -5797,7 +5797,7 @@ fn check_info_disclosure(
             "info",
             "GraphQL introspection enabled",
             "The server answers GraphQL introspection.",
-            "__schema { queryType { ... } }",
+            "__schema { ... }",
         ));
     }
 
@@ -5894,8 +5894,12 @@ fn check_info_disclosure(
 }
 
 fn graphql_introspection_value_detected(json: &serde_json::Value) -> bool {
-    json.pointer("/data/__schema/queryType")
-        .is_some_and(|value| value.is_object())
+    json.pointer("/data/__schema").is_some_and(|schema| {
+        schema["queryType"].is_object()
+            || schema["types"]
+                .as_array()
+                .is_some_and(|types| !types.is_empty())
+    })
 }
 
 fn javascript_or_css_response(
@@ -11558,6 +11562,29 @@ mod tests {
                 .any(|f| f.category == "info" && f.title.contains("GraphQL introspection")),
             "Should detect GraphQL introspection"
         );
+    }
+
+    // `{__schema{types{name}}}`, which people write by hand, asks for no root.
+    #[test]
+    fn graphql_introspection_is_told_by_the_types_too() {
+        for (body, found) in [
+            (r#"{"data":{"__schema":{"types":[{"name":"User"}]}}}"#, 1),
+            (
+                r#"{"data":{"__schema":{"mutationType":{"name":"M"},"types":[{"name":"M"}]}}}"#,
+                1,
+            ),
+            (r#"{"data":{"__schema":{"types":[]}}}"#, 0),
+            (r#"{"data":{"__schema":null}}"#, 0),
+            (r#"{"data":{"types":[{"name":"User"}]}}"#, 0),
+        ] {
+            let kind = vec![("content-type", "application/json")];
+            let findings = findings_for_rule(&make_record(vec![], kind, body, 200), "info");
+            let listed = findings
+                .iter()
+                .filter(|it| it.title == "GraphQL introspection enabled")
+                .count();
+            assert_eq!(listed, found, "{body}");
+        }
     }
 
     #[test]
