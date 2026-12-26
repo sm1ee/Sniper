@@ -101,6 +101,47 @@
     return { [inside ? "body" : "path"]: text.slice(0, place.start) + next + text.slice(place.end) };
   }
 
+  // As GraphiQL and the tools that read a schema ask, so its answer is a file for them too.
+  const SCHEMA_QUESTION = `query IntrospectionQuery {
+  __schema {
+    queryType { name }
+    mutationType { name }
+    subscriptionType { name }
+    types { ...FullType }
+    directives { name description locations args { ...InputValue } }
+  }
+}
+fragment FullType on __Type {
+  kind
+  name
+  description
+  fields(includeDeprecated: true) {
+    name
+    description
+    args { ...InputValue }
+    type { ...TypeRef }
+    isDeprecated
+    deprecationReason
+  }
+  inputFields { ...InputValue }
+  interfaces { ...TypeRef }
+  enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason }
+  possibleTypes { ...TypeRef }
+}
+fragment InputValue on __InputValue { name description type { ...TypeRef } defaultValue }
+fragment TypeRef on __Type {
+  kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } }
+}`;
+
+  /** The question for the schema, to where a GraphQL request went. What else its URL says stays. */
+  function askForSchema(path) {
+    const [at, ...query] = path.split("?");
+    const rest = query.join("?").split("&").filter((pair) => pair && !/^(query|variables|operationName|extensions)=/.test(pair)).join("&");
+    const body = JSON.stringify({ operationName: "IntrospectionQuery", query: SCHEMA_QUESTION, variables: {} });
+    const to = rest ? `${at}?${rest}` : at;
+    return { method: "POST", path: to, request: { path: to, headers: [{ name: "Content-Type", value: "application/json" }], body } };
+  }
+
   /** Draws the operations into `view`. `write` takes an edit; without it they are read only. */
   function draw(view, found, write) {
     const line = (text) => { const node = document.createElement("p"); node.textContent = text; return node; };
@@ -131,7 +172,7 @@
     });
   }
 
-  const api = { operations, edited, draw };
+  const api = { operations, edited, draw, askForSchema };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperGraphqlQuery = api;
 })(typeof globalThis !== "undefined" ? globalThis : window);

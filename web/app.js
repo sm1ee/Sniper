@@ -1061,7 +1061,7 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton guessParametersButton wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton guessParametersButton askSchemaButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
@@ -38358,6 +38358,7 @@ function openContextMenu(x, y, transactionId, answered = getHistoryItem(transact
   const currentColor = item?.color_tag || "";
   els.tryAroundButton?.classList.toggle("hidden", !SniperAround.fits(answered));
   els.guessParametersButton?.classList.toggle("hidden", !SniperInputs.guesses(answered));
+  els.askSchemaButton?.classList.toggle("hidden", !(item ?? answered)?.operation);
 
   menu.querySelectorAll(".color-dot").forEach((dot) => {
     dot.classList.toggle("active", dot.dataset.color === currentColor);
@@ -39476,6 +39477,18 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
         })
         .catch((error) => {
           if (isSequenceOwnerCurrent()) handleSendActionError(error);
+        });
+    } else if (action === "ask-schema") {
+      const isCurrent = createRecordClipboardOwner(targetSessionId, target?.clipboardSessionGeneration);
+      if (!isCurrent()) return;
+      loadTargetRecord()
+        .then((record) => {
+          if (!isCurrent()) return;
+          if (!record) throw new Error("The request could not be loaded.");
+          openLikeRequestInReplay(record, SniperGraphqlQuery.askForSchema(record.path), isCurrent);
+        })
+        .catch((error) => {
+          if (isCurrent()) handleSendActionError(error);
         });
     } else if (action === "ask-agent") {
       agentController?.ask();
