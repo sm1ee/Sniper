@@ -219,8 +219,9 @@ impl SignIns {
     }
 
     /// The same, also by the values that it had before they were renewed. For
-    /// who sends the request as that account again, not for a finding or what
-    /// the person sends: that an old token still works can be the point of it.
+    /// who sends the request as that account again and the card that says so,
+    /// not for a finding or what the person sends: that an old token still works
+    /// can be the point of it.
     pub(crate) fn had(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
         self.whose(headers, place, true)
     }

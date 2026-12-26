@@ -10287,7 +10287,7 @@ async fn agent_ask(
     let place = sign_ins::place(request, target);
     let whom = place.ok().and_then(|place| {
         let sign_ins = &state.sign_ins;
-        sign_ins.carried(&request.headers, &place)
+        sign_ins.had(&request.headers, &place)
     });
     let holds_another = proxy::can_hold_another(&state, request).await;
     let mut request = Outgoing::new(request, target);
@@ -13776,6 +13776,44 @@ mod tests {
             detail.starts_with("As user B\nGET https://shop.example.com/orders/"),
             "{detail}"
         );
+        let _ = std::fs::remove_dir_all(&it.data_dir);
+    }
+
+    // The browser gets a new token every few minutes, also while a card waits.
+    #[tokio::test]
+    async fn a_card_is_still_right_once_its_sign_in_was_renewed() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let it = AgentActs::new("sniper-route-agent-renewed").await;
+        let row = |at: u64| {
+            let claims = serde_json::json!({ "sub": "17", "iat": at, "exp": at + 300 });
+            let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+            let mut record = test_replay_response_record("/me", 200);
+            (record.scheme, record.host) = ("http".to_string(), "127.0.0.1:9".to_string());
+            record.request.headers = vec![HeaderRecord {
+                name: "Authorization".to_string(),
+                value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.c2lnbmF0dXJl"),
+            }];
+            record
+        };
+        let (old, new) = (row(1_760_000_900), row(1_760_001_200));
+        let sign_ins = &it.state.sign_ins;
+        sign_ins.save(it.session, "user B", &old).await.unwrap();
+        let mut template = test_editable_request("/orders/§1002§");
+        (template.scheme, template.host) = (old.scheme.clone(), old.host.clone());
+        template.headers = old.request.headers.clone();
+        let attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["1"],
+        });
+        let mut call = it.call("POST", "/api/fuzzer/attacks", attack);
+        while !it.items().iter().any(|it| matches!(it, What::Allow { .. })) {
+            assert!(!call.is_finished(), "no card came up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sign_ins.save(it.session, "user B", &new).await.unwrap();
+        let (_, detail) = it.answer(&mut call, super::Answer::Send).await;
+        assert!(detail.starts_with("As user B\n"), "{detail}");
+        let (status, text) = call.await.unwrap();
+        assert!(status < 300, "{status} {text}");
         let _ = std::fs::remove_dir_all(&it.data_dir);
     }
 

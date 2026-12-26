@@ -259,7 +259,8 @@ impl Act {
     pub fn sent_as(&mut self, sign_ins: &SignIns) {
         let whom = |to: &Destination| {
             let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
-            sign_ins.carried(&to.says.headers, &place)
+            // Its browser can get a newer token while the person reads the card.
+            sign_ins.had(&to.says.headers, &place)
         };
         let mut names = self.signed_in.clone();
         names.extend(self.sends.iter().filter_map(whom));
