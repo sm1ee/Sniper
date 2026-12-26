@@ -183,8 +183,8 @@ The browser gets:
 
 Each browser keeps one profile at `<SNIPER_DATA_DIR>/browser-profiles/<browser>`.
 Sign in once in the window Sniper opened. Later launches reuse that login if you
-keep the same data directory and do not use `--fresh`. Sniper does not copy
-logins from another profile. If a site keeps asking you to sign in, compare the
+keep the same data directory and do not use `--fresh`. Sniper copies logins from
+its other profiles only while **Share sign-ins** is on. If a site keeps asking you to sign in, compare the
 profile path in `chrome://version` between launches.
 
 For a one-off clean test, use `--fresh`; the saved profile stays as it is. To
@@ -208,7 +208,7 @@ Aside and ego have accounts and first-run screens of their own:
   should address it by numeric ID, since names can repeat. A completed Space
   belongs to the user; do not claim it automatically.
 
-#### Two ways to drive it
+#### How each one is driven
 
 The browser decides the `driver`, and the result's `control` says how to reach it:
 
@@ -416,8 +416,8 @@ The result has `method`, `scheme`, `host`, `path`, `status`, `duration_ms`, and
 A gzip body with several members is decoded as a whole. If a member is damaged
 or the result passes the 16 MiB decoding limit, Sniper keeps the encoded bytes
 rather than a partial result. `body_size` stays the wire size; a decoded body
-adds `decoded_body_size` and `content_decoded`. Captures made before this change
-keep their previews; capture the traffic again to see the rest.
+adds `decoded_body_size` and `content_decoded`. What a version before
+0.3.3 captured keeps its preview; capture the traffic again to see the rest.
 
 ## Comparing two responses
 

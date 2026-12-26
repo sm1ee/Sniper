@@ -1,5 +1,7 @@
 # 使用 Sniper 调试 HTTP
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 [English](../../guides/http-debugging.md) · [한국어](../../ko/guides/http-debugging.md) · [日本語](../../ja/guides/http-debugging.md) · **简体中文** · [Español](../../es/guides/http-debugging.md)
 
 Sniper 是一个拦截代理。本指南说明如何查看客户端经由它发出的请求、收到的响应，以及修改请求后的结果。桌面 UI 与 `sniper-cli` 驱动的是同一个运行中进程。
@@ -122,7 +124,7 @@ Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶�
 
 #### 在多次启动间保留登录态
 
-每种浏览器在 `<SNIPER_DATA_DIR>/browser-profiles/<browser>` 下维护一份配置文件。在 Sniper 打开的窗口里登录一次，只要数据目录不变且未传 `--fresh`，后续启动就会复用该登录态。Sniper 不会从其他配置文件复制登录信息。如果站点反复要求登录，请比对两次启动时 `chrome://version` 中的配置文件路径。
+每种浏览器在 `<SNIPER_DATA_DIR>/browser-profiles/<browser>` 下维护一份配置文件。在 Sniper 打开的窗口里登录一次，只要数据目录不变且未传 `--fresh`，后续启动就会复用该登录态。只有开启 **Share sign-ins** 时，Sniper 才会从它的其他配置文件复制登录信息。如果站点反复要求登录，请比对两次启动时 `chrome://version` 中的配置文件路径。
 
 做一次性干净测试时请用 `--fresh`，不会动到已保存的配置文件。若要清除登录态，请在 Sniper 打开的浏览器里清除站点数据；Sniper 本身没有重置按钮。排查反复要求登录的问题时，不要清除站点数据或 Aside 的密码库。
 
@@ -250,7 +252,7 @@ HAR 文件中的 WebSocket 消息不会导入。只有 Java 才认识的时区�
 
 返回对象包含 `method`、`scheme`、`host`、`path`、`status`、`duration_ms`，以及 `request` 和 `response` 对象，各自含 `headers`、`body_preview`、`body_size`、`body_encoding`、`content_type` 和 `preview_truncated`。
 
-包含多个成员的 gzip 正文会整体解压。若其中某个成员损坏，或解压结果超出 16 MiB 上限，Sniper 会保留原始编码字节而不返回截断结果。`body_size` 始终是线上传输大小；解压后的正文会额外带上 `decoded_body_size` 和 `content_decoded`。在此改动之前捕获的记录保留原有预览，重新抓包即可看到完整解压内容。
+包含多个成员的 gzip 正文会整体解压。若其中某个成员损坏，或解压结果超出 16 MiB 上限，Sniper 会保留原始编码字节而不返回截断结果。`body_size` 始终是线上传输大小；解压后的正文会额外带上 `decoded_body_size` 和 `content_decoded`。由 0.3.3 之前的版本捕获的记录保留原有预览，重新抓包即可看到完整解压内容。
 
 ## 比较两个响应
 
@@ -550,8 +552,10 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 - 启用证书固定（certificate pinning）的应用会拒绝 Sniper 的根 CA。在 **Capture ▸ Settings** 的 **TLS passthrough** 中加入其主机名，即可不解密直接透传。客户端直接连接 IP 地址时也有效，按它在 TLS 中请求的名称匹配。列表中写 IP 地址时，该地址上的所有名称都会透传，包括 **Out of scope** 中的，因为 Sniper 不读取这条隧道。HTTP 历史中请求数旁的 **hosts not read** 会列出应用拒绝证书或断开连接的主机，每个主机都有一个透传按钮。`sniper-cli capture http unread` 输出同一列表。
 - MITM 路径面向客户端侧使用 HTTP/1.1，只提供 HTTP/2 的客户端（如 gRPC 客户端）除外。因此不适合排查浏览器的 HTTP/2 专有问题。
 - `sniper-cli manifest` 列出 CLI 支持的全部操作；历史视图的 In scope 开关和 Tools 标签页不在其中。
-- Findings 仅来自对已捕获流量的被动扫描，不会自行爬取或探测目标。同一主机、端点或值的同类问题只列出一条，并链接到首次出现的请求。
+- 被动扫描的 Findings 只来自已捕获的流量，不会自行爬取或探测目标。同一主机、端点或值的同类问题只列出一条，并链接到首次出现的请求。
 
 ## 清理环境
 
 停止临时实例并删除对应的 `SNIPER_DATA_DIR`，即可清除其抓包记录、根 CA 和会话文件。少数命令会写入数据目录之外：`sniper-cli skills install` 会写入 Claude 和 Codex 的技能目录，`SNIPER_INSTALL_CLI_PATH=1` 会修改你的 shell 配置文件。
+
+<!-- {% endraw %} -->

@@ -1,5 +1,7 @@
 # SniperでのHTTPデバッグ
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 [English](../../guides/http-debugging.md) · [한국어](../../ko/guides/http-debugging.md) · **日本語** · [简体中文](../../zh-cn/guides/http-debugging.md) · [Español](../../es/guides/http-debugging.md)
 
 Sniperはインターセプトプロキシです。このガイドでは、クライアントが送信したリクエストと返ってきたレスポンスを確認する方法、およびリクエストを変更して再送する手順を説明します。デスクトップUIと `sniper-cli` は同じ実行中プロセスを操作します。
@@ -122,7 +124,7 @@ CLIからの実行例：
 
 #### 起動をまたいでログインを保持する
 
-各ブラウザのプロファイルは `<SNIPER_DATA_DIR>/browser-profiles/<browser>` に1つ保持されます。Sniperから開いたウィンドウで一度サインインすれば、同じデータディレクトリを使い `--fresh` を付けない限り次回以降もログイン状態が引き継がれます。別プロファイルからログイン情報をコピーすることはありません。サインインを繰り返し求められる場合は、起動間で `chrome://version` のプロファイルパスを比較してください。
+各ブラウザのプロファイルは `<SNIPER_DATA_DIR>/browser-profiles/<browser>` に1つ保持されます。Sniperから開いたウィンドウで一度サインインすれば、同じデータディレクトリを使い `--fresh` を付けない限り次回以降もログイン状態が引き継がれます。ほかのSniperプロファイルからログイン情報をコピーするのは、**Share sign-ins** がオンの間だけです。サインインを繰り返し求められる場合は、起動間で `chrome://version` のプロファイルパスを比較してください。
 
 一度限りのクリーンなテストには `--fresh` を使います（保存済みプロファイルは維持されます）。ログインを消すには、Sniperが開いたブラウザ内でサイトデータを削除してください。Sniper側に独自のリセット機能はありません。サインインが繰り返される問題の切り分けで、サイトデータやAsideのパスワード保管庫を削除しないでください。
 
@@ -131,7 +133,7 @@ Asideとegoには独自のアカウント画面や初回案内があります。
 - SniperはAsideのアカウント画面をスキップしません。Asideはアカウントなしのローカルプロファイルに対応しています（[changelog](https://docs.aside.com/changelog/native)、v1.0.728.1）が、[内蔵AIモデル](https://docs.aside.com/help/ai) にはアカウントが必要です。再起動後にオンボーディングが再表示される場合はバージョンを確認してください（v1.0.922.1で修正済み）。`aside` CLIは別系統でサインインし（`aside account status`）、Sniperはその認証情報に触れません。
 - egoのエージェント連携を使う前に、初回オンボーディングを完了させてください。これにより `ego-browser` コマンドが登録されます（[quick start](https://lite.ego.app/document/en/docs/quick-start)）。SniperはegoのSpaceを作成しません。egoの [native API](https://github.com/citrolabs/ego-lite/blob/main/docs/native-bindings-api.md) でSpaceを作るエージェントは、名前が重複し得るため数値IDで参照してください。完了済みのSpaceはユーザーの所有物であり、自動で引き継がないでください。
 
-#### 2つの操作方式
+#### ブラウザごとの操作方式
 
 ブラウザに応じて `driver` が決まり、レスポンスの `control` に接続方法が入ります。
 
@@ -250,7 +252,7 @@ UIでは履歴の行をクリックすると詳細パネルが開きます。CLI
 
 レスポンスには `method`、`scheme`、`host`、`path`、`status`、`duration_ms` に加え、`request` と `response` オブジェクトが含まれます。それぞれに `headers`、`body_preview`、`body_size`、`body_encoding`、`content_type`、`preview_truncated` が入ります。
 
-複数メンバーを持つgzipボディは全体をまとめてデコードします。一部が破損している場合や展開結果が16 MiB上限を超える場合は、不完全な結果ではなくエンコード済みのバイト列をそのまま保持します。`body_size` は転送時のサイズを維持し、デコードされたボディには `decoded_body_size` と `content_decoded` が追加されます。この変更以前に記録されたキャプチャは従来のプレビューを保持するため、残りを見るには再度キャプチャしてください。
+複数メンバーを持つgzipボディは全体をまとめてデコードします。一部が破損している場合や展開結果が16 MiB上限を超える場合は、不完全な結果ではなくエンコード済みのバイト列をそのまま保持します。`body_size` は転送時のサイズを維持し、デコードされたボディには `decoded_body_size` と `content_decoded` が追加されます。0.3.3より前のバージョンで記録されたキャプチャは従来のプレビューを保持するため、残りを見るには再度キャプチャしてください。
 
 ## 2つのレスポンスを比較する
 
@@ -550,8 +552,10 @@ OASTがオンのとき（**Capture ▸ Settings ▸ OAST**）、ReplayかFuzzer�
 - 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **TLS passthrough** にホストを追加すると、復号せずにトンネルを通過させます。IPアドレスへ接続するクライアントにも、TLSで要求する名前で適用されます。一覧にIPアドレスを書くと、そこにあるすべての名前が通過します。Sniperはこのトンネルを読まないため、**Out of scope** の名前も通過します。HTTP履歴のリクエスト数の横にある **hosts not read** には、アプリが証明書を拒否したか接続を切ったホストが並び、ボタンで1つずつ通過させられます。`sniper-cli capture http unread` でも同じ一覧を出力できます。
 - MITM経路のクライアント側はHTTP/1.1で話します。gRPCクライアントのようにHTTP/2だけを提示するクライアントは例外です。そのため、ブラウザのHTTP/2固有の問題の検証には向きません。
 - CLIが対応する機能は `sniper-cli manifest` で一覧できます。履歴のインスコープ切替とToolsタブはCLI対象外です。
-- Findingsは通過済みトラフィックに対するパッシブ検査の結果であり、自動でクロールやプローブは行いません。各問題はホスト・エンドポイント・値ごとに1件として記録され、最初に検出したリクエストへリンクします。
+- パッシブ検査のFindingsは、通過済みのトラフィックだけから得られる結果であり、自動でクロールやプローブは行いません。各問題はホスト・エンドポイント・値ごとに1件として記録され、最初に検出したリクエストへリンクします。
 
 ## 後片付け
 
 使い捨てインスタンスを停止し、キャプチャ・ルートCA・セッションファイルが入った `SNIPER_DATA_DIR` を削除します。データディレクトリ外に書き込むコマンドもあります。`sniper-cli skills install` はClaudeとCodexのスキルディレクトリへ書き込み、`SNIPER_INSTALL_CLI_PATH=1` はシェル設定ファイルを編集します。
+
+<!-- {% endraw %} -->

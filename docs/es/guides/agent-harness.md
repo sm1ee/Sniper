@@ -122,7 +122,8 @@ borrado del directorio de datos las elimine.
 
 El operador es responsable de:
 
-- fijar el Scope para capturar solo los hosts previstos
+- fijar el Scope, y bloquear lo que queda fuera cuando no se pueda llegar a otro
+  host
 - decidir si un agente tiene acceso solo a `list` o también a `get`
 - mantener el directorio de datos fuera de almacenamiento compartido
 - revisar los planes de `--dry-run` antes de aplicar `--yes`
@@ -142,7 +143,8 @@ solo uso que Sniper imprime al arrancar.
   simula por ti.
 - Solo necesitas las llamadas a LLM. Los SDK de proveedores y los gateways ya
   registran peticiones y respuestas con conteo de tokens.
-- El tráfico no es HTTP. Sniper solo captura HTTP, HTTPS y WebSocket.
+- El tráfico no es HTTP ni WebSocket. Sniper también retransmite otro TCP y UDP
+  ([guía](../../guides/tcp-relay.md)), pero solo lo muestra como bytes y texto.
 - Nada genera tráfico. La captura pasiva registra lo que envía un cliente.
   [Recon](../../integrations/recon.md) puede rastrear un objetivo autorizado,
   pero como operación separada y consentida. Un agente no debe iniciarla por su

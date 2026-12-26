@@ -76,7 +76,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 
 操作员需要负责以下事项：
 
-- 配置 Scope，确保只关注预期主机
+- 配置 Scope；如果不允许访问其他主机，则拦截 Scope 之外的请求
 - 决定只给 Agent 开放 `list` 还是同时开放 `get`
 - 避免将数据目录放在共享存储上
 - 在传 `--yes` 之前先审阅 `--dry-run` 计划
@@ -88,7 +88,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 - 两端代码都由你控制且可直接打日志。在客户端或服务端记录结构化请求日志更简单，也不需要配置 CA。
 - 你需要固定响应而非实况观测。桩服务（stub server）或录制的 cassette 才能保证确定性；Sniper 记录真实流量，不会替你构造固定应答。
 - 你只关心 LLM 调用。各模型 SDK 与网关已自带请求/响应日志与 token 统计。
-- 流量不是 HTTP。Sniper 仅捕获 HTTP、HTTPS 和 WebSocket。
+- 流量既不是 HTTP 也不是 WebSocket。Sniper 也能中继其他 TCP 和 UDP([指南](../../guides/tcp-relay.md))，但只以字节和文本显示。
 - 没有客户端在产生流量。被动抓包只能记录客户端发出的内容。[Recon](../../integrations/recon.md) 可爬取已授权目标，但属于单独授权的操作，Agent 不应自行启动它来补齐流量。
 
 ## 限制

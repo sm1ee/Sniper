@@ -1,5 +1,7 @@
 # Depuración de HTTP con Sniper
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 [English](../../guides/http-debugging.md) · [한국어](../../ko/guides/http-debugging.md) · [日本語](../../ja/guides/http-debugging.md) · [简体中文](../../zh-cn/guides/http-debugging.md) · **Español**
 
 Sniper es un proxy de interceptación. Esta guía explica cómo ver qué envió un
@@ -194,7 +196,8 @@ El navegador recibe:
 Cada navegador guarda un perfil en `<SNIPER_DATA_DIR>/browser-profiles/<browser>`.
 Inicia sesión una vez en la ventana que abrió Sniper. Los arranques posteriores
 reutilizan esa sesión si mantienes el mismo directorio de datos y no usas
-`--fresh`. Sniper no copia credenciales de otro perfil. Si un sitio vuelve a
+`--fresh`. Sniper copia inicios de sesión de sus otros
+perfiles solo mientras **Share sign-ins** está activado. Si un sitio vuelve a
 pedirte iniciar sesión, compara la ruta del perfil en `chrome://version` entre
 arranques.
 
@@ -220,7 +223,7 @@ Aside y ego tienen sus propias cuentas y pantallas de primer inicio:
   debe referirse a él por su ID numérico, ya que los nombres pueden repetirse.
   Un Space completado pertenece al usuario; no lo reclames automáticamente.
 
-#### Dos formas de controlarlo
+#### Cómo se controla cada uno
 
 El navegador decide `driver`, y el campo `control` de la respuesta indica cómo
 llegar a él:
@@ -403,7 +406,7 @@ coincidencias, el botón no aparece.
 ## Importar un archivo
 
 **⋯ ▸ Import…** en HTTP importa las peticiones de un archivo HAR o de **Save
-items** de Burp (XML, hasta 64 MiB). Cada una pasa a ser una fila con su propia
+items** de Burp (XML), hasta 64 MiB. Cada una pasa a ser una fila con su propia
 hora y la nota `Imported`, y Findings, Map y la búsqueda la tratan como una
 capturada. Una entrada sin respuesta queda como una fila sin respuesta, y las
 que no se pueden leer se cuentan en el mensaje. No se envía nada. Desde la CLI,
@@ -442,8 +445,8 @@ Un cuerpo gzip con varios miembros se decodifica completo. Si un miembro está
 dañado o el resultado supera el límite de decodificación de 16 MiB, Sniper
 conserva los bytes codificados en lugar de un resultado parcial. `body_size`
 mantiene el tamaño en red; un cuerpo decodificado añade `decoded_body_size` y
-`content_decoded`. Las capturas anteriores a este cambio conservan sus vistas
-previas; vuelve a capturar el tráfico para ver el resto.
+`content_decoded`. Las capturas de versiones anteriores a la 0.3.3 conservan
+sus vistas previas; vuelve a capturar el tráfico para ver el resto.
 
 ## Comparar dos respuestas
 
@@ -1020,3 +1023,5 @@ Detén la instancia temporal y borra su `SNIPER_DATA_DIR`, que contiene sus
 capturas, CA raíz y archivos de sesión. Algunos comandos escriben fuera de él:
 `sniper-cli skills install` escribe en los directorios de skills de Claude y
 Codex, y `SNIPER_INSTALL_CLI_PATH=1` modifica tu perfil de shell.
+
+<!-- {% endraw %} -->
