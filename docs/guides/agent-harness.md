@@ -118,7 +118,7 @@ them.
 
 The operator is responsible for:
 
-- setting scope so only intended hosts are captured
+- setting Scope, and blocking what is outside it where no other host may be reached
 - deciding whether an agent gets `list` or also `get`
 - keeping the data directory off shared storage
 - reviewing `--dry-run` plans before `--yes`
@@ -137,7 +137,8 @@ clients on another host, which need the one-time token Sniper prints at startup.
   you.
 - You only need the LLM calls. Provider SDKs and gateways already log requests
   and responses with token accounting.
-- The traffic is not HTTP. Sniper captures HTTP, HTTPS and WebSocket only.
+- The traffic is not HTTP or WebSocket. Sniper relays other TCP and UDP
+  ([guide](tcp-relay.md)), but shows it as bytes and text only.
 - Nothing drives traffic. Passive capture records what a client sends.
   [Recon](../integrations/recon.md) can crawl an authorized target, but as a
   separate, consented operation. An agent should not start it automatically to

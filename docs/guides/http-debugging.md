@@ -1,5 +1,7 @@
 # Debugging HTTP with Sniper
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 **English** · [한국어](../ko/guides/http-debugging.md) · [日本語](../ja/guides/http-debugging.md) · [简体中文](../zh-cn/guides/http-debugging.md) · [Español](../es/guides/http-debugging.md)
 
 Sniper is an intercepting proxy. This guide shows how to see what a client sent
@@ -379,7 +381,7 @@ says so. When there are too many matches, the button is missing.
 ## Bringing in a file
 
 **⋯ ▸ Import…** in HTTP takes the requests of a HAR file or of Burp's **Save
-items** (XML, up to 64 MiB). Each becomes a row with its own time and the note
+items** (XML), up to 64 MiB. Each becomes a row with its own time and the note
 `Imported`, and Findings, Map and search work on it as on a captured one. An entry
 without a response is a row without one, and one that cannot be read is counted in
 the message. Nothing is sent. From the CLI, with `--dry-run` to see what would
@@ -731,7 +733,7 @@ get the data at the plain address:
 3. When that got the data too, signed out at a new name that the owner never asked for.
 
 The column **Cache** says **Same**, and the row stands out, only when the second gets
-the data and the third does not: "Anybody can read it at /me;<name>.css". When the third
+the data and the third does not: "Anybody can read it at `/me;<name>.css`". When the third
 gets it too no cache is needed, so it is **Unclear**: "Open to anybody under this form".
 `X-Cache: HIT` proves nothing, as a sign-in page can be kept too. The first endpoint of
 each first part of the path takes up to 17 requests, and the others there get only the
@@ -931,7 +933,7 @@ started. Pass `--api` when more than one instance is running.
   of a browser.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and
   the Tools tab are not in it.
-- Findings come from a passive scan of traffic that already flowed; nothing
+- Findings of the passive scan come from traffic that already flowed; nothing
   crawls or probes a target on its own. Each issue is listed once per host,
   endpoint or value, and links to the first request that showed it.
 
@@ -941,3 +943,5 @@ Stop the throwaway instance and delete its `SNIPER_DATA_DIR`, which holds its
 capture, root CA and session files. Some commands write outside it:
 `sniper-cli skills install` writes to the Claude and Codex skill directories, and
 `SNIPER_INSTALL_CLI_PATH=1` edits your shell profile.
+
+<!-- {% endraw %} -->

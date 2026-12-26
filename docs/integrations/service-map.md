@@ -1,5 +1,7 @@
 # Service Map
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 Service Map is a read-only view of one Sniper session's retained traffic.
 The Map tool and `sniper-cli scope service-map` read the same inventory.
 Opening or refreshing the map sends nothing to a target: it does not probe,
@@ -572,3 +574,5 @@ field. With it, that field names the revision used. Any other value returns HTTP
 400. A client that asked for 2 and gets no field must treat the result as
 revision 1. The Map tool and the CLI ask for 2; `--technology-catalog-version 1`
 asks for 1.
+
+<!-- {% endraw %} -->

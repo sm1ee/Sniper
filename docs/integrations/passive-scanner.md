@@ -1,5 +1,7 @@
 # Passive scanner configuration
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 The `scanner` commands manage the passive checks on captured response body
 previews and on request and response headers. They send no traffic, and pass
 over what a browser sent by itself, such as a request for an update, unless the
@@ -189,3 +191,5 @@ that changes nothing returns `changed: false` without saving.
 `POST /api/scanner-config` needs complete `enabled`, `rules` and `custom_rules`
 fields plus `expected_config_token` from the session's latest GET. It returns
 `200` with the saved config.
+
+<!-- {% endraw %} -->

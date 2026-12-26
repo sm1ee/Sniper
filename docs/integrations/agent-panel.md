@@ -1,5 +1,7 @@
 # Agent panel
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 The panel runs a coding agent that is on your computer beside a session. You ask
 about the traffic or say what to do, and it reads HTTP, sends the requests you
 allow and uses the rest of Sniper for you.
@@ -382,3 +384,5 @@ The provider's rules apply too: a model can refuse security work. If your OpenAI
 account has Daybreak and it is on in Codex, the models that it covers show it
 beside their name, and Sniper asks for it when you use one. Claude Code does not
 tell Sniper whether your account is in the Cyber Verification Program.
+
+<!-- {% endraw %} -->
