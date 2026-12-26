@@ -155,9 +155,9 @@
       updating = true;
       try {
         const { host } = it;
-        const { carries } = await call("/api/sign-ins/for", app.draft(tab));
-        // It can have another name by now.
-        const name = carries || it.name;
+        const { carries, had } = await call("/api/sign-ins/for", app.draft(tab));
+        // It can have another name by now, and another account the old one.
+        const name = carries || had || it.name;
         // Another tab can have updated it already, and it carries none then.
         const now = carries ? await call("/api/sign-ins/update", { name, host })
           : (await call("/api/sign-ins")).find((other) => other.name === name);
