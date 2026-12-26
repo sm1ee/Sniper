@@ -4,6 +4,8 @@
 
 Claude Code 通过 [`sniper-cli`](../guides/cli.md) 而不是桌面 UI 驱动 Sniper。随附的技能会告知它有哪些命令、写操作必须在 `--yes` 之前先执行 `--dry-run`，以及捕获记录包含真实凭据。
 
+要在 Sniper 内直接向 Claude Code 提问，请使用 [Agent 面板](../../integrations/agent-panel.md)，它不需要安装技能。
+
 ## 安装技能
 
 ```bash
@@ -68,7 +70,7 @@ sniper-cli scope set-scope --pattern '*.example.com' --dry-run
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-Scope 只过滤视图与拦截，不会停止抓包。规则会自动归一化：`127.0.0.1:18913` 会保存为 `127.0.0.1`。
+Scope 只过滤视图与拦截，不会停止抓包。规则会自动归一化：`127.0.0.1:18913` 会保存为 `127.0.0.1`。要同时阻止发往其他主机的请求，请加上 `--block-out-of-scope true`。
 
 **“把下一条请求拦下来，我先看一眼再放行。”**
 
@@ -89,7 +91,7 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 
 `replay open` 返回包含 `request_text` 以及独立 `target_host`/`target_port` 字段的标签页。目标字段仅控制连接地址，与请求文本中的 `Host:` 头相互独立。`replay send` 返回完整的事务记录，并附带 `"notes": ["Sent from Replay."]`。
 
-`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 只读取数据，无需 `--yes`。`findings retest` 会发送请求，需要 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。详见 [CLI 契约](../guides/cli.md#reads-writes-and-the-manifest)。
+`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 只读取数据，无需 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。`findings retest` 和 `findings check-inputs` 会发送请求，需要 `--yes`。详见 [CLI 契约](../guides/cli.md#reads-writes-and-the-manifest)。
 
 ## 需要你批准的操作
 
@@ -101,11 +103,11 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 - **Nuclei 模板**：`templates library download` 会连接 GitHub，执行前应先询问。`templates passive set-enabled` 不发送流量。`templates scan start` 会向 Scope 内的目标发送所选模板的请求；应先运行 `templates scan preview`，经确认后用 `--yes` 启动，再用 `templates scan get` 跟进结果。见 [模板契约](../../integrations/nuclei-templates.md)。
 - **Socket 对端地址捕获**（`capture http upstream-peer set`）默认关闭。关闭后，已记录的对端信息仍保留在会话文件、导出结果与完整 JSON 记录中。对端可能是代理、CDN 或共享出口，并不能说明源站归属。操作前请先阅读 [捕获、隐私与恢复契约](../../integrations/observed-socket-peer.md)。
 
-## 代理能看到什么
+## Agent 能看到什么
 
-`capture http list` 不返回请求头或正文；`capture http get`、`replay open` 和 `replay send` 会原样返回两者。捕获流量里的 Cookie、`Authorization` 请求头和令牌都会进入模型上下文，以及你的 Claude Code 环境保留的任何对话记录或日志。`findings get` 返回的已存证据也可能含同样内容，发现项元数据与事件日志同样可能带敏感信息。`recon list` 包含 URL、原始 URL 写法与证据位置，即使没有捕获正文，也可能暴露路径或查询参数值。Sniper 不做任何脱敏；技能只要求代理尽量概括而不是直接粘贴。哪些记录允许代理打开，由你决定。
+`capture http list` 不返回请求头或正文；`capture http get`、`replay open` 和 `replay send` 会原样返回两者。捕获流量里的 Cookie、`Authorization` 请求头和令牌都会进入模型上下文，以及你的 Claude Code 环境保留的任何对话记录或日志。`findings get` 返回的已存证据也可能含同样内容，发现项元数据与事件日志同样可能带敏感信息。`recon list` 包含 URL、原始 URL 写法与证据位置，即使没有捕获正文，也可能暴露路径或查询参数值。Sniper 不做任何脱敏；技能只要求 Agent 概括内容，不要直接粘贴。哪些记录允许 Agent 打开，由你决定。
 
-除非显式传入 `--session-id`，代理看不到其他会话的流量，也看不到桌面窗口。它能看到当前会话的 Replay 工作区：`replay list` 会返回所有标签页的请求文本与发送历史。唯一被掩码返回的只有已配置的 OAST token（显示为 `********`）。
+除非显式传入 `--session-id`，Agent 看不到其他会话的流量，也看不到桌面窗口。它能看到当前会话的 Replay 工作区：`replay list` 会返回所有标签页的请求文本与发送历史。唯一被掩码返回的只有已配置的 OAST token（显示为 `********`）。
 
 ## 故障排查
 
@@ -115,10 +117,10 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 - `could not discover Sniper API address`：未传 `--api`，且数据目录当前没有运行实例。
 - `Sniper API probe returned 404 Not Found`：`--api` 指向的地址响应了 HTTP，但不是 Sniper。
 
-如果 `sniper-cli` 不在 `PATH` 中，命令会返回退出码 `127`；技能会要求代理如实说明，而不是改去操作 UI。如果 Claude Code 回答 Sniper 相关问题时完全没有调用 `sniper-cli`，说明技能未加载：重新执行安装，再用上面的 `claude -p` 命令验证。
+如果 `sniper-cli` 不在 `PATH` 中，命令会返回退出码 `127`；技能会要求 Agent 如实说明，而不是改去操作 UI。如果 Claude Code 回答 Sniper 相关问题时完全没有调用 `sniper-cli`，说明技能未加载：重新执行安装，再用上面的 `claude -p` 命令验证。
 
 当 `session create`、`rename`、`switch` 或 `delete` 遇到 HTTP 错误时，会返回 `HTTP_STATUS_ERROR` 且 `outcome: "unknown"`。状态码无法说明变更是否已经生效，再次写入前请先用 `session list` 确认。
 
 ## 限制
 
-本页所列路径为 macOS 路径。无界面 `sniper` 与 `sniper-desktop` 提供相同的 API。本地 API 按设计绑定在回环地址且不设认证（见 [架构设计](../architecture.md)）。非回环监听的无界面实例会启用一次性引导令牌，但请始终让代理连接回环地址实例。
+本页所列路径为 macOS 路径。无界面 `sniper` 与 `sniper-desktop` 提供相同的 API。本地 API 按设计绑定在回环地址且不设认证（见 [架构设计](../architecture.md)）。非回环监听的无界面实例会启用一次性引导令牌，但请始终让 Agent 连接回环地址上的实例。

@@ -2,7 +2,7 @@
 
 [English](../../guides/cli.md) · [한국어](../../ko/guides/cli.md) · [日本語](../../ja/guides/cli.md) · **简体中文** · [Español](../../es/guides/cli.md)
 
-`sniper-cli` 通过本地 HTTP API 驱动运行中的 Sniper 并输出 JSON。脚本以及 Claude Code、Codex 等编程代理都可以用它访问与桌面应用相同的捕获流量。
+`sniper-cli` 通过本地 HTTP API 驱动运行中的 Sniper 并输出 JSON。脚本以及 Claude Code、Codex 等编程 Agent 都可以用它访问与桌面应用相同的捕获流量。
 
 <a id="getting-it-on-path"></a>
 ## 加入 PATH
@@ -16,6 +16,8 @@ sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
 sniper-cli capture browser open --yes
+sniper-cli capture http import traffic.har --dry-run
+sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -24,6 +26,9 @@ sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
+sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
@@ -32,7 +37,15 @@ TCP 与 UDP 中继位于 `sniper-cli tcp` 子命令下，详见 [TCP 与 UDP 中
 
 ## 阻止 Scope 外的请求
 
-`scope set-scope --block-out-of-scope true` 对应 Scope 页面的 **Block out-of-scope requests** 开关。默认关闭，按会话保存；未设置 Scope 时不阻止任何请求。开启后，浏览器、Replay、Fuzzer、扫描、Recon 以及 TCP 与 UDP 中继都不会连接 Scope 外的主机，被排除的主机同样视为 Scope 外。被阻止的请求返回 403 并说明原因，每个主机的第一条记入 HTTP；被阻止的隧道记入 Logger。开启前已建立的连接不会断开。
+`scope set-scope --block-out-of-scope true` 对应 Scope 页面的 **Block out-of-scope requests** 开关。它默认关闭，按会话保存；未设置 Scope 时不阻止任何请求。
+
+开启后，该会话不会连接 Scope 外的任何主机，无论请求来自使用代理的浏览器、Replay、Fuzzer、扫描、Recon，还是 TCP 或 UDP 中继。**Out of scope** 下列出的主机同样会被阻止。Scope 按主机匹配，因此带路径的规则覆盖整个主机。
+
+- 被阻止的请求返回 403 和原因。每个主机的第一条列入 HTTP。
+- 被阻止的隧道没有可列出的请求，记入 Logger。
+- 判断依据是请求发往的服务器。在 Intercept、Replay 或 Replace 规则中修改 `Host` 不会改变目的地；只有改成 **Out of scope** 中的主机时，请求才会被拒绝。
+- 开启开关时已经建立的连接不会断开。
+- OAST 服务器、Recon 使用的公共存档和模板下载不是测试目标，不受这个开关影响。
 
 ## 为每个会话分配独立代理端口
 
@@ -52,7 +65,7 @@ sniper-cli session port close --id <session-uuid> --yes
 - `session port open` 打印 `proxy_addr`。无论当前活动会话是谁，发往该地址的所有流量都会记入该会话。
 - 会话在删除前一直保留其端口号，不会分配给其他会话。端口号从 18081 起分配，且仅监听在 `127.0.0.1`。
 - Sniper 重启后所有会话端口默认关闭。重新开启会拿到原端口号。同一时间最多开启 16 个端口。
-- 活动会话直接使用主代理监听器，不会另开端口。已有开启端口的会话不能被切换为活动会话或删除，需先关闭端口。否则 `session switch` 和 `session delete` 会返回 409，而 CLI 仅报告该状态码，可用 `session port list` 排查。
+- 活动会话直接使用主代理监听器，不会另开端口。已有开启端口的会话不能被切换为活动会话或删除，需先关闭端口。否则 `session switch` 和 `session delete` 会返回 409，并说明这一原因。
 - `capture browser open --session-id` 会为该会话打开浏览器：自动走其专属端口（若未开则先开启），并使用不与其他会话共享的独立浏览器配置文件。Aside 不支持该方式，因为它的命令无法指定单个窗口。
 - `session port list` 会标明每个会话当前是否仍有 Sniper 启动的浏览器在向它发流量（`browser`），即接入该会话接收端口（活动会话为主代理端口，其余为会话独立端口）的浏览器。UI 的会话列表会在端口号前显示一个地球图标。手动配置代理的浏览器不在此列。
 - `session port list` 还会列出每个会话配置的 TCP 与 UDP 中继监听器（`tcp`）：本地端口、目标地址及运行状态。会话仅在处于接收状态时运行其监听器。`tcp listeners add --session-id <session-uuid>` 在会话端口关闭时会自动开启该端口，关闭端口则会停止该会话的监听器。
@@ -61,7 +74,7 @@ sniper-cli session port close --id <session-uuid> --yes
 - `session switch` 只切换主代理监听器，不做其他改动。它会等待原活动会话的任务结束（传入 `--force` 则中止），而切入会话中由 API 启动的任务继续运行。
 - UI 可以直接查看任意会话而不切换活动会话。菜单中的 **Record :8080 here** 对应 `session switch`，**Open a port** 对应 `session port open`。
 - 会话记录创建者。CLI 会标记调用它的 Agent（Claude Code、Codex 或 `SNIPER_ACTOR`），UI 会话列表在会话名前显示对应标识：Claude 和 Codex 显示图标，其余显示名称；非 Agent 创建的会话不显示标识。
-- 会话列表支持将各会话归入分组：可通过会话菜单（**Move to …**、**New group…**）、列表上方的 **New group**，或把会话拖到分组上操作。分组旁的 `+` 在该分组内新建会话。未分组的会话列在 **Default** 下，这只是列表对无分组的称呼，CLI 并不设置它。对 CLI 而言，分组仅由带有该名称的会话构成，最后一个会话移出后分组即消失；UI 列表则会保留手动创建或拖放排列过的空分组。
+- 会话列表支持将各会话归入分组：可通过会话菜单（**Move to …**、**New group…**）、列表上方的 **New group**，或把会话拖到分组上操作。分组旁的 `+` 在该分组内新建会话。未分组的会话列在 **Default** 下，这是列表对“无分组”的称呼；在 CLI 中，使用这个名称同样表示无分组。对 CLI 而言，分组仅由带有该名称的会话构成，最后一个会话移出后分组即消失；UI 列表则会保留在其中创建或拖动过的空分组。
 - 会话与分组的排列顺序、置顶状态、列表排序、行名称下方展示字段以及列表宽度均为 UI 私有配置，CLI 不读取这些信息。
 
 ```bash
@@ -90,9 +103,19 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+窗口和其他命令也会保存工作区及其 Replay 标签页。遇到这种情况时，`replay send` 和 `fuzzer run` 会重试；只有它们自己的标签页或草稿被改动时，才会以 `WORKSPACE_CONFLICT` 失败，此时没有发送任何内容。如果请求或攻击已经发出，但工作区无法保存，错误码为 `PARTIAL_APPLY`，响应位于 `error.details.record`（使用 `--async` 时为 `error.details.attack`）。不要因此再次发送。
+
 ## Findings 与事件日志
 
-除 `findings retest`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+除 `findings retest`、`check-inputs`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+
+`findings report` 以 Markdown 输出发现项，内容与 [Findings](http-debugging.md#findings-in-the-history) 中的 **Copy report** 相同。用于登录的值会替换为 `[hidden]`，发现的密钥和密码也一样。
+
+`findings retest` 再次发送发现项中的请求，并输出结果：`result` 为 `still_there`、`not_reproduced`、`gone`、`control_same` 或 `signed_out`，`says` 用文字说明同一结果。它适用于 Agent 写入且带有[对照请求](../../integrations/agent-panel.md#checking-a-finding)的发现项。如果请求可能修改数据（如 POST），需要传入 `--once`，并且只发送一次。
+
+`findings check-inputs --request <id or number>` 对应[请求菜单](http-debugging.md#checking-the-values-of-a-request)中的 **Check inputs…**。`says` 是总体结果；`values` 中每一项都有 `came`：`reacts`（附带写入的 `finding`）、`nothing` 或 `unclear`。如果请求可能修改数据（如 POST），需要传入 `--can-change`。
+
+`findings hide` 把发现项从列表和计数中去掉，重新扫描也不会让它再次出现。`findings list --hidden` 列出已隐藏的发现项，`findings unhide` 恢复其中一条。
 
 ## Agent 技能
 

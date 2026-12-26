@@ -61,10 +61,10 @@ manifest 中标为 `side_effect: "write"` 的操作，如果不传 `--dry-run` �
 
 ```console
 $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pattern '127.0.0.1:18937' --dry-run
-{"api":{"body":{"scope_patterns":null,"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
+{"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-核对时看 `input`，不要看 `api.body`。预览里的 body 只展示请求结构，因此其中的 `scope_patterns` 是 `null`，真正生效的规则在 `input` 里。
+`api.body` 就是这次调用要发送的内容。预演不会读取文件或 stdin，因此来自这两处的规则只标明来源，不显示内容。`--pattern` 和 `--exclude` 各自替换对应的整个列表；不含主机的规则会在发送之前被拒绝。
 
 除了 `--api`，CLI 也接受 `SNIPER_API_ADDR=http://127.0.0.1:18927`，或者 `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`（从该目录自动发现运行中的实例）。
 

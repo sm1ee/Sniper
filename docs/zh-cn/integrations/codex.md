@@ -25,9 +25,9 @@ export SNIPER_API_ADDR=http://127.0.0.1:23001
 
 CLI 不会回退到自动发现。若该地址上没有运行 Sniper，命令会返回 `API_UNAVAILABLE` 并以退出码 `6` 失败。
 
-退出码含义：`0` 成功，`1` CLI 错误，`2` 输入错误，`5` API 返回 4xx（如未知记录 ID），`6` API 不可达或返回 5xx。代理最常遇到的 `2` 是 `CONFIRMATION_REQUIRED`，表示执行写操作时既没传 `--dry-run` 也没传 `--yes`。
+退出码含义：`0` 成功，`1` CLI 错误，`2` 输入错误，`5` API 返回 4xx（如未知记录 ID），`6` API 不可达或返回 5xx。Agent 最常遇到的 `2` 是 `CONFIRMATION_REQUIRED`，表示执行写操作时既没传 `--dry-run` 也没传 `--yes`。
 
-当 `session list` 等子命令收到 HTTP 错误时，会返回 `HTTP_STATUS_ERROR`，并在 `error.details.status` 中附上状态码。读操作仅在 5xx 时标为 `retryable`。`session create`、`rename`、`switch` 和 `delete` 永远不是 `retryable`，并返回 `outcome: "unknown"`。状态码无法说明变更是否已生效，再次写入前请先运行 `session list` 核对。
+当 `session list` 等子命令收到 HTTP 错误时，会返回 `HTTP_STATUS_ERROR`，并在 `error.details.status` 中附上状态码。Sniper 拒绝读操作时，`error.message` 末尾会写明原因。读操作仅在 5xx 时标为 `retryable`。`session create`、`rename`、`switch` 和 `delete` 同样会给出原因，但永远不是 `retryable`，并返回 `outcome: "unknown"`。状态码无法说明变更是否已生效，再次写入前请先运行 `session list` 核对。
 
 ## 常用提问方式
 
@@ -55,9 +55,9 @@ sniper-cli capture http annotate --id <uuid> --color red --note "id looks enumer
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-**“在 Replay 里打开这条请求并重发。”** `replay open` 返回供 `replay send` 使用的标签页 `id`。目标覆盖只改变连接地址，不修改请求文本中的 `Host:` 头；当捕获请求的主机是 IP 地址时，目标覆盖会被拒绝。
+**“在 Replay 里打开这条请求并重发。”** `replay open` 返回供 `replay send` 使用的标签页 `id`。目标覆盖只改变连接地址，不修改请求文本中的 `Host:` 头。
 
-`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 只读取数据，无需 `--yes`。`findings retest` 会发送请求，需要 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。
+`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 只读取数据，无需 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。`findings retest` 和 `findings check-inputs` 会发送请求，需要 `--yes`。
 
 其他操作均可通过 `sniper-cli manifest` 列出，用 `sniper-cli schema input <operation>` 查看其 JSON Schema，用 `sniper-cli examples <operation>` 获取示例输入。`sniper-cli call <operation> --input '<json>'` 可执行任意操作并将结果放在 `data` 字段中；传统子命令则直接返回原始 JSON。详见 [CLI 契约](../guides/cli.md#reads-writes-and-the-manifest)。
 
@@ -75,7 +75,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 捕获记录都是真实流量：`capture http get` 原样返回请求头，包括 `Cookie`、`Authorization` 以及正文里的任何令牌。`findings get` 返回的已存证据也可能含同样内容，发现项元数据与事件日志同样可能带敏感信息。`recon list` 包含 URL、原始 URL 写法与证据位置，即使没有捕获正文，也可能暴露路径或查询参数值。所有内容均不做脱敏。Codex 读取的内容会发往模型服务商，也可能写入磁盘上的对话记录或会话文件。技能虽然要求 Codex 概括敏感响应而非直接粘贴，但它仍会先读取这些内容。
 
-请为代理操作单独建一个会话，不要混入真实用户流量的抓包记录。
+请为 Agent 单独建一个会话，不要混入真实用户流量的抓包记录。
 
 ## 故障排查
 
@@ -88,11 +88,11 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 <a id="where-codex-and-claude-code-differ"></a>
 ## Codex 与 Claude Code 的差异
 
-两份技能模板仅在安装示例上不同：前者用 `--codex`，后者用 `--claude`。Codex 默认装入 `~/.codex/skills`（或 `$CODEX_HOME/skills`），Claude Code 默认装入 `~/.claude/skills`（或 `$CLAUDE_HOME/skills`）；分别可用 `--codex-dir` 和 `--claude-dir` 覆盖。`--all` 会同时安装两者，但仍分别写入各自目录。CLI 本身、预演规则、响应信封与退出码对两个代理完全一致。
+两份技能模板仅在安装示例上不同：前者用 `--codex`，后者用 `--claude`。Codex 默认装入 `~/.codex/skills`（或 `$CODEX_HOME/skills`），Claude Code 默认装入 `~/.claude/skills`（或 `$CLAUDE_HOME/skills`）；分别可用 `--codex-dir` 和 `--claude-dir` 覆盖。`--all` 会同时安装两者，但仍分别写入各自目录。CLI 本身、预演规则、响应信封与退出码对两个 Agent 完全一致。
 
 ## 限制
 
 - 大多数命令需要运行中的 `sniper-desktop` 或无界面 `sniper`。`skills install`、`manifest`、`schema` 和 `examples` 例外。
-- Sniper 会锁定其数据目录，在同一 `SNIPER_DATA_DIR` 上启动第二个实例会失败。请为代理驱动的实例分配独立的数据目录。
+- Sniper 会锁定其数据目录，在同一 `SNIPER_DATA_DIR` 上启动第二个实例会失败。请为 Agent 驱动的实例分配独立的数据目录。
 - 本页所列路径为 macOS 路径。Windows 同样提供这三个可执行文件，见 [packaging/windows/README.md](../../../packaging/windows/README.md)。
-- 本地 API 对本机客户端不做认证，因此 UI 默认监听回环地址。绑定非回环 `SNIPER_UI_ADDR` 时会对其他主机启用认证（见 [架构设计](../architecture.md)）。请让代理连接回环地址实例。
+- 本地 API 对本机客户端不做认证，因此 UI 默认监听回环地址。绑定非回环 `SNIPER_UI_ADDR` 时会对其他主机启用认证（见 [架构设计](../architecture.md)）。请让 Agent 连接回环地址上的实例。
