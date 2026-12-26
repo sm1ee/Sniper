@@ -1283,6 +1283,7 @@
     return {
       apply,
       show,
+      point,
       start: () => read().catch(() => {}),
       toggle: () => open(!isOpen()),
       isWorking: () => busy,

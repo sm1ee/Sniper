@@ -997,6 +997,10 @@ test("the request on screen goes with a message until it is taken off", async ()
   f.app.document.fire("keyup");
   await settle();
   assert.equal(f.get("agentAboutLabel").textContent, "#12 GET /a");
+  // A session that has loaded has one with no click.
+  f.app.pointedAt = { key: "r3", label: "#3 GET /b", request: 3 };
+  f.controller.point();
+  assert.equal(f.get("agentAboutLabel").textContent, "#3 GET /b");
 });
 
 test("the button is a stop while it works, and what is typed stays with its session", async () => {

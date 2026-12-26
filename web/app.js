@@ -6693,6 +6693,8 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   restoreUnsavedEdits();
   connectEvents();
   renderToolPanels();
+  // The request on screen is known only now, and no click says so.
+  if (typeof agentController !== "undefined") agentController?.point();
   // Reported last. The session is on screen whether or not every panel could
   // be read, and without its stream nothing new would reach any of them.
   const failure = results.find((result) => result.status === "rejected");
