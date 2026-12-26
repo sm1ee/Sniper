@@ -53,7 +53,7 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 ## Fuzzer runs
 
 - `fuzzer run` returns when the attack has ended. With `--async`, read `fuzzer results` until `status` is no longer `running`. `--sort odd` puts first the results that answered unlike the others.
-- Payloads are percent-encoded in a URL and in a form body; `--raw-payloads` sends them as they are. Everywhere else they always go in as they are.
+- Payloads are percent-encoded in a URL and in a form body, and escaped in a string of a JSON body; `--raw-payloads` sends them as they are. Everywhere else they always go in as they are.
 
 ## TCP and UDP relay
 
