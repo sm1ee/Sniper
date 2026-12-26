@@ -1228,6 +1228,28 @@ async fn a_name_that_was_saved_again_meanwhile_keeps_what_it_was_given() {
 }
 
 #[tokio::test]
+async fn a_run_follows_its_sign_in_under_another_name() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
+    let (old, new) = (bearer(1_760_000_900), bearer(1_760_001_200));
+    let saved = row(shop, &[("Authorization", &old)], 200, &[]);
+    let mut later = row(shop, &[("Authorization", &new)], 200, &[]);
+    later.started_at = saved.started_at + chrono::Duration::seconds(1);
+    app.save(&home, "user A", saved).await.unwrap();
+    app.state.sign_ins.rename("user A", "user C").await.unwrap();
+    home.store.insert(later).await;
+    let name = "user A".to_string();
+    let request = draft("https", "shop.example.com", &[("Authorization", &old)]);
+    let sent = renewed(&app.state, Some(&name), place, &request).await;
+    assert_eq!(sent.headers, headers(&[("Authorization", &new)]));
+}
+
+#[tokio::test]
 async fn a_run_stays_with_the_account_that_it_began_as() {
     let app = App::new();
     let home = app.session("home").await;
