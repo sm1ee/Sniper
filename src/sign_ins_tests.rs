@@ -1721,6 +1721,31 @@ async fn a_held_request_tells_where_a_client_sends_a_value() {
 }
 
 #[tokio::test]
+async fn an_update_does_not_take_who_signed_in_after_the_account() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (me, place) = ("https://shop.example.com/me", "https://shop.example.com");
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let sent = |value: &str| row(me, &[("Authorization", value)], 200, &[]);
+    let ours = bearer("17", 1_760_000_900);
+    app.save(&home, "user A", sent(&ours)).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let has = || sign_ins.headers("user A", place).unwrap()[0].value.clone();
+
+    // The browser is signed out, and in as somebody that has no name here.
+    home.store.insert(sent(&bearer("18", 1_760_001_200))).await;
+    let update = || sign_ins.update("user A", None, &home.store);
+    assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
+    assert_eq!(has(), ours);
+    // The same account with other rights is still the one.
+    let claims = json!({ "sub": "17", "role": "admin", "iat": 1_760_001_300 });
+    let again = format!("Bearer {}", token(claims));
+    home.store.insert(sent(&again)).await;
+    update().await.unwrap();
+    assert_eq!(has(), again);
+}
+
+#[tokio::test]
 async fn a_header_against_forgery_brings_nobody_else_with_it() {
     let app = App::new();
     let home = app.session("home").await;

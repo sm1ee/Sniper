@@ -269,15 +269,7 @@ impl SignIns {
     /// Whether a token of a request is of somebody else than the one that a name
     /// has at a place. Only by who that is: the rest can be new after a sign-in.
     pub(crate) fn is_of_another(&self, name: &str, headers: &[HeaderRecord], place: &str) -> bool {
-        let own = identity(headers);
-        let is_other = |host: &Host| {
-            let saved = identity(&host.headers);
-            own.iter().any(|it| {
-                let mut same = saved.iter().filter(|new| new.0 == it.0);
-                subject(it)
-                    .is_some_and(|own| same.any(|new| subject(new).is_some_and(|new| new != own)))
-            })
-        };
+        let is_other = |host: &Host| host.is_not_of(headers);
         self.with_host(name, place, is_other).unwrap_or(false)
     }
 
@@ -346,7 +338,10 @@ impl SignIns {
         };
         let mut newer = Vec::new();
         for old in hosts {
-            let record = history.newest(|record| old.is_renewed_by(record)).await;
+            let is_it = |record: &TransactionRecord| {
+                old.is_renewed_by(record) && !old.is_not_of(&by_client(record).headers)
+            };
+            let record = history.newest(is_it).await;
             // The newest one counts. An older one would sign in as somebody
             // who has left meanwhile.
             let new = record.and_then(|it| Host::of(&it, by_client(&it)).ok());
@@ -619,6 +614,17 @@ impl Host {
             && place_of(record).is_ok_and(|place| place == self.host)
             && self.is_like(&by_client(record).headers)
             && identity(&by_client(record).headers) == identity(&record.request.headers)
+    }
+
+    /// Whether a token of other headers names somebody else than the one here of
+    /// the same name.
+    fn is_not_of(&self, headers: &[HeaderRecord]) -> bool {
+        let saved = identity(&self.headers);
+        identity(headers).iter().any(|it| {
+            let mut same = saved.iter().filter(|saved| saved.0 == it.0);
+            let differs = |own| same.any(|it| subject(it).is_some_and(|it| it != own));
+            subject(it).is_some_and(differs)
+        })
     }
 
     /// Whether a token in it names the account, so that a newer one is known for
