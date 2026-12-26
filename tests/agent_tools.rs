@@ -912,6 +912,19 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     let hidden = json!({ "contains": SESSION });
     let hidden = tools.call("history_search", hidden).await.unwrap();
     assert_eq!(hidden, "No request has it.\n");
+    // By what stands for it, which two requests have, no answer says that there
+    // is none, and none whether there is a number like it.
+    for shown in [
+        format!("{HIDDEN} 1]"),
+        format!("session={HIDDEN} 1]"),
+        format!("{HIDDEN} 99]"),
+    ] {
+        for field in ["contains", "query"] {
+            let asked = tools.call("history_search", json!({ field: shown })).await;
+            let refused = asked.unwrap_err();
+            assert!(refused.contains("cannot be searched for"), "{refused}");
+        }
+    }
     let first = json!({ "contains": "session", "limit": 1 });
     let first = tools.call("history_search", first).await.unwrap();
     assert!(

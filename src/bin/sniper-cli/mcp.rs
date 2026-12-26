@@ -930,6 +930,15 @@ impl Tools {
         if let Some(number) = search.request {
             return self.places(number, &search).await;
         }
+        // It would be looked for as this text. Whether a request has the value
+        // is not told: only that the agent asks with what it was shown.
+        let asked = search.contains.iter().chain(&search.query);
+        if asked.into_iter().any(|text| text.contains(HIDDEN)) {
+            bail!(
+                "a hidden value cannot be searched for: Sniper searches what you are shown. Read the \
+                 requests with request_read: from 16 characters on, the same number is the same value"
+            );
+        }
         let (mut text, matched) = self.search(&search).await?;
         if !matched && search.read_address() {
             (text, _) = self.search(&search).await?;
