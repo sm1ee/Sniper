@@ -75,24 +75,57 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   [el diseño de puertos de sesión](../superpowers/specs/2026-11-19-session-proxy-ports-design.md).
 - `src/model.rs`: esquema de transacción compartido por el proxy, la API y el
   resto de herramientas.
+- `src/unread.rs`: qué hosts debía leer una sesión por HTTPS y no pudo, y por
+  qué. El almacén lo mantiene al día a medida que llegan filas.
+- `src/graphql.rs`: las operaciones de una petición GraphQL, por nombre y tipo.
+  El almacén las lee una vez, al registrar la petición; HTTP, el mapa, Check
+  access y Not called usan lo que guardó.
 - `src/scanner.rs`: escáner pasivo de vulnerabilidades.
 - `src/intercept.rs`, `src/match_replace.rs`: cola de interceptación de
   peticiones y reglas Replace.
 - `src/fuzzer.rs`, `src/websocket.rs`: motor de fuzzing por payloads y captura
-  de WebSocket.
+  de WebSocket. `src/fuzzer/odd.rs` encuentra los resultados que respondieron
+  distinto a los demás.
+- `src/import.rs`, `src/import/`: archivos que una persona importa en una
+  sesión. Las peticiones de un archivo HAR o de Save items de Burp entran en el
+  almacén como capturadas, y los endpoints de una definición de API, en la lista
+  de los que nadie llamó.
+- `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` elige
+  una petición por endpoint, `access.rs` la envía como cada cuenta y
+  `verdict.rs` juzga las respuestas con `response_changes.rs`. `cache.rs`
+  pregunta como el dueño en una dirección aleatoria que una caché puede guardar,
+  y después sin sesión iniciada en esa misma y en otra que el dueño nunca pidió.
+- `src/access/change.rs`, `web/check-change.js`: Check change de Replay. Dos
+  lecturas como el dueño, una escritura como otra cuenta y otra lectura: lo que
+  recibe el dueño, y no lo que respondió la escritura, indica si tuvo efecto.
+- `src/access/around.rs`, `web/around.js`: Try ways around. Un GET rechazado
+  sale con su ruta escrita de otras formas, y también una ruta que no existe:
+  solo hay un paso si las dos reciben respuestas distintas.
+- `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Cada valor de una
+  petición sale con un signo y con dos. Solo lo que lee el signo como algo más
+  que texto responde al primero de otra forma que al segundo.
+- `src/at_once.rs`, `web/at-once.js`: Send at once de Replay. Cada petición sale
+  como la envía Replay, y un hook en el reqwest incluido en el repositorio
+  retiene su final hasta que están las demás.
+- `src/report.rs`: un hallazgo en Markdown, para el menú de Findings,
+  `sniper-cli` y el agente.
+- `src/response_changes.rs`, `web/replay-changes.js`: qué difiere entre dos
+  respuestas. El botón Changes de Replay, `sniper-cli` y el agente usan la misma
+  función; la ventana solo busca el lugar de cada cambio en el texto que
+  muestra.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: relé TCP y UDP. Los listeners de
   cada sesión reenvían cada uno a un destino, en loopback o —para dispositivos
   autorizados— en todas las interfaces; pueden descifrar TLS con la CA de
-  Sniper. El proxy le entrega túneles CONNECT que no llevan TLS ni HTTP y
-  túneles passthrough (`serve_connect_tunnel` en `src/proxy.rs`). Registra las
-  lecturas de cada dirección con vistas previas acotadas, retiene rangos de
-  lectura para Intercept, reenvía conversaciones y guarda un registro por
-  conexión en `tcp-history/` de la sesión.
-- `src/agent.rs`, `src/agent/run.rs`, `web/agent.js`: el agente junto a la
-  sesión. Sniper ejecuta el Claude Code o Codex instalado con sus propias
-  herramientas desactivadas; solo llega a Sniper por `sniper-cli mcp`, con un
-  token de esa ejecución. El servidor decide qué se envía según el ajuste de la
-  sesión, Scope y la respuesta de la persona, y lo comprueba de nuevo justo
+  Sniper. El proxy le entrega los túneles CONNECT que no llevan HTTP,
+  descifrados si van en TLS, y los túneles passthrough (`serve_connect_tunnel`
+  en `src/proxy.rs`). Registra las lecturas de cada dirección con vistas previas
+  acotadas, retiene rangos de lectura para Intercept, reenvía conversaciones y
+  guarda un registro por conexión en `tcp-history/` de la sesión.
+- `src/agent.rs`, `src/agent/` y `web/agent.js`: el agente junto a la sesión.
+  Sniper ejecuta el Claude Code, Codex, OMP u OpenCode instalado con sus propias
+  herramientas desactivadas; el agente llega a Sniper por `sniper-cli mcp`, con
+  un token de esa ejecución. El servidor decide qué se envía según el ajuste de
+  la sesión, Scope y la respuesta de la persona, y lo comprueba de nuevo justo
   antes de enviar. Véase [Agent panel](../integrations/agent-panel.md).
 - `src/service_map*.rs`, `web/service-map.js`: Service Map, una proyección
   acotada bajo demanda del historial retenido. No inicia descubrimiento en red
@@ -130,6 +163,28 @@ un diario abierto impide renombrar el directorio de sesión para eliminarlo. La
 rotación usa un manejador de escritura separado porque uno de solo anexado no
 puede truncar un archivo. Las reescrituras de instantáneas cierran su lector de
 origen antes de sustituir el archivo.
+
+### Recuperación del espacio de trabajo y las preferencias
+
+Al cargar una sesión, Sniper revisa las copias del espacio de trabajo de la
+revisión más alta a la más baja y usa la primera válida. Con la misma revisión
+gana `workspace.json`, después `state.json` y por último la copia de
+`snapshot.json`. `state.json` solo tiene una copia mientras `workspace.json`
+falta o es más antiguo. Un `state.json` anterior a `snapshot.json` sigue sin
+tenerse en cuenta, por compatibilidad con versiones antiguas. Un espacio de
+trabajo válido y más reciente sin pestañas las deja cerradas.
+
+Una carga que permite escribir conserva un `workspace.json` dañado como
+`.workspace.corrupt-<UUID>.json` antes de recurrir a otra copia. Las cargas de
+solo lectura dejan los archivos como están. Un error de E/S al leer un archivo
+JSON de la sesión, o una copia de seguridad fallida, detiene la carga para que
+un guardado posterior no sobrescriba la única copia.
+
+En `ui-settings.json`, la tarea de escritura completa el guardado aunque la
+ventana se desconecte: reemplaza el archivo, publica el cambio en memoria y
+sincroniza el directorio. Si falla la sincronización del directorio, se informa
+a quien hizo la llamada. Los cambios posteriores siguen usando la revisión ya
+visible en disco.
 
 ### Eliminación interrumpida de sesiones
 
@@ -186,6 +241,10 @@ MITM HTTPS en cualquier host.
 
 ## Concesiones conocidas
 
-- Los cuerpos de petición se recopilan por completo antes de reenviarlos.
+- Los cuerpos de petición se recopilan por completo antes de reenviarlos. El de
+  una llamada gRPC no, salvo que lo necesite Intercept o una regla Replace.
 - El MITM HTTPS habla HTTP/1.1 hacia el lado del cliente, salvo con uno que solo
   ofrece HTTP/2, como los clientes gRPC.
+- Las llamadas de un mismo cliente HTTP/2 comparten una conexión con el
+  servidor. Una llamada que supera el límite del servidor espera ahí, y no tiene
+  fila hasta que recibe respuesta o su cliente desiste.

@@ -298,10 +298,14 @@ perfil persistente, que mantiene el servidor nuevo.
 - Si un navegador falla al arrancar o termina de inmediato, aparece en
   `warnings` (un aviso en la UI) con el final de su salida. Un perfil
   persistente guarda la salida completa en `sniper-launch.log`.
-- Un navegador nuevo también contacta con su fabricante (actualizaciones,
-  variaciones, informes de fallos), sobre todo en el primer arranque de un
-  perfil nuevo. Filtra el historial por tu host objetivo para ocultar ese
-  tráfico.
+- Un navegador nuevo también contacta con su fabricante (actualizaciones, el
+  estado de su propio inicio de sesión), sobre todo en el primer arranque de un
+  perfil nuevo. Sniper lo inicia sin la mayor parte de ese tráfico, y la lista
+  de HTTP oculta el resto: desmarca **Hide browser requests** en **Filter** para
+  verlo. Las cabeceras de esas peticiones indican que no las hizo ninguna
+  página. Por HTTP en claro el navegador omite esas cabeceras, así que unas
+  pocas siguen apareciendo. Las que van a un host incluido en tu Scope se
+  muestran siempre, igual que las de una app Electron.
 
 ## Enviar tráfico por otro proxy
 
@@ -316,6 +320,32 @@ El ajuste es por sesión y la contraseña se guarda en los archivos de sesión e
 disco. `sniper-cli capture proxy` lee la configuración y
 `sniper-cli capture proxy --stdin --yes` la reemplaza desde JSON con `enabled`,
 `url`, `username`, `password` y un array opcional `bypass_hosts`.
+
+## Conectar un host a otro servidor
+
+Para probar un servidor de staging, o el origen que hay detrás de un CDN, con el
+nombre del sitio, añade el host en **Connect elsewhere**, en **Capture →
+Settings**. Indica un host como en Scope, por ejemplo `app.example.com` o
+`*.example.com`, y el servidor al que conectarse, como `192.0.2.10` o
+`staging.example.com:8443`. Si no das un puerto, se mantiene el de la petición.
+Cuenta la primera entrada que coincide con el host, y el servidor que indica no
+se vuelve a buscar en la lista.
+
+Solo cambia la conexión, y cambia para todo lo que envía la sesión. `Host`, el
+nombre en TLS y la comprobación del certificado siguen siendo los del host. La
+fila en HTTP conserva también el host y lleva una nota como
+`Connected to 192.0.2.10:8443`, igual que una pestaña WebSocket de Replay y un
+trabajo de Recon. Scope también se aplica al host original. Con **Proxy chain**
+activado, Sniper pide a ese proxy un túnel hasta el servidor nuevo, incluso para
+HTTP en claro, y compara **Connect directly to** con ese servidor. Los listeners
+TCP conservan su destino.
+
+```bash
+sniper-cli capture connect-elsewhere set --entry app.example.com=192.0.2.10 --yes
+sniper-cli capture connect-elsewhere get
+```
+
+`set` reemplaza la lista, `--entry` se puede repetir y `--clear` la vacía.
 
 ## Ver llegar las peticiones
 
@@ -344,10 +374,10 @@ El resultado es un array JSON. En resumen, las dos peticiones anteriores son:
 ```
 
 `capture http list` también admite `--host`, `--method`, `--status`,
-`--status-range`, `--mime`, `--since` y `--query`, además de `--page` para
-metadatos de paginación. `--query` solo busca en metadatos de petición: método,
-host, ruta, estado y tipo MIME. Para buscar un valor en cabeceras o cuerpos, usa
-`search`:
+`--status-range`, `--mime`, `--since`, `--hide-browser-requests` y `--query`,
+además de `--page` para metadatos de paginación. `--query` solo busca en
+metadatos de petición: método, host, ruta, estado y tipo MIME. Para buscar un
+valor en cabeceras o cuerpos, usa `search`:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -358,9 +388,41 @@ Las coincidencias se agrupan por transacción, cada una con `side`, `offset` y
 `context`. Un resultado vacío solo significa que el valor no existe cuando
 `complete` es `true`. En caso contrario, `stopped_by` indica si se agotó
 `--max-matches` o `--byte-budget`; la búsqueda empieza por las transacciones más
-recientes. `unsearchable` cuenta las transacciones cuyo cuerpo no se pudo leer, y
-`partly_searched` las que tienen un cuerpo cortado en el límite de captura o aún
-comprimido.
+recientes. `unsearchable` cuenta las transacciones cuyo cuerpo no se pudo leer,
+y `partly_searched` las que tienen un cuerpo cortado en el límite de captura o
+aún comprimido. En `side`, `url` es la URL completa, con esquema y host.
+
+En la interfaz, selecciona un valor de 4 a 200 caracteres en una petición o una
+respuesta y elige **Find "…"** en el menú contextual. Se listan todas las
+peticiones que contienen el valor, también en el cuerpo, entre las que dejan
+pasar tus filtros. **First in #4**, junto al recuento, lleva a la más antigua, y
+así sabes de dónde salió el valor. Un cuerpo cortado o que no se pudo leer no
+entra en la búsqueda, y el tooltip del botón lo indica. Si hay demasiadas
+coincidencias, el botón no aparece.
+
+## Importar un archivo
+
+**⋯ ▸ Import…** en HTTP importa las peticiones de un archivo HAR o de **Save
+items** de Burp (XML, hasta 64 MiB). Cada una pasa a ser una fila con su propia
+hora y la nota `Imported`, y Findings, Map y la búsqueda la tratan como una
+capturada. Una entrada sin respuesta queda como una fila sin respuesta, y las
+que no se pueden leer se cuentan en el mensaje. No se envía nada. Desde la CLI,
+usa `--dry-run` para ver antes qué entraría:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 capture http import traffic.har --yes
+```
+
+No se leen los mensajes de un WebSocket en un archivo HAR ni los nombres de
+zonas horarias que solo conoce Java: una hora con una de esas zonas se toma como
+hora de este equipo.
+
+**Import…** también acepta una definición de API: OpenAPI 3, Swagger 2.0 o una
+colección de Postman, en JSON o YAML. Sus endpoints aparecen en **Map ▸ APIs ▸
+Not called**
+([Service Map](../../integrations/service-map.md#api-lists-and-parameters), en
+inglés). Si el archivo no dice en qué host está la API, Sniper pide la dirección
+base (`--base` en la CLI).
 
 ## Leer una transacción
 
@@ -383,6 +445,25 @@ mantiene el tamaño en red; un cuerpo decodificado añade `decoded_body_size` y
 `content_decoded`. Las capturas anteriores a este cambio conservan sus vistas
 previas; vuelve a capturar el tráfico para ver el resto.
 
+## Comparar dos respuestas
+
+Para ver en qué difieren las respuestas de dos transacciones, indica primero la
+más antigua:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http compare <transaction-id> <other-transaction-id>
+```
+
+`changes` lista el estado, las cabeceras por nombre y el cuerpo: por campo si
+ambos son JSON (`orders[2].owner`), por palabra si son texto y por tamaño si son
+bytes. Las cabeceras que llegaron después del cuerpo, como `grpc-status`,
+figuran como `trailer`. `old` o `new` falta cuando un valor apareció o
+desapareció. `real` cuenta los cambios. Un valor que cambia por sí solo, como
+una hora, un UUID, un valor aleatorio largo o una cabecera `Date`, está en la
+lista con `"noise": true` y no se cuenta. `stopped` indica por qué puede haber
+más cambios: `cut_body`, `long_body` o `many_changes`.
+
 ## Renderizar una respuesta
 
 La pestaña **Render** en el historial HTTP, Replay y resultados de Fuzzer dibuja
@@ -394,12 +475,35 @@ Sniper y de la cadena de proxy. Esas peticiones van al destino y a cualquier
 otro host que mencione la página, y el historial HTTP no las registra. Los
 scripts nunca se ejecutan.
 
+<a id="findings-in-the-history"></a>
 ## Hallazgos en el historial
 
 Con **Findings** activado en HTTP (o **Mark in HTTP** en Findings), las
 peticiones con algún hallazgo muestran una insignia de severidad en Notes, un
 tinte de fila (Settings ▸ Display) que el filtro de color puede agrupar y la
 evidencia resaltada. Una nota o etiqueta de color que pongas tú tiene prioridad.
+
+En la lista de Findings, un mismo problema en un host ocupa una sola fila, sin
+importar en cuántas rutas se encontró: `×42` indica cuántas. Pulsa el número, o
+`→` con la fila seleccionada, para desplegarlas debajo, y `←` para plegarlas. La
+fila muestra el hallazgo más grave y, entre los igual de graves, el más
+reciente. Lo que añade el agente o añades tú nunca se agrupa.
+
+**Hide**, o `Delete`, saca de la lista, del recuento y de las marcas en HTTP un
+hallazgo que aquí no significa nada; en una fila plegada, todos los que
+contiene. **Rescan** no lo recupera. **⋯ ▸ Hidden** lista los ocultos, con
+**Show again**. **Clear findings** los olvida.
+
+**Copy report**, en el menú de una fila, redacta el hallazgo en Markdown para un
+programa de bug bounty: qué falla, la petición que hay que enviar, la parte de
+la respuesta que lo demuestra y el resultado del último **Retest**. En una fila
+plegada los incluye todos, hasta 100. Las credenciales de inicio de sesión se
+sustituyen por `[hidden]`, igual que un token o una contraseña que el sitio dejó
+a la vista: `ghp_[hidden]` indica de qué tipo era. Lee el resto antes de
+enviárselo a alguien.
+
+**Add finding…**, en el menú de una petición en HTTP o en Replay, sirve para
+anotar un hallazgo tuyo.
 
 ## Confiar en la CA y qué implica
 
@@ -428,6 +532,15 @@ Un cliente que no confíe en la raíz falla; curl muestra
 `--cacert /tmp/sniper-doc-root-ca.pem` confía en la raíz solo para ese comando
 curl. Las peticiones HTTPS descifradas aparecen en el historial como cualquier
 otra, junto a una fila `CONNECT` por el túnel.
+
+## Solo lo que envía un clic
+
+Pulsa **⌘E** (**Ctrl+E** en Windows y Linux) en el historial HTTP, o marca **New
+from now** en **Filter**, y después haz clic en la página. La lista muestra solo
+las peticiones que empezaron después de ese momento, junto a **Since 21:40**.
+Pulsa de nuevo para volver a empezar, y Esc o su × para terminar. Cada sesión
+conserva su propio momento hasta que se cierra la ventana. Desde la CLI,
+`capture http list --since` acepta una hora o `30s`.
 
 ## Filtrar por Scope
 
@@ -465,8 +578,10 @@ tiene esa opción; filtra con `--host`.
 ## Reenviar una petición con cambios
 
 En la UI, haz clic derecho en una fila del historial, elige **Send to Replay**
-(⌘R), edita la petición en bruto en la pestaña Replay y pulsa **Send**. La CLI
-sigue los mismos tres pasos:
+(⌘R), edita la petición en bruto en la pestaña Replay y pulsa **Send**. A partir
+del segundo envío, **Changes**, sobre la respuesta, marca lo que difiere de la
+respuesta anterior; su menú permite comparar con la primera. La CLI sigue los
+mismos tres pasos:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -491,14 +606,23 @@ tal cual. **Import cURL**, en una pestaña Replay vacía y en el menú de pesta�
 lee formularios `-F`. No lee archivos locales, así que cualquier parte dada como
 `@file` o `<file` queda vacía.
 
+El texto en un juego de caracteres que nombra `Content-Type`, como
+`text/plain; charset=euc-kr`, se muestra como texto en Replay, Intercept, el
+Fuzzer y Sequence, y se envía en ese juego. Un carácter que no existe en él se
+envía en UTF-8, y un mensaje indica cuál es. Un payload del Fuzzer entra en un
+cuerpo así como UTF-8.
+
 `--host`, `--port` y `--scheme` en `replay open` y `replay update` cambian el
-destino al que va la petición sin tocar su cabecera `Host:`. Una petición cuyo
-`Host:` es una dirección IP llega a otro destino solo por HTTP/1.1.
+destino al que va la petición sin tocar su cabecera `Host:`. Con `--host`, igual
+que con un servidor en los campos de una pestaña Replay, la petición puede no
+llevar `Host:`, llevarlo vacío o llevar uno que no nombra ningún servidor. Lo
+mismo vale para `fuzzer set-template` y el Fuzzer.
 
 Una petición leída con `--request-file` o `--stdin` no tiene esquema propio.
 `--scheme`, o el esquema de una URL pasada a `--host`, lo fija y no cuenta como
-sobrescritura. Una petición así puede ir a `127.0.0.1` por HTTP en claro si
-`--host` y `--port` coinciden con su cabecera `Host:`.
+sobrescritura. Sin ninguno de los dos va por HTTPS, sea cual sea el puerto. Una
+petición así puede ir a `127.0.0.1` por HTTP en claro si `--host` y `--port`
+coinciden con su cabecera `Host:`.
 
 `--label` en `replay open` y `replay update` nombra la pestaña, para que un
 agente que envía varias peticiones marque qué prueba cada una:
@@ -514,6 +638,318 @@ nombre nuevo crea uno: `replay open --request-file login.txt --group "login" --y
 una pestaña para moverla a un grupo, o arrástrala dentro, y haz clic en el nombre
 del grupo para plegarlo. Cmd+clic (Ctrl+clic en Windows y Linux) o Mayús+clic
 selecciona varias pestañas para moverlas juntas.
+
+### Enviar otro Host
+
+Para ver qué hace un servidor con un `Host` que no es el suyo, cambia la
+cabecera: en Replay, el Fuzzer o Sequence, en una petición retenida en Intercept
+o con una regla Replace. La petición sigue yendo a su servidor, con el nombre de
+ese servidor en TLS; solo cambia `Host`. En HTTP/2 se llama `:authority`. HTTP
+lista la petición bajo el servidor, y su detalle muestra el `Host` que salió.
+Una regla que añade un segundo `Host` envía los dos; por HTTP/2 solo sale el
+primero, y la fila lo indica.
+
+Por HTTPS, un destino que es una dirección IP se trata de otra forma: TLS pide
+entonces el nombre que hay en `Host`. Así se pide un sitio al servidor que está
+detrás de un CDN. Una pestaña WebSocket hace lo mismo.
+
+Una pestaña WebSocket envía sus **Handshake headers** tal como las escribiste,
+cada una con un espacio después de los dos puntos. Sniper no lee frames
+comprimidos, así que omite `Sec-WebSocket-Extensions`, y añade las cabeceras que
+hacen el upgrade, como `Sec-WebSocket-Key`, si faltan. La pestaña indica debajo
+de las cabeceras qué cambió.
+
+### Peticiones en el mismo momento
+
+Un cupón de un solo uso puede canjearse dos veces si dos peticiones coinciden
+entre la comprobación y la escritura. **Send at once…**, en el menú junto a
+**Send**, envía la petición de la pestaña entre 2 y 50 veces, 20 si no indicas
+otra cosa. La misma opción en el menú de un grupo de pestañas envía cada una de
+ellas una vez. Desde la CLI:
+
+```bash
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
+sniper-cli replay at-once --group "checkout" --dry-run
+```
+
+Sniper retiene el final de cada petición hasta que todas las demás están listas
+y entonces suelta los finales: por HTTP/2, los últimos frames en una sola
+escritura sobre una conexión; por HTTP/1.1, el último byte de cada conexión. Un
+servidor que admite menos peticiones HTTP/2 a la vez no recibe más que esas, y
+el resultado lo indica. Las respuestas se cuentan por tipo, como
+`18 × 200, 2 × 409`; pulsa un tipo para abrir una de sus filas en HTTP. Un final
+que espera 10 segundos sale sin los demás.
+
+### Enviar como otro usuario
+
+Inicia sesión como el usuario B en un navegador con su propia sesión de Sniper,
+haz clic derecho en una de esas peticiones en el historial HTTP y elige **Save
+sign-in…**. La cookie y las cabeceras de inicio de sesión de esa petición
+reciben un nombre, para el host al que fue. Para añadir otro host, guarda de
+nuevo ese nombre desde una petición a ese host. Un nombre pertenece a la sesión
+desde la que se guardó, y todas las sesiones pueden usarlo.
+
+En Replay, haz clic derecho en la petición, en Pretty o Raw: **Sign in as**
+lista los nombres guardados para su host, y **Signed out** quita la cookie y las
+cabeceras de inicio de sesión. Cuando aparezca `user B looks signed out` sobre
+una respuesta, inicia sesión otra vez en el navegador de esa sesión y pulsa
+**Update**. Sniper solo pone un inicio de sesión en peticiones a un host para el
+que se guardó. Los valores están en la carpeta de la sesión y se borran con
+ella.
+
+```bash
+sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
+sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
+```
+
+`capture http replay`, `replay open`, `replay update` y `fuzzer set-template`
+aceptan `--sign-in <name>` o `--signed-out`. `sign-in list` muestra los nombres,
+los hosts y los nombres de las cabeceras, nunca los valores.
+
+### Distinguir las peticiones GraphQL
+
+Un servicio GraphQL responde a todo en una sola ruta, así que el historial HTTP
+añade el nombre de la operación: `/graphql · query GetOrder`, o
+`/graphql · query GetOrder +3` para un lote con otras tres. El campo de búsqueda
+encuentra ese nombre, y **Map ▸ APIs** tiene una fila por operación. Una
+operación sin nombre se identifica por sus campos, como `query {order, me}`. Las
+peticiones que capturó una versión anterior no llevan nombre.
+
+### Comprobar quién más recibe lo mismo
+
+Recorre un servicio como un usuario, haz clic derecho en una petición del
+historial HTTP y elige **Check access…**, solo para ella o para todas las que se
+muestran. Marca los inicios de sesión guardados para sus hosts, **Signed out** o
+ambos. La línea de abajo cuenta lo que se enviaría; no sale nada hasta que
+pulsas **Check**.
+
+Cada endpoint se envía una vez por cada opción marcada y dos veces tal como se
+capturó. Lo que difiere entre esas dos cambia por sí solo y no se cuenta. **Scan
+▸ Access** muestra una columna por cuenta:
+
+| Veredicto | La respuesta |
+| --- | --- |
+| **Same** | La del dueño, con el mismo estado y sin ninguna diferencia que cuente |
+| **Different** | Un 2xx con otros datos, como los que da `/me` |
+| **Refused** | 401, 403, una página de inicio de sesión, un 404 o 405 donde el dueño recibe un 2xx, o un error de GraphQL sin datos |
+| **Unclear** | Todo lo demás: ninguna respuesta, o una cortada, demasiado grande o vacía |
+
+Una fila destaca cuando una cuenta recibe **Same** y sin sesión iniciada no se
+obtienen los datos: **Refused**, **Different**, o cualquier redirección o 4xx
+que no sea 429. Es una pista: puede que los datos sean para todos los usuarios.
+Si sin sesión iniciada también sale **Same**, o **Unclear** porque es casi lo
+mismo, la página es pública: los enlaces de su encabezado cambian cuando alguien
+inicia sesión. Pulsa una celda para ver las dos respuestas con los cambios
+marcados.
+
+Solo salen GET, HEAD y consultas GraphQL, una petición por endpoint: la más
+reciente que recibió un 2xx. Cada operación GraphQL es un endpoint, sean cuales
+sean sus variables. Si también pidieron ese endpoint cuentas guardadas, sale la
+petición más reciente de cada una. Un valor como el de `route=` o `action=`
+elige una página, así que cada uno es un endpoint.
+
+Quedan fuera los archivos estáticos, los WebSockets, las rutas que cierran la
+sesión, las mutaciones y suscripciones de GraphQL, un POST de GraphQL sin su
+texto (una consulta persistida que solo envía un hash), las URLs con una clave o
+un código de un solo uso, los hosts fuera del Scope y las peticiones sin inicio
+de sesión. Con **Signed out** desmarcado, también los hosts para los que no se
+guardó ninguna de las cuentas. Tampoco salen los intentos del Fuzzer, de un
+escaneo de plantillas o de una comprobación de Sniper que no recibieron un 2xx,
+ni los nombres aleatorios de **Through a cache**, salvo que compruebes una de
+esas peticiones por separado.
+
+Al dueño no se le pregunta dos veces: Sniper reconoce una cuenta guardada por
+sus valores, o por un token (JWT) que nombra la misma cuenta, como el anterior a
+una renovación. Una fila sin nombre junto a **Owner** puede ser de una cuenta
+que también marcaste, así que mira de quién son los datos. Cuando el dueño
+parece tener la sesión cerrada, no recibe un 2xx o recibe un error de GraphQL,
+la fila lo indica y no se pregunta a nadie más. Cada sesión conserva sus últimas
+20 comprobaciones, o menos si suman más de 5000 endpoints. Las peticiones están
+en el historial HTTP.
+
+```bash
+sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
+sniper-cli access check --host app.example.com --as "user B" --signed-out --yes
+sniper-cli access show --id <check-id>
+```
+
+Aquí `--dry-run` pide a Sniper los recuentos, los hosts y las cuentas que les
+corresponden.
+
+**Through a cache** comprueba si una caché guarda la página del dueño donde
+cualquiera puede leerla. Si la aplicación lee `/me;x.css` como `/me` y el CDN
+guarda lo que termina como una hoja de estilos, quien sigue un enlace así deja
+allí su página. La casilla solo aparece cuando una respuesta capturada del host
+tiene `Age`, `X-Cache`, `X-Cache-Status` o `CF-Cache-Status`. Pregunta sin
+sesión iniciada, solo con GET, y solo por los endpoints que no dieron los datos
+sin sesión en la dirección normal:
+
+1. Como el dueño, en una forma de la dirección con un nombre aleatorio:
+   `/me/<name>.css`, lo mismo con `;`, `%3b`, `%0a`, `%00`, `%23` o `%3f`
+   delante del nombre, y `/share/%2f..%2fme?<name>` cuando los aciertos
+   capturados muestran que la caché guarda `/share/`.
+2. Sin sesión iniciada, en la misma dirección, si volvieron los datos del dueño.
+3. Si esa también obtuvo los datos, sin sesión iniciada con un nombre nuevo que
+   el dueño nunca pidió.
+
+La columna **Cache** dice **Same**, y la fila destaca, solo cuando la segunda
+obtiene los datos y la tercera no: `Anybody can read it at /me;<name>.css`. Si
+la tercera también los obtiene, no hace falta ninguna caché, así que es
+**Unclear**: `Open to anybody under this form`. `X-Cache: HIT` no demuestra
+nada, porque una página de inicio de sesión también se puede guardar. El primer
+endpoint de cada primer tramo de la ruta usa hasta 17 peticiones, y los demás de
+ese tramo prueban solo las formas que el primero no descarta. Una forma cuya
+respuesta dice demasiado poco para juzgarla se prueba de nuevo. Si todas quedan
+descartadas, lo indica el tooltip del guion. La línea del diálogo cuenta el
+máximo posible.
+
+Un acierto deja una copia de la página en la caché con su nombre aleatorio, así
+que usa una cuenta de prueba.
+
+```bash
+sniper-cli access check --host app.example.com --through-cache --dry-run
+sniper-cli access check --host app.example.com --through-cache --yes
+```
+
+### Comprobar si un cambio tuvo efecto
+
+Un 200 no demuestra que el usuario B cambiara un pedido del usuario A: hay
+servidores que ignoran la escritura y responden 200, y otros que la hacen y
+responden 404. **Check change…**, en el menú junto a **Send**, lo comprueba con
+la cuenta del dueño. Está disponible para POST, PUT, PATCH y DELETE.
+
+Escribe en la pestaña Replay los valores que quieres enviar. **Send as** es un
+inicio de sesión guardado para el host, **Signed out**, o **As written** para un
+campo que añadiste tú, como `is_admin`. **Look at** es un GET que muestra el
+objeto: primero los más recientes en HTTP de la misma ruta y luego los de la
+ruta superior. Los de la cuenta de **Send as** no se listan: lo que esa cuenta
+ya podía ver no dice nada de lo que pertenece a otra. Si no hay ninguno, abre la
+página que lo muestra.
+
+**Send** hace dos lecturas como el dueño, envía la escritura una vez y vuelve a
+leer. Si esa lectura no muestra ningún cambio, otra dos segundos después tiene
+que coincidir antes de que el resultado sea **Unchanged**. La escritura nunca
+sale por segunda vez, tampoco cuando no llega respuesta. Si la primera lectura
+no es un 2xx completo, o parece hecha con la sesión cerrada, la escritura no
+sale.
+
+| Veredicto | Qué significa |
+| --- | --- |
+| **Changed** | El dueño recibe ahora otra cosa, como `status: "open" → "cancelled"`, o un 404 o 410. Lo que respondió la escritura no cuenta |
+| **Unchanged** | La escritura recibió un 2xx, y el dueño recibe lo mismo |
+| **Refused** | La escritura recibió 401, 403, 404, 405, una página de inicio de sesión o un error de GraphQL, y el dueño recibe lo mismo |
+| **Unclear** | No se puede afirmar nada, y se indica el motivo: solo difieren horas, una lista tiene otro orden, falló la última lectura, la escritura recibió un 202 y el servidor puede hacerla más tarde, o todos los valores enviados ya estaban ahí, también cuando la escritura se rechazó |
+
+Lo que difiere entre las dos primeras lecturas, como un contador de visitas, no
+se cuenta. **Changed** indica el valor anterior, pero Sniper no lo restaura.
+**Add finding…** empieza un hallazgo con ese resultado. Las credenciales de
+inicio de sesión no se muestran. Las peticiones están en el historial HTTP.
+
+```bash
+sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
+sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
+```
+
+`--dry-run` lista los GET que sirven de lectura. Sin `--look` se usa el primero.
+
+### Probar formas de evitar un 403
+
+Un 403 viene a menudo de un proxy situado delante de la aplicación. Los dos
+pueden leer una misma dirección de forma distinta, y entonces la aplicación
+responde a lo que el proxy debía rechazar. Haz clic derecho en un GET o HEAD que
+recibió 401 o 403, en el historial HTTP o en **Scan ▸ Access**, y elige **Try
+ways around…**. El diálogo indica cuántas peticiones salen como máximo: 52 o
+menos.
+
+**Try** envía la petición rechazada, hasta 24 formas de escribirla y otra vez la
+petición rechazada, una tras otra y con el mismo inicio de sesión:
+
+- La ruta: `/`, `/.`, `;`, `;.json`, `.json`, `%20` o `%09` al final; `//`,
+  `/./`, `/x/..;/` o `/x/%2e%2e/` en lugar de una barra; una letra como `%61` o
+  `%2561`; mayúsculas; y `v1` donde tiene una versión posterior.
+- `X-Original-URL` y `X-Rewrite-URL` con la ruta, y una petición a `/`.
+- Las cabeceras que indican la dirección del cliente, como `X-Forwarded-For`,
+  con `127.0.0.1`.
+
+El método, el host y la cabecera `Host` no cambian. Una forma que recibe un 2xx
+se prueba también con una ruta que no existe, y solo cuenta si esa recibe otra
+cosa. En el caso de las dos cabeceras que llevan la ruta, la ruta inexistente se
+pide una vez más: una página que cambia cada vez no dice nada. Por eso no se
+listan las páginas de inicio ni las aplicaciones que responden 200 a todo.
+
+| Resultado | Qué significa |
+| --- | --- |
+| **Same as #118** | La respuesta es la que recibió otro inicio de sesión en #118 |
+| En la lista sin esa marca | La petición pasó: un 2xx que ninguna otra ruta recibe. Mira qué muestra |
+| `3 answer so for any path` | Una ruta que no existe recibe lo mismo |
+| `2 unclear` | Un 5xx, ninguna respuesta, una vacía, una página distinta cada vez o un texto de rechazo con estado 200. `sniper-cli` las nombra |
+
+Cuando alguna forma pasa, la petición rechazada sale hasta ocho veces al final:
+si hay varios servidores, puede que uno no rechace nada. Si alguna de ellas no
+se rechaza, no hay resultado: el rechazo desapareció por sí solo. Un 429 termina
+la comprobación, igual que tres formas seguidas sin respuesta. Las peticiones
+están en el historial HTTP.
+
+```bash
+sniper-cli access around --request 12 --dry-run
+sniper-cli access around --request 12 --yes
+```
+
+<a id="checking-the-values-of-a-request"></a>
+### Comprobar los valores de una petición
+
+Haz clic derecho en una petición del historial HTTP y elige **Check inputs…**
+para ver cuáles de sus valores trata el servidor como algo más que texto. El
+diálogo nombra los valores e indica cuántas peticiones salen: tres, y como
+máximo 16 por cada valor. El host tiene que estar en Scope.
+
+Los valores son los de la query, los de un formulario y los de JSON, y los ID de
+la ruta, 10 como máximo. Quedan fuera las cookies, las cabeceras, las
+contraseñas y los tokens anti-CSRF. Por cada valor, **Check** envía, una tras
+otra:
+
+| Qué sale | Qué detecta |
+| --- | --- |
+| `'` y `''`, `"` y `""`, `\` y `\\` | El primero recibe otra respuesta y el segundo no: el valor está entre comillas en una consulta o un script |
+| `/0` y `/1` detrás de un número | El servidor calcula el valor, como hace una consulta sin comillas |
+| `/*x*/` y `/x*/` detrás de cualquier otro valor | El servidor se salta un comentario, como en `ORDER BY` |
+| `x/../1002` en lugar de un ID | El valor se pone en la dirección de otra petición |
+| Una suma en `{{ }}`, `${ }`, `#{ }` y `<%= %>` | Un motor de plantillas la calcula |
+| `<`, `"` y `'` | Vuelven en la página sin escapar |
+
+Un valor que reacciona se prueba otra vez con otros signos, y tiene que
+reaccionar igual cada vez. Para lo que vuelve sin escapar basta una respuesta.
+Al final, la petición sale una vez más tal como es, hasta ocho veces si hubo una
+reacción. Entonces el valor está en **Findings**, y su línea en el diálogo lo
+abre. Si las dos respuestas tienen estados distintos, **Retest** también
+funciona, y una comprobación posterior que vuelve a encontrar el fallo pone
+**Still there** en lugar de lo que dijo Retest. **Stop** termina la comprobación
+sin anotar nada.
+
+`2 values unclear` significa que no se anota nada, por ejemplo porque la página
+cambia por sí sola. Un 403 o 406 ante un signo cuenta como un filtro, no como la
+aplicación. Un 429 o 503 termina la comprobación, igual que tres peticiones
+seguidas sin respuesta.
+
+En un POST, PUT, PATCH o DELETE, cada petición puede cambiar datos, hasta 163
+veces. El diálogo lo advierte antes de que pulses **Check**.
+
+```bash
+sniper-cli findings check-inputs --request 12 --dry-run
+sniper-cli findings check-inputs --request 12 --yes
+sniper-cli findings check-inputs --request 14 --can-change --yes
+```
+
+### Encontrar la petición que causó un callback
+
+Con OAST activado (**Capture ▸ Settings ▸ OAST**), haz clic derecho en la
+petición en Replay o en el Fuzzer y elige **Insert OAST payload**: se inserta
+uno nuevo en el cursor, o en lugar de la selección. Cuando llegue un callback,
+selecciónalo en **Capture ▸ OAST**. Encima de sus datos está la petición que
+llevaba el payload, `Sent in #123 POST /api/import`; púlsala para abrirla. Un
+payload que se envió más de una vez tiene una línea por cada envío. BOAST da un
+solo ID a cada sesión, así que con él se listan todas las peticiones que llevan
+alguno de sus payloads.
 
 ## Dónde viven las sesiones en disco
 
@@ -561,11 +997,14 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
 
 - Sniper solo captura clientes que usen el proxy.
 - Las aplicaciones con fijación de certificados (certificate pinning) rechazan
-  la raíz de Sniper. Añade sus hosts a **TLS passthrough** en
-  **Capture ▸ Settings** para tunelizar su tráfico sin leerlo. **hosts not
-  read**, junto al número de peticiones del historial HTTP, lista los hosts cuya
-  aplicación rechazó el certificado o cortó la conexión, con un botón para
-  dejar pasar cada uno. `sniper-cli capture http unread` da la misma lista.
+  la raíz de Sniper. Añade sus hosts a **TLS passthrough** en **Capture ▸
+  Settings** para tunelizar su tráfico sin leerlo. También vale para un cliente
+  que se conecta a una dirección IP, por el nombre que pide en TLS. Una
+  dirección en la lista deja pasar todos los nombres que hay en ella, incluso
+  uno de **Out of scope**, porque Sniper no lee ese túnel. **hosts not read**,
+  junto al número de peticiones del historial HTTP, lista los hosts cuya
+  aplicación rechazó el certificado o cortó la conexión, con un botón para dejar
+  pasar cada uno. `sniper-cli capture http unread` da la misma lista.
 - La ruta MITM habla HTTP/1.1 con el cliente, salvo con uno que solo ofrece
   HTTP/2, como los clientes gRPC. Así que no es la herramienta adecuada para
   problemas específicos de HTTP/2 de un navegador.

@@ -47,11 +47,12 @@ devolvió 5xx. El código `2` más frecuente para un agente es
 `CONFIRMATION_REQUIRED`, una escritura ejecutada sin `--dry-run` ni `--yes`.
 
 Cuando un subcomando como `session list` recibe un error HTTP, informa
-`HTTP_STATUS_ERROR` con el estado en `error.details.status`. Una lectura solo
-es `retryable` con un 5xx. `session create`, `rename`, `switch` y `delete`
-nunca son `retryable` e informan `outcome: "unknown"`. El código de estado no
-indica si el cambio se aplicó, así que revisa `session list` antes de volver a
-escribir.
+`HTTP_STATUS_ERROR` con el estado en `error.details.status`. Cuando Sniper
+rechaza una lectura, `error.message` termina con el motivo. Una lectura solo es
+`retryable` con un 5xx. `session create`, `rename`, `switch` y `delete` también
+dan el motivo, pero nunca son `retryable` e informan `outcome: "unknown"`. El
+código de estado no indica si el cambio se aplicó, así que revisa `session list`
+antes de volver a escribir.
 
 ## Qué puedes pedirle
 
@@ -81,15 +82,15 @@ a hacer. Con `--yes` devuelve el resumen actualizado del registro.
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-**«Abre esa petición en Replay y vuelve a enviarla.»** `replay open` devuelve
-un `id` de pestaña para `replay send`. Sobrescribir el destino solo cambia a
-dónde se conecta, no la cabecera `Host:` del texto de la petición, y se rechaza
-cuando el host capturado es una dirección IP.
+**«Abre esa petición en Replay y vuelve a enviarla.»** `replay open` devuelve un
+`id` de pestaña para `replay send`. Sobrescribir el destino solo cambia a dónde
+se conecta, no la cabecera `Host:` del texto de la petición.
 
 `findings list`, `findings get --id <uuid>`, `findings count` y `event-log list`
-solo leen y no requieren `--yes`. `findings retest` envía peticiones y requiere
-`--yes`. Las listas devuelven las 100 entradas más recientes por defecto, y
-`--session-id` lee otra sesión sin cambiar a ella.
+solo leen y no requieren `--yes`. Las listas devuelven las 100 entradas más
+recientes por defecto, y `--session-id` lee otra sesión sin cambiar a ella.
+`findings retest` y `findings check-inputs` envían peticiones y requieren
+`--yes`.
 
 Para todo lo demás, `sniper-cli manifest` lista cada operación,
 `sniper-cli schema input <operation>` muestra su JSON Schema y
