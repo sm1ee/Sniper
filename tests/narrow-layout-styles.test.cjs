@@ -65,3 +65,12 @@ test("an open frame, dragged taller or not, gives way before the list of frames 
   assert.match(bodies(".frame-detail-panel").join(), /flex: 0 1 240px/);
   assert.match(loadFunctions(["initFrameDetailResizer"]).initFrameDetailResizer.toString(), /style\.flex = "0 1 " \+ h/);
 });
+
+test("the largest text cuts no column of the frames and pushes nothing of Replace over an edge", () => {
+  for (let column = 1; column <= 4; column++) {
+    assert.match(bodies(`.frame-table td:nth-child(${column})`).join(), /width: calc\(\dch \+ \d+px\)/, `column ${column}`);
+  }
+  assert.match(bodies("#matchReplacePanel .match-replace-rules-table").join(), /min-width: 0;/);
+  // The hidden Save keeps its place, so a second line would start with Delete.
+  assert.match(bodies("#matchReplaceEditorHeader .toolbar-actions").join(), /flex: none;\s*flex-wrap: nowrap;/);
+});

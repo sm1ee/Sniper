@@ -6529,13 +6529,13 @@ button.target-path-item:focus-visible {
 /* Frame table column widths — shrink everything except Preview */
 .frame-table { min-width: 280px; }
 .frame-table th:nth-child(1),
-.frame-table td:nth-child(1) { width: 32px; }
+.frame-table td:nth-child(1) { width: calc(4ch + 8px); }
 .frame-table th:nth-child(2),
-.frame-table td:nth-child(2) { width: 24px; }
+.frame-table td:nth-child(2) { width: calc(1ch + 14px); }
 .frame-table th:nth-child(3),
-.frame-table td:nth-child(3) { width: 42px; }
+.frame-table td:nth-child(3) { width: calc(5ch + 8px); }
 .frame-table th:nth-child(4),
-.frame-table td:nth-child(4) { width: 50px; }
+.frame-table td:nth-child(4) { width: calc(6ch + 8px); }
 
 .panel-toolbar,
 .replay-header {
@@ -11941,12 +11941,18 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .fuzzer-payloads-card > .panel-toolbar .secondary-action { padding-right: 8px; }
 
 /* Keep single-line rule controls compact without fixing their height. */
-/* Reserve categorical text, with "Unsaved" beside it, and its padding; only long content shares the remainder. */
+/* Reserve categorical text, with "Unsaved" beside it, and its padding; only long content shares the remainder,
+   and is cut there: a floor in ch stood over the divider at the largest text. */
 #matchReplacePanel .match-replace-rules-table {
-  min-width: calc(128px + 44ch);
+  min-width: 0;
 }
 #matchReplacePanel .match-replace-col-on { width: 56px; }
 #matchReplacePanel .match-replace-col-place { width: calc(23ch + 24px); }
+/* The title gives way: Save keeps its place while hidden, and would send Delete to a second line. */
+#matchReplaceEditorHeader .toolbar-actions {
+  flex: none;
+  flex-wrap: nowrap;
+}
 
 /* Fields is an inspection overlay; hiding the editor preserves its draft/history. */
 .protobuf-fields-open > .editor-panel,
