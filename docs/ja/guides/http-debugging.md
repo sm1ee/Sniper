@@ -536,7 +536,7 @@ OASTがオンのとき（**Capture ▸ Settings ▸ OAST**）、ReplayかFuzzer�
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact session switch --id <id> --yes
 ```
 
-データディレクトリには `certificates/`、`sessions/`、`runtime-state.json`、`startup-settings.json`、`ui-settings.json` が置かれます。各セッションディレクトリには `snapshot.json`、`state.json`、`workspace.json`、`transactions.ndjson`、`transactions.meta.ndjson` と2つの `.journal` ファイルが入ります。Sniperは `transactions.ndjson` からバイトオフセット指定でボディを読み戻すため、実行中にこれらのファイルを編集しないでください。
+データディレクトリには `certificates/`、`sessions/`、`runtime-state.json`、`startup-settings.json`、`ui-settings.json` が置かれます。各セッションディレクトリには `snapshot.json`、`state.json`、`workspace.json`、`fuzzer.json`、`transactions.ndjson`、`transactions.meta.ndjson` と2つの `.journal` ファイルが入ります。Sniperは `transactions.ndjson` からバイトオフセット指定でボディを読み戻すため、実行中にこれらのファイルを編集しないでください。
 
 ## CLIが返すデータ
 

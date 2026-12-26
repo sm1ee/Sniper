@@ -536,7 +536,7 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact session switch --id <id> --yes
 ```
 
-数据目录包含 `certificates/`、`sessions/`、`runtime-state.json`、`startup-settings.json` 和 `ui-settings.json`。每个会话目录包含 `snapshot.json`、`state.json`、`workspace.json`、`transactions.ndjson`、`transactions.meta.ndjson` 以及两个 `.journal` 文件。Sniper 按字节偏移量从 `transactions.ndjson` 回读正文，因此切勿在 Sniper 运行期间直接编辑这些文件。
+数据目录包含 `certificates/`、`sessions/`、`runtime-state.json`、`startup-settings.json` 和 `ui-settings.json`。每个会话目录包含 `snapshot.json`、`state.json`、`workspace.json`、`fuzzer.json`、`transactions.ndjson`、`transactions.meta.ndjson` 以及两个 `.journal` 文件。Sniper 按字节偏移量从 `transactions.ndjson` 回读正文，因此切勿在 Sniper 运行期间直接编辑这些文件。
 
 ## CLI 返回的数据
 

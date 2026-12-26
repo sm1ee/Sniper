@@ -976,7 +976,7 @@ ejecuta `session rename --id <id> --name <name> --yes`.
 
 El directorio de datos contiene `certificates/`, `sessions/`,
 `runtime-state.json`, `startup-settings.json` y `ui-settings.json`. Cada
-directorio de sesión contiene `snapshot.json`, `state.json`, `workspace.json`,
+directorio de sesión contiene `snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`,
 `transactions.ndjson`, `transactions.meta.ndjson` y dos archivos `.journal`.
 Sniper lee los cuerpos desde `transactions.ndjson` por desplazamiento en bytes,
 así que no edites estos archivos mientras Sniper esté en ejecución.

@@ -30795,7 +30795,7 @@ mod tests {
 
         // It is saved with the attack; the values are not.
         session.persist_state_only().await.unwrap();
-        let saved = std::fs::read_to_string(session.storage_dir().join("state.json")).unwrap();
+        let saved = std::fs::read_to_string(session.storage_dir().join("fuzzer.json")).unwrap();
         assert!(saved.contains("shown_value") && !saved.contains("ann@example.com"));
 
         let none = serde_json::json!({ "session_id": session.id(), "rule": null });

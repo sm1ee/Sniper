@@ -147,8 +147,8 @@ def main():
 
                 def persisted():
                     try:
-                        state = json.loads((data / "sessions" / session / "state.json").read_text())
-                        return next((record for record in state["fuzzer_attacks"] if record == stopped), None)
+                        saved = json.loads((data / "sessions" / session / "fuzzer.json").read_text())
+                        return next((record for record in saved["attacks"] if record == stopped), None)
                     except (OSError, ValueError, KeyError):
                         return None
 

@@ -1,7 +1,10 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex as StdMutex,
+    },
     time::Duration,
 };
 
@@ -12,7 +15,7 @@ use rand::Rng;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{watch, Mutex as AsyncMutex, Notify, RwLock},
+    sync::{watch, Mutex as AsyncMutex, Notify, RwLock, RwLockWriteGuard},
     task::JoinHandle,
     time::Instant,
 };
@@ -526,6 +529,9 @@ impl Drop for StartingSlotGuard<'_> {
 pub struct FuzzerStore {
     max_entries: usize,
     attacks: RwLock<VecDeque<FuzzerAttackRecord>>,
+    /// Another number for each change of `attacks`: `fuzzer.json` is written
+    /// when it has not the number of the store.
+    revision: AtomicU64,
     running: StdMutex<Option<RunningSlot>>,
     /// Serializes `stop()` calls so a concurrent shutdown or session deletion
     /// waits until the running worker has actually joined instead of seeing an
@@ -535,22 +541,39 @@ pub struct FuzzerStore {
 
 impl FuzzerStore {
     pub fn new(max_entries: usize) -> Self {
-        Self::from_attacks(max_entries, Vec::new())
+        Self::from_attacks(max_entries, 0, Vec::new())
     }
 
-    pub fn from_attacks(max_entries: usize, records: Vec<FuzzerAttackRecord>) -> Self {
+    pub fn from_attacks(
+        max_entries: usize,
+        revision: u64,
+        records: Vec<FuzzerAttackRecord>,
+    ) -> Self {
         let mut attacks = VecDeque::with_capacity(records.len().min(max_entries));
         attacks.extend(records.into_iter().take(max_entries));
         Self {
             max_entries,
             attacks: RwLock::new(attacks),
+            revision: AtomicU64::new(revision),
             running: StdMutex::new(None),
             stop_lock: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// Read it before the attacks: a change in between is then saved again,
+    /// not taken for saved.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    async fn attacks_to_change(&self) -> RwLockWriteGuard<'_, VecDeque<FuzzerAttackRecord>> {
+        let attacks = self.attacks.write().await;
+        self.revision.fetch_add(1, Ordering::Release);
+        attacks
+    }
+
     pub async fn insert(&self, record: FuzzerAttackRecord) -> Vec<FuzzerAttackRecord> {
-        let mut attacks = self.attacks.write().await;
+        let mut attacks = self.attacks_to_change().await;
         attacks.push_front(record);
         let mut evicted = Vec::new();
         while attacks.len() > self.max_entries {
@@ -614,13 +637,13 @@ impl FuzzerStore {
     }
 
     pub async fn replace_all(&self, records: Vec<FuzzerAttackRecord>) {
-        let mut attacks = self.attacks.write().await;
+        let mut attacks = self.attacks_to_change().await;
         attacks.clear();
         attacks.extend(records.into_iter().take(self.max_entries));
     }
 
     pub async fn remove_and_restore(&self, id: Uuid, restore: Vec<FuzzerAttackRecord>) -> bool {
-        let mut attacks = self.attacks.write().await;
+        let mut attacks = self.attacks_to_change().await;
         let before = attacks.len();
         attacks.retain(|attack| attack.id != id);
         let removed = attacks.len() < before;
@@ -637,8 +660,7 @@ impl FuzzerStore {
 
     async fn update(&self, id: Uuid, change: impl FnOnce(&mut FuzzerAttackRecord)) {
         if let Some(record) = self
-            .attacks
-            .write()
+            .attacks_to_change()
             .await
             .iter_mut()
             .find(|attack| attack.id == id)
@@ -2244,7 +2266,7 @@ mod tests {
 
     #[tokio::test]
     async fn from_attacks_does_not_preallocate_full_retention_for_empty_restore() {
-        let store = FuzzerStore::from_attacks(500_000, Vec::new());
+        let store = FuzzerStore::from_attacks(500_000, 0, Vec::new());
 
         assert_eq!(store.attacks.read().await.capacity(), 0);
     }
@@ -2523,7 +2545,7 @@ mod tests {
         assert!(live.notes.is_empty());
 
         let bytes = serde_json::to_vec(&checkpoint).unwrap();
-        let restored = FuzzerStore::from_attacks(4, serde_json::from_slice(&bytes).unwrap());
+        let restored = FuzzerStore::from_attacks(4, 0, serde_json::from_slice(&bytes).unwrap());
         assert!(!restored.is_running());
         let restored = restored.get(id).await.unwrap();
         assert!(!restored.running);
@@ -2624,12 +2646,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let state_path = session.storage_dir().join("state.json");
+        let fuzzer_path = session.storage_dir().join("fuzzer.json");
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Ok(bytes) = std::fs::read(&state_path) {
+                if let Ok(bytes) = std::fs::read(&fuzzer_path) {
                     let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    if saved["fuzzer_attacks"][0]["results"]
+                    if saved["attacks"][0]["results"]
                         .as_array()
                         .is_some_and(|results| results.len() == 1)
                     {
@@ -2699,12 +2721,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let state_path = session.storage_dir().join("state.json");
+        let fuzzer_path = session.storage_dir().join("fuzzer.json");
         let mut saved = Vec::new();
         while session.fuzzer.is_running() {
-            if let Ok(bytes) = std::fs::read(&state_path) {
+            if let Ok(bytes) = std::fs::read(&fuzzer_path) {
                 let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                if let Some(results) = state["fuzzer_attacks"][0]["results"].as_array() {
+                if let Some(results) = state["attacks"][0]["results"].as_array() {
                     saved.push(results.len());
                 }
             }
@@ -2716,15 +2738,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        assert_eq!(state["fuzzer_attacks"][0]["id"], started.id.to_string());
-        assert_eq!(
-            state["fuzzer_attacks"][0]["results"]
-                .as_array()
-                .unwrap()
-                .len(),
-            40
-        );
+            serde_json::from_slice(&std::fs::read(&fuzzer_path).unwrap()).unwrap();
+        assert_eq!(state["attacks"][0]["id"], started.id.to_string());
+        assert_eq!(state["attacks"][0]["results"].as_array().unwrap().len(), 40);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

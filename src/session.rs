@@ -56,6 +56,9 @@ const WORKSPACE_FILE: &str = "workspace.json";
 /// document (89.9% on a real 1.35 GB session) and are durable through their own
 /// journals, so the small components get a file that can be rewritten cheaply.
 const STATE_FILE: &str = "state.json";
+/// The Fuzzer's attacks with their results, which are megabytes. They are
+/// written when one changed, not with each setting and each line of the Logger.
+const FUZZER_FILE: &str = "fuzzer.json";
 /// Captured transactions, one compact JSON record per line. Newline-delimited so
 /// the 100,000 records of a real session can be parsed across cores: 2,408 ms to
 /// parse them inside snapshot.json, 331 ms as this file on 10 threads.
@@ -549,6 +552,9 @@ struct StoredSessionSnapshot {
     match_replace_rules: Vec<MatchReplaceRule>,
     #[serde(alias = "intruder_attacks")]
     fuzzer_attacks: Vec<FuzzerAttackRecord>,
+    /// See `FuzzerStore::revision`. `fuzzer.json` alone has it.
+    #[serde(skip)]
+    fuzzer_revision: u64,
     #[serde(default)]
     scanner_findings: Vec<ScannerFinding>,
     /// See `ScannerStore::cleared_through`.
@@ -1009,6 +1015,7 @@ impl SessionContext {
             match_replace: Arc::new(MatchReplaceStore::from_rules(snapshot.match_replace_rules)),
             fuzzer: Arc::new(FuzzerStore::from_attacks(
                 max_entries,
+                snapshot.fuzzer_revision,
                 snapshot.fuzzer_attacks,
             )),
             scanner: {
@@ -1857,7 +1864,9 @@ impl SessionContext {
         &self,
         workspace: WorkspaceStateSnapshot,
     ) -> StoredSessionSnapshot {
+        let fuzzer_revision = self.fuzzer.revision();
         StoredSessionSnapshot {
+            fuzzer_revision,
             runtime: self.runtime.snapshot().await,
             transactions: Vec::new(),
             transaction_event_sequence: 0,
@@ -2074,7 +2083,7 @@ impl SessionContext {
             .websockets
             .snapshot_to_save(Some(self.max_entries))
             .await;
-        let state = self.build_state_snapshot(workspace).await;
+        let mut state = self.build_state_snapshot(workspace).await;
         // The two big sections are the only ones that need the full document
         // rewritten; everything else is a few MB and gets its own file. Cloning
         // `state` here copies only those small sections — the big ones are still
@@ -2140,6 +2149,9 @@ impl SessionContext {
             // No fallible finalization runs between replacement and publishing
             // its locators. Even a later failure must leave readers on this file.
             prepared.finalize(&transactions_file)?;
+            // Before the copy in snapshot.json: a load takes an attack from
+            // this file where both have it.
+            write_fuzzer_attacks(&storage_dir, &mut state)?;
             write_json(&snapshot_file, &snapshot)?;
             write_state(&storage_dir, state)?;
             #[cfg(test)]
@@ -2261,18 +2273,42 @@ fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
 /// Replay's answers are megabytes, and every held request wrote them again.
 /// While that file is missing or older, the copy may be the newest there is.
 fn write_state(storage_dir: &Path, mut state: StoredSessionSnapshot) -> Result<()> {
-    if saved_workspace_revision(storage_dir).is_some_and(|saved| saved >= state.workspace.revision)
+    if saved_revision(&workspace_path(storage_dir))
+        .is_some_and(|saved| saved >= state.workspace.revision)
     {
         state.workspace = WorkspaceStateSnapshot::default();
     }
+    write_fuzzer_attacks(storage_dir, &mut state)?;
     write_json(&state_path(storage_dir), &state)
 }
 
-/// The revision is the first thing in `workspace.json`. Any other start is no
-/// file of ours to rely on.
-fn saved_workspace_revision(storage_dir: &Path) -> Option<u64> {
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredFuzzerAttacks {
+    revision: u64,
+    attacks: Vec<FuzzerAttackRecord>,
+}
+
+/// Takes the Fuzzer's attacks out of what goes to `state.json`, once
+/// `fuzzer.json` has them as they are.
+fn write_fuzzer_attacks(storage_dir: &Path, state: &mut StoredSessionSnapshot) -> Result<()> {
+    let path = fuzzer_path(storage_dir);
+    let fuzzer = StoredFuzzerAttacks {
+        revision: state.fuzzer_revision,
+        attacks: std::mem::take(&mut state.fuzzer_attacks),
+    };
+    // Most sessions have no attack, and get no file.
+    if saved_revision(&path).map_or(fuzzer.attacks.is_empty(), |saved| saved == fuzzer.revision) {
+        return Ok(());
+    }
+    write_json(&path, &fuzzer)
+}
+
+/// The revision is the first thing in `workspace.json` and `fuzzer.json`. Any
+/// other start is no file of ours to rely on.
+fn saved_revision(path: &Path) -> Option<u64> {
     let mut head = [0; 64];
-    let mut file = fs::File::open(workspace_path(storage_dir)).ok()?;
+    let mut file = fs::File::open(path).ok()?;
     let read = file.read(&mut head).ok()?;
     let head = std::str::from_utf8(&head[..read]).ok()?;
     let head = head.strip_prefix('{')?.trim_start();
@@ -2286,6 +2322,7 @@ fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnaps
     let mut state_only = snapshot.clone();
     state_only.websockets.clear();
     state_only.transaction_event_sequence = 0;
+    write_fuzzer_attacks(storage_dir, &mut state_only)?;
     write_json(&state_path(storage_dir), &state_only)
 }
 
@@ -3928,6 +3965,7 @@ fn remove_interrupted_saves(root_dir: &Path) {
                 "snapshot"
                     | "state"
                     | "workspace"
+                    | "fuzzer"
                     | "agent"
                     | "sign-ins"
                     | "transactions"
@@ -4247,6 +4285,10 @@ fn snapshot_path(storage_dir: &Path) -> PathBuf {
 
 fn workspace_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join(WORKSPACE_FILE)
+}
+
+fn fuzzer_path(storage_dir: &Path) -> PathBuf {
+    storage_dir.join(FUZZER_FILE)
 }
 
 fn state_path(storage_dir: &Path) -> PathBuf {
@@ -5291,6 +5333,34 @@ fn recover_workspace(
     Ok(WorkspaceStateSnapshot::default())
 }
 
+/// Puts the attacks of `fuzzer.json` in `snapshot`, and those that only another
+/// file has: `state.json`, where a version before 0.5.2 saved what it ran, and
+/// `snapshot.json` (`embedded`), for when `fuzzer.json` is damaged. Nothing but
+/// the limit deletes an attack, so none of them comes back by mistake.
+fn recover_fuzzer_attacks(
+    storage_dir: &Path,
+    mode: SessionSnapshotLoadMode,
+    snapshot: &mut StoredSessionSnapshot,
+    embedded: Vec<FuzzerAttackRecord>,
+) -> Result<()> {
+    let StoredFuzzerAttacks {
+        mut revision,
+        mut attacks,
+    } = read_session_json(&fuzzer_path(storage_dir), "fuzzer", mode)?.unwrap_or_default();
+    let saved = attacks.len();
+    let mut known: HashSet<Uuid> = attacks.iter().map(|attack| attack.id).collect();
+    let others = std::mem::take(&mut snapshot.fuzzer_attacks);
+    attacks.extend((others.into_iter().chain(embedded)).filter(|attack| known.insert(attack.id)));
+    if attacks.len() > saved {
+        // The file has not got these, so the next save writes it.
+        revision = revision.saturating_add(1);
+        attacks.sort_by_key(|attack| std::cmp::Reverse(attack.started_at));
+    }
+    snapshot.fuzzer_attacks = attacks;
+    snapshot.fuzzer_revision = revision;
+    Ok(())
+}
+
 fn transaction_journal_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join(TRANSACTION_JOURNAL_FILE)
 }
@@ -5501,6 +5571,7 @@ fn load_session_snapshot_with_mode(
     // the base means a component added later is read from the file that actually
     // writes it, rather than being silently dropped.
     let embedded_workspace = std::mem::take(&mut snapshot.workspace);
+    let embedded_attacks = std::mem::take(&mut snapshot.fuzzer_attacks);
     let mut state_workspace = None;
     if let Some(mut state) = read_state_file(storage_dir, mode)? {
         state_workspace = Some(std::mem::take(&mut state.workspace));
@@ -5515,6 +5586,7 @@ fn load_session_snapshot_with_mode(
     }
     snapshot.damaged_history = damaged_history;
     snapshot.workspace = recover_workspace(storage_dir, mode, embedded_workspace, state_workspace)?;
+    recover_fuzzer_attacks(storage_dir, mode, &mut snapshot, embedded_attacks)?;
     // Captured traffic is not discarded any more, so replay keeps every record it
     // finds. Memory is bounded by dropping bodies in the store, not by dropping
     // records here.
@@ -6933,6 +7005,7 @@ mod tests {
 
     use super::SessionRegistry;
     use crate::{
+        fuzzer::FuzzerAttackRecord,
         match_replace::{MatchReplaceRule, MatchReplaceScope, MatchReplaceTarget},
         model::{
             BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, TransactionRecord,
@@ -7991,6 +8064,148 @@ mod tests {
         }
     }
 
+    fn attack(second: u32, results: usize) -> FuzzerAttackRecord {
+        let results: Vec<_> = (0..results)
+            .map(|index| serde_json::json!({ "index": index, "payload": format!("p{index}") }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(second.into()),
+            "started_at": format!("2026-01-01T00:00:{second:02}Z"),
+            "completed_at": "2026-01-01T00:01:00Z",
+            "status": "completed",
+            "template": {
+                "scheme": "https", "host": "example.com", "method": "GET", "path": "/$payload$"
+            },
+            "results": results
+        }))
+        .unwrap()
+    }
+
+    fn attacks_of(attacks: &[FuzzerAttackRecord]) -> Vec<(u128, usize)> {
+        let of = |attack: &FuzzerAttackRecord| (attack.id.as_u128(), attack.results.len());
+        attacks.iter().map(of).collect()
+    }
+
+    // Each setting and each line of the Logger wrote the results of every
+    // attack again: 30 MB in a session that had fuzzed a lot.
+    #[tokio::test]
+    async fn a_small_change_does_not_write_the_fuzzers_results_again() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let dir = session.storage_dir().to_path_buf();
+        session.persist_state_only().await.unwrap();
+        assert!(!super::fuzzer_path(&dir).exists(), "no attack, no file");
+        session.fuzzer.insert(attack(1, 2_000)).await;
+        session.persist_state_only().await.unwrap();
+        let state_bytes = || std::fs::metadata(super::state_path(&dir)).unwrap().len();
+        assert!(state_bytes() < 20_000, "{} bytes", state_bytes());
+
+        // A write would put another file in place of this one.
+        let mark = |path: &std::path::Path| {
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text.push_str(" \n ");
+            std::fs::write(path, &text).unwrap();
+            text
+        };
+        let fuzzer = super::fuzzer_path(&dir);
+        let marked = mark(&fuzzer);
+        session
+            .event_log
+            .push(crate::event_log::EventLevel::Info, "test", "a line", "")
+            .await;
+        session.persist_state_only().await.unwrap();
+        session.persist_state_mutation_locked().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&fuzzer).unwrap(), marked);
+        assert!(state_bytes() < 20_000);
+
+        // What changed is written, and a load has it all.
+        session.fuzzer.insert(attack(2, 3)).await;
+        session.persist_state_only().await.unwrap();
+        assert_ne!(std::fs::read_to_string(&fuzzer).unwrap(), marked);
+        let expected = [(2, 3), (1, 2_000)];
+        for loaded in [
+            super::load_session_snapshot_read_only(&dir, 32, 32).unwrap(),
+            super::load_session_snapshot(&dir, 32, 32).unwrap(),
+        ] {
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected);
+        }
+        drop((session, registry));
+
+        // After a restart it is still not written without a change.
+        let (registry, session) = SessionRegistry::load_or_create(&root, 32, 32).unwrap();
+        let marked = mark(&fuzzer);
+        session.persist_state_only().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&fuzzer).unwrap(), marked);
+        assert_eq!(attacks_of(&session.fuzzer.snapshot(None).await), expected);
+        drop((session, registry));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Whatever file an attack is in alone, a load has it: an older version
+    /// writes its own to `state.json`, and a save can end between two files.
+    #[test]
+    fn no_attack_of_the_fuzzer_is_lost_between_the_files() {
+        let file = |revision: u64, attacks: &[FuzzerAttackRecord]| serde_json::json!({ "revision": revision, "attacks": attacks });
+        let state =
+            |attacks: &[FuzzerAttackRecord]| serde_json::json!({ "fuzzer_attacks": attacks });
+        let cut = Some(serde_json::Value::Null);
+        for (name, fuzzer, in_state, in_snapshot, expected, revision) in [
+            // As 0.5.1 left it, and before the first save by this version.
+            (
+                "no file",
+                None,
+                vec![attack(1, 9)],
+                vec![attack(1, 5)],
+                vec![(1, 9)],
+                1,
+            ),
+            // Ended after fuzzer.json, before state.json.
+            (
+                "both have it",
+                Some(file(4, &[attack(1, 9)])),
+                vec![attack(1, 5)],
+                vec![attack(1, 5)],
+                vec![(1, 9)],
+                4,
+            ),
+            // An older version ran attack 2 and saved the session.
+            (
+                "an older version ran one",
+                Some(file(4, &[attack(3, 9), attack(1, 9)])),
+                vec![attack(2, 7)],
+                vec![attack(2, 7)],
+                vec![(3, 9), (2, 7), (1, 9)],
+                5,
+            ),
+            ("damaged", cut, vec![], vec![attack(1, 5)], vec![(1, 5)], 1),
+        ] {
+            let dir = std::env::temp_dir().join(format!("sniper-fuzzer-file-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            super::write_json(&super::snapshot_path(&dir), &state(&in_snapshot)).unwrap();
+            if let Some(fuzzer) = fuzzer {
+                super::write_json(&super::fuzzer_path(&dir), &fuzzer).unwrap();
+                if fuzzer.is_null() {
+                    std::fs::write(super::fuzzer_path(&dir), b"{ \"revision\": 1, \"att").unwrap();
+                }
+            }
+            super::write_json(&super::state_path(&dir), &state(&in_state)).unwrap();
+            let before = quarantine_fixture_tree(&dir);
+            let loaded = super::load_session_snapshot_read_only(&dir, 32, 32).unwrap();
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected, "{name}");
+            assert_eq!(quarantine_fixture_tree(&dir), before, "{name}");
+            let loaded = super::load_session_snapshot(&dir, 32, 32).unwrap();
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected, "{name}");
+            assert_eq!(loaded.fuzzer_revision, revision, "{name}");
+            // The next save has them in the one file, wherever they were.
+            super::write_state(&dir, loaded).unwrap();
+            let saved: super::StoredFuzzerAttacks =
+                serde_json::from_slice(&std::fs::read(super::fuzzer_path(&dir)).unwrap()).unwrap();
+            assert_eq!(attacks_of(&saved.attacks), expected, "{name}");
+            let loaded = super::load_session_snapshot(&dir, 32, 32).unwrap();
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn workspace_recovery_does_not_let_invalid_state_hide_other_copies() {
         let dir = std::env::temp_dir().join(format!("sniper-workspace-state-{}", Uuid::new_v4()));
@@ -8029,7 +8244,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn workspace_recovery_does_not_treat_io_errors_as_missing_files() {
-        for name in [super::STATE_FILE, super::WORKSPACE_FILE] {
+        for name in [super::STATE_FILE, super::WORKSPACE_FILE, super::FUZZER_FILE] {
             let dir = std::env::temp_dir().join(format!("sniper-workspace-io-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             // Make metadata/read fail reliably even under an elevated test account.
@@ -9938,6 +10153,7 @@ mod tests {
                 "snapshot",
                 "state",
                 "workspace",
+                "fuzzer",
                 "agent",
                 "sign-ins",
                 "transactions",

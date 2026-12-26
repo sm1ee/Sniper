@@ -193,6 +193,7 @@ several files under the session's storage directory:
 | `snapshot.json` | Session metadata |
 | `state.json` | Small, frequently-changing components. The workspace is in it only while `workspace.json` is missing or older (`write_state` in `src/session.rs`) |
 | `workspace.json` | UI workspace: replay tabs, layout. `snapshot.json` has a copy, as old as the last full save, for when this file is damaged |
+| `fuzzer.json` | The Fuzzer's attacks with their results, written only when one changed (`write_fuzzer_attacks` in `src/session.rs`). A version before 0.5.2 does not read it: it lists none of these attacks and keeps its own in `state.json`, and a load puts the two together. `snapshot.json` has a copy, as for the workspace |
 | `transactions.ndjson` | Captured transactions, one JSON object per line. After a blank line come those that later saves added; the last line with an ID and a number counts |
 | `transactions.meta.ndjson` | The same records without bodies — the load path. `transactions.meta.next.ndjson` is that of a file about to be put in place; a load takes the one that fits |
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |

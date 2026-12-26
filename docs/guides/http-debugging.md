@@ -896,7 +896,7 @@ Enter, or run `session rename --id <id> --name <name> --yes`.
 
 The data directory holds `certificates/`, `sessions/`, `runtime-state.json`,
 `startup-settings.json` and `ui-settings.json`. Each session directory holds
-`snapshot.json`, `state.json`, `workspace.json`, `transactions.ndjson`,
+`snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`, `transactions.ndjson`,
 `transactions.meta.ndjson` and two `.journal` files. Sniper reads bodies back from
 `transactions.ndjson` by byte offset, so do not edit these files while Sniper is
 running.
