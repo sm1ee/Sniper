@@ -210,8 +210,9 @@ deleted traffic. A session that stops receiving, by a switch or the close of its
 port, gets `AppState::persist_what_journals_lack`: agents switch every few
 seconds, and its journals have the traffic. A full save leaves
 `transactions.ndjson` alone when nothing changed and adds new, finished and
-annotated rows to its end (`prepare_transactions_save` in `src/session.rs`), but
-rewrites the file once a row was removed, which takes seconds on a large session.
+annotated rows to its end (`prepare_transactions_save` in `src/session.rs`). The
+line of a row that was removed becomes spaces, and once a quarter of the file is
+of no use it is written anew, which takes seconds on a large session.
 A settings change must not go through it, nor anything a journal already holds,
 such as a WebSocket frame.
 

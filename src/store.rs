@@ -298,8 +298,9 @@ pub struct TransactionStore {
     late_syncs: Arc<LateSyncs>,
     /// `StoreInner::service_map_structure_epoch` when each line of
     /// transactions.ndjson was last that of its row, but for the rows in
-    /// `StoreInner::annotated`. None if a line was not, and then the next save
-    /// rewrites the file.
+    /// `StoreInner::annotated`. With another one there are lines whose rows are
+    /// gone, or may be if it is nil. None if a line was not that of its row, and
+    /// then the next save rewrites the file.
     structure_in_file: Mutex<Option<Uuid>>,
     retention_trim_sequence: AtomicU64,
     retention_compacted_sequence: AtomicU64,
@@ -338,6 +339,8 @@ pub struct TransactionPersistenceSnapshot {
     complete_capture: bool,
     structure: Uuid,
     lines_are_rows: bool,
+    /// The file still has lines of rows that were removed or replaced.
+    pub(crate) rows_are_gone: bool,
     annotated: HashMap<Uuid, u64>,
     failed_syncs: u64,
     pub latest_event_sequence: u64,
@@ -346,8 +349,8 @@ pub struct TransactionPersistenceSnapshot {
 
 impl TransactionPersistenceSnapshot {
     /// The rows whose line is older than their annotations, where the file needs
-    /// no more than those and the rows without a locator: none was removed or
-    /// renumbered since it was written.
+    /// no more than those and the rows without a locator: none was renumbered
+    /// since it was written.
     pub(crate) fn annotated_since(&self) -> Option<&HashMap<Uuid, u64>> {
         self.lines_are_rows.then_some(&self.annotated)
     }
@@ -4503,11 +4506,12 @@ impl TransactionStore {
             entries.push((record.clone(), locator));
         }
         let structure = inner.service_map_structure_epoch;
+        let in_file = *self.structure_in_file.lock().unwrap();
         Ok(TransactionPersistenceSnapshot {
             complete_capture: entries.len() == inner.entries.len(),
             // A locator is found by its ID, which stands for one row alone.
-            lines_are_rows: *self.structure_in_file.lock().unwrap() == Some(structure)
-                && inner.by_id.len() == inner.entries.len(),
+            lines_are_rows: in_file.is_some() && inner.by_id.len() == inner.entries.len(),
+            rows_are_gone: in_file != Some(structure),
             structure,
             annotated: inner.annotated.clone(),
             entries,
@@ -4943,14 +4947,21 @@ impl TransactionStore {
         self.late_sync_failed() || inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
     }
 
-    /// For what the rows do not show: a line with another number than its row, or
-    /// traffic that has to go from the disk.
+    /// For what the rows do not show: a line with another number than its row.
     pub(crate) fn rewrite_at_next_save(&self) {
         *self.structure_in_file.lock().unwrap() = None;
     }
 
+    /// The next save leaves no line in the file but those of the rows there are,
+    /// whether or not one was removed since the last.
+    pub(crate) fn purge_at_next_save(&self) {
+        if let Some(structure) = self.structure_in_file.lock().unwrap().as_mut() {
+            *structure = Uuid::nil();
+        }
+    }
+
     pub(crate) fn rewrites_at_next_save(&self) -> bool {
-        self.structure_in_file.lock().unwrap().is_none()
+        (self.structure_in_file.lock().unwrap()).is_none_or(|structure| structure.is_nil())
     }
 
     pub(crate) async fn has_repeated_ids(&self) -> bool {

@@ -2132,6 +2132,7 @@ impl SessionContext {
                 &transactions_file,
                 &transactions,
                 transactions.annotated_since(),
+                transactions.rows_are_gone,
             )?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::Prepared);
@@ -4878,12 +4879,14 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
 /// With `annotated`, the file lacks no more than the rows in it and those without a
 /// locator. It stays as it is if there are none, as for most quits and new
 /// sessions, and gets them at its end otherwise. A row that was finished or
-/// annotated since the last save leaves its earlier line behind: with too many of
-/// those the file is written anew.
+/// annotated since the last save leaves its earlier line behind, and with
+/// `rows_are_gone` the lines without a row are blanked: with too many of those the
+/// file is written anew.
 fn prepare_transactions_save(
     path: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
     annotated: Option<&HashMap<Uuid, u64>>,
+    rows_are_gone: bool,
 ) -> Result<PreparedTransactionsFile> {
     let len = path.parent().and_then(unchanged_transactions_file_len);
     if let Some((len, annotated)) = len.zip(annotated) {
@@ -4896,7 +4899,7 @@ fn prepare_transactions_save(
         let in_use: u64 = located().map(|(_, at)| u64::from(at.len) + 1).sum();
         if in_use * 4 >= len * 3 {
             let locators: HashMap<_, _> = located().collect();
-            if locators.len() == entries.len() {
+            if locators.len() == entries.len() && !rows_are_gone {
                 return Ok(PreparedTransactionsFile {
                     temp: None,
                     locators,
@@ -4904,7 +4907,7 @@ fn prepare_transactions_save(
                     bytes: len,
                 });
             }
-            match append_transactions(path, entries, len, locators) {
+            match append_transactions(path, entries, len, locators, rows_are_gone) {
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => warn!(
                     ?error,
@@ -4917,12 +4920,15 @@ fn prepare_transactions_save(
 }
 
 /// Adds the rows that `locators` lacks to a copy of the file, and writes the
-/// metadata for it under its second name.
+/// metadata for it under its second name. Deleted traffic does not get into the
+/// copy with `rows_are_gone`: to write the whole file for each row that an agent
+/// deletes took hundreds of megabytes.
 fn append_transactions(
     path: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
     len: u64,
     mut locators: HashMap<Uuid, BodyLocator>,
+    rows_are_gone: bool,
 ) -> Result<PreparedTransactionsFile> {
     #[cfg(test)]
     refuse_on_a_full_disk(path)?;
@@ -4933,6 +4939,10 @@ fn append_transactions(
     let temp = TempJsonFile::new(tmp_path.clone());
     // On APFS and some others the copy shares its blocks with the file.
     fs::copy(path, &tmp_path).context("failed to copy the transactions file")?;
+    if rows_are_gone {
+        blank_other_lines(&tmp_path, len, locators.values().copied().collect())
+            .context("failed to take deleted rows out of the transactions file")?;
+    }
     let mut file = open_private_append_file(&tmp_path)?;
     let mut bytes = len + 1;
     {
@@ -4989,6 +4999,38 @@ fn append_transactions(
         metadata: None,
         bytes,
     })
+}
+
+/// Puts spaces for all but the lines at `kept`, which stay where they are. A load
+/// passes over a blank line. What is blank already is not written again.
+fn blank_other_lines(path: &Path, len: u64, mut kept: Vec<BodyLocator>) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    kept.sort_unstable_by_key(|line| line.offset);
+    kept.push(BodyLocator {
+        offset: len,
+        len: 0,
+    });
+    let mut buffer = vec![0; 64 * 1024];
+    let mut at = 0;
+    for line in kept {
+        while at < line.offset {
+            let size = (line.offset - at).min(buffer.len() as u64);
+            let part = &mut buffer[..size as usize];
+            file.seek(io::SeekFrom::Start(at))?;
+            file.read_exact(part)?;
+            if !trim_ascii_whitespace(part).is_empty() {
+                for byte in part.iter_mut().filter(|byte| **byte != b'\n') {
+                    *byte = b' ';
+                }
+                file.seek(io::SeekFrom::Start(at))?;
+                file.write_all(part)?;
+            }
+            at += size;
+        }
+        // With the end of the line.
+        at = line.offset + u64::from(line.len) + 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5153,7 +5195,7 @@ fn write_transactions_file_streaming(
     entries: &[(TransactionRecord, Option<BodyLocator>)],
     annotated: Option<&HashMap<Uuid, u64>>,
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let mut prepared = prepare_transactions_save(path, entries, annotated)?;
+    let mut prepared = prepare_transactions_save(path, entries, annotated, false)?;
     if prepared.temp.is_none() {
         return Ok(prepared.locators);
     }
@@ -14000,6 +14042,7 @@ mod tests {
             "delete",
             "replace",
             "purge",
+            "renumber",
             "no metadata",
         ] {
             let (data_dir, registry, session, ids) = six_saved_rows().await;
@@ -14040,7 +14083,8 @@ mod tests {
                     rows.push(session.store.get(ids[4]).await.unwrap());
                     session.store.replace_all(rows).await;
                 }
-                "purge" => session.store.rewrite_at_next_save(),
+                "purge" => session.store.purge_at_next_save(),
+                "renumber" => session.store.rewrite_at_next_save(),
                 "no metadata" => std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap(),
                 _ => unreachable!(),
             }
@@ -14052,6 +14096,94 @@ mod tests {
             assert_opens_with(&registry, id, &rows, change).await;
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    // Each delete wrote the whole history again, so an agent that deleted 100
+    // rows one by one from 500 MB of it wrote 50 GB.
+    #[tokio::test]
+    async fn a_delete_takes_its_rows_out_and_leaves_the_others_where_they_are() {
+        let (data_dir, registry, session, _) = six_saved_rows().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        // One that a later save finished has an earlier line in the file.
+        let mut open = deletion_test_record(7);
+        let (open_id, response) = (open.id, open.response.take());
+        open.notes = vec![super::STREAMING_NOTE.into()];
+        session.store.insert(open).await;
+        for sequence in 8..=40 {
+            session.store.insert(deletion_test_record(sequence)).await;
+        }
+        session.persist().await.unwrap();
+        let finish = session.store.update_record(open_id, |row| {
+            row.response = response;
+            row.notes.clear();
+        });
+        finish.await.unwrap();
+        session.persist().await.unwrap();
+        let file = || std::fs::read(super::transactions_path(&dir)).unwrap();
+        let has =
+            |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|at| at == text.as_bytes());
+        let bodies = |sequence: u64| {
+            ["request", "original request", "original response"]
+                .map(|side| format!("fixture {side} body {sequence}\""))
+        };
+        assert!(bodies(7).iter().all(|body| has(&file(), body)));
+
+        for (round, deleted) in [7, 40, 1, 20].into_iter().enumerate() {
+            let before = file();
+            let row = session.store.snapshot(None).await;
+            let row = row
+                .iter()
+                .find(|row| row.path == format!("/{deleted}"))
+                .unwrap();
+            // One more came since the last save, and one has a note.
+            let added = deletion_test_record(100 + round as u64);
+            let (added_id, noted) = (added.id, round == 2);
+            session.store.insert(added).await;
+            if noted {
+                let note = Some(Some("a note".to_string()));
+                let noted = session.store.update_annotations(added_id, None, note);
+                noted.await.unwrap();
+            }
+            session.store.delete_ids(&[row.id]).await.unwrap();
+            session.store.purge_at_next_save();
+            let rows = whole_rows(&session).await;
+            session.persist().await.unwrap();
+            assert!(!session.store.rewrites_at_next_save());
+
+            let after = file();
+            assert!(after.len() > before.len(), "{deleted}: written anew");
+            let moved = |line: &&[u8]| {
+                let at = line.as_ptr() as usize - before.as_ptr() as usize;
+                after[at..at + line.len()] != **line
+                    && !after[at..at + line.len()].iter().all(|byte| *byte == b' ')
+            };
+            assert_eq!(before.split(|byte| *byte == b'\n').filter(moved).count(), 0);
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                if entry.path().is_file() {
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    let left = bodies(deleted).iter().any(|body| has(&bytes, body));
+                    let left = left || has(&bytes, &row.id.to_string());
+                    assert!(!left, "{deleted} is in {:?}", entry.file_name());
+                }
+            }
+            assert_eq!(whole_rows(&session).await, rows);
+            let read = super::read_transactions_file(&dir).unwrap();
+            assert_eq!(read.len(), rows.len());
+        }
+
+        // With more than a quarter of it blank, the file is written anew.
+        let before = file().len();
+        let ids: Vec<_> = (session.store.snapshot(None).await.iter().take(12))
+            .map(|row| row.id)
+            .collect();
+        session.store.delete_ids(&ids).await.unwrap();
+        session.persist().await.unwrap();
+        assert!(file().len() < before * 3 / 4);
+        assert!(!file().windows(2).any(|at| at == b"  "));
+        let rows = whole_rows(&session).await;
+        drop(session);
+        assert_opens_with(&registry, id, &rows, "deleted").await;
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     /// Six saved rows and one more whose response was open at that save, and what
@@ -14578,6 +14710,8 @@ mod tests {
                 .update_annotations_durable(rows[0].id, None, note);
             noted.await.unwrap().unwrap();
             session.store.delete_ids(&[ids[0]]).await.unwrap();
+            // The first six at the end of the file, where the cut is.
+            session.store.rewrite_at_next_save();
             let (entered, resume) =
                 session.pause_next_snapshot(super::SnapshotTestPhase::BeforeCleanup);
             let save = tokio::spawn({
