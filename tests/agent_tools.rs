@@ -7018,3 +7018,73 @@ async fn a_long_page_comes_in_parts() {
     // It was read once: the marks are of one page.
     assert_eq!(browser.asked("Accessibility.getFullAXTree").len(), 1);
 }
+
+// The window saves each letter that is typed anywhere in Replay, so a name that
+// `sniper-cli` gave a tab was refused while the person worked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tab_gets_its_name_and_group_while_the_window_saves() {
+    let mut fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    for label in ["One", "Two"] {
+        let open = json!({ "label": label, "url": format!("http://{}/orders/1", fixture.shop) });
+        tools.call("replay_open", open).await.unwrap();
+    }
+    let saves = Arc::new(Mutex::new(Vec::<fn(&mut Value)>::new()));
+    let (window, session) = (saves.clone(), fixture.session);
+    let busy = axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let writes = request.method() == "POST";
+            let change = writes.then(|| window.lock().unwrap().pop()).flatten();
+            async move {
+                if let Some(change) = change {
+                    let host = request.headers()["host"].to_str().unwrap();
+                    save_as_the_window(&format!("http://{host}"), session, change).await;
+                }
+                next.run(request).await
+            }
+        },
+    );
+    let app = sniper::api::router(fixture.state.clone()).layer(busy);
+    let (api, server) = serve(app).await;
+    fixture.api = format!("http://{api}");
+    let workspace = fixture.get("/api/workspace-state").await;
+    let id = workspace["replay"]["tabs"][0]["id"].as_str().unwrap();
+    let update = |field: &'static str, value: &'static str| {
+        Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .args(["replay", "update", "--yes", "--tab-id", id, field, value])
+            .env("SNIPER_DATA_DIR", &fixture.dir)
+            .env("SNIPER_API_ADDR", &fixture.api)
+            .env_remove("SNIPER_AGENT_TOKEN")
+            .output()
+    };
+    let type_beside_it: fn(&mut Value) = |workspace| {
+        workspace["replay"]["tabs"][1]["request_text"] = json!("GET /typed HTTP/1.1\n\n");
+    };
+    for (field, value) in [("--label", "Found"), ("--group", "Orders")] {
+        *saves.lock().unwrap() = vec![type_beside_it];
+        let updated = update(field, value).await.unwrap();
+        assert!(updated.status.success(), "{updated:?}");
+        assert!(saves.lock().unwrap().is_empty());
+    }
+    let workspace = fixture.get("/api/workspace-state").await;
+    let tabs = &workspace["replay"]["tabs"];
+    assert_eq!(
+        (&tabs[0]["custom_label"], &tabs[0]["group"]),
+        (&json!("Found"), &json!("Orders"))
+    );
+    assert_eq!(tabs[1]["request_text"], "GET /typed HTTP/1.1\n\n");
+
+    // A change of the tab itself stays, and is not written over.
+    *saves.lock().unwrap() = vec![|workspace| {
+        workspace["replay"]["tabs"][0]["request_text"] = json!("GET /mine HTTP/1.1\n\n");
+    }];
+    let refused = update("--group", "Other").await.unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let workspace = fixture.get("/api/workspace-state").await;
+    let tab = &workspace["replay"]["tabs"][0];
+    assert_eq!(
+        (&tab["request_text"], &tab["group"]),
+        (&json!("GET /mine HTTP/1.1\n\n"), &json!("Orders"))
+    );
+    server.abort();
+}

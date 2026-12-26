@@ -15170,6 +15170,22 @@ fn saved_configuration_write_client() -> Result<reqwest::Client> {
 }
 
 async fn update_saved_replay_label(api: &ApiClient, args: ReplayUpdateArgs) -> Result<()> {
+    let mut tries = 1;
+    // Set twice, a name is the same name.
+    while let Err(error) = set_saved_replay_label(api, &args).await {
+        if tries == WORKSPACE_TRIES || !error.to_string().contains(LABEL_CONFLICT) {
+            return Err(error);
+        }
+        tries += 1;
+        pause_after_conflict().await;
+    }
+    Ok(())
+}
+
+/// What the server says when somebody saved the workspace since the read.
+const LABEL_CONFLICT: &str = "Saved Replay workspace changed";
+
+async fn set_saved_replay_label(api: &ApiClient, args: &ReplayUpdateArgs) -> Result<()> {
     let (session_id, expected_active_session_id) =
         runtime_write_session_ids(api, args.session_id).await?;
     let session_id = session_id
@@ -15254,6 +15270,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
             let tab = find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?;
             ensure_http_replay_tab(tab, &args.tab_id)?;
+            let before = serde_json::to_value(&*tab)?;
             if let Some(label) = args.label.as_deref() {
                 tab.custom_label = normalize_replay_tab_label(label);
             }
@@ -15326,7 +15343,23 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 &tab.target_scheme,
             );
             args.sign_in.change_tab(&api, tab).await?;
-            let snapshot = post_workspace_state(&api, &mut workspace, args.session_id).await?;
+            let changed = tab.clone();
+            let mut tries = 1;
+            let snapshot = loop {
+                match post_workspace_state(&api, &mut workspace, args.session_id).await {
+                    Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
+                        tries += 1;
+                        pause_after_conflict().await;
+                        workspace = load_workspace_state(&api, workspace.session_id).await?;
+                        let tab = find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?;
+                        if serde_json::to_value(&*tab)? != before {
+                            return Err(error);
+                        }
+                        *tab = changed.clone();
+                    }
+                    saved => break saved?,
+                }
+            };
             let tab = find_replay_tab(&snapshot.replay, &args.tab_id)?;
             print_json_with_session(&args.sign_in.shown(tab)?, workspace.session_id)
         }
