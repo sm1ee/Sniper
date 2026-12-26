@@ -11205,8 +11205,11 @@ enum ConnectionOwner {
     MainListener,
     /// Accepted by this session's own port.
     SessionPort(Uuid),
-    /// A long-running task of this session: a tunnel, a relay, post-capture work.
+    /// A long-running task of this session: a tunnel or a relay.
     SessionTask(Uuid),
+    /// Stores or scans an exchange that is over. A drain waits for it and does not
+    /// cut it: the client has the answer, and its row would be in no session.
+    Storing(Uuid),
     /// What Sniper itself sends. No listener carries it, so only a shutdown cuts it.
     OwnSend,
 }
@@ -11877,11 +11880,11 @@ where
     let connection_id = Uuid::new_v4();
     let (abort, registration) = AbortHandle::new_pair();
     let session_owner = remember_active_proxy_session_owner(session_id, reason);
-    remember_proxy_connection(
-        connection_id,
-        ConnectionOwner::SessionTask(session_id),
-        abort.clone(),
-    );
+    let owner = match reason {
+        PROXY_WORK_CAPTURE_TASK => ConnectionOwner::Storing(session_id),
+        _ => ConnectionOwner::SessionTask(session_id),
+    };
+    remember_proxy_connection(connection_id, owner, abort.clone());
     remember_session_task(session_id, connection_id, reason, abort);
     let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     tokio::spawn(async move {
@@ -12050,7 +12053,7 @@ pub async fn drain_proxy_connections(timeout: Duration) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    for connection in connections_where(|_| true) {
+    for connection in connections_where(|owner| !matches!(owner, ConnectionOwner::Storing(_))) {
         connection.abort();
     }
 
@@ -16596,7 +16599,7 @@ mod tests {
     async fn a_tracked_task_that_panics_leaves_no_connection_behind() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let session_id = Uuid::new_v4();
-        let left = || connections_where(|owner| owner == ConnectionOwner::SessionTask(session_id));
+        let left = || connections_where(|owner| owner == ConnectionOwner::Storing(session_id));
         spawn_tracked_proxy_task(session_id, PROXY_WORK_CAPTURE_TASK, async move {
             panic!("a task of this test panics");
         });
@@ -17253,6 +17256,34 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(cut(Duration::from_millis(10)), 1);
         assert_eq!(abort_session_tracked_tasks(session), 1, "the tunnel");
+    }
+
+    // Another port for the proxy and a shutdown cut whatever was left after a
+    // moment, the task that stored an answered request too.
+    #[tokio::test]
+    async fn a_drain_lets_the_row_of_an_answered_request_be_stored() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let short = Duration::from_millis(100);
+        for is_shutdown in [false, true] {
+            let session = Uuid::new_v4();
+            let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+            spawn_tracked_proxy_task(session, PROXY_WORK_TUNNEL, async move {
+                let _cut = cut;
+                std::future::pending::<()>().await;
+            });
+            let (stored, is_stored) = tokio::sync::oneshot::channel();
+            spawn_tracked_proxy_task(session, PROXY_WORK_CAPTURE_TASK, async move {
+                let _ = is_cut.await;
+                tokio::time::sleep(short / 2).await;
+                let _ = stored.send(());
+            });
+            if is_shutdown {
+                drain_proxy_connections(short).await;
+            } else {
+                drain_main_listener(session, short).await;
+            }
+            is_stored.await.expect("what stores the row was cut");
+        }
     }
 
     // A page with a WebSocket had each forced switch, and each close of a session
