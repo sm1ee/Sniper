@@ -5801,7 +5801,8 @@ function syncPendingReplayTabRenameFromDom() {
 
 function syncActiveHttpReplayDraftFromDom() {
   const tab = getActiveReplayTab();
-  if (!tab || tab.type === "websocket") return false;
+  // Blank since the session was opened, until Replay is drawn: that is no edit.
+  if (!tab || tab.type === "websocket" || !renderedHttpReplayDraftOwner) return false;
   let changed = false;
   if (state.replayMessageViews.request !== "hex") {
     const cv = getCMView("replayReq");
@@ -29558,6 +29559,8 @@ function isPreservedHttpReplayVersionSource(tab, sourceText, editorIdentity, ver
 function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
   if (!tab || tab.type === "websocket" || tab.id !== state.activeReplayTabId) return true;
   const draftOwner = getRenderedHttpReplayDraftOwner(tab);
+  // Nothing was drawn since the session was opened, so the fields are blank.
+  if (!renderedHttpReplayDraftOwner) return true;
 
   // Read every control before touching the model: normal editor synchronization
   // also refreshes the toolbar and can erase a different, still-invalid draft.
