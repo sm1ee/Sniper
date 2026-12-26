@@ -4065,6 +4065,10 @@ fn generic_secret_candidate_looks_like_secret(captures: &regex::Captures<'_>) ->
     let Some(value) = captured_secret_value(captures) else {
         return false;
     };
+    // Guess parameters sent it, under a name such as `client_secret`.
+    if crate::access::has_random_name(value) {
+        return false;
+    }
     let normalized = normalize_secret_candidate(value);
     if normalized.len() < 16 {
         return false;
@@ -12110,6 +12114,9 @@ mod tests {
             "<p>Brazil: Visa card 4000000760000002</p>",
             &format!(r#"{{"client_secret":"pi_{stripe}"}}"#),
             &format!(r#"{{"client_secret":"seti_{stripe}"}}"#),
+            // What Guess parameters sent, in a page that repeats its query.
+            "<a href='?client_secret=7-k7596b93b46a441e'>2</a>",
+            "<a href='?api_secret=7-k8f862fc6a454797&amp;q=1'>2</a>",
         ] {
             assert_eq!(titles(body), Vec::<String>::new(), "{body}");
         }

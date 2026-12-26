@@ -316,7 +316,7 @@ fn random_name() -> String {
 }
 
 /// Whether such a name stands in a path.
-fn has_random_name(path: &str) -> bool {
+pub(crate) fn has_random_name(path: &str) -> bool {
     let is_one = |part: &str| {
         let digits = part.strip_prefix('k').unwrap_or_default();
         digits.len() == 15 && digits.bytes().all(|it| it.is_ascii_hexdigit())
