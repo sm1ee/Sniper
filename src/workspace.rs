@@ -198,6 +198,10 @@ pub struct FuzzerWorkspaceState {
     pub target_request_authority: Option<String>,
     pub notice: String,
     pub request_text: String,
+    /// The saved sign-in whose values the request was given. An attack takes
+    /// the newer ones of that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
     pub payloads_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<FuzzerDraftOptions>,
@@ -699,6 +703,14 @@ mod tests {
     };
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn a_draft_without_a_sign_in_is_written_as_before() {
+        let written = serde_json::to_value(FuzzerWorkspaceState::default()).unwrap();
+        assert_eq!(written.get("sign_in"), None);
+        let read: FuzzerWorkspaceState = serde_json::from_value(written).unwrap();
+        assert_eq!(read.sign_in, None);
+    }
 
     #[test]
     fn a_fuzzer_draft_keeps_how_it_sends() {

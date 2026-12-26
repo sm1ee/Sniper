@@ -653,6 +653,11 @@ When `user B looks signed out` stands above a response, sign in again in that
 session's browser and press **Update**. Sniper puts a sign-in only on a request to a host it
 was saved for. The values are in the session's folder and go with the session.
 
+A sign-in with a token that names its account (a JWT) follows that session's browser by
+itself: when the browser gets a new token, the next request that Sniper signs in has it,
+also halfway through a Fuzzer attack or a check. Any other sign-in, and a value you typed
+over, stays as it is until you change it.
+
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
 sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes

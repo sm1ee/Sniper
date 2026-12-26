@@ -176,8 +176,12 @@
     }
     button.addEventListener("click", update);
 
-    // The name that the request of a tab goes out as.
-    const nameOf = async (tab) => (await call("/api/sign-ins/for", app.draft(tab))).carries;
+    // The name that a request goes out as, also with values that were renewed since.
+    async function nameFor(draft) {
+      const { carries, had } = await call("/api/sign-ins/for", draft);
+      return carries || had;
+    }
+    const nameOf = (tab) => nameFor(app.draft(tab));
 
     // Typing asks once, when it pauses. Another tab is named at once.
     function showName() {
@@ -192,7 +196,7 @@
       }, isSame ? 300 : 0);
     }
 
-    return { drawMenu, nameOf, save, signIn, sync };
+    return { drawMenu, nameFor, nameOf, save, signIn, sync };
   }
 
   const api = { ago, createController };

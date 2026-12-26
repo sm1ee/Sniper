@@ -63,6 +63,7 @@ use crate::{
     proxy,
     sequence::{value_taken, ExtractionRule, Place, PlaceReader},
     session::SessionContext,
+    sign_ins,
     state::AppState,
     store::TransactionStore,
 };
@@ -1145,6 +1146,7 @@ pub async fn start_attack(
         .await;
     let (cancel, cancelled) = watch::channel(false);
     let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    let sign_in = sign_in_of(&state, &session, &template, target.as_ref()).await;
     let run = Arc::new(AttackRun {
         state,
         session: Arc::clone(&session),
@@ -1163,6 +1165,7 @@ pub async fn start_attack(
         unsaved: Notify::new(),
         by_agent: options.by_agent,
         unspaced: options.unspaced,
+        sign_in,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -1223,6 +1226,30 @@ struct AttackRun {
     unsaved: Notify,
     by_agent: bool,
     unspaced: Vec<usize>,
+    /// The saved sign-in that the template has, and the place it goes to.
+    sign_in: Option<(String, String)>,
+}
+
+/// The saved sign-in whose newest values the requests of an attack get: the one
+/// that the template has the values of, or had when its draft was given them
+/// under that name. What was typed over one is no sign-in's.
+async fn sign_in_of(
+    state: &AppState,
+    session: &SessionContext,
+    template: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Option<(String, String)> {
+    let place = sign_ins::place(template, target).ok()?;
+    let carried = state.sign_ins.carried(&template.headers, &place);
+    let name = match carried {
+        Some(name) => name,
+        None => {
+            let named = session.workspace.snapshot().await.fuzzer.sign_in;
+            let had = state.sign_ins.had(&template.headers, &place);
+            had.filter(|name| named.as_ref() == Some(name))?
+        }
+    };
+    Some((name, place))
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -1370,8 +1397,13 @@ impl AttackRun {
             position,
             matched: false,
         };
+        let mut template = Cow::Borrowed(&self.template);
+        if let Some((name, place)) = &self.sign_in {
+            let now = sign_ins::renewed(&self.state, Some(name), place, &template).await;
+            template = Cow::Owned(now);
+        }
         let request = match build_request_with(
-            &self.template,
+            &template,
             &payloads,
             position,
             self.url_encode,
@@ -1846,7 +1878,11 @@ fn encode_form_payload(payload: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::AppConfig, model::BodyEncoding, state::AppState};
+    use crate::{
+        config::AppConfig,
+        model::{BodyEncoding, TransactionRecord},
+        state::AppState,
+    };
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -3364,6 +3400,108 @@ mod tests {
         }
     }
 
+    /// A token of an account, as a browser gets a new one every few minutes.
+    fn bearer(account: &str, at: u32) -> HeaderRecord {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let claims = serde_json::json!({ "sub": account, "iat": at, "exp": at + 300 });
+        let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+        HeaderRecord {
+            name: "Authorization".to_string(),
+            value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.c2lnbmF0dXJl"),
+        }
+    }
+
+    fn sent_by_a_browser(template: &EditableRequest, header: HeaderRecord) -> TransactionRecord {
+        let mut asked = MessageRecord::from_headers_and_body(&Default::default(), &[], 0);
+        asked.headers = vec![header];
+        TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            template.scheme.clone(),
+            template.host.clone(),
+            "/api/me".to_string(),
+            Some(200),
+            1,
+            asked,
+            Some(MessageRecord::from_headers_and_body(
+                &Default::default(),
+                &[],
+                0,
+            )),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_attack_follows_the_sign_in_that_its_draft_has() {
+        let old = bearer("17", 1_760_000_000);
+        let saved = bearer("17", 1_760_000_300);
+        let newer = bearer("17", 1_760_000_600);
+        let typed = bearer("18", 1_760_000_300);
+        let marked = HeaderRecord {
+            value: format!("{}$payload$", saved.value),
+            ..saved.clone()
+        };
+        let named = Some("user A");
+        // What the draft has and the name beside it, and what goes out before
+        // and after the browser has a newer token.
+        for (draft, name, first, then) in [
+            (&saved, named, &saved, &newer),
+            // An agent sends its template, and writes the draft afterwards.
+            (&saved, None, &saved, &newer),
+            (&old, named, &saved, &newer),
+            // What an older draft has, and what the person typed.
+            (&old, None, &old, &old),
+            (&typed, named, &typed, &typed),
+            (&marked, named, &marked, &marked),
+        ] {
+            let (state, session, data_dir) = scratch_state("sign-in").await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut template = local_template(listener.local_addr().unwrap(), "/$payload$");
+            for header in [&old, &saved] {
+                let row = sent_by_a_browser(&template, header.clone());
+                let id = row.id;
+                session.store.insert(row).await;
+                let row = session.store.get(id).await.unwrap();
+                let sign_ins = &state.sign_ins;
+                sign_ins.save(session.id(), "user A", &row).await.unwrap();
+            }
+            let refreshed = sent_by_a_browser(&template, newer.clone());
+            let browser = Arc::clone(&session);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer).await;
+                    if browser.store.get(refreshed.id).await.is_none() {
+                        browser.store.insert(refreshed.clone()).await;
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+            let mut workspace = session.workspace.snapshot().await;
+            workspace.fuzzer.sign_in = name.map(String::from);
+            session.workspace.replace_snapshot(workspace).await;
+            template.headers = vec![draft.clone()];
+            let payloads = vec!["1".to_string(), "2".to_string(), "3".to_string()];
+            let attack = run_to_end(state, Arc::clone(&session), template, payloads, None).await;
+            let mut sent = Vec::new();
+            for result in &attack.results {
+                let row = session.store.get(result.transaction_id.unwrap()).await;
+                let headers = row.unwrap().request.headers;
+                let is_it = |it: &HeaderRecord| it.name.eq_ignore_ascii_case("authorization");
+                sent.push(headers.into_iter().find(is_it).unwrap().value);
+            }
+            let as_sent = |it: &HeaderRecord, payload| it.value.replace("$payload$", payload);
+            let expected = [as_sent(first, "1"), as_sent(then, "2"), as_sent(then, "3")];
+            assert_eq!(sent, expected, "{name:?} {}", draft.value);
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
     #[tokio::test]
     async fn a_delay_spaces_out_the_requests_even_with_several_allowed_at_once() {
         let addr = upstream(Duration::ZERO).await;
@@ -4198,6 +4336,7 @@ mod tests {
             unsaved: Notify::new(),
             by_agent: false,
             unspaced: Vec::new(),
+            sign_in: None,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(30),

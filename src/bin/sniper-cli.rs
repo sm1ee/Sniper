@@ -1477,7 +1477,9 @@ impl SignInArgs {
     }
 
     async fn change_draft(&self, api: &ApiClient, draft: &mut FuzzerWorkspaceState) -> Result<()> {
+        draft.sign_in = self.sign_in.clone();
         if !self.is_given() {
+            draft.sign_in = sign_in_of_draft(api, draft).await;
             return Ok(());
         }
         let parsed = read_fuzzer_draft(draft)?;
@@ -1497,6 +1499,25 @@ impl SignInArgs {
         }
         Ok(made)
     }
+}
+
+/// The saved sign-in that a new draft has, also by values that were renewed
+/// since. None where it cannot be told: the attack then goes out as written.
+async fn sign_in_of_draft(api: &ApiClient, draft: &FuzzerWorkspaceState) -> Option<String> {
+    let request = read_fuzzer_draft(draft).ok()?.request;
+    let target = fuzzer_active_target_for_request(draft, &request).ok()?;
+    let asked = json!({
+        "request": EditableRequest {
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+            ..request
+        },
+        "target": target,
+    });
+    let it: Value = api.post_json("/api/sign-ins/for", &asked).await.ok()?;
+    let name = it["carries"].as_str().or(it["had"].as_str());
+    name.map(String::from)
 }
 
 fn hide_sign_ins(value: &mut Value) {

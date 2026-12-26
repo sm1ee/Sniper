@@ -1037,6 +1037,7 @@ impl Tools {
                     .as_ref()
                     .map(|_| fuzzer_target_request_authority_for_request(&going.request));
                 fuzzer.request_text = text.clone();
+                fuzzer.sign_in = None;
                 let lists: Vec<_> = run
                     .payload_lists
                     .iter()

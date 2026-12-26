@@ -337,9 +337,9 @@ test("the page has what the script draws in", () => {
 });
 
 test("the head of the request names the sign-in that it carries, and nothing for none", async () => {
-  let carries = "user A";
+  let carries = "user A", had;
   const f = fixture({
-    "/api/sign-ins/for": () => ({ host: SHOP, names: [], carries }),
+    "/api/sign-ins/for": () => ({ host: SHOP, names: [], carries, had }),
     "/api/sign-ins": [saved("user A")],
     "/api/sign-ins/rename": (body) => { carries = body.to; return {}; },
   });
@@ -351,6 +351,12 @@ test("the head of the request names the sign-in that it carries, and nothing for
   for (let letter = 0; letter < 5; letter += 1) f.controller.sync();
   await nameSays(f, "");
   assert.equal(f.calls.length, before + 1);
+
+  // Its values were renewed since, and it is still the same account.
+  had = "user A";
+  f.controller.sync();
+  await nameSays(f, "user A");
+  had = undefined;
 
   // Another tab does not keep the name of the one before.
   carries = "user A";

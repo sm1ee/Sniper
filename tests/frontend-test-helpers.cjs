@@ -92,6 +92,10 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
       "followSequenceStepEdit", "setSequenceStepScheme", "setSequenceStepServer", "isLikelyIpv6Literal", "validateManualRepeaterTargetInput", "explicitAuthorityPort", "normalizeFuzzerTargetOverride", "normalizeRepeaterTargetInput", "authorityToTargetState", "normalizePortValue", "stripIpv6Brackets", "defaultHttpPortForScheme", "urlTargetOfEdit", "requestUrlTarget"])];
   }
+  // A new draft of the Fuzzer asks whose sign-in it has.
+  if (["openFuzzerFromReplay", "openFuzzerFromRecord", "openFuzzerFromPacket", "readFuzzerSavedRun"].some(name => names.includes(name)) && !("nameFuzzerSignIn" in globals)) {
+    names = [...new Set([...names, "nameFuzzerSignIn"])];
+  }
   if (["resetFuzzer", "confirmFuzzerReset"].some(name => names.includes(name))) names = [...new Set([...names, "openedFuzzerBase"])];
   if (names.includes("updateFuzzerRequestText")) {
     names = [...new Set([...names, "followFuzzerRequestEdit", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",

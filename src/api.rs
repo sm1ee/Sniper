@@ -4768,6 +4768,7 @@ fn merge_workspace_keepalive_fuzzer(
     }
     if !incoming.request_text.is_empty() {
         current.request_text = incoming.request_text;
+        current.sign_in = incoming.sign_in;
     }
     if !incoming.payloads_text.is_empty() {
         current.payloads_text = incoming.payloads_text;

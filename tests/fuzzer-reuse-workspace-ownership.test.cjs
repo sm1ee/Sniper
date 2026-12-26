@@ -35,7 +35,7 @@ function fixture({ shown = true } = {}) {
   });
   for (const name of ['fuzzerResultsWorkflowState', 'fuzzerSavedReadOwner', 'readFuzzerSavedRun',
     'reusableSniperPayloads', 'normalizeFuzzerAttackRecord', 'jsonArray', 'invalidateFuzzerRun',
-    'setFuzzerAttackRecord', 'clearFuzzerAttackRecord', 'followRestoredFuzzerAttack', 'fuzzerBaseRequestFor']) {
+    'setFuzzerAttackRecord', 'clearFuzzerAttackRecord', 'nameFuzzerSignIn', 'followRestoredFuzzerAttack', 'fuzzerBaseRequestFor']) {
     const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));
     assert.ok(source, name); vm.runInContext(source[0], c);
   }

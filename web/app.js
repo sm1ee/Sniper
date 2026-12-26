@@ -878,6 +878,7 @@ const state = {
   sequencePastRuns: [],
   fuzzerBaseRequest: null,
   fuzzerSourceTransactionId: null,
+  fuzzerSignIn: null,
   fuzzerTarget: null,
   fuzzerTargetRequestText: null,
   fuzzerNotice: "",
@@ -4287,6 +4288,7 @@ function readFuzzerWorkspace(fuzzerWS) {
     fuzzerTargetRequestText: targetRequestText,
     fuzzerNotice: fuzzerWS.notice || "",
     fuzzerRequestText: fuzzerWS.request_text || "",
+    fuzzerSignIn: fuzzerWS.sign_in || null,
     fuzzerPayloadsText: fuzzerWS.payloads_text || "",
     ...fuzzerDraftOptions(fuzzerWS.options),
     fuzzerAttackRecordId: fuzzerWorkspaceAttackRecordId(fuzzerWS, legacyAttackRecord),
@@ -5049,6 +5051,7 @@ function snapshotFuzzerWorkspace(source) {
     target_request_authority: normalizeFuzzerTargetAuthority(source.fuzzerTargetRequestText),
     notice: source.fuzzerNotice || "",
     request_text: source.fuzzerRequestText || "",
+    ...(source.fuzzerSignIn ? { sign_in: source.fuzzerSignIn } : {}),
     payloads_text: source.fuzzerPayloadsText || "",
     options: {
       attack_type: pitchfork ? "battering_ram" : source.fuzzerAttackType || "sniper",
@@ -6566,6 +6569,7 @@ function resetSessionScopedUiState() {
   state.fuzzerRestoredRun = null;
   state.fuzzerBaseRequest = null;
   state.fuzzerSourceTransactionId = null;
+  state.fuzzerSignIn = null;
   state.fuzzerTarget = null;
   state.fuzzerTargetRequestText = null;
   state._fuzzerOpenedServer = null;
@@ -22740,6 +22744,7 @@ async function readFuzzerSavedRun(action) {
           state._fuzzerOpenedServer = { scheme: baseRequest.scheme, host: baseRequest.host, target };
           clearFuzzerAttackRecord();
           state.fuzzerNotice = `Check the ${target ? "" : "target and the "}HTTP version before you start.`;
+          nameFuzzerSignIn();
           scheduleWorkspaceStateSave();
           renderFuzzer();
         },
@@ -24663,6 +24668,21 @@ function initFuzzerSetupControls() {
   )));
 }
 
+// Keeps beside a new draft the name of the saved sign-in that it has, so that an
+// attack takes the values which that has by then. The server says the name.
+function nameFuzzerSignIn() {
+  state.fuzzerSignIn = null;
+  const signIns = globalThis.SniperSignIns?.controller;
+  if (!signIns) return;
+  const version = state.fuzzerDraftVersion, sessionId = currentSessionId();
+  const request = { ...state.fuzzerBaseRequest, body: "", body_encoding: "utf8", preview_truncated: false };
+  signIns.nameFor({ request, target: state.fuzzerTarget }).then((name) => {
+    if (!name || version !== state.fuzzerDraftVersion || sessionId !== currentSessionId()) return;
+    state.fuzzerSignIn = name;
+    scheduleWorkspaceStateSave();
+  }, () => {}); // One that has no host yet has none.
+}
+
 async function openFuzzerFromReplay() {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning) throw new Error("Wait for the current Fuzzer run to finish before replacing its request.");
@@ -24692,6 +24712,7 @@ async function openFuzzerFromReplay() {
   state._selectedFuzzerResultKey = null;
   hideFuzzerDetailPanel();
   setActiveTool("fuzzer");
+  nameFuzzerSignIn();
   scheduleWorkspaceStateSave();
   renderToolPanels();
 }
@@ -24773,6 +24794,7 @@ function openFuzzerFromRecord(record) {
   state._selectedFuzzerResultKey = null;
   hideFuzzerDetailPanel();
   setActiveTool("fuzzer");
+  nameFuzzerSignIn();
   scheduleWorkspaceStateSave();
   renderToolPanels();
 }
@@ -33457,6 +33479,7 @@ function openFuzzerFromPacket(source, captured) {
   state._selectedFuzzerResultKey = null;
   hideFuzzerDetailPanel();
   setActiveTool("fuzzer");
+  nameFuzzerSignIn();
   scheduleWorkspaceStateSave();
   renderToolPanels();
   });
