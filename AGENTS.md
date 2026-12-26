@@ -169,6 +169,12 @@ Changes that must land in more than one place:
   stops (activation, `finish_closing_session_port`, shutdown). A new way for a
   session to receive must do both. A listener that ran in a session nothing
   reaches would have nothing to stop it, and a delete would not wait for it.
+- **A move of the proxy holds new requests.** While the session it leaves
+  ends its work, a switch has `main_listener_gate` (`src/state.rs`) to itself,
+  for 300 ms at a time. Whatever comes in at the main listener gets its session
+  from `session_with_proxy_owner`, which announces the work before it lets go
+  of the gate. Read the active session another way there, and a move misses the
+  request: its row goes to the session that was left.
 - **A window shows a session; it does not follow the active one.** In
   `web/app.js`, `state.activeSession` is the session on screen and
   `state.viewedSessionId` the one the next load shows. Read and write by

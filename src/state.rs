@@ -2044,11 +2044,11 @@ impl AppState {
                 )));
             }
             // The journals have the traffic of the session that is left, so a move
-            // saves its small components alone, under the lock. Agents that share
+            // saves its small components alone, behind the gate. Agents that share
             // the proxy move it every few seconds, and a full save for each wrote
             // hundreds of megabytes. One that is needed all the same goes first:
-            // whatever asks for the active session waits while it is locked, each
-            // request to the main port too, and a large session takes seconds.
+            // each new request to the main port waits at the gate, and a large
+            // session takes seconds.
             // Ahead of the operation locks, which a read of the next session takes,
             // and of the wait for proxy work: a request that came during the save
             // would refuse the switch.
@@ -2077,7 +2077,7 @@ impl AppState {
                 } else {
                     None
                 };
-                // Its files are read ahead of the lock as well. Not for a session with
+                // Its files are read ahead of the gate as well. Not for a session with
                 // work and no context: that one is refused below.
                 if !crate::proxy::session_has_active_proxy_work(id) {
                     self.session_context_for_id_operation_locked(id).await?;
@@ -2127,8 +2127,7 @@ impl AppState {
                 }
                 if current.full_save_under_way() {
                     // It began since the wait above, and has all but what came
-                    // during it. Nothing that asks for the active session is to
-                    // wait for the end of it.
+                    // during it. No new request is to wait for the end of it.
                     current.schedule_state_persist();
                 } else {
                     self.persist_what_journals_lack(&current).await?;
