@@ -74,3 +74,13 @@ test("the largest text cuts no column of the frames and pushes nothing of Replac
   // The hidden Save keeps its place, so a second line would start with Delete.
   assert.match(bodies("#matchReplaceEditorHeader .toolbar-actions").join(), /flex: none;\s*flex-wrap: nowrap;/);
 });
+
+// At 1100x700 with both side panels, each message had the height of one line.
+test("a request and a response that lie one over the other get more than half of a low window", () => {
+  // The table's own floor, or its last row runs over the head of the request.
+  assert.match(bodies(".traffic-region").join(), /min-height: 140px/);
+  assert.match(bodies(".proxy-shell").at(-1), /minmax\(140px, 1fr\)/);
+  assert.match(bodies(".proxy-shell").at(-1), /minmax\(180px, var\(--workbench-pane-height, 54vh\)\)/);
+  assert.match(css, /@container workspace \(max-width: 560px\) \{\s*\.proxy-shell \{/);
+  assert.ok(css.lastIndexOf(".proxy-shell {") > css.indexOf("@media (max-height: 760px)"), "after the rules for a low window");
+});

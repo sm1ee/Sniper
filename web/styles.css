@@ -9653,6 +9653,19 @@ button.utility-button.replay-tab-add {
   }
 }
 
+/* Both messages share this height where they stack, so it is more than that of
+   two side by side. After the rules for a low window, which set it too. */
+@container workspace (max-width: 560px) {
+  .proxy-shell {
+    grid-template-rows:
+      auto
+      auto
+      minmax(140px, 1fr)
+      1px
+      minmax(180px, var(--workbench-pane-height, 54vh));
+  }
+}
+
 @media (max-width: 560px) {
   .app-shell {
     padding: 0;
