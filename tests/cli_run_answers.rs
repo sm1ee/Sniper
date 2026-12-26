@@ -209,6 +209,21 @@ async fn what_the_server_refuses_is_not_said_to_be_applied_in_part() {
     }
 }
 
+/// A script waits again after this one, and stops after any other failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_that_runs_out_of_time_is_told_from_a_failure() {
+    let fixture = Fixture::start().await;
+    for (queue, what) in [("intercept", "request"), ("response-intercept", "response")] {
+        let wait = ["capture", queue, "wait", "--timeout", "1"];
+        let (exit, answer) = fixture.command(&wait).await;
+        let error = &answer["error"];
+        assert_eq!((exit, &error["code"]), (1, &json!("TIMEOUT")), "{answer}");
+        assert_eq!(error["retryable"], true);
+        let says = format!("no {what} was intercepted within 1s");
+        assert_eq!(error["message"], says);
+    }
+}
+
 /// `--session-id` was forgotten, and what it names is there, in another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_of_another_session_is_said_to_be_missing_in_this_one() {

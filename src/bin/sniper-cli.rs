@@ -16468,6 +16468,18 @@ async fn intercept_queue_get<R: DeserializeOwned + Serialize>(
     print_json(&item)
 }
 
+/// A wait that ended with nothing: it only read, so a script may wait again.
+#[derive(Debug)]
+struct WaitRanOut(String);
+
+impl fmt::Display for WaitRanOut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WaitRanOut {}
+
 async fn intercept_queue_wait<S, R>(
     api: &ApiClient,
     base: &str,
@@ -16485,10 +16497,8 @@ where
         wait_for_first_intercept::<S>(api, &list_path, args.timeout, args.poll_interval, &id_of)
             .await?
     else {
-        return Err(anyhow!(
-            "no {noun} was intercepted within {}s",
-            args.timeout
-        ));
+        let what = format!("no {noun} was intercepted within {}s", args.timeout);
+        return Err(WaitRanOut(what).into());
     };
     let detail_path = session_query_path(&format!("{base}/{}", id_of(&summary)), session_id);
     let item: R = api.get_json(&detail_path).await?;
@@ -21813,6 +21823,15 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
             retryable: status >= 500,
             details: json!({ "status": status }),
             exit_code: if status < 500 { 5 } else { 6 },
+        }
+    } else if error.is::<WaitRanOut>() {
+        CliErrorPayload {
+            code: "TIMEOUT",
+            message,
+            hint: None,
+            retryable: true,
+            details: json!({}),
+            exit_code: 1,
         }
     } else if let Some(read) = error.downcast_ref::<ReadRequestError>() {
         CliErrorPayload {
