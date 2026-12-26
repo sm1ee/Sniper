@@ -3001,6 +3001,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    #[tokio::test]
+    async fn a_delete_that_is_refused_leaves_the_attack_running() {
+        let addr = upstream(Duration::from_millis(50)).await;
+        let (state, _active, data_dir) = scratch_state("delete-refused").await;
+        let beside = state.sessions.create_session(None).unwrap().id;
+        let session = state.session_context_for_id(beside).await.unwrap();
+        let options = FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::BatteringRam,
+            url_encode: false,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+            unspaced: Vec::new(),
+        };
+        let payloads: Vec<_> = (0..2000).map(|n| n.to_string()).collect();
+        let template = local_template(addr, "/$payload$");
+        let sending = state.clone();
+        let started = start_attack(
+            sending,
+            Arc::clone(&session),
+            template,
+            payloads,
+            None,
+            None,
+            None,
+            options,
+        )
+        .await
+        .unwrap();
+
+        let work = crate::proxy::PROXY_WORK_REPLAY;
+        let replay = crate::proxy::remember_active_proxy_session_owner(beside, work);
+        let refused = state.delete_session(beside).await.unwrap_err().to_string();
+        assert!(refused.contains("still running"), "{refused}");
+        let attack = session.fuzzer.get(started.id).await.unwrap();
+        assert!(attack.running, "{:?}", attack.status);
+
+        // The attack alone does not keep the session.
+        drop(replay);
+        state.delete_session(beside).await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // The payload that breaks a server in the middle of its answer is the one
     // looked for, and its row had a 502 of Sniper's own.
     #[tokio::test]

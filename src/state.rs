@@ -2388,6 +2388,12 @@ impl AppState {
             let contexts = self.session_contexts.lock().await;
             contexts.get(&id).cloned()
         };
+        // Other work refuses the delete, before anything is stopped for it.
+        if crate::proxy::session_has_work_where(id, |reason| {
+            reason != crate::proxy::PROXY_WORK_CAPTURE_TASK
+        }) {
+            anyhow::bail!("cannot delete a session while proxy activity is still running");
+        }
         // The Fuzzer and Check access store every exchange, each with a brief
         // tracked scan, so they end before the session is checked for proxy work.
         if let Some(session) = cached_session.as_ref() {

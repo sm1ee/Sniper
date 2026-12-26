@@ -12325,7 +12325,10 @@ fn pending_persist_session_count_where(state: &AppState, matches: &impl Fn(Uuid)
 /// finish, and then for what it cut to unwind.
 const SESSION_PORT_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-fn session_has_work_where(session_id: Uuid, matches: impl Fn(&'static str) -> bool) -> bool {
+pub(crate) fn session_has_work_where(
+    session_id: Uuid,
+    matches: impl Fn(&'static str) -> bool,
+) -> bool {
     let owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
