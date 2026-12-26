@@ -2692,14 +2692,6 @@ function bindEvents() {
         selectFuzzerResultIndex(selectedIndex, { scroll: true });
         return;
       }
-      if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
-        const row = els.fuzzerResultsBody.querySelector(".fuzzer-result-selected");
-        if (!row) return;
-        e.preventDefault();
-        const { left, bottom } = row.getBoundingClientRect();
-        row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
-        return;
-      }
       const step = e.isComposing ? 0 : tableArrowStep(e);
       if (!step) return;
       e.preventDefault();
@@ -39228,6 +39220,25 @@ function bindButtonNames() {
   for (const kind of ["pointerdown", "keydown", "scroll"]) document.addEventListener(kind, hide, true);
 }
 bindButtonNames();
+
+// The menu key, or Shift+F10, opens the menu of the chosen row: the session
+// that has the focus in the sidebar, or that of the list on screen.
+function onRowMenuKey(event) {
+  if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+  if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || getActiveModalAction()) return;
+  let row = event.target.closest?.(".session-sidebar-row, .session-sidebar-group-toggle");
+  if (!row) {
+    if (isEditableTarget(event.target)) return;
+    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody]
+      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected"))
+      .find((chosen) => chosen?.getClientRects().length);
+  }
+  if (!row) return;
+  event.preventDefault();
+  const { left, bottom } = row.getBoundingClientRect();
+  row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
+}
+document.addEventListener("keydown", onRowMenuKey);
 
 // ↑/↓ walk the menu that is open; the list behind it took them before. The
 // menus a button opens have keys of their own.

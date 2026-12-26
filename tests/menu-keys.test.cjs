@@ -71,3 +71,38 @@ test("a press on a row of a ⋯ menu closes it and leaves the focus on the ⋯, 
   c.onMoreMenuClick({ target: outside });
   assert.deepEqual([menu.open, focused], [false, 1]);
 });
+
+// The menu key, or Shift+F10, had a menu in the Fuzzer's results alone.
+test("the menu key opens the menu of the chosen row of the list on screen", () => {
+  const marks = { websocketFramesBody: "tr.frame-selected", fuzzerResultsBody: "tr.fuzzer-result-selected" };
+  const list = (name, { chosen = true, drawn = true } = {}) => {
+    const row = { name, getClientRects: () => (drawn ? [1] : []), getBoundingClientRect: () => ({ left: 10, bottom: 40 }),
+      dispatchEvent(event) { opened.push([name, event.type, event.clientX, event.clientY]); } };
+    return { querySelector: (selector) => (chosen && selector.includes(marks[name] || "tr.selected") ? row : null), row };
+  };
+  let opened = [];
+  const press = (els, { key = "ContextMenu", shiftKey = false, target = "body", dialog = null, extra = {} } = {}) => {
+    opened = [];
+    const names = ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody"];
+    const c = loadFunctions(["onRowMenuKey"], {
+      els: { ...Object.fromEntries(names.map((name) => [name, list(name, { drawn: false })])), ...els },
+      getActiveModalAction: () => dialog, isEditableTarget: (at) => at === "field" || !!at.closest,
+      MouseEvent: class { constructor(type, init) { Object.assign(this, { type }, init); } },
+    });
+    const event = { key, shiftKey, target, taken: false, preventDefault() { this.taken = true; }, ...extra };
+    c.onRowMenuKey(event);
+    return [opened, event.taken];
+  };
+  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody"]) {
+    assert.deepEqual(press({ [name]: list(name) }), [[[name, "contextmenu", 26, 40]], true]);
+  }
+  const http = { historyTableBody: list("http") };
+  assert.equal(press(http, { key: "F10", shiftKey: true })[1], true);
+  // A row of the sidebar has the focus itself.
+  const session = list("session").row;
+  assert.deepEqual(press(http, { target: { closest: () => session } })[0].map(([name]) => name), ["session"]);
+  for (const options of [{ key: "F10" }, { key: "Enter" }, { target: "field" }, { target: { closest: () => null } }, { dialog: {} }, { extra: { isComposing: true } }, { extra: { metaKey: true } }]) {
+    assert.deepEqual(press(http, options), [[], false], JSON.stringify(options));
+  }
+  assert.deepEqual(press({ historyTableBody: list("http", { chosen: false }) }), [[], false]);
+});
