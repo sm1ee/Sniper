@@ -4473,7 +4473,8 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   if (removed.has(previousActiveId)) {
     // What is typed next must not reach the tab that takes its place.
     const focused = document.activeElement;
-    if (els.httpReplayToolbar?.contains(focused) || els.httpReplayWorkbench?.contains(focused)) focused.blur();
+    const fields = [els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel];
+    if (fields.some((it) => it?.contains(focused))) focused.blur();
     showToast(`"${replayTabStripLabel(local.get(previousActiveId))}" was closed elsewhere.`, "info", 6000);
     const index = visualIds.indexOf(previousActiveId);
     state.activeReplayTabId = visualIds.slice(0, index).reverse().find((id) => !removed.has(id))

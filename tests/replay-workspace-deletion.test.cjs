@@ -47,7 +47,7 @@ test("closing an inactive tab preserves current unsynced CodeMirror text and foc
 });
 
 test("closing the tab the person types in says so and takes the caret out", async () => {
-  for (const [field, working] of [["httpReplayWorkbench", false], ["httpReplayToolbar", true]]) {
+  for (const [field, working] of [["httpReplayWorkbench", false], ["httpReplayToolbar", true], ["wsReplayPanel", false]]) {
     const f = selectedFixture();
     f.context.agentController = { tabsChanged() {}, isWorking: () => working };
     const active = { blur() { f.document.activeElement = null; f.leftWith = f.state.activeReplayTabId; } };
