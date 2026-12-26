@@ -9,7 +9,7 @@
 
 use crate::{
     agent::hidden::looks_random,
-    model::{HeaderRecord, TransactionRecord},
+    model::{HeaderRecord, TransactionRecord, PARAMS_NOTE},
     response_changes::is_random,
     scanner::percent_decode,
 };
@@ -119,7 +119,10 @@ pub fn detect(record: &TransactionRecord) -> Vec<AuthSignal> {
             }
         }
     }
-    found.extend(url(&record.path));
+    // Most names in the address of a guess are the list's, `api_key` too.
+    if !record.notes.iter().any(|note| note == PARAMS_NOTE) {
+        found.extend(url(&record.path));
+    }
     found.sort();
     found.dedup();
     found
@@ -734,6 +737,17 @@ mod tests {
                 ("session_cookie", Some("PHPSESSID".into())),
             ]
         );
+    }
+
+    // A run sends `api_key` to each site, and `client_id` beside `response_type`.
+    #[test]
+    fn a_name_that_was_only_guessed_is_no_way_to_sign_in() {
+        let path = "/a?api_key=7-k7596b93b46a441e&response_type=7-k8f862fc6a454797&client_id=1";
+        let challenge = [("www-authenticate", "Basic")];
+        let mut row = record(path, &[], &challenge);
+        assert_eq!(detect(&row).len(), 3);
+        row.notes = vec![PARAMS_NOTE.to_string()];
+        assert_eq!(kinds(detect(&row)), [("basic", None)]);
     }
 
     #[test]
