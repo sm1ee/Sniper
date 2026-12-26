@@ -1178,6 +1178,19 @@ async fn a_sign_in_keeps_all_that_says_who_sends_it() {
 }
 
 #[tokio::test]
+async fn a_token_that_somebody_changed_is_no_newer_one() {
+    let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
+    let good = bearer(1_760_000_900);
+    // What a check of the signature is tried with, and 403 is a refusal of it.
+    let forged = good.replace("c2ln", "AAAA");
+    assert_ne!(good, forged);
+    for status in [200, 403] {
+        let (saved, later) = ([("Authorization", &*good)], [("Authorization", &*forged)]);
+        assert!(!followed(&saved, &later, status).await, "{status}");
+    }
+}
+
+#[tokio::test]
 async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
     use std::sync::atomic::Ordering;
     let app = App::new();

@@ -612,7 +612,8 @@ impl Host {
     /// name it, and all else that says who sent it is there and the same: a
     /// token can be that of an app, whose cookie tells who uses it. A token from
     /// before the saved one does not count, though another window can send it
-    /// later.
+    /// later, nor does one that says the same under another signature: that is
+    /// how somebody tries whether the signature is checked.
     fn is_followed_by(&self, record: &TransactionRecord) -> bool {
         if !self.is_renewed_by(record) {
             return false;
@@ -620,12 +621,13 @@ impl Host {
         let old = identity(&self.headers);
         let new = identity(&by_client(record).headers);
         let ends = |it: &Pair| claims(it)?.get("exp")?.as_f64();
-        let ends_sooner = |it: &Pair| {
+        let is_no_newer = |it: &Pair| {
             let was = old.iter().find(|(name, _)| *name == it.0);
-            was.is_some_and(|was| ends(it) < ends(was))
+            let is_it = |was: &Pair| ends(it) < ends(was) || it != was && claims(it) == claims(was);
+            was.is_some_and(is_it)
         };
         let has = |(name, _): &Pair| new.iter().any(|(it, _)| it == name);
-        names_the_account(&new, &old) && old.iter().all(has) && !new.iter().any(ends_sooner)
+        names_the_account(&new, &old) && old.iter().all(has) && !new.iter().any(is_no_newer)
     }
 
     /// Whether other headers sign in with the same credentials, by name. A
