@@ -102,7 +102,7 @@ test("a message is what was typed, without the break that the editor keeps on an
   const tab = { type: "websocket", wsMessageType: "text", wsEditorText: "" };
   const editor = { textContent: "", get innerText() { return this.textContent; } };
   const context = loadFunctions(["syncActiveWsReplayDraftFromDom", "wsMessageText", "setWsMessageHighlightText", "applyWsMessageJsonHighlight"], {
-    els: { wsMessageHighlight: editor }, getActiveReplayTab: () => tab, normalizeWsMessageType: (type) => type, scheduleWorkspaceStateSave() {},
+    els: { wsMessageHighlight: editor }, renderedWsReplayTab: tab, getActiveReplayTab: () => tab, normalizeWsMessageType: (type) => type, scheduleWorkspaceStateSave() {},
   });
   const typed = (shown) => { editor.textContent = shown; context.syncActiveWsReplayDraftFromDom(); return tab.wsEditorText; };
   assert.equal(typed("hello\n\n"), "hello\n");
@@ -114,6 +114,25 @@ test("a message is what was typed, without the break that the editor keeps on an
     assert.equal(typed(editor.innerText), message, JSON.stringify(message));
     assert.equal(typed(`x${editor.innerText}`), `x${message}`);
   }
+});
+
+// Opening a session draws none of Replay. The fields still have the WebSocket of
+// the session that was left, and the tab that is active now is another one.
+test("a WebSocket tab that was not drawn yet takes nothing from the fields", () => {
+  const tab = { type: "websocket", wsScheme: "wss", wsHost: "new.example.com", wsPort: "443", wsPath: "/new", wsMessageType: "text", wsEditorText: "new" };
+  const before = { ...tab };
+  const context = loadFunctions(["syncActiveWsReplayDraftFromDom", "wsMessageText"], {
+    els: {
+      wsSchemeSelect: { value: "ws" }, wsHostInput: { value: "old.example.com" }, wsPortInput: { value: "80" }, wsPathInput: { value: "/old" },
+      wsHandshakeHeaders: { value: "Host: old.example.com" }, wsMessageHighlight: { textContent: "old", innerText: "old" },
+    },
+    renderedWsReplayTab: { type: "websocket", wsHost: "old.example.com" }, getActiveReplayTab: () => tab,
+    validateWsReplayTargetInput: () => ({ valid: true }), setWsReplayTargetInputValidity() {}, refreshWsHandshakeHeadersForTarget() {},
+    normalizeWsReplayTargetFields: (scheme, host, port) => ({ scheme, host, port }), wsReplayDisplayHandshakeText: () => "Host: new.example.com",
+    normalizeWsMessageType: (type) => type, scheduleWorkspaceStateSave() {},
+  });
+  context.syncActiveWsReplayDraftFromDom();
+  assert.deepEqual({ ...tab }, before);
 });
 
 test("a message goes out when its tab is closed right after Send", async () => {

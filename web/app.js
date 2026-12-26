@@ -1111,6 +1111,8 @@ let workspaceSaveConflictPending = false;
 let workspaceConflictNotice = null;
 let workspaceStateGeneration = 0;
 let renderedHttpReplayDraftOwner = null;
+// The WebSocket tab that the fields of Replay show.
+let renderedWsReplayTab = null;
 let historyPacketViewer = null;
 let paneMenuOpen = null;
 const workspacePendingReplayCloses = new Map();
@@ -5855,7 +5857,8 @@ function syncActiveHttpReplayDraftFromDom() {
 
 function syncActiveWsReplayDraftFromDom() {
   const tab = getActiveReplayTab();
-  if (!tab || tab.type !== "websocket") return false;
+  // Fields that show the tab of another session say nothing about this one.
+  if (!tab || tab.type !== "websocket" || renderedWsReplayTab !== tab) return false;
   let changed = false;
   if (els.wsSchemeSelect && els.wsHostInput && els.wsPortInput && els.wsPathInput) {
     const rawPort = els.wsPortInput.value.trim();
@@ -37436,6 +37439,7 @@ function trimWsReplayFrames(tab) {
 function renderWsReplay() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket") return;
+  renderedWsReplayTab = tab;
 
   els.wsSchemeSelect.value = tab.wsScheme;
   els.wsHostInput.value = tab.wsHost;
