@@ -429,7 +429,7 @@ async fn a_page_can_tell_that_its_address_has_a_query() {
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     let nothing = "Nothing found.";
-    let cases: [(&str, Page, &str); 9] = [
+    let cases: [(&str, Page, &str); 10] = [
         ("ignored", |_| page(SHOES), nothing),
         (
             "a counter",
@@ -479,6 +479,15 @@ async fn nothing_is_written_in_doubt() {
             },
             "the server answers 429.",
         ),
+        // Every name was asked for to the end, it said, and nothing was found.
+        (
+            "it lets nobody in who asks so often",
+            |it| match it.at {
+                0..=6 => page(SHOES),
+                _ => status(403, "Blocked"),
+            },
+            "the request as it is answers 403 now.",
+        ),
         (
             "a 500 now and then",
             |it| match it.at % 7 {
@@ -494,7 +503,7 @@ async fn nothing_is_written_in_doubt() {
         eprintln!("{what}: {sent} requests: {told}");
         assert!(found.is_empty(), "{what}: {found:?}");
         match what {
-            "it has had enough" => {
+            "it has had enough" | "it lets nobody in who asks so often" => {
                 assert!(told.starts_with("Stopped after "), "{told}");
                 assert!(told.ends_with(expected), "{told}");
             }

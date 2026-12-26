@@ -691,7 +691,11 @@ impl Run {
             }
             self.base = base;
             // Three, as one more would not show that it is their number after all.
-            if self.refuses(&many(3 * cost("a_name_more"))).await?.is_some() {
+            if self
+                .refuses(&many(3 * cost("a_name_more")))
+                .await?
+                .is_some()
+            {
                 return Err(why);
             }
             if self.refuses(&many(self.room)).await?.is_none() {
@@ -756,7 +760,14 @@ impl Run {
                     self.unanswered.1 = MOVES.to_string();
                     break;
                 }
-                self.base = self.asker.first().await?;
+                let base = self.asker.first().await?;
+                if base.status != self.base.status {
+                    // What stands in front lets nothing through any more, so no
+                    // name would do anything from here on.
+                    let status = base.status.unwrap_or_default();
+                    return Err(format!("the request as it is answers {status} now"));
+                }
+                self.base = base;
                 left.push((names, false));
                 continue;
             }
