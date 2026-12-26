@@ -197,7 +197,7 @@ impl Look {
             number: record.sequence,
             path: record.path.clone(),
             status: record.status,
-            owner: sign_ins.carried(headers, place),
+            owner: sign_ins.had(headers, place),
         })
     }
 }
@@ -665,8 +665,8 @@ impl Run {
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
         if let Some(owner) = &look.owner {
-            let values = state.sign_ins.headers(owner, &self.plan.place)?;
-            sign_ins::renew(&mut request.headers, &values);
+            let place = &self.plan.place;
+            sign_ins::renew_as(state, owner, place, &mut request.headers).await?;
         }
         let asks = AtOnceRequest {
             request,

@@ -294,10 +294,9 @@ pub(super) async fn to_send_again(
     let place = place_of(&captured)?;
     let mut request = captured.editable_request();
     request.headers.retain(|header| !is_conditional(header));
-    let sign_in = state.sign_ins.carried(&request.headers, &place);
+    let sign_in = state.sign_ins.had(&request.headers, &place);
     if let Some(name) = &sign_in {
-        let values = state.sign_ins.headers(name, &place)?;
-        sign_ins::renew(&mut request.headers, &values);
+        sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
     }
     let request = AtOnceRequest {
         request,
@@ -532,6 +531,10 @@ fn short() -> String {
 /// Sends the requests of a check, counts them, and compares the answers.
 pub(super) struct Asker {
     pub(super) sender: Sender,
+    /// The saved sign-in that the requests carry, and where they go: a token can
+    /// end before the check does.
+    sign_in: Option<String>,
+    place: String,
     /// The request as it is, and whether its captured answer was one to somebody
     /// signed out.
     request: AtOnceRequest,
@@ -549,12 +552,16 @@ pub(super) struct Asker {
 impl Asker {
     pub(super) fn new(
         sender: Sender,
+        sign_in: &Option<String>,
+        place: &str,
         request: &AtOnceRequest,
         is_signed_out: bool,
         most: usize,
     ) -> Self {
         Self {
             sender,
+            sign_in: sign_in.clone(),
+            place: place.to_string(),
             request: request.clone(),
             is_signed_out,
             most,
@@ -572,7 +579,10 @@ impl Asker {
         if self.sent == self.most {
             return Err("all that was counted went out".to_string());
         }
-        let sent = self.sender.send(asks).await;
+        let mut newest = asks.clone();
+        let (state, sign_in) = (&self.sender.state, self.sign_in.as_ref());
+        newest.request = sign_ins::renewed(state, sign_in, &self.place, &asks.request).await;
+        let sent = self.sender.send(&newest).await;
         if sent.answer.request.is_none() {
             return Err(sent.answer.why.unwrap_or_default());
         }
@@ -1196,7 +1206,9 @@ async fn checked(
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, INPUTS_NOTE, |sender| async move {
-        let asker = Asker::new(sender, &plan.request, plan.is_signed_out, plan.sends());
+        let (sign_in, place) = (&plan.sign_in, &plan.place);
+        let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
+        let asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
         let run = Run { asker, plan };
         let outcome = serde_json::json!(run.go().await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {

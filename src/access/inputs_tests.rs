@@ -5,7 +5,7 @@ use serde_json::json;
 use url::form_urlencoded;
 
 use super::{
-    super::tests::{App, ADA},
+    super::tests::{renewing, token, App, ADA},
     *,
 };
 use crate::{
@@ -366,6 +366,17 @@ async fn a_value_that_reacts_is_told_with_its_proof() {
 }
 
 // It said "Gone" of what a check had found a moment ago.
+#[tokio::test]
+async fn a_token_that_was_renewed_meanwhile_is_taken() {
+    let (app, seen) = renewing(4, |_| page("nothing of it".to_string())).await;
+    let id = app.walk("/?q=shoe", &[("cookie", &token(1))]).await;
+    run(&app, id, json!({})).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let (before, since) = seen.split_at(4);
+    assert!(before.iter().all(|it| *it == token(1)));
+    assert!(since.len() > 3 && since.iter().all(|it| *it == token(301)));
+}
+
 #[tokio::test]
 async fn a_fault_that_is_found_again_is_still_there() {
     let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;

@@ -243,6 +243,62 @@ impl App {
     }
 }
 
+/// The cookie of an account whose token is a new one each few minutes.
+pub(super) fn token(at: u32) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let claims = json!({ "sub": "17", "iat": at, "exp": at + 300 });
+    let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+    format!("at=eyJhbGciOiJIUzI1NiJ9.{claims}.c2lnbmF0dXJl")
+}
+
+/// A shop where ada has the token of 1, and her browser that of 301 once a check
+/// has sent `after` requests. Also the cookies that came.
+pub(super) async fn renewing(
+    after: usize,
+    shop: fn(&str) -> axum::response::Response,
+) -> (App, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let browser = Arc::new(std::sync::OnceLock::<(
+        Arc<SessionContext>,
+        TransactionRecord,
+    )>::new());
+    let (cookies, waits) = (Arc::clone(&seen), Arc::clone(&browser));
+    let router = axum::Router::new().fallback(move |headers: HeaderMap, uri: Uri| {
+        let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+        let sent = {
+            let mut seen = cookies.lock().unwrap();
+            seen.push(cookie.unwrap_or_default().to_string());
+            seen.len()
+        };
+        let waits = Arc::clone(&waits);
+        async move {
+            if sent == after {
+                let (session, record) = waits.get().unwrap();
+                session.store.insert(record.clone()).await;
+            }
+            shop(uri.path())
+        }
+    });
+    let app = App::with(router).await;
+    app.save("ada", &token(1)).await;
+    let mut other = App::with(axum::Router::new()).await;
+    other.shop = app.shop;
+    let newer = other.walk("/", &[("cookie", &token(301))]).await;
+    let newer = other.session.store.get(newer).await.unwrap();
+    let _ = browser.set((Arc::clone(&app.session), newer));
+    (app, seen)
+}
+
+#[tokio::test]
+async fn the_owner_is_asked_with_the_token_that_the_browser_has_by_now() {
+    let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();
+    let (app, seen) = renewing(1, order).await;
+    let id = app.walk("/orders/1001", &[("cookie", &token(1))]).await;
+    app.check(json!({ "requests": [id], "signed_out": true }))
+        .await;
+    assert_eq!(*seen.lock().unwrap(), [token(1), String::new(), token(301)]);
+}
+
 fn verdicts(check: &AccessCheck) -> Vec<(&str, Option<Verdict>, Option<Verdict>, bool)> {
     let rows = check.rows.iter().map(|row| {
         let of = |it: Option<&AccessAnswer>| it.and_then(|it| it.verdict);

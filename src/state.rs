@@ -1103,6 +1103,21 @@ impl AppState {
         Ok(session)
     }
 
+    /// A session as it is in memory, or None where it is not. It is not loaded,
+    /// and no operation of the session is waited for.
+    pub(crate) async fn session_in_memory(&self, id: uuid::Uuid) -> Option<Arc<SessionContext>> {
+        let active = self.session().await;
+        if active.id() == id {
+            return Some(active);
+        }
+        for contexts in [&self.session_contexts, &self.read_only_session_contexts] {
+            if let Some(session) = contexts.lock().await.get(&id) {
+                return Some(session.clone());
+            }
+        }
+        None
+    }
+
     pub async fn is_current_session_context(&self, session: &Arc<SessionContext>) -> bool {
         let id = session.id();
         let active = self.session().await;

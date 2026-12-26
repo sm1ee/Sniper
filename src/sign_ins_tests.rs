@@ -999,6 +999,244 @@ async fn an_update_takes_the_newest_request_that_is_signed_in() {
     }
 }
 
+/// A token of an account from a time on, as the tests of `follow` need it.
+fn token_of(sub: &str, at: i64) -> String {
+    let place = "https://shop.example.com";
+    token(json!({ "iss": place, "sub": sub, "role": "user", "iat": at, "exp": at + 300 }))
+}
+
+const DEVICE: &str = "sid=aaaa1111bbbb2222";
+
+#[tokio::test]
+async fn a_sign_in_follows_its_account_before_something_goes_out() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let cookie = |device: &str, token: &str| format!("{device}; at={token}; theme=dark");
+    let (first, second) = (token_of("17", 1_760_000_900), token_of("17", 1_760_001_200));
+    let saved = row(shop, &[("Cookie", &cookie(DEVICE, &first))], 200, &[]);
+    let mut later = saved.started_at;
+    app.save(&home, "user A", saved).await.unwrap();
+    let opaque = row("https://api.example.com/", &[("Cookie", A)], 200, &[]);
+    app.save(&home, "user B", opaque).await.unwrap();
+
+    let goes_out = |name: &'static str, host: &'static str| {
+        let (state, home) = (Arc::clone(&app.state), Arc::clone(&home));
+        async move {
+            let mut request = draft("https", host, &[("Host", host)]);
+            let place = format!("https://{host}");
+            let put = put_as(&state, &home, &mut request, Some(name), &place).await;
+            put.unwrap();
+            request.headers[1].value.clone()
+        }
+    };
+    let ours = |host| goes_out("user A", host);
+    let mut add = |mut record: TransactionRecord| {
+        later += chrono::Duration::seconds(1);
+        record.started_at = later;
+        home.store.insert(record)
+    };
+    assert_eq!(ours("shop.example.com").await, cookie(DEVICE, &first));
+
+    // Another account, one with other rights, another browser, one whose
+    // token names nobody, a token from before, and what is said elsewhere,
+    // signed out, or by Sniper.
+    let sent = |cookie: String| row(shop, &[("Cookie", &cookie)], 200, &[]);
+    let admin = token(json!({ "iss": place, "sub": "17", "role": "admin", "iat": 1 }));
+    let elsewhere = "https://other.example.com/api/me";
+    let mut own = sent(cookie(DEVICE, &second));
+    own.notes.push(REPLAY_NOTE.to_string());
+    for (why, record) in [
+        (
+            "another account",
+            sent(cookie(DEVICE, &token_of("18", 1_760_001_200))),
+        ),
+        ("other rights", sent(cookie(DEVICE, &admin))),
+        (
+            "another browser",
+            sent(cookie("sid=cccc3333dddd4444", &second)),
+        ),
+        ("no account", sent(cookie(DEVICE, "9c8b7a6d5e4f3a2b1c0d"))),
+        (
+            "from before",
+            sent(cookie(DEVICE, &token_of("17", 1_760_000_000))),
+        ),
+        (
+            "elsewhere",
+            row(elsewhere, &[("Cookie", &cookie(DEVICE, &second))], 200, &[]),
+        ),
+        (
+            "signed out",
+            row(shop, &[("Cookie", &cookie(DEVICE, &second))], 401, &[]),
+        ),
+        ("by Sniper", own),
+    ] {
+        add(record).await;
+        assert_eq!(
+            ours("shop.example.com").await,
+            cookie(DEVICE, &first),
+            "{why}"
+        );
+    }
+    // The same place, by a value that names no account. Update takes it.
+    add(row(
+        "https://api.example.com/",
+        &[("Cookie", NEWER_B)],
+        200,
+        &[],
+    ))
+    .await;
+    assert_eq!(goes_out("user B", "api.example.com").await, A);
+    app.state
+        .sign_ins
+        .update("user B", None, &home.store)
+        .await
+        .unwrap();
+    assert_eq!(goes_out("user B", "api.example.com").await, NEWER_B);
+
+    let newer = sent(cookie(DEVICE, &second));
+    let number = add(newer).await;
+    assert_eq!(ours("shop.example.com").await, cookie(DEVICE, &second));
+    // Replay's "Sign in as" and `sniper-cli` get it from here.
+    let third = token_of("17", 1_760_001_500);
+    add(sent(cookie(DEVICE, &third))).await;
+    let asks = json!({ "request": draft("https", "shop.example.com", &[]), "name": "user A" });
+    let (_, text) = app.call("POST", "/api/sign-ins/put", asks).await;
+    let expected = headers(&[("Cookie", &cookie(DEVICE, &third))]);
+    assert_eq!(request_of(&text).headers, expected);
+    // The list says from when it is.
+    let list = app.state.sign_ins.list();
+    let host = &serde_json::to_value(&list[0]).unwrap()["hosts"][0];
+    assert_eq!(host["captured_at"], json!(later), "{number:?}");
+}
+
+#[tokio::test]
+async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
+    use std::sync::atomic::Ordering;
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
+    let saved = row(shop, &[("Authorization", &bearer(1_760_000_900))], 200, &[]);
+    app.save(&home, "user A", saved).await.unwrap();
+    let reads = || home.store.newest_reads.load(Ordering::Relaxed);
+    let before = reads();
+    let all_at_once = || async {
+        let sends = (0..16).map(|_| newest(&app.state, "user A", place));
+        for got in futures_util::future::join_all(sends).await {
+            got.unwrap();
+        }
+    };
+    for _ in 0..100 {
+        all_at_once().await;
+        // The Fuzzer's own rows go into the same history.
+        let mut own = row(shop, &[("Authorization", &bearer(1_760_001_200))], 200, &[]);
+        own.notes.push(REPLAY_NOTE.to_string());
+        home.store.insert(own).await;
+    }
+    assert_eq!(reads() - before, 1);
+    // What a client waits for says nothing yet.
+    let mut asked = row(shop, &[("Authorization", &bearer(1_760_001_200))], 200, &[]);
+    let answer = asked.response.take();
+    let id = asked.id;
+    home.store.insert(asked).await;
+    all_at_once().await;
+    assert_eq!(reads() - before, 1);
+    let answered = |record: &mut TransactionRecord| record.response = answer.clone();
+    home.store.update_record(id, answered).await.unwrap();
+    all_at_once().await;
+    let got = newest(&app.state, "user A", place).await.unwrap();
+    assert_eq!(got, headers(&[("Authorization", &bearer(1_760_001_200))]));
+    // Once for the answer, and once by the newer value.
+    assert_eq!(reads() - before, 3);
+}
+
+#[tokio::test]
+async fn a_value_that_was_renewed_is_still_the_one_of_its_sign_in() {
+    let mut app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let (old, new) = (bearer("17", 1_760_000_900), bearer("17", 1_760_001_200));
+    let first = row(
+        shop,
+        &[("Authorization", &old), ("Cookie", DEVICE)],
+        200,
+        &[],
+    );
+    app.save(&home, "user A", first).await.unwrap();
+    let mut second = row(
+        shop,
+        &[("Authorization", &new), ("Cookie", DEVICE)],
+        200,
+        &[],
+    );
+    second.started_at += chrono::Duration::seconds(1);
+    home.store.insert(second).await;
+    newest(&app.state, "user A", place).await.unwrap();
+
+    for again in [false, true] {
+        if again {
+            app.start_again();
+        }
+        let sign_ins = &app.state.sign_ins;
+        let had = |lines: &[(&str, &str)]| sign_ins.had(&headers(lines), place);
+        let name = Some("user A".to_string());
+        for bearer in [&old, &new] {
+            assert_eq!(had(&[("Authorization", bearer), ("Cookie", DEVICE)]), name);
+        }
+        // A finding can be that the old one still works.
+        let sent = headers(&[("Authorization", &old), ("Cookie", DEVICE)]);
+        assert_eq!(sign_ins.carried(&sent, place), None);
+        // One that the person typed over.
+        for typed in [
+            &bearer("18", 1_760_000_900),
+            "Bearer §token§",
+            "Bearer null",
+        ] {
+            assert_eq!(had(&[("Authorization", typed), ("Cookie", DEVICE)]), None);
+        }
+        assert_eq!(had(&[("Authorization", &old), ("Cookie", A)]), None);
+        // It can still work, so it stays where it was saved for, and out of
+        // what the agent reads.
+        let sent = draft("https", "x", &[("X-Old", &old)]);
+        let api = "https://api.example.com";
+        let check = |place| sign_ins.check(&sent, &sent.headers, place, &home);
+        assert!(check(api).await.is_err());
+        check(place).await.unwrap();
+        let token = old.strip_prefix("Bearer ").unwrap();
+        assert_eq!(sign_ins.values(|it| it == token).len(), 1);
+    }
+
+    // The name is given to another account. Its requests are not the old one's.
+    let theirs = bearer("18", 1_760_001_500);
+    let sent = [("Authorization", &*theirs), ("Cookie", DEVICE)];
+    let third = row(shop, &sent, 200, &[]);
+    app.save(&home, "user A", third).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let had = |lines: &[(&str, &str)]| sign_ins.had(&headers(lines), place);
+    assert_eq!(had(&sent).as_deref(), Some("user A"));
+    assert_eq!(had(&[("Authorization", &new), ("Cookie", DEVICE)]), None);
+}
+
+#[test]
+fn one_of_two_values_with_one_name_can_be_what_is_tried() {
+    let mut request = headers(&[("Cookie", &format!("{A}; sid=§1§")), ("X-Api-Key", "k-1")]);
+    let now = headers(&[("Cookie", B), ("X-Api-Key", "k-2")]);
+    renew(&mut request, &now);
+    let expected = headers(&[("Cookie", &format!("{A}; sid=§1§")), ("X-Api-Key", "k-2")]);
+    assert_eq!(request, expected);
+}
+
 #[tokio::test]
 async fn an_answer_an_error_and_the_event_log_have_no_value() {
     let app = App::new();

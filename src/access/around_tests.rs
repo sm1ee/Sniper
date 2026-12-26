@@ -7,7 +7,7 @@ use axum::{http::Uri, response::Html};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA, BOB},
+    super::tests::{renewing, token, App, ADA, BOB},
     *,
 };
 use crate::{model::AROUND_NOTE, runtime::RuntimeSettingsUpdate};
@@ -241,6 +241,17 @@ async fn what_another_sign_in_is_given_there_is_named() {
         (&json!("same_as"), &json!(number))
     );
     assert_eq!(first["way"], "X-Rewrite-URL: /admin/users");
+}
+
+#[tokio::test]
+async fn a_token_that_was_renewed_meanwhile_is_taken() {
+    let (app, seen) = renewing(4, |_| forbidden()).await;
+    let request = refused(&app, PATH, 403, &[("cookie", &token(1))]).await;
+    run(&app, request, false).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let (before, since) = seen.split_at(4);
+    assert!(before.iter().all(|it| *it == token(1)));
+    assert!(since.len() > 10 && since.iter().all(|it| *it == token(301)));
 }
 
 #[tokio::test]

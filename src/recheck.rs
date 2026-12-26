@@ -30,7 +30,7 @@ use crate::{
     proxy::{self, SentFrom},
     scanner::{ScannerFinding, MAX_SCANNER_FIELD_BYTES},
     session::SessionContext,
-    sign_ins::{self, SignIns},
+    sign_ins,
     state::AppState,
 };
 
@@ -258,7 +258,7 @@ pub(crate) struct Going {
 
 impl Going {
     async fn of(
-        sign_ins: &SignIns,
+        state: &AppState,
         session: &SessionContext,
         id: Uuid,
         saved: Option<&String>,
@@ -269,20 +269,21 @@ impl Going {
         let place = sign_ins::place_of(&record)?;
         // Its values tell it first: it can have another name since, and another
         // account the old one. The name tells it once its values are newer.
-        let carried = sign_ins.carried(&request.headers, &place);
-        let now = carried.into_iter().chain(saved.cloned()).find_map(|name| {
-            let values = sign_ins.headers(&name, &place).ok()?;
-            Some((name, values))
-        });
-        if let Some((_, values)) = &now {
-            sign_ins::renew(&mut request.headers, values);
+        let carried = state.sign_ins.carried(&request.headers, &place);
+        let mut now = None;
+        for name in carried.into_iter().chain(saved.cloned()) {
+            let renewed = sign_ins::renew_as(state, &name, &place, &mut request.headers);
+            if renewed.await.is_ok() {
+                now = Some(name);
+                break;
+            }
         }
         Ok(Self {
             request,
             source: id,
             asks_password: asks_password(&record),
             http_version: version_to_send_again(record.http_version.as_deref()),
-            sign_in: now.map(|(name, _)| name),
+            sign_in: now,
         })
     }
 }
@@ -309,7 +310,7 @@ impl Plan {
         let finding = finding.ok_or("There is no such finding.")?;
         let check = finding.check.as_ref();
         let check = check.ok_or("This finding has no control request to check it with.")?;
-        let going = |id, saved| Going::of(&state.sign_ins, session, id, saved);
+        let going = |id, saved| Going::of(state, session, id, saved);
         let attack = going(finding.record_id, check.sign_in.as_ref()).await?;
         let method = Method::from_bytes(attack.request.method.as_bytes());
         let (times, control) = match method.is_ok_and(|method| method.is_safe()) {

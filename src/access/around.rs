@@ -30,7 +30,7 @@ use super::{
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
-    model::{HeaderRecord, TrafficKind, TransactionRecord, AROUND_NOTE},
+    model::{EditableRequest, HeaderRecord, TrafficKind, TransactionRecord, AROUND_NOTE},
     recheck::{asks_password, is_cut},
     response_changes::{compare, text, Change, Stopped},
     scanner::percent_decode,
@@ -245,10 +245,9 @@ impl TryAround {
         let place = place_of(&captured)?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
-        let sign_in = state.sign_ins.carried(&request.headers, &place);
+        let sign_in = state.sign_ins.had(&request.headers, &place);
         if let Some(name) = &sign_in {
-            let values = state.sign_ins.headers(name, &place)?;
-            sign_ins::renew(&mut request.headers, &values);
+            sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
         }
         let refused = AtOnceRequest {
             request,
@@ -607,6 +606,11 @@ impl Run {
         }
     }
 
+    async fn renewed(&self, request: &EditableRequest) -> EditableRequest {
+        let Plan { sign_in, place, .. } = &self.plan;
+        sign_ins::renewed(&self.sender.state, sign_in.as_ref(), place, request).await
+    }
+
     async fn go(mut self) -> Result<Outcome, String> {
         let refused = self.plan.refused.clone();
         let (ways, most) = (self.plan.ways(), self.plan.sends());
@@ -637,7 +641,10 @@ impl Run {
         let gave = Arc::new(given_to_others(&self.sender.session, &self.plan).await);
         let was = refusal.status.unwrap_or_default();
         let (mut tried, mut stopped, mut silent) = (0, None, 0);
-        for pair in pairs {
+        for mut pair in pairs {
+            for asks in [&mut pair.asks, &mut pair.nowhere] {
+                asks.request = self.renewed(&asks.request).await;
+            }
             match self.ask(&pair, &refusal, &gave).await {
                 Ok(((came, why, same_as), answer)) => {
                     // Its row has a status all the same: the 502 of Sniper.
@@ -671,6 +678,8 @@ impl Run {
             // One server of several may refuse nothing, and its turn comes.
             let is_through = answers.iter().any(Tried::is_through);
             let times = if is_through { TURNS } else { 1 };
+            self.plan.refused.request = self.renewed(&refused.request).await;
+            let refused = self.plan.refused.clone();
             for _ in 0..times.min(most - self.sent) {
                 match self.send(&refused).await {
                     Ok(last) => {

@@ -323,10 +323,14 @@ pub struct TransactionStore {
     max_entries: Option<usize>,
     next_sequence: AtomicU64,
     next_event_sequence: AtomicU64,
+    /// See `client_answers`.
+    client_answers: AtomicU64,
     #[cfg(test)]
     before_transaction_event_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     pub(crate) site_map_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) newest_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// A persistence plan binds its records to the journal and file versions from
@@ -699,6 +703,10 @@ fn keep_located_bodies_on_disk(
             strip_transaction_bodies(record);
         }
     }
+}
+
+fn is_answer_to_a_client(record: &TransactionRecord) -> bool {
+    record.response.is_some() && !record.is_sent_by_sniper()
 }
 
 /// Ends when a row is in memory. A row that is given up meanwhile, as its task was
@@ -1602,10 +1610,13 @@ impl TransactionStore {
             next_event_sequence: AtomicU64::new(
                 max_seq.max(latest_event_sequence).saturating_add(1),
             ),
+            client_answers: AtomicU64::new(0),
             #[cfg(test)]
             before_transaction_event_hook: Mutex::new(None),
             #[cfg(test)]
             site_map_reads: Default::default(),
+            #[cfg(test)]
+            newest_reads: Default::default(),
         }
     }
 
@@ -1774,7 +1785,9 @@ impl TransactionStore {
                 .unsaved
                 .insert(record.id, self.latest_event_sequence());
         }
+        let is_client_answer = is_answer_to_a_client(&record);
         inner.push(record, summary.clone());
+        self.count_client_answer(is_client_answer);
         let mut retention_trimmed = false;
         if let Some(max_entries) = self.max_entries {
             retention_trimmed = inner.trim_to_max_entries(max_entries);
@@ -4060,6 +4073,8 @@ impl TransactionStore {
         &self,
         is: impl Fn(&TransactionRecord) -> bool,
     ) -> Option<TransactionRecord> {
+        #[cfg(test)]
+        self.newest_reads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().await;
         inner.entries.iter().rev().find(|it| is(it)).cloned()
     }
@@ -4640,7 +4655,9 @@ impl TransactionStore {
         if updated_record.unread != inner.entries[index].unread {
             inner.unread.note(&updated_record);
         }
+        let is_client_answer = is_answer_to_a_client(&updated_record);
         inner.entries[index] = updated_record;
+        self.count_client_answer(is_client_answer);
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.body_generations[index] = Uuid::new_v4();
         inner.summaries[index] = CachedSummary::new(summary.clone());
@@ -5187,6 +5204,19 @@ impl TransactionStore {
         locator: crate::session::BodyLocator,
     ) {
         self.inner.write().await.locators.insert(id, locator);
+    }
+
+    /// A number that is another one once a client of the proxy got an answer,
+    /// whatever Sniper sends itself: until then the clients say nothing new.
+    pub(crate) fn client_answers(&self) -> (Uuid, u64) {
+        let answers = self.client_answers.load(Ordering::Acquire);
+        (self.saved_cursor_generation, answers)
+    }
+
+    /// With `inner` locked, so that whoever sees the number sees the row too.
+    fn count_client_answer(&self, is_one: bool) {
+        let more = u64::from(is_one);
+        self.client_answers.fetch_add(more, Ordering::Release);
     }
 
     pub fn latest_sequence(&self) -> u64 {

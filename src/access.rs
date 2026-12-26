@@ -37,7 +37,7 @@ use crate::{
     proxy::{try_send_replay_request_for_session, SentFrom},
     scanner::percent_decode,
     session::SessionContext,
-    sign_ins::{looks_signed_out, of, put_as},
+    sign_ins::{looks_signed_out, of, put_as, renewed},
     state::AppState,
 };
 
@@ -764,7 +764,9 @@ impl Run {
         );
         request.headers.retain(|header| !is_conditional(header));
 
-        let owner = self.send(&request, record.id).await;
+        let sign_in = self.state.sign_ins.had(&request.headers, place);
+        let as_owner = || renewed(&self.state, sign_in.as_ref(), place, &request);
+        let owner = self.send(&as_owner().await, record.id).await;
         row.not_judged = owner.no_measure();
         row.owner_answer = Some(owner.answer.clone());
         if row.not_judged.is_some() {
@@ -783,7 +785,8 @@ impl Run {
             };
             others.push((who.cloned(), sent, token));
         }
-        let again = self.send(&request, record.id).await;
+        let own_request = as_owner().await;
+        let again = self.send(&own_request, record.id).await;
         row.not_judged = again.no_measure();
         let own = owner.record.zip(again.record);
         let own = own.filter(|_| row.not_judged.is_none()).map(Arc::new);
@@ -817,7 +820,7 @@ impl Run {
         row.stands_out =
             row.accounts.values().any(is_given) && row.signed_out.as_ref().is_none_or(is_kept);
         if let Some(own) = own.filter(|_| row.signed_out.as_ref().is_some_and(is_kept)) {
-            row.cache = self.ask_the_cache(&endpoint, &request, &own).await;
+            row.cache = self.ask_the_cache(&endpoint, &own_request, &own).await;
             row.stands_out |= row.cache.as_ref().is_some_and(is_given);
         }
         row
