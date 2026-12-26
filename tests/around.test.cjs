@@ -122,7 +122,7 @@ test("the menu has it for the row it is opened on", () => {
   const hidden = [];
   const rows = { r1: { method: "GET", status: 403 }, r2: { method: "GET", status: 200 } };
   const { openContextMenu } = loadFunctions(["openContextMenu"], {
-    SniperAround: { fits }, getHistoryItem: (id) => rows[id] || null, currentSessionId: () => "s1",
+    SniperAround: { fits }, SniperInputs: { guesses: () => false }, getHistoryItem: (id) => rows[id] || null, currentSessionId: () => "s1",
     createTransactionRecordMenuTarget() {}, renderContextMenuNotes() {}, loadUserNote() {}, positionContextMenu() {},
     contextMenuTargetId: null, contextMenuSessionId: null, contextMenuRecordTarget: null, contextMenuAnchor: null,
     els: {

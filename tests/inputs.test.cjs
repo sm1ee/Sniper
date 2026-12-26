@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 require("../web/at-once.js");
-const { open, sendsLine, valuesLine } = require("../web/inputs.js");
+const { guess, guesses, namesLine, open, sendsLine, valuesLine } = require("../web/inputs.js");
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
@@ -30,16 +30,20 @@ class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
   append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  // What leaves the page loses the focus, also when it comes back at once.
+  replaceChildren(...nodes) {
+    if (this.children.includes(Node.focused)) Node.focused = null;
+    this.children = nodes;
+  }
   setAttribute() {}
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
   all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
 }
 
-async function dialog(answer, preview = () => plan) {
+async function dialog(answer, preview = () => plan, show = open) {
   const it = { asked: [], opened: [], closes: 0 };
-  open({
+  show({
     document: { createElement: (tag) => new Node(tag) },
     sessionId: () => "s1",
     request: async (to, { body, signal }) => {
@@ -112,6 +116,59 @@ test("Stop ends it, and an error is said", async () => {
   it.button("Stop").listeners.click();
   await settle();
   assert.deepEqual([it.signal.aborted, it.closes], [true, 1]);
+});
+
+const names = (asked) => ({
+  number: 7, method: "GET", host: "http://shop.example.com", path: "/search?q=shoe", in: asked.in,
+  names: asked.in === "query" ? 1462 : 105, of_the_session: asked.in === "query" ? 12 : 0, usual: 11, planned: 212,
+});
+
+test("names go to the place that is chosen, and each opens its row", async () => {
+  assert.equal(namesLine(names({ in: "query" })), "GET /search: 1,462 names, 12 of them from this session");
+  const says = "2 names found. 1 name unclear: the page does not keep still.";
+  const values = [
+    { name: "X-Debug", came: "changes", says: "X-Debug changes the answer", request: "r9", number: 9 },
+    { name: "X-Lang", came: "comes_back", says: "X-Lang comes back in the page", request: "r8", number: 8 },
+  ];
+  const it = await dialog((asked) => ({ ...names(asked), says, finding: "f1", values }), names, guess);
+  const asks = { session_id: "s1", request: "r7" };
+  assert.deepEqual(it.asked, [["/api/access/params", { ...asks, in: "query", preview: true }]]);
+  assert.equal(Node.focused, it.button("Guess"));
+  const [query, headers] = it.page.all("input");
+  assert.deepEqual([query.checked, headers.checked], [true, false]);
+  headers.listeners.change();
+  assert.equal(it.button("Guess").disabled, true);
+  assert.equal(Node.focused, headers);
+  await settle();
+  assert.deepEqual(it.lines(), ["GET /search: 105 headers", "About 11 requests, at most 212, one after the other."]);
+  await it.submit();
+  assert.deepEqual(it.asked[2], ["/api/access/params", { ...asks, in: "headers" }]);
+  assert.deepEqual([query.disabled, headers.disabled], [true, true]);
+  assert.deepEqual(it.lines(), ["GET /search: 105 headers", says]);
+  assert.deepEqual(it.buttons(), [...values.map((it) => it.says), "Open in Findings", "Close"]);
+  assert.equal(Node.focused, it.button("Close"));
+  it.button("X-Debug changes the answer").listeners.click();
+  it.button("Open in Findings").listeners.click();
+  assert.deepEqual(it.opened, [["row", "r9"], ["finding", "f1"]]);
+});
+
+test("the count of a place that is no longer chosen is not shown", async () => {
+  const late = [];
+  const slow = (asked) => new Promise((done) => late.push(() => done(names(asked))));
+  const it = await dialog(() => null, slow, guess);
+  it.page.all("input")[1].listeners.change();
+  await settle();
+  late[1]();
+  await settle();
+  late[0]();
+  await settle();
+  assert.equal(it.lines()[0], "GET /search: 105 headers");
+  assert.equal(it.button("Guess").disabled, false);
+});
+
+test("only a GET or HEAD is guessed at", () => {
+  assert.deepEqual(["GET", "HEAD", "POST"].map((method) => guesses({ method })), [true, true, false]);
+  assert.equal(guesses(null), false);
 });
 
 function findings(listed, { shown = listed, hidden = [] } = {}) {

@@ -1,6 +1,7 @@
 // Check inputs: the dialog for one request, whose values each get a few signs
-// that a sound server takes for text. The server sends them, judges and lists
-// what it found (src/access/inputs.rs).
+// that a sound server takes for text. Guess parameters is the same one for names
+// that nothing shows. The server sends them, judges and lists what it found
+// (src/access/inputs.rs, src/access/params.rs).
 (function (root) {
   "use strict";
 
@@ -9,17 +10,46 @@
     `${method} ${path.split("?")[0]}: ${values.join(", ")}${more ? `. ${more} more are left out` : ""}`);
   const sendsLine = ({ usual, planned }) => `About ${usual} requests, at most ${planned}, one after the other.`;
   const CHANGES = "Each of these can change data.";
+  // "GET /search: 1,462 names, 12 of them from this session"
+  const namesLine = ({ method, path, in: place, names, of_the_session: own }) => {
+    const count = names.toLocaleString("en-US"), what = place === "headers" ? "headers" : "names";
+    return `${method} ${path.split("?")[0]}: ${count} ${what}${own ? `, ${own} of them from this session` : ""}`;
+  };
+  const guesses = (row) => ["GET", "HEAD"].includes(row?.method);
+
+  const INPUTS = { title: "Check inputs", start: "Check", route: "/api/access/inputs", line: valuesLine, places: [] };
+  const NAMES = {
+    title: "Guess parameters", start: "Guess", route: "/api/access/params", line: namesLine,
+    places: [["query", "Query"], ["headers", "Headers"]],
+  };
 
   // For the captured request with this id.
-  function open(app, id) {
+  function open(app, id, kind = INPUTS) {
     const session = app.sessionId();
-    const { backdrop, form, body, footer, element, button } = root.SniperAtOnce.frame(app.document, "Check inputs");
+    const { backdrop, form, body, footer, element, button } = root.SniperAtOnce.frame(app.document, kind.title);
     const warns = element("p", "recon-help recon-warning"), what = element("p", "recon-help at-once-what");
+    const places = element("div", "at-once-answers");
+    let place = kind.places[0]?.[0];
+    places.setAttribute("role", "radiogroup");
+    places.setAttribute("aria-label", "Where the names go");
+    const choices = kind.places.map(([value, label]) => {
+      const line = element("label", "recon-check"), input = element("input");
+      Object.assign(input, { type: "radio", name: "guessIn", value, checked: value === place });
+      input.addEventListener("change", () => {
+        place = value;
+        // A click does not focus it in WebKit, and Guess is off for a moment.
+        input.focus();
+        count();
+      });
+      line.append(input, element("span", "", label));
+      places.append(line);
+      return input;
+    });
     const says = element("p", "recon-help"), values = element("div", "at-once-answers around-ways");
     says.setAttribute("role", "status");
     values.hidden = true;
-    body.append(warns, what, says, values);
-    const send = button("primary-action", "Check"), cancel = button("secondary-action", "Cancel", () => close());
+    body.append(warns, ...(place ? [places] : []), what, says, values);
+    const send = button("primary-action", kind.start), cancel = button("secondary-action", "Cancel", () => close());
     send.type = "submit";
     send.disabled = true;
     footer.append(cancel, send);
@@ -36,9 +66,9 @@
     // The answer, or nothing when it is said why there is none.
     async function ask(asks) {
       try {
-        const response = await app.request("/api/access/inputs", {
+        const response = await app.request(kind.route, {
           method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: session, request: id, ...asks }), signal: going.signal,
+          body: JSON.stringify({ session_id: session, request: id, in: place, ...asks }), signal: going.signal,
         });
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send it. Try again.");
         return await response.json();
@@ -65,12 +95,31 @@
         return node;
       }));
       values.hidden = !told.length;
+      if (result.finding) {
+        footer.replaceChildren(button("secondary-action", "Open in Findings", () => {
+          close();
+          app.openFinding(result.finding);
+        }), cancel);
+      }
+    }
+
+    // Says what would go out.
+    async function count() {
+      send.disabled = true;
+      const answer = await ask({ preview: true });
+      // The other place was chosen in between.
+      if (!answer || answer.in !== place) return;
+      plan = answer;
+      if (plan.can_change) warns.textContent = CHANGES;
+      what.textContent = kind.line(plan);
+      say(sendsLine(plan));
+      send.disabled = false;
     }
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (send.disabled) return;
-      send.disabled = true;
+      for (const input of [send, ...choices]) input.disabled = true;
       cancel.textContent = "Stop";
       say("Sending…");
       // Whoever presses it has read the warning.
@@ -78,23 +127,18 @@
       if (going.signal.aborted) return;
       cancel.textContent = "Close";
       footer.replaceChildren(cancel);
-      cancel.focus();
       if (result) draw(result);
+      cancel.focus();
     });
     cancel.focus();
-    return ask({ preview: true }).then((answer) => {
-      if (!answer) return;
-      plan = answer;
-      if (plan.can_change) warns.textContent = CHANGES;
-      what.textContent = valuesLine(plan);
-      say(sendsLine(plan));
-      send.disabled = false;
+    return count().then(() => {
       // Enter must not send what can change data.
-      if (!plan.can_change) send.focus();
+      if (plan && !plan.can_change) send.focus();
     });
   }
 
-  const api = { open, sendsLine, valuesLine };
+  const guess = (app, id) => open(app, id, NAMES);
+  const api = { guess, guesses, namesLine, open, sendsLine, valuesLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperInputs = api;
 })(typeof window !== "undefined" ? window : globalThis);

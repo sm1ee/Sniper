@@ -11529,6 +11529,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .access-form .modal-body { display: grid; gap: 14px; }
 .at-once-what { overflow-wrap: anywhere; }
 .at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
+.at-once-answers[role="radiogroup"] { gap: 8px 20px; }
 /* Room for a line and a row of answers from the start: the dialog is centred, so
    its Send would go down under the hand that presses it again. */
 .access-form .at-once-says { min-height: 1.45em; }
