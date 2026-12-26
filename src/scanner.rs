@@ -4263,24 +4263,47 @@ fn sensitive_file_path_match_is_template(body: &str, m: &regex::Match<'_>) -> bo
         .any(|template_suffix| suffix.starts_with(template_suffix))
 }
 
+/// Whether a word about cards stands near the number, as a word of its own:
+/// `card_number`, `cardNumber`, "Visa". `span`, `company` and `discarded` have
+/// one in them and are none, and the name of a class or a tag says how a page
+/// looks: `<div class="card">` is a box.
 fn card_number_match_has_payment_context(body: &str, m: &regex::Match<'_>) -> bool {
+    static LOOKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\bclass(?:name)?(?:\\*["'])?\s*[=:]\s*(?:\\*"[^"]*|\\*'[^']*|[^\s>]+)|</?[a-z][\w:-]*"#,
+        )
+        .expect("valid class pattern")
+    });
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[A-Z]+[a-z]*|[a-z]+").expect("valid word pattern"));
     let start = previous_char_boundary(body, m.start().saturating_sub(96));
     let end = next_char_boundary(body, (m.end() + 48).min(body.len()));
-    let context = body[start..end].to_ascii_lowercase();
+    // A list of classes can begin long before the number.
+    let from = previous_char_boundary(body, start.saturating_sub(512));
+    let looks: Vec<_> = LOOKS.find_iter(&body[from..end]).collect();
+    let words: Vec<_> = WORD
+        .find_iter(&body[start..end])
+        .filter(|word| {
+            let at = start - from + word.start();
+            !looks.iter().any(|it| it.range().contains(&at))
+        })
+        .map(|word| word.as_str().to_ascii_lowercase())
+        .collect();
+    let words = format!(" {} ", words.join(" "));
     [
-        "card",
-        "credit",
-        "debit",
-        "payment",
-        "billing",
-        "pan",
-        "cc_number",
-        "card_number",
-        "visa",
-        "mastercard",
+        " card ",
+        " cardnumber ",
+        " cardno ",
+        " creditcard ",
+        " debitcard ",
+        " cc number ",
+        " ccnumber ",
+        " pan ",
+        " visa ",
+        " mastercard ",
     ]
     .iter()
-    .any(|needle| context.contains(needle))
+    .any(|word| words.contains(word))
 }
 
 fn luhn_valid(candidate: &str) -> bool {
@@ -11936,6 +11959,60 @@ mod tests {
                 .any(|finding| finding.title.contains("Possible Visa card number")),
             "Luhn-valid numbers need payment/card context before creating Findings"
         );
+    }
+
+    #[test]
+    fn a_card_number_needs_a_word_about_cards_near_it() {
+        let titles = |body: &str| -> Vec<String> {
+            let kind = if body.starts_with('{') {
+                "application/json"
+            } else {
+                "text/html"
+            };
+            let record = make_record(vec![], vec![("content-type", kind)], body, 200);
+            let found = findings_for_rule(&record, "disclosure").into_iter();
+            found.map(|finding| finding.title).collect()
+        };
+        // The number of a parcel, a post, a company or an order.
+        let long = format!(
+            r#"<div class="card {}" data-post-id="4539148803436467">"#,
+            "shadow ".repeat(30)
+        );
+        for body in [
+            "<p>Parcel <span>4539148803436467</span></p>",
+            r#"<div class="card" data-post-id="4539148803436467">"#,
+            "<div class=card data-post-id=4539148803436467>",
+            long.as_str(),
+            r#"<mat-card data-post-id="4539148803436467"></mat-card>"#,
+            r#"{"className":"card","children":"4539148803436467"}"#,
+            r#"{"html":"<li class=\"card\" data-id=\"4539148803436467\">"}"#,
+            r#"{"company":"Acme","reg_no":"4539148803436467"}"#,
+            r#"{"expanded":true,"orders":[{"id":"4539148803436467"}]}"#,
+            r#"{"discarded":false,"id":"4539148803436467"}"#,
+            r#"{"panel":"left","cardinality":3,"id":"4539148803436467"}"#,
+            r#"{"paymentId":"4539148803436467"}"#,
+            "<p>Order 4539148803436467</p><h2>Billing address</h2>",
+        ] {
+            assert_eq!(titles(body), Vec::<String>::new(), "{body}");
+        }
+        for body in [
+            r#"{"card_number":"4539148803436467"}"#,
+            r#"{"cardNumber":"4539148803436467"}"#,
+            r#"{"creditcard":"4539148803436467"}"#,
+            r#"{"card":{"holder":"A. Person","number":"4539148803436467"}}"#,
+            r#"{"maskedPan":null,"pan":"4539148803436467"}"#,
+            r#"{"accountPAN":"4539148803436467"}"#,
+            r#"<input name="cc-number" value="4539148803436467">"#,
+            "<p>Credit card: 4539 1488 0343 6467</p>",
+            "<td>Visa</td><td>4539148803436467</td>",
+            r#"<div class="card"><b>Card number</b> <span>4539148803436467</span></div>"#,
+        ] {
+            assert_eq!(
+                titles(body),
+                ["Possible Visa card number detected in response"],
+                "{body}"
+            );
+        }
     }
 
     #[test]
