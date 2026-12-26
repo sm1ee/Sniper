@@ -81,10 +81,10 @@ for (const zone of ["UTC", "America/New_York"]) {
     for (const [input, iso] of [
       ["1.2345", "1970-01-01T00:00:01.234Z"],
       ["-1.2345", "1969-12-31T23:59:58.766Z"],
-      ["8640000000000", "+275760-09-13T00:00:00.000Z"],
+      ["8640000000000.0", "+275760-09-13T00:00:00.000Z"],
       ["-8640000000000", "-271821-04-20T00:00:00.000Z"],
     ]) assert.equal(elements.time5.calculate(input), iso, input);
-    for (const input of ["8640000000001", "-8640000000001", "9".repeat(400)]) {
+    for (const input of ["8640000000001.0", "-8640000000001", "9".repeat(400)]) {
       for (const id of timeIds) assert.equal(elements[id].calculate(input), "", `${id}: ${input}`);
     }
   }));

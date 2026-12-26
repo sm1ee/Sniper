@@ -52,17 +52,30 @@ for (const zone of ["UTC", "America/New_York"]) {
     }
   }));
 
+  // JavaScript and most APIs write milliseconds: read as seconds, these were the year 55840.
+  test(`twelve and thirteen digits are milliseconds in ${zone}`, () => inZone(zone, () => {
+    const { update } = fixture();
+    for (const [input, iso, unix] of [
+      ["1700000000123", "2023-11-14T22:13:20.123Z", "1700000000.123"],
+      ["946684800000", "2000-01-01T00:00:00.000Z", "946684800"],
+      ["99999999999", "5138-11-16T09:46:39.000Z", "99999999999"],
+    ]) {
+      const shown = update("time", input);
+      assert.deepEqual([shown.time5, shown.time1], [iso, unix], input);
+    }
+  }));
+
   test(`decimal Time range is checked before sub-millisecond truncation in ${zone}`, () => inZone(zone, () => {
     const { update, elements, values } = fixture();
     for (const [input, milliseconds] of [
-      ["8640000000000", 8640000000000000], ["-8640000000000", -8640000000000000],
+      ["8640000000000.0", 8640000000000000], ["-8640000000000", -8640000000000000],
       ["+08640000000000.000000", 8640000000000000],
       ["-08640000000000.000000", -8640000000000000],
       ["8639999999999.999999999999", 8639999999999999],
       ["-8639999999999.999999999999", -8639999999999999],
     ]) assert.equal(elements.time5.calculate(input), new Date(milliseconds).toISOString(), input);
     for (const input of ["8640000000000.0001", "-8640000000000.0001", "8640000000000.001",
-      "-8640000000000.001", "8640000000001", "-8640000000001", "9".repeat(400),
+      "-8640000000000.001", "8640000000001.0", "-8640000000001", "9".repeat(400),
       "-" + "9".repeat(400), "8640000000000." + "0".repeat(400) + "1"]) {
       update("time", "1.001");
       for (const [id, value] of Object.entries(update("time", input))) assert.equal(value, "", `${id}: ${input}`);

@@ -11377,7 +11377,7 @@ function markEmptyDecoderOutputs() {
   els.toolsOutputNote.classList.toggle("hidden", !note);
 }
 
-// Why a tool has no result for an input, or not the one that was meant.
+// Why a tool has no result for an input.
 function decoderOutputsNote(tab, input, shown) {
   const { tabs } = window;
   if (input && !shown.length) {
@@ -11388,9 +11388,6 @@ function decoderOutputsNote(tab, input, shown) {
       [tabs.net]: "Not an IP address.",
       [tabs.jwt]: "Not a JWT or JSON.",
     }[tab] || "";
-  }
-  if (tab === tabs.time && /^\d{12,14}$/.test(input)) {
-    return `Read as seconds. As milliseconds it is ${new Date(Number(input)).toISOString()}.`;
   }
   // "Salted__" in Base64: what the ciphers here, and openssl, begin with.
   if (tab === tabs.cipher && input.startsWith("U2FsdGVkX1") && !shown.some((title) => title.endsWith(" decrypt"))) {
