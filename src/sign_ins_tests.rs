@@ -1166,6 +1166,18 @@ async fn a_sign_in_as_somebody_else_does_not_become_the_one_behind_it() {
 }
 
 #[tokio::test]
+async fn a_sign_in_keeps_all_that_says_who_sends_it() {
+    let bearer = |at: i64| format!("Bearer {}", token_of("web-app", at));
+    let user = "shopper=4f3a2b1c0d9e8f7a6b5c";
+    let (old, new) = (bearer(1_760_000_900), bearer(1_760_001_200));
+    let saved = [("Authorization", &*old), ("Cookie", user)];
+    let later = [("Authorization", &*new), ("Cookie", user)];
+    assert!(followed(&saved, &later, 200).await);
+    // The token is the app's, and nobody is signed in.
+    assert!(!followed(&saved, &later[..1], 200).await);
+}
+
+#[tokio::test]
 async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
     use std::sync::atomic::Ordering;
     let app = App::new();

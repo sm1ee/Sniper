@@ -609,7 +609,8 @@ impl Host {
     }
 
     /// Whether a later request of a client is of the same account: its tokens
-    /// name it, and all else that says who sent it is the same. A token from
+    /// name it, and all else that says who sent it is there and the same: a
+    /// token can be that of an app, whose cookie tells who uses it. A token from
     /// before the saved one does not count, though another window can send it
     /// later.
     fn is_followed_by(&self, record: &TransactionRecord) -> bool {
@@ -623,7 +624,8 @@ impl Host {
             let was = old.iter().find(|(name, _)| *name == it.0);
             was.is_some_and(|was| ends(it) < ends(was))
         };
-        names_the_account(&new, &old) && !new.iter().any(ends_sooner)
+        let has = |(name, _): &Pair| new.iter().any(|(it, _)| it == name);
+        names_the_account(&new, &old) && old.iter().all(has) && !new.iter().any(ends_sooner)
     }
 
     /// Whether other headers sign in with the same credentials, by name. A
