@@ -50,7 +50,7 @@ function fixture() {
         querySelectorAll: selector => selector === '.ext-var' ? inputs : selector === '.extraction-row' ? rows : [] };
     });
   } });
-  container.querySelectorAll = selector => selector === '.sequence-step-card' ? cards : selector === '.ext-add' ? cards.map(card => card.add) : selector === '.step-remove' ? cards.map(card => card.remove) : [];
+  container.querySelectorAll = selector => selector === '.sequence-step-card' ? cards : selector === '[data-add-ext]' ? cards.map(card => card.add) : selector === '.step-remove' ? cards.map(card => card.remove) : [];
   const nodes = new Map([['sequenceStepsContainer', container]]);
   document.getElementById = id => nodes.get(id) || nodes.set(id, node()).get(id);
   const c = loadFunctions(['sequenceExtractionGuidance', 'renderSequencePanel', 'renderSequenceList', 'sequenceDisplayName', 'sequenceNameInputValue', 'syncSequenceRunButton', 'addExtractionRule', 'removeExtractionRule', 'removeSequenceStep',

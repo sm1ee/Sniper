@@ -21,21 +21,21 @@ test("a text field's line breaks get their endings back", () => {
   assert.equal(withLineEndingsOf("a\nb", "a\nc\nb"), "a\nc\nb");
 });
 
-const field = (value) => ({ value, attributes: {}, setAttribute(name, set) { this.attributes[name] = set; } });
+const field = (value) => ({ value, attributes: {}, setAttribute(name, set) { this.attributes[name] = set; },
+  focus() { this.focused = true; }, setSelectionRange() {}, scrollIntoView() {} });
 const note = () => ({ textContent: "", hidden: true, classList: { toggle(_name, on) { this.owner.hidden = on; } } });
 function card(text) {
-  const parts = { ".step-scheme": { value: "" }, ".step-request-text": field(text), ".step-target": note(), ".step-target-text": { textContent: "" }, ".step-unset": note() };
+  const parts = { ".step-scheme": { value: "" }, ".step-request-text": field(text), ".step-target": note(), ".step-server": field(""), "[data-set-target]": note(), ".step-unset": note() };
   for (const part of Object.values(parts)) if (part.classList) part.classList.owner = part;
   return { parts, querySelector: (selector) => parts[selector] || null, querySelectorAll: () => [] };
 }
 function fixture(steps, texts) {
   const cards = texts.map(card);
   const state = { editingSequence: { id: "s", steps } };
-  const context = loadFunctions(["syncSequenceStepFromDom", "keepSequencePaste", "fuzzerRawOffsetForEditorOffset"], {
+  const context = loadFunctions(["syncSequenceStepFromDom", "sequenceRequestErrorMessage", "keepSequencePaste", "fuzzerRawOffsetForEditorOffset"], {
     state, URL, document: { getElementById: () => ({ querySelectorAll: () => cards }) },
     replayHttpVersionFromText: () => "", buildEditableRawRequest: (request) => request.raw,
     parseEditableRawRequest: (text, request) => ({ ...request, body: text.slice(text.indexOf("\n\n") + 2) }),
-    sequenceRequestErrorMessage: () => "",
   });
   return { state, cards, context };
 }
@@ -113,13 +113,39 @@ test("a step says where it connects when that is not its host", () => {
   ], [request.raw, request.raw, request.raw]);
   f.context.renderSequenceStepNotes();
   assert.equal(f.cards[0].parts[".step-target"].hidden, false);
-  assert.equal(f.cards[0].parts[".step-target-text"].textContent, "Connects to https://origin.example.com");
+  assert.equal(f.cards[0].parts[".step-server"].value, "https://origin.example.com");
   assert.equal(f.cards[1].parts[".step-target"].hidden, true);
   assert.equal(f.cards[2].parts[".step-target"].hidden, true);
   // The host is edited away from the target the step was made with.
   f.state.editingSequence.steps[1].request.host = "staging.example.com";
   f.context.renderSequenceStepNotes();
   assert.equal(f.cards[1].parts[".step-target"].hidden, false);
+});
+
+test("a step goes to the server that is typed for it", () => {
+  const request = { raw: "GET / HTTP/1.1\nHost: www.example.com\n\n", scheme: "https", host: "www.example.com" };
+  const f = fixture([{ id: "1", label: "", request, target: null, extractions: [] }], [request.raw]);
+  const [step] = f.state.editingSequence.steps, [card] = f.cards, server = card.parts[".step-server"];
+  const hidden = () => [card.parts[".step-target"].hidden, card.parts["[data-set-target]"].hidden];
+  const type = (value, ...options) => { server.value = value; f.context.syncSequenceStepFromDom(...options); };
+  f.context.renderSequenceStepNotes();
+  assert.deepEqual(hidden(), [true, false]);
+  // Asked for, it says where the step goes now, and that alone pins nothing.
+  card._asksServer = true;
+  f.context.syncSequenceStepFromDom();
+  assert.deepEqual([hidden(), server.value, step.target], [[false, true], "https://www.example.com", null]);
+  type("127.0.0.1:8443");
+  assert.deepEqual({ ...step.target }, { scheme: "https", host: "127.0.0.1", port: "8443" });
+  assert.deepEqual([server.value, step.request.host], ["https://127.0.0.1:8443", "www.example.com"]);
+  type("http://[::1]:8080/");
+  assert.deepEqual({ ...step.target }, { scheme: "http", host: "::1", port: "8080" });
+  // One that cannot be is kept as typed and stops a run, not a draft.
+  type("http://example.com/path", { allowInvalidRequests: true });
+  assert.deepEqual([server.value, server.attributes["aria-invalid"], step.target.host], ["http://example.com/path", "true", "::1"]);
+  assert.throws(() => f.context.syncSequenceStepFromDom(), /Step 1 server: Target host must not include path/);
+  assert.equal(server.focused, true);
+  type("");
+  assert.deepEqual([step.target, server.value, server.attributes["aria-invalid"]], [null, "https://www.example.com", "false"]);
 });
 
 test("a step names the variables that no earlier step sets", () => {
@@ -178,5 +204,5 @@ test("a step written by hand shows its scheme, and goes by the one that is chose
   scheme.value = "https";
   f.context.syncSequenceStepFromDom();
   assert.deepEqual({ ...step.target }, { scheme: "https", host: "other.example.com", port: "443" });
-  assert.equal(f.cards[0].parts[".step-target-text"].textContent, "Connects to https://other.example.com");
+  assert.equal(f.cards[0].parts[".step-server"].value, "https://other.example.com");
 });

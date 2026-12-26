@@ -25754,9 +25754,9 @@ function sequenceExtractionGuidance(rule) {
   };
 }
 
-function sequenceRequestErrorMessage(step, index, error) {
+function sequenceRequestErrorMessage(step, index, error, part = "raw HTTP request") {
   const label = String(step.label || "").trim();
-  return `Step ${index + 1}${label ? ` (${label})` : ""} raw HTTP request: ${error}`;
+  return `Step ${index + 1}${label ? ` (${label})` : ""} ${part}: ${error}`;
 }
 
 // A text field gives every line break as LF, and a multipart body needs its
@@ -25801,9 +25801,15 @@ function renderSequenceStepNotes() {
     const { target, request } = step;
     const scheme = card.querySelector(".step-scheme");
     if (scheme) scheme.value = target?.scheme || request?.scheme || "https";
-    const origin = target ? sequenceTargetOrigin(target.scheme, `${target.host}:${target.port}`) : "";
-    targetNote.classList.toggle("hidden", !origin || origin === sequenceTargetOrigin(request?.scheme, request?.host));
-    card.querySelector(".step-target-text").textContent = `Connects to ${origin}`;
+    const own = sequenceTargetOrigin(request?.scheme, request?.host);
+    const host = target && isLikelyIpv6Literal(target.host) ? `[${target.host}]` : target?.host;
+    const origin = target ? sequenceTargetOrigin(target.scheme, `${host}:${target.port}`) : own;
+    const shown = origin !== own || Boolean(card._asksServer);
+    targetNote.classList.toggle("hidden", !shown);
+    card.querySelector("[data-set-target]").classList.toggle("hidden", shown);
+    // What is being typed there, or cannot be, stays as it was typed.
+    const server = card.querySelector(".step-server");
+    if (server !== document.activeElement && server.value === (server._shown ?? "")) server.value = server._shown = origin;
     const used = [...(card.querySelector(".step-request-text")?.value || "").matchAll(/\{\{\s*([A-Za-z_][\w.-]*)\s*\}\}/g)];
     const unset = [...new Set(used.map((match) => match[1]))].filter((name) => !known.has(name));
     unsetNote.classList.toggle("hidden", !unset.length);
@@ -25820,6 +25826,20 @@ function setSequenceStepScheme(step, scheme) {
   if (!target) return;
   if (String(target.port) === defaultHttpPortForScheme(before)) target.port = defaultHttpPortForScheme(scheme);
   target.scheme = scheme;
+}
+
+// Where a step connects: a URL, or a host with or without a port. Without one it
+// is its Host. Gives what is wrong with it.
+function setSequenceStepServer(step, value) {
+  const typed = value.trim(), scheme = step.target?.scheme || step.request.scheme;
+  if (!typed) {
+    step.target = null;
+    return "";
+  }
+  const host = /^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : `${scheme}://${typed}`;
+  const { hostError } = validateManualRepeaterTargetInput(host, "");
+  if (!hostError) step.target = normalizeFuzzerTargetOverride({ scheme, host });
+  return hostError;
 }
 
 // Another Host is asked of the server the captured request went to. A step
@@ -25882,6 +25902,10 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (labelInput) step.label = labelInput.value;
     const scheme = card.querySelector(".step-scheme")?.value;
     if (scheme) setSequenceStepScheme(step, scheme);
+    const server = card.querySelector(".step-server");
+    const serverError = server && server.value !== (server._shown ?? "") ? setSequenceStepServer(step, server.value) : "";
+    if (server && !serverError) server._shown = server.value;
+    server?.setAttribute("aria-invalid", String(Boolean(serverError)));
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
       const previousText = step.request_text ?? buildEditableRawRequest(step.request);
@@ -25912,11 +25936,16 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
       const errorEl = card.querySelector(".step-request-error");
       if (errorEl) {
         // Typing and draft saves stay quiet until Run has exposed this error.
-        const showError = Boolean(step.request_parse_error && (!allowInvalidRequests || errorEl.textContent));
-        errorEl.textContent = showError ? sequenceRequestErrorMessage(step, i, step.request_parse_error) : "";
+        const message = step.request_parse_error ? sequenceRequestErrorMessage(step, i, step.request_parse_error)
+          : serverError && sequenceRequestErrorMessage(step, i, serverError, "server");
+        const showError = Boolean(message && (!allowInvalidRequests || errorEl.textContent));
+        errorEl.textContent = showError ? message : "";
         errorEl.classList.toggle("hidden", !showError);
-        reqTextarea.setAttribute("aria-invalid", String(showError));
+        reqTextarea.setAttribute("aria-invalid", String(showError && Boolean(step.request_parse_error)));
       }
+    }
+    if (serverError && !allowInvalidRequests && !firstInvalidRequest) {
+      firstInvalidRequest = { card, input: server, message: sequenceRequestErrorMessage(step, i, serverError, "server") };
     }
     card.querySelectorAll(".extraction-row").forEach((row, j) => {
       const rule = step.extractions[j];
@@ -26392,14 +26421,17 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         </div>
         <textarea class="step-request-text"${step.binary_body_blocked ? " readonly" : ""} spellcheck="false" aria-label="Step ${idx + 1} raw HTTP request" aria-invalid="${Boolean(requestError)}" aria-describedby="${requestErrorId}">${escapeHtml(reqText)}</textarea>
         <p class="step-request-error${requestError ? "" : " hidden"}" id="${requestErrorId}">${escapeHtml(requestError)}</p>
-        <p class="step-note step-target hidden"><span class="step-target-text"></span><button type="button" data-clear-target="${idx}" title="Connect to the host instead" aria-label="Connect step ${idx + 1} to its host instead">&times;</button></p>
+        <p class="step-note step-target hidden">Connects to<input class="step-server" type="text" spellcheck="false" autocomplete="off" aria-label="Step ${idx + 1} server" aria-describedby="${requestErrorId}" /><button type="button" data-clear-target="${idx}" title="Connect to the host instead" aria-label="Connect step ${idx + 1} to its host instead">&times;</button></p>
         <p class="step-note step-unset hidden"></p>
         <div class="step-extractions-row">
           ${extractionsHtml ? `<details class="step-extractions"${expandedSteps.has(step.id) || focusExtractionStepId === step.id ? " open" : ""}>
           <summary>${step.extractions.length} extraction${step.extractions.length === 1 ? "" : "s"}</summary>
           ${extractionsHtml}
         </details>` : ""}
-          <button class="ext-add" type="button" data-add-ext="${idx}" aria-label="Save a value from the response of step ${idx + 1}">Save a value from the response</button>
+          <div class="step-adds">
+            <button class="ext-add" type="button" data-set-target="${idx}" aria-label="Set the server of step ${idx + 1}">Set server</button>
+            <button class="ext-add" type="button" data-add-ext="${idx}" aria-label="Save a value from the response of step ${idx + 1}">Save a value from the response</button>
+          </div>
         </div>
       </div>`;
     }).join("") || '<p class="empty-copy">No steps yet</p>';
@@ -26415,6 +26447,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
       for (const type of ["paste", "drop", "input"]) stepsContainer.addEventListener(type, keepSequencePaste);
       stepsContainer.addEventListener("input", markSequenceDirty);
       stepsContainer.addEventListener("change", markSequenceDirty);
+      stepsContainer.addEventListener("focusout", renderSequenceStepNotes);
     }
 
     stepsContainer.querySelectorAll(".step-move").forEach((btn) => {
@@ -26424,9 +26457,23 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
     });
     stepsContainer.querySelectorAll("[data-clear-target]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const card = btn.closest(".sequence-step-card"), server = card.querySelector(".step-server");
         state.editingSequence.steps[Number(btn.dataset.clearTarget)].target = null;
+        card._asksServer = false;
+        server.value = server._shown = "";
         renderSequenceStepNotes();
+        syncSequenceStepFromDom({ allowInvalidRequests: true });
         markSequenceDraftDirty();
+        card.querySelector("[data-set-target]").focus();
+      });
+    });
+    stepsContainer.querySelectorAll("[data-set-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const card = btn.closest(".sequence-step-card"), server = card.querySelector(".step-server");
+        card._asksServer = true;
+        renderSequenceStepNotes();
+        server.focus();
+        server.select();
       });
     });
     stepsContainer.querySelectorAll(".step-remove").forEach((btn) => {
@@ -26435,7 +26482,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         removeSequenceStep(parseInt(btn.dataset.removeStep, 10));
       });
     });
-    stepsContainer.querySelectorAll(".ext-add").forEach((btn) => {
+    stepsContainer.querySelectorAll("[data-add-ext]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
         syncSequenceStepFromDom({ allowInvalidRequests: true });

@@ -5293,7 +5293,7 @@ body.pane-resizing-y {
 .sequence-step-card .step-header button:nth-of-type(3) { grid-column: -2; }
 .sequence-step-card .step-header.with-scheme { grid-template-columns: auto auto minmax(0, 1fr) repeat(3, auto); }
 .sequence-step-card .step-header.with-scheme input { grid-column-start: 3; }
-.sequence-step-card .step-scheme {
+.sequence-step-card :is(.step-scheme, .step-server) {
   border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--panel-code);
@@ -5361,6 +5361,18 @@ body.pane-resizing-y {
   font-size: var(--font-xs);
   overflow-wrap: anywhere;
 }
+.sequence-step-card .step-target {
+  white-space: nowrap;
+}
+.sequence-step-card .step-server {
+  flex: 0 1 280px;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--mono);
+}
+.sequence-step-card .step-server[aria-invalid="true"] {
+  border-color: var(--danger);
+}
 .sequence-step-card .step-note.hidden {
   display: none;
 }
@@ -5379,8 +5391,12 @@ body.pane-resizing-y {
 .sequence-step-card .step-extractions {
   container: sequence-extractions / inline-size;
 }
-.sequence-step-card .ext-add {
+.sequence-step-card .step-adds {
+  display: flex;
+  gap: 12px;
   place-self: start end;
+}
+.sequence-step-card .ext-add {
   padding: 0;
   border: 0;
   background: none;
