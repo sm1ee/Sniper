@@ -7,7 +7,7 @@ const functions = [
   "splitRawHttpMessage", "parseEditableRawRequest", "parseReplayHttpVersionToken", "headerValue", "editableRequestBodyLength", "decodedBase64Length", "validateRawHttpBodyFraming",
   "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit",
   "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget",
-  "adoptExternalWorkspace", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
+  "adoptExternalWorkspace", "replayTabStripLabel", "replayTabLabel", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
   "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "fuzzerWorkspaceChanged",
   "fuzzerWorkspaceAttackRecordId",
   "adoptExternalReplayLabel", "adoptExternalReplayRequest", "replayTabRequestShape", "replayTabResultShape",

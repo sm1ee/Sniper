@@ -46,6 +46,25 @@ test("closing an inactive tab preserves current unsynced CodeMirror text and foc
   assert.deepEqual(f.renders.map(render => render.kind), ["strip"]);
 });
 
+test("closing the tab the person types in says so and takes the caret out", async () => {
+  for (const [field, working] of [["httpReplayWorkbench", false], ["httpReplayToolbar", true]]) {
+    const f = selectedFixture();
+    f.context.agentController = { tabsChanged() {}, isWorking: () => working };
+    const active = { blur() { f.document.activeElement = null; f.leftWith = f.state.activeReplayTabId; } };
+    f.document.activeElement = active;
+    f.els[field] = { contains: (node) => node === active };
+    await f.adopt(f.remote([f.b]));
+    assert.equal(f.state.activeReplayTabId, f.b.id);
+    assert.equal(f.document.activeElement, null);
+    // While the field still belongs to the closed tab, or its text is taken for the next one's.
+    assert.equal(f.leftWith, f.a.id);
+    assert.deepEqual(f.toasts.map(([message, type]) => [message, type]), [['"first" was closed elsewhere.', "info"]]);
+  }
+  const other = selectedFixture();
+  await other.adopt(other.remote([other.a]));
+  assert.deepEqual(other.toasts, []);
+});
+
 test("closing the last saved HTTP tab elsewhere leaves Replay empty with a monotonic sequence", async () => {
   const f = fixture(), a = f.tab("last");
   f.state.replayTabSequence = 93;
