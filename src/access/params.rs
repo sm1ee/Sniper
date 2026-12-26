@@ -16,7 +16,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -55,16 +55,23 @@ const MOST_OF_THE_SESSION: usize = 300;
 /// The endpoints whose newest bodies are read for them.
 const MOST_READ: usize = 150;
 const LONGEST_READ: usize = 256 * 1024;
-/// The request as it is, twice, and how much of one the server takes.
-const FIRST: usize = 12;
+/// The request as it is, and how much of one the server takes.
+const FIRST: usize = 20;
+/// How often the request as it is goes out where the page changes by itself: what
+/// all of these answers have holds still.
+const IF_IT_MOVES: usize = 5;
 /// The requests that lead to one name and show it, and for how many of them
 /// there is room.
-const FOR_A_NAME: usize = 24;
+const FOR_A_NAME: usize = 26;
 const NAMES_FOUND: usize = 8;
 /// How often a page may become another one within one group.
 const MOST_MOVES: usize = 2;
-/// How often a name has to do the same.
-const ROUNDS: usize = 3;
+/// How often a name has to do the same. A page with two looks by chance showed
+/// one for the name and the other beside it three times in a row.
+const ROUNDS: usize = 5;
+/// How often the request as it is goes out before it is the names that a page
+/// changes with.
+const HOLDS: usize = 8;
 /// More values at a time come back only where a page repeats all it was sent.
 const MOST_BACK: usize = 4;
 
@@ -543,10 +550,137 @@ fn values_in(record: &TransactionRecord, repeats: bool) -> HashMap<String, Strin
     found
 }
 
+// ── A page that changes by itself ──
+
+type Pieces = HashSet<String>;
+/// The pieces that an answer has and no other had, by true, and those that it
+/// lacks and each other had.
+type News = HashSet<(bool, String)>;
+
+/// A body without what was sent, cut where a tag, a line or a part of JSON ends.
+/// All numbers are one, and so are long random words.
+fn pieces(body: &str) -> Pieces {
+    static COUNTS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9A-Za-z_-]{16,}|[0-9]+(?:[.:][0-9]+)*").expect("valid"));
+    let plain = |it: &Captures| match it[0].bytes().any(|it| it.is_ascii_digit()) {
+        true => "0".to_string(),
+        false => it[0].to_string(),
+    };
+    let body = without_sent(body, &SENT);
+    let pieces = body.split(|it| "<>{}[],\r\n".contains(it)).map(str::trim);
+    let pieces = pieces.filter(|it| !it.is_empty());
+    pieces
+        .map(|it| COUNTS.replace_all(it, plain).into_owned())
+        .collect()
+}
+
+/// Those of an answer, away from the proxy: a long body takes a while to read.
+async fn pieces_of(answer: &Answer) -> Option<Pieces> {
+    let record = Arc::clone(answer);
+    let cut = move || Some(pieces(&text(record.response.as_ref())?));
+    tokio::task::spawn_blocking(cut).await.ok().flatten()
+}
+
+/// Whether a page can have a new piece only because it shows this name, whole
+/// or cut. `made_up` has the first two letters.
+fn shows(piece: &str, name: &str) -> bool {
+    let begins = name[..name.len().min(3)].to_ascii_lowercase();
+    piece.to_ascii_lowercase().contains(&begins)
+}
+
+/// What of a page that changes by itself can be compared. One answer never
+/// tells: what comes or goes in one of two alone does so by itself.
+struct Still {
+    /// Each answer without a name, or with made-up ones, had these.
+    steady: Pieces,
+    /// At least one answer had these, and not because of a name.
+    known: Pieces,
+}
+
+impl Still {
+    /// None where too little holds still.
+    async fn of(answers: &[Answer]) -> Option<Self> {
+        let steady = pieces_of(answers.first()?).await?;
+        let mut still = Self {
+            known: steady.clone(),
+            steady,
+        };
+        for answer in answers {
+            if !still.learn(pieces_of(answer).await?) {
+                return None;
+            }
+        }
+        Some(still)
+    }
+
+    /// Takes the pieces of an answer without a name that an app can have. False
+    /// when less than half of them hold still.
+    fn learn(&mut self, pieces: Pieces) -> bool {
+        self.steady.retain(|it| pieces.contains(it));
+        let is_enough = self.steady.len() * 2 >= pieces.len();
+        self.known.extend(pieces);
+        is_enough
+    }
+
+    fn is_news(&self, (came, piece): &(bool, String)) -> bool {
+        match came {
+            true => !self.known.contains(piece),
+            false => self.steady.contains(piece),
+        }
+    }
+
+    fn news(&self, pieces: Pieces) -> News {
+        let gone = self.steady.difference(&pieces).cloned();
+        let mut news: News = gone.map(|it| (false, it)).collect();
+        news.extend(pieces.into_iter().map(|it| (true, it)));
+        news.retain(|it| self.is_news(it));
+        news
+    }
+
+    /// What two answers to the same names share. The rest changes by itself.
+    fn both(&mut self, one: &News, other: &News) -> News {
+        for (came, piece) in one.symmetric_difference(other) {
+            match came {
+                true => _ = self.known.insert(piece.clone()),
+                false => _ = self.steady.remove(piece),
+            }
+        }
+        one.intersection(other).cloned().collect()
+    }
+}
+
+/// The request as it is, and what holds still where its page changes by itself:
+/// `moved` when it did so before, whatever two answers say.
+async fn first(asker: &mut Asker, moved: bool) -> Result<(Answer, Option<Still>), Ended> {
+    let [base, second] = asker.first().await?;
+    if moved {
+        asker.by_status.get_or_insert(MOVES);
+    }
+    if asker.by_status != Some(MOVES) {
+        return Ok((base, None));
+    }
+    let asks = asker.request.clone();
+    let mut answers = vec![Arc::clone(&base), second];
+    while answers.len() < IF_IT_MOVES {
+        let more = asker.send(&asks).await?;
+        answers.push(more.ok_or_else(|| asker.unclear())?);
+    }
+    let still = Still::of(&answers).await;
+    Ok((base, still))
+}
+
 struct Run {
     asker: Asker,
     plan: Plan,
     base: Answer,
+    /// There where the page changes by itself. Without it, the bodies are
+    /// compared as they are, or by `Asker::by_status` not at all.
+    still: Option<Still>,
+    /// The first answer to the request as it is, which `fit` can change.
+    captured: Answer,
+    /// What the names that reacted last did to the body, empty where it holds
+    /// still. None when it was the status.
+    stirred: Option<News>,
     /// Whether the page has each name that it was sent, known or not.
     repeats: bool,
     /// The bytes that the names of one request have.
@@ -563,8 +697,8 @@ type Given = (Answer, Vec<(String, String)>);
 
 impl Run {
     async fn go(mut asker: Asker, plan: Plan) -> Result<Outcome, String> {
-        let base = match asker.first().await {
-            Ok(base) => base,
+        let (base, still) = match first(&mut asker, false).await {
+            Ok(first) => first,
             Err(why) if asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
@@ -580,7 +714,10 @@ impl Run {
             room: plan.room(),
             asker,
             plan,
+            captured: Arc::clone(&base),
             base,
+            still,
+            stirred: None,
             repeats: false,
             found: Vec::new(),
             unclear: Vec::new(),
@@ -627,6 +764,80 @@ impl Run {
             self.asked += count;
         }
         Ok(())
+    }
+
+    /// Asks for the page anew, as it is another one by now, or changes by itself.
+    /// What was found by the old one has to show again.
+    async fn renew(&mut self) -> Result<(), Ended> {
+        let (base, still) = first(&mut self.asker, true).await?;
+        if base.status != self.base.status {
+            self.asker.by_status = None;
+            // What stands in front lets nothing through any more, so no
+            // name would do anything from here on.
+            let status = base.status.unwrap_or_default();
+            return Err(format!("the request as it is answers {status} now"));
+        }
+        self.compare_with(base, still).await;
+        let found = std::mem::take(&mut self.found).into_iter();
+        let (again, sure): (Vec<_>, _) =
+            found.partition(|it| it.1 == Does::Changes(self.base.status));
+        self.found = sure;
+        for (name, _, _) in again {
+            if !self.confirm(&name, None).await? {
+                self.unclear.push((name, MOVES.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn compare_with(&mut self, base: Answer, mut still: Option<Still>) {
+        // A page that cuts its address can leave out a longer name than the one
+        // that is asked for, and then has what it has without any.
+        if let (Some(still), Some(first)) = (&mut still, pieces_of(&self.captured).await) {
+            still.known.extend(first);
+        }
+        (self.base, self.still) = (base, still);
+    }
+
+    /// Takes the answer to made-up names for what the page does by itself.
+    async fn learn(&mut self, answer: &Answer) {
+        let Some(mut still) = self.still.take() else {
+            return;
+        };
+        let pieces = pieces_of(answer).await;
+        let is_enough = pieces.is_some_and(|it| still.learn(it));
+        self.still = is_enough.then_some(still);
+    }
+
+    async fn news(&self, answer: &Answer) -> News {
+        let pieces = pieces_of(answer).await.unwrap_or_default();
+        match &self.still {
+            Some(still) if !pieces.is_empty() => still.news(pieces),
+            _ => News::new(),
+        }
+    }
+
+    /// Whether these names do the same twice in a page that changes by itself.
+    async fn stirs(&mut self, names: &[String], answer: &Answer) -> Result<bool, Ended> {
+        let one = self.news(answer).await;
+        if one.is_empty() {
+            return Ok(false);
+        }
+        let again = match self.ask(names).await? {
+            Some((again, _)) if again.status == self.base.status => again,
+            _ => {
+                self.stirred = None;
+                return Ok(true);
+            }
+        };
+        let other = self.news(&again).await;
+        let same = self.still.as_mut().map(|it| it.both(&one, &other));
+        let same = same.filter(|it| !it.is_empty());
+        let reacts = same.is_some();
+        if reacts {
+            self.stirred = same;
+        }
+        Ok(reacts)
     }
 
     /// Sends these names, each with a value of its own. None when it got no
@@ -685,17 +896,26 @@ impl Run {
         if let Some(why) = self.refuses(&many(0)).await? {
             // Or whether there is any: a page can show that it has a query.
             self.asker.request = self.plan.with(&[(random_name(), value())]);
-            let base = self.asker.first().await?;
+            let (base, still) = first(&mut self.asker, false).await?;
             if base.status != self.base.status {
                 return Err(why);
             }
-            self.base = base;
+            self.compare_with(base, still).await;
             // Three, as one more would not show that it is their number after all.
             if self
                 .refuses(&many(3 * cost("a_name_more")))
                 .await?
                 .is_some()
             {
+                // Or the page did so by itself, each time that it was asked.
+                let asks = self.asker.request.clone();
+                for _ in 0..HOLDS {
+                    if let Some(answer) = self.asker.send(&asks).await? {
+                        if self.is_plain(&answer).await == Some(false) {
+                            return self.renew().await;
+                        }
+                    }
+                }
                 return Err(why);
             }
             if self.refuses(&many(self.room)).await?.is_none() {
@@ -729,7 +949,16 @@ impl Run {
         }
         self.repeats |= !values_in(&answer, false).is_empty();
         Ok(match self.is_plain(&answer).await {
-            Some(true) => None,
+            Some(true) => {
+                self.learn(&answer).await;
+                // A page that lists the names has the known ones too.
+                let body = text(answer.response.as_ref()).unwrap_or_default();
+                let body = without_sent(&body, &SENT);
+                if names.iter().any(|it| body.contains(&**it)) {
+                    self.still = None;
+                }
+                None
+            }
             None => Some(self.asker.unclear()),
             Some(false) if answer.status == self.base.status => {
                 Some("each unknown name changes the answer".to_string())
@@ -751,7 +980,8 @@ impl Run {
                 continue;
             }
             if let [name] = &*names {
-                if self.confirm(name).await? {
+                let same = self.stirred.take();
+                if self.confirm(name, same).await? {
                     continue;
                 }
                 // The page is another one by now, such as a list with one more.
@@ -762,14 +992,7 @@ impl Run {
                     self.unanswered.1 = MOVES.to_string();
                     break;
                 }
-                let base = self.asker.first().await?;
-                if base.status != self.base.status {
-                    // What stands in front lets nothing through any more, so no
-                    // name would do anything from here on.
-                    let status = base.status.unwrap_or_default();
-                    return Err(format!("the request as it is answers {status} now"));
-                }
-                self.base = base;
+                self.renew().await?;
                 left.push((names, false));
                 continue;
             }
@@ -796,7 +1019,12 @@ impl Run {
             }
             let back = match given {
                 Some((answer, back)) if back.is_empty() => match self.is_plain(&answer).await {
-                    Some(is_plain) => return Ok(!is_plain),
+                    Some(true) => return self.stirs(names, &answer).await,
+                    Some(false) => {
+                        let is_of_the_body = answer.status == self.base.status;
+                        self.stirred = is_of_the_body.then(News::new);
+                        return Ok(true);
+                    }
                     None => None,
                 },
                 Some((_, back)) => Some(back),
@@ -810,7 +1038,7 @@ impl Run {
             };
             names.retain(|name| !back.iter().any(|(it, _)| it == name));
             for (name, _) in back {
-                if !self.confirm(&name).await? {
+                if !self.confirm(&name, None).await? {
                     self.unclear.push((name, MOVES.to_string()));
                 }
             }
@@ -819,15 +1047,18 @@ impl Run {
     }
 
     /// Asks for one name again and again, each time with a made-up one beside it.
-    /// False when the page is no longer the one that it is compared with.
-    async fn confirm(&mut self, name: &str) -> Result<bool, Ended> {
+    /// False when the page is no longer the one that it is compared with. `same`
+    /// is what `stirred` has of the names that it was one of.
+    async fn confirm(&mut self, name: &str, mut same: Option<News>) -> Result<bool, Ended> {
         self.asker.doubt = None;
         let mut shown: Option<(Does, Answer)> = None;
+        let moves = self.still.is_some();
         for round in 0..ROUNDS {
             let (one, other) = ([name.to_string()], [made_up(name)]);
             let (mut its, mut others) = (None, None);
             // The order turns: every second request can have a broken server.
-            for is_one in [round != 1, round == 1] {
+            let turns = matches!(round, 1 | 4);
+            for is_one in [!turns, turns] {
                 match is_one {
                     true => its = self.ask(&one).await?,
                     false => others = self.ask(&other).await?,
@@ -841,6 +1072,23 @@ impl Run {
                 match self.does(others).await {
                     Some(Does::Changes(_)) if !is_its_own => return Ok(false),
                     Some(Does::ComesBack(_)) => does = None,
+                    None if moves && does.is_none() => {
+                        self.learn(&others.0).await;
+                        let news = self.news(&its.0).await;
+                        let Some(still) = &mut self.still else {
+                            return Ok(true);
+                        };
+                        let mut now = match &same {
+                            Some(same) => still.both(same, &news),
+                            None => news,
+                        };
+                        now.retain(|it| still.is_news(it) && !(it.0 && shows(&it.1, name)));
+                        if now.is_empty() {
+                            return Ok(true);
+                        }
+                        same = Some(now);
+                        does = Some(Does::Changes(self.base.status));
+                    }
                     _ => {}
                 }
             }
@@ -848,7 +1096,16 @@ impl Run {
             if !shown.as_ref().is_none_or(is_the_same) {
                 does = None;
             }
+            let status = self.base.status;
+            let is_of_the_body = same.is_some()
+                && its.as_ref().is_some_and(|(it, _)| it.status == status)
+                && !matches!(&shown, Some((it, _)) if *it != Does::Changes(status));
             let (Some(does), Some((answer, _))) = (does, its) else {
+                // Where only the bodies do not agree it is often the page.
+                let is_sure = self.asker.doubt.is_some() || self.asker.by_status.is_some();
+                if is_of_the_body && !is_sure {
+                    return Ok(false);
+                }
                 let why = self.asker.unclear();
                 self.unclear.push((name.to_string(), why));
                 return Ok(true);
@@ -914,7 +1171,10 @@ impl Run {
             ));
         }
         if let Some(why) = self.asker.by_status {
-            says.push(format!("Only the status was compared: {why}"));
+            says.push(match &self.still {
+                Some(_) => "What the page changes by itself was left out".to_string(),
+                None => format!("Only the status was compared: {why}"),
+            });
         }
         format!("{}.", says.join(". "))
     }

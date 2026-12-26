@@ -886,7 +886,7 @@ Names that sign in are left out, and so are those that say what to do, such as `
 
 Many names go out in one request, each with a random value such as
 `7-k3f0a9c41b7d2e85`. Where the answer is another one, Sniper halves the group until one
-name is left. That name has to do the same three times, with a made-up name beside it
+name is left. That name has to do the same five times, with a made-up name beside it
 that does nothing. The dialog then says one of two things:
 
 - `include_deleted changes the answer`
@@ -894,8 +894,9 @@ that does nothing. The dialog then says one of two things:
 
 A line opens the request in HTTP history. **Findings** has one Info finding for the
 endpoint with all the names, and a later run replaces it. When nothing is found, nothing
-is written. A page that changes by itself is compared by its status alone, and the result
-says so. Where a server refuses each name that it does not know, nothing can be found.
+is written. Where a page changes by itself, as with an ad or a list in random order, what
+changes and all numbers are left out, and the result says so. If less than half of the page
+holds still, only its status is compared. Where a server refuses each name that it does not know, nothing can be found.
 
 A request for **Headers** has a random name in its address, so no cache keeps the answer
 for others. A 429 or 503 ends the run, and so do three requests in a row without an

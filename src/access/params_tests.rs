@@ -1,13 +1,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{http::Uri, response::Html};
+use rand::{prelude::SliceRandom, rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 
 use super::{
     super::tests::{App, ADA},
     *,
 };
-use crate::runtime::RuntimeSettingsUpdate;
+use crate::{model::MessageRecord, runtime::RuntimeSettingsUpdate};
 
 /// What a server is asked: the value of a name in the address or of a header,
 /// the address, and which request in a row it is.
@@ -246,6 +247,40 @@ fn what_a_page_repeats_of_a_request_says_nothing() {
     assert_eq!(without_sent(&bare, &SENT), "<b></b>");
 }
 
+#[test]
+fn a_body_is_cut_where_its_parts_end() {
+    let sent = value();
+    for (body, expected) in [
+        (
+            "<li id=\"n12\">Red shoe</li>\r\n<li id=\"n7\">",
+            &["/li", "Red shoe", "li id=\"n0\""][..],
+        ),
+        (
+            r#"{"at":"10:02:07.5","items":[{"name":"Old boot","price":4.50}]}"#,
+            &[
+                "\"at\":\"0\"",
+                "\"items\":",
+                "\"name\":\"Old boot\"",
+                "\"price\":0",
+            ],
+        ),
+        // A random word is no name of a class.
+        (
+            "<i class=navigation-container id=3f9ac07be21d4456>",
+            &["i class=navigation-container id=0"],
+        ),
+        (
+            &format!("<a href=\"/s?q=1&debug={sent}\">"),
+            &["a href=\"/s?q=0\""],
+        ),
+        ("", &[]),
+    ] {
+        let mut cut: Vec<_> = pieces(body).into_iter().collect();
+        cut.sort();
+        assert_eq!(cut, expected, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn a_name_that_does_something_is_told_with_what_it_does() {
     let changes = "include_deleted changes the answer";
@@ -349,7 +384,13 @@ async fn a_name_that_does_something_is_told_with_what_it_does() {
         eprintln!("{what}: {sent} requests: {told}");
         assert_eq!(found, expected, "{what}: {told}");
         let count = count_of(expected.len(), "name");
-        assert_eq!(told, format!("{count} found."), "{what}");
+        let left_out = match what {
+            "a list that got one more in between" => {
+                " What the page changes by itself was left out."
+            }
+            _ => "",
+        };
+        assert_eq!(told, format!("{count} found.{left_out}"), "{what}");
         let listed = listed(&app).await;
         assert_eq!(listed.len(), 1, "{what}");
         assert_eq!(listed[0].title, "Parameters that nothing shows");
@@ -444,11 +485,19 @@ async fn a_page_that_cuts_its_address_shows_none() {
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     let nothing = "Nothing found.";
-    let cases: [(&str, Page, &str); 10] = [
+    let cases: [(&str, Page, &str); 11] = [
         ("ignored", |_| page(SHOES), nothing),
         (
             "a counter",
             |it| page(&format!("{SHOES}{} people look at this", 1000 + it.at * 7)),
+            "Nothing found. What the page changes by itself was left out.",
+        ),
+        (
+            "a page of which little holds still",
+            |it| {
+                let words = (0..9).map(|word| letters(it.at * 9 + word));
+                page(&words.collect::<Vec<_>>().join("<br>"))
+            },
             "Nothing found. Only the status was compared: the page changes by itself.",
         ),
         (
@@ -527,6 +576,263 @@ async fn nothing_is_written_in_doubt() {
         }
         assert!(listed(&app).await.is_empty(), "{what}");
     }
+}
+
+/// What of a page changes by itself, by chance and by which request in a row it is.
+type Moving = fn(&mut StdRng, usize) -> String;
+
+const MOVING: [(&str, Moving); 16] = [
+    ("an ad out of five in turn", |_, at| {
+        let ads = ["Boots", "Laces", "Socks", "Polish", "Belts"];
+        format!("<aside><b>{}</b> for less</aside>", ads[at % 5])
+    }),
+    ("a counter", |any, at| {
+        let more = any.gen_range(0..5);
+        format!("<p>{} people look at this</p>", 990 + at * 3 + more)
+    }),
+    ("a list in random order", |any, _| {
+        let mut items = ["Red", "Blue", "Green", "Black", "White", "Grey"];
+        items.shuffle(any);
+        format!("<ol><li>{}</li></ol>", items.join("</li><li>"))
+    }),
+    ("five related items out of thirty", |any, _| {
+        let items = rand::seq::index::sample(any, 30, 5).into_iter();
+        let items = items.map(|it| format!("<li>{}</li>", letters(it)));
+        format!("<ol>{}</ol>", items.collect::<String>())
+    }),
+    ("when somebody was seen last", |any, _| {
+        let times = ["just now", "a minute ago", "3 minutes ago", "yesterday"];
+        let mut time = || times.choose(any).unwrap();
+        format!("<i>Ada, {}</i><i>Bob, {}</i>", time(), time())
+    }),
+    ("a token of a form", |any, _| {
+        let (long, short) = (any.gen::<u128>(), any.gen_range(0..30));
+        let short = letters(short);
+        format!("<input name=csrf value={long:032x}><input name=n value={short}>")
+    }),
+    ("two servers in turn", |_, at| version(at % 2 == 0)),
+    ("two servers by chance", |any, _| version(any.gen())),
+    ("four servers, one of them older", |_, at| {
+        version(at % 4 == 0)
+    }),
+    ("a line more from some request on", |_, at| {
+        let more = if at % 97 > 12 {
+            "<p>New in: clogs</p>"
+        } else {
+            ""
+        };
+        more.to_string()
+    }),
+    ("one of two looks by chance", |any, _| {
+        let looks = ["<button>Buy</button>", "<button>Add to bag</button>"];
+        looks.choose(any).unwrap().to_string()
+    }),
+    ("a line in one of two answers", |any, _| {
+        let more = if any.gen() {
+            "<p>Free delivery</p>"
+        } else {
+            ""
+        };
+        more.to_string()
+    }),
+    ("a banner in one answer of ten", |any, _| {
+        let is_there = any.gen_bool(0.1);
+        let more = if is_there { "<h2>Winter sale</h2>" } else { "" };
+        more.to_string()
+    }),
+    ("a line that one answer of ten lacks", |any, _| {
+        let is_there = any.gen_bool(0.9);
+        let more = if is_there { "<h2>Winter sale</h2>" } else { "" };
+        more.to_string()
+    }),
+    ("a line in three answers of ten", |any, _| {
+        let more = if any.gen_bool(0.3) {
+            "<h2>Sale</h2>"
+        } else {
+            ""
+        };
+        more.to_string()
+    }),
+    ("much at once", |any, at| {
+        let all = MOVING[..13].iter().map(|(_, moving)| moving(any, at));
+        // Without what stays, less than half of the page would hold still.
+        let still = (0..60).map(|it| format!("<b>{}</b>", letters(it)));
+        all.chain(still).collect()
+    }),
+];
+
+/// A word for each number, without a digit in it.
+fn letters(number: usize) -> String {
+    let letter = |it: usize| char::from(b'a' + (it % 26) as u8);
+    format!("{}{}shoe", letter(number), letter(number / 26))
+}
+
+fn version(is_old: bool) -> String {
+    match is_old {
+        true => "<nav class=old><a>Shoes</a></nav><script src=/a.js></script>".to_string(),
+        false => "<nav class=new><a>All shoes</a></nav><script src=/b.js></script>".to_string(),
+    }
+}
+
+/// The names that do something in a page that changes by itself: one adds a
+/// block, one takes a line away, and one changes a word.
+const DO: [&str; 3] = ["include_deleted", "theme", "currency"];
+
+fn moving_page(asked: &Asked, does: bool, moving: &str) -> String {
+    let does = |name: &str| does && asked.has(name).is_some();
+    let more = if does(DO[0]) {
+        "<ul><li>Old boot</li></ul>"
+    } else {
+        ""
+    };
+    let less = if does(DO[1]) {
+        ""
+    } else {
+        "<p>Light or dark</p>"
+    };
+    let word = if does(DO[2]) { "dollar" } else { "euro" };
+    format!(
+        "<h1>Shoes</h1><a href=/>Home</a><a href=/bags>Bags</a>{moving}{SHOES}{more}{less}\
+         <p>Prices in {word}</p><footer>Help</footer>"
+    )
+}
+
+/// A run over a page that needs no server.
+async fn run_without_a_server(
+    app: &App,
+    captured: Uuid,
+    part: Part,
+    page: impl Fn(Asked) -> String + Send + Sync + 'static,
+) -> Outcome {
+    let asked = GuessParameters {
+        session_id: app.session.id(),
+        request: captured.to_string(),
+        part,
+        preview: false,
+    };
+    let plan = asked.plan(&app.session, &app.state).await.unwrap();
+    let row = app.session.store.get(captured).await.unwrap();
+    let waits = Arc::new(());
+    let sender = super::super::Sender {
+        state: Arc::clone(&app.state),
+        session: Arc::clone(&app.session),
+        agent: None,
+        caller: Arc::downgrade(&waits),
+        note: PARAMS_NOTE,
+    };
+    let (place, most) = (&plan.place, plan.sends());
+    let mut asker = Asker::new(sender, &None, place, &plan.request, false, most);
+    asker.stands_in = Some(Box::new(move |asks, at| {
+        let mut headers = HeaderMap::new();
+        for header in &asks.request.headers {
+            let name = axum::http::HeaderName::from_bytes(header.name.as_bytes()).unwrap();
+            headers.insert(name, header.value.parse().unwrap());
+        }
+        let uri = &asks.request.path.parse().unwrap();
+        let body = page(Asked {
+            uri,
+            headers: &headers,
+            at,
+        });
+        let mut record = row.clone();
+        record.path = asks.request.path.clone();
+        record.request.headers = asks.request.headers.clone();
+        let mut kind = HeaderMap::new();
+        kind.insert("content-type", "text/html".parse().unwrap());
+        let answer = MessageRecord::from_headers_and_body(&kind, body.as_bytes(), usize::MAX);
+        record.response = Some(answer);
+        record
+    }));
+    Run::go(asker, plan).await.unwrap()
+}
+
+/// What so many runs over a page that changes by itself say and find, each with
+/// other chances, and how many requests one takes.
+async fn over_the_seeds(
+    moving: Moving,
+    does: bool,
+    seeds: u64,
+) -> (Vec<(String, Vec<String>)>, usize) {
+    let app = serve(|_| page(SHOES)).await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let (mut told, mut sent) = (Vec::new(), 0);
+    for seed in 0..seeds {
+        let page = move |asked: Asked| {
+            let mut any = StdRng::seed_from_u64(seed * 10_000 + asked.at as u64);
+            let moving = moving(&mut any, asked.at + seed as usize);
+            moving_page(&asked, does, &moving)
+        };
+        // Few names are the hardest: less is known of the page by then.
+        let part = match does || seed % 2 == 0 {
+            true => Part::Query,
+            false => Part::Headers,
+        };
+        let ran = run_without_a_server(&app, id, part, page).await;
+        sent += ran.sent;
+        let found = ran.values.into_iter().filter(|it| it.came != Came::Unclear);
+        let mut found: Vec<_> = found.map(|it| it.says).collect();
+        found.sort();
+        told.push((ran.says, found));
+    }
+    (told, sent / seeds as usize)
+}
+
+#[tokio::test]
+async fn a_page_that_changes_by_itself_shows_no_name() {
+    let mut wrong = Vec::new();
+    for (what, moving) in MOVING {
+        let (runs, sent) = over_the_seeds(moving, false, 20).await;
+        let found = runs.iter().filter(|it| !it.1.is_empty()).count();
+        eprintln!("{what}: {found} false, {sent} requests");
+        for (told, found) in runs.iter().filter(|it| !it.1.is_empty()) {
+            wrong.push(format!("{what}: {told} {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// Such a name is there each time that it goes out, and no made-up one is the same.
+#[tokio::test]
+async fn a_page_can_show_the_names_without_their_values() {
+    let app = serve(|_| page(SHOES)).await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    for (length, moves) in (0..100).flat_map(|it| [(it, false), (it, true)]) {
+        let shown = move |asked: Asked| {
+            let mut any = StdRng::seed_from_u64(length * 10_000 + asked.at as u64);
+            let query = asked.uri.query().unwrap_or_default();
+            let names = query.split('&').map(|it| it.split('=').next().unwrap());
+            let shown = match length {
+                0..=9 => names.collect::<Vec<_>>().join(", "),
+                // Only where there are few of them.
+                10..=19 if asked.names() < 5 => names.last().unwrap().replace('_', " "),
+                10..=19 => String::new(),
+                // An address that is cut, which can be in the middle of the name.
+                _ => query.chars().take(length as usize).collect(),
+            };
+            let moving = format!("{}<i>{shown}…</i>", version(moves && any.gen()));
+            moving_page(&asked, false, &moving)
+        };
+        let ran = run_without_a_server(&app, id, Part::Query, shown).await;
+        let found = ran.values.iter().filter(|it| it.came != Came::Unclear);
+        let found: Vec<_> = found.map(|it| &it.name).collect();
+        assert!(found.is_empty(), "{length} {moves}: {} {found:?}", ran.says);
+    }
+}
+
+#[tokio::test]
+async fn a_name_is_found_in_a_page_that_changes_by_itself() {
+    let mut all = DO.map(|name| format!("{name} changes the answer"));
+    all.sort();
+    let mut missed = Vec::new();
+    for (what, moving) in MOVING {
+        let (runs, sent) = over_the_seeds(moving, true, 5).await;
+        let count = runs.iter().filter(|it| it.1 != all).count();
+        eprintln!("{what}: {count} runs missed one, {sent} requests");
+        for (told, found) in runs.iter().filter(|it| it.1 != all) {
+            missed.push(format!("{what}: {told} {found:?}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
 }
 
 // A name that makes the page longer than what Sniper keeps of one did nothing, it

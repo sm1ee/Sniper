@@ -549,7 +549,14 @@ pub(super) struct Asker {
     pub(super) by_status: Option<&'static str>,
     /// Why nothing can be said of what is asked for now.
     pub(super) doubt: Option<String>,
+    /// Answers in the place of a server: a test over many runs would take every
+    /// port of the machine.
+    #[cfg(test)]
+    pub(super) stands_in: Option<StandsIn>,
 }
+
+#[cfg(test)]
+pub(super) type StandsIn = Box<dyn Fn(&AtOnceRequest, usize) -> TransactionRecord + Send + Sync>;
 
 impl Asker {
     pub(super) fn new(
@@ -571,6 +578,8 @@ impl Asker {
             silent: 0,
             by_status: None,
             doubt: None,
+            #[cfg(test)]
+            stands_in: None,
         }
     }
 
@@ -580,6 +589,11 @@ impl Asker {
         // Whatever is wrong here, the person said yes to so many.
         if self.sent == self.most {
             return Err("all that was counted went out".to_string());
+        }
+        #[cfg(test)]
+        if let Some(answer) = &self.stands_in {
+            self.sent += 1;
+            return Ok(Some(Arc::new(answer(asks, self.sent))));
         }
         let mut newest = asks.clone();
         let (state, sign_in) = (&self.sender.state, self.sign_in.as_ref());
@@ -636,7 +650,7 @@ impl Asker {
 
     /// The request as it is, twice: what differs between the two changes by
     /// itself.
-    pub(super) async fn first(&mut self) -> Result<Answer, Ended> {
+    pub(super) async fn first(&mut self) -> Result<[Answer; 2], Ended> {
         let asks = self.request.clone();
         let base = self.send(&asks).await?;
         let base = base.ok_or_else(|| self.unclear())?;
@@ -657,7 +671,7 @@ impl Asker {
             Some(false) => Some(MOVES),
             None => Some("the page is too long to compare"),
         };
-        Ok(base)
+        Ok([base, again])
     }
 }
 
@@ -669,7 +683,7 @@ struct Run {
 impl Run {
     async fn go(mut self) -> Result<Outcome, String> {
         let base = match self.asker.first().await {
-            Ok(base) => base,
+            Ok([base, _]) => base,
             Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
