@@ -156,8 +156,17 @@ fn endpoint(
     match mode {
         "raw" => {
             sent.body = fill(&body["raw"])?;
-            if !has_kind && body.pointer("/options/raw/language") == Some(&json!("json")) {
-                sent.push_header("Content-Type", "application/json");
+            let language = body.pointer("/options/raw/language");
+            let kind = match language.and_then(Value::as_str) {
+                Some("json") => Some("application/json"),
+                Some("xml") => Some("application/xml"),
+                Some("html") => Some("text/html"),
+                Some("javascript") => Some("application/javascript"),
+                Some("text") => Some("text/plain"),
+                _ => None,
+            };
+            if let Some(kind) = kind.filter(|_| !has_kind) {
+                sent.push_header("Content-Type", kind);
             }
         }
         "graphql" => {
@@ -341,6 +350,39 @@ mod tests {
         ));
         assert!(!shown[3].contains("passwd") && shown[3].contains("filename=\"file\""));
         assert_eq!(shown[4], "GET http://localhost:3000/plain -> /plain ");
+    }
+
+    // Postman adds the type that the person picked for the text.
+    #[test]
+    fn a_raw_body_has_the_type_of_its_language() {
+        let raw = |language: Value, headers: Value| {
+            json!({ "request": { "method": "POST", "url": "https://api.example.com/x", "header": headers,
+                "body": { "mode": "raw", "raw": "<a/>", "options": { "raw": { "language": language } } } } })
+        };
+        for (language, headers, kind) in [
+            (json!("json"), json!([]), " Content-Type=application/json"),
+            (json!("xml"), json!([]), " Content-Type=application/xml"),
+            (json!("html"), json!([]), " Content-Type=text/html"),
+            (json!("text"), json!([]), " Content-Type=text/plain"),
+            (
+                json!("javascript"),
+                json!([]),
+                " Content-Type=application/javascript",
+            ),
+            (json!("other"), json!([]), ""),
+            (Value::Null, json!([]), ""),
+            (
+                json!("xml"),
+                json!([{ "key": "content-type", "value": "application/soap+xml" }]),
+                " content-type=application/soap+xml",
+            ),
+        ] {
+            let (shown, _) = shown(json!([raw(language, headers)]), None);
+            assert_eq!(
+                shown,
+                [format!("POST https://api.example.com/x -> /x{kind} <a/>")]
+            );
+        }
     }
 
     // The value can be in an environment, which is another file. What was made
