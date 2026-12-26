@@ -4,17 +4,17 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-function fixture(values, { tab = "encode", input = "", key = "" } = {}) {
+function fixture(values, { tab = "encode", input = "", key = "", titles = [] } = {}) {
   const node = () => {
     const names = new Set();
     return { classList: { toggle: (n, on) => (on ? names.add(n) : names.delete(n)), contains: (n) => names.has(n) } };
   };
   const rows = values.map((value, index) => Object.assign(node(), {
-    querySelector: (selector) => (selector === ".title" ? { textContent: `row ${index}` } : { value }),
+    querySelector: (selector) => (selector === ".title" ? { textContent: titles[index] || `row ${index}` } : { value }),
   }));
   const elements = { output: { querySelectorAll: () => rows }, "input-value": { value: input }, "input-password": { value: key } };
   const els = { toolsOutputNote: node() };
-  const window = { tabs: { encode: "encode", cipher: "cipher", hash: "hash" }, hasher: { tab } };
+  const window = { tabs: Object.fromEntries(["encode", "cipher", "hash", "json", "number", "time", "morse"].map((name) => [name, name])), hasher: { tab } };
   const c = loadFunctions(["markEmptyDecoderOutputs", "decoderOutputShows"], { document: { getElementById: (id) => elements[id] }, els, window });
   c.markEmptyDecoderOutputs();
   const note = els.toolsOutputNote;
@@ -36,6 +36,25 @@ test("an Encode output that repeats the input hides, and a line under the list n
 test("a cipher asks for its key before it shows a value", () => {
   assert.deepEqual(fixture(["U2FsdGVk"], { tab: "cipher", input: "user" }), { hidden: [true], note: "Enter a key." });
   assert.deepEqual(fixture(["U2FsdGVk"], { tab: "cipher", input: "user", key: "k" }), { hidden: [false], note: "" });
+});
+
+// A blank page did not say whether the tool or the input was wrong.
+test("a tool without a result says why in its place", () => {
+  const note = (tab, input, values, more) => fixture(values, { tab, input, ...more }).note;
+  assert.equal(note("json", '{"a":1', ["", ""]), "Not JSON.");
+  assert.equal(note("json", '{"a":1', ["", "{}"]), "");
+  assert.equal(note("json", "", ["", ""]), "");
+  assert.equal(note("number", "12.5", ["NaN", "NaN"]), "Not a whole number.");
+  assert.equal(note("time", "soon", ["", ""]), "Not a date or a Unix time.");
+  assert.equal(note("morse", "x", [""]), "");
+  // Seconds of twelve digits and more are a year that nobody means.
+  assert.equal(note("time", "1700000000123", ["55840-11-08"]), "Read as seconds. As milliseconds it is 2023-11-14T22:13:20.123Z.");
+  assert.equal(note("time", "1700000000", ["2023-11-14"]), "");
+  const cipher = (input, values, key = "k") => note("cipher", input, values, { key, titles: ["AES-256", "AES-256 decrypt"] });
+  assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", ""]), "This key decrypts it with no cipher here.");
+  assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", "user"]), "");
+  assert.equal(cipher("user", ["U2Fs", ""]), "");
+  assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", ""], ""), "Enter a key.");
 });
 
 test("an output shows unless it is empty or the library's word for not applying", () => {

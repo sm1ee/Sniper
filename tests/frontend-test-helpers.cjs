@@ -59,6 +59,8 @@ function loadFunctions(names, globals = {}) {
     context.sessionsWithUnsavedEdits ??= () => [];
   }
   if (names.includes("askAboutUnsavedEdits")) names = [...new Set([...names, "sessionsWithUnsavedEdits"])];
+  // A tool without a result says why.
+  if (names.includes("markEmptyDecoderOutputs")) names = [...new Set([...names, "decoderOutputsNote"])];
   // An empty response pane of Replay says whether the request changed since.
   if (["renderReplay", "renderReplayEmptyResponse", "renderReplayResponseOnly", "clearReplayResponseForDraftChange", "keepUnsentReplayEdit", "sendReplay"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent"].filter(name => !(name in globals))])];

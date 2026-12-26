@@ -11360,16 +11360,43 @@ function markEmptyDecoderOutputs() {
   const { tab } = window.hasher;
   const input = document.getElementById("input-value")?.value;
   const noKey = tab === window.tabs.cipher && !document.getElementById("input-password")?.value;
-  const unchanged = [];
+  const unchanged = [], shown = [];
   for (const element of output.querySelectorAll(".element")) {
+    const title = element.querySelector(".title").textContent;
     const textarea = element.querySelector("textarea");
     const shows = !noKey && decoderOutputShows(textarea?.value, textarea?.decoderResult);
     const same = shows && tab === window.tabs.encode && textarea.value === input;
-    if (same) unchanged.push(element.querySelector(".title").textContent);
+    if (same) unchanged.push(title);
+    else if (shows) shown.push(title);
     element.classList.toggle("hidden", !shows || same);
   }
-  els.toolsOutputNote.textContent = noKey ? "Enter a key." : `Unchanged: ${unchanged.join(", ")}`;
-  els.toolsOutputNote.classList.toggle("hidden", !noKey && !unchanged.length);
+  const note = noKey ? "Enter a key."
+    : unchanged.length ? `Unchanged: ${unchanged.join(", ")}`
+      : decoderOutputsNote(tab, (input || "").trim(), shown);
+  els.toolsOutputNote.textContent = note;
+  els.toolsOutputNote.classList.toggle("hidden", !note);
+}
+
+// Why a tool has no result for an input, or not the one that was meant.
+function decoderOutputsNote(tab, input, shown) {
+  const { tabs } = window;
+  if (input && !shown.length) {
+    return {
+      [tabs.json]: "Not JSON.",
+      [tabs.number]: "Not a whole number.",
+      [tabs.time]: "Not a date or a Unix time.",
+      [tabs.net]: "Not an IP address.",
+      [tabs.jwt]: "Not a JWT or JSON.",
+    }[tab] || "";
+  }
+  if (tab === tabs.time && /^\d{12,14}$/.test(input)) {
+    return `Read as seconds. As milliseconds it is ${new Date(Number(input)).toISOString()}.`;
+  }
+  // "Salted__" in Base64: what the ciphers here, and openssl, begin with.
+  if (tab === tabs.cipher && input.startsWith("U2FsdGVkX1") && !shown.some((title) => title.endsWith(" decrypt"))) {
+    return "This key decrypts it with no cipher here.";
+  }
+  return "";
 }
 
 function clearToolsInputs() {
