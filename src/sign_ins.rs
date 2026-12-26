@@ -266,6 +266,21 @@ impl SignIns {
         })
     }
 
+    /// Whether a token of a request is of somebody else than the one that a name
+    /// has at a place. Only by who that is: the rest can be new after a sign-in.
+    pub(crate) fn is_of_another(&self, name: &str, headers: &[HeaderRecord], place: &str) -> bool {
+        let who = |it: &Pair| claims(it)?.remove("sub");
+        let own = identity(headers);
+        let is_other = |host: &Host| {
+            let saved = identity(&host.headers);
+            own.iter().any(|it| {
+                let mut same = saved.iter().filter(|new| new.0 == it.0);
+                who(it).is_some_and(|own| same.any(|new| who(new).is_some_and(|new| new != own)))
+            })
+        };
+        self.with_host(name, place, is_other).unwrap_or(false)
+    }
+
     /// Saves what signs `record` in, for the place it was sent to.
     pub async fn save(
         &self,

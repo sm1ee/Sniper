@@ -1170,3 +1170,50 @@ async fn a_name_that_went_to_another_account_is_not_taken() {
     assert_eq!(told["sign_in"], "alice2");
     assert!(fixture.seen().iter().all(|(.., cookie)| cookie == ALICE));
 }
+
+// The same once the account has newer values, which its browser gets by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_went_to_another_account_is_not_taken_for_an_older_token() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let token = |sub: &str, at: u64| {
+        let claims = json!({ "sub": sub, "iat": at, "exp": at + 300 }).to_string();
+        let head = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let claims = URL_SAFE_NO_PAD.encode(claims);
+        format!("session={head}.{claims}.c2lnbmF0dXJl")
+    };
+    let (old, new) = (token("alice", 1_760_000_900), token("alice", 1_760_001_200));
+    let theirs = token("bob", 1_760_001_200);
+    let fixture = Fixture::start().await;
+    let agent = fixture.agent();
+    // The shop takes the old one and the new one.
+    *fixture.toy.alice.lock().unwrap() = "session=";
+    let attack = fixture.capture("GET", 1002, &old).await;
+    let control = fixture.capture("GET", 1001, &old).await;
+    fixture.save_sign_in(control, "alice").await;
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&agent, finding).await.unwrap();
+
+    let newer = fixture.capture("GET", 1001, &new).await;
+    fixture.save_sign_in(newer, "alice").await;
+    let rename = json!({ "from": "alice", "to": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/rename", rename).await;
+    assert_eq!(status, 200, "{text}");
+    let bobs = fixture.capture("GET", 1002, &theirs).await;
+    fixture.save_sign_in(bobs, "alice").await;
+
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    let sent = || fixture.seen().into_iter().map(|(.., cookie)| cookie);
+    assert!(sent().all(|cookie| cookie == new), "it went out as bob");
+    assert_eq!(told["sign_in"], "alice2");
+
+    // Alice's sign-in is gone, and the name is still no reason to be Bob.
+    let remove = json!({ "name": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/remove", remove).await;
+    assert_eq!(status, 200, "{text}");
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert!(sent().all(|cookie| cookie == old), "it went out as bob");
+    assert_eq!(told["sign_in"], Value::Null);
+}
