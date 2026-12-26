@@ -17141,10 +17141,10 @@ function moveFrameSelection(offset) {
   }
   if (target) {
     target.classList.add("frame-selected");
-    target.scrollIntoView({ block: "nearest" });
   }
 
   showFrameDetail(frame);
+  target?.scrollIntoView({ block: "nearest" });
 }
 
 function isEditableTarget(target) {
@@ -18997,6 +18997,8 @@ function selectWebsocketFrameRow(row) {
   els.websocketFramesBody.querySelectorAll(".frame-selected").forEach((item) => item.classList.remove("frame-selected"));
   row.classList.add("frame-selected");
   showFrameDetail(frame);
+  // The detail may have taken the room that the row stood in.
+  row.scrollIntoView({ block: "nearest" });
   return true;
 }
 

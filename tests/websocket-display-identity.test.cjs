@@ -27,7 +27,7 @@ function fixture() {
         contains: name => classes.has(name), toggle(name, on) { if (on) classes.add(name); else classes.delete(name); } },
       addEventListener(type, callback) { handlers.set(type, callback); },
       dispatch(type, event) { return handlers.get(type)?.(event); },
-      querySelector: () => null, querySelectorAll: () => [], contains: () => true, closest: () => null,
+      querySelector: () => null, querySelectorAll: () => [], contains: () => true, closest: () => null, scrollIntoView() {},
     };
   }
   const els = {};

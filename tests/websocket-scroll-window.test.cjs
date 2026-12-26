@@ -72,3 +72,18 @@ test("frame scrolling includes both the header and the older-frame notice", () =
   assert.equal(result.endIdx, 2000);
   assert.equal(result.bottomPadding, 0);
 });
+
+// The detail that opens makes the list shorter, so the row that opened it can be past its edge by then.
+test("the open frame is brought into view after its detail has taken its room", () => {
+  const steps = [], frames = [{ index: 0 }, { index: 1 }];
+  const row = { dataset: { frameIndex: "1" }, classList: { add() {}, remove() {} }, scrollIntoView: () => steps.push("reveal") };
+  const context = loadFunctions(["selectWebsocketFrameRow", "moveFrameSelection", "clamp"], {
+    state: { selectedFrameIdx: 0 }, getWebsocketFrames: () => frames, WEBSOCKET_MAX_RENDERED_FRAME_ROWS: 20,
+    els: { websocketFramesBody: { querySelectorAll: () => [], querySelector: () => row } },
+    showFrameDetail: () => steps.push("open"),
+  });
+  context.selectWebsocketFrameRow(row);
+  context.state.selectedFrameIdx = 0;
+  context.moveFrameSelection(1);
+  assert.deepEqual(steps, ["open", "reveal", "open", "reveal"]);
+});
