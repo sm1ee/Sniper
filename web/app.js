@@ -29333,8 +29333,9 @@ function renderReplayTabs(options = {}) {
   // Reordering is the one re-render the operator did not ask to be scrolled by:
   // the tab they dragged is usually not the active one, so jumping to the active
   // tab throws the strip somewhere they were not looking.
-  if (!options.keepScroll) scrollActiveReplayTabIntoView();
+  // After the slide has read where the tabs are: a scroll is no move of theirs.
   play();
+  if (!options.keepScroll) scrollActiveReplayTabIntoView();
 
   // Rebuilding the strip detaches its focused button. Keep keyboard actions on
   // their logical control, without taking focus from an editor or newer dialog.
