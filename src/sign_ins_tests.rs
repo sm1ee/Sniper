@@ -1721,6 +1721,38 @@ async fn a_held_request_tells_where_a_client_sends_a_value() {
 }
 
 #[tokio::test]
+async fn a_header_against_forgery_brings_nobody_else_with_it() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = ("https://shop.example.com/", "https://shop.example.com");
+    let admin = format!("admin_token={}", token_of("1", 1_760_000_900));
+    let customer = format!("Bearer {}", token_of("17", 1_760_000_900));
+    let saved = row(shop, &[("Cookie", &admin)], 200, &[]);
+    let mut later = saved.started_at;
+    app.save(&home, "admin", saved).await.unwrap();
+    // The admin's own page, and then what the admin sends as a customer.
+    let own = [("Cookie", &*admin), ("X-CSRF-Token", "3f9a8b7c-own")];
+    let as_customer = [
+        ("Cookie", &*admin),
+        ("Authorization", &*customer),
+        ("X-CSRF-Token", "9c8b7a6d-theirs"),
+    ];
+    for lines in [&own[..], &as_customer[..]] {
+        let mut sent = row(shop, lines, 200, &[]);
+        later += chrono::Duration::seconds(1);
+        sent.started_at = later;
+        home.store.insert(sent).await;
+    }
+    let mut request = draft(
+        "https",
+        "shop.example.com",
+        &[("Cookie", A), ("X-CSRF-Token", "7d1e2f3a-other")],
+    );
+    let left = put_as(&app.state, &home, &mut request, Some("admin"), place).await;
+    assert_eq!((request.headers, left), (headers(&own), Ok(false)));
+}
+
+#[tokio::test]
 async fn an_account_gets_its_own_header_against_forgery() {
     let app = App::new();
     let here = app.session("here").await;

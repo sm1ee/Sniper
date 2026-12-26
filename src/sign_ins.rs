@@ -269,13 +269,13 @@ impl SignIns {
     /// Whether a token of a request is of somebody else than the one that a name
     /// has at a place. Only by who that is: the rest can be new after a sign-in.
     pub(crate) fn is_of_another(&self, name: &str, headers: &[HeaderRecord], place: &str) -> bool {
-        let who = |it: &Pair| claims(it)?.remove("sub");
         let own = identity(headers);
         let is_other = |host: &Host| {
             let saved = identity(&host.headers);
             own.iter().any(|it| {
                 let mut same = saved.iter().filter(|new| new.0 == it.0);
-                who(it).is_some_and(|own| same.any(|new| who(new).is_some_and(|new| new != own)))
+                subject(it)
+                    .is_some_and(|own| same.any(|new| subject(new).is_some_and(|new| new != own)))
             })
         };
         self.with_host(name, place, is_other).unwrap_or(false)
@@ -839,7 +839,7 @@ pub(crate) async fn put_as(
     let tokens: Vec<String> = tokens.map(|it| it.name.trim().to_string()).collect();
     let mut is_left = !tokens.is_empty();
     if let Some(name) = name.filter(|_| is_left) {
-        if let Some(own) = newest_with(state, session, name, place, &tokens).await {
+        if let Some(own) = newest_with(state, session, name, &sign_in, place, &tokens).await {
             (sign_in, is_left) = (own, false);
         }
     }
@@ -858,6 +858,7 @@ async fn newest_with(
     state: &AppState,
     session: &SessionContext,
     name: &str,
+    sign_in: &[HeaderRecord],
     place: &str,
     tokens: &[String],
 ) -> Option<Vec<HeaderRecord>> {
@@ -865,10 +866,18 @@ async fn newest_with(
         let mut named = headers.iter();
         named.any(|it| it.name.trim().eq_ignore_ascii_case(token) && !it.value.trim().is_empty())
     };
+    // An admin who acts as somebody sends the token of that one too.
+    let named: Vec<_> = who(sign_in).iter().filter_map(subject).collect();
+    let names_another = |headers: &[HeaderRecord]| {
+        let own = who(headers);
+        let mut subjects = own.iter().filter_map(subject);
+        !named.is_empty() && subjects.any(|it| !named.contains(&it))
+    };
     // What Sniper sent as the account can have the token of another one.
     let is_its_own = |record: &TransactionRecord| {
         let headers = &by_client(record).headers;
         tokens.iter().all(|token| has(headers, token))
+            && !names_another(headers)
             && !record.is_sent_by_sniper()
             && !looks_signed_out(record)
             && place_of(record).is_ok_and(|it| it == place)
@@ -1241,6 +1250,11 @@ fn account(pair: &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
         sub => sub.is_number(),
     });
     named.then_some(claims)
+}
+
+/// Whom a JSON Web Token names.
+fn subject(pair: &Pair) -> Option<serde_json::Value> {
+    claims(pair)?.remove("sub")
 }
 
 /// What a JSON Web Token says.
