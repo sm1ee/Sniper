@@ -296,9 +296,11 @@ pub struct TransactionStore {
     retention_events: broadcast::Sender<TransactionRetentionEvent>,
     in_progress: Arc<InProgressTransactions>,
     late_syncs: Arc<LateSyncs>,
-    /// `StoreInner::edits` when each line of transactions.ndjson was last that of
-    /// its row. None if a line was not, and then the next save rewrites the file.
-    edits_in_file: Mutex<Option<(Uuid, Uuid)>>,
+    /// `StoreInner::service_map_structure_epoch` when each line of
+    /// transactions.ndjson was last that of its row, but for the rows in
+    /// `StoreInner::annotated`. None if a line was not, and then the next save
+    /// rewrites the file.
+    structure_in_file: Mutex<Option<Uuid>>,
     retention_trim_sequence: AtomicU64,
     retention_compacted_sequence: AtomicU64,
     journal_tx: Option<mpsc::Sender<TransactionJournalCommand>>,
@@ -334,18 +336,20 @@ pub struct TransactionPersistenceSnapshot {
     body_generations: HashMap<Uuid, Uuid>,
     file_generation: Uuid,
     complete_capture: bool,
-    edits: (Uuid, Uuid),
+    structure: Uuid,
     lines_are_rows: bool,
+    annotated: HashMap<Uuid, u64>,
     failed_syncs: u64,
     pub latest_event_sequence: u64,
     pub journal_rotation_confirmed: bool,
 }
 
 impl TransactionPersistenceSnapshot {
-    /// Whether the file needs no more than the rows without a locator: no other
-    /// row was removed, annotated or renumbered since it was written.
-    pub(crate) fn lines_are_rows(&self) -> bool {
-        self.lines_are_rows
+    /// The rows whose line is older than their annotations, where the file needs
+    /// no more than those and the rows without a locator: none was removed or
+    /// renumbered since it was written.
+    pub(crate) fn annotated_since(&self) -> Option<&HashMap<Uuid, u64>> {
+        self.lines_are_rows.then_some(&self.annotated)
     }
 }
 
@@ -574,6 +578,21 @@ enum TransactionJournalCommand {
     StopForTest { ack: mpsc::Sender<()> },
 }
 
+impl TransactionJournalCommand {
+    /// Tells whoever sent it why nothing was written.
+    fn refuse(self, error: io::Error) {
+        let ack = match self {
+            Self::Append { ack, .. } => ack,
+            Self::Rotate { ack } => Some(ack),
+            #[cfg(test)]
+            Self::StopForTest { .. } => None,
+        };
+        if let Some(ack) = ack {
+            let _ = ack.send(Err(error));
+        }
+    }
+}
+
 /// A private publication fence, unrelated to persisted rows or evidence tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ServiceMapMetadataEpoch(Uuid);
@@ -598,11 +617,13 @@ struct StoreInner {
     // append, annotations and body-file changes preserve the projected rows.
     service_map_metadata_epoch: Uuid,
     // Annotations change filtered map membership without changing evidence.
-    // A save relies on it too (`edits`).
     service_map_annotation_epoch: Uuid,
+    /// The rows annotated since the file was written, with their revision. They
+    /// keep their locator: the line has their bodies, though not the annotations.
+    annotated: HashMap<Uuid, u64>,
     /// Changes only when rows are removed or replaced, which moves the rows a
     /// whole-history map reads by index; updates and appends keep it. A save
-    /// relies on it too (`edits`).
+    /// relies on it too (`structure_in_file`).
     service_map_structure_epoch: Uuid,
     by_id: HashMap<Uuid, usize>,
     /// Where a record's line sits in transactions.ndjson, for records whose bodies
@@ -1381,15 +1402,6 @@ impl CachedSummary {
 }
 
 impl StoreInner {
-    /// Changes with each edit that leaves a line of transactions.ndjson behind
-    /// its row while the row keeps its locator, or removes the row.
-    fn edits(&self) -> (Uuid, Uuid) {
-        (
-            self.service_map_annotation_epoch,
-            self.service_map_structure_epoch,
-        )
-    }
-
     fn history_token(&self) -> (Uuid, Uuid, usize) {
         (
             self.service_map_metadata_epoch,
@@ -1439,6 +1451,7 @@ impl StoreInner {
             file_generation: Uuid::new_v4(),
             service_map_metadata_epoch: Uuid::new_v4(),
             service_map_annotation_epoch: Uuid::new_v4(),
+            annotated: HashMap::new(),
             service_map_structure_epoch: Uuid::new_v4(),
             by_id,
             locators: HashMap::new(),
@@ -1571,7 +1584,7 @@ impl TransactionStore {
                 worker: Arc::clone(&in_progress.notify),
             }),
             in_progress,
-            edits_in_file: Mutex::new(None),
+            structure_in_file: Mutex::new(None),
             retention_trim_sequence: AtomicU64::new(0),
             retention_compacted_sequence: AtomicU64::new(0),
             journal_tx: None,
@@ -1628,7 +1641,7 @@ impl TransactionStore {
             .try_write()
             .expect("new store is not shared yet");
         inner.locators = locators;
-        *store.edits_in_file.lock().unwrap() = Some(inner.edits());
+        *store.structure_in_file.lock().unwrap() = Some(inner.service_map_structure_epoch);
         drop(inner);
         store
     }
@@ -4489,13 +4502,14 @@ impl TransactionStore {
                 .flatten();
             entries.push((record.clone(), locator));
         }
-        let edits = inner.edits();
+        let structure = inner.service_map_structure_epoch;
         Ok(TransactionPersistenceSnapshot {
             complete_capture: entries.len() == inner.entries.len(),
             // A locator is found by its ID, which stands for one row alone.
-            lines_are_rows: *self.edits_in_file.lock().unwrap() == Some(edits)
+            lines_are_rows: *self.structure_in_file.lock().unwrap() == Some(structure)
                 && inner.by_id.len() == inner.entries.len(),
-            edits,
+            structure,
+            annotated: inner.annotated.clone(),
             entries,
             // The rotation synced all there was, and nothing has come since.
             failed_syncs: self.late_syncs.failed.load(Ordering::Acquire),
@@ -4800,6 +4814,7 @@ impl TransactionStore {
         inner.summaries[index] = CachedSummary::new(summary.clone());
         if has_annotation_patch {
             inner.service_map_annotation_epoch = Uuid::new_v4();
+            inner.annotated.insert(id, next_annotation_revision);
         }
         drop(inner);
         if has_annotation_patch {
@@ -4906,7 +4921,11 @@ impl TransactionStore {
         }
         inner.locators = locators;
         inner.file_generation = next_file_generation;
-        *self.edits_in_file.lock().unwrap() = Some(snapshot.edits);
+        *self.structure_in_file.lock().unwrap() = Some(snapshot.structure);
+        // One that was annotated again during the save has an old line still.
+        inner
+            .annotated
+            .retain(|id, revision| snapshot.annotated.get(id) != Some(revision));
         // Not by the locators: a row that changed during the save has none, and
         // its journal line needs no more than the row that is now in the file.
         inner
@@ -4927,7 +4946,16 @@ impl TransactionStore {
     /// For what the rows do not show: a line with another number than its row, or
     /// traffic that has to go from the disk.
     pub(crate) fn rewrite_at_next_save(&self) {
-        *self.edits_in_file.lock().unwrap() = None;
+        *self.structure_in_file.lock().unwrap() = None;
+    }
+
+    pub(crate) fn rewrites_at_next_save(&self) -> bool {
+        self.structure_in_file.lock().unwrap().is_none()
+    }
+
+    pub(crate) async fn has_repeated_ids(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.by_id.len() != inner.entries.len()
     }
 
     /// Whether rows were acknowledged that only a full save can still put on disk.
@@ -5255,33 +5283,27 @@ fn start_transaction_journal_writer(
     journal_path: PathBuf,
 ) -> Option<mpsc::Sender<TransactionJournalCommand>> {
     let (tx, rx) = mpsc::channel::<TransactionJournalCommand>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
     let spawn_result = thread::Builder::new()
         .name("sniper-transaction-journal".to_string())
         .spawn(move || {
             if let Some(parent) = journal_path.parent() {
                 if let Err(error) = create_private_dir_all(parent) {
                     warn!(?error, path = %parent.display(), "failed to create transaction journal directory");
-                    let _ = ready_tx.send(Err(error));
-                    return;
                 }
             }
 
-            let file = match open_private_append_file(&journal_path) {
-                Ok(file) => file,
-                Err(error) => {
-                    warn!(?error, path = %journal_path.display(), "failed to open transaction journal");
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-            #[cfg(not(windows))]
-            let mut file = file;
+            // Each command tries again where this fails. With no writer until
+            // the next start, each row was a full save that its answer waited for.
+            let mut kept = open_private_append_file(&journal_path)
+                .inspect_err(|error| warn!(?error, path = %journal_path.display(), "failed to open transaction journal"))
+                .ok();
             // An idle open child file prevents renaming its session directory
             // on Windows. Close before acknowledging every queued write too.
-            #[cfg(windows)]
-            drop(file);
-            let _ = ready_tx.send(Ok(()));
+            if cfg!(windows) {
+                kept = None;
+            }
+            let _ = ready_tx.send(());
 
             // Set while the file ends in half a line that could not be cut off.
             let mut whole_len = None;
@@ -5307,8 +5329,8 @@ fn start_transaction_journal_writer(
                     command,
                     Ok(TransactionJournalCommand::Append { late: Some(_), .. })
                 ) {
-                    if let Some((_, late)) = unsynced.take() {
-                        if let Err(error) = sync_journal_file(&file, &journal_path) {
+                    if let (Some((_, late)), Some(file)) = (unsynced.take(), &kept) {
+                        if let Err(error) = sync_journal_file(file, &journal_path) {
                             warn!(?error, path = %journal_path.display(), "failed to sync captured rows in the transaction journal");
                             late.tell_failed();
                             failed_sync = Some(error);
@@ -5320,13 +5342,14 @@ fn start_transaction_journal_writer(
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                #[cfg(windows)]
-                let mut file = match open_private_append_file(&journal_path) {
+                let file = kept
+                    .take()
+                    .map_or_else(|| open_private_append_file(&journal_path), Ok);
+                let mut file = match file {
                     Ok(file) => file,
                     Err(error) => {
-                        // The command goes with its acknowledgement, which
-                        // tells who sent it that nothing was written.
-                        warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
+                        warn!(?error, path = %journal_path.display(), "failed to open transaction journal");
+                        command.refuse(error);
                         continue;
                     }
                 };
@@ -5404,13 +5427,16 @@ fn start_transaction_journal_writer(
                         let _ = ack.send(result);
                     }
                 }
+                #[cfg(not(windows))]
+                {
+                    kept = Some(file);
+                }
             }
         });
 
     match spawn_result {
         Ok(_) => match ready_rx.recv() {
-            Ok(Ok(())) => Some(tx),
-            Ok(Err(_)) => None,
+            Ok(()) => Some(tx),
             Err(error) => {
                 warn!(
                     ?error,
@@ -11319,21 +11345,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn transaction_journal_writer_reports_open_failure() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "sniper-store-journal-open-failure-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let journal_path = data_dir.join("transactions.journal");
-        std::fs::create_dir_all(&journal_path).unwrap();
-
-        let writer = start_transaction_journal_writer(journal_path);
-
-        assert!(writer.is_none());
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-
     #[cfg(unix)]
     #[test]
     fn transaction_journal_writer_creates_private_file_and_directory() {
@@ -13112,7 +13123,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn failed_writer_startup_can_rotate_after_storage_recovers() {
+    async fn a_journal_that_did_not_open_is_tried_again() {
         let dir = std::env::temp_dir().join(format!("sniper-startup-rotate-{}", Uuid::new_v4()));
         let journal = dir.join("transactions.journal");
         fs::create_dir_all(&journal).unwrap();
@@ -13120,10 +13131,21 @@ pub(crate) mod tests {
         let line = encode_transaction_insert_journal_line(&record).unwrap();
         let store =
             TransactionStore::from_records_with_journal(vec![record], journal.clone(), None);
-        assert!(store.journal_tx.is_none());
-        assert!(store.journal_start_failed);
+        let why = store.snapshot_for_persistence(None).await.unwrap_err();
+        assert_ne!(why.kind(), io::ErrorKind::BrokenPipe, "{why}");
+        let refused = store.insert(test_record("refused.example.com")).await;
+        assert!(refused.immediate_snapshot_required());
+        assert!(store.has_unsaved().await);
         fs::remove_dir(&journal).unwrap();
         fs::write(&journal, &line).unwrap();
+        // It goes on behind what is there, and no row after it needs a full save.
+        let later = test_record("later.example.com");
+        let taken = store.insert(later.clone()).await;
+        assert!(!taken.immediate_snapshot_required());
+        store.settle_journal().await.unwrap();
+        let lines = fs::read(&journal).unwrap();
+        assert!(lines.starts_with(&line));
+        assert!(String::from_utf8_lossy(&lines[line.len()..]).contains(&later.id.to_string()));
         assert!(
             store
                 .snapshot_for_persistence(None)
@@ -13134,7 +13156,7 @@ pub(crate) mod tests {
         assert!(fs::read(&journal).unwrap().is_empty());
         assert_eq!(
             fs::read(dir.join("transactions.journal.checkpoint")).unwrap(),
-            line
+            lines
         );
         let _ = fs::remove_dir_all(dir);
     }

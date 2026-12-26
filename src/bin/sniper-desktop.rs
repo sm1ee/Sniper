@@ -245,6 +245,7 @@ fn show_start_failure(reason: &str) {
 
 fn run_desktop() -> Result<()> {
     sniper::init_tracing();
+    sniper::platform::raise_open_file_limit();
     normalize_empty_data_dir_env();
 
     let data_dir = desktop_data_dir_from_env();

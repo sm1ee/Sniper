@@ -193,9 +193,16 @@ impl WebSocketStore {
         }
     }
 
-    pub async fn open(&self, mut session: WebSocketSessionRecord) {
+    /// Gives a record that has no number the next one, as `open` does.
+    pub(crate) fn number(&self, session: &mut WebSocketSessionRecord) {
         if session.sequence == 0 {
             session.sequence = self.next_sequence.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    pub async fn open(&self, mut session: WebSocketSessionRecord) {
+        if session.sequence == 0 {
+            self.number(&mut session);
         } else {
             advance_next_websocket_sequence(
                 &self.next_sequence,

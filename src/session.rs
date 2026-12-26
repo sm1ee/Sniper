@@ -693,6 +693,15 @@ enum WebSocketJournalCommand {
     },
 }
 
+impl WebSocketJournalCommand {
+    fn refuse(self, error: io::Error) {
+        match self {
+            Self::Append { ack, .. } => drop(ack.send(Err(error))),
+            Self::Clear { ack } => drop(ack.send(Err(error))),
+        }
+    }
+}
+
 // Normalize raw saved contradictions before any snapshot serialization can
 // mask legacy enabled and accidentally turn them into active annotation rules.
 fn deserialize_restored_match_replace_rules<'de, D>(
@@ -1149,6 +1158,15 @@ impl SessionContext {
             .expect("session metadata lock poisoned") = metadata;
     }
 
+    pub(crate) fn refresh_metadata(&self, refresh: impl FnOnce(&mut SessionMetadata)) {
+        refresh(
+            &mut self
+                .metadata
+                .write()
+                .expect("session metadata lock poisoned"),
+        );
+    }
+
     pub(crate) fn apply_renamed_metadata(&self, renamed: &SessionMetadata) {
         let mut metadata = self
             .metadata
@@ -1362,6 +1380,8 @@ impl SessionContext {
     }
 
     pub async fn persist(&self) -> Result<SessionMetadata> {
+        // Ahead of the wait, or rows that come during it ask for a second save.
+        let _full_save = Arc::clone(&self.full_save);
         let _mutation_guard = self.mutation_lock.lock().await;
         self.persist_mutation_locked().await
     }
@@ -1432,15 +1452,38 @@ impl SessionContext {
         self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await
     }
 
-    /// Saves what came since a full save, for whoever cannot wait for another.
-    /// The journals have the traffic. Fails if they lack some of it.
-    pub(crate) async fn persist_since_full_save(&self) -> Result<()> {
-        let _mutation_guard = self.mutation_lock.lock().await;
+    /// Fails if the next load needs more than the files and the journals have.
+    async fn journals_have_all(&self) -> Result<()> {
         self.settle_journals().await?;
         anyhow::ensure!(
             !self.has_unsaved_capture().await,
             "captured traffic is not in the journals"
         );
+        anyhow::ensure!(
+            !self.journals_stop_the_next_load().await,
+            "a session with repeated record IDs loads only with empty journals"
+        );
+        Ok(())
+    }
+
+    /// Replayed by ID, a journal would change the wrong one of two rows, so the
+    /// load of a session that has an ID twice refuses one that is not empty.
+    pub(crate) async fn journals_stop_the_next_load(&self) -> bool {
+        self.journal_replay_bytes() > 0 && self.store.has_repeated_ids().await
+    }
+
+    /// Whether the journals lack traffic, or deleted traffic is still in the
+    /// files. It waits for a save that runs, which may leave nothing to do.
+    pub(crate) async fn needs_full_save(&self) -> bool {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.store.rewrites_at_next_save() || self.journals_have_all().await.is_err()
+    }
+
+    /// Saves what came since a full save, for whoever cannot wait for another.
+    /// The journals have the traffic. Fails if they lack some of it.
+    pub(crate) async fn persist_since_full_save(&self) -> Result<()> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.journals_have_all().await?;
         self.persist_state_only().await
     }
 
@@ -1472,8 +1515,10 @@ impl SessionContext {
     /// Like a frame and a close, recorded in memory even when it fails. What the
     /// journal did not take is saved by the next full save, which the caller
     /// asks for.
-    pub async fn open_websocket_capture(&self, record: WebSocketSessionRecord) -> Result<()> {
+    pub async fn open_websocket_capture(&self, mut record: WebSocketSessionRecord) -> Result<()> {
         let _persist_guard = self.persist_lock.lock().await;
+        // A load would number one without by its place among those that are left.
+        self.websockets.number(&mut record);
         let journaled = self
             .append_websocket_journal_entries(&[WebSocketJournalEntry::Open {
                 record: record.clone(),
@@ -2077,7 +2122,7 @@ impl SessionContext {
             let mut prepared = prepare_transactions_save(
                 &transactions_file,
                 &transactions,
-                transactions.lines_are_rows(),
+                transactions.annotated_since(),
             )?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::Prepared);
@@ -3249,8 +3294,12 @@ impl SessionRegistry {
             // the journal, rather than serializing empty bodies over the file.
             let same_lines =
                 !snapshot.transaction_lines_differ && damaged_history.is_none() && !repeated_ids;
+            // The replay read the bodies of annotated rows back.
+            let annotated = HashMap::new();
             snapshot.transaction_locators = write_transactions_file_streaming(
-                &path, &entries, same_lines,
+                &path,
+                &entries,
+                same_lines.then_some(&annotated),
             )
             .map_err(|error| {
                 if !io_cause(&error).is_some_and(is_disk_full) {
@@ -4217,7 +4266,7 @@ pub(crate) fn rewrite_transactions_file_for_test(
     storage_dir: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    write_transactions_file_streaming(&transactions_path(storage_dir), entries, false)
+    write_transactions_file_streaming(&transactions_path(storage_dir), entries, None)
 }
 
 #[cfg(test)]
@@ -4784,20 +4833,22 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
     sync_directory(storage_dir, "transaction metadata invalidation directory")
 }
 
-/// If `lines_are_rows`, the file lacks no more than the rows without a locator. It
-/// stays as it is if there are none, as for most quits and new sessions, and gets
-/// them at its end otherwise. A row that was finished since the last save leaves
-/// its earlier line behind: with too many of those the file is written anew.
+/// With `annotated`, the file lacks no more than the rows in it and those without a
+/// locator. It stays as it is if there are none, as for most quits and new
+/// sessions, and gets them at its end otherwise. A row that was finished or
+/// annotated since the last save leaves its earlier line behind: with too many of
+/// those the file is written anew.
 fn prepare_transactions_save(
     path: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
-    lines_are_rows: bool,
+    annotated: Option<&HashMap<Uuid, u64>>,
 ) -> Result<PreparedTransactionsFile> {
     let len = path.parent().and_then(unchanged_transactions_file_len);
-    if let Some(len) = len.filter(|_| lines_are_rows) {
+    if let Some((len, annotated)) = len.zip(annotated) {
         let located = || {
             entries
                 .iter()
+                .filter(|(row, _)| !annotated.contains_key(&row.id))
                 .filter_map(|(row, at)| Some((row.id, (*at)?)))
         };
         let in_use: u64 = located().map(|(_, at)| u64::from(at.len) + 1).sum();
@@ -4823,8 +4874,8 @@ fn prepare_transactions_save(
     prepare_transactions_file_streaming(path, entries)
 }
 
-/// Adds the rows without a locator to a copy of the file, and writes the metadata
-/// for it under its second name.
+/// Adds the rows that `locators` lacks to a copy of the file, and writes the
+/// metadata for it under its second name.
 fn append_transactions(
     path: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
@@ -4845,9 +4896,25 @@ fn append_transactions(
     {
         let mut writer = BufWriter::new(&mut file);
         writer.write_all(b"\n")?;
-        for (record, _) in entries.iter().filter(|(_, locator)| locator.is_none()) {
-            let mut line =
-                serde_json::to_vec(record).context("failed to serialize transaction record")?;
+        let mut source = fs::File::open(path)?;
+        for (record, old_line) in entries {
+            if locators.contains_key(&record.id) {
+                continue;
+            }
+            // An annotated row has its bodies in its old line alone.
+            let annotated = match old_line {
+                Some(at) => {
+                    let mut row =
+                        read_transaction_from_file(&mut source, path, *at, &mut Vec::new())
+                            .filter(|row| row.id == record.id)
+                            .context("the line of an annotated row could not be read")?;
+                    take_annotations(&mut row, record);
+                    Some(row)
+                }
+                None => None,
+            };
+            let mut line = serde_json::to_vec(annotated.as_ref().unwrap_or(record))
+                .context("failed to serialize transaction record")?;
             let locator = BodyLocator {
                 offset: bytes,
                 len: u32::try_from(line.len()).context("transaction line exceeds locator size")?,
@@ -5042,9 +5109,9 @@ fn prepare_transactions_file_streaming(
 fn write_transactions_file_streaming(
     path: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
-    lines_are_rows: bool,
+    annotated: Option<&HashMap<Uuid, u64>>,
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let mut prepared = prepare_transactions_save(path, entries, lines_are_rows)?;
+    let mut prepared = prepare_transactions_save(path, entries, annotated)?;
     if prepared.temp.is_none() {
         return Ok(prepared.locators);
     }
@@ -5837,44 +5904,38 @@ fn start_websocket_journal_writer(
     journal_path: PathBuf,
 ) -> Option<mpsc::Sender<WebSocketJournalCommand>> {
     let (tx, rx) = mpsc::channel::<WebSocketJournalCommand>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
     let spawn_result = thread::Builder::new()
         .name("sniper-websocket-journal".to_string())
         .spawn(move || {
             if let Some(parent) = journal_path.parent() {
                 if let Err(error) = create_private_dir_all(parent) {
                     warn!(?error, path = %parent.display(), "failed to create websocket journal directory");
-                    let _ = ready_tx.send(Err(error));
-                    return;
                 }
             }
 
-            let file = match open_private_append_file(&journal_path) {
-                Ok(file) => file,
-                Err(error) => {
-                    warn!(?error, path = %journal_path.display(), "failed to open websocket journal");
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-            #[cfg(not(windows))]
-            let mut file = file;
+            // Each command tries again where this fails, as for the transactions.
+            let mut kept = open_private_append_file(&journal_path)
+                .inspect_err(|error| warn!(?error, path = %journal_path.display(), "failed to open websocket journal"))
+                .ok();
             // An idle open child file prevents renaming its session directory
             // on Windows. Close before acknowledging every queued write too.
-            #[cfg(windows)]
-            drop(file);
-            let _ = ready_tx.send(Ok(()));
+            if cfg!(windows) {
+                kept = None;
+            }
+            let _ = ready_tx.send(());
 
             // Set while the file ends in half a line that could not be cut off.
             let mut whole_len = None;
             while let Ok(command) = rx.recv() {
-                #[cfg(windows)]
-                let mut file = match open_private_append_file(&journal_path) {
+                let file = kept
+                    .take()
+                    .map_or_else(|| open_private_append_file(&journal_path), Ok);
+                let mut file = match file {
                     Ok(file) => file,
                     Err(error) => {
-                        // The command goes with its acknowledgement, which
-                        // tells who sent it that nothing was written.
-                        warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
+                        warn!(?error, path = %journal_path.display(), "failed to open websocket journal");
+                        command.refuse(error);
                         continue;
                     }
                 };
@@ -5907,13 +5968,16 @@ fn start_websocket_journal_writer(
                         let _ = ack.send(result);
                     }
                 }
+                #[cfg(not(windows))]
+                {
+                    kept = Some(file);
+                }
             }
         });
 
     match spawn_result {
         Ok(_) => match ready_rx.recv() {
-            Ok(Ok(())) => Some(tx),
-            Ok(Err(_)) => None,
+            Ok(()) => Some(tx),
             Err(error) => {
                 warn!(
                     ?error,
@@ -5984,11 +6048,13 @@ fn replay_websocket_journal(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(WebSocketJournalReplayResult::default());
         }
-        Err(error) if journal_path.exists() => {
+        // Windows opens no directory. Any other error can pass, such as that of
+        // too many open files: a journal set aside for it is traffic lost.
+        Err(error) if journal_path.is_dir() => {
             warn!(
                 ?error,
                 path = %journal_path.display(),
-                "discarding unreadable websocket journal"
+                "discarding directory websocket journal"
             );
             if repair_files {
                 move_unreadable_websocket_journal_aside(&journal_path);
@@ -6264,11 +6330,13 @@ fn replay_transaction_journal_file(
     let file = match fs::File::open(journal_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(error) if journal_path.exists() => {
+        // Windows opens no directory. Any other error can pass, such as that of
+        // too many open files: a journal set aside for it is traffic lost.
+        Err(error) if journal_path.is_dir() => {
             warn!(
                 ?error,
                 path = %journal_path.display(),
-                "discarding unreadable transaction journal"
+                "discarding directory transaction journal"
             );
             if repair_files {
                 move_unreadable_transaction_journal_aside(journal_path);
@@ -11622,6 +11690,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // Of 25,000 connections the newest 20,000 are kept, and after a load the last
+    // was number 20,000, which another has.
+    #[tokio::test]
+    async fn websockets_keep_their_numbers_after_a_load_from_the_journal() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-ws-numbers-{}", uuid::Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 2, 2).unwrap();
+        for _ in 0..3 {
+            let record = WebSocketSessionRecord {
+                id: Uuid::new_v4(),
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: Some(Utc::now()),
+                duration_ms: None,
+                scheme: "wss".to_string(),
+                host: "example.com".to_string(),
+                path: "/socket".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+                response: None,
+                frames: Vec::new(),
+                notes: Vec::new(),
+            };
+            active.open_websocket_capture(record).await.unwrap();
+        }
+        active.settle_journals().await.unwrap();
+        let numbers = |rows: Vec<WebSocketSessionRecord>| {
+            rows.iter().map(|row| row.sequence).collect::<Vec<_>>()
+        };
+        let before = numbers(active.websockets.snapshot(None).await);
+        assert_eq!(before, [3, 2]);
+        let loaded = registry.load_context(active.id()).unwrap();
+        assert_eq!(numbers(loaded.websockets.snapshot(None).await), before);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Each row that came during the wait asked for a save of its own, and got the
+    // whole file written a second time right behind the first.
+    #[tokio::test]
+    async fn a_full_save_is_under_way_while_it_waits_for_its_turn() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-save-turn-{}", uuid::Uuid::new_v4()));
+        let (_registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let busy = active.mutation_guard().await;
+        let save = active.persist();
+        tokio::pin!(save);
+        let soon = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(soon, &mut save).await.is_err());
+        assert!(active.full_save_under_way());
+        drop(busy);
+        save.await.unwrap();
+        assert!(!active.full_save_under_way());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Too many open files stopped the load of a journal, for one. What it had was
+    // gone from the history, though it was all there a moment later.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_journal_that_cannot_be_read_now_is_not_set_aside() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-journal-now-{}", uuid::Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let row = overview_record("GET", "journaled.example.com", "/", 0);
+        active.store.insert(row).await;
+        active.settle_journals().await.unwrap();
+        let dir = active.storage_dir().to_path_buf();
+        // A load passes by a journal of no length, as a socket is, unless a
+        // checkpoint is beside it.
+        std::fs::write(dir.join("transactions.journal.checkpoint"), "").unwrap();
+        for name in ["transactions.journal", "websockets.journal"] {
+            let (journal, away) = (dir.join(name), dir.join("away"));
+            std::fs::rename(&journal, &away).unwrap();
+            // Whoever runs the test may read any file, but nobody opens a socket.
+            let socket = std::env::temp_dir().join(format!("s{:x}", std::process::id()));
+            drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+            std::fs::rename(&socket, &journal).unwrap();
+            let refused = registry.load_context(active.id()).err().unwrap();
+            assert!(format!("{refused:#}").contains(name), "{refused:#}");
+            std::fs::remove_file(&journal).unwrap();
+            std::fs::rename(&away, &journal).unwrap();
+        }
+        let loaded = registry.load_context(active.id()).unwrap();
+        assert_eq!(loaded.store.len().await, 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn transaction_journal_replay_moves_directory_aside() {
         let storage_dir = std::env::temp_dir().join(format!(
@@ -13740,13 +13895,63 @@ mod tests {
         }
     }
 
+    // One note on a saved row had the next save write all of the file again.
+    #[tokio::test]
+    async fn a_save_adds_an_annotated_row_at_the_end_of_the_history_file() {
+        let (data_dir, registry, session, ids) = six_saved_rows().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        let note = |note: &str| {
+            let note = Some(Some(note.to_string()));
+            session.store.update_annotations(ids[2], None, note)
+        };
+        let saved = history_files(&dir)[0].1.clone();
+        note("before").await.unwrap();
+        let (ready, resume) = session.pause_next_snapshot(super::SnapshotTestPhase::Prepared);
+        let save = tokio::spawn({
+            let session = session.clone();
+            async move { session.persist().await }
+        });
+        ready.await.unwrap();
+        // That save has the first note, and the next one is to have this.
+        note("during").await.unwrap();
+        resume.send(()).unwrap();
+        save.await.unwrap().unwrap();
+        let file = history_files(&dir)[0].1.clone();
+        assert!(file.starts_with(&saved));
+        let added = String::from_utf8(file[saved.len()..].to_vec()).unwrap();
+        assert_eq!(added.trim().lines().count(), 1);
+        assert!(added.contains("before"), "{added}");
+
+        let rows = whole_rows(&session).await;
+        session.persist().await.unwrap();
+        assert_eq!(whole_rows(&session).await, rows);
+        // Nothing is left to do for one after that.
+        let written = history_files(&dir);
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == written);
+        drop(session);
+        assert_opens_with(&registry, id, &rows, "annotated").await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // The metadata was removed before the file was replaced and written after it.
     // A file with a row twice and no metadata kept Sniper from starting.
     #[tokio::test]
     async fn a_crash_while_a_save_or_a_load_adds_rows_loses_none() {
-        for (by_a_load, only_added) in [(false, true), (true, true), (false, false), (true, false)]
+        for (by_a_load, change) in [false, true]
+            .into_iter()
+            .flat_map(|by_a_load| ["add", "annotate", "delete"].map(|change| (by_a_load, change)))
         {
-            let (data_dir, registry, session) = rows_since_a_save().await;
+            let only_added = change != "delete";
+            let (data_dir, registry, session) = if change == "annotate" {
+                let (data_dir, registry, session, ids) = six_saved_rows().await;
+                let note = Some(Some("a note".to_string()));
+                let noted = session.store.update_annotations(ids[2], None, note);
+                noted.await.unwrap();
+                (data_dir, registry, session)
+            } else {
+                rows_since_a_save().await
+            };
             let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
             if !only_added {
                 let ids: Vec<_> = session.store.snapshot(None).await;

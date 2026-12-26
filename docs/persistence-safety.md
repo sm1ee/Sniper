@@ -5,12 +5,12 @@ the new body file and its in-memory offsets together.
 
 - With no change since the last save, the body file and its metadata cache stay
   as they are. A purge still writes them again.
-- New and finished rows are added at the end of a copy of the body file, after a
-  blank line. The cache for it is written under a second name before the swap,
-  and a load takes the one whose length fits. Of two lines with one UUID and one
-  number, the last counts. The whole file is written anew when a row was
-  removed, annotated or renumbered, when anything else wrote the file, or when
-  less than three quarters of it is still in use.
+- New, finished and annotated rows are added at the end of a copy of the body
+  file, after a blank line. The cache for it is written under a second name
+  before the swap, and a load takes the one whose length fits. Of two lines with
+  one UUID and one number, the last counts. The whole file is written anew when a
+  row was removed or renumbered, when anything else wrote the file, or when less
+  than three quarters of it is still in use.
 - A record changed since capture keeps its newer body. An annotation-only edit
   keeps its annotations and adopts the moved body.
 - Cancelling a save waiter neither stops a running writer nor frees its lock.
@@ -26,6 +26,9 @@ the new body file and its in-memory offsets together.
   the metadata cache still lists, without bodies. The same one copy is kept, a
   later one replaces it, and the event log says how many rows are affected.
   Clearing the history, or deleting its last rows, deletes the copy too.
+- A journal that cannot be opened stops the load and stays in its place: too many
+  open files is an error that passes. One that cannot be opened for writing is
+  tried again with each new row.
 - A save that fails, on a full disk for one, leaves the unsaved rows in memory.
   The window says "Capture is not being saved" until a save works, and a note on
   such a row is refused.

@@ -41,6 +41,23 @@ pub fn sync_journal(file: &fs::File) -> io::Result<()> {
     file.sync_data()
 }
 
+/// macOS starts an app with room for 256 open files, and each proxied request
+/// takes two. At the limit no connection is accepted, no session file opens, and
+/// nothing says why. 10,240 is the most that macOS lets a process ask for.
+pub fn raise_open_file_limit() {
+    #[cfg(unix)]
+    // SAFETY: both calls get a pointer to this limit alone, and it outlives them.
+    unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < 10_240 {
+            limit.rlim_cur = limit.rlim_max.min(10_240);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                tracing::warn!(error = ?io::Error::last_os_error(), "could not raise the limit of open files");
+            }
+        }
+    }
+}
+
 pub fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
@@ -313,6 +330,39 @@ pub fn running_process_path(pid: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limit_of_open_files_goes_up_and_never_down() {
+        // The limit is the whole process's, so it is changed in one that runs
+        // this test alone.
+        if env::var_os("SNIPER_OPEN_FILES_TEST").is_none() {
+            let name = "platform::tests::the_limit_of_open_files_goes_up_and_never_down";
+            let result = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("SNIPER_OPEN_FILES_TEST", "1")
+                .status();
+            assert!(result.unwrap().success());
+            return;
+        }
+        let limit = |to: Option<libc::rlim_t>| unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            if let Some(to) = to {
+                limit.rlim_cur = to;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            (limit.rlim_cur, limit.rlim_max)
+        };
+        let (_, most) = limit(Some(256));
+        raise_open_file_limit();
+        assert_eq!(limit(None).0, most.min(10_240));
+        if most > 12_000 {
+            limit(Some(12_000));
+            raise_open_file_limit();
+            assert_eq!(limit(None).0, 12_000);
+        }
+    }
 
     struct TestDataDir(PathBuf);
 

@@ -11910,11 +11910,17 @@ fn forget_session_task(session_id: Uuid, task_id: Uuid) {
     }
 }
 
-/// Aborts a session's long-running proxy tasks — HTTPS tunnels, WebSocket relays,
-/// post-capture work. Only for a forced session switch: a browser keeps tunnels
-/// open for minutes, so they never drain on their own. Whatever they were
-/// carrying is cut. A request that waits for its answer keeps a row with no
-/// answer (`KeepsUnansweredRequest`).
+/// Aborts a session's long-running proxy tasks — HTTPS tunnels and WebSocket
+/// relays. Only for a forced session switch: a browser keeps tunnels open for
+/// minutes, so they never drain on their own. Whatever they were carrying is cut.
+/// A request that waits for its answer keeps a row with no answer
+/// (`KeepsUnansweredRequest`). Not what stores an exchange that is over: cut
+/// between the journal and the list in memory, its row was in neither session.
+pub fn abort_session_carriers(session_id: Uuid) -> usize {
+    abort_session_tasks_where(session_id, |reason| reason != PROXY_WORK_CAPTURE_TASK)
+}
+
+/// The same with the tasks that store an exchange.
 pub fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
     abort_session_tasks_where(session_id, |_| true)
 }
@@ -12066,7 +12072,14 @@ async fn close_live_websocket_relays_where(
         if let Some(generation) = pending_generation {
             take_persist_dirty_if_generation(session_id, generation);
         }
-        if let Err(error) = state.persist_session_context(&session).await {
+        // The closes are in the journal. A save that was asked for before is
+        // made here, as it is no longer pending.
+        let saved = if pending_generation.is_some() {
+            state.persist_session_context(&session).await.map(drop)
+        } else {
+            state.persist_what_journals_lack(&session).await
+        };
+        if let Err(error) = saved {
             if let Some(generation) = pending_generation {
                 mark_persist_dirty_generation(session_id, generation);
             }
@@ -15444,23 +15457,9 @@ mod tests {
         let session = state.session().await;
         let websocket_id = Uuid::new_v4();
         session
-            .websockets
-            .open(WebSocketSessionRecord {
-                id: websocket_id,
-                sequence: 0,
-                started_at: Utc::now(),
-                closed_at: None,
-                duration_ms: None,
-                scheme: "wss".to_string(),
-                host: "example.test".to_string(),
-                path: "/ws".to_string(),
-                status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-                request: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
-                response: None,
-                frames: Vec::new(),
-                notes: Vec::new(),
-            })
-            .await;
+            .open_websocket_capture(websocket_record(websocket_id))
+            .await
+            .unwrap();
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
@@ -15630,23 +15629,9 @@ mod tests {
         let session = state.session().await;
         let websocket_id = Uuid::new_v4();
         session
-            .websockets
-            .open(WebSocketSessionRecord {
-                id: websocket_id,
-                sequence: 0,
-                started_at: Utc::now(),
-                closed_at: None,
-                duration_ms: None,
-                scheme: "wss".to_string(),
-                host: "example.test".to_string(),
-                path: "/ws".to_string(),
-                status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-                request: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
-                response: None,
-                frames: Vec::new(),
-                notes: Vec::new(),
-            })
-            .await;
+            .open_websocket_capture(websocket_record(websocket_id))
+            .await
+            .unwrap();
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
@@ -16894,6 +16879,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_session_port_saves_what_the_port_logged() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-port-close-log");
+        let agent = state.create_inactive_session(None).await.unwrap().id;
+        state.open_session_port(agent).await.unwrap();
+        let session = state.session_port_context(agent).unwrap();
+        session
+            .event_log
+            .push(EventLevel::Warn, "proxy", "Upstream request failed", "why")
+            .await;
+
+        state.close_session_port(agent).await.unwrap();
+
+        let saved = state.sessions.load_context_read_only(agent).unwrap();
+        let log = saved.event_log.list(None).await;
+        assert!(log.iter().any(|entry| entry.message == "why"), "{log:?}");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn closing_a_session_port_leaves_work_the_api_started() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-proxy-port-close-api-work");
@@ -16990,6 +16995,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The page opened its WebSocket again while the switch waited for the first
+    // one to go.
+    #[tokio::test]
+    async fn a_forced_switch_leaves_no_relay_that_opened_while_it_cut_others() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-forced-switch-reopened");
+        let first = state.session().await;
+        let second = state
+            .create_inactive_session(Some("second".into()))
+            .await
+            .unwrap()
+            .id;
+        let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+        spawn_tracked_proxy_task(first.id(), PROXY_WORK_TUNNEL, async move {
+            let _cut = cut;
+            std::future::pending::<()>().await;
+        });
+        let reopened = tokio::spawn({
+            let (state, first) = (state.clone(), first.clone());
+            async move {
+                let _ = is_cut.await;
+                live_relay(&state, &first).await
+            }
+        });
+        // It holds the switch until the relay is there.
+        let (relay, is_open) = tokio::sync::oneshot::channel();
+        spawn_tracked_proxy_task(first.id(), PROXY_WORK_CAPTURE_TASK, async move {
+            relay.send(reopened.await.unwrap()).unwrap();
+        });
+
+        state
+            .activate_session_with_options(second, true)
+            .await
+            .unwrap();
+
+        let websocket_id = is_open.await.unwrap();
+        assert!(!session_has_live_websocket_relays(first.id()));
+        let relay = first.websockets.get(websocket_id).await.unwrap();
+        assert!(relay.closed_at.is_some());
+        state.delete_session(first.id()).await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // `force` cuts what holds the session the main listener leaves. The
     // session it moves to has only work the API started there, a Fuzzer
     // attack for one, and cutting that would lose it for nothing.
@@ -17018,6 +17066,71 @@ mod tests {
         assert!(Arc::ptr_eq(&state.session().await, &context));
         assert_eq!(abort_session_tracked_tasks(target), 1);
         wait_for_session_proxy_work_to_finish(target, Duration::from_secs(30)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Cut between the journal and the list in memory, the row of a request that
+    // its client had the answer to was in neither session.
+    #[tokio::test]
+    async fn a_forced_switch_lets_the_row_of_an_answered_request_be_stored() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-forced-switch-stores");
+        let original = state.session().await.id();
+        let target = state
+            .create_inactive_session(Some("target".into()))
+            .await
+            .unwrap()
+            .id;
+        let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+        spawn_tracked_proxy_task(original, PROXY_WORK_TUNNEL, async move {
+            let _cut = cut;
+            std::future::pending::<()>().await;
+        });
+        let (stored, is_stored) = tokio::sync::oneshot::channel();
+        spawn_tracked_proxy_task(original, PROXY_WORK_CAPTURE_TASK, async move {
+            let _ = is_cut.await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stored.send(()).unwrap();
+        });
+
+        state
+            .activate_session_with_options(target, true)
+            .await
+            .unwrap();
+
+        is_stored.await.expect("what stores the row was cut");
+        assert_eq!(state.session().await.id(), target);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A page with a WebSocket had each forced switch, and each close of a session
+    // port, write the whole session again.
+    #[tokio::test]
+    async fn closing_a_websocket_writes_no_captured_traffic_again() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-close-light");
+        let session = state.session().await;
+        state.persist_active_session().await.unwrap();
+        let file = session.storage_dir().join("snapshot.json");
+        let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = written();
+        let id = Uuid::new_v4();
+        session
+            .open_websocket_capture(websocket_record(id))
+            .await
+            .unwrap();
+        let (abort, _registration) = AbortHandle::new_pair();
+        let recorder = WebSocketRecorder::start(&state, &session, id, Instant::now());
+        remember_live_websocket_relay(id, Some(recorder), &session, abort);
+
+        close_session_websocket_relays(&state, session.id(), "test cut the relay.")
+            .await
+            .unwrap();
+
+        assert_eq!(written(), before);
+        assert!(!session_has_live_websocket_relays(session.id()));
+        let reloaded = state.sessions.load_context_read_only(session.id()).unwrap();
+        let record = reloaded.websockets.get(id).await.unwrap();
+        assert!(record.closed_at.is_some());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

@@ -204,12 +204,15 @@ several files under the session's storage directory:
 
 A change to the small components (settings, rules, the event log) is saved
 with `AppState::persist_session_state_mutation_locked`, which writes
-`state.json` alone. The full save is for journal compaction, session switches,
-shutdown and purging deleted traffic. It leaves `transactions.ndjson` alone when
-nothing changed and adds new rows to its end (`prepare_transactions_save` in
-`src/session.rs`), but a change to a saved row rewrites the file, which takes
-seconds on a large session. A settings change must not go through it, nor
-anything a journal already holds, such as a WebSocket frame.
+`state.json` alone. The full save is for journal compaction, shutdown and purging
+deleted traffic. A session that stops receiving, by a switch or the close of its
+port, gets `AppState::persist_what_journals_lack`: agents switch every few
+seconds, and its journals have the traffic. A full save leaves
+`transactions.ndjson` alone when nothing changed and adds new, finished and
+annotated rows to its end (`prepare_transactions_save` in `src/session.rs`), but
+rewrites the file once a row was removed, which takes seconds on a large session.
+A settings change must not go through it, nor anything a journal already holds,
+such as a WebSocket frame.
 
 The invariants:
 
@@ -220,7 +223,8 @@ The invariants:
    Skip this and opening a record silently shows another request's traffic —
    no error, no crash, wrong data.
    A save keeps the lines of rows that have a locator, so an edit of such a row
-   must drop the locator or change `StoreInner::edits` (`src/store.rs`).
+   must drop the locator or put the row in `StoreInner::annotated`
+   (`src/store.rs`), which carries its annotations over and nothing else.
 2. **Every write is atomic**: temp file, fsync, rename (`write_json`,
    `TempJsonFile` in `src/session.rs`). Do not write in place.
 3. **Never fsync on the proxy runtime.** A large session takes seconds to
