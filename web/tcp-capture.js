@@ -840,6 +840,13 @@
     if (!out.length) throw new Error("Enter some bytes." + emptyHint);
     return Uint8Array.from(out);
   }
+  // A text area drops the CR of each pasted break, so it goes in written out.
+  function pasteWithCr(document, event, mode) {
+    const text = event.clipboardData?.getData("text/plain");
+    if (mode !== "text" || !text?.includes("\r")) return;
+    event.preventDefault();
+    document.execCommand("insertText", false, text.replaceAll("\r", "\\r"));
+  }
   function rawHex(base64) { return Array.from(atob(base64), c => c.charCodeAt(0).toString(16).padStart(2, "0")).join(" "); }
   function createInterceptController({ document, sessionId, readPath, writePath, request, formatSize = byteSize, onChanged = () => {}, onReplay = () => {} }) {
     const el = id => document.getElementById(id), text = (id, value) => { el(id).textContent = value; };
@@ -1246,6 +1253,7 @@
     el("tcpDropAll").addEventListener("click", () => mutate("drop-all"));
     el("tcpPendingPicker").addEventListener("change", () => { selected = el("tcpPendingPicker").value; autoSelect = false; showError(""); render(); });
     el("tcpPendingHex").addEventListener("input", saveDraft);
+    el("tcpPendingHex").addEventListener("paste", event => pasteWithCr(document, event, pendingMode));
     el("tcpPendingReset").addEventListener("click", () => { const item = chosen(); if (item && !busy && fresh) { drafts.delete(draftKey(connection.id, item.pending_id)); showError(""); render(); } });
     for (const [id, action] of [["tcpForward", "forward"], ["tcpDrop", "drop"], ["tcpCloseConnection", "close"]]) el(id).addEventListener("click", () => mutate(action));
     for (const [id, next] of [["tcpStreamTab", "stream"], ["tcpPendingTab", "pending"]]) el(id).addEventListener("click", () => { tab = next; reopenReplay = false; render(); });
@@ -1280,6 +1288,7 @@
         editor.value = value; editor.spellcheck = false;
         editor.setAttribute("aria-label", "Message " + (index + 1) + " as " + mode);
         editor.addEventListener("input", () => { messages[index] = editor.value; dirty = true; });
+        editor.addEventListener("paste", event => pasteWithCr(document, event, mode));
         remove.type = "button"; remove.className = "secondary-action"; remove.textContent = "Remove";
         remove.dataset.replayRemove = String(index); remove.disabled = messages.length < 2;
         block.append(editor, remove);
