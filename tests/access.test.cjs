@@ -432,8 +432,10 @@ test("the page has what the script draws in", () => {
   assert.match(app, /access: \["templates", "access"\]/);
   assert.match(read("../src/bin/sniper-cli/actions.rs"), /\("access", "Access"\)/);
   const css = read("../web/styles.css");
-  for (const width of [116, 92]) {
-    assert.ok(css.includes(`.scan-shell .access-table { min-width: calc(232px + var(--columns, 3) * ${width}px); }`), `${width}`);
+  // Narrow, four columns fit the 520 px that two open panels leave of a window
+  // of 1100: "Signed out", the last one, was out of sight.
+  for (const [rest, width] of [[232, 116], [192, 82]]) {
+    assert.ok(css.includes(`.scan-shell .access-table { min-width: calc(${rest}px + var(--columns, 3) * ${width}px); }`), `${width}`);
     assert.ok(css.includes(`.access-table th:nth-child(n + 3) { width: ${width}px; }`), `${width}`);
   }
   // What was captured is written as text.
