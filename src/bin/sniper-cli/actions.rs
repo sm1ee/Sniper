@@ -79,7 +79,6 @@ const NOT_TAKEN: &[&str] = &[
     "agent",
     // The server takes it from the person alone.
     "once",
-    "r#async",
     // The agent gets rows of the tabs as it is.
     "summary",
 ];

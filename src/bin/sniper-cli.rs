@@ -8494,7 +8494,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "replay.send" => "tab_id session_id",
         "replay.at_once" => "tab_id group count session_id",
         "fuzzer.set_payloads" => "session_id payloads payload files file stdin",
-        "fuzzer.run" => "session_id async r#async attack_type raw_payloads concurrency delay stop_on_match stop_on_regex",
+        "fuzzer.run" => "session_id async attack_type raw_payloads concurrency delay stop_on_match stop_on_regex",
         "fuzzer.status" | "fuzzer.stop" => "id session_id",
         "fuzzer.results" => "id session_id sort",
         "fuzzer.list" => "session_id limit",
@@ -11017,13 +11017,13 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             Command::Fuzzer {
                 command: FuzzerCommand::Run(FuzzerRunArgs {
                     session_id: call_optional(operation, input, "session_id")?,
-                    r#async: call_bool_any(operation, input, &["async", "r#async"])?,
+                    r#async: call_bool(operation, input, "async")?,
                     attack_type: attack_type.map(|name| match name.as_str() {
                         "sniper" => FuzzerAttackTypeArg::Sniper,
                         "pitchfork" => FuzzerAttackTypeArg::Pitchfork,
                         _ => FuzzerAttackTypeArg::BatteringRam,
                     }),
-                    raw_payloads: call_bool_any(operation, input, &["raw_payloads"])?,
+                    raw_payloads: call_bool(operation, input, "raw_payloads")?,
                     concurrency,
                     delay,
                     stop_on_match,
@@ -11556,15 +11556,6 @@ fn call_optional_enum_string(
         }
     }
     Ok(value)
-}
-
-fn call_bool_any(operation: &str, input: &Value, fields: &[&str]) -> Result<bool> {
-    for field in fields {
-        if call_field(operation, input, field)?.is_some() {
-            return call_bool(operation, input, field);
-        }
-    }
-    Ok(false)
 }
 
 fn call_string_list(
@@ -27810,6 +27801,17 @@ mod tests {
         assert_eq!(payload.exit_code, 6);
         assert!(payload.retryable);
         assert!(payload.hint.unwrap().contains("Start Sniper Desktop"));
+    }
+
+    // The manifest shows these to whoever writes the JSON.
+    #[test]
+    fn a_field_has_no_name_that_only_rust_knows() {
+        for spec in manifest_operations() {
+            for field in super::call_allowed_fields(spec.operation).unwrap_or_default() {
+                let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                assert!(field.chars().all(plain), "{}: {field}", spec.operation);
+            }
+        }
     }
 
     #[test]
