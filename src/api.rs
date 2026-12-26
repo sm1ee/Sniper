@@ -13791,7 +13791,7 @@ mod tests {
             (record.scheme, record.host) = ("http".to_string(), "127.0.0.1:9".to_string());
             record.request.headers = vec![HeaderRecord {
                 name: "Authorization".to_string(),
-                value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.c2lnbmF0dXJl"),
+                value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.{claims}"),
             }];
             record
         };

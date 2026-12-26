@@ -1166,6 +1166,7 @@ pub async fn start_attack(
         by_agent: options.by_agent,
         unspaced: options.unspaced,
         sign_in,
+        began: started_at,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -1228,6 +1229,7 @@ struct AttackRun {
     unspaced: Vec<usize>,
     /// The saved sign-in that the template has, and the place it goes to.
     sign_in: Option<(String, String)>,
+    began: DateTime<Utc>,
 }
 
 /// The saved sign-in whose newest values the requests of an attack get: the one
@@ -1399,7 +1401,8 @@ impl AttackRun {
         };
         let mut template = Cow::Borrowed(&self.template);
         if let Some((name, place)) = &self.sign_in {
-            let now = sign_ins::renewed(&self.state, Some(name), place, &template).await;
+            let now =
+                sign_ins::renewed(&self.state, Some(name), self.began, place, &template).await;
             template = Cow::Owned(now);
         }
         let request = match build_request_with(
@@ -3407,7 +3410,7 @@ mod tests {
         let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
         HeaderRecord {
             name: "Authorization".to_string(),
-            value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.c2lnbmF0dXJl"),
+            value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.{claims}"),
         }
     }
 
@@ -4337,6 +4340,7 @@ mod tests {
             by_agent: false,
             unspaced: Vec::new(),
             sign_in: None,
+            began: Utc::now(),
         };
         let result = tokio::time::timeout(
             Duration::from_secs(30),

@@ -746,7 +746,9 @@ fn token(claims: Value) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let part = |it: Value| URL_SAFE_NO_PAD.encode(it.to_string());
     let header = part(json!({ "alg": "HS256", "typ": "JWT" }));
-    format!("{header}.{}.c2lnbmF0dXJlLW9mLWl0", part(claims))
+    // A real signature is another one for other claims.
+    let claims = part(claims);
+    format!("{header}.{claims}.{claims}")
 }
 
 #[tokio::test]
@@ -1175,6 +1177,10 @@ async fn a_sign_in_keeps_all_that_says_who_sends_it() {
     assert!(followed(&saved, &later, 200).await);
     // The token is the app's, and nobody is signed in.
     assert!(!followed(&saved, &later[..1], 200).await);
+    // One name can stand there twice: a cookie of the site and one of the app.
+    let twice = "JSESSIONID=4f3a2b1c0d9e8f7a; JSESSIONID=9c8b7a6d5e4f3a2b";
+    let (saved, later) = ([saved[0], ("Cookie", twice)], [later[0], ("Cookie", twice)]);
+    assert!(followed(&saved, &later, 200).await);
 }
 
 #[tokio::test]
@@ -1182,12 +1188,31 @@ async fn a_token_that_somebody_changed_is_no_newer_one() {
     let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
     let good = bearer(1_760_000_900);
     // What a check of the signature is tried with, and 403 is a refusal of it.
-    let forged = good.replace("c2ln", "AAAA");
+    let signed = |token: &str, by: &str| format!("{}.{by}", token.rsplit_once('.').unwrap().0);
+    let forged = signed(&good, "AAAA");
     assert_ne!(good, forged);
     for status in [200, 403] {
         let (saved, later) = ([("Authorization", &*good)], [("Authorization", &*forged)]);
         assert!(!followed(&saved, &later, status).await, "{status}");
     }
+    // Nor is one that was made to live longer: the real ones end before it, and
+    // none of them would be followed any more.
+    let (later, own) = (bearer(1_790_000_000), good.rsplit_once('.').unwrap().1);
+    let taken = |later: String, status| {
+        let good = good.clone();
+        async move {
+            followed(
+                &[("Authorization", &good)],
+                &[("Authorization", &later)],
+                status,
+            )
+            .await
+        }
+    };
+    assert!(!taken(signed(&later, own), 200).await);
+    assert!(!taken(signed(&later, ""), 200).await);
+    assert!(!taken(signed(&later, "b3RoZXI"), 403).await);
+    assert!(taken(signed(&later, "b3RoZXI"), 200).await);
 }
 
 #[tokio::test]
@@ -1245,8 +1270,38 @@ async fn a_run_follows_its_sign_in_under_another_name() {
     home.store.insert(later).await;
     let name = "user A".to_string();
     let request = draft("https", "shop.example.com", &[("Authorization", &old)]);
-    let sent = renewed(&app.state, Some(&name), place, &request).await;
+    let sent = renewed(&app.state, Some(&name), Utc::now(), place, &request).await;
     assert_eq!(sent.headers, headers(&[("Authorization", &new)]));
+}
+
+// The browser of a session cookie is not followed, as nothing tells whose a new
+// one is. The person says so with Update, and a run goes on with that.
+#[tokio::test]
+async fn a_run_gets_what_the_person_updated() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let sent = |cookie: &str| row(shop, &[("Cookie", cookie)], 200, &[]);
+    app.save(&home, "user A", sent(A)).await.unwrap();
+    app.save(&home, "user B", sent(B)).await.unwrap();
+    let (name, began) = ("user A".to_string(), Utc::now());
+    let request = draft("https", "shop.example.com", &[("Cookie", A)]);
+    let goes_out = || async {
+        let request = renewed(&app.state, Some(&name), began, place, &request).await;
+        request.headers[0].value.clone()
+    };
+    let newer = A.replace(&A[A.len() - 6..], "newer1");
+    home.store.insert(sent(&newer)).await;
+    let sign_ins = &app.state.sign_ins;
+    sign_ins.update("user A", None, &home.store).await.unwrap();
+    assert_eq!(goes_out().await, newer);
+    // The name goes to another account.
+    sign_ins.rename("user A", "user C").await.unwrap();
+    sign_ins.rename("user B", "user A").await.unwrap();
+    assert_eq!(goes_out().await, A);
 }
 
 #[tokio::test]
@@ -1263,8 +1318,9 @@ async fn a_run_stays_with_the_account_that_it_began_as() {
     app.save(&home, "user A", sent(&ours)).await.unwrap();
     let name = "user A".to_string();
     let request = draft("https", "shop.example.com", &[("Authorization", &ours)]);
+    let began = Utc::now();
     let goes_out = || async {
-        let request = renewed(&app.state, Some(&name), place, &request).await;
+        let request = renewed(&app.state, Some(&name), began, place, &request).await;
         request.headers[0].value.clone()
     };
     assert_eq!(goes_out().await, ours);
@@ -1759,6 +1815,11 @@ async fn an_update_does_not_take_who_signed_in_after_the_account() {
     let update = || sign_ins.update("user A", None, &home.store);
     assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
     assert_eq!(has(), ours);
+    // Nor who somebody acts as beside their own sign-in.
+    let theirs = format!("admin_token={}", token_of("18", 1_760_001_200));
+    let as_18 = [("Authorization", &*ours), ("Cookie", &*theirs)];
+    home.store.insert(row(me, &as_18, 200, &[])).await;
+    assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
     // The same account with other rights is still the one.
     let claims = json!({ "sub": "17", "role": "admin", "iat": 1_760_001_300 });
     let again = format!("Bearer {}", token(claims));
@@ -1769,18 +1830,24 @@ async fn an_update_does_not_take_who_signed_in_after_the_account() {
 
 #[tokio::test]
 async fn a_header_against_forgery_brings_nobody_else_with_it() {
+    let of_a_token = format!("admin_token={}", token_of("1", 1_760_000_900));
+    for admin in [&*of_a_token, "admin_session=4f3a2b1c0d9e8f7a"] {
+        a_header_brings_nobody_else(admin).await;
+    }
+}
+
+async fn a_header_brings_nobody_else(admin: &str) {
     let app = App::new();
     let home = app.session("home").await;
     let (shop, place) = ("https://shop.example.com/", "https://shop.example.com");
-    let admin = format!("admin_token={}", token_of("1", 1_760_000_900));
     let customer = format!("Bearer {}", token_of("17", 1_760_000_900));
-    let saved = row(shop, &[("Cookie", &admin)], 200, &[]);
+    let saved = row(shop, &[("Cookie", admin)], 200, &[]);
     let mut later = saved.started_at;
     app.save(&home, "admin", saved).await.unwrap();
     // The admin's own page, and then what the admin sends as a customer.
-    let own = [("Cookie", &*admin), ("X-CSRF-Token", "3f9a8b7c-own")];
+    let own = [("Cookie", admin), ("X-CSRF-Token", "3f9a8b7c-own")];
     let as_customer = [
-        ("Cookie", &*admin),
+        ("Cookie", admin),
         ("Authorization", &*customer),
         ("X-CSRF-Token", "9c8b7a6d-theirs"),
     ];

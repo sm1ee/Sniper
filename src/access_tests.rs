@@ -248,7 +248,7 @@ pub(super) fn token(at: u32) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let claims = json!({ "sub": "17", "iat": at, "exp": at + 300 });
     let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
-    format!("at=eyJhbGciOiJIUzI1NiJ9.{claims}.c2lnbmF0dXJl")
+    format!("at=eyJhbGciOiJIUzI1NiJ9.{claims}.{claims}")
 }
 
 /// A shop where ada has the token of 1, and her browser that of 301 once a check

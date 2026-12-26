@@ -267,11 +267,21 @@ impl SignIns {
         })
     }
 
-    /// Whether a token of a request is of somebody else than the one that a name
-    /// has at a place. Only by who that is: the rest can be new after a sign-in.
+    /// Whether a request is of somebody else than the one that a name has at a
+    /// place: by who its tokens name, or as another sign-in had its values. The
+    /// rest can be new after a sign-in.
     pub(crate) fn is_of_another(&self, name: &str, headers: &[HeaderRecord], place: &str) -> bool {
-        let is_other = |host: &Host| host.is_not_of(headers);
-        self.with_host(name, place, is_other).unwrap_or(false)
+        let own = identity(headers);
+        let has = |host: &Host| !host.values().is_disjoint(&own);
+        let saved = self.saved();
+        let all = saved.values().flatten().flat_map(|it| {
+            let hosts = it.hosts.iter().filter(|host| host.host == place);
+            hosts.map(|host| (it.name == name, host))
+        });
+        let (named, others): (Vec<_>, Vec<_>) = all.partition(|it| it.0);
+        named.iter().any(|(_, host)| {
+            host.is_not_of(headers) || !has(host) && others.iter().any(|(_, host)| has(host))
+        })
     }
 
     /// Saves what signs `record` in, for the place it was sent to.
@@ -618,13 +628,16 @@ impl Host {
     }
 
     /// Whether a token of other headers names somebody else than the one here of
-    /// the same name.
+    /// the same name does, or than all here where none has that name: an admin
+    /// who acts as somebody sends a token of each.
     fn is_not_of(&self, headers: &[HeaderRecord]) -> bool {
-        let saved = identity(&self.headers);
-        identity(headers).iter().any(|it| {
-            let mut same = saved.iter().filter(|saved| saved.0 == it.0);
-            let differs = |own| same.any(|it| subject(it).is_some_and(|it| it != own));
-            subject(it).is_some_and(differs)
+        let of = |it: &Pair| Some((it.0.clone(), subject(it)?));
+        let saved: Vec<_> = identity(&self.headers).iter().filter_map(of).collect();
+        let own: Vec<_> = identity(headers).iter().filter_map(of).collect();
+        own.iter().any(|(name, who)| {
+            let any = !saved.iter().any(|(it, _)| it == name);
+            let mut these = saved.iter().filter(|(it, _)| any || it == name);
+            !saved.is_empty() && !these.any(|(_, it)| it == who)
         })
     }
 
@@ -639,19 +652,31 @@ impl Host {
     /// name it, and all else that says who sent it is there and the same: a
     /// token can be that of an app, whose cookie tells who uses it. A token from
     /// before the saved one does not count, though another window can send it
-    /// later, nor does one that says the same under another signature: that is
-    /// how somebody tries whether the signature is checked.
+    /// later. Nor does one that somebody changed to try whether the signature is
+    /// checked: it says the same under another one, something else under the same
+    /// or none, or it was refused.
     fn is_followed_by(&self, record: &TransactionRecord) -> bool {
-        if !self.is_renewed_by(record) {
+        if !self.is_renewed_by(record) || record.status.is_none_or(|it| it >= 400) {
             return false;
         }
         let old = identity(&self.headers);
         let new = identity(&by_client(record).headers);
         let ends = |it: &Pair| claims(it)?.get("exp")?.as_f64();
+        let signed = |it: &Pair| {
+            let token = credentials(&it.1).1.trim_matches('"');
+            token.rsplit('.').next().unwrap_or_default().to_string()
+        };
+        // What it had is no newer and no older one. Two cookies can have one name.
         let is_no_newer = |it: &Pair| {
             let was = old.iter().find(|(name, _)| *name == it.0);
-            let is_it = |was: &Pair| ends(it) < ends(was) || it != was && claims(it) == claims(was);
-            was.is_some_and(is_it)
+            let is_changed = |was: &Pair| {
+                claims(it).is_some()
+                    && (claims(it) == claims(was)
+                        || signed(it).is_empty()
+                        || signed(it) == signed(was))
+            };
+            let is_it = |was: &Pair| ends(it) < ends(was) || is_changed(was);
+            !old.contains(it) && was.is_some_and(is_it)
         };
         let has = |(name, _): &Pair| new.iter().any(|(it, _)| it == name);
         names_the_account(&new, &old) && old.iter().all(has) && !new.iter().any(is_no_newer)
@@ -763,17 +788,26 @@ pub(crate) async fn renew_as(
 }
 
 /// The same for one request of several, which can go on for longer than a token
-/// lives. Its values say whose it is, as a name can be changed or go to another
-/// account meanwhile. One whose sign-in was removed stays as it is.
+/// lives. The name says whose it is while it is the one that it was when they
+/// `began`, also of a cookie that tells of no account. After that its values do,
+/// as a name can be changed or go to another account meanwhile. One whose
+/// sign-in was removed stays as it is.
 pub(crate) async fn renewed(
     state: &AppState,
     sign_in: Option<&String>,
+    began: DateTime<Utc>,
     place: &str,
     request: &EditableRequest,
 ) -> EditableRequest {
     let mut request = request.clone();
-    let now = sign_in.and_then(|_| state.sign_ins.had(&request.headers, place));
-    if let Some(name) = now {
+    let (sign_ins, headers) = (&state.sign_ins, &request.headers);
+    let is_the_one = |name: &&String| {
+        sign_ins.info(name).is_ok_and(|it| it.saved_at <= began)
+            && !sign_ins.is_of_another(name, headers, place)
+    };
+    let now = sign_in.filter(is_the_one).cloned();
+    let had = || sign_in.and_then(|_| sign_ins.had(headers, place));
+    if let Some(name) = now.or_else(had) {
         let _ = renew_as(state, &name, place, &mut request.headers).await;
     }
     request
@@ -873,12 +907,13 @@ async fn newest_with(
         let mut named = headers.iter();
         named.any(|it| it.name.trim().eq_ignore_ascii_case(token) && !it.value.trim().is_empty())
     };
-    // An admin who acts as somebody sends the token of that one too.
+    // An admin who acts as somebody sends the token of that one too, also beside
+    // a cookie that names nobody.
     let named: Vec<_> = who(sign_in).iter().filter_map(subject).collect();
     let names_another = |headers: &[HeaderRecord]| {
         let own = who(headers);
         let mut subjects = own.iter().filter_map(subject);
-        !named.is_empty() && subjects.any(|it| !named.contains(&it))
+        subjects.any(|it| !named.contains(&it))
     };
     // What Sniper sent as the account can have the token of another one.
     let is_its_own = |record: &TransactionRecord| {

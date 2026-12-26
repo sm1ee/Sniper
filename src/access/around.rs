@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::{DateTime, Utc};
 use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -579,6 +580,7 @@ struct Run {
     sender: Sender,
     plan: Plan,
     sent: usize,
+    began: DateTime<Utc>,
 }
 
 /// The ways in a row without an answer that end a check. Each can take as long as
@@ -608,7 +610,14 @@ impl Run {
 
     async fn renewed(&self, request: &EditableRequest) -> EditableRequest {
         let Plan { sign_in, place, .. } = &self.plan;
-        sign_ins::renewed(&self.sender.state, sign_in.as_ref(), place, request).await
+        sign_ins::renewed(
+            &self.sender.state,
+            sign_in.as_ref(),
+            self.began,
+            place,
+            request,
+        )
+        .await
     }
 
     async fn go(mut self) -> Result<Outcome, String> {
@@ -833,6 +842,7 @@ async fn checked(
             sender,
             plan,
             sent: 0,
+            began: Utc::now(),
         };
         let outcome = serde_json::json!(run.go().await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {

@@ -1179,7 +1179,7 @@ async fn a_name_that_went_to_another_account_is_not_taken_for_an_older_token() {
         let claims = json!({ "sub": sub, "iat": at, "exp": at + 300 }).to_string();
         let head = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
         let claims = URL_SAFE_NO_PAD.encode(claims);
-        format!("session={head}.{claims}.c2lnbmF0dXJl")
+        format!("session={head}.{claims}.{claims}")
     };
     let (old, new) = (token("alice", 1_760_000_900), token("alice", 1_760_001_200));
     let theirs = token("bob", 1_760_001_200);
