@@ -862,13 +862,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .map(|(_, id, source, page)| {
             let script = source.script.then(|| source.url.clone());
             let mut graphql = source.url.clone();
-            // `/index.php?graphql` is the address of one, and what was asked for is not.
-            let is_of_it = |pair: &&str| {
-                let asks = ["query", "variables", "operationName", "extensions"];
-                !pair.is_empty() && !asks.contains(&pair.split('=').next().unwrap_or(""))
-            };
-            let query = source.url.query().unwrap_or_default().split('&');
-            let query = query.filter(is_of_it).collect::<Vec<_>>().join("&");
+            let query = query_of_graphql(source.url.query().unwrap_or_default());
             graphql.set_query(Some(&*query).filter(|it| !it.is_empty()));
             // A schema in a file is that of the GraphQL beside it.
             let graphql = if source.is_schema {
@@ -1083,19 +1077,45 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     }
 }
 
+/// What of a query belongs to the address: `/index.php?graphql` is that of one,
+/// and what was asked for is not.
+fn query_of_graphql(query: &str) -> String {
+    let is_of_it = |pair: &&str| {
+        let asks = ["query", "variables", "operationName", "extensions"];
+        !pair.is_empty() && !asks.contains(&pair.split('=').next().unwrap_or(""))
+    };
+    query
+        .split('&')
+        .filter(is_of_it)
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// Where the GraphQL of a session is, if all of it in Scope went to one address.
 pub(crate) async fn graphql_address(session: &SessionContext) -> Option<String> {
     let (include, exclude) = session.runtime.scope_lists().await;
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let address = |record: &TransactionRecord| {
         record.graphql.as_ref()?;
-        let path = record.path.split(['?', '#']).next()?;
+        let path = record.path.split('#').next()?;
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let origin = origin_of(record).filter(|_| !record.is_a_guess())?;
-        is_host_in_scope(&record.host, &include, &exclude).then(|| origin + path)
+        let is_in_scope = is_host_in_scope(&record.host, &include, &exclude);
+        is_in_scope.then(|| (origin + path, query_of_graphql(query)))
     };
     let rows = session.store.read_without_bodies(&ids, address).await;
     let all: BTreeSet<_> = rows.into_iter().flatten().collect();
-    all.first().filter(|_| all.len() == 1).cloned()
+    let (at, query) = all.first()?;
+    // An app can also name each operation there, as `?op=Orders`.
+    let has_query = all.len() == 1 && !query.is_empty();
+    let is_one = all.iter().all(|it| it.0 == *at);
+    is_one.then(|| {
+        if has_query {
+            format!("{at}?{query}")
+        } else {
+            at.clone()
+        }
+    })
 }
 
 pub(crate) async fn read_aside(
@@ -1736,6 +1756,14 @@ mod tests {
             (&*list[0].path, &*list[0].request.as_ref().unwrap().path),
             (at, at)
         );
+        // Import suggests it, and the path alone where each request has its own.
+        let suggested = graphql_address(&session).await.unwrap();
+        assert_eq!(suggested, format!("{}{at}", list[0].origin));
+        let mut other = crate::store::tests::graphql_request("{ me }");
+        other.path = "/index.php?op=Me".into();
+        session.store.insert(other).await;
+        let suggested = graphql_address(&session).await.unwrap();
+        assert_eq!(suggested, format!("{}/index.php", list[0].origin));
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }
