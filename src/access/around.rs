@@ -230,7 +230,7 @@ impl TryAround {
     ) -> Result<Plan, String> {
         let id = named(session, &self.request).await?;
         let captured = session.store.get(id).await;
-        let captured = captured.ok_or("This request is no longer in HTTP.")?;
+        let captured = captured.ok_or("This session has no such request.")?;
         let is_read = matches!(captured.method.as_str(), "GET" | "HEAD")
             && matches!(captured.kind, TrafficKind::Http)
             && captured.path.starts_with('/');

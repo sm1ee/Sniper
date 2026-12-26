@@ -21935,6 +21935,10 @@ fn attach_workspace_save_error(output: &mut Value, error: &anyhow::Error) {
     }
 }
 
+fn no_such_replay_tab(tab_id: &str) -> anyhow::Error {
+    anyhow!("replay tab not found in this session: {tab_id}; --session-id picks another one")
+}
+
 fn find_replay_tab<'a>(
     replay: &'a ReplayWorkspaceState,
     tab_id: &str,
@@ -21943,7 +21947,7 @@ fn find_replay_tab<'a>(
         .tabs
         .iter()
         .find(|tab| tab.id == tab_id)
-        .ok_or_else(|| anyhow!("replay tab not found: {tab_id}"))
+        .ok_or_else(|| no_such_replay_tab(tab_id))
 }
 
 fn find_replay_tab_mut<'a>(
@@ -21954,7 +21958,7 @@ fn find_replay_tab_mut<'a>(
         .tabs
         .iter_mut()
         .find(|tab| tab.id == tab_id)
-        .ok_or_else(|| anyhow!("replay tab not found: {tab_id}"))
+        .ok_or_else(|| no_such_replay_tab(tab_id))
 }
 
 fn ensure_http_replay_tab(tab: &ReplayTabState, tab_id: &str) -> Result<()> {

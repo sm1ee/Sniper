@@ -635,6 +635,30 @@ async fn what_can_change_data_needs_a_yes() {
     assert_eq!(plan.refuses(true, true).unwrap(), why);
 }
 
+// It can be there, in another session: one was forgotten to be named.
+#[tokio::test]
+async fn a_request_of_another_session_is_not_called_gone() {
+    let app = serve(|q, _| results(q)).await;
+    let (session_id, request) = (app.session.id(), Uuid::new_v4().to_string());
+    let inputs = CheckInputs {
+        session_id,
+        request: request.clone(),
+        can_change: false,
+        preview: false,
+    };
+    let around = crate::access::around::TryAround {
+        session_id,
+        request,
+        preview: false,
+    };
+    let refused = [
+        inputs.plan(&app.session, &app.state).await.err(),
+        around.plan(&app.session, &app.state).await.err(),
+    ];
+    let says = Some("This session has no such request.".to_string());
+    assert_eq!(refused, [says.clone(), says]);
+}
+
 #[tokio::test]
 async fn only_a_request_in_scope_with_a_value_goes_out() {
     let app = serve(|q, _| results(q)).await;
