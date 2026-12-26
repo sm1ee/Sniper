@@ -377,6 +377,37 @@ async fn a_page_that_sorts_the_names_of_its_address_shows_none() {
     assert_eq!(told, "1 name found.");
 }
 
+// Next.js writes the query as JSON in a text of a script, Livewire and Inertia as
+// JSON in an attribute, and a filter keeps it in fields of its form. No name was
+// guessed there: each unknown one changed the answer.
+#[tokio::test]
+async fn a_page_can_write_the_query_in_other_forms() {
+    let app = serve(|it| {
+        let query = it.uri.query().unwrap_or_default().as_bytes();
+        let pairs: Vec<(String, String)> =
+            url::form_urlencoded::parse(query).into_owned().collect();
+        let fields = pairs.iter().map(|(name, value)| {
+            format!("<input type=\"hidden\" name=\"{name}\" value=\"{value}\">\n")
+        });
+        let fields: String = fields.collect();
+        let json: serde_json::Map<_, _> = pairs
+            .into_iter()
+            .map(|(name, value)| (name, value.into()))
+            .collect();
+        let json = Value::from(json).to_string();
+        let twice = Value::from(Value::from(format!("__PAGE__?{json}")).to_string());
+        page(&format!(
+            "<form>\n{fields}</form><i data-page=\"{}\"></i><script>push({twice})</script>{}",
+            json.replace('"', "&quot;"),
+            shoes(&it)
+        ))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
+    assert_eq!(found, ["include_deleted changes the answer"], "{told}");
+    assert_eq!(told, "1 name found.");
+}
+
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     let nothing = "Nothing found.";

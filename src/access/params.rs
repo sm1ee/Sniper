@@ -121,7 +121,8 @@ const ACTS: [&str; 48] = [
 ];
 
 /// A value that was sent, in no other form than this, and with the name that it
-/// had: in an address, or in JSON that repeats what came.
+/// had: in an address, in a field of a form, or in JSON that repeats what came,
+/// which can stand in an attribute or in a text of a script.
 const VALUE: &str = "7-k[0-9a-f]{15}";
 const NAME: &str = "[0-9a-z_.-]{1,60}";
 /// What an address begins its names with, and what stands before each other one.
@@ -143,9 +144,11 @@ fn pair() -> String {
 }
 
 fn repeated() -> String {
-    let field = format!(r#""{NAME}"\s*:\s*"{VALUE}""#);
+    let quote = r#"(?:\\*"|&quot;|&#0*34;|&#x0*22;)"#;
+    let field = format!(r"{quote}{NAME}{quote}\s*:\s*{quote}{VALUE}{quote}");
+    let input = format!(r"\s*<input\b[^<>]*{VALUE}[^<>]*>");
     let pair = pair();
-    format!(r"(?i:(?:{STARTS}|{AND}){pair}|,\s*{field}|{field}\s*,?)")
+    format!(r"(?i:(?:{STARTS}|{AND}){pair}|,\s*{field}|{field}\s*,?|{input})")
 }
 
 /// A text without what was sent: `sent` is `REPEATED` or `SENT`.
