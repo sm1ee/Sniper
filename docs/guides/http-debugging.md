@@ -900,7 +900,7 @@ holds still, only its status is compared. Where a server refuses each name that 
 
 A request for **Headers** has a random name in its address, so no cache keeps the answer
 for others. A 429 or 503 ends the run, and so do three requests in a row without an
-answer. **Stop** ends it too.
+answer, but for those that find how long an address the server takes. **Stop** ends it too.
 
 ```bash
 sniper-cli findings guess-parameters --request 12 --dry-run

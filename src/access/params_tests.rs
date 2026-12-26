@@ -467,6 +467,62 @@ async fn a_page_can_tell_that_its_address_has_a_query() {
     assert_eq!(told, "1 name found.");
 }
 
+// It was only told where a page did not repeat its address too.
+#[tokio::test]
+async fn a_value_in_a_field_is_told_in_a_page_that_repeats_its_address() {
+    let app = serve(|it| {
+        let own = it.uri.to_string().replace('&', "&amp;");
+        let next = it.has("return_to").unwrap_or_default();
+        page(&format!(
+            "<link rel=canonical href=\"{own}\">{SHOES}<input type=hidden name=return_to value=\"{next}\">"
+        ))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
+    assert_eq!(found, ["return_to comes back in the page"], "{told}");
+}
+
+// Two that do something only together. The page was said to change by itself, and
+// what was found before was dropped.
+#[tokio::test]
+async fn names_that_act_together_take_nothing_else_away() {
+    let app = serve(|it| {
+        let both = it.has("start").is_some() && it.has("end").is_some();
+        let more = if both {
+            "<p>No shoes in that time</p>"
+        } else {
+            ""
+        };
+        page(&format!("{more}{}", shoes(&it)))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
+    assert_eq!(found, ["include_deleted changes the answer"], "{told}");
+    let expected = "1 name found. 1 name unclear: its answers do not agree.";
+    assert_eq!(told, expected);
+}
+
+// A run can end while what was found is asked for again.
+#[tokio::test]
+async fn what_was_found_is_not_lost_when_the_run_ends() {
+    let app = serve(|_| page(SHOES)).await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let mut lost = Vec::new();
+    for end in 60..100 {
+        let page = move |asked: Asked| {
+            let mut any = StdRng::seed_from_u64(asked.at as u64);
+            // It holds still until something was found.
+            let moving = version(asked.at > 50 && any.gen());
+            moving_page(&asked, true, &moving)
+        };
+        let ran = run_until(&app, id, Part::Query, page, end).await;
+        if ran.sent > 50 && !ran.values.iter().any(|it| DO.contains(&&*it.name)) {
+            lost.push((end, ran.says));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 // Each made-up name began with `k`, so that a page that cuts its address after the
 // first letter of a name showed the same for all of them. Then each name of the
 // list changed the page.
@@ -485,7 +541,7 @@ async fn a_page_that_cuts_its_address_shows_none() {
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     let nothing = "Nothing found.";
-    let cases: [(&str, Page, &str); 11] = [
+    let cases: [(&str, Page, &str); 12] = [
         ("ignored", |_| page(SHOES), nothing),
         (
             "a counter",
@@ -512,6 +568,15 @@ async fn nothing_is_written_in_doubt() {
             "each unknown name is counted",
             |it| page(&format!("{SHOES}{} filters", it.names())),
             "Stopped: each unknown name changes the answer.",
+        ),
+        // It went on to the last request that was counted.
+        (
+            "it leads to another address each time",
+            |it| {
+                axum::response::Redirect::to(&format!("/shoes?state={}", letters(it.at)))
+                    .into_response()
+            },
+            "Stopped: the page changes by itself.",
         ),
         // Each name of a request is in a list of the page, without its value.
         (
@@ -704,6 +769,17 @@ async fn run_without_a_server(
     part: Part,
     page: impl Fn(Asked) -> String + Send + Sync + 'static,
 ) -> Outcome {
+    run_until(app, captured, part, page, usize::MAX).await
+}
+
+/// The same, and it ends after so many requests.
+async fn run_until(
+    app: &App,
+    captured: Uuid,
+    part: Part,
+    page: impl Fn(Asked) -> String + Send + Sync + 'static,
+    end: usize,
+) -> Outcome {
     let asked = GuessParameters {
         session_id: app.session.id(),
         request: captured.to_string(),
@@ -720,7 +796,7 @@ async fn run_without_a_server(
         caller: Arc::downgrade(&waits),
         note: PARAMS_NOTE,
     };
-    let (place, most) = (&plan.place, plan.sends());
+    let (place, most) = (&plan.place, plan.sends().min(end));
     let mut asker = Asker::new(sender, &None, place, &plan.request, false, most);
     asker.stands_in = Some(Box::new(move |asks, at| {
         let mut headers = HeaderMap::new();

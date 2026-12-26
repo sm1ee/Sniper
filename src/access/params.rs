@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::{
     around::RULE,
     cache::shows_a_cache,
-    inputs::{is_secret, to_send_again, Answer, Asker, Ended, MOVES},
+    inputs::{is_secret, to_send_again, Answer, Asker, Ended, DIFFER, MOVES},
     number_of, random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
@@ -142,6 +142,9 @@ static SORTED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&first).expect("valid")
 });
 static REPEATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&repeated()).expect("valid"));
+/// The same but for a field of a form, which can stand there for one name alone.
+static ADDRESSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&addressed()).expect("valid"));
+static IN_A_FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&field()).expect("valid"));
 static SENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("{}|{VALUE}", repeated())).expect("valid"));
 
@@ -150,15 +153,22 @@ fn pair() -> String {
     format!("{NAME}{is}{VALUE}")
 }
 
-fn repeated() -> String {
+fn addressed() -> String {
     let quote = r#"(?:\\*"|&quot;|&#0*34;|&#x0*22;)"#;
     let field = format!(r"{quote}{NAME}{quote}\s*:\s*{quote}{VALUE}{quote}");
-    let input = format!(r"\s*<input\b[^<>]*{VALUE}[^<>]*>");
     let pair = pair();
-    format!(r"(?i:(?:{STARTS}|{AND}){pair}|,\s*{field}|{field}\s*,?|{input})")
+    format!(r"(?i:(?:{STARTS}|{AND}){pair}|,\s*{field}|{field}\s*,?)")
 }
 
-/// A text without what was sent: `sent` is `REPEATED` or `SENT`.
+fn field() -> String {
+    format!(r"(?i:\s*<input\b[^<>]*{VALUE}[^<>]*>)")
+}
+
+fn repeated() -> String {
+    format!("{}|{}", addressed(), field())
+}
+
+/// A text without what was sent: `sent` is `REPEATED`, `ADDRESSED` or `SENT`.
 pub(super) fn without_sent(text: &str, sent: &Regex) -> String {
     let text = SORTED.replace_all(text, "$1");
     sent.replace_all(&text, "").into_owned()
@@ -525,15 +535,15 @@ struct Outcome {
     values: Vec<Guessed>,
 }
 
-/// The values that stand in an answer, and where. `repeats` when it has all that
-/// was sent, so that one in an address or beside its name says nothing.
-fn values_in(record: &TransactionRecord, repeats: bool) -> HashMap<String, String> {
+/// The values that stand in an answer, and where. It `repeats` what is sent in
+/// these ways, so that a value there says nothing.
+fn values_in(record: &TransactionRecord, repeats: Option<&Regex>) -> HashMap<String, String> {
     let mut found = HashMap::new();
     let Some(response) = &record.response else {
         return found;
     };
     let mut look = |text: &str, place: &str| {
-        let bare = repeats.then(|| without_sent(text, &REPEATED));
+        let bare = repeats.map(|it| without_sent(text, it));
         for value in VALUES.find_iter(bare.as_deref().unwrap_or(text)) {
             let place = || place.to_string();
             found
@@ -681,8 +691,8 @@ struct Run {
     /// What the names that reacted last did to the body, empty where it holds
     /// still. None when it was the status.
     stirred: Option<News>,
-    /// Whether the page has each name that it was sent, known or not.
-    repeats: bool,
+    /// How the page has each name that it was sent, known or not.
+    repeats: Option<&'static Regex>,
     /// The bytes that the names of one request have.
     room: usize,
     found: Vec<(String, Does, Answer)>,
@@ -718,7 +728,7 @@ impl Run {
             base,
             still,
             stirred: None,
-            repeats: false,
+            repeats: None,
             found: Vec::new(),
             unclear: Vec::new(),
             unanswered: (0, String::new()),
@@ -782,12 +792,35 @@ impl Run {
         let (again, sure): (Vec<_>, _) =
             found.partition(|it| it.1 == Does::Changes(self.base.status));
         self.found = sure;
+        let mut ended = Ok(());
         for (name, _, _) in again {
-            if !self.confirm(&name, None).await? {
+            let told = self.found.len() + self.unclear.len();
+            if ended.is_ok() {
+                ended = self.confirm(&name, None).await.map(|_| ());
+            }
+            // It was told before, so it is not left out without a word.
+            if self.found.len() + self.unclear.len() == told {
                 self.unclear.push((name, MOVES.to_string()));
             }
         }
-        Ok(())
+        ended
+    }
+
+    /// Whether a name does nothing alone, in a page that holds still.
+    async fn does_nothing(&mut self, name: &str) -> Result<bool, Ended> {
+        for round in 0..6 {
+            let name = match round % 2 {
+                0 => name.to_string(),
+                _ => made_up(name),
+            };
+            let Some((answer, _)) = self.ask(&[name]).await? else {
+                return Ok(false);
+            };
+            if self.is_plain(&answer).await != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn compare_with(&mut self, base: Answer, mut still: Option<Still>) {
@@ -855,13 +888,15 @@ impl Run {
             return Ok(None);
         }
         // An error can repeat the address where the page does not.
-        let repeats = self.repeats || answer.status != self.base.status;
+        let is_the_page = answer.status == self.base.status;
+        let repeats = self.repeats.filter(|_| is_the_page);
+        let repeats = repeats.or_else(|| (!is_the_page).then(|| &*REPEATED));
         let record = Arc::clone(&answer);
         // A long body takes a while to read.
         let look = move || {
             let mut found = values_in(&record, repeats);
             if found.len() > MOST_BACK {
-                found = values_in(&record, true);
+                found = values_in(&record, Some(&REPEATED));
             }
             if found.len() > MOST_BACK {
                 found.clear();
@@ -912,7 +947,15 @@ impl Run {
                 for _ in 0..HOLDS {
                     if let Some(answer) = self.asker.send(&asks).await? {
                         if self.is_plain(&answer).await == Some(false) {
-                            return self.renew().await;
+                            self.renew().await?;
+                            // It leads to another address each time.
+                            return match self.is_plain(&answer).await {
+                                Some(false) => {
+                                    self.asker.by_status = None;
+                                    Err(MOVES.to_string())
+                                }
+                                _ => Ok(()),
+                            };
                         }
                     }
                 }
@@ -947,7 +990,13 @@ impl Run {
             let why = "a cache gives one answer whatever names the address has";
             return Err(why.to_string());
         }
-        self.repeats |= !values_in(&answer, false).is_empty();
+        if !values_in(&answer, None).is_empty() {
+            let body = text(answer.response.as_ref()).unwrap_or_default();
+            let in_fields = IN_A_FIELD.is_match(&body);
+            let more = self.repeats.is_none() || in_fields;
+            let how: &'static Regex = if in_fields { &REPEATED } else { &ADDRESSED };
+            self.repeats = if more { Some(how) } else { self.repeats };
+        }
         Ok(match self.is_plain(&answer).await {
             Some(true) => {
                 self.learn(&answer).await;
@@ -982,6 +1031,11 @@ impl Run {
             if let [name] = &*names {
                 let same = self.stirred.take();
                 if self.confirm(name, same).await? {
+                    continue;
+                }
+                if self.asker.by_status.is_none() && self.does_nothing(name).await? {
+                    // It does something only beside another one.
+                    self.unclear.push((name.clone(), DIFFER.to_string()));
                     continue;
                 }
                 // The page is another one by now, such as a list with one more.
