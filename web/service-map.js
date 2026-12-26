@@ -8,7 +8,7 @@
   const MAX_REFERENCE_CARDS = 100;
   const MAX_REFERENCE_SOURCES = 30;
   const API_PAGE_SIZE = 50;
-  const GRAPH_GEOMETRY = Object.freeze({ cardWidth: 220, cardHeight: 84, columnPitch: 300, rowPitch: 104, padding: 24, loopInset: 8, lineHeight: 1.5 });
+  const GRAPH_GEOMETRY = Object.freeze({ cardWidth: 236, cardHeight: 84, columnPitch: 316, rowPitch: 104, padding: 24, loopInset: 8, lineHeight: 1.5 });
   const ZOOM_LIMITS = Object.freeze({ min: 0.1, max: 2, step: 0.1 });
   const BODY_REFERENCE_LIMITS = Object.freeze({ scan_bytes: 262144, serialized_row_bytes: 2097152, origins: 100, candidates: 4096, candidate_bytes: 4096, offsets_per_origin: 5 });
   const BODY_REFERENCE_REASONS = {

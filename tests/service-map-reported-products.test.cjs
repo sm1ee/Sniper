@@ -299,7 +299,7 @@ test('loaded product controls are a collapsed bounded toolbar disclosure with un
   assert.match(html, /<details class="service-map-product-filters"><summary>Products<\/summary>/);
   assert.match(css, /\.service-map-product-filter-panel \{ position: absolute/); assert.match(css, /width: min\(560px, calc\(100% - 6px\)\)/);
   assert.match(css, /service-map-product-filter-controls select \{ width: 100%; min-width: 0; max-width: 100%/);
-  for (const size of [8, 12, 20]) { const geometry = map.graphGeometry(size); assert.equal(geometry.cardWidth, 220); assert.ok(geometry.cardHeight >= 4 * size); }
+  for (const size of [8, 12, 20]) { const geometry = map.graphGeometry(size); assert.equal(geometry.cardWidth, 236); assert.ok(geometry.cardHeight >= 4 * size); }
 });
 
 test('catalog anchor hidden by products is retained across same-session refresh and recovered on Clear', async () => {

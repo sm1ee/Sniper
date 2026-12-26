@@ -2207,15 +2207,15 @@ test('compact cards and arrow attachments share geometry at every scale', async 
   const f = fixture(), a = origin(originA), b = origin(originB);
   a.redirects = [redirect(originB)]; await f.load(snapshot([a, b]));
   const geometry = map.GRAPH_GEOMETRY;
-  assert.equal(geometry.cardWidth, 220); assert.equal(geometry.cardHeight, 84);
-  assert.equal(geometry.rowPitch, 104); assert.equal(geometry.columnPitch, 300);
+  assert.equal(geometry.cardWidth, 236); assert.equal(geometry.cardHeight, 84);
+  assert.equal(geometry.rowPitch, 104); assert.equal(geometry.columnPitch, 316);
   const layout = map.graphLayout(f.state.snapshot.origins, f.state.order);
   assertCanvasContainsGeometry(layout);
   const points = layout.edges[0].path.match(/-?\d+(?:\.\d+)?/g).map(Number);
   const from = layout.nodes.find(node => node.origin === originA), to = layout.nodes.find(node => node.origin === originB);
   assert.equal(points[0], from.x + geometry.cardWidth); assert.equal(points[1], from.y + geometry.cardHeight / 2);
   assert.equal(points[6], to.x); assert.equal(points[7], to.y + geometry.cardHeight / 2);
-  assert.match(f.els.canvas.innerHTML, /--service-map-card-width:220px;--service-map-card-height:84px/);
+  assert.match(f.els.canvas.innerHTML, /--service-map-card-width:236px;--service-map-card-height:84px/);
   for (const scale of [0.1, 0.5, 1, 2]) {
     f.controller.setZoom(scale);
     assert.equal(f.els.canvas.style.values['--service-map-scaled-width'], `${layout.width * scale}px`);
@@ -2336,7 +2336,7 @@ test('map keyboard shortcuts are local and accessible toolbar controls use nativ
 test('display text geometry keeps compact defaults and grows card, pitch, and arrows together at 20px', () => {
   const base = map.graphGeometry(12), large = map.graphGeometry(20);
   assert.equal(base.cardHeight, 84); assert.equal(base.rowPitch, 104);
-  assert.equal(large.cardWidth, 220); assert.equal(large.cardHeight, 119); assert.equal(large.rowPitch, 139);
+  assert.equal(large.cardWidth, 236); assert.equal(large.cardHeight, 119); assert.equal(large.rowPitch, 139);
   for (const size of [8, 12, 14, 16, 18, 20]) {
     const geometry = map.graphGeometry(size), title = Math.max(10, size - 1), small = Math.max(9, size - 2);
     assert.ok(geometry.cardHeight >= (title + small * 2) * geometry.lineHeight + 36);
