@@ -111,13 +111,23 @@ static FRAMES: LazyLock<[(&str, &str, Regex); 5]> = LazyLock::new(|| {
     .map(|(title, near, frame)| (title, near, Regex::new(frame).expect("valid frame")))
 });
 
-/// What a database says of a query it could not read.
+/// What a database, or a driver for it, says of a query it could not read.
 static SQL_ERRORS: &[&str] = &[
     "You have an error in your SQL syntax",
+    // The quote after it, as it is, in JSON and in HTML.
     "syntax error at or near \"",
+    "syntax error at or near \\",
+    "syntax error at or near &",
+    "syntax error at end of input",
     "unterminated quoted string at or near",
+    "unterminated quoted identifier at or near",
     "quoted string not properly terminated",
     "SQL command not properly ended",
+    "ORA-00904: ",
+    "ORA-00907: ",
+    "ORA-00911: ",
+    "ORA-00936: ",
+    "ORA-00942: ",
     "Unclosed quotation mark after the character string",
     "Incorrect syntax near ",
     "SQLSTATE[42",
@@ -126,6 +136,10 @@ static SQL_ERRORS: &[&str] = &[
     "java.sql.SQLSyntaxErrorException",
     "SQLITE_ERROR",
     "sqlite3.OperationalError",
+    "SQLite3::query(): ",
+    "SqliteError: ",
+    "SQLite Error 1: ",
+    "SQL logic error",
     "psycopg2.errors.",
     "Microsoft OLE DB Provider for SQL Server",
     "DB2 SQL Error: SQLCODE=",
@@ -487,6 +501,105 @@ mod tests {
                 .collect();
             let expected: Vec<_> = expected.map(str::to_string).into_iter().collect();
             assert_eq!(found, expected, "{status} {path} {body}");
+        }
+    }
+
+    /// What each database says of a query with a loose quote, as the drivers
+    /// for PHP, Java, Python, Node, .NET and Go print it.
+    const QUERY_ERRORS: &[&str] = &[
+        // MySQL and MariaDB
+        "Uncaught mysqli_sql_exception: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ''1''' at line 1",
+        "SQLSTATE[42000]: Syntax error or access violation: 1064 You have an error in your SQL syntax; check the manual",
+        "java.sql.SQLSyntaxErrorException: You have an error in your SQL syntax; check the manual",
+        r#"pymysql.err.ProgrammingError: (1064, "You have an error in your SQL syntax; check the manual")"#,
+        "Error: ER_PARSE_ERROR: You have an error in your SQL syntax; check the manual",
+        "MySql.Data.MySqlClient.MySqlException (0x80004005): You have an error in your SQL syntax; check the manual",
+        // PostgreSQL
+        r#"pg_query(): Query failed: ERROR:  syntax error at or near "'" LINE 1: SELECT 1'"#,
+        r#"SQLSTATE[42601]: Syntax error: 7 ERROR:  syntax error at or near "'""#,
+        r#"org.postgresql.util.PSQLException: ERROR: syntax error at or near "'""#,
+        r#"psycopg2.errors.SyntaxError: syntax error at or near "'""#,
+        r#"psycopg.errors.SyntaxError: unterminated quoted identifier at or near """#,
+        r#"error: syntax error at or near "'""#,
+        r#"Npgsql.PostgresException (0x80004005): 42601: syntax error at or near "'""#,
+        r#"pq: syntax error at or near "'""#,
+        "ERROR: syntax error at end of input (SQLSTATE 42601)",
+        // SQL Server
+        "SQLSTATE[42000]: [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Unclosed quotation mark after the character string ''.",
+        "com.microsoft.sqlserver.jdbc.SQLServerException: Incorrect syntax near '1'.",
+        r#"pyodbc.ProgrammingError: ('42000', "[42000] [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]Incorrect syntax near '1'. (102)")"#,
+        "RequestError: Unclosed quotation mark after the character string ''.",
+        "System.Data.SqlClient.SqlException (0x80131904): Incorrect syntax near '1'.",
+        // Oracle
+        "Warning: oci_execute(): ORA-00933: SQL command not properly ended in /var/www/a.php on line 3",
+        "java.sql.SQLSyntaxErrorException: ORA-00936: missing expression",
+        "oracledb.exceptions.DatabaseError: ORA-01756: quoted string not properly terminated",
+        "Error: ORA-00936: missing expression",
+        "Oracle.ManagedDataAccess.Client.OracleException (0x80004005): ORA-00911: invalid character",
+        // SQLite
+        r#"Warning: SQLite3::query(): Unable to prepare statement: 1, near "'": syntax error in /var/www/a.php on line 3"#,
+        r#"SQLSTATE[HY000]: General error: 1 near "'": syntax error"#,
+        r#"org.sqlite.SQLiteException: [SQLITE_ERROR] SQL error or missing database (near "'": syntax error)"#,
+        r#"sqlite3.OperationalError: near "'": syntax error"#,
+        r#"Error: SQLITE_ERROR: near "'": syntax error"#,
+        r#"SqliteError: near "'": syntax error"#,
+        r#"Microsoft.Data.Sqlite.SqliteException (0x80004005): SQLite Error 1: 'near "'": syntax error'."#,
+        r#"System.Data.SQLite.SQLiteException (0x80004005): SQL logic error near "'": syntax error"#,
+    ];
+
+    #[test]
+    fn an_error_of_each_database_is_one_finding_whatever_the_status() {
+        const NAMES: [&str; 6] = [
+            DATABASE,
+            "SQL injection indicator in error response",
+            "SQL error message in error response",
+            "PostgreSQL error disclosure in error response",
+            "Oracle DB error disclosure in error response",
+            "SQLite error disclosure in error response",
+        ];
+        let mut wrong = vec![];
+        for &error in QUERY_ERRORS {
+            let page = error.replace('"', "&#34;").replace('\'', "&#39;");
+            let page = format!("<p>{page}</p>");
+            let data = json!({ "error": error }).to_string();
+            let trace = format!(
+                "Traceback (most recent call last):\n  File \"/srv/a.py\", line 3, in q\n{error}\n"
+            );
+            for (status, path, kind, body) in [
+                (500, "/item?id=1%27", JSON, data.as_str()),
+                (400, "/item?id=1", "text/plain", error),
+                (500, "/item?id=1%27", "text/plain", &trace),
+                (500, "/item?id=1%27", HTML, &page),
+                (200, "/item?id=1%27", HTML, &page),
+                (200, "/item?id=1", JSON, &data),
+            ] {
+                let found = listed(status, path, kind, body);
+                if !matches!(&found[..], [(it, _)] if NAMES.contains(&it.as_str())) {
+                    wrong.push(format!("{status} {body}\n    {found:?}"));
+                }
+            }
+            // An article that quotes it, and a bundle that knows it.
+            for (path, kind, body) in [
+                ("/blog/sql-injection", HTML, &page),
+                ("/a.js?v=%27", "text/javascript", &data),
+            ] {
+                let found = listed(200, path, kind, body);
+                if !found.is_empty() {
+                    wrong.push(format!("200 {path} {body}\n    {found:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // Words that are near, in an answer that failed.
+        for body in [
+            r#"{"error":"syntax error at or near line 3 of the filter"}"#,
+            r#"{"error":"unrecognized token: x"}"#,
+            r#"{"error":"Unknown column in your CSV file"}"#,
+            r#"{"error":"Missing expression in the template"}"#,
+            r#"{"error":"The SQL lab is closed"}"#,
+        ] {
+            assert_eq!(listed(400, "/q?id=1%27", JSON, body), [], "{body}");
         }
     }
 }

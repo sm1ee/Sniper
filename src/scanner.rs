@@ -4754,6 +4754,10 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     }
 
     for (idx, &(pattern, label, ref severity)) in ERROR_PATTERNS.iter().enumerate() {
+        // From here on a pattern names no database, and says less than `shown`.
+        if pattern == "syntax error" && shown.is_some() {
+            break;
+        }
         let pos = first_pos[idx];
         if pos == usize::MAX {
             continue;
