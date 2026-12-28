@@ -12431,13 +12431,12 @@ async fn upload_file(
     max_mib: u64,
     kind: &str,
 ) -> Result<reqwest::Response> {
-    let size = std::fs::metadata(file)
-        .with_context(|| format!("cannot read {}", file.display()))?
-        .len();
+    let unread = |error| anyhow!("cannot read {}: {error}", file.display());
+    let size = std::fs::metadata(file).map_err(unread)?.len();
     if size > max_mib * 1024 * 1024 {
         bail!("{} is larger than {max_mib} MiB", file.display());
     }
-    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let bytes = std::fs::read(file).map_err(unread)?;
     let response = api
         .long_client
         .post(api.url(path))
@@ -19807,7 +19806,7 @@ fn read_bytes_input(file: Option<PathBuf>, stdin: bool) -> Result<Vec<u8>> {
 
 fn read_file_bytes_limited(file: &PathBuf) -> Result<Vec<u8>> {
     let metadata =
-        fs::metadata(file).with_context(|| format!("failed to inspect {}", file.display()))?;
+        fs::metadata(file).map_err(|error| anyhow!("cannot read {}: {error}", file.display()))?;
     if !metadata.is_file() {
         bail!("{} is not a regular file", file.display());
     }
@@ -19819,7 +19818,7 @@ fn read_file_bytes_limited(file: &PathBuf) -> Result<Vec<u8>> {
         );
     }
     let mut handle =
-        fs::File::open(file).with_context(|| format!("failed to read {}", file.display()))?;
+        fs::File::open(file).map_err(|error| anyhow!("cannot read {}: {error}", file.display()))?;
     read_limited_to_end(
         &mut handle,
         &format!("{}", file.display()),

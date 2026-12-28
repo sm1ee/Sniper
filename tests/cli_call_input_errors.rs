@@ -122,6 +122,19 @@ fn local_input_errors_ignore_misleading_filename_words() {
     }
 }
 
+// "failed to inspect rules.json", with exit code 1 and no word of why.
+#[test]
+fn a_file_that_is_not_there_is_named_with_the_reason() {
+    let f = Fixture::new();
+    let error = &f.invalid("manifest", "@missing.json", b"")["error"];
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("cannot read missing.json: "),
+        "{message}"
+    );
+    assert!(message.contains("os error 2"), "{message}");
+}
+
 #[test]
 fn malformed_and_non_utf8_input_is_invalid_without_echoing_content() {
     let f = Fixture::new();
