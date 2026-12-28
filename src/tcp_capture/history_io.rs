@@ -323,7 +323,7 @@ impl HistoryDirectory {
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
             {
-                let mut writer = io::BufWriter::new(&mut file);
+                let mut writer = crate::session::save_writer(&mut file);
                 serde_json::to_writer_pretty(&mut writer, value)?;
                 writer.flush()?;
             }

@@ -4406,7 +4406,7 @@ fn write_transactions_meta_of<'a>(
         let mut file = create_private_file(&tmp_path)
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         {
-            let mut writer = BufWriter::new(&mut file);
+            let mut writer = save_writer(&mut file);
             serde_json::to_writer(
                 &mut writer,
                 &TransactionsMetaHeader {
@@ -4960,7 +4960,7 @@ fn append_transactions(
     let mut file = open_private_append_file(&tmp_path)?;
     let mut bytes = len + 1;
     {
-        let mut writer = BufWriter::new(&mut file);
+        let mut writer = save_writer(&mut file);
         writer.write_all(b"\n")?;
         let mut source = fs::File::open(path)?;
         for (record, old_line) in entries {
@@ -5166,7 +5166,7 @@ fn prepare_transactions_file_streaming(
         let mut file = create_private_file(&tmp_path)
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         {
-            let mut writer = BufWriter::new(&mut file);
+            let mut writer = save_writer(&mut file);
             let mut line = Vec::new();
             for (record, locator) in entries {
                 line.clear();
@@ -5329,7 +5329,7 @@ fn write_transactions_file(
         let mut file = create_private_file(&tmp_path)
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         {
-            let mut writer = BufWriter::new(&mut file);
+            let mut writer = save_writer(&mut file);
             for record in records {
                 let line =
                     serde_json::to_vec(record).context("failed to serialize transaction record")?;
@@ -7050,12 +7050,15 @@ fn write_snapshot(
             let mut file = match copied {
                 Some(file) => file,
                 None => {
-                    let mut writer = BufWriter::new(create_private_file(tmp_path)?);
+                    let mut file = create_private_file(tmp_path)?;
+                    let mut writer = save_writer(&mut file);
                     writer.write_all(b"{\n  \"websockets\": ")?;
                     serde_json::to_writer(&mut writer, &websockets)?;
                     writer.write_all(b",\n  \"fuzzer_attacks\": ")?;
                     serde_json::to_writer(&mut writer, &attacks)?;
-                    writer.into_inner().map_err(|error| error.into_error())?
+                    writer.flush()?;
+                    drop(writer);
+                    file
                 }
             };
             end = file.stream_position()?;
@@ -7085,6 +7088,37 @@ fn copy_start(path: &Path, tmp_path: &Path, start: &SnapshotStart) -> io::Result
     file.set_len(start.end)?;
     file.seek(io::SeekFrom::End(0))?;
     Ok(file)
+}
+
+/// How much of a save goes to the disk at once. While another program syncs
+/// files a write can take 10 ms whatever its size. In pieces of 8 KB a save of
+/// 50,000 rows, and a start that makes one, took half a minute then.
+const SAVED_AT_ONCE: usize = 1024 * 1024;
+
+pub(crate) fn save_writer(file: &mut fs::File) -> BufWriter<impl Write + '_> {
+    #[cfg(test)]
+    let file = CountedWrites(file);
+    BufWriter::with_capacity(SAVED_AT_ONCE, file)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAVE_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct CountedWrites<'a>(&'a mut fs::File);
+
+#[cfg(test)]
+impl Write for CountedWrites<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        SAVE_WRITES.set(SAVE_WRITES.get() + 1);
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 struct JsonWriteFailure {
@@ -7118,10 +7152,13 @@ fn write_json_finalizing(
     finalize: impl FnOnce(&Path) -> Result<()>,
 ) -> std::result::Result<(), JsonWriteFailure> {
     let write = |tmp_path: &Path| {
-        let mut writer = BufWriter::new(create_private_file(tmp_path)?);
+        let mut file = create_private_file(tmp_path)?;
+        let mut writer = save_writer(&mut file);
         serde_json::to_writer_pretty(&mut writer, value)
             .context("failed to serialize JSON file")?;
-        Ok(writer.into_inner().map_err(|error| error.into_error())?)
+        writer.flush()?;
+        drop(writer);
+        Ok(file)
     };
     replace_file_finalizing(path, write, finalize)
 }
@@ -14358,6 +14395,54 @@ mod tests {
             assert_opens_with(&registry, id, &rows, change).await;
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    #[test]
+    fn a_save_goes_to_the_disk_in_large_pieces() {
+        let dir = std::env::temp_dir().join(format!("sniper-pieces-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = super::transactions_path(&dir);
+        let row = |sequence: u64| {
+            let mut row = deletion_test_record(sequence);
+            row.notes = vec!["n".repeat(1_000)];
+            row
+        };
+        let mut rows: Vec<_> = (0..3_000).map(|sequence| (row(sequence), None)).collect();
+        let written = |what: &str, bytes: u64| {
+            let writes = super::SAVE_WRITES.take();
+            assert!(bytes > 3_000_000, "{what}: {bytes} bytes");
+            // A piece can be cut short by a row, and the last is what is left.
+            assert!(
+                writes <= bytes / (1024 * 1024) + 3,
+                "{what}: {writes} writes for {bytes} bytes"
+            );
+        };
+        let len = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
+
+        let mut new = super::prepare_transactions_file_streaming(&path, &rows).unwrap();
+        written("a new file", new.bytes);
+        let located: Vec<_> = (rows.iter())
+            .map(|(row, _)| (row.clone(), new.locators[&row.id]))
+            .collect();
+        new.rename_into_place(&path).unwrap();
+        super::write_transactions_meta(&dir, new.bytes, &located).unwrap();
+        written("the metadata", len(&super::transactions_meta_path(&dir)));
+
+        rows = located
+            .into_iter()
+            .map(|(row, at)| (row, Some(at)))
+            .collect();
+        rows.extend((3_000..6_000).map(|sequence| (row(sequence), None)));
+        let none = std::collections::HashMap::new();
+        let more = super::prepare_transactions_save(&path, &rows, Some(&none), false).unwrap();
+        assert!(more.metadata.is_none(), "the file was written anew");
+        let next_meta = len(&dir.join(super::TRANSACTIONS_NEXT_META_FILE));
+        written("added rows", more.bytes - new.bytes + next_meta);
+
+        let value = vec!["v".repeat(1_000); 4_000];
+        super::write_json(&dir.join("value.json"), &value).unwrap();
+        written("a JSON file", len(&dir.join("value.json")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Each delete wrote the whole history again, so an agent that deleted 100
