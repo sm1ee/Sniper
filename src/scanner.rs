@@ -22,6 +22,7 @@ use crate::{
     source_maps::is_map_path,
 };
 
+mod credentials;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
@@ -1380,6 +1381,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
     if config.is_rule_enabled("disclosure") {
         check_sensitive_data(record, &mut findings);
+        credentials::check(record, &mut findings);
     }
     if config.is_rule_enabled("cors") {
         check_cors(record, &mut findings);
@@ -4187,9 +4189,10 @@ fn is_generic_secret_label(label: &str) -> bool {
 }
 
 fn generic_secret_candidate_looks_like_secret(captures: &regex::Captures<'_>) -> bool {
-    let Some(value) = captured_secret_value(captures) else {
-        return false;
-    };
+    captured_secret_value(captures).is_some_and(generic_secret_value_looks_like_secret)
+}
+
+fn generic_secret_value_looks_like_secret(value: &str) -> bool {
     // Guess parameters sent it, under a name such as `client_secret`.
     if crate::access::has_random_name(value) {
         return false;
