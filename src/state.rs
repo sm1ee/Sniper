@@ -7387,7 +7387,8 @@ mod tests {
             assert_eq!(restarted.unwrap().store.len().await, 1);
             drop(operation);
             drop(state);
-            std::fs::remove_dir_all(data_dir).unwrap();
+            // A save that comes late can still write there.
+            let _ = std::fs::remove_dir_all(data_dir);
         }
     }
 
