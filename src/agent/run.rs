@@ -3378,6 +3378,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_that_ends_with_sniper_does_not_pass_for_done() {
+        let mut it = Fixture::new();
+        let name = it.send(Kind::Claude, "codex", "wait here").unwrap();
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        let cut = "Sniper ended before the agent was done.";
+        let progress = it.progress(Some(name));
+        assert_eq!(progress["status"], "failed", "{progress}");
+        assert_eq!(progress["error"], cut);
+        assert_eq!(progress["answer"], "Working on it");
+        assert_eq!(it.now().1.last(), Some(&error(cut)));
+
+        // One that was done stays so.
+        it.write(Kind::Claude, "Hello");
+        let done = it.answer().await;
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert_eq!(it.now().1, done);
+    }
+
+    #[tokio::test]
     async fn a_conversation_that_cannot_be_read_is_not_written_over() {
         let it = Fixture::new();
         let folder = it.dir.join(it.session.to_string());

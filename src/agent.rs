@@ -720,7 +720,7 @@ impl Conversation {
 
 /// The step that says that a turn was stopped.
 const STOPPED: &str = "Stopped";
-/// What a turn ends with that was running when Sniper was killed.
+/// What a turn ends with that was running when Sniper ended or was killed.
 const CUT_OFF: &str = "Sniper ended before the agent was done.";
 const RUN_ENDED: &str = "This agent run has ended.";
 const ASK_AGAIN: &str = "The person has to allow this request now. Ask again.";
@@ -1179,9 +1179,16 @@ impl Agents {
         })
     }
 
+    /// For a Sniper that ends. A turn that goes on is not done, and says so as
+    /// after a kill: what the agent had said so far is no answer.
     pub fn stop_all(&self) {
         self.change(|sessions, revision| {
             for conversation in sessions.values_mut() {
+                conversation.read(|_| true, revision);
+                if conversation.working {
+                    let text = CUT_OFF.to_string();
+                    conversation.push(What::Error { text }, revision);
+                }
                 conversation.stop(revision);
             }
         })
