@@ -72,7 +72,7 @@ const ROUNDS: usize = 5;
 /// How often the request as it is goes out before it is the names that a page
 /// changes with.
 const HOLDS: usize = 8;
-/// More values at a time come back only where a page repeats all it was sent.
+/// Where a page repeats all it was sent, more values at a time say nothing.
 const MOST_BACK: usize = 4;
 
 /// Words of names that make some old apps do it, whatever the value is.
@@ -693,6 +693,10 @@ struct Run {
     stirred: Option<News>,
     /// How the page has each name that it was sent, known or not.
     repeats: Option<&'static Regex>,
+    /// Whether it has them in yet other ways, so that it lists all it is sent.
+    lists: bool,
+    /// Whether names did something that none of them does alone.
+    together: bool,
     /// The bytes that the names of one request have.
     room: usize,
     found: Vec<(String, Does, Answer)>,
@@ -729,6 +733,8 @@ impl Run {
             still,
             stirred: None,
             repeats: None,
+            lists: false,
+            together: false,
             found: Vec::new(),
             unclear: Vec::new(),
             unanswered: (0, String::new()),
@@ -892,9 +898,13 @@ impl Run {
         let repeats = self.repeats.filter(|_| is_the_page);
         let repeats = repeats.or_else(|| (!is_the_page).then(|| &*REPEATED));
         let record = Arc::clone(&answer);
+        let lists = self.lists || !is_the_page;
         // A long body takes a while to read.
         let look = move || {
             let mut found = values_in(&record, repeats);
+            if !lists {
+                return found;
+            }
             if found.len() > MOST_BACK {
                 found = values_in(&record, Some(&REPEATED));
             }
@@ -992,10 +1002,12 @@ impl Run {
         }
         if !values_in(&answer, None).is_empty() {
             let body = text(answer.response.as_ref()).unwrap_or_default();
-            let in_fields = IN_A_FIELD.is_match(&body);
+            // The address itself can stand in one.
+            let in_fields = IN_A_FIELD.is_match(&without_sent(&body, &ADDRESSED));
             let more = self.repeats.is_none() || in_fields;
             let how: &'static Regex = if in_fields { &REPEATED } else { &ADDRESSED };
             self.repeats = if more { Some(how) } else { self.repeats };
+            self.lists |= !values_in(&answer, self.repeats).is_empty();
         }
         Ok(match self.is_plain(&answer).await {
             Some(true) => {
@@ -1021,11 +1033,15 @@ impl Run {
 
     /// Finds the names of one group that do anything.
     async fn look(&mut self, names: Vec<String>) -> Result<(), Ended> {
-        // Each with whether it is known to react.
-        let mut left = vec![(names, false)];
+        // Each with whether it reacts, once that is known: true by its own answer,
+        // false as the other half of these does nothing.
+        let mut left = vec![(names, None)];
         let mut moved = 0;
         while let Some((mut names, reacts)) = left.pop() {
-            if !reacts && !self.reacts(&mut names).await? {
+            let is_sure = reacts.is_some_and(|its_own| its_own || names.len() > 1);
+            if !is_sure && !self.reacts(&mut names).await? {
+                // It took one of each half.
+                self.together |= reacts.is_some() && !names.is_empty() && self.still.is_none();
                 continue;
             }
             if let [name] = &*names {
@@ -1034,7 +1050,7 @@ impl Run {
                     continue;
                 }
                 if self.asker.by_status.is_none() && self.does_nothing(name).await? {
-                    // It does something only beside another one.
+                    // It did something once and no more.
                     self.unclear.push((name.clone(), DIFFER.to_string()));
                     continue;
                 }
@@ -1047,16 +1063,17 @@ impl Run {
                     break;
                 }
                 self.renew().await?;
-                left.push((names, false));
+                left.push((names, None));
                 continue;
             }
             let rest = names.split_off(names.len().div_ceil(2));
             let half = names.len();
             let reacts = self.reacts(&mut names).await?;
             // Where the first half does nothing it is in the other one.
-            left.push((rest, !reacts && names.len() == half));
+            let is_known = !reacts && names.len() == half;
+            left.push((rest, is_known.then_some(false)));
             if reacts {
-                left.push((names, true));
+                left.push((names, Some(true)));
             }
         }
         Ok(())
@@ -1084,6 +1101,11 @@ impl Run {
                 Some((_, back)) => Some(back),
                 None => None,
             };
+            // Too many to ask for each, so they are found by halves.
+            if back.as_ref().is_some_and(|it| it.len() > MOST_BACK) {
+                self.stirred = None;
+                return Ok(true);
+            }
             let Some(back) = back else {
                 self.unanswered.0 += names.len();
                 self.unanswered.1 = self.asker.unclear();
@@ -1217,6 +1239,9 @@ impl Run {
                 true => format!("{unclear} unclear: {first}"),
                 false => format!("{unclear} unclear"),
             });
+        }
+        if self.together {
+            says.push("Some names may change the answer only together".to_string());
         }
         if let (count @ 1.., why) = &self.unanswered {
             says.push(format!(

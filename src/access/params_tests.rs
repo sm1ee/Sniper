@@ -480,6 +480,50 @@ async fn a_value_in_a_field_is_told_in_a_page_that_repeats_its_address() {
     .await;
     let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
     assert_eq!(found, ["return_to comes back in the page"], "{told}");
+    // WordPress has the address in a field too, beside those that it was sent.
+    let app = serve(|it| {
+        let own = it.uri.to_string().replace('&', "&#038;");
+        let next = it
+            .has("return_to")
+            .map(|next| format!("<input type=\"hidden\" name=\"return_to\" value=\"{next}\" />"));
+        page(&format!(
+            "{SHOES}<input type=\"hidden\" name=\"_wp_http_referer\" value=\"{own}\" />{}",
+            next.unwrap_or_default()
+        ))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/contact/", json!({})).await;
+    assert_eq!(found, ["return_to comes back in the page"], "{told}");
+}
+
+// A page to sign in on hands on what it knows, and nothing else.
+#[tokio::test]
+async fn many_names_that_come_back_are_each_told() {
+    const PASSED_ON: [&str; 5] = ["client_id", "redirect_uri", "state", "lang", "email"];
+    let app = serve(|it| {
+        let sent = PASSED_ON
+            .iter()
+            .filter_map(|name| Some((*name, it.has(name)?)));
+        let is_fields = it.uri.path() == "/login";
+        let sent: String = sent
+            .map(|(name, value)| match is_fields {
+                true => format!("<input type=\"hidden\" name=\"{name}\" value=\"{value}\">"),
+                false => format!("&amp;{name}={value}"),
+            })
+            .collect();
+        page(&match is_fields {
+            true => format!("{SHOES}<form>{sent}</form>"),
+            false => format!("{SHOES}<a href=\"/join?a=1{sent}\">Join</a>"),
+        })
+    })
+    .await;
+    for path in ["/login", "/welcome"] {
+        let (told, mut found, _) = says(&app, path, json!({})).await;
+        let mut expected = PASSED_ON.map(|name| format!("{name} comes back in the page"));
+        (found.sort(), expected.sort());
+        assert_eq!(found, expected, "{told}");
+        assert_eq!(told, "5 names found.");
+    }
 }
 
 // Two that do something only together. The page was said to change by itself, and
@@ -498,7 +542,8 @@ async fn names_that_act_together_take_nothing_else_away() {
     .await;
     let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
     assert_eq!(found, ["include_deleted changes the answer"], "{told}");
-    let expected = "1 name found. 1 name unclear: its answers do not agree.";
+    // Which two is not known, so none is named.
+    let expected = "1 name found. Some names may change the answer only together.";
     assert_eq!(told, expected);
 }
 
