@@ -19,7 +19,7 @@ struct Shop {
     asked: usize,
     changed: HashMap<String, usize>,
     writes: Vec<(String, String)>,
-    /// `/orders/later` was looked at since it was written.
+    /// `/orders/later` or `/orders/queue` was looked at since it was written.
     is_seen: bool,
 }
 
@@ -36,13 +36,17 @@ async fn shop(
     let (path, at) = (uri.path().to_string(), shop.asked);
     let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
     let done = || Json(json!({ "ok": true })).into_response();
+    let queued = || (StatusCode::ACCEPTED, Json(json!({ "queued": true }))).into_response();
     if method != Method::GET {
         shop.writes.push((path.clone(), body));
+        shop.is_seen = false;
         let of = path.trim_end_matches("/cancel").to_string();
         let token = headers.get("x-csrf-token").and_then(|it| it.to_str().ok());
         let (does, answer) = match &*of {
             "/orders/asks" => (false, refused(StatusCode::FORBIDDEN)),
             "/orders/says" => (false, done()),
+            "/orders/queue" => (true, queued()),
+            "/orders/never" => (false, queued()),
             "/orders/lies" => (true, refused(StatusCode::NOT_FOUND)),
             "/orders/token" if token != Some(BOBS_TOKEN) => (false, refused(StatusCode::FORBIDDEN)),
             // Hyper closes the connection, and no answer comes.
@@ -53,7 +57,7 @@ async fn shop(
         return answer;
     }
     let mut is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
-    if is_changed && path == "/orders/later" {
+    if is_changed && matches!(&*path, "/orders/later" | "/orders/queue") {
         is_changed = std::mem::replace(&mut shop.is_seen, true);
     }
     let order = |status: &str| {
@@ -130,6 +134,7 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
     let ends = "The last look failed: the owner's GET answers 401";
     let ended = "Not sent: the owner's GET answers 401.";
     let stood = "Every value sent stood there before. Type another value.";
+    let accepted = "The write answers 202: the server may do it later";
     let cancels = status("\"open\"", "\"cancelled\"");
     for (method, name, value, verdict, why, changes) in [
         (
@@ -168,6 +173,22 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             None,
             cancels.clone(),
         ),
+        (
+            "PUT",
+            "queue",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
+        (
+            "PUT",
+            "never",
+            "cancelled",
+            "unclear",
+            Some(accepted),
+            json!([]),
+        ),
         ("PUT", "says", "open", "unclear", Some(stood), json!([])),
         ("PATCH", "asks", "open", "unclear", Some(stood), json!([])),
         (
@@ -204,7 +225,7 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
         let rows = app.sent().await;
         let all = match (verdict, name) {
             ("not_sent", _) => 1,
-            ("unchanged", _) | (_, "later") => 5,
+            ("unchanged", _) | (_, "later" | "queue" | "never") => 5,
             _ => 4,
         };
         assert_eq!(rows.len() - sent, all, "{path}: {answer}");

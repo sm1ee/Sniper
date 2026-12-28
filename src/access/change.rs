@@ -706,6 +706,7 @@ impl Run {
         let is_as_written = self.asked.account.is_none() && !self.asked.signed_out;
         let kept = answer.as_ref().is_none_or(|it| is_as(&write, it));
         let token = self.plan.has_others_token;
+        let is_accepted = answer.as_ref().is_some_and(|it| it.status == Some(202));
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
         let mut is_later = false;
         loop {
@@ -731,7 +732,12 @@ impl Run {
             // The write is out: its row must be said whatever happens here.
             let failed = |_| Judged::unclear("The answers could not be compared");
             let mut judged = judging.await.unwrap_or_else(failed);
-            if judged.verdict == Outcome::Unchanged && !is_later {
+            let may_come = match judged.verdict {
+                Outcome::Unchanged => true,
+                Outcome::Unclear => is_accepted,
+                _ => false,
+            };
+            if may_come && !is_later {
                 is_later = true;
                 tokio::time::sleep(LATER).await;
                 continue;
