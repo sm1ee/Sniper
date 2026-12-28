@@ -4914,8 +4914,30 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     for (idx, &(pattern, label, ref severity)) in ERROR_PATTERNS.iter().enumerate() {
         // From here on a pattern names no database, and says less than `shown`.
-        if pattern == "syntax error" && shown.is_some() {
-            break;
+        if pattern == "syntax error" {
+            if shown.is_some() {
+                break;
+            }
+            // It says more than the words around it, "Internal server error".
+            if let Some((label, m)) = stack_trace(body) {
+                let mut finding = make_finding(
+                    record,
+                    Severity::Medium,
+                    "error",
+                    format!("{label} in error response"),
+                    format!("HTTP {status} shows {label}."),
+                    truncate_evidence(evidence_window(body, m.start(), m.len(), 0, 0), 160),
+                );
+                let line = response.headers.len()
+                    + 3
+                    + body[..m.start()]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count();
+                finding.location = Some(location_for_line(record, "response", line));
+                findings.push(finding);
+                return;
+            }
         }
         let pos = first_pos[idx];
         if pos == usize::MAX {
@@ -4977,10 +4999,40 @@ static DOTNET_STACK_FRAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"Traceback \(most recent call last\):(?:\\n|\s)+File \\?"[^"\n]{1,300}\\?", line \d+"#,
+        r#"Traceback \(most recent call last\):(?:\\n|\s)+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
     )
     .unwrap()
 });
+
+/// The trace of an error page, and its first frame. Tomcat prints the frames
+/// of Java without the `at`.
+fn stack_trace(body: &str) -> Option<(&'static str, regex::Match<'_>)> {
+    static JAVA: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:[A-Za-z_$][\w$]*\.){2,}[\w$<>]+\([\w$]+\.(?:java|kt|scala|groovy):\d+\)")
+            .expect("valid frame")
+    });
+    if [".java:", ".kt:", ".scala:", ".groovy:"]
+        .iter()
+        .any(|kind| body.contains(kind))
+    {
+        let mut frames = JAVA.find_iter(body);
+        if let (Some(first), Some(_)) = (frames.next(), frames.next()) {
+            return Some(("Java stack trace", first));
+        }
+    }
+    let dotnet = body
+        .contains(":line ")
+        .then(|| DOTNET_STACK_FRAME.find(body))
+        .flatten();
+    let python = || {
+        body.contains("Traceback (most")
+            .then(|| PYTHON_TRACEBACK.find(body))
+            .flatten()
+    };
+    dotnet
+        .map(|first| (".NET stack trace", first))
+        .or_else(|| Some(("Python traceback", python()?)))
+}
 
 /// What an answer that succeeded still gives away. PHP prints its warnings
 /// into the page with the script's path, and an API can return a stack trace
@@ -5167,6 +5219,11 @@ fn error_pattern_is_too_generic(pattern: &str, body_lower: &str) -> bool {
         "unclosed quotation mark" | "unterminated string" => {
             !sql_error_indicator_has_database_context(body_lower)
         }
+        // An address that is not there, or a page with the details turned off.
+        "server error in '/' application" => {
+            body_lower.contains("the resource cannot be found.")
+                || aspnet_hides_the_error(body_lower)
+        }
         "stack trace" => stack_trace_pattern_is_suppressed(body_lower),
         "internal server error" => !internal_server_error_has_details(body_lower),
         "mysql"
@@ -5180,12 +5237,17 @@ fn error_pattern_is_too_generic(pattern: &str, body_lower: &str) -> bool {
             !error_pattern_has_token_boundary(pattern, body_lower)
                 || !database_error_pattern_has_context(pattern, body_lower)
         }
+        "runtime error" if aspnet_hides_the_error(body_lower) => true,
         "runtime error" | "fatal error" | "node_modules/" | "debug mode" | "django.core"
         | "laravel" | "spring boot" | "parse error:" => {
             !framework_error_pattern_has_context(pattern, body_lower)
         }
         _ => false,
     }
+}
+
+fn aspnet_hides_the_error(body_lower: &str) -> bool {
+    body_lower.contains("prevent the details of the application error from being viewed remotely")
 }
 
 fn error_pattern_has_token_boundary(pattern: &str, body_lower: &str) -> bool {

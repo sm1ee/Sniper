@@ -11,8 +11,8 @@ use regex::Regex;
 
 use super::{
     evidence_window, is_binary_body, is_html_page_response, javascript_or_css_response,
-    location_for_line, make_finding, response_mime_essence, returned_input::values,
-    truncate_evidence, ScannerFinding, Severity,
+    location_for_line, make_finding, next_char_boundary, previous_char_boundary,
+    response_mime_essence, returned_input::values, truncate_evidence, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -79,7 +79,7 @@ static DEBUG_PAGES: &[(&str, Severity, &[&str], &str)] = &[
 ];
 
 /// A frame of a stack trace. Two of them make one.
-static FRAMES: LazyLock<[(&str, &str, Regex); 5]> = LazyLock::new(|| {
+static FRAMES: LazyLock<[(&str, &str, Regex); 6]> = LazyLock::new(|| {
     [
         (
             "Node.js stack trace in response",
@@ -106,6 +106,11 @@ static FRAMES: LazyLock<[(&str, &str, Regex); 5]> = LazyLock::new(|| {
             "PHP stack trace in response",
             ".php(",
             r"#\d+ (?:/|[A-Za-z]:\\{1,2})[^\n(<]+\.php\(\d+\): ",
+        ),
+        (
+            "PHP stack trace in response",
+            ".php\",",
+            r#""file":\s*"[^"\n]+\.php",\s*"line":\s*\d+"#,
         ),
     ]
     .map(|(title, near, frame)| (title, near, Regex::new(frame).expect("valid frame")))
@@ -181,7 +186,9 @@ pub(super) fn finding(
     let status = record.status.unwrap_or(0);
     let (failed, page) = (status >= 400, is_html_page_response(response));
     let odd = odd_input(record);
-    if page && !failed && odd.is_none() {
+    let start = &body[..next_char_boundary(body, body.len().min(600))];
+    let feed = start.contains("<rss") || start.contains("<feed");
+    if (page || feed) && !failed && odd.is_none() {
         return None;
     }
     let shown = |severity: &Severity, title: &str, detail: String, at: usize, len: usize| {
@@ -222,7 +229,7 @@ pub(super) fn finding(
     });
     let errors = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
     let mut error: Option<aho_corasick::Match> = None;
-    let mut near = [false; 5];
+    let mut near = [false; 6];
     for m in TEXTS.find_iter(body) {
         match m.pattern().as_usize().checked_sub(errors) {
             Some(frame) => near[frame] = true,
@@ -231,7 +238,9 @@ pub(super) fn finding(
             None => {}
         }
     }
-    if let Some(m) = error {
+    // Nothing had failed, and nothing sent could have made it.
+    let quoted = !failed && odd.is_none() && error.is_some_and(|m| is_quoted(body, &m));
+    if let Some(m) = error.filter(|_| !quoted) {
         let sent = odd.map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
@@ -263,6 +272,27 @@ pub(super) fn finding(
         );
             shown(&Severity::Medium, title, detail, first.start(), first.len())
         })
+}
+
+/// Whether a text only quotes the error: in a string of JSON behind a new
+/// paragraph or in code, as in an answer of a forum or of an assistant, or a
+/// part of what MySQL says, which always names its manual.
+fn is_quoted(body: &str, error: &aho_corasick::Match) -> bool {
+    let (before, after) = (&body[..error.start()], &body[error.end()..]);
+    if body[error.range()] == *SQL_ERRORS[0] && !after.starts_with("; check the manual") {
+        return true;
+    }
+    if !before.trim_start().starts_with(['{', '[']) {
+        return false;
+    }
+    let from = previous_char_boundary(before, before.len().saturating_sub(2000));
+    let string = before[from..]
+        .rmatch_indices('"')
+        .find(|(at, _)| !before[from..from + at].ends_with('\\'))
+        .map_or(&before[from..], |(at, _)| &before[from + at..]);
+    ["`", "<pre", "<code", r"\u003cpre", r"\u003ccode", r"\n\n"]
+        .iter()
+        .any(|sign| string.contains(sign))
 }
 
 /// The name of the first value in the request that has a sign with which a
@@ -502,6 +532,133 @@ mod tests {
             let expected: Vec<_> = expected.map(str::to_string).into_iter().collect();
             assert_eq!(found, expected, "{status} {path} {body}");
         }
+    }
+
+    // A feed, an answer of an assistant and a question of a forum quote what
+    // a database says. Nothing had failed there.
+    #[test]
+    fn a_text_that_quotes_an_error_is_none() {
+        let mysql = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version";
+        let quoted = "syntax error at or near \"FROM\"";
+        let feed = format!("<rss><channel><title>{mysql}</title></channel></rss>");
+        for (kind, body, expected) in [
+            ("application/rss+xml", feed.clone(), false),
+            ("application/xml", feed, false),
+            (
+                JSON,
+                json!({ "answer": format!("Postgres says `{quoted}`, so check the comma.") })
+                    .to_string(),
+                false,
+            ),
+            (
+                JSON,
+                json!({ "answer": format!("Two things.\n\nFirst: {mysql}") }).to_string(),
+                false,
+            ),
+            (
+                JSON,
+                json!({ "body": format!("<p>I get this:</p><pre>{mysql}</pre>") }).to_string(),
+                false,
+            ),
+            (
+                JSON,
+                json!({ "title": "You have an error in your SQL syntax near ''" }).to_string(),
+                false,
+            ),
+            // The server's own words, whatever stands before them.
+            (
+                JSON,
+                json!({ "error": format!("ERROR: {quoted}\n  Position: 45") }).to_string(),
+                true,
+            ),
+            (
+                JSON,
+                json!({ "ok": false, "message": format!("1064: {mysql}") }).to_string(),
+                true,
+            ),
+            (
+                JSON,
+                json!({ "html": format!("<div class=error>{mysql}</div>") }).to_string(),
+                true,
+            ),
+            ("text/plain", format!("query failed: {mysql}"), true),
+            (
+                "application/xml",
+                format!("<fault><text>{mysql}</text></fault>"),
+                true,
+            ),
+        ] {
+            let found = listed(200, "/v1/items/3", kind, &body);
+            assert_eq!(!found.is_empty(), expected, "{kind} {body}: {found:?}");
+        }
+        // The same quote of a person, where a value could have broken a query.
+        let body = json!({ "title": "You have an error in your SQL syntax near ''" }).to_string();
+        assert_eq!(listed(200, "/v1/items?q=%27", JSON, &body).len(), 1);
+    }
+
+    // The words "Internal server error" or "stack trace" on such a page were
+    // the finding, at info.
+    #[test]
+    fn an_error_page_with_a_trace_is_told_by_the_trace() {
+        let java = "java.lang.NullPointerException: x\n\tat com.example.shop.Order.find(Order.java:21)\n\tat com.example.shop.Api.get(Api.java:9)\n";
+        let tomcat = java.replace("\tat ", "\t");
+        let python = "Traceback (most recent call last):\n  File \"/srv/app.py\", line 3, in show\nKeyError: 'id'\n";
+        let dotnet = "System.NullReferenceException: x\n   at Shop.Api.Get(Int32 id) in C:\\src\\Api.cs:line 12\n";
+        let page = |trace: &str| {
+            format!("<h1>Internal Server Error</h1><p>exception</p><pre>{trace}</pre>")
+        };
+        let laravel = r#"{"message":"Server Error","file":"/var/www/app/Order.php","line":3,"trace":[{"file":"/var/www/app/Order.php","line":7,"function":"find"},{"file":"/var/www/app/Api.php","line":9}]}"#;
+        for (kind, body, expected) in [
+            (HTML, page(java), "Java stack trace in error response"),
+            (HTML, page(&tomcat), "Java stack trace in error response"),
+            (
+                JSON,
+                json!({ "error": "Internal Server Error", "trace": java }).to_string(),
+                "Java stack trace in error response",
+            ),
+            (HTML, page(python), "Python traceback in error response"),
+            (HTML, page(dotnet), ".NET stack trace in error response"),
+            (JSON, laravel.to_string(), "PHP stack trace in response"),
+            (
+                JSON,
+                laravel.replace('/', "\\/"),
+                "PHP stack trace in response",
+            ),
+        ] {
+            assert_eq!(
+                listed(500, "/item/3", kind, &body),
+                [(expected.to_string(), Severity::Medium)],
+                "{body}"
+            );
+        }
+        for body in [
+            page("com.example.Order (Order.java:21)"),
+            page("See https://example.com/docs/Order.java"),
+            r#"{"file":"/var/www/app/Order.php","line":3}"#.to_string(),
+        ] {
+            let found = listed(500, "/item/3", HTML, &body);
+            assert!(
+                found.iter().all(|it| !it.0.contains("race")),
+                "{body}: {found:?}"
+            );
+        }
+    }
+
+    // Each address that is not there answers so, whether the details are on.
+    #[test]
+    fn the_words_of_aspnet_for_nothing_are_no_error() {
+        let page = |text: &str| {
+            format!("<title>x</title><H1>Server Error in '/' Application.<hr></H1><h2><i>{text}</i></h2>")
+        };
+        for text in [
+            "The resource cannot be found.</i></h2><b> Description: </b>HTTP 404. The resource you are looking for could have been removed",
+            "Runtime Error</i></h2> An application error occurred on the server. The current custom error settings for this application prevent the details of the application error from being viewed remotely (for security reasons).",
+        ] {
+            assert_eq!(listed(500, "/x.aspx", HTML, &page(text)), [], "{text}");
+        }
+        let shown = page("Object reference not set to an instance of an object.");
+        let found = listed(500, "/x.aspx", HTML, &shown);
+        assert_eq!(found[0].0, "ASP.NET application error in error response");
     }
 
     /// What each database says of a query with a loose quote, as the drivers
