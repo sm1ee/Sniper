@@ -18,6 +18,7 @@ use crate::model::{MessageRecord, TransactionRecord};
 
 pub(super) const DATABASE: &str = "SQL error message in response";
 const TEMPLATE: &str = "Template engine error in response";
+pub(super) const QUERY: &str = "Query error message in response";
 
 /// A debug page: its name, how much it gives away, the texts that only it has,
 /// and what it shows. The first is the evidence.
@@ -170,6 +171,36 @@ static TEMPLATE_ERRORS: &[(&str, &str)] = &[
     ("ognl.OgnlException", "OGNL"),
 ];
 
+/// What the reader of another language says of a query that it could not read.
+static QUERY_ERRORS: &[(&str, &str)] = &[
+    ("InvalidSearchFilterException", "an LDAP filter"),
+    ("Bad search filter", "an LDAP filter"),
+    ("ldap.FILTER_ERROR", "an LDAP filter"),
+    ("::xpath(): Invalid expression", "an XPath expression"),
+    (
+        "DOMXPath::query(): Invalid expression",
+        "an XPath expression",
+    ),
+    ("XPath.XPathException: ", "an XPath expression"),
+    ("XPathExpressionException: ", "an XPath expression"),
+    ("etree.XPathEvalError: ", "an XPath expression"),
+    ("CastError: Cast to ", "a query for MongoDB"),
+    ("Cast to ObjectId failed for value ", "a query for MongoDB"),
+    ("MongoServerError: ", "a query for MongoDB"),
+    ("MongoQueryException: ", "a query for MongoDB"),
+    ("pymongo.errors.OperationFailure: ", "a query for MongoDB"),
+    ("unknown top level operator: $", "a query for MongoDB"),
+    ("Failed to parse query [", "a query for Elasticsearch"),
+    ("ast.QuerySyntaxException: ", "a query of Hibernate"),
+    (
+        "org.hibernate.query.SyntaxException: ",
+        "a query of Hibernate",
+    ),
+    ("Neo.ClientError.Statement.SyntaxError", "a query in Cypher"),
+    ("PrismaClientValidationError", "a query of Prisma"),
+    ("Invalid `prisma.", "a query of Prisma"),
+];
+
 /// What the answer shows of a failure, the most telling first.
 pub(super) fn finding(
     record: &TransactionRecord,
@@ -221,13 +252,20 @@ pub(super) fn finding(
     // One pass for all of them, and the regexes only where a frame may be.
     static TEXTS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
+        let queries = QUERY_ERRORS.iter().map(|(text, _)| *text);
         let frames = FRAMES.iter().map(|(_, near, _)| *near);
         AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostFirst)
-            .build(engines.chain(SQL_ERRORS.iter().copied()).chain(frames))
+            .build(
+                engines
+                    .chain(SQL_ERRORS.iter().copied())
+                    .chain(queries)
+                    .chain(frames),
+            )
             .expect("valid error texts")
     });
-    let errors = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
+    let sql = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
+    let errors = sql + QUERY_ERRORS.len();
     let mut error: Option<aho_corasick::Match> = None;
     let mut near = [false; 6];
     for m in TEXTS.find_iter(body) {
@@ -244,7 +282,17 @@ pub(super) fn finding(
         let sent = odd.map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
-        let (title, detail) = match TEMPLATE_ERRORS.get(m.pattern().as_usize()) {
+        let which = m.pattern().as_usize();
+        let query = which.checked_sub(sql).map(|at| QUERY_ERRORS[at].1);
+        let (title, detail) = match TEMPLATE_ERRORS.get(which) {
+            None if query.is_some() => (
+                QUERY,
+                format!(
+                    "The server could not read {}, and the answer has its error. Input that \
+                     becomes a part of a query can change what it asks for.{sent}",
+                    query.unwrap_or_default()
+                ),
+            ),
             Some((_, engine)) => (
                 TEMPLATE,
                 format!(
@@ -641,6 +689,52 @@ mod tests {
                 found.iter().all(|it| !it.0.contains("race")),
                 "{body}: {found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn an_error_of_a_search_that_is_no_sql_is_told_by_its_language() {
+        for error in [
+            "javax.naming.directory.InvalidSearchFilterException: Unbalanced parenthesis; remaining name 'dc=x'",
+            "Warning: ldap_search(): Search: Bad search filter in /srv/a.php on line 3",
+            "ldap.FILTER_ERROR: {'desc': 'Bad search filter'}",
+            "Warning: SimpleXMLElement::xpath(): Invalid expression in /srv/a.php",
+            "Warning: DOMXPath::query(): Invalid expression in /srv/a.php",
+            "System.Xml.XPath.XPathException: 'a'' has an invalid token.",
+            "lxml.etree.XPathEvalError: Invalid predicate",
+            "CastError: Cast to ObjectId failed for value \"7'\" (type string) at path \"_id\"",
+            "MongoServerError: unknown operator: $foo",
+            "pymongo.errors.OperationFailure: unknown top level operator: $x",
+            "Failed to parse query [a']",
+            "org.hibernate.hql.internal.ast.QuerySyntaxException: unexpected token: '",
+            "org.hibernate.query.SyntaxException: At 1:23",
+            "Neo.ClientError.Statement.SyntaxError: Invalid input",
+            "PrismaClientValidationError: Argument `id` is missing.",
+            "Invalid `prisma.user.findMany()` invocation in /srv/a.ts:3",
+        ] {
+            let data = json!({ "error": error }).to_string();
+            let page = format!("<p>{error}</p>");
+            for (status, path, kind, body) in [
+                (500, "/find?q=a%27", JSON, data.as_str()),
+                (400, "/find?q=a", "text/plain", error),
+                (200, "/find?q=a", JSON, &data),
+                (200, "/find?q=a%27", HTML, &page),
+            ] {
+                let found = listed(status, path, kind, body);
+                assert_eq!(found, [(QUERY.to_string(), Severity::Medium)], "{status} {body}");
+            }
+            assert_eq!(listed(200, "/blog/ldap", HTML, &page), [], "{error}");
+            assert_eq!(listed(200, "/a.js?v=%27", "text/javascript", &data), [], "{error}");
+            let quoted = json!({ "answer": format!("It says `{error}`.") }).to_string();
+            assert_eq!(listed(200, "/v1/chat/3", JSON, &quoted), [], "{error}");
+        }
+        for body in [
+            r#"{"error":"We could not reach the LDAP server"}"#,
+            r#"{"error":"XPath is not supported"}"#,
+            r#"{"error":"Failed to parse query"}"#,
+            r#"{"error":"Your query is too long"}"#,
+        ] {
+            assert_eq!(listed(400, "/find?q=a%27", JSON, body), [], "{body}");
         }
     }
 

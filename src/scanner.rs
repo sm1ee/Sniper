@@ -4758,7 +4758,7 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     }
     // The errors below are of more databases, and say which.
     let shown = match shown {
-        Some(shown) if shown.title != failures::DATABASE => {
+        Some(shown) if !matches!(&*shown.title, failures::DATABASE | failures::QUERY) => {
             findings.push(shown);
             return;
         }
