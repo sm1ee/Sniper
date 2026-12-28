@@ -797,7 +797,8 @@ const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
 
 /// Whether the finding is about one thing that a site's hosts share: a token
 /// goes to each of them in a cookie, a script with a key in it is served by
-/// two, and an API is described by its test host as well.
+/// two, and an API is described by its test host as well. What a proxy or a
+/// framework adds to each answer, or leaves out, is one line of a configuration.
 fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
     finding.rule_id.is_empty()
         && match (finding.category.as_str(), finding.title.as_str()) {
@@ -805,7 +806,11 @@ fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
                 "disclosure",
                 INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
             ) => false,
-            ("disclosure" | "jwt", _) | ("info", API_DESCRIPTION) => true,
+            ("disclosure" | "jwt" | "header" | "cookie", _) | ("info", API_DESCRIPTION) => true,
+            ("server", title) => title.ends_with("version disclosure"),
+            ("misconfig", title) => {
+                title.starts_with("CSP allows ") || title.starts_with("Missing Cache-Control")
+            }
             _ => false,
         }
 }
@@ -883,7 +888,7 @@ fn listed_key<T>(seen: &HashMap<FindingDedupKey, T>, finding: &ScannerFinding) -
 }
 
 /// One finding per issue, not per request. A missing header or a cookie's
-/// flags belong to the host; an open redirect, an error page, an exposed
+/// flags belong to the site; an open redirect, an error page, an exposed
 /// document or endpoint, or a caching policy to one endpoint, with ID segments
 /// grouped as the map groups them; a secret, a token, an address, a version
 /// banner, a CORS policy or a comment to its own value. Each request used to
@@ -16347,6 +16352,54 @@ mod tests {
             assert_eq!(weak.len(), count, "{sent_for}: {weak:?}");
             assert!(weak.iter().all(|it| it.severity == Severity::Info));
         }
+    }
+
+    // Four headers on each of eight hosts were 32 findings for one line in the
+    // configuration of a proxy.
+    #[test]
+    fn what_each_host_of_a_site_leaves_out_is_one_finding_with_the_hosts() {
+        let headers = vec![
+            ("content-type", "text/html"),
+            ("server", "nginx/1.22.1"),
+            ("content-security-policy", "script-src 'unsafe-inline'"),
+            ("set-cookie", "sessionid=Zk3vQ9pLx7Rt2WmN8sYb; Path=/"),
+        ];
+        let page = |host: &str, headers: Vec<(&str, &str)>| {
+            let record = make_record(vec![], headers, "<html><body>hello</body></html>", 200);
+            at(host, "/", record)
+        };
+        let hosts = ["www.example.com", "m.example.com", "shop.example.com"];
+        let rows = hosts.map(|host| page(host, headers.clone()));
+        for title in [
+            "Missing Strict-Transport-Security",
+            "Missing X-Content-Type-Options",
+            "Missing X-Frame-Options",
+            "Server version disclosure",
+            "CSP allows unsafe-inline",
+            "Cookie 'sessionid' missing HttpOnly flag",
+            "Cookie 'sessionid' missing Secure flag",
+            "Cookie 'sessionid' missing SameSite attribute",
+        ] {
+            let listed = found(&rows, title);
+            assert_eq!(listed.len(), 1, "{title}");
+            assert_eq!(listed[0].host, "www.example.com", "{title}");
+            assert_eq!(
+                listed[0].also_at,
+                ["m.example.com", "shop.example.com"],
+                "{title}"
+            );
+        }
+        // Another site, another version, another cookie.
+        let title = "Missing X-Frame-Options";
+        let two = ["a.example.com", "a.example.org"].map(|host| page(host, vec![]));
+        assert_eq!(found(&two, title).len(), 2);
+        let two =
+            ["nginx/1.22.1", "nginx/1.18.0"].map(|it| page("example.com", vec![("server", it)]));
+        assert_eq!(found(&two, "Server version disclosure").len(), 2);
+        // What only one host sends stays with it.
+        let backend = ["a.example.com", "b.example.com"]
+            .map(|host| page(host, vec![("x-backend-server", "web-1")]));
+        assert_eq!(found(&backend, "X-Backend-Server header exposed").len(), 2);
     }
 
     // Without Cache-Control a cache keeps what tells it for how long.

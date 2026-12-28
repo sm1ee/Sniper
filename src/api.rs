@@ -28431,20 +28431,20 @@ mod tests {
                 .map(|finding| (finding.host, finding.record_id))
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
-        let (gone, again) = (page("gone.example.com"), page("again.example.com"));
+        let (gone, again) = (page("gone.example.com"), page("again.example.org"));
         let expected = gone.id;
         session.store.insert(gone).await;
         session.store.insert(again).await;
         assert_eq!(rescan().await.len(), 2);
 
         session.store.delete_all().await.unwrap();
-        let newer = page("again.example.com");
+        let newer = page("again.example.org");
         let there = newer.id;
         session.store.insert(newer).await;
         let hosts = rescan().await;
         assert_eq!(hosts["gone.example.com"], expected);
         // Found again, it points at the request that can be opened.
-        assert_eq!(hosts["again.example.com"], there);
+        assert_eq!(hosts["again.example.org"], there);
         assert_eq!(hosts.len(), 2);
 
         let _ = std::fs::remove_dir_all(path);

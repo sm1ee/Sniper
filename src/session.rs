@@ -12955,10 +12955,10 @@ mod tests {
         let all: Vec<_> = findings.iter().map(|finding| finding.id).collect();
         assert_eq!(recover(all.len()), all);
 
-        // Issues of another host come first, and the cap takes from the end what
+        // Issues of another site come first, and the cap takes from the end what
         // the scanner can find again.
         let mut pages = pages;
-        pages.push(html_page("api.example.com"));
+        pages.push(html_page("example.org"));
         let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
         let cut = super::recover_missing_scanner_findings(
             findings.clone(),
@@ -12971,7 +12971,7 @@ mod tests {
         assert_eq!(cut.len(), issues.len() + 2);
         assert!(cut[..issues.len()]
             .iter()
-            .all(|finding| finding.host == "api.example.com"));
+            .all(|finding| finding.host == "example.org"));
         assert_eq!(
             [cut[issues.len()].id, cut[issues.len() + 1].id],
             [agent.id, active.id]
