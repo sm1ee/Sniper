@@ -940,7 +940,7 @@ async fn newest_with(
             && !record.is_sent_by_sniper()
             && !looks_signed_out(record)
             && place_of(record).is_ok_and(|it| it == place)
-            && state.sign_ins.carried(headers, place).as_deref() == Some(name)
+            && state.sign_ins.owner(headers, place).as_deref() == Some(name)
     };
     let mut newest = session.store.newest(is_its_own).await;
     let home = state.sign_ins.session_of(name).ok()?;
@@ -955,6 +955,8 @@ async fn newest_with(
     }
     let sent = &by_client(newest.as_ref()?).headers;
     let mut own = of(sent);
+    // It can be from before the token was renewed.
+    renew(&mut own, sign_in);
     let named = |it: &&HeaderRecord| {
         let mut tokens = tokens.iter();
         tokens.any(|token| it.name.trim().eq_ignore_ascii_case(token))

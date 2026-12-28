@@ -1877,6 +1877,65 @@ async fn a_header_brings_nobody_else(admin: &str) {
     assert_eq!((request.headers, left), (headers(&own), Ok(false)));
 }
 
+// The app renews its token every few minutes, and a write is long ago by then.
+#[tokio::test]
+async fn an_account_keeps_its_header_against_forgery_when_its_token_is_renewed() {
+    let app = App::new();
+    let here = app.session("here").await;
+    let place = "https://shop.example.com";
+    let shop = "https://shop.example.com/api/me";
+    let of = |sub: &str, at: u32| {
+        let claims = json!({ "sub": sub, "iat": at, "exp": at + 900 });
+        format!("Bearer {}", token(claims))
+    };
+    // The one that wrote was not the newest when it was saved, nor later.
+    let (first, wrote, newest) = (
+        of("18", 1_760_000_000),
+        of("18", 1_760_000_900),
+        of("18", 1_760_001_800),
+    );
+    let sent = [("authorization", &*first), ("cookie", B)];
+    app.save(&here, "user B", row(shop, &sent, 200, &[]))
+        .await
+        .unwrap();
+    let mut later = Utc::now();
+    let mut add = |lines: &[(&str, &str)]| {
+        later += chrono::Duration::seconds(1);
+        let mut record = row(shop, lines, 200, &[]);
+        record.started_at = later;
+        here.store.insert(record)
+    };
+    let writes = [
+        ("authorization", &*wrote),
+        ("cookie", B),
+        ("x-csrf-token", "9c8b7a6d-of-b"),
+    ];
+    add(&writes).await;
+    // An admin's cookie beside a token of the account is not the account.
+    let as_b = [
+        ("authorization", &*newest),
+        ("cookie", A),
+        ("x-csrf-token", "of-somebody-else"),
+    ];
+    add(&as_b).await;
+    add(&[("authorization", &*newest), ("cookie", B)]).await;
+
+    let asked = [
+        ("authorization", &*of("17", 1_760_000_000)),
+        ("cookie", A),
+        ("x-csrf-token", "3f9a8b7c-of-a"),
+    ];
+    let mut request = draft("https", "shop.example.com", &asked);
+    request.method = "PATCH".to_string();
+    let left = put_as(&app.state, &here, &mut request, Some("user B"), place).await;
+    let own = [
+        ("authorization", &*newest),
+        ("cookie", B),
+        ("x-csrf-token", "9c8b7a6d-of-b"),
+    ];
+    assert_eq!((request.headers, left), (headers(&own), Ok(false)));
+}
+
 #[tokio::test]
 async fn an_account_gets_its_own_header_against_forgery() {
     let app = App::new();
