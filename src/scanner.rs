@@ -3936,6 +3936,7 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
         || value.contains("://")
         || lower.contains("password")
         || lower.contains("passwd")
+        || is_a_word_for_a_password(&lower)
     {
         return false;
     }
@@ -4013,6 +4014,50 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     )
 }
 
+/// Whether a value, in lowercase, is the name of the field in another language,
+/// as a language file has it, or what a form says of the field. With a digit it
+/// can be a person's choice: `Passwort123`.
+fn is_a_word_for_a_password(lower: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "passwort",
+        "kennwort",
+        "motdepasse",
+        "contrase",
+        "wachtwoord",
+        "adgangskode",
+        "salasana",
+        "losenord",
+        "katasandi",
+    ];
+    const SAID_OF_IT: &[&str] = &[
+        "required",
+        "optional",
+        "disabled",
+        "enabled",
+        "encrypted",
+        "protected",
+        "unchanged",
+    ];
+    let word: String = lower.split(['-', '_']).collect();
+    word.bytes().all(|letter| letter.is_ascii_alphabetic())
+        && (NAMES.iter().any(|name| word.contains(name)) || SAID_OF_IT.contains(&word.as_str()))
+}
+
+/// Whether a value is words, as a label or a name is: three or more of letters
+/// alone, each in one case but for its first. A key has digits, or its cases
+/// mixed.
+fn reads_as_words(value: &str) -> bool {
+    let words: Vec<_> = value.split(['-', '_']).collect();
+    let is_word = |word: &&str| {
+        let bytes = word.as_bytes();
+        let is_of = |case: fn(&u8) -> bool, bytes: &[u8]| bytes.iter().all(case);
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphabetic()
+            && (is_of(u8::is_ascii_lowercase, &bytes[1..]) || is_of(u8::is_ascii_uppercase, bytes))
+    };
+    words.len() >= 3 && words.iter().all(is_word)
+}
+
 /// Whether a value spells letters of another script as JSON does: a backslash,
 /// `u` and four hex digits. A translation file names its fields, and the word
 /// for a password written in escapes is ASCII, as a password is.
@@ -4087,7 +4132,7 @@ fn generic_secret_candidate_looks_like_secret(captures: &regex::Captures<'_>) ->
     if secret_candidate_is_masked(&normalized) || secret_candidate_is_placeholder(&normalized) {
         return false;
     }
-    if secret_candidate_is_public_identifier(value) {
+    if secret_candidate_is_public_identifier(value) || reads_as_words(value) {
         return false;
     }
     if generic_secret_candidate_is_header_value_copy(&normalized) {
@@ -13152,7 +13197,7 @@ mod tests {
                 ),
                 r#"password":"Tr0ub4dor9Horse""#,
             ),
-            (r#"{"password":"Passwort"}"#, r#"password":"Passwort""#),
+            (r#"{"password":"Sunshine"}"#, r#"password":"Sunshine""#),
             (
                 r#"{"id":7,"name":"Alice","city":"Berlin","country":"Germany","password":"Sunshine"}"#,
                 r#"password":"Sunshine""#,
@@ -16087,6 +16132,71 @@ mod tests {
         ] {
             let body = format!(r#"{{"password":"{value}"}}"#);
             assert_eq!(found(&[json_answer(&body)], title).len(), 1, "{body}");
+        }
+    }
+
+    // The words of a language file under `password`, `apiKey` and `accessToken`
+    // were high and medium findings, one for each format and language.
+    #[test]
+    fn the_words_of_a_language_file_are_no_secrets() {
+        let answer =
+            |kind: &str, body: &str| make_record(vec![], vec![("content-type", kind)], body, 200);
+        let listed = |kind: &str, body: &str| findings_for_rule(&answer(kind, body), "disclosure");
+        for word in [
+            "Passwort",
+            "Kennwort",
+            "NeuesPasswort",
+            "Motdepasse",
+            "Mot-de-passe",
+            "Contrasena",
+            "Wachtwoord",
+            "Adgangskode",
+            "required",
+        ] {
+            for (kind, body) in [
+                (
+                    "application/json",
+                    format!(r#"{{"password":"{word}","email":"E-mail"}}"#),
+                ),
+                (
+                    "text/plain",
+                    format!("auth.password={word}\nauth.email=E-mail\n"),
+                ),
+                ("text/yaml", format!("auth:\n  password: \"{word}\"\n")),
+            ] {
+                assert!(listed(kind, &body).is_empty(), "{body}");
+            }
+        }
+        for label in [
+            "Clave-de-API-privada",
+            "API-sleutel-van-de-organisatie",
+            "Geheime-sleutel-invoeren",
+            "enter_the_key_of_the_shop",
+        ] {
+            for name in ["apiKey", "clientSecret", "accessToken"] {
+                for (kind, body) in [
+                    (
+                        "application/json",
+                        format!(r#"{{"config":{{"{name}":"{label}"}}}}"#),
+                    ),
+                    (
+                        "application/javascript",
+                        format!(r#"const e={{{name}:"{label}"}};"#),
+                    ),
+                ] {
+                    assert!(listed(kind, &body).is_empty(), "{body}");
+                }
+            }
+        }
+        for (name, value) in [
+            ("password", "Passwort123"),
+            ("password", "correcthorse"),
+            ("password", "required4Life"),
+            ("clientSecret", "Zk3vQ-pLx7Rt-WmN8sYb"),
+            ("clientSecret", "ZkQvp-LxRtWm-NsYbTe"),
+        ] {
+            let body = format!(r#"{{"{name}":"{value}"}}"#);
+            assert_eq!(listed("application/json", &body).len(), 1, "{body}");
         }
     }
 
