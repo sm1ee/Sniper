@@ -2467,7 +2467,12 @@ fn cookie_requires_security_flags(name: &str, value: &str) -> bool {
 
 fn cookie_looks_auth_sensitive(name: &str, value: &str) -> bool {
     let value = value.trim().trim_matches('"');
-    if value.is_empty() || value.eq_ignore_ascii_case("null") {
+    // A flag or a time says of a session that there is one: `session_viewed=1`.
+    let is_a_flag = ["null", "none", "true", "false", "yes", "no", "on", "off"]
+        .iter()
+        .any(|flag| value.eq_ignore_ascii_case(flag));
+    let is_a_time = value.len() <= 13 && value.bytes().all(|digit| digit.is_ascii_digit());
+    if is_a_flag || is_a_time {
         return false;
     }
     if !is_auth_cookie_name(name) && !looks_like_jwt(&normalize_jwt_token_candidate(value)) {
@@ -5871,7 +5876,22 @@ fn is_auth_cookie_name(name: &str) -> bool {
             | "rememberme"
             | "remembertoken"
             | "logintoken"
+            | "aspxauth"
     ) {
+        return true;
+    }
+    // Frameworks whose cookies have more behind the name, or before it.
+    if [
+        "aspnetsessionid",
+        "aspsessionid",
+        "aspnetcorecookies",
+        "aspnetcoreidentity",
+        "wordpressloggedin",
+        "rememberweb",
+    ]
+    .iter()
+    .any(|name| compact.starts_with(name))
+    {
         return true;
     }
 
@@ -16419,6 +16439,40 @@ mod tests {
             let found = listed(kind, body);
             assert_eq!(found.len(), 1, "{body}: {found:?}");
             assert_eq!(found[0].1, severity, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_is_a_session_by_its_name_and_a_value_that_can_be_one() {
+        let has_findings = |cookie: &str| {
+            let headers = vec![("set-cookie", cookie)];
+            let record = make_record(vec![], headers, "", 200);
+            !findings_for_rule(&record, "cookie").is_empty()
+        };
+        for cookie in [
+            "sessionid=Zk3vQ9pLx7Rt2WmN8sYb",
+            "ASP.NET_SessionId=ta1xnnqkzbd4w3qhvs2m5f0r",
+            "ASPSESSIONIDQABBCDRT=KDJFHGOPLKMNBVCXZASDFGHJ",
+            ".ASPXAUTH=9F2D41C7B8E05A63F1D4",
+            ".AspNetCore.Cookies=CfDJ8Nq72kLm0xZ",
+            ".AspNetCore.Identity.Application=CfDJ8Nq72kLm0xZ",
+            "wordpress_logged_in_5f1a=kim%7C1734680000%7CNq72kLm0xZ",
+            "remember_web_59ba36=eyJpdiI6Ik5xNzJrTG0weFoifQ",
+        ] {
+            assert!(has_findings(cookie), "{cookie}");
+        }
+        // It says whether there is one, or when.
+        for cookie in [
+            "session_viewed=1",
+            "auth_hint=0",
+            "auth-checked=true",
+            "has_session=false",
+            "visitor_session=1734680000",
+            "session_started=1734680000123",
+            "auth=none",
+            "aspnet_theme=dark-blue-7f3a",
+        ] {
+            assert!(!has_findings(cookie), "{cookie}");
         }
     }
 
