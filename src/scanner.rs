@@ -1406,6 +1406,10 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_auth_issues(record, &mut findings);
         served::check_who_gets_it(record, &json, &mut findings);
         findings.extend(sign_in_flow::finding(record));
+        // It came out of a cache: that one may keep it says less.
+        if findings.iter().any(|it| it.title == served::SHARED_CACHE) {
+            findings.retain(|it| !it.title.starts_with("Cache-Control: public"));
+        }
     }
 
     // Run enabled custom rules
@@ -4108,7 +4112,7 @@ fn is_a_word_for_a_password(lower: &str) -> bool {
         && (NAMES.iter().any(|name| word.contains(name)) || SAID_OF_IT.contains(&word.as_str()))
 }
 
-/// Whether a value is words, as a label or a name is: three or more of letters
+/// Whether a value is words, as a label or a name is: two or more of letters
 /// alone, each in one case but for its first. A key has digits, or its cases
 /// mixed.
 fn reads_as_words(value: &str) -> bool {
@@ -4120,7 +4124,7 @@ fn reads_as_words(value: &str) -> bool {
             && bytes[0].is_ascii_alphabetic()
             && (is_of(u8::is_ascii_lowercase, &bytes[1..]) || is_of(u8::is_ascii_uppercase, bytes))
     };
-    words.len() >= 3 && words.iter().all(is_word)
+    words.len() >= 2 && words.iter().all(is_word)
 }
 
 /// Whether a value spells letters of another script as JSON does: a backslash,
@@ -6088,7 +6092,11 @@ fn check_info_disclosure(
     }
 
     // Version control metadata exposure
-    if maybe_git && parsed_json.is_some_and(git_commit_metadata_value_detected) {
+    if maybe_git
+        // The API of a host for code gives them to whoever may read the code.
+        && !record.path.contains("/repos/")
+        && parsed_json.is_some_and(git_commit_metadata_value_detected)
+    {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -6393,6 +6401,20 @@ fn response_can_contain_html_comments(
 }
 
 fn sensitive_html_comment_keyword(comment_lower: &str) -> Option<&'static str> {
+    // The name of a part of the page, as `admin menu` or the class that ends
+    // there, and the blocks of WordPress.
+    let text = comment_lower
+        .trim_start_matches("<!--")
+        .trim_end_matches("-->")
+        .trim();
+    let says_more = text.contains([':', '=', '@'])
+        || text.bytes().any(|byte| byte.is_ascii_digit())
+        || text.matches('/').count() > 1;
+    if (text.split_whitespace().count() <= 2 && !says_more)
+        || text.trim_start_matches('/').starts_with("wp:")
+    {
+        return None;
+    }
     const SENSITIVE_KEYWORDS: &[&str] = &[
         "password",
         "secret",
@@ -16314,6 +16336,7 @@ mod tests {
         }
         for label in [
             "Clave-de-API-privada",
+            "Toegangstoken-vernieuwen",
             "API-sleutel-van-de-organisatie",
             "Geheime-sleutel-invoeren",
             "enter_the_key_of_the_shop",
@@ -16474,6 +16497,92 @@ mod tests {
         ] {
             assert!(!has_findings(cookie), "{cookie}");
         }
+    }
+
+    // `<!-- admin menu -->` and the blocks of WordPress say nothing of the site.
+    #[test]
+    fn a_comment_that_only_names_a_part_of_the_page_is_none() {
+        let listed = |comment: &str| {
+            let body = format!("<html><!-- {comment} --><p>Hello</p></html>");
+            let record = make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+            !findings_for_rule(&record, "info").is_empty()
+        };
+        for comment in [
+            "admin menu",
+            "/.token",
+            "#admin-wrapper",
+            "debug",
+            "End Token",
+            "hide-admin-bar-based-on-user-roles",
+            r#"wp:group {"className":"admin-notice internal"}"#,
+            "/wp:group internal",
+        ] {
+            assert!(!listed(comment), "{comment}");
+        }
+        for comment in [
+            "admin: kim",
+            "password hunter2",
+            "internal route /admin",
+            "/internal/debug.php",
+            "token=abc",
+            "debug@example.com",
+            "TODO: admin",
+        ] {
+            assert!(listed(comment), "{comment}");
+        }
+    }
+
+    // The same header was behind both, on each address of the API.
+    #[test]
+    fn an_answer_out_of_a_cache_is_one_finding() {
+        let listed = |cache: &str, rule_off: &str| -> Vec<String> {
+            let headers = vec![
+                ("content-type", "application/json"),
+                ("cache-control", "public, max-age=600"),
+                ("x-cache", cache),
+            ];
+            let sent = vec![("cookie", "sessionid=Zk3vQ9pLx7Rt2WmN8sYb")];
+            let body = r#"{"email":"alice@corp.test","phone":"010-0000-0000"}"#;
+            let record = at(
+                "example.com",
+                "/api/me",
+                make_record(sent, headers, body, 200),
+            );
+            let mut config = ScannerConfig::default();
+            config.rules.insert(rule_off.to_string(), false);
+            let found = scan_transaction(&record, &config).into_iter();
+            found
+                .map(|finding| finding.title)
+                .filter(|title| title.contains("ache"))
+                .collect()
+        };
+        let public = "Cache-Control: public with session or authorization indicators";
+        assert_eq!(listed("HIT", "jwt"), [served::SHARED_CACHE]);
+        assert_eq!(listed("HIT", "auth"), [public]);
+        assert_eq!(listed("MISS", "jwt"), [public]);
+    }
+
+    // The API of a host for code answers with commits, as it should.
+    #[test]
+    fn the_commits_of_a_repository_that_an_api_serves_are_none() {
+        let commit = r#"[{"sha":"9f86d081884c7d659a2f","commit":{"author":{"name":"kim"},"message":"x"},"author":{}}]"#;
+        let listed = |path: &str| {
+            let record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                commit,
+                200,
+            );
+            let record = at("example.com", path, record);
+            findings_for_rule(&record, "info")
+                .iter()
+                .any(|it| it.title.starts_with("Git commit"))
+        };
+        assert!(!listed("/repos/a/b/commits?per_page=30"));
+        assert!(!listed("/api/v3/repos/a/b/commits/main"));
+        assert!(!listed("/api/v1/repos/a/b/git/commits"));
+        assert!(listed("/version.json"));
+        assert!(listed("/api/build"));
     }
 
     // One endpoint asked for in five spellings was five findings.
