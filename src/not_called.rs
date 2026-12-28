@@ -516,6 +516,7 @@ struct Row {
     path: String,
     /// What of the query belongs to the address, where it is GraphQL.
     query: String,
+    is_by_sniper: bool,
     graphql: Option<graphql::Operations>,
     /// It has a body in JSON, and an older version did not say of what kind.
     is_untold: bool,
@@ -576,6 +577,7 @@ impl Row {
                 || matches!(request_kind(record), "script" | "static"),
             path: path.to_string(),
             query: query_of_graphql(query),
+            is_by_sniper: record.is_sent_by_sniper(),
             is_unfilled: has_unfilled_name(path),
             graphql: record.graphql.clone(),
             is_untold: record.graphql.is_none()
@@ -779,7 +781,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // The path that GraphQL last went to at each origin in Scope, and the
     // operations of each origin.
     let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
-    let mut queries: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    let mut queries: HashMap<(String, String), BTreeSet<(bool, String)>> = HashMap::new();
     let (mut asked, mut untold) = (Asked::default(), Vec::new());
     // The newest request to each GraphQL.
     let mut graphql_at = HashMap::new();
@@ -815,7 +817,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             }
             asked.add(&row.origin, &row.path, graphql);
             let at = (row.origin.clone(), row.path.clone());
-            queries.entry(at.clone()).or_default().insert(row.query);
+            let query = (row.is_by_sniper, row.query);
+            queries.entry(at.clone()).or_default().insert(query);
             graphql_at.insert(at, id);
             if row.in_scope {
                 asked_at.insert(row.origin.clone(), (row.path, id));
@@ -829,11 +832,9 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         }
     }
 
-    // `/index.php?graphql` is an address, and `/graphql?op=Me` one of its requests.
     let with_query = |origin: &str, path: &str| {
         let queries = queries.get(&(origin.to_string(), path.to_string()));
-        let one = queries.filter(|it| it.len() == 1).and_then(|it| it.first());
-        match one.filter(|it| !it.is_empty()) {
+        match queries.and_then(only_query) {
             Some(query) => format!("{path}?{query}"),
             None => path.to_string(),
         }
@@ -1113,6 +1114,15 @@ pub(crate) fn query_of_graphql(query: &str) -> String {
         .join("&")
 }
 
+/// What of the query belongs to the address, by what went there: `/index.php?graphql`
+/// is an address, and `/graphql?op=Me` one of its requests. Those that Sniper sent
+/// count where there are no others: they can leave out a key to see what happens.
+fn only_query(sent: &BTreeSet<(bool, String)>) -> Option<&str> {
+    let (is_by_sniper, query) = sent.first()?;
+    let is_only = sent.iter().filter(|it| it.0 == *is_by_sniper).count() == 1;
+    (is_only && !query.is_empty()).then_some(query)
+}
+
 /// Where the GraphQL of a session is, if all of it in Scope went to one address.
 pub(crate) async fn graphql_address(session: &SessionContext) -> Option<String> {
     let (include, exclude) = session.runtime.scope_lists().await;
@@ -1123,20 +1133,18 @@ pub(crate) async fn graphql_address(session: &SessionContext) -> Option<String> 
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let origin = origin_of(record).filter(|_| !record.is_a_guess())?;
         let is_in_scope = is_host_in_scope(&record.host, &include, &exclude);
-        is_in_scope.then(|| (origin + path, query_of_graphql(query)))
+        let query = (record.is_sent_by_sniper(), query_of_graphql(query));
+        is_in_scope.then(|| (origin + path, query))
     };
     let rows = session.store.read_without_bodies(&ids, address).await;
-    let all: BTreeSet<_> = rows.into_iter().flatten().collect();
-    let (at, query) = all.first()?;
-    // An app can also name each operation there, as `?op=Orders`.
-    let has_query = all.len() == 1 && !query.is_empty();
-    let is_one = all.iter().all(|it| it.0 == *at);
-    is_one.then(|| {
-        if has_query {
-            format!("{at}?{query}")
-        } else {
-            at.clone()
-        }
+    let mut all: BTreeMap<String, BTreeSet<_>> = BTreeMap::new();
+    for (at, query) in rows.into_iter().flatten() {
+        all.entry(at).or_default().insert(query);
+    }
+    let (at, sent) = all.pop_first().filter(|_| all.is_empty())?;
+    Some(match only_query(&sent) {
+        Some(query) => format!("{at}?{query}"),
+        None => at,
     })
 }
 
@@ -1789,9 +1797,17 @@ mod tests {
             .map(|it| (&*it.path, &*it.request.as_ref().unwrap().path))
             .collect();
         assert_eq!(paths, [(at, at); 2]);
-        // Import suggests it, and the path alone where each request has its own.
+        // Import suggests it. A request that somebody sent to see what the server
+        // does without the key says nothing of where the app sends its own.
+        let mut tried = crate::store::tests::graphql_request("{ me }");
+        tried.path = "/index.php?graphql".into();
+        tried.notes = vec![crate::model::REPLAY_NOTE.into()];
+        session.store.insert(tried).await;
+        let list = read(&session).await.endpoints;
+        assert!(!list.is_empty() && list.iter().all(|it| it.path == at));
         let suggested = graphql_address(&session).await.unwrap();
         assert_eq!(suggested, format!("{}{at}", list[0].origin));
+        // The path alone where each request of the app has its own.
         let mut other = crate::store::tests::graphql_request("{ me }");
         other.path = "/index.php?op=Me".into();
         session.store.insert(other).await;
