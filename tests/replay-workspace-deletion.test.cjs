@@ -137,6 +137,25 @@ for (const [name, mutate] of Object.entries(conflicts)) {
   });
 }
 
+// Opening a session blanks the fields of Replay, and nothing is drawn there until
+// somebody goes to it. What another client does meanwhile is not held off.
+for (const view of ["pretty", "hex"]) test(`a tab that was not drawn yet takes what another client changed, in the ${view} view`, async () => {
+  const blank = () => {
+    const f = selectedFixture();
+    f.setEditor(""); f.els.replayHostInput.value = ""; f.els.replayPortInput.value = "";
+    f.state.replayMessageViews.request = view;
+    f.context.renderedHttpReplayDraftOwner = null;
+    return f;
+  };
+  const changed = blank();
+  await changed.adopt(changed.remote([{ ...plain(changed.a), requestText: "GET /changed HTTP/1.1" }, changed.b]));
+  assert.equal(changed.a.requestText, "GET /changed HTTP/1.1");
+  const closed = blank();
+  await closed.adopt(closed.remote([closed.b]));
+  assert.deepEqual(plain(closed.state.replayTabs.map((tab) => tab.id)), [closed.b.id]);
+  assert.equal(closed.context.workspaceSaveConflictPending, false);
+});
+
 test("CRLF normalization alone is not a local edit", async () => {
   const f = selectedFixture(); f.setEditor(f.a.requestText.replace(/\r\n/g, "\n"));
   await f.adopt(f.remote([f.b]));

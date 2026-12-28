@@ -4542,7 +4542,8 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
 function replayTabHasUncommittedEditorState(tab) {
   if (tab.type === "websocket") return false;
   if (tab.requestBytes || state.replayRenamingTabId === tab.id || isReplayTabSending(tab.id)) return true;
-  if (tab.id !== state.activeReplayTabId) return false;
+  // Blank since the session was opened, until Replay is drawn: that is no edit.
+  if (tab.id !== state.activeReplayTabId || !renderedHttpReplayDraftOwner) return false;
   if (state.replayMessageViews.request === "hex") return true;
   const editor = getCMView("replayReq");
   const text = editor ? editor.getText()
