@@ -1171,6 +1171,38 @@ async fn a_name_that_went_to_another_account_is_not_taken() {
     assert!(fixture.seen().iter().all(|(.., cookie)| cookie == ALICE));
 }
 
+// A key that every client sends says nothing of who it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_went_to_another_account_is_not_taken_for_a_shared_cookie() {
+    let shared = |who: &str| format!("{who}; device_id=3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let (alice, newer, bob) = (shared(ALICE), shared("session=alice-2"), shared(BOB));
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    *fixture.toy.alice.lock().unwrap() = "session=";
+    let attack = fixture.capture("GET", 1002, &alice).await;
+    let control = fixture.capture("GET", 1001, &alice).await;
+    fixture.save_sign_in(control, "alice").await;
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let id = fixture
+        .add(&token, fixture.finding(attack, control, shows))
+        .await
+        .unwrap();
+    let rename = json!({ "from": "alice", "to": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/rename", rename).await;
+    assert_eq!(status, 200, "{text}");
+    let newer = fixture.capture("GET", 1001, &newer).await;
+    fixture.save_sign_in(newer, "alice2").await;
+    let bobs = fixture.capture("GET", 1002, &bob).await;
+    fixture.save_sign_in(bobs, "alice").await;
+    fixture.shop_is(Shop::Open);
+    fixture.retest(None, id, "").await.unwrap();
+    let sent = fixture.seen();
+    assert!(
+        sent.iter().all(|(.., cookie)| *cookie == alice),
+        "it went out as bob"
+    );
+}
+
 // The same once the account has newer values, which its browser gets by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_that_went_to_another_account_is_not_taken_for_an_older_token() {

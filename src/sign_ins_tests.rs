@@ -1213,6 +1213,10 @@ async fn a_token_that_somebody_changed_is_no_newer_one() {
     assert!(!taken(signed(&later, ""), 200).await);
     assert!(!taken(signed(&later, "b3RoZXI"), 403).await);
     assert!(taken(signed(&later, "b3RoZXI"), 200).await);
+    // A server of a developer can sign none of its tokens.
+    let (first, next) = (signed(&good, ""), signed(&bearer(1_760_001_200), ""));
+    let (saved, later) = ([("Authorization", &*first)], [("Authorization", &*next)]);
+    assert!(followed(&saved, &later, 200).await);
 }
 
 #[tokio::test]
@@ -1266,41 +1270,49 @@ async fn a_run_follows_its_sign_in_under_another_name() {
     let mut later = row(shop, &[("Authorization", &new)], 200, &[]);
     later.started_at = saved.started_at + chrono::Duration::seconds(1);
     app.save(&home, "user A", saved).await.unwrap();
+    let who = app.state.sign_ins.id("user A");
     app.state.sign_ins.rename("user A", "user C").await.unwrap();
     home.store.insert(later).await;
-    let name = "user A".to_string();
     let request = draft("https", "shop.example.com", &[("Authorization", &old)]);
-    let sent = renewed(&app.state, Some(&name), Utc::now(), place, &request).await;
+    let sent = renewed(&app.state, who, place, &request).await;
     assert_eq!(sent.headers, headers(&[("Authorization", &new)]));
 }
 
 // The browser of a session cookie is not followed, as nothing tells whose a new
-// one is. The person says so with Update, and a run goes on with that.
+// one is. The person says so with Update, and a run goes on with that. A key that
+// every client of an app sends tells nobody from another either.
 #[tokio::test]
-async fn a_run_gets_what_the_person_updated() {
+async fn a_run_keeps_to_its_sign_in_and_not_to_the_name() {
     let app = App::new();
     let home = app.session("home").await;
     let (shop, place) = (
         "https://shop.example.com/api/me",
         "https://shop.example.com",
     );
-    let sent = |cookie: &str| row(shop, &[("Cookie", cookie)], 200, &[]);
-    app.save(&home, "user A", sent(A)).await.unwrap();
-    app.save(&home, "user B", sent(B)).await.unwrap();
-    let (name, began) = ("user A".to_string(), Utc::now());
-    let request = draft("https", "shop.example.com", &[("Cookie", A)]);
+    let sent = |url, cookie: &str| {
+        let headers = [("X-Api-Key", "3f9a8b7c-of-the-app"), ("Cookie", cookie)];
+        row(url, &headers, 200, &[])
+    };
+    app.save(&home, "user A", sent(shop, A)).await.unwrap();
+    app.save(&home, "user B", sent(shop, B)).await.unwrap();
+    let who = app.state.sign_ins.id("user A");
+    let request = sent(shop, A).editable_request();
     let goes_out = || async {
-        let request = renewed(&app.state, Some(&name), began, place, &request).await;
-        request.headers[0].value.clone()
+        let request = renewed(&app.state, who, place, &request).await;
+        request.headers[1].value.clone()
     };
     let newer = A.replace(&A[A.len() - 6..], "newer1");
-    home.store.insert(sent(&newer)).await;
+    home.store.insert(sent(shop, &newer)).await;
     let sign_ins = &app.state.sign_ins;
     sign_ins.update("user A", None, &home.store).await.unwrap();
+    // One more host is no reason to go back.
+    let api = sent("https://api.example.com/me", &newer);
+    app.save(&home, "user A", api).await.unwrap();
     assert_eq!(goes_out().await, newer);
-    // The name goes to another account.
     sign_ins.rename("user A", "user C").await.unwrap();
     sign_ins.rename("user B", "user A").await.unwrap();
+    assert_eq!(goes_out().await, newer);
+    sign_ins.remove("user C").await.unwrap();
     assert_eq!(goes_out().await, A);
 }
 
@@ -1316,11 +1328,10 @@ async fn a_run_stays_with_the_account_that_it_began_as() {
     let ours = bearer("17", 1_760_000_900);
     let sent = |value: &str| row(shop, &[("Authorization", value)], 200, &[]);
     app.save(&home, "user A", sent(&ours)).await.unwrap();
-    let name = "user A".to_string();
+    let who = app.state.sign_ins.id("user A");
     let request = draft("https", "shop.example.com", &[("Authorization", &ours)]);
-    let began = Utc::now();
     let goes_out = || async {
-        let request = renewed(&app.state, Some(&name), began, place, &request).await;
+        let request = renewed(&app.state, who, place, &request).await;
         request.headers[0].value.clone()
     };
     assert_eq!(goes_out().await, ours);

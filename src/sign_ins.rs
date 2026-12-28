@@ -66,6 +66,10 @@ pub struct HostInfo {
 /// Has the values, so it cannot be printed.
 #[derive(Clone, Serialize, Deserialize)]
 struct SignIn {
+    /// Another one once somebody saved the name again for a host that it had, as
+    /// it can be of another account then.
+    #[serde(skip, default = "Uuid::new_v4")]
+    id: Uuid,
     name: String,
     saved_at: DateTime<Utc>,
     hosts: Vec<Host>,
@@ -267,21 +271,31 @@ impl SignIns {
         })
     }
 
+    /// What a name is now, for who goes on with it for a while. It outlives an
+    /// Update and another name.
+    pub(crate) fn id(&self, name: &str) -> Option<Uuid> {
+        let saved = self.saved();
+        let sign_in = saved.values().flatten().find(|it| it.name == name);
+        sign_in.map(|it| it.id)
+    }
+
     /// Whether a request is of somebody else than the one that a name has at a
-    /// place: by who its tokens name, or as another sign-in had its values. The
-    /// rest can be new after a sign-in.
+    /// place: by who its tokens name, or by a value that the name never had. One
+    /// value is not enough to be the same: each client can send the key of an app.
     pub(crate) fn is_of_another(&self, name: &str, headers: &[HeaderRecord], place: &str) -> bool {
         let own = identity(headers);
-        let has = |host: &Host| !host.values().is_disjoint(&own);
-        let saved = self.saved();
-        let all = saved.values().flatten().flat_map(|it| {
-            let hosts = it.hosts.iter().filter(|host| host.host == place);
-            hosts.map(|host| (it.name == name, host))
-        });
-        let (named, others): (Vec<_>, Vec<_>) = all.partition(|it| it.0);
-        named.iter().any(|(_, host)| {
-            host.is_not_of(headers) || !has(host) && others.iter().any(|(_, host)| has(host))
-        })
+        let is_other = |host: &Host| {
+            let values = host.values();
+            let is_known = |now: &Pair| {
+                let is_it = |it: &Pair| {
+                    values.contains(it) || subject(it).is_some_and(|who| subject(now) == Some(who))
+                };
+                let these: Vec<_> = own.iter().filter(|it| it.0 == now.0).collect();
+                these.is_empty() || these.into_iter().any(is_it)
+            };
+            host.is_not_of(headers) || !identity(&host.headers).iter().all(is_known)
+        };
+        self.with_host(name, place, is_other).unwrap_or(false)
     }
 
     /// Saves what signs `record` in, for the place it was sent to.
@@ -310,6 +324,7 @@ impl SignIns {
                 Some(at) => &mut sign_ins[at],
                 None => {
                     sign_ins.push(SignIn {
+                        id: Uuid::new_v4(),
                         name: to_save.clone(),
                         saved_at: Utc::now(),
                         hosts: Vec::new(),
@@ -320,6 +335,9 @@ impl SignIns {
             sign_in.saved_at = Utc::now();
             let at = sign_in.hosts.iter().position(|it| it.host == host.host);
             let old = at.map(|at| sign_in.hosts.remove(at));
+            if old.is_some() {
+                sign_in.id = Uuid::new_v4();
+            }
             sign_in.hosts.push(host.after(old.as_ref()));
             Ok(sign_ins)
         })
@@ -670,10 +688,9 @@ impl Host {
         let is_no_newer = |it: &Pair| {
             let was = old.iter().find(|(name, _)| *name == it.0);
             let is_changed = |was: &Pair| {
-                claims(it).is_some()
-                    && (claims(it) == claims(was)
-                        || signed(it).is_empty()
-                        || signed(it) == signed(was))
+                let is_signed = !signed(was).is_empty();
+                let is_forged = signed(it).is_empty() || signed(it) == signed(was);
+                claims(it).is_some() && (claims(it) == claims(was) || is_signed && is_forged)
             };
             let is_it = |was: &Pair| ends(it) < ends(was) || is_changed(was);
             !old.contains(it) && was.is_some_and(is_it)
@@ -788,26 +805,26 @@ pub(crate) async fn renew_as(
 }
 
 /// The same for one request of several, which can go on for longer than a token
-/// lives. The name says whose it is while it is the one that it was when they
-/// `began`, also of a cookie that tells of no account. After that its values do,
-/// as a name can be changed or go to another account meanwhile. One whose
-/// sign-in was removed stays as it is.
+/// lives. `who` is the sign-in that it had when they began, by `SignIns::id`, as
+/// a name can go to another account meanwhile. Once that is gone its own values
+/// say whose it is, and it stays as it is when they do not.
 pub(crate) async fn renewed(
     state: &AppState,
-    sign_in: Option<&String>,
-    began: DateTime<Utc>,
+    who: Option<Uuid>,
     place: &str,
     request: &EditableRequest,
 ) -> EditableRequest {
     let mut request = request.clone();
-    let (sign_ins, headers) = (&state.sign_ins, &request.headers);
-    let is_the_one = |name: &&String| {
-        sign_ins.info(name).is_ok_and(|it| it.saved_at <= began)
-            && !sign_ins.is_of_another(name, headers, place)
+    let Some(who) = who else {
+        return request;
     };
-    let now = sign_in.filter(is_the_one).cloned();
-    let had = || sign_in.and_then(|_| sign_ins.had(headers, place));
-    if let Some(name) = now.or_else(had) {
+    let sign_ins = &state.sign_ins;
+    let named = {
+        let saved = sign_ins.saved();
+        let sign_in = saved.values().flatten().find(|it| it.id == who);
+        sign_in.map(|it| it.name.clone())
+    };
+    if let Some(name) = named.or_else(|| sign_ins.had(&request.headers, place)) {
         let _ = renew_as(state, &name, place, &mut request.headers).await;
     }
     request

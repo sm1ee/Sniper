@@ -299,6 +299,54 @@ async fn the_owner_is_asked_with_the_token_that_the_browser_has_by_now() {
     assert_eq!(*seen.lock().unwrap(), [token(1), String::new(), token(301)]);
 }
 
+// Nothing in a session cookie tells whose it is, so only the person can say so.
+#[tokio::test]
+async fn a_check_goes_on_with_what_the_person_updated_and_with_nobody_else() {
+    let (old, new) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6f5e4d3c2b1a0f");
+    for is_update in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(tokio::sync::OnceCell::<Arc<App>>::new());
+        let done = Arc::new(tokio::sync::OnceCell::new());
+        let (cookies, waits) = (Arc::clone(&seen), Arc::clone(&shared));
+        let router = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+            let cookie = cookie.unwrap_or_default().to_string();
+            cookies.lock().unwrap().push(cookie);
+            let (waits, done) = (Arc::clone(&waits), Arc::clone(&done));
+            async move {
+                // The first ones wait for it, so what comes later is after it.
+                let app = waits.get().unwrap();
+                done.get_or_init(|| async {
+                    if is_update {
+                        app.walk("/", &[("cookie", new)]).await;
+                        let (sign_ins, store) = (&app.state.sign_ins, &app.session.store);
+                        sign_ins.update("ada", None, store).await.unwrap();
+                    } else {
+                        app.save("ada", new).await;
+                    }
+                })
+                .await;
+                Json(json!({ "id": 1001, "street": "1 Main Street" }))
+            }
+        });
+        let app = Arc::new(App::with(router).await);
+        assert!(shared.set(Arc::clone(&app)).is_ok());
+        app.save("ada", old).await;
+        let mut ids = Vec::new();
+        for at in 0..6 {
+            let path = format!("/orders/{at}/{}", ["a", "b", "c", "d", "e", "f"][at]);
+            ids.push(app.walk(&path, &[("cookie", old)]).await);
+        }
+        app.check(json!({ "requests": ids, "signed_out": true }))
+            .await;
+        let mut seen = seen.lock().unwrap().split_off(AT_ONCE);
+        seen.retain(|it| !it.is_empty());
+        let expected = if is_update { new } else { old };
+        assert!(seen.len() >= 6, "{seen:?}");
+        assert!(seen.iter().all(|it| it == expected), "{is_update} {seen:?}");
+    }
+}
+
 fn verdicts(check: &AccessCheck) -> Vec<(&str, Option<Verdict>, Option<Verdict>, bool)> {
     let rows = check.rows.iter().map(|row| {
         let of = |it: Option<&AccessAnswer>| it.and_then(|it| it.verdict);

@@ -97,6 +97,8 @@ pub(crate) struct Endpoint {
     pub place: String,
     /// The saved sign-in it carries.
     pub owner: Option<String>,
+    /// The one whose newest values it gets, by `SignIns::id`.
+    pub who: Option<Uuid>,
     /// The others that are saved for its place.
     pub others: Vec<String>,
 }
@@ -133,7 +135,10 @@ impl Plan {
                 Err(why) => why,
                 Ok(mut new) => {
                     let Endpoint { asks, place, .. } = &new.endpoint;
-                    new.endpoint.owner = sign_ins.owner(&asks.headers, place);
+                    let had = sign_ins.had(&asks.headers, place);
+                    let owner = sign_ins.owner(&asks.headers, place);
+                    new.endpoint.who = had.and_then(|name| sign_ins.id(&name));
+                    new.endpoint.owner = owner;
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {
                         std::collections::hash_map::Entry::Vacant(free) => {
@@ -368,6 +373,7 @@ impl Candidate {
                 operation: graphql.and_then(|it| it.title()),
                 place,
                 owner: None,
+                who: None,
                 others: Vec::new(),
             },
         })

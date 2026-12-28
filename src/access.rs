@@ -764,8 +764,7 @@ impl Run {
         );
         request.headers.retain(|header| !is_conditional(header));
 
-        let sign_in = self.state.sign_ins.had(&request.headers, place);
-        let as_owner = || renewed(&self.state, sign_in.as_ref(), Utc::now(), place, &request);
+        let as_owner = || renewed(&self.state, endpoint.who, place, &request);
         let owner = self.send(&as_owner().await, record.id).await;
         row.not_judged = owner.no_measure();
         row.owner_answer = Some(owner.answer.clone());

@@ -1166,7 +1166,6 @@ pub async fn start_attack(
         by_agent: options.by_agent,
         unspaced: options.unspaced,
         sign_in,
-        began: started_at,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -1228,8 +1227,7 @@ struct AttackRun {
     by_agent: bool,
     unspaced: Vec<usize>,
     /// The saved sign-in that the template has, and the place it goes to.
-    sign_in: Option<(String, String)>,
-    began: DateTime<Utc>,
+    sign_in: Option<(Uuid, String)>,
 }
 
 /// The saved sign-in whose newest values the requests of an attack get: the one
@@ -1240,7 +1238,7 @@ async fn sign_in_of(
     session: &SessionContext,
     template: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-) -> Option<(String, String)> {
+) -> Option<(Uuid, String)> {
     let place = sign_ins::place(template, target).ok()?;
     let carried = state.sign_ins.carried(&template.headers, &place);
     let name = match carried {
@@ -1251,7 +1249,7 @@ async fn sign_in_of(
             had.filter(|name| named.as_ref() == Some(name))?
         }
     };
-    Some((name, place))
+    Some((state.sign_ins.id(&name)?, place))
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -1400,9 +1398,8 @@ impl AttackRun {
             matched: false,
         };
         let mut template = Cow::Borrowed(&self.template);
-        if let Some((name, place)) = &self.sign_in {
-            let now =
-                sign_ins::renewed(&self.state, Some(name), self.began, place, &template).await;
+        if let Some((who, place)) = &self.sign_in {
+            let now = sign_ins::renewed(&self.state, Some(*who), place, &template).await;
             template = Cow::Owned(now);
         }
         let request = match build_request_with(
@@ -4340,7 +4337,6 @@ mod tests {
             by_agent: false,
             unspaced: Vec::new(),
             sign_in: None,
-            began: Utc::now(),
         };
         let result = tokio::time::timeout(
             Duration::from_secs(30),
