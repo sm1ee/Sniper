@@ -2091,8 +2091,14 @@ fn extract_jwt_from_text(text: &str) -> Vec<String> {
     JWT.find_iter(text)
         .filter(|m| jwt_body_match_has_token_context(text, m))
         .map(|m| normalize_jwt_token_candidate(m.as_str()))
-        .filter(|token| looks_like_jwt(token))
+        .filter(|token| looks_like_jwt(token) && !is_the_sample_of_jwt_io(token))
         .collect()
+}
+
+/// The token that jwt.io opens with, which half of all manuals show.
+fn is_the_sample_of_jwt_io(token: &str) -> bool {
+    let claims = token.split('.').nth(1).and_then(decode_jwt_part);
+    claims.is_some_and(|claims| claims.contains("1234567890") && claims.contains("1516239022"))
 }
 
 fn jwt_body_match_has_token_context(text: &str, m: &regex::Match<'_>) -> bool {
@@ -3313,6 +3319,16 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             );
             if label == "Password" {
                 for span in password_response_matches(body, script, re, &connections) {
+                    // Most are samples, but a manual inside has real ones.
+                    let shown = is_api_description(body)
+                        || (page && stands_in_a_code_sample(body, span.start));
+                    let (severity, detail) = match shown {
+                        true => (
+                            &Severity::Low,
+                            format!("{detail} It stands in a sample, so it may be made up."),
+                        ),
+                        false => (severity, detail.clone()),
+                    };
                     if !list_secret(record, findings, listed, severity, &title, &detail, span) {
                         break;
                     }
@@ -3325,6 +3341,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 let Some(m) = captures.get(0) else {
                     continue;
                 };
+                if !is_database_connection_label(label)
+                    && !is_card_number_label(label)
+                    && stands_in_for_a_secret(m.as_str())
+                {
+                    continue;
+                }
                 // Reported with its ID.
                 if aws_key
                     .as_ref()
@@ -3349,8 +3371,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                         continue;
                     }
                     // The one in a configuration is the service's.
-                    let before = previous_char_boundary(body, m.start().saturating_sub(40));
+                    let before = previous_char_boundary(body, m.start().saturating_sub(80));
                     let before = &body[before..m.start()];
+                    // The one of a shop opens what the shop shows to anybody.
+                    if before.contains("shopify-features") {
+                        continue;
+                    }
                     let of_a_config = ["config", "setting", "env"]
                         .iter()
                         .any(|name| contains_ascii_ci(before, name));
@@ -3514,6 +3540,40 @@ fn github_checksum(text: &str) -> String {
     crc.update(text.as_bytes());
     let digit = |place: u32| DIGITS[(crc.sum() / 62u32.pow(place) % 62) as usize] as char;
     (0..6).rev().map(digit).collect()
+}
+
+/// Whether a key shows only how one looks: a run of `x`, the digits in their
+/// order to the end, or a value that RFC 6749 prints.
+fn stands_in_for_a_secret(value: &str) -> bool {
+    const PRINTED: [&str; 4] = [
+        "2YotnFZFEjr1zCsicMWpAA",
+        "tGzv3JOkF0XG5Qx2TlKWIA",
+        "7Fjfp0ZBr1KtDRbnfVdmIw",
+        "gX1fBat3bV",
+    ];
+    let mut plain = value.to_ascii_lowercase();
+    plain.retain(|letter| letter.is_ascii_alphanumeric());
+    plain.contains("xxxxxxxxxx")
+        || plain.ends_with("0123456789abcdef")
+        || PRINTED.iter().any(|sample| value.ends_with(sample))
+}
+
+/// Whether a place of a page is in a piece of code that the page shows.
+fn stands_in_a_code_sample(body: &str, at: usize) -> bool {
+    let before = &body[previous_char_boundary(body, at.saturating_sub(4096))..at];
+    ["pre", "code"].iter().any(|tag| {
+        let open = before.rfind(&format!("<{tag}"));
+        open.is_some_and(|open| !before[open..].contains(&format!("</{tag}")))
+    })
+}
+
+/// Whether a body describes an API: OpenAPI and Swagger say so first.
+fn is_api_description(body: &str) -> bool {
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)(?:^|[{,\s])"?(?:openapi|swagger)"?\s*:\s*["']?[23]\."#)
+            .expect("valid description pattern")
+    });
+    NAMES.is_match(&body[..next_char_boundary(body, body.len().min(400))])
 }
 
 /// Ten times the same character: zero bytes in Base64, or a stand-in.
@@ -4309,6 +4369,9 @@ fn database_connection_string_has_credentials(candidate: &str) -> bool {
     !password.is_empty()
         && !password.starts_with("&lt")
         && !(password.starts_with('<') && password.ends_with('>'))
+        // As an image comes, on the reader's own machine: `guest:guest`.
+        && !(password == url.username()
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
         && !secret_candidate_is_masked(&password)
         && !secret_candidate_is_placeholder(&password)
 }
@@ -16197,6 +16260,103 @@ mod tests {
         ] {
             let body = format!(r#"{{"{name}":"{value}"}}"#);
             assert_eq!(listed("application/json", &body).len(), 1, "{body}");
+        }
+    }
+
+    // A form that shows how a token looks, the values of RFC 6749 and jwt.io,
+    // and a database on the reader's own machine were findings, some high.
+    #[test]
+    fn what_stands_in_for_a_secret_is_none() {
+        let listed = |kind: &str, body: &str| {
+            let record = make_record(vec![], vec![("content-type", kind)], body, 200);
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|finding| matches!(finding.category.as_str(), "disclosure" | "jwt"))
+                .map(|finding| (finding.title, finding.severity))
+                .collect::<Vec<_>>()
+        };
+        let (html, json) = ("text/html", "application/json");
+        let sample = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        for (kind, body) in [
+            (html, r#"<input placeholder="glpat-xxxxxxxxxxxxxxxxxxxx">"#),
+            (
+                html,
+                "<pre>HEROKU_API_KEY=01234567-89ab-cdef-0123-456789abcdef</pre>",
+            ),
+            (json, r#"{"apiKey":"mk_live_xxxxxxxxxxxxxxxxxxxx"}"#),
+            (
+                json,
+                r#"{"clientSecret":"0123456789abcdef0123456789abcdef"}"#,
+            ),
+            (html, "<code>client_secret=7Fjfp0ZBr1KtDRbnfVdmIw</code>"),
+            (
+                html,
+                r#"<code>access_token: "2YotnFZFEjr1zCsicMWpAA"</code>"#,
+            ),
+            (html, &format!("<pre>Authorization: Bearer {sample}</pre>")),
+            (
+                html,
+                "<pre>postgres://postgres:postgres@localhost:5432/app</pre>",
+            ),
+            (html, "<pre>amqp://guest:guest@127.0.0.1:5672</pre>"),
+            // Every visitor of a shop has it: it opens what the shop shows.
+            (
+                html,
+                r#"<script id="shopify-features" type="application/json">{"accessToken":"0f3c41437441147ed6230ca66acb766d","shopId":7}</script>"#,
+            ),
+        ] {
+            assert!(
+                listed(kind, body).is_empty(),
+                "{body}: {:?}",
+                listed(kind, body)
+            );
+        }
+        for (kind, body, severity) in [
+            (
+                html,
+                "<pre>HEROKU_API_KEY=01a3f567-8bab-cdef-0123-4567c9abcdef</pre>",
+                Severity::High,
+            ),
+            (
+                json,
+                r#"{"apiKey":"mk_live_9d2f41c7b8e05a63f1d4"}"#,
+                Severity::Medium,
+            ),
+            (
+                html,
+                "<pre>postgres://postgres:postgres@db.example.com/app</pre>",
+                Severity::High,
+            ),
+            (
+                html,
+                "<pre>postgres://shop:Nq72kLm0xZ@localhost/app</pre>",
+                Severity::High,
+            ),
+            (html, r#"<p>password: "Nq72kLm0xZ"</p>"#, Severity::High),
+            // It can be a sample, and it can be the one of a manual inside.
+            (
+                html,
+                "<pre>{\n  \"password\": \"S3cur3P@ss!\"\n}</pre>",
+                Severity::Low,
+            ),
+            (
+                html,
+                r#"<p>Then: <code class="sh">password=Nq72kLm0xZ</code></p>"#,
+                Severity::Low,
+            ),
+            (
+                json,
+                r#"{"openapi":"3.0.1","paths":{"/login":{"post":{"example":{"password":"P@ssw0rd!23"}}}}}"#,
+                Severity::Low,
+            ),
+        ] {
+            let found = listed(kind, body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert_eq!(found[0].1, severity, "{body}");
         }
     }
 
