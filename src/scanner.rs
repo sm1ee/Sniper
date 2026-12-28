@@ -7385,7 +7385,11 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                 "auth",
             format!("Session/token parameter in URL: {param}"),
                 "Session token or credentials found in URL. URLs are logged in browser history, server logs, and referer headers, exposing the token.",
-                truncate_evidence(&record.path, 120),
+                match SIGN_IN_PARAMETERS.contains(&param.as_str()) {
+                    // The address up to the secret.
+                    true => sign_in_parameter_in(&record.path, &param).to_string(),
+                    false => truncate_evidence(&record.path, 120),
+                },
             ));
     }
 
@@ -7854,6 +7858,22 @@ fn request_cookie_carries(record: &TransactionRecord, value: &str) -> bool {
         .any(|(_, cookie)| percent_decode(cookie.trim()) == value)
 }
 
+/// What signs a person or an app in, and has no place in an address at all.
+const SIGN_IN_PARAMETERS: [&str; 6] = [
+    "password",
+    "passwd",
+    "pwd",
+    "id_token",
+    "refresh_token",
+    "client_secret",
+];
+
+fn sign_in_parameter_in<'a>(path: &'a str, name: &str) -> &'a str {
+    let end = path.to_ascii_lowercase().rfind(&format!("{name}="));
+    let end = end.map_or(path.len(), |at| at + name.len() + 1);
+    &path[previous_char_boundary(path, end.saturating_sub(120))..end]
+}
+
 fn is_session_token_parameter_name(name: &str) -> bool {
     matches!(
         name,
@@ -7867,7 +7887,7 @@ fn is_session_token_parameter_name(name: &str) -> bool {
             | "access_token"
             | "auth_token"
             | "api_key"
-    )
+    ) || SIGN_IN_PARAMETERS.contains(&name)
 }
 
 fn session_token_value_looks_sensitive(name: &str, value: &str) -> bool {
@@ -7881,10 +7901,14 @@ fn session_token_value_looks_sensitive(name: &str, value: &str) -> bool {
     if trimmed.len() < 16 && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
+    // A person's password can be short, and a flag (`pwd=1`) is shorter.
+    let is_a_password = matches!(name, "password" | "passwd" | "pwd") && trimmed.len() >= 6;
     !trimmed.is_empty()
         && !secret_candidate_is_masked(trimmed)
         && !secret_candidate_is_placeholder(trimmed)
-        && session_token_value_has_enough_signal(trimmed)
+        && !secret_candidate_is_public_identifier(trimmed)
+        && !trimmed.starts_with(['{', '<', '$'])
+        && (is_a_password || session_token_value_has_enough_signal(trimmed))
 }
 
 fn session_api_key_value_is_public_identifier(value: &str) -> bool {
@@ -16846,6 +16870,60 @@ mod tests {
             let weak = findings_for_rule(&record, "misconfig");
             assert_eq!(weak.len(), count, "{sent_for}: {weak:?}");
             assert!(weak.iter().all(|it| it.severity == Severity::Info));
+        }
+    }
+
+    #[test]
+    fn a_password_or_a_token_of_a_sign_in_counts_in_the_address() {
+        let listed = |path: &str| {
+            let record = at("example.com", path, make_record(vec![], vec![], "", 200));
+            let mut found = findings_for_rule(&record, "auth");
+            found.retain(|it| it.title.starts_with("Session/token parameter in URL"));
+            found.pop()
+        };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI3In0.Nq72kLm0xZNq72kLm0xZ";
+        for (path, name, secret) in [
+            (
+                "/login?user=kim&password=Nq72kLm0xZ".to_string(),
+                "password",
+                "Nq72kLm0xZ",
+            ),
+            (
+                "/login?userPw=1&passwd=Nq72%21m".to_string(),
+                "passwd",
+                "Nq72",
+            ),
+            (format!("/cb?id_token={jwt}"), "id_token", jwt),
+            (
+                "/t?refresh_token=Zk3vQ9pLx7Rt2WmN8sYb&x=1".to_string(),
+                "refresh_token",
+                "Zk3vQ9",
+            ),
+            (
+                "/t?client_secret=Zk3vQ9pLx7Rt2WmN8sYb".to_string(),
+                "client_secret",
+                "Zk3vQ9",
+            ),
+        ] {
+            let found = listed(&path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(
+                found.title,
+                format!("Session/token parameter in URL: {name}")
+            );
+            assert!(!found.evidence.contains(secret), "{}", found.evidence);
+        }
+        for path in [
+            "/login?password=",
+            "/login?password=1",
+            "/login?password=********",
+            "/login?password=password",
+            "/help?topic=password",
+            "/logout?id_token_hint=Zk3vQ9pLx7Rt2WmN8sYb",
+            "/t?client_secret={client_secret}",
+            "/t?client_secret=your_client_secret",
+            "/pay?client_secret=pi_3MtwBwLkdIwHu7ix28a3tqPa_secret_YrKJUKribcBj",
+        ] {
+            assert!(listed(path).is_none(), "{path}");
         }
     }
 
