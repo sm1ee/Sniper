@@ -8168,6 +8168,18 @@ fn lacks_its_status(response: &reqwest::Response) -> bool {
 
 const NO_STATUS: &str = "the server ended the call without its status";
 
+/// Why a body that ended is not whole, by the length that its head gave. HTTP/2
+/// alone comes to this, for the same reason: HTTP/1.1 fails by itself.
+///
+/// shortcut: a stream that is cancelled before the first byte is not told from
+/// the answer to a HEAD; have reqwest say how its stream ended if one is met.
+fn ended_early(length: Option<u64>, came: usize) -> Option<String> {
+    let length = length.filter(|length| came > 0 && (came as u64) < *length)?;
+    Some(format!(
+        "the server ended it after {came} of {length} bytes"
+    ))
+}
+
 fn is_grpc(headers: &HeaderMap) -> bool {
     let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
     kind.is_some_and(match_replace::is_grpc)
@@ -8860,15 +8872,19 @@ async fn stream_upstream_response_body(
                             let _ = tx.send(Err(std::io::Error::other(error))).await;
                             break;
                         }
-                        None if lacks_its_status
-                            && !context.response_trailers.contains_key("grpc-status") =>
-                        {
-                            let message = format!("{CUT_OFF_NOTE} {NO_STATUS}");
+                        None => {
+                            let no_status = lacks_its_status
+                                && !context.response_trailers.contains_key("grpc-status");
+                            let why = no_status.then(|| NO_STATUS.to_string());
+                            let Some(why) = why.or_else(|| ended_early(length, body_size)) else {
+                                complete = true;
+                                break;
+                            };
+                            let message = format!("{CUT_OFF_NOTE} {why}");
                             notes.push(message.clone());
                             let _ = tx.send(Err(std::io::Error::other(message))).await;
                             break;
                         }
-                        None => { complete = true; break; },
                     }
                 }
             }
@@ -8986,6 +9002,7 @@ async fn read_ahead(
 ) -> (Bytes, Result<Option<HeaderMap>>) {
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let lacks_its_status = lacks_its_status(response);
+    let length = response.content_length();
     let started = tokio::time::Instant::now();
     let mut body = BytesMut::new();
     let mut trailers = HeaderMap::new();
@@ -9011,7 +9028,10 @@ async fn read_ahead(
             Ok(None) if lacks_its_status && !trailers.contains_key("grpc-status") => {
                 break Err(anyhow!(NO_STATUS))
             }
-            Ok(None) => break Ok(Some(trailers)),
+            Ok(None) => match ended_early(length, body.len()) {
+                Some(why) => break Err(anyhow!(why)),
+                None => break Ok(Some(trailers)),
+            },
             Err(error) if close_delimited && is_unexpected_eof(&error) => break Ok(Some(trailers)),
             Err(error) => break Err(anyhow!(error_chain(&error))),
         }
