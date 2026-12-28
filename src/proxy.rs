@@ -632,9 +632,9 @@ async fn serve_listener(
 
         let connection_id = Uuid::new_v4();
         let (abort, registration) = AbortHandle::new_pair();
-        remember_proxy_connection(connection_id, owner, abort);
+        let connection = remember_proxy_connection(connection_id, owner, abort);
         tokio::spawn(async move {
-            let _connection = ForgetsConnection(connection_id);
+            let _connection = connection;
             let (log_state, log_session) = (state.clone(), bound.clone());
             let client = Arc::new(ClientConnection {
                 // A dual-stack `[::]` listener sees IPv4 clients as `::ffff:a.b.c.d`.
@@ -1025,8 +1025,7 @@ pub(crate) async fn send_replay_at_once(
     // that, it leaves a row.
     let (abort, registration) = AbortHandle::new_pair();
     let send_id = Uuid::new_v4();
-    remember_proxy_connection(send_id, ConnectionOwner::OwnSend, abort);
-    let _listed = ForgetsConnection(send_id);
+    let _listed = remember_proxy_connection(send_id, ConnectionOwner::OwnSend, abort);
     let exchange = execute_http_exchange(
         state.clone(),
         session.clone(),
@@ -2691,15 +2690,12 @@ async fn run_abortable_intercept_wait<F: Future>(
 ) -> std::result::Result<F::Output, futures_util::future::Aborted> {
     let task_id = Uuid::new_v4();
     let (abort, registration) = AbortHandle::new_pair();
-    remember_session_task(session_id, task_id, PROXY_WORK_HTTP_REQUEST, abort);
     // Only the queue wait is cancellable, never transaction journaling. The
     // caller must not forward on cancellation, and leaves the row to the guard
     // that kept what was held.
     // Its service can also disappear on disconnect, so unregister on Drop.
-    let _registration_guard = SessionTaskRegistration {
-        session_id,
-        task_id,
-    };
+    let _registration_guard =
+        remember_session_task(session_id, task_id, PROXY_WORK_HTTP_REQUEST, abort);
     Abortable::new(future, registration).await
 }
 
@@ -11216,11 +11212,22 @@ enum ConnectionOwner {
 
 static ACTIVE_PROXY_CONNECTIONS: LazyLock<Mutex<HashMap<Uuid, (ConnectionOwner, AbortHandle)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-/// The runtime, and so the test, that each of those connections runs in. The
-/// list is the process's, and a drain in one test cut the work of all others.
+/// The runtime, and so the test, that each of those connections and each session
+/// with work runs in. The lists are the process's: a drain in one test cut the
+/// work of all others, and waited for it.
 #[cfg(test)]
-static CONNECTION_RUNTIMES: LazyLock<Mutex<HashMap<Uuid, tokio::runtime::Id>>> =
+static WORK_RUNTIMES: LazyLock<Mutex<HashMap<Uuid, Option<tokio::runtime::Id>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn runtime_of_this_test() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().map(|it| it.id()).ok()
+}
+
+#[cfg(test)]
+fn is_of_this_test(work: &Uuid) -> bool {
+    WORK_RUNTIMES.lock().unwrap().get(work) == Some(&runtime_of_this_test())
+}
 /// Per session, how much work is in flight broken down by what is holding it.
 /// The breakdown exists so a refused session switch can say what to close, and so
 /// a forced switch knows whether stopping streamed responses can help.
@@ -11750,16 +11757,24 @@ pub(crate) fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
     count
 }
 
-fn remember_proxy_connection(connection_id: Uuid, owner: ConnectionOwner, abort: AbortHandle) {
+/// Puts a connection on the list, which it is on for as long as what this gives.
+/// Its task has that before it begins, as one that never begins ends too.
+#[must_use]
+fn remember_proxy_connection(
+    connection_id: Uuid,
+    owner: ConnectionOwner,
+    abort: AbortHandle,
+) -> ForgetsConnection {
     #[cfg(test)]
-    CONNECTION_RUNTIMES
+    WORK_RUNTIMES
         .lock()
         .unwrap()
-        .insert(connection_id, tokio::runtime::Handle::current().id());
+        .insert(connection_id, runtime_of_this_test());
     let mut connections = ACTIVE_PROXY_CONNECTIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     connections.insert(connection_id, (owner, abort));
+    ForgetsConnection(connection_id)
 }
 
 fn connections_where(matches: impl Fn(ConnectionOwner) -> bool) -> Vec<AbortHandle> {
@@ -11768,11 +11783,7 @@ fn connections_where(matches: impl Fn(ConnectionOwner) -> bool) -> Vec<AbortHand
         .unwrap_or_else(|error| error.into_inner());
     let wanted = connections.iter().filter(|(_, (owner, _))| matches(*owner));
     #[cfg(test)]
-    let wanted = {
-        let runtimes = CONNECTION_RUNTIMES.lock().unwrap();
-        let here = tokio::runtime::Handle::try_current().map(|it| it.id()).ok();
-        wanted.filter(move |(id, _)| runtimes.get(id).copied() == here)
-    };
+    let wanted = wanted.filter(|(id, _)| is_of_this_test(id));
     wanted.map(|(_, (_, abort))| abort.clone()).collect()
 }
 
@@ -11796,6 +11807,11 @@ pub(crate) fn remember_active_proxy_session_owner(
     session_id: Uuid,
     reason: &'static str,
 ) -> ActiveProxySessionGuard {
+    #[cfg(test)]
+    WORK_RUNTIMES
+        .lock()
+        .unwrap()
+        .insert(session_id, runtime_of_this_test());
     let mut owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -11858,18 +11874,15 @@ pub fn session_has_active_proxy_work(session_id: Uuid) -> bool {
 }
 
 fn active_proxy_work_is_empty() -> bool {
-    let connections_empty = {
-        let connections = ACTIVE_PROXY_CONNECTIONS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        connections.is_empty()
-    };
-    if !connections_empty {
+    if !connections_where(|_| true).is_empty() {
         return false;
     }
     let owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    #[cfg(test)]
+    return !owners.keys().any(is_of_this_test);
+    #[cfg(not(test))]
     owners.is_empty()
 }
 
@@ -11884,16 +11897,12 @@ where
         PROXY_WORK_CAPTURE_TASK => ConnectionOwner::Storing(session_id),
         _ => ConnectionOwner::SessionTask(session_id),
     };
-    remember_proxy_connection(connection_id, owner, abort.clone());
-    remember_session_task(session_id, connection_id, reason, abort);
+    let connection = remember_proxy_connection(connection_id, owner, abort.clone());
+    let task = remember_session_task(session_id, connection_id, reason, abort);
     let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     tokio::spawn(async move {
         let _session_owner = session_owner;
-        let _connection = ForgetsConnection(connection_id);
-        let _task = SessionTaskRegistration {
-            session_id,
-            task_id: connection_id,
-        };
+        let (_connection, _task) = (connection, task);
         let work = Abortable::new(future, registration);
         let _ = match client {
             Some(client) => CLIENT_CONNECTION.scope(client, work).await,
@@ -11914,18 +11923,23 @@ impl Drop for ForgetsConnection {
     }
 }
 
+#[must_use]
 fn remember_session_task(
     session_id: Uuid,
     task_id: Uuid,
     reason: &'static str,
     abort: AbortHandle,
-) {
+) -> SessionTaskRegistration {
     ACTIVE_SESSION_TASKS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .entry(session_id)
         .or_default()
         .insert(task_id, (reason, Instant::now(), abort));
+    SessionTaskRegistration {
+        session_id,
+        task_id,
+    }
 }
 
 fn forget_session_task(session_id: Uuid, task_id: Uuid) {
@@ -16505,8 +16519,9 @@ mod tests {
                     });
                 }
             };
-            // Time for a line that should not come. One that should is waited for.
-            let told = async |lines: usize| {
+            // Time for a line that should not come. One that should is waited for, by
+            // its words: the log keeps few lines here, and lets the older ones go.
+            let told = async |newest: &str| {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
@@ -16516,7 +16531,8 @@ mod tests {
                         .filter(|event| event.title == "Intercept queue full")
                         .map(|event| event.message)
                         .collect();
-                    if told.len() >= lines || Instant::now() >= deadline {
+                    let has_come = told.first().is_some_and(|it| it.starts_with(newest));
+                    if newest.is_empty() || has_come || Instant::now() >= deadline {
                         break told;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -16524,19 +16540,16 @@ mod tests {
             };
 
             hold(MAX_INTERCEPT_QUEUE_ENTRIES);
-            assert_eq!(told(0).await, Vec::<String>::new(), "nothing went yet");
+            assert_eq!(told("").await, Vec::<String>::new(), "nothing went yet");
 
             hold(3);
-            let first = told(1).await;
+            let first = told(&format!("3 held {what}s ")).await;
             assert_eq!(first.len(), 1, "{first:?}");
-            assert!(
-                first[0].starts_with(&format!("3 held {what}s ")),
-                "{first:?}"
-            );
+            assert!(first[0].starts_with("3 held"), "{first:?}");
 
             // It is still full, which was said.
             hold(2);
-            assert_eq!(told(1).await, first);
+            assert_eq!(told("").await, first);
 
             // With room again the rest is said, and a queue that fills up
             // after that is a new line.
@@ -16545,18 +16558,14 @@ mod tests {
             } else {
                 session.response_intercepts.drop_all().await;
             }
-            let second = told(2).await;
+            let more = format!("2 held {what}s ");
+            let second = told(&more).await;
             assert_eq!(second.len(), 2, "{second:?}");
-            assert!(
-                second[0].starts_with(&format!("2 held {what}s ")),
-                "{second:?}"
-            );
+            assert!(second[0].starts_with(&more), "{second:?}");
             hold(MAX_INTERCEPT_QUEUE_ENTRIES + 1);
-            let third = told(3).await;
-            assert!(
-                third[0].starts_with(&format!("1 held {what} ")),
-                "{third:?}"
-            );
+            let more = format!("1 held {what} ");
+            let third = told(&more).await;
+            assert!(third[0].starts_with(&more), "{third:?}");
 
             session.intercepts.drop_all().await;
             session.response_intercepts.drop_all().await;
@@ -16614,6 +16623,26 @@ mod tests {
             0,
             "its abort handle is still kept"
         );
+    }
+
+    // A runtime that ends drops the tasks that it has not begun. Each left its
+    // connection on the list of the process, and every drain in another test then
+    // took its whole minute.
+    #[test]
+    fn a_task_that_never_began_leaves_no_connection_behind() {
+        let session_id = Uuid::new_v4();
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.enable_all().build().unwrap();
+        runtime.block_on(async {
+            spawn_tracked_proxy_task(session_id, PROXY_WORK_CAPTURE_TASK, async {});
+        });
+        drop(runtime);
+
+        let connections = ACTIVE_PROXY_CONNECTIONS.lock().unwrap();
+        let mut owners = connections.values().map(|(owner, _)| *owner);
+        assert!(!owners.any(|owner| owner == ConnectionOwner::Storing(session_id)));
+        drop(connections);
+        assert_eq!(abort_session_tracked_tasks(session_id), 0);
     }
 
     #[tokio::test]
