@@ -1,6 +1,8 @@
-//! Sniper gets the scripts that a captured script names and that nobody loaded:
-//! over the API, from a shop whose admin screen is in files of its own.
+//! Sniper gets the scripts that a captured script names and that nobody loaded,
+//! and the source maps: over the API, from a shop whose admin screen is in files
+//! of its own.
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -22,6 +24,8 @@ use uuid::Uuid;
 
 const COOKIE: &str = "session=a11ce0a7d2b8e6053112233445566778";
 const JS: &str = "text/javascript";
+/// The end of a script that has its map inside, so that none is asked for.
+const HAS_ITS_MAP: &str = "\n//# sourceMappingURL=data:application/json,{}";
 
 /// How the shop answers for a script that its first one names.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +55,8 @@ impl Seen {
 struct Toy {
     now: Mutex<Shop>,
     first: Mutex<String>,
+    /// What the shop has beside that, by its path: its type and its text.
+    files: Mutex<HashMap<String, (String, String)>>,
     seen: Mutex<Vec<Seen>>,
     /// An answer waits for as long as a test holds it.
     gate: tokio::sync::Mutex<()>,
@@ -73,8 +79,12 @@ async fn shop(
     };
     drop(toy.gate.lock().await);
     let script = |text: String| ([("content-type", JS)], text).into_response();
+    if let Some((kind, text)) = toy.files.lock().unwrap().get(&path).cloned() {
+        return ([("content-type", kind)], text).into_response();
+    }
     let now = *toy.now.lock().unwrap();
     match now {
+        _ if path.ends_with(".map") => StatusCode::NOT_FOUND.into_response(),
         _ if first => script(toy.first.lock().unwrap().clone()),
         _ if path == "/account" => {
             let page = toy.first.lock().unwrap().clone();
@@ -88,7 +98,7 @@ async fn shop(
         }
         _ => {
             let name = path.rsplit('/').next().unwrap().trim_end_matches(".js");
-            script(format!(r#"get("/api/v1/{name}/list")"#))
+            script(format!(r#"get("/api/v1/{name}/list"){HAS_ITS_MAP}"#))
         }
     }
 }
@@ -135,6 +145,7 @@ impl Fixture {
         let toy = Arc::new(Toy {
             now: Mutex::new(Shop::Open),
             first: Mutex::default(),
+            files: Mutex::default(),
             seen: Mutex::default(),
             gate: Default::default(),
         });
@@ -159,6 +170,11 @@ impl Fixture {
 
     /// Has the first script of the shop in HTTP, with this text in it.
     async fn capture(&self, text: &str) {
+        self.capture_with(text, HAS_ITS_MAP).await;
+    }
+
+    async fn capture_with(&self, text: &str, end: &str) {
+        let text = &format!("{text}{end}");
         let page = format!("http://{}/account/orders", self.shop);
         let headers = [("If-None-Match", "\"4c1f\""), ("Referer", &page)];
         self.capture_at("/assets/index.js", text, &headers).await;
@@ -235,8 +251,12 @@ impl Fixture {
 
     /// The scripts that the list names, without the address of the shop.
     async fn named(&self) -> Vec<String> {
+        self.missing("scripts").await
+    }
+
+    async fn missing(&self, what: &str) -> Vec<String> {
         let list = self.list().await;
-        let scripts = list["scripts"].as_array().cloned().unwrap_or_default();
+        let scripts = list[what].as_array().cloned().unwrap_or_default();
         let shop = format!("http://{}", self.shop);
         let url = |it: &Value| it["url"].as_str().unwrap().replace(&shop, "");
         scripts.iter().map(url).collect()
@@ -496,7 +516,7 @@ async fn what_came_does_not_push_out_what_names_the_rest() {
     row.path = "/assets/1.js".to_string();
     row.notes = vec![sniper::model::SCRIPT_NOTE.to_string()];
     let response = row.response.as_mut().unwrap();
-    response.body_preview = "get(\"/api/v1/users\")".to_string();
+    response.body_preview = format!("get(\"/api/v1/users\"){HAS_ITS_MAP}");
     response.body_size = 64 << 20;
     session.store.insert(row).await;
     assert_eq!(fixture.named().await, ["/assets/2.js"]);
@@ -564,6 +584,158 @@ async fn the_agent_gets_them_after_one_card() {
     assert!(fixture.lines().is_empty());
 }
 
+/// A map with this code, as webpack writes it: the sources stand at its end.
+fn map(mappings: usize, code: &str) -> String {
+    let mappings = "AAAA;".repeat(mappings);
+    format!(
+        r#"{{"version":3,"file":"index.js","mappings":"{mappings}","sources":["webpack://shop/./src/index.ts"],"sourcesContent":[{}],"names":[],"sourceRoot":""}}"#,
+        json!(code)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_maps_come_with_the_scripts_and_are_no_sign_of_the_app() {
+    let fixture = Fixture::start().await;
+    let file = |path: &str, kind: &str, text: String| {
+        let mut files = fixture.toy.files.lock().unwrap();
+        files.insert(path.to_string(), (kind.to_string(), text));
+    };
+    // The map has the endpoint of its script once more, and one in a comment.
+    let code = r#"get("/api/v1/me"); // TODO: drop get("/api/v0/debug/users")"#;
+    file("/maps/index.js.map", JS, map(1, code));
+    // It names no map, like the one after it, and it has one.
+    file("/assets/admin.js", JS, r#"get("/api/v1/roles")"#.into());
+    file("/assets/admin.js.map", "application/json", map(1, code));
+    file("/assets/later.js", JS, r#"get("/api/v1/carts")"#.into());
+    let text = r#"get("/api/v1/me");import("./admin.js");"#;
+    let names = "\n//# sourceMappingURL=/maps/index.js.map?v=2";
+    fixture.capture_with(text, names).await;
+    assert_eq!(fixture.named().await, ["/assets/admin.js"]);
+    assert_eq!(fixture.missing("maps").await, ["/maps/index.js.map?v=2"]);
+
+    let says = fixture.says().await;
+    assert_eq!(says, "1 script read, 1 endpoint more. 1 source map read");
+    let lines = ["GET /assets/admin.js", "GET /maps/index.js.map?v=2"];
+    assert_eq!(fixture.lines(), lines);
+    let page = format!("http://{}/account/orders", fixture.shop);
+    let seen = &fixture.seen()[1];
+    assert_eq!(seen.header("cookie"), COOKIE);
+    assert_eq!(seen.header("referer"), page);
+
+    // Where a script names none, it is looked for beside it.
+    let list = fixture.list().await;
+    assert_eq!(list["scripts"], Value::Null);
+    assert_eq!(list["maps"][0]["guessed"], true);
+    assert_eq!(fixture.missing("maps").await, ["/assets/admin.js.map"]);
+    assert_eq!(fixture.says().await, "1 source map read");
+
+    // One was there, so the folder goes on. This one has none.
+    fixture.capture_with(text, names).await;
+    let later = r#"import("./later.js")"#;
+    fixture.capture_with(&format!("{text}{later}"), names).await;
+    assert_eq!(fixture.says().await, "1 script read, 1 endpoint more");
+    assert_eq!(fixture.missing("maps").await, ["/assets/later.js.map"]);
+    assert_eq!(fixture.says().await, "No source maps are there");
+    let nothing = fixture.get(None).await.unwrap_err();
+    assert_eq!(nothing, "No script is named that HTTP does not have.");
+
+    let session = fixture.state.session().await;
+    session.persist().await.unwrap();
+    let loaded = fixture.state.sessions.load_context(session.id()).unwrap();
+    for session in [&*session, &loaded] {
+        let list = serde_json::to_value(sniper::not_called::read(session).await).unwrap();
+        assert_eq!((list.get("scripts"), list.get("maps")), (None, None));
+        let endpoints = list["endpoints"].as_array().unwrap().iter();
+        let paths: Vec<_> = endpoints.map(|it| it["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["/api/v1/carts", "/api/v1/me", "/api/v1/roles"]);
+    }
+    // They are rows like others in HTTP, and nowhere else.
+    let rows = session.store.snapshot(None).await;
+    let noted = "Sent by Get scripts for a source map.";
+    let maps = rows.iter().filter(|it| it.notes == [noted]);
+    assert_eq!(maps.count(), 3);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in ["target/service-map", "target/site-map"] {
+        let url = format!("{}/api/{path}?session_id={}", fixture.api, fixture.session);
+        let text = client.get(url).send().await.unwrap().text().await.unwrap();
+        assert!(text.contains("/assets/admin.js"), "{text}");
+        assert!(!text.contains(".js.map"), "{path}: {text}");
+    }
+}
+
+// The beginning of a map has nothing but its mappings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_map_is_kept_whole_where_another_answer_is_cut() {
+    let fixture = Fixture::start().await;
+    let text = map(400_000, "export const last = 1;");
+    let kind = "application/octet-stream".to_string();
+    let path = "/assets/index.js.map".to_string();
+    (fixture.toy.files.lock().unwrap()).insert(path.clone(), (kind, text.clone()));
+    fixture
+        .capture_with("a()", "\n//# sourceMappingURL=index.js.map")
+        .await;
+    assert_eq!(fixture.says().await, "1 source map read");
+    let session = fixture.state.session().await;
+    session.persist().await.unwrap();
+    let loaded = fixture.state.sessions.load_context(session.id()).unwrap();
+    for session in [&*session, &loaded] {
+        let rows = session.store.snapshot(None).await;
+        let row = rows.iter().find(|row| row.path == path).unwrap();
+        let row = session.store.get(row.id).await.unwrap();
+        let response = row.response.unwrap();
+        assert!(!response.preview_truncated);
+        assert!(response.body_preview == text, "{}", response.body_size);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_origin_without_maps_is_left_alone() {
+    // The page that an app has for any address is no map either.
+    for page in [None, Some("<title>Shop</title>")] {
+        let fixture = Fixture::start().await;
+        for name in 'a'..='g' {
+            let path = format!("/{name}/a.js");
+            let text = "a()\n//# sourceMappingURL=a.js.map".to_string();
+            let mut files = fixture.toy.files.lock().unwrap();
+            files.insert(path.clone(), (JS.into(), text));
+            if let Some(page) = page {
+                files.insert(format!("{path}.map"), ("text/html".into(), page.into()));
+            }
+        }
+        let names: Vec<_> = ('a'..='g').map(|name| format!("/{name}/a.js")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        fixture.capture_names(&names).await;
+        assert!(fixture.says().await.starts_with("7 scripts read"));
+        assert_eq!(fixture.missing("maps").await.len(), 7);
+        fixture.toy.seen.lock().unwrap().clear();
+        assert_eq!(fixture.says().await, "No source maps are there");
+        assert_eq!(fixture.lines().len(), 5);
+        assert!(fixture.missing("maps").await.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_says_how_many_are_maps() {
+    let fixture = Fixture::start().await;
+    fixture.capture_with(r#"import("./users.js")"#, "").await;
+    let agents = &fixture.state.agents;
+    let token = agents.begin(fixture.session, Kind::Claude).0;
+    let answer = async {
+        let (card, title, detail) = fixture.card().await;
+        assert!(agents.answer(fixture.session, card, Answer::Send));
+        (title, detail)
+    };
+    let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
+    let says = "1 script read, 1 endpoint more. No source maps are there";
+    assert_eq!(got.unwrap()["says"], says);
+    let what = "1 script and 1 source map";
+    assert_eq!(title, format!("Get {what} from {}?", fixture.shop));
+    let lines: Vec<_> = detail.lines().skip(1).collect();
+    let guess = "1 source map may not be there: nothing names them";
+    let gets = ["GET /assets/users.js", "GET /assets/index.js.map"];
+    assert_eq!(lines, [guess, gets[0], gets[1]]);
+}
+
 // An app that loads itself again names the same scripts in a new request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_yes_counts_when_the_same_page_was_loaded_again() {
@@ -587,6 +759,7 @@ async fn a_yes_counts_when_the_same_page_was_loaded_again() {
         }
         let answer = async {
             let (card, ..) = fixture.card().await;
+            let text = format!("{text}{HAS_ITS_MAP}");
             let again = fixture.capture_at("/assets/index.js", &text, headers);
             again.await;
             assert!(agents.answer(fixture.session, card, Answer::Send));

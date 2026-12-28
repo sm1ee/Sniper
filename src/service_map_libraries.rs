@@ -61,6 +61,10 @@ pub(crate) enum Kind {
 
 pub(crate) fn kind(row: &ServiceMapRow) -> Option<Kind> {
     let mime = row.content_type.as_deref()?;
+    // It has nothing that its script has not, and is several times as long.
+    if crate::source_maps::is_map_path(&row.path) && !mime.contains("html") {
+        return None;
+    }
     if mime.contains("javascript") || mime.contains("ecmascript") {
         Some(Kind::Script)
     } else if mime.contains("html") {

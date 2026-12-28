@@ -2853,19 +2853,24 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
         scripts.contains("action target.service_map.scripts.get"),
         "{scripts}"
     );
+    assert!(
+        scripts.contains("can also get: 1, 1 of them a guess."),
+        "{scripts}"
+    );
     let get = json!({ "operation": "target.service_map.scripts.get", "input": {} });
     let (card, got) = fixture.asked(&tools, "action", get, Answer::Skip).await;
     let What::Allow { title, .. } = card else {
         panic!("{card:?}");
     };
-    assert_eq!(title, "Get 1 script from shop.example.com?");
+    let both = "Get 1 script and 1 source map from shop.example.com?";
+    assert_eq!(title, both);
     assert!(got.is_err(), "{got:?}");
     let read = |origin: &str| tools.call("service_map", json!({ "origin": origin }));
     let shop = read("https://shop.example.com").await.unwrap();
     assert!(shop.contains(named) && shop.contains(not_loaded), "{shop}");
     let other = read("https://example.org").await.unwrap();
     assert!(
-        !other.contains(named) && !other.contains("did not load"),
+        !other.contains(named) && !other.contains("scripts.get"),
         "{other}"
     );
 

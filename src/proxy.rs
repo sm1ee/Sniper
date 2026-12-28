@@ -767,6 +767,8 @@ pub enum SentFrom {
     /// The scripts that a captured one names. A captured text chose where they
     /// go, so they keep to the limits of the agent whoever asked for them.
     Script,
+    /// The source map of one.
+    SourceMap,
     /// The agent beside the session, by its name.
     Agent(&'static str),
     /// The same, once the person has let it through on a card that shows all of
@@ -783,7 +785,7 @@ impl SentFrom {
             | Self::Sequence { by_agent }
             | Self::Access { by_agent, .. }
             | Self::AtOnce { by_agent } => by_agent,
-            Self::Script | Self::Agent(_) | Self::AgentAllowed(_) => true,
+            Self::Script | Self::SourceMap | Self::Agent(_) | Self::AgentAllowed(_) => true,
         }
     }
 
@@ -1009,6 +1011,7 @@ pub(crate) async fn send_replay_at_once(
             SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
             SentFrom::Access { note, .. } => note,
             SentFrom::Script => crate::model::SCRIPT_NOTE,
+            SentFrom::SourceMap => crate::model::SOURCE_MAP_NOTE,
             SentFrom::Agent(_) | SentFrom::AgentAllowed(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
@@ -1053,6 +1056,16 @@ pub(crate) async fn send_replay_at_once(
         .map_err(|_| ReplaySendError::without_record(anyhow!(SEND_STOPPED_BEFORE_ANSWER_NOTE)))?;
 
     let mut record = exchange.record.clone();
+    // The beginning of a map is of no use: webpack puts the sources at its end.
+    if let (SentFrom::SourceMap, Ok(response)) = (sent_from, &exchange.response) {
+        if (record.response.as_ref()).is_some_and(|it| it.preview_truncated) {
+            record.response = Some(MessageRecord::from_headers_and_body(
+                &response.headers,
+                &response.body,
+                MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES,
+            ));
+        }
+    }
     if let Some(sent_to) = sent_to {
         record.host = sent_to;
     }
@@ -1093,7 +1106,8 @@ pub(crate) async fn send_replay_at_once(
         SentFrom::Fuzzer { .. }
         | SentFrom::Access { .. }
         | SentFrom::AtOnce { .. }
-        | SentFrom::Script => None,
+        | SentFrom::Script
+        | SentFrom::SourceMap => None,
     };
     // The row first: a send that is stopped here has one.
     store_sent_record(&state, &session, &mut record).await;

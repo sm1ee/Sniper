@@ -1235,7 +1235,7 @@ fn header_records(headers: HeaderMap) -> Vec<HeaderRecord> {
         .collect()
 }
 
-fn header_map(headers: Vec<HeaderRecord>) -> HeaderMap {
+pub(crate) fn header_map(headers: Vec<HeaderRecord>) -> HeaderMap {
     let mut map = HeaderMap::new();
     for header in headers {
         if let (Ok(name), Ok(value)) = (

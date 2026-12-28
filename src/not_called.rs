@@ -28,6 +28,7 @@ use crate::{
     service_map::{canonical_origin, has_unfilled_name, path_group, request_kind},
     service_map_openapi::static_path,
     session::SessionContext,
+    source_maps::{self, is_map_path},
 };
 
 pub use requests::Described;
@@ -100,6 +101,9 @@ pub struct NotCalledList {
     /// The scripts that captured scripts and pages name and HTTP does not have.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<NotLoaded>,
+    /// The source maps of the captured scripts that HTTP does not have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maps: Vec<NotLoaded>,
     /// How many are left of those that are being fetched now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getting: Option<usize>,
@@ -569,7 +573,9 @@ impl Row {
         let is_answer = matches!(record.status, Some(200..=299 | 404 | 410));
         Some(Self {
             script: (is_answer && scripts::is_script(path)).then(|| percent_decode(path)),
-            source: (in_scope.then(|| Source::of(record, &origin))).flatten(),
+            // A map has all that its script has once more.
+            source: ((in_scope && !is_map_path(path)).then(|| Source::of(record, &origin)))
+                .flatten(),
             in_scope,
             method: record.method.clone(),
             parts: parts(path),
@@ -586,6 +592,20 @@ impl Row {
             origin,
         })
     }
+}
+
+/// Where a request for a source map went, and whether one was there, once the
+/// server said so.
+fn asked_for_a_map(record: &TransactionRecord) -> Option<((String, String), bool)> {
+    let path = record.path.split(['?', '#']).next()?;
+    let is_answer = matches!(record.status, Some(200..=407 | 409..=428 | 430..=499));
+    if !is_answer || !is_map_path(path) {
+        return None;
+    }
+    let kind = record.response.as_ref()?.content_type.as_deref();
+    let is_page = kind.is_some_and(|it| it.to_ascii_lowercase().contains("html"));
+    let is_there = matches!(record.status, Some(200..=299)) && !is_page;
+    Some(((origin_of(record)?, percent_decode(path)), is_there))
 }
 
 fn origin_of(record: &TransactionRecord) -> Option<String> {
@@ -644,6 +664,9 @@ struct TextRead {
     graphql: Option<Url>,
     named: Vec<Named>,
     scripts: Vec<Url>,
+    /// What a script says of its source map.
+    map: Option<source_maps::Named>,
+    size: usize,
     written: Vec<graphql::Written>,
     /// How much of `graphql::MOST_READ` it took.
     spent: usize,
@@ -684,6 +707,8 @@ impl TextRead {
             graphql: graphql.clone(),
             named,
             scripts,
+            map: (script.as_ref()).map(|script| source_maps::named_by(script, response)),
+            size: body.len(),
             written,
             spent: before - left,
             cut: cut.get(),
@@ -770,7 +795,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let rows = session
         .store
         .read_without_bodies(&ids, |record| {
-            Row::of(record, &include, &exclude, &imported)
+            let row = Row::of(record, &include, &exclude, &imported);
+            Some((row, asked_for_a_map(record)))
         })
         .await;
 
@@ -789,8 +815,12 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let mut graphql_at = HashMap::new();
     // Of an older version, which did not keep what an operation asks for.
     let mut older = Vec::new();
-    let mut loaded = HashSet::new();
+    let (mut loaded, mut maps) = (HashSet::new(), HashMap::new());
     for (id, row) in ids.into_iter().flatten().zip(rows) {
+        let Some((row, map)) = row else { continue };
+        if let Some((place, was_there)) = map {
+            *maps.entry(place).or_default() |= was_there;
+        }
         let Some(row) = row else { continue };
         if row.in_scope {
             known.insert(row.origin.clone());
@@ -928,7 +958,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
                 && !hosts.contains(host)
                 && is_host_in_scope(host, &wanted, &unwanted)
     };
-    let missing = scripts::Missing::new(loaded, include, exclude);
+    let missing = scripts::Missing::new(loaded, maps, include, exclude);
     let written = (Vec::new(), graphql::MOST_READ);
     let texts = session.texts_read.clone();
     let room = texts.room(|id| from.contains_key(id));
@@ -965,12 +995,15 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
                 named.push((it.clone(), By::Request(id)));
             }
             missing.add(id, &text.page, &text.scripts);
+            if let (Some(script), Some(map)) = (&pages[&id].1, &text.map) {
+                missing.add_map(id, &text.page, script, text.size, map);
+            }
             missing.partial |= text.cut;
             *left -= text.spent;
             written.extend(text.written.iter().map(|it| (it.clone(), id)));
         })
         .await;
-    let ((named, (written, left), missing, size, _), unread) = named.unwrap_or_default();
+    let ((named, (written, left), mut missing, size, _), unread) = named.unwrap_or_default();
     partial |= size > MAX_NAMED || missing.partial || left == 0;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     let untold = untold.into_iter().filter_map(|(origin, path, id)| {
@@ -1008,6 +1041,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     });
     let (left, is_all) = not_called(all.collect(), &called);
     partial |= !is_all;
+    let mut maps = missing.maps();
     let mut scripts = missing.scripts;
     let endpoints = left.into_iter().map(|(it, by)| {
         let (named_in, definition) = match by {
@@ -1097,15 +1131,18 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     }
     // One of GraphQL stands behind the paths of its origin.
     endpoints.sort_by(|a, b| a.origin.cmp(&b.origin));
-    partial |= unread > 0 || endpoints.len().max(scripts.len()) > MAX_ROWS;
+    let longest = endpoints.len().max(scripts.len()).max(maps.len());
+    partial |= unread > 0 || longest > MAX_ROWS;
     endpoints.truncate(MAX_ROWS);
     scripts.truncate(MAX_ROWS);
+    maps.truncate(MAX_ROWS);
     NotCalledList {
         schema_version: 1,
         session_id: session.id(),
         endpoints,
         definitions: listed,
         scripts,
+        maps,
         getting: session.scripts_left.now(),
         partial,
     }
@@ -1474,6 +1511,25 @@ mod tests {
         assert_eq!(list().await, [(debug, None)]);
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // Its script has the same, and a tenth of its size.
+    #[tokio::test]
+    async fn a_captured_source_map_names_nothing() {
+        let list = |end: &'static str| async move {
+            let code = r#"get("/api/v0/debug/users")"#;
+            let description = json!({ "openapi": "3.0.0", "paths": { "/v0/x": { "get": {} } } });
+            let list = list_of(vec![
+                (format!("/js/app.js{end}"), "text/javascript", code.into()),
+                (
+                    format!("/js/openapi.json{end}"),
+                    "application/json",
+                    description.to_string(),
+                ),
+            ]);
+            list.await.endpoints.len()
+        };
+        assert_eq!((list("").await, list(".map").await), (2, 0));
     }
 
     // What a text names is kept, or a session with 60 MB of scripts is read whole

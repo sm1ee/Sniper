@@ -3529,6 +3529,37 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   assert.equal(line(), '');
 });
 
+test('the source maps that nobody loaded are fetched with the same button', async (t) => {
+  context.setTimeout = () => 1;
+  context.clearTimeout = () => {};
+  t.after(() => { delete context.setTimeout; delete context.clearTimeout; });
+  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.controller.showNotCalled();
+  const show = async (scripts, maps, more = {}) => {
+    f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+    const list = f.requests.filter((it) => it.url.includes('/not-called?')).at(-1);
+    list.resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], scripts, maps, ...more }));
+    await flush();
+    const line = f.els.catalog.innerHTML.match(/<div class="service-map-scripts"[^]*?<\/div>/)?.[0] || '';
+    return line.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  };
+  const at = (origin, name, more = {}) => ({ url: `${origin}/js/${name}`, named_in: 'source', ...more });
+  const script = at(originA, '1.js'), map = at(originA, '1.js.map'), guess = at(originA, '2.js.map', { guessed: true });
+  for (const [scripts, maps, words] of [
+    [[script], [map], 'The app names 1 script and 1 source map that were not loaded, at app.example.com. Get them'],
+    [[], [map], 'The app names 1 source map that was not loaded, at app.example.com. Get it'],
+    [[], [guess], '1 source map may be at app.example.com. Get it'],
+    [[], [guess, at(originB, '3.js.map', { guessed: true })], '2 source maps may be at 2 hosts. Get them'],
+    [[script], [guess], 'The app names 1 script that was not loaded, at app.example.com. 1 source map may be there. Get them'],
+    [[script, script], [map, guess, guess], 'The app names 2 scripts and 1 source map that were not loaded, at app.example.com. 2 more source maps may be there. Get them'],
+  ]) assert.equal(await show(scripts, maps), words);
+  // The scripts go first.
+  assert.equal(await show([script], [map], { getting: 2 }), 'Getting scripts, 2 left');
+  assert.equal(await show([], [map], { getting: 1 }), 'Getting source maps, 1 left');
+});
+
 test('an answer for the session before is not shown', async () => {
   const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
   await f.load();

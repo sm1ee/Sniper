@@ -14717,7 +14717,9 @@ mod tests {
             let mut record = walk("127.0.0.1", &format!("/assets/{name}.js"), 200, ada);
             let answer = record.response.as_mut().unwrap();
             answer.content_type = Some("text/javascript".to_string());
-            answer.body_preview = format!("x(()=>import(\"./{names}.js\"))");
+            // With its map inside, so that none is asked for.
+            let map = "//# sourceMappingURL=data:application/json,{}";
+            answer.body_preview = format!("x(()=>import(\"./{names}.js\"))\n{map}");
             session.store.insert(record)
         };
         script("index", "Orders-4c1f0a2b").await;

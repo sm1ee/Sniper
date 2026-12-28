@@ -2978,6 +2978,7 @@
     }
     // What nobody called is read when the person looks at it: the server goes
     // through every captured script for it.
+    const withUrl = (list) => array(list).filter((it) => typeof it?.url === "string");
     async function loadNotCalled() {
       notCalledAbort?.abort();
       if (notCalledTimer !== null) root.clearTimeout?.(notCalledTimer);
@@ -2996,7 +2997,7 @@
         const getting = Number.isSafeInteger(result.getting) ? result.getting : null;
         if (getting !== null && !gettingScripts) state.scriptsSaid = "";
         notCalledRead = { at: Date.now(), took: Date.now() - began, left: getting };
-        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), scripts: array(result.scripts).filter((script) => typeof script?.url === "string"), getting, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
+        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), scripts: withUrl(result.scripts), maps: withUrl(result.maps), getting, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
       } catch {
         if (!current()) return;
         state.notCalledError = "The captured scripts could not be read.";
@@ -4481,16 +4482,22 @@
         <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${origin.endpoints.length ? endpointFiltersMarkup("serviceMapDetail", origin.endpoints.length) : ""}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}${origin.endpoints.length ? `<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No endpoints match</p>'}</div>` : ""}${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p></div>`}</div>`);
     }
     function scriptsMarkup() {
-      const { scripts = [], getting = null } = state.notCalled || {};
+      const { scripts = [], maps = [], getting = null } = state.notCalled || {};
       const line = (said, button = "") => `<div class="service-map-scripts">${said.map(([text, title = ""]) => `<span${title && ` title="${escape(title)}"`}>${escape(text)}</span>`).join("")}${button}</div>`;
       const button = (name, label) => `<button class="secondary-action" type="button" data-service-${name}-scripts data-service-focus="scripts">${label}</button>`;
-      if (gettingScripts || getting !== null) return line([[getting ? `Getting scripts, ${getting.toLocaleString()} left` : "Getting scripts…"]], gettingScripts ? button("stop", "Stop") : "");
+      // The maps go last.
+      const kind = maps.length && !scripts.length ? "source maps" : "scripts";
+      if (gettingScripts || getting !== null) return line([[getting ? `Getting ${kind}, ${getting.toLocaleString()} left` : `Getting ${kind}…`]], gettingScripts ? button("stop", "Stop") : "");
       const said = state.scriptsSaid ? [[state.scriptsSaid]] : [];
-      if (!scripts.length) return said.length ? line(said) : "";
-      const hosts = [...new Set(scripts.map(({ url }) => { try { return new URL(url).host; } catch { return url; } }))];
-      const one = scripts.length === 1;
-      said.push([`The app names ${amount(scripts.length, "script")} that ${one ? "was" : "were"} not loaded, at ${hosts.length === 1 ? hosts[0] : amount(hosts.length, "host")}.`, hosts.length > 1 ? hosts.join(", ") : ""]);
-      return line(said, button("get", one ? "Get it" : "Get them"));
+      const all = [...scripts, ...maps];
+      if (!all.length) return said.length ? line(said) : "";
+      const hosts = [...new Set(all.map(({ url }) => { try { return new URL(url).host; } catch { return url; } }))];
+      const at = hosts.length === 1 ? hosts[0] : amount(hosts.length, "host"), title = hosts.length > 1 ? hosts.join(", ") : "";
+      const guessed = maps.filter((map) => map.guessed).length, named = maps.length - guessed;
+      const names = [[scripts.length, "script"], [named, "source map"]].filter(([count]) => count).map(([count, what]) => amount(count, what));
+      if (names.length) said.push([`The app names ${names.join(" and ")} that ${scripts.length + named === 1 ? "was" : "were"} not loaded, at ${at}.`, title]);
+      if (guessed) said.push([`${amount(guessed, named ? "more source map" : "source map")} may be ${names.length ? "there" : `at ${at}`}.`, names.length ? "" : title]);
+      return line(said, button("get", all.length === 1 ? "Get it" : "Get them"));
     }
     function notCalledMarkup() {
       const has = (text, part) => text.toLowerCase().includes(part.trim().toLowerCase());

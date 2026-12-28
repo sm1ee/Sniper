@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     model::{BodyEncoding, MessageRecord, TransactionRecord},
     recheck::{Checked, FindingCheck, Outcome},
+    source_maps::is_map_path,
 };
 
 mod failures;
@@ -5808,7 +5809,9 @@ fn check_info_disclosure(
     }
 
     // Source map references
-    if javascript_or_css_response(record, response) && body.contains("sourceMappingURL") {
+    let is_map = is_map_path(&record.path);
+    if !is_map && javascript_or_css_response(record, response) && body.contains("sourceMappingURL")
+    {
         static SOURCE_MAP: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?m)(?://[#@]|/\*[#@])\s*sourceMappingURL\s*=\s*[^\s*]+\.map\s*(?:\*/)?")
                 .unwrap()
@@ -5828,7 +5831,7 @@ fn check_info_disclosure(
     // Parse JSON at most once across all four JSON-based disclosure checks, and
     // skip JSON parsing altogether when none of their required markers appear.
     let trimmed = body.trim_start();
-    let looks_json = matches!(trimmed.as_bytes().first(), Some(b'{' | b'['));
+    let looks_json = !is_map && matches!(trimmed.as_bytes().first(), Some(b'{' | b'['));
     let has_unicode_escape = looks_json && body.contains("\\u");
     let maybe_graphql = looks_json && (has_unicode_escape || body.contains("__schema"));
     let maybe_email = looks_json && (has_unicode_escape || body.as_bytes().contains(&b'@'));
@@ -5959,6 +5962,10 @@ fn javascript_or_css_response(
 ) -> bool {
     let essence = response_mime_essence(response);
     if essence.contains("javascript") || essence.contains("ecmascript") || essence == "text/css" {
+        return true;
+    }
+    // A source map is JSON by its type, and all of it is code.
+    if is_map_path(&record.path) && !essence.contains("html") {
         return true;
     }
     // A type that says what the body is settles it: an HTML error page at a
@@ -12877,6 +12884,31 @@ mod tests {
                 .any(|finding| finding.title == "JavaScript source map reference"),
             "sourceMappingURL text outside JS/CSS responses should not create source map Findings"
         );
+    }
+
+    // It has the code of libraries, with their authors and their error texts.
+    #[test]
+    fn a_source_map_is_read_as_the_code_that_it_has() {
+        let code = [
+            "/** @author ann@example.net, bob@example.org */ export const a = 1;\n",
+            "throw new Error('You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version');\n",
+            "module.exports = c;\n//# sourceMappingURL=c.js.map",
+        ];
+        let map = serde_json::json!({
+            "version": 3, "sources": ["src/a.ts", "src/b.ts", "src/c.js"],
+            "sourcesContent": code, "names": [], "mappings": "AAAA",
+        });
+        for kind in ["application/json", "application/javascript", "text/plain"] {
+            let mut record =
+                make_record(vec![], vec![("content-type", kind)], &map.to_string(), 200);
+            record.path = "/assets/main.js.map".into();
+            let findings = scan_transaction(&record, &ScannerConfig::default());
+            let of_text = findings
+                .iter()
+                .filter(|it| matches!(&*it.category, "info" | "error" | "disclosure"));
+            let titles: Vec<_> = of_text.map(|it| it.title.as_str()).collect();
+            assert_eq!(titles, ["Source map with the original source"], "{kind}");
+        }
     }
 
     #[test]

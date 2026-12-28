@@ -706,6 +706,9 @@ pub const CHANGE_NOTE: &str = "Sent by Check change.";
 /// it.
 pub const SCRIPT_NOTE: &str = "Sent by Get scripts.";
 
+/// The same for a source map. No page asks for one, and some are a guess.
+pub const SOURCE_MAP_NOTE: &str = "Sent by Get scripts for a source map.";
+
 /// The note a row carries that came in from a file. Sniper did not send it.
 pub const IMPORTED_NOTE: &str = "Imported";
 
@@ -735,6 +738,7 @@ impl TransactionRecord {
                 PARAMS_NOTE,
                 AROUND_NOTE,
                 CHANGE_NOTE,
+                SOURCE_MAP_NOTE,
             ]
             .contains(&note.as_str())
         })
@@ -787,6 +791,7 @@ impl TransactionRecord {
                 AROUND_NOTE,
                 CHANGE_NOTE,
                 SCRIPT_NOTE,
+                SOURCE_MAP_NOTE,
                 AGENT_NOTE,
             ]
             .contains(&note.as_str())
@@ -1269,7 +1274,7 @@ pub(crate) fn decode_content_encoding(headers: &HeaderMap, body: &[u8]) -> Optio
     decode_content_encoding_limited(headers, body, MAX_DECODED_CONTENT_BYTES)
 }
 
-fn decode_content_encoding_limited(
+pub(crate) fn decode_content_encoding_limited(
     headers: &HeaderMap,
     body: &[u8],
     max_decoded_bytes: usize,

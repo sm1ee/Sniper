@@ -1414,11 +1414,12 @@ async fn guess_parameters(
     Ok(act)
 }
 
-/// One card for all the scripts that the app names and did not load.
+/// One card for all the scripts that the app names and did not load, and for the
+/// source maps.
 async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     let list = crate::not_called::read_aside(session.clone()).await;
     let list = list.map_err(|_| "The captured scripts could not be read.")?;
-    let scripts = crate::not_called::first_to_get(list.scripts);
+    let scripts = crate::not_called::first_to_get(list);
     if scripts.is_empty() {
         return Err("No script is named that HTTP does not have.".to_string());
     }
@@ -1445,9 +1446,19 @@ async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
         [host, ..] if origins.len() == 1 => host.request.host.clone(),
         _ => count_of(origins.len(), "host"),
     };
-    let what = format!("{} from {hosts}", count_of(scripts.len(), "script"));
+    let maps = scripts.iter().filter(|it| it.is_map()).count();
+    let of_each = [(scripts.len() - maps, "script"), (maps, "source map")];
+    let of_each = of_each.into_iter().filter(|(count, _)| *count > 0);
+    let of_each: Vec<_> = of_each.map(|(count, what)| count_of(count, what)).collect();
+    let what = format!("{} from {hosts}", of_each.join(" and "));
     let mut detail =
         "Signed in as the captured requests were, but not at another origin".to_string();
+    let kind = ["scripts", "source maps"][usize::from(maps == scripts.len())];
+    let guessed = scripts.iter().filter(|it| it.guessed).count();
+    if guessed > 0 {
+        let guessed = count_of(guessed, "source map");
+        detail += &format!("\n{guessed} may not be there: nothing names them");
+    }
     if origins.len() > 1 {
         let origins: Vec<_> = origins.iter().map(String::as_str).collect();
         detail += &format!("\n{}", origins.join("\n"));
@@ -1475,7 +1486,7 @@ async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     let mut act = Act::asks(
         format!("Get {what}?"),
         "Get",
-        format!("Fetched scripts from {hosts}"),
+        format!("Fetched {kind} from {hosts}"),
     )
     .detail(detail)
     .on("map")

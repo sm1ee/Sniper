@@ -1,6 +1,7 @@
 //! Scripts that a captured script names and that nobody loaded. An app loads the
 //! code of a screen when the screen is opened, so the endpoints of a screen
-//! that the account does not have are in a file that no request went to.
+//! that the account does not have are in a file that no request went to. With
+//! them go their source maps, which have the code as it was written.
 
 use std::{
     cell::Cell,
@@ -23,7 +24,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use super::{read_aside, requests::MAX_ADDRESS, MAX_ROWS};
+use super::{read_aside, requests::MAX_ADDRESS, NotCalledList, MAX_ROWS};
 use crate::{
     access::is_conditional,
     agent::acts::{is_as_allowed, Allowed},
@@ -39,14 +40,20 @@ use crate::{
     scope::is_host_in_scope,
     session::SessionContext,
     sign_ins,
+    source_maps::{is_map, is_map_path, Named},
     state::AppState,
 };
 
 /// What one press gets, and the least time between two requests.
 const AT_MOST: usize = 300;
 const BETWEEN: Duration = Duration::from_millis(500);
-/// So many answers without a script, before the first script, end it.
+/// So many answers without a script, before the first script, end it. It is the
+/// same for maps, and an origin that had none so often is not asked again.
 const IN_VAIN: usize = 5;
+/// Where no map of a folder is named, so many of its scripts are tried.
+const TRIED: usize = 2;
+/// What the maps of one press may come to, about in bytes.
+const MOST_OF_MAPS: usize = 256 * 1024 * 1024;
 
 /// What is read of one text: the names in it, and webpack's functions that make
 /// some, for each of which the text is searched again.
@@ -57,39 +64,56 @@ const MAX_TRIED: usize = 1_000;
 /// Of the name of a chunk. A build writes less than ten.
 const MAX_PARTS: usize = 100;
 
-/// A script that a captured one names.
+/// A script that a captured one names, or a source map.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotLoaded {
     pub url: String,
     /// The request that brought the script that names it.
     pub named_in: Uuid,
+    /// The script names no map, and this is where most builds put it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guessed: bool,
 }
 
-/// The scripts that HTTP does not have, as the captured ones are read.
+impl NotLoaded {
+    pub fn is_map(&self) -> bool {
+        is_map_path(&self.url)
+    }
+}
+
+/// The scripts and the maps that HTTP does not have, as the captured scripts
+/// are read.
 #[derive(Default)]
 pub(super) struct Missing {
     /// The origin and the path of each one that it has. The query is mostly a
     /// version of the same file.
     known: HashSet<(String, String)>,
+    /// The same for the maps that were asked for, and whether one was there.
+    asked: HashMap<(String, String), bool>,
     include: Vec<String>,
     exclude: Vec<String>,
     pub(super) scripts: Vec<NotLoaded>,
+    maps: Vec<NotLoaded>,
+    /// The scripts that say nothing of a map, with their size.
+    silent: Vec<(usize, Url, Uuid)>,
     /// Whether a text named more than was read of it.
     pub(super) partial: bool,
 }
 
 impl Missing {
     pub(super) fn new(
-        known: HashSet<(String, String)>,
+        mut known: HashSet<(String, String)>,
+        asked: HashMap<(String, String), bool>,
         include: Vec<String>,
         exclude: Vec<String>,
     ) -> Self {
+        known.extend(asked.keys().cloned());
         Self {
             known,
+            asked,
             include,
             exclude,
-            scripts: Vec::new(),
-            partial: false,
+            ..Self::default()
         }
     }
 
@@ -98,21 +122,103 @@ impl Missing {
         if self.scripts.len() > MAX_ROWS {
             return;
         }
-        let site = page.origin().ascii_serialization();
         for url in named {
-            let host = host_of(url);
-            // Without a Scope they are those of the page's own site.
-            let is_wanted = is_host_in_scope(&host, &self.include, &self.exclude)
-                && (!self.include.is_empty() || origin_is_same_site(&site, url.scheme(), &host));
-            let origin = url.origin().ascii_serialization();
-            if is_wanted && self.known.insert((origin, percent_decode(url.path()))) {
+            if self.is_wanted(page, url) && self.known.insert(place_of(url)) {
                 self.scripts.push(NotLoaded {
                     url: url.to_string(),
                     named_in: named_by,
+                    guessed: false,
                 });
             }
         }
     }
+
+    fn is_wanted(&self, page: &Url, url: &Url) -> bool {
+        let (host, site) = (host_of(url), page.origin().ascii_serialization());
+        // Without a Scope they are those of the page's own site.
+        is_host_in_scope(&host, &self.include, &self.exclude)
+            && (!self.include.is_empty() || origin_is_same_site(&site, url.scheme(), &host))
+    }
+
+    /// What `script`, of `size` bytes, says of its map.
+    pub(super) fn add_map(
+        &mut self,
+        id: Uuid,
+        page: &Url,
+        script: &Url,
+        size: usize,
+        named: &Named,
+    ) {
+        match named {
+            Named::At(url) if self.is_wanted(page, url) && self.known.insert(place_of(url)) => {
+                self.maps.push(NotLoaded {
+                    url: url.to_string(),
+                    named_in: id,
+                    guessed: false,
+                });
+            }
+            Named::Nowhere if is_script(script.path()) && self.is_wanted(page, script) => {
+                self.silent.push((size, script.clone(), id));
+            }
+            _ => {}
+        }
+    }
+
+    /// The maps to ask for: those that are named, and a few that may be beside
+    /// a script. A build has the maps of all its scripts or of none, so a folder
+    /// goes on where one was there, and is left alone where `TRIED` were not.
+    pub(super) fn maps(&mut self) -> Vec<NotLoaded> {
+        let folder = |path: &str| path[..path.rfind('/').map_or(0, |at| at + 1)].to_string();
+        // Whether one was there, and how many were not, of a folder and of a
+        // whole origin, which is the folder "".
+        let mut had: HashMap<(String, String), (bool, usize)> = HashMap::new();
+        for ((origin, path), was_there) in &self.asked {
+            for folder in [folder(path), String::new()] {
+                let had = had.entry((origin.clone(), folder)).or_default();
+                had.0 |= was_there;
+                had.1 += usize::from(!was_there);
+            }
+        }
+        let is_in_vain = |had: &HashMap<_, (bool, usize)>, origin: &str| {
+            let of_all = had.get(&(origin.to_string(), String::new()));
+            of_all.is_some_and(|(is_one, missed)| !is_one && *missed >= IN_VAIN)
+        };
+        let mut maps = std::mem::take(&mut self.maps);
+        maps.retain(|map| {
+            let origin = Url::parse(&map.url).map(|it| place_of(&it).0);
+            origin.is_ok_and(|it| !is_in_vain(&had, &it))
+        });
+        // The code of the app itself is in the largest ones.
+        let mut silent = std::mem::take(&mut self.silent);
+        silent.sort_by(|a, b| (b.0, &a.1).cmp(&(a.0, &b.1)));
+        for (_, mut url, named_in) in silent {
+            url.set_path(&format!("{}.map", url.path()));
+            url.set_query(None);
+            url.set_fragment(None);
+            let (origin, path) = place_of(&url);
+            let folder = (origin.clone(), folder(&path));
+            let (is_one, tried) = had.get(&folder).copied().unwrap_or_default();
+            if !is_one && (tried >= TRIED || is_in_vain(&had, &origin))
+                || !self.known.insert((origin.clone(), path))
+            {
+                continue;
+            }
+            had.entry(folder).or_default().1 += 1;
+            had.entry((origin, String::new())).or_default().1 += 1;
+            maps.push(NotLoaded {
+                url: url.to_string(),
+                named_in,
+                guessed: true,
+            });
+        }
+        maps
+    }
+}
+
+/// The origin and the path that tell one file from another.
+fn place_of(url: &Url) -> (String, String) {
+    let origin = url.origin().ascii_serialization();
+    (origin, percent_decode(url.path()))
 }
 
 /// The scripts that a captured one, or a page, names, had or not.
@@ -477,6 +583,9 @@ pub struct Got {
     pub sent: usize,
     /// How many of them were scripts.
     pub read: usize,
+    /// And how many were source maps.
+    #[serde(default)]
+    pub maps: usize,
     /// How many endpoints the list has more.
     pub endpoints: usize,
 }
@@ -488,10 +597,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     )
 }
 
-/// What one press gets of the scripts that a list names.
-pub fn first_to_get(mut scripts: Vec<NotLoaded>) -> Vec<NotLoaded> {
-    scripts.truncate(AT_MOST);
-    scripts
+/// What one press gets of the scripts and the maps that a list names.
+pub fn first_to_get(list: NotCalledList) -> Vec<NotLoaded> {
+    let all = list.scripts.into_iter().chain(list.maps);
+    all.take(AT_MOST).collect()
 }
 
 /// What the person lets through: each script, and who asks for it. Not which
@@ -554,7 +663,7 @@ async fn got(
     let getting = session.scripts_left.begin();
     let getting = getting.ok_or_else(|| refuse("The scripts are being fetched already."))?;
     let list = read_aside(session.clone()).await.map_err(broke_off)?;
-    let (before, scripts) = (list.endpoints.len(), first_to_get(list.scripts));
+    let (before, scripts) = (list.endpoints.len(), first_to_get(list));
     if scripts.is_empty() {
         return Err(refuse("No script is named that HTTP does not have."));
     }
@@ -590,15 +699,32 @@ async fn got(
 #[derive(Default)]
 struct Came {
     got: Got,
+    scripts: Missed,
+    maps: Missed,
+    sent_for_maps: usize,
+    size_of_maps: usize,
+    /// The status that asks for fewer requests, or the size that is enough.
+    stopped_at: Option<String>,
+    /// The list has no room for all endpoints, so a few more says little.
+    is_part: bool,
+}
+
+/// The ones that did not come.
+#[derive(Default)]
+struct Missed {
+    all: usize,
     /// Answers with a page, which is what an app gives for any path.
     pages: usize,
     unanswered: usize,
     /// Why the first one that was not sent, or not answered, was not.
     why: Option<String>,
-    /// The status that asks for fewer requests.
-    busy: Option<u16>,
-    /// The list has no room for all endpoints, so a few more says little.
-    is_part: bool,
+}
+
+impl Missed {
+    fn why(&self) -> String {
+        let why = self.why.as_ref().map(|why| format!(": {why}"));
+        why.unwrap_or_default()
+    }
 }
 
 impl Came {
@@ -606,10 +732,11 @@ impl Came {
         let Got {
             sent,
             read,
+            maps,
             endpoints,
             ..
         } = self.got;
-        if sent > 0 && self.pages == sent {
+        if sent > 0 && self.scripts.pages == sent {
             return "These names lead to no scripts.".to_string();
         }
         let mut says = Vec::new();
@@ -623,13 +750,23 @@ impl Came {
                 says.push("Not all endpoints are listed".to_string());
             }
         }
-        let missing = sent - read - usize::from(self.busy.is_some());
+        let Missed { all: missing, .. } = self.scripts;
         if missing > 0 {
-            let why = self.why.as_ref().map(|why| format!(": {why}"));
-            let why = why.unwrap_or_default();
+            let (sent, why) = (sent - self.sent_for_maps, self.scripts.why());
             says.push(format!("{missing} of {sent} did not come{why}"));
         }
-        says.extend(self.busy.map(|status| format!("Stopped at {status}")));
+        match (maps, self.maps.all) {
+            (0, 0) => {}
+            (0, _) if self.maps.why.is_none() => says.push("No source maps are there".to_string()),
+            (_, 0) => says.push(format!("{} read", count_of(maps, "source map"))),
+            (_, missing) => says.push(format!(
+                "{maps} of {} read{}",
+                count_of(maps + missing, "source map"),
+                self.maps.why()
+            )),
+        }
+        let stopped = self.stopped_at.as_ref();
+        says.extend(stopped.map(|at| format!("Stopped at {at}")));
         says.join(". ")
     }
 }
@@ -667,6 +804,7 @@ async fn get(
             continue;
         };
         let request = request_for(&named_by, &url);
+        let for_map = script.is_map();
         let sent = try_send_replay_request_for_session(
             state.clone(),
             session.clone(),
@@ -674,27 +812,51 @@ async fn get(
             None,
             None,
             None,
-            SentFrom::Script,
+            if for_map {
+                SentFrom::SourceMap
+            } else {
+                SentFrom::Script
+            },
             &[],
         );
         came.got.sent += 1;
+        came.sent_for_maps += usize::from(for_map);
+        let missed = if for_map {
+            &mut came.maps
+        } else {
+            &mut came.scripts
+        };
         match sent.await {
             Err(error) => {
-                came.unanswered += 1;
-                came.why.get_or_insert(error.to_string());
+                missed.all += 1;
+                missed.unanswered += 1;
+                missed.why.get_or_insert(error.to_string());
             }
             Ok(record) => {
                 let response = record.response.as_ref();
                 let kind = response.and_then(|it| it.content_type.as_deref());
                 let kind = kind.unwrap_or_default().to_ascii_lowercase();
                 let is_there = matches!(record.status, Some(200..=299));
-                came.got.read += usize::from(is_there && is_javascript_document(&url, &kind));
-                came.pages += usize::from(kind.contains("html"));
-                came.busy = record.status.filter(|status| matches!(status, 429 | 503));
+                let busy = record.status.filter(|status| matches!(status, 429 | 503));
+                came.stopped_at = busy.map(|status| status.to_string());
+                if for_map && is_there && response.is_some_and(is_map) {
+                    came.got.maps += 1;
+                    came.size_of_maps += response.map_or(0, |it| it.body_preview.len());
+                } else if !for_map && is_there && is_javascript_document(&url, &kind) {
+                    came.got.read += 1;
+                } else {
+                    missed.all += usize::from(busy.is_none());
+                    missed.pages += usize::from(kind.contains("html"));
+                }
             }
         }
-        let is_in_vain = came.got.read == 0 && came.pages + came.unanswered >= IN_VAIN;
-        if came.busy.is_some() || is_in_vain {
+        if came.size_of_maps >= MOST_OF_MAPS {
+            came.stopped_at = Some(format!("{} MB", MOST_OF_MAPS >> 20));
+        }
+        let is_in_vain = came.got.read == 0
+            && came.scripts.pages + came.scripts.unanswered >= IN_VAIN
+            || came.got.maps == 0 && came.maps.all >= IN_VAIN;
+        if came.stopped_at.is_some() || is_in_vain {
             break;
         }
     }
@@ -758,6 +920,106 @@ pub(crate) fn request_for(named_by: &TransactionRecord, url: &Url) -> EditableRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_map_is_asked_for_where_one_is_named_and_a_few_where_none_is() {
+        const JS: &str = "https://shop.example.com/js";
+        // Each script with its size: `a.js 9 > a.js.map` names a map, `a.js 9 =`
+        // has it inside and `a.js 9` says nothing.
+        for (why, scripts, asked, expected) in [
+            (
+                "named",
+                "a.js 9 > a.js.map, b.js 9 > /maps/b.js.map?1",
+                "",
+                "a.js.map /maps/b.js.map?1",
+            ),
+            ("inside", "a.js 9 =", "", ""),
+            ("named and here", "a.js 9 > a.js.map", "+a.js.map", ""),
+            ("named and not there", "a.js 9 > a.js.map", "-a.js.map", ""),
+            (
+                "another site",
+                "a.js 9 > https://maps.example.org/a.js.map",
+                "",
+                "",
+            ),
+            (
+                "two of a folder, the largest",
+                "a.js 1, b.js?v=2 3, c.js 2",
+                "",
+                "b.js.map? c.js.map?",
+            ),
+            (
+                "each folder",
+                "a.js 1, b/b.js 1, b/c.js 1",
+                "",
+                "a.js.map? b/b.js.map? b/c.js.map?",
+            ),
+            (
+                "none was there",
+                "a.js 1, b.js 1, c.js 1",
+                "-a.js.map, -b.js.map",
+                "",
+            ),
+            (
+                "one was there",
+                "a.js 1, b.js 1, c.js 1",
+                "-a.js.map, +b.js.map",
+                "c.js.map?",
+            ),
+            ("one of a style", "a.js 1", "+a.css.map", "a.js.map?"),
+            (
+                "one was there, in another folder",
+                "a.js 1, b.js 1, c.js 1, d.js 1",
+                "+b/b.js.map, -a.js.map",
+                "b.js.map?",
+            ),
+            (
+                "an origin with many folders",
+                "a/1.js 1, b/1.js 1, c/1.js 1, d/1.js 1, e/1.js 1, f/1.js 1, g/1.js 1",
+                "",
+                "a/1.js.map? b/1.js.map? c/1.js.map? d/1.js.map? e/1.js.map?",
+            ),
+            (
+                "an origin that had none of five has none",
+                "a/1.js 1, b/1.js 1 > 1.js.map",
+                "-1.map, -2.map, -3.map, -4.map, -5.map",
+                "",
+            ),
+            (
+                "and one that had one among more has the rest",
+                "a/1.js 1, b/1.js 1 > 1.js.map",
+                "-1.map, -2.map, -3.map, -4.map, -5.map, +6.map",
+                "b/1.js.map a/1.js.map?",
+            ),
+            ("a name that is not a script's", "app 9", "", ""),
+        ] {
+            let list = |text: &'static str| text.split(", ").filter(|it| !it.is_empty());
+            let base = Url::parse(&format!("{JS}/")).unwrap();
+            let asked = list(asked).map(|it| {
+                let url = base.join(&it[1..]).unwrap();
+                (place_of(&url), it.starts_with('+'))
+            });
+            let mut missing = Missing::new(HashSet::new(), asked.collect(), vec![], vec![]);
+            for script in list(scripts) {
+                let mut words = script.split(' ');
+                let url = base.join(words.next().unwrap()).unwrap();
+                let size = words.next().unwrap().parse().unwrap();
+                let named = match (words.next(), words.next()) {
+                    (_, Some(name)) => Named::At(url.join(name).unwrap()),
+                    (Some(_), _) => Named::Inside,
+                    _ => Named::Nowhere,
+                };
+                let page = Url::parse("https://www.example.com/").unwrap();
+                missing.add_map(Uuid::new_v4(), &page, &url, size, &named);
+            }
+            let maps = missing.maps().into_iter().map(|it| {
+                let url = it.url.replace(&format!("{JS}/"), "");
+                let url = url.replace("https://shop.example.com", "");
+                url + if it.guessed { "?" } else { "" }
+            });
+            assert_eq!(maps.collect::<Vec<_>>().join(" "), expected, "{why}");
+        }
+    }
 
     // Each form is cut from the output of a real build, with other names in it.
     #[test]
@@ -957,7 +1219,7 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
         ] {
             let page = Url::parse("https://shop.example.com/account/orders").unwrap();
             // A Scope with every host in it.
-            let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
+            let mut missing = Missing::new(HashSet::new(), HashMap::new(), vec!["*".into()], Vec::new());
             let script = Url::parse(script).ok();
             let cut = Cell::new(false);
             let urls = super::named(script.as_ref(), &page, text, &cut);
@@ -976,7 +1238,8 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
         let script = Url::parse(script).unwrap();
         std::thread::spawn(move || {
             let page = Url::parse("https://shop.example.com/").unwrap();
-            let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
+            let mut missing =
+                Missing::new(HashSet::new(), HashMap::new(), vec!["*".into()], Vec::new());
             let cut = Cell::new(false);
             let urls = super::named(Some(&script), &page, &text, &cut);
             missing.add(Uuid::nil(), &page, &urls);

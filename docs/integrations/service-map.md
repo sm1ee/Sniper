@@ -341,6 +341,14 @@ the window. Sniper reads the names as Vite, Next.js (`_buildManifest.js`) and we
 write them, in a script or in a page. It guesses none, so an app that names its scripts
 another way has no line.
 
+The same button gets the source maps of the captured scripts, which have the code as it
+was written. A browser asks for one only while its developer tools are open. Sniper takes
+the address from the script's `sourceMappingURL` or its `SourceMap` header. Where a script
+names none, it tries `<script>.map` for the largest two scripts of a folder, and for the
+rest of the folder once one was there. A server that had none of five is not asked again.
+A map is kept up to 64 MB, and one press ends at 256 MB. A map is a row of HTTP alone: the
+Service Map and **Not called** read none.
+
 An answer in HTTP that has the GraphQL schema gives a row for each query and mutation
 that no request asked for yet, under whatever name. **Ask for the schema**, in the menu
 of a GraphQL request in HTTP, opens the question for it in Replay. A query opens with an

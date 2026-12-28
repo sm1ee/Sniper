@@ -1531,9 +1531,9 @@ impl Tools {
             let read = |origin: &str| map.origins.iter().any(|it| it.origin == origin);
             named.endpoints.retain(|it| read(&it.origin));
             let origin = |url: &str| sniper::service_map::canonical_origin(url);
-            named
-                .scripts
-                .retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
+            for all in [&mut named.scripts, &mut named.maps] {
+                all.retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
+            }
         }
         self.step("Read the service map", None, None).await;
         let named = not_called_text(&named, whole) + &not_loaded_text(&named);
@@ -2634,7 +2634,23 @@ fn not_called_text(list: &NotCalledList, whole: bool) -> String {
 }
 
 fn not_loaded_text(list: &NotCalledList) -> String {
-    let scripts = &list.scripts;
+    let (scripts, maps) = (&list.scripts, list.maps.len());
+    let mut text = scripts_text(list, scripts);
+    if maps > 0 {
+        let guessed = list.maps.iter().filter(|it| it.guessed).count();
+        text += &format!(
+            "\nSource maps, with the original source, that action target.service_map.scripts.get \
+             can also get: {maps}{}.\n",
+            match guessed {
+                0 => String::new(),
+                _ => format!(", {guessed} of them a guess"),
+            }
+        );
+    }
+    text
+}
+
+fn scripts_text(list: &NotCalledList, scripts: &[sniper::not_called::NotLoaded]) -> String {
     if scripts.is_empty() {
         return String::new();
     }
