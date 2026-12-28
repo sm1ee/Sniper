@@ -2416,6 +2416,9 @@ async fn run(
     let (token, session) = (bridge.token.clone(), bridge.session);
     let folder = bridge.place.folder.clone();
     let _keeping = matches!(kind, Kind::Omp | Kind::Opencode).then(|| Keeping::new(&agents));
+    // What the person wrote is kept before anything is done with it: Sniper can
+    // be killed long before the next save.
+    agents.save_so_far(session).await;
     let environment = agents.programs.environment().await;
     // Stopped while the login shell was read.
     if agents.session_of(&token).is_none() {
@@ -2489,6 +2492,7 @@ async fn run(
                     break;
                 };
                 working = true;
+                agents.save_so_far(session).await;
                 turn.pictures = agents.read_pictures(session, &turn.names).await;
                 heard = dialect.turn(turn);
             }
@@ -3357,6 +3361,20 @@ mod tests {
         assert!(kept.contains("And this") && !kept.contains(cut), "{kept}");
         let read = it.agents.file(it.session, "report.md").await;
         assert_eq!(read, Some((file, b"# One".to_vec())));
+    }
+
+    /// The next save by the clock is up to `SAVES_EVERY` away.
+    #[tokio::test]
+    async fn a_message_is_kept_before_the_program_has_it() {
+        let it = Fixture::new();
+        let path = it.dir.join(it.session.to_string()).join("agent.json");
+        it.write(Kind::Claude, "Hello");
+        it.answer().await;
+        it.write(Kind::Claude, "wait here");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("wait here"), "a kill now loses it: {kept}");
     }
 
     #[tokio::test]
