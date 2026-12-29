@@ -7066,6 +7066,7 @@ async fn forward_websocket_request(
     } else {
         ("history", http_record.id)
     };
+    let row = http_record.id;
     insert_and_persist_quiet(
         &state,
         &session,
@@ -7073,6 +7074,10 @@ async fn forward_websocket_request(
         "websocket upgrade transaction",
     )
     .await;
+    // Not by `store_record_and_scan`: it tells the auto scan, which sends.
+    if let Some(record) = session.store.shared(row).await {
+        scan_record_for_session(&state, &session, record);
+    }
     session
         .event_log
         .push_about(
@@ -15138,6 +15143,7 @@ mod tests {
     /// A WebSocket through the whole proxy to a server that echoes text.
     async fn relayed_websocket(
         state: &Arc<AppState>,
+        headers: &[(&'static str, &'static str)],
     ) -> (
         WebSocketStream<tokio::net::TcpStream>,
         tokio::task::JoinHandle<()>,
@@ -15169,10 +15175,43 @@ mod tests {
         while !head.ends_with(b"\r\n\r\n") {
             head.push(tunnel.read_u8().await.unwrap());
         }
-        let (socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
-            .await
-            .unwrap();
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let mut asks = format!("ws://{target}/live").into_client_request().unwrap();
+        for (name, value) in headers {
+            asks.headers_mut()
+                .insert(*name, HeaderValue::from_static(value));
+        }
+        let (socket, _) = tokio_tungstenite::client_async(asks, tunnel).await.unwrap();
         (socket, proxy)
+    }
+
+    // The row of the handshake was stored and never scanned, so only a Rescan
+    // listed what it shows.
+    #[tokio::test]
+    async fn the_handshake_of_a_websocket_is_scanned_as_it_comes() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-scan");
+        let session = state.session().await;
+        let headers = [
+            ("origin", "https://widget.example.net"),
+            ("cookie", "session=8f3b1c9d2e7a4f60"),
+        ];
+        let (mut socket, proxy) = relayed_websocket(&state, &headers).await;
+        let mut found = Vec::new();
+        for _ in 0..1200 {
+            found = session.scanner.list(None).await;
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let titles: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+        assert_eq!(titles, ["WebSocket opens for another site"]);
+        let row = session.store.get(found[0].record_id).await.unwrap();
+        assert_eq!(row.status, Some(101));
+        socket.close(None).await.unwrap();
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     async fn closed_websocket(session: &SessionContext) -> WebSocketSessionRecord {
@@ -15198,7 +15237,7 @@ mod tests {
         let saving = session.owned_persist_guard().await;
 
         let within = Duration::from_secs(30);
-        let (mut socket, proxy) = tokio::time::timeout(within, relayed_websocket(&state))
+        let (mut socket, proxy) = tokio::time::timeout(within, relayed_websocket(&state, &[]))
             .await
             .expect("a WebSocket opens while the session is saved");
         for index in 0..20 {
@@ -16544,7 +16583,7 @@ mod tests {
     async fn a_move_to_a_taken_port_closes_no_websocket() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-proxy-move-to-taken");
-        let (mut socket, proxy) = relayed_websocket(&state).await;
+        let (mut socket, proxy) = relayed_websocket(&state, &[]).await;
         let main = socket.get_ref().peer_addr().unwrap();
         state.set_active_proxy_addr(main).await;
         state.mark_proxy_listener_online();

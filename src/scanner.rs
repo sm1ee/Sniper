@@ -29,6 +29,7 @@ mod debug_pages;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
+mod opened_socket;
 mod quoted;
 pub(crate) mod returned_input;
 mod script_flows;
@@ -1599,6 +1600,7 @@ fn scan(
     }
     if config.is_rule_enabled("cors") {
         check_cors(record, &json, &mut findings);
+        findings.extend(opened_socket::finding(record));
     }
     if config.is_rule_enabled("server") {
         check_server_disclosure(record, &mut findings);

@@ -224,7 +224,12 @@ credentials, as **Low**. It is **Medium** where the answer has personal data and
 page of that site sent the request, which `Referer` and `Sec-Fetch-Site` tell: you
 put the Origin in, and the server took it.
 
-It also reads the first request of an OAuth sign-in: one without `state`, PKCE
+A WebSocket that opened for a page of another site, with a cookie that signs in, is
+**Low** there as well. The site may be allowed on purpose: **Try as another site…** in
+the menu of the finding shows whether any site may. One with a token in its address or
+its subprotocol is not listed, nor is one that Sniper sent.
+
+The `auth` rule also reads the first request of an OAuth sign-in: one without `state`, PKCE
 or `nonce`, one that goes back over HTTP, and one that returns the token in the
 address. Requests you send from Sniper do not count.
 

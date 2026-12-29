@@ -472,7 +472,7 @@ pub(super) const OF_ITS_KIND: [&str; 7] = [
 
 /// Whether a parameter has what a page of another site does not know. What a
 /// page calls its function is its own word.
-pub(super) fn is_secret(name: &str, value: &str) -> bool {
+pub(crate) fn is_secret(name: &str, value: &str) -> bool {
     let is_callback = name.to_ascii_lowercase().contains("callback") || name == "jsonp";
     if is_callback {
         return false;
