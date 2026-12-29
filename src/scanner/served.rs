@@ -894,7 +894,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         return;
     }
     if status == 200 {
-        findings.extend(source_map(record, response));
+        source_map(record, response, findings);
         findings.extend(open_database(record, response, path));
     }
     findings.extend(suggested_fields(record, response));
@@ -955,12 +955,19 @@ fn backup(
 }
 
 /// A source map that holds the sources, and not only of libraries.
-fn source_map(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
+fn source_map(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let body = &response.body_preview;
     if !beginning(body).contains("\"version\"") || !body.contains("\"sourcesContent\"") {
-        return None;
+        return;
     }
-    let mut files = crate::source_maps::of(response)?.files;
+    let Some(map) = crate::source_maps::of(response) else {
+        return;
+    };
+    let mut files = map.files;
     // Styles hold no code worth a look.
     let is_style = |name: &str| {
         [".css", ".scss", ".sass", ".less"]
@@ -970,7 +977,10 @@ fn source_map(record: &TransactionRecord, response: &MessageRecord) -> Option<Sc
     files.retain(|file| !file.library && !is_style(&file.name));
     let own = files.len();
     let count = if own == 1 { "file" } else { "files" };
-    Some(make_finding(
+    let Some(first) = files.first() else {
+        return;
+    };
+    findings.push(make_finding(
         record,
         Severity::Low,
         "info",
@@ -979,8 +989,9 @@ fn source_map(record: &TransactionRecord, response: &MessageRecord) -> Option<Sc
             "This source map has the code of {own} {count} of the app as it was written, with \
              its comments and the endpoints it knows."
         ),
-        truncate_evidence(&files.first()?.source, 120),
-    ))
+        truncate_evidence(&first.source, 120),
+    ));
+    findings.extend(credentials::in_a_source_map(record, &files));
 }
 
 /// GraphQL that corrects the name of a field, and so names it.

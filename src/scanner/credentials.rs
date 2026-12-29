@@ -33,6 +33,7 @@ const IN_A_SETTING: &str = "Password in a setting in response";
 const IN_A_FORM: &str = "Password in a form in response";
 const OF_A_COMMAND: &str = "Password of a command in response";
 const IN_BASE64: &str = "Private key in Base64 in response";
+const IN_A_MAP: &str = "Secret in the original source of a source map";
 /// How a form, a table or a person of another country calls a password.
 const PASSWORDS: &[&str] = &[
     "contrasena",
@@ -433,6 +434,7 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         IN_A_FORM => fields_of_a_form(text).map(|it| it.1).collect(),
         OF_A_COMMAND => of(&COMMAND, &[1]),
         IN_BASE64 => of(&KEY_IN_BASE64, &[1]),
+        IN_A_MAP => of(&IN_CODE, &[2]),
         _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
         _ => Vec::new(),
     }
@@ -1091,6 +1093,68 @@ fn private_jwk(
     })
 }
 
+/// A string that code gives a name ending so. In a map its quotes are escaped.
+static IN_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:secret|token|passw(?:or)?d|(?:api|private|secret|access|signing)_?key)"#,
+        r#"(?:\\?["'])?(?-u:\s){0,4}[:=](?-u:\s){0,4}\\?(["'`])([^\s"'`\\]{8,300})\\?["'`]"#,
+    ))
+    .expect("valid assignment")
+});
+
+/// What the names in a source map tell, and the script without them does not.
+pub(super) fn in_a_source_map(
+    record: &TransactionRecord,
+    files: &[crate::source_maps::File],
+) -> Vec<ScannerFinding> {
+    // What a browser may know, and code that runs on nobody's server.
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)public|publishable|csrf|xsrf|captcha|maps|firebase|storage|cookie|header|anon|mock|fake|dummy|test|example")
+            .expect("valid")
+    });
+    let mut found = Vec::new();
+    for file in files {
+        let text = file.text.as_deref().unwrap_or("");
+        if OPEN.is_match(&file.name) || file.name.contains(".stories.") {
+            continue;
+        }
+        for it in IN_CODE.captures_iter(text) {
+            let (Some(whole), Some(value)) = (it.get(0), it.get(2)) else {
+                continue;
+            };
+            let before = text[..whole.start()].trim_end_matches(is_of_a_name);
+            let upto_value = &text[before.len()..value.start() - 1];
+            let name = &upto_value[..upto_value.find(|it| !is_of_a_name(it)).unwrap_or(0)];
+            let is_a_password = name.to_ascii_lowercase().contains("passw");
+            let digits = value.as_str().bytes().filter(u8::is_ascii_digit).count();
+            let counts = if is_a_password {
+                password_value_looks_like_secret(value.as_str(), true, true)
+            } else {
+                digits >= 2 && generic_secret_value_looks_like_secret(value.as_str())
+            };
+            if !counts || OPEN.is_match(name) || value.as_str().contains("${") {
+                continue;
+            }
+            found.push(make_finding(
+                record,
+                Severity::Medium,
+                "disclosure",
+                IN_A_MAP,
+                format!("{} gives {name} a value in the code. The name says that it is a secret, and whoever loads the map has it.", file.name),
+                upto_value,
+            ));
+            if found.len() == 20 {
+                return found;
+            }
+        }
+    }
+    found
+}
+
+fn is_of_a_name(it: char) -> bool {
+    it.is_alphanumeric() || matches!(it, '_' | '$')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1492,6 +1556,17 @@ mod tests {
                 phone,
                 format!(r#"{{"resetLink":"https://example.com/reset?token={token}"}}"#),
             ),
+            // No code of the person, and one that was wrong.
+            (
+                "/password/forgot",
+                r#"{"country_code":"8200","zip_code":"94107","code":"KR"}"#,
+                format!(r#"{{"resetToken":"{token}"}}"#),
+            ),
+            (
+                "/v1/otp/check",
+                r#"{"code":"111111"}"#,
+                r#"{"ok":false,"otpCode":"482913"}"#.to_string(),
+            ),
         ] {
             let found = listed(("POST", path, sent), JSON, &body);
             assert_eq!(found.len(), 1, "{body}: {found:?}");
@@ -1555,17 +1630,6 @@ mod tests {
                 "/v1/settings",
                 "",
                 r#"{"resetToken":"your_reset_token_here_1"}"#,
-            ),
-            // No code of the person, and one that was wrong.
-            (
-                "/password/forgot",
-                r#"{"country_code":"8200","zip_code":"94107","code":"KR"}"#,
-                format!(r#"{{"resetToken":"{token}"}}"#),
-            ),
-            (
-                "/v1/otp/check",
-                r#"{"code":"111111"}"#,
-                r#"{"ok":false,"otpCode":"482913"}"#.to_string(),
             ),
         ] {
             let found = listed(("POST", path, sent), JSON, body);
@@ -1790,6 +1854,79 @@ mod tests {
         let readme = "# Deploy\n\n    sshpass -p Birch_Stove88 ssh a\n";
         let found = listed(("GET", "/shop/README.md", ""), TEXT, readme);
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_secret_that_the_original_source_names_counts() {
+        let map = |file: &str, code: &str| {
+            json!({ "version": 3, "sources": [file], "sourcesContent": [code],
+                    "names": [], "mappings": "AAAA" })
+            .to_string()
+        };
+        let listed = |body: &str| -> Vec<ScannerFinding> {
+            let asked = ("GET", "/a.js.map", "");
+            let response = json!({ "headers": [], "body_preview": body, "content_type": JSON });
+            let mut record = TransactionRecord::http(
+                chrono::Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                asked.1.into(),
+                Some(200),
+                1,
+                serde_json::from_value(json!({ "headers": [], "body_preview": "" })).unwrap(),
+                Some(serde_json::from_value(response).unwrap()),
+                vec![],
+                None,
+                None,
+            );
+            record.path = asked.1.into();
+            let found = scan_transaction(&record, &ScannerConfig::default());
+            found
+                .into_iter()
+                .filter(|it| it.title == IN_A_MAP)
+                .collect()
+        };
+        let value = "dsk_int_7f3a9c21d8e04b66a1c5";
+        for (code, name) in [
+            (
+                format!("import a from './a';\nexport const INTERNAL_API_TOKEN = \"{value}\";\n"),
+                "INTERNAL_API_TOKEN = ",
+            ),
+            (
+                format!("const c = {{\n  clientSecret: '{value}',\n}};\n"),
+                "clientSecret: ",
+            ),
+            (
+                "db({ dbPassword: `Birch-Canoe17` })".to_string(),
+                "dbPassword: ",
+            ),
+        ] {
+            let body = map("webpack://shop/./src/api.ts", &code);
+            let found = listed(&body);
+            assert_eq!(found.len(), 1, "{code}");
+            assert_eq!(found[0].evidence, name, "{code}");
+            let hidden = secrets(&body, IN_A_MAP);
+            assert_eq!(hidden.len(), 1, "{code}");
+            assert!([value, "Birch-Canoe17"].contains(&&body[hidden[0].clone()]));
+            // Not in the code of a library, nor in that of a test.
+            for file in [
+                "webpack://shop/./node_modules/a/i.js",
+                "webpack://shop/./src/api.test.ts",
+            ] {
+                assert!(listed(&map(file, &code)).is_empty(), "{file}");
+            }
+        }
+        for code in [
+            format!("export const PUBLIC_KEY = '{value}', MAPS_API_KEY = '{value}';"),
+            "const TOKEN = process.env.INTERNAL_API_TOKEN;".to_string(),
+            "const ACCESS_TOKEN = 'shop.access-token.v2';\nconst t = { password: 'Your password' };".to_string(),
+            format!("const header = {{ CSRF_TOKEN: '{value}' }};"),
+            "const API_KEY = 'your_api_key_goes_here_01';".to_string(),
+        ] {
+            let found = listed(&map("webpack://shop/./src/api.ts", &code));
+            assert!(found.is_empty(), "{code}: {found:?}");
+        }
     }
 
     #[test]
