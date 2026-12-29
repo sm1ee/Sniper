@@ -93,12 +93,19 @@ async fn a_large_answer_is_not_copied_again_and_again() {
         loop {
             let (mut client, _) = server.accept().await.unwrap();
             let mut request = [0; 4096];
-            let _ = client.read(&mut request).await.unwrap();
+            let read = client.read(&mut request).await.unwrap();
+            // This one tells a length and sends almost nothing.
+            let stops = request[..read].starts_with(b"GET /stops");
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/javascript\r\n\
                  content-length: {BODY}\r\nconnection: close\r\n\r\n"
             );
             client.write_all(head.as_bytes()).await.unwrap();
+            if stops {
+                client.write_all(&body.as_bytes()[..9]).await.unwrap();
+                tokio::spawn(async move { client.read(&mut request).await });
+                continue;
+            }
             client.write_all(body.as_bytes()).await.unwrap();
         }
     });
@@ -146,5 +153,16 @@ async fn a_large_answer_is_not_copied_again_and_again() {
     let (asked, held) = since_the_last();
     println!("saved: {asked:.2} bodies asked for, {held:.2} held at once");
     assert!(asked < 8.0 && held < 7.0, "{asked:.2} and {held:.2}");
+
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let request = format!("GET http://{host}/stops HTTP/1.1\r\nhost: {host}\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    while !got.ends_with(b"\r\n\r\nfunction ") {
+        assert!(client.read_buf(&mut got).await.unwrap() > 0);
+    }
+    settled().await;
+    let (asked, _) = since_the_last();
+    assert_eq!(asked, 0.0, "bodies asked for by a length alone");
     let _ = std::fs::remove_dir_all(&data_dir);
 }

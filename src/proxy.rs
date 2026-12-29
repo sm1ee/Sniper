@@ -8832,9 +8832,8 @@ async fn stream_upstream_response_body(
             }
         }
         let mut upstream = futures_util::stream::iter(here).chain(upstream);
-        // Grown as it comes, a body asks for four times its bytes.
-        let told = length.map_or(0, |length| length.min(context.max_preview as u64));
-        let mut preview = Vec::with_capacity(told as usize);
+        let told = length.map_or(0, |length| length.min(context.max_preview as u64)) as usize;
+        let mut preview = Vec::with_capacity(told.min(64 * 1024));
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
@@ -8878,6 +8877,13 @@ async fn stream_upstream_response_body(
                         Some(Ok(frame)) => {
                             if let Some(bytes) = frame.data_ref() {
                                 body_size = body_size.saturating_add(bytes.len());
+                                // By doubling, a body asks for four times its bytes;
+                                // at once, a server gets the memory for a length alone.
+                                let needed = preview.len() + bytes.len();
+                                if needed > preview.capacity() && needed <= told {
+                                    let room = (8 * preview.capacity()).clamp(needed, told);
+                                    preview.reserve_exact(room - preview.len());
+                                }
                                 append_body_preview(&mut preview, bytes, context.max_preview);
                             } else if let Some(trailers) = frame.trailers_ref() {
                                 context.response_trailers.extend(trailers.clone());
