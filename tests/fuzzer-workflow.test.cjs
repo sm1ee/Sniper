@@ -64,8 +64,8 @@ test("payload validation uses UTF-8 bytes and Rust's single trailing-CR normaliz
   });
   assert.equal(workflow.validatePayloads([]).valid, false);
   assert.equal(workflow.validatePayloads([null]).valid, false);
-  assert.equal(workflow.validatePayloads(Array(5000).fill("")).valid, true);
-  assert.match(workflow.validatePayloads(Array(5001).fill("")).errors[0], /5000/);
+  assert.equal(workflow.validatePayloads(Array(10000).fill("")).valid, true);
+  assert.match(workflow.validatePayloads(Array(10001).fill("")).errors[0], /10000/);
   assert.equal(workflow.validatePayloads(["😀".repeat(16384)]).valid, true);
   assert.match(workflow.validatePayloads(["😀".repeat(16385)]).errors[0], /65536 bytes/);
   assert.equal(workflow.validatePayloads(Array(64).fill("a".repeat(65536))).valid, true);
@@ -105,7 +105,8 @@ test("numeric ranges are inclusive when reachable and support safe descending in
   assert.deepEqual(workflow.numericRange(3, 3, -5), ["3"]);
   assert.deepEqual(workflow.numericRange(Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER), ["9007199254740990", "9007199254740991"]);
   assert.deepEqual(workflow.numericRange(-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), ["-9007199254740991", "0", "9007199254740991"]);
-  assert.equal(workflow.numericRange(1, 5000).length, 5000);
+  // Every code of four digits.
+  assert.equal(workflow.numericRange("0000", "9999").length, 10000);
   // A code of four digits: the server knows 0099 and not 99.
   assert.deepEqual(workflow.numericRange("0098", "0101"), ["0098", "0099", "0100", "0101"]);
   assert.deepEqual(workflow.numericRange("10", "08", "-1"), ["10", "09", "08"]);
@@ -113,7 +114,7 @@ test("numeric ranges are inclusive when reachable and support safe descending in
 });
 
 test("numeric ranges reject unsafe, fractional, missing, zero-step, reverse and oversized ranges before allocating", () => {
-  for (const args of [["", 10, 1], [0, 1, ""], [1.2, 3, 1], [1, 3, 0], [1, 3, -1], [3, 1, 1], [1, 5001, 1], ["1e2", 200, 1], [false, 1, 1], [Infinity, 5, 1], [Number.MAX_SAFE_INTEGER + 1, 2, 1]]) {
+  for (const args of [["", 10, 1], [0, 1, ""], [1.2, 3, 1], [1, 3, 0], [1, 3, -1], [3, 1, 1], [1, 10001, 1], ["1e2", 200, 1], [false, 1, 1], [Infinity, 5, 1], [Number.MAX_SAFE_INTEGER + 1, 2, 1]]) {
     assert.throws(() => workflow.numericRange(...args), Error, String(args));
   }
 });

@@ -83,7 +83,7 @@ use crate::workspace::MAX_WORKSPACE_REPLAY_TABS;
 const MAX_WORKSPACE_REPLAY_HISTORY_ENTRIES_PER_TAB: usize = 500;
 const MAX_WORKSPACE_TEXT_FIELD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKSPACE_FUZZER_PAYLOAD_TEXT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_WORKSPACE_FUZZER_PAYLOAD_LINES: usize = 5_000;
+const MAX_WORKSPACE_FUZZER_PAYLOAD_LINES: usize = 10_000;
 /// The results whose values one read of the Fuzzer's column gives.
 const MAX_FUZZER_SHOWN_ROWS: usize = 100;
 const MAX_WORKSPACE_WS_HEADERS: usize = 200;

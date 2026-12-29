@@ -22897,7 +22897,7 @@ async function refreshFuzzerSavedRuns() {
 function reusableSniperPayloads(record) {
   const invalid = () => new Error("The payloads of this saved run cannot be read back. Its results still show.");
   const count = record.payload_count, markers = record.marker_count;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 5000
+  if (!Number.isSafeInteger(count) || count < 1 || count > 10000
     || !Number.isSafeInteger(markers) || markers < 1 || markers > 128
     || count * markers > 50000 || !Array.isArray(record.results)
     || record.results.length > count * markers) throw invalid();
@@ -22986,7 +22986,7 @@ async function readFuzzerSavedRun(action) {
       const payloadsText = !rows ? textOf(payloads)
         : rows[0].reduce((text, _, at) => SniperFuzzerWorkflow.withPayloadList(text, at, textOf(rows.map((row) => row[at]))), "");
       if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024
-        || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 5000) {
+        || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 10000) {
         throw new Error("This saved run is too large for the editors. Your draft was not replaced.");
       }
       const target = normalizeFuzzerTargetOverride(record.target);
@@ -24228,7 +24228,7 @@ function fuzzerPayloadTextWithinLimits(text, payloads) {
   if (new TextEncoder().encode(text).length > 4 * 1024 * 1024) {
     throw new Error("Payload editor text, including line separators, cannot exceed 4 MiB.");
   }
-  if (fuzzerPayloadCount(text) > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
+  if (fuzzerPayloadCount(text) > 10000) throw new Error("Fuzzer payload count cannot exceed 10000.");
   payloads = payloads || splitFuzzerPayloadLines(text);
   const check = SniperFuzzerWorkflow.validatePayloads(payloads);
   if (!check.valid) throw new Error(check.errors.join(" "));
@@ -24244,7 +24244,7 @@ function fuzzerPayloadsOf(text) {
 // Only Pitchfork shows the lists after the first. Where they are what is too
 // much, nobody could see why, and the server saves no draft with that many.
 function fuzzerPayloadsThatFit(text) {
-  const fits = (part) => fuzzerPayloadCount(part) <= 5000 && new TextEncoder().encode(part).length <= 4 * 1024 * 1024;
+  const fits = (part) => fuzzerPayloadCount(part) <= 10000 && new TextEncoder().encode(part).length <= 4 * 1024 * 1024;
   if (state.fuzzerAttackType === "pitchfork" || fits(text)) return text;
   const [first] = SniperFuzzerWorkflow.payloadLists(text);
   return fits(first) ? first : text;
@@ -24256,7 +24256,7 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const template = parseFuzzerRequestTemplate(raw);
   const payloadText = state.fuzzerPayloadsText || "";
   if (new TextEncoder().encode(payloadText).length > 4 * 1024 * 1024) throw new Error("Payload editor text, including line separators, cannot exceed 4 MiB.");
-  if (fuzzerPayloadCount(payloadText) > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
+  if (fuzzerPayloadCount(payloadText) > 10000) throw new Error("Fuzzer payload count cannot exceed 10000.");
   const payloads = fuzzerPayloadsOf(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
@@ -24739,7 +24739,7 @@ function applyFuzzerPayloadList(payloads, mode = "append") {
   if (!incoming.valid) throw new Error(incoming.errors.join(" "));
   const shown = fuzzerPayloadListText();
   const existing = mode === "replace" || !shown ? [] : fuzzerPayloadTextWithinLimits(shown);
-  if (existing.length + payloads.length > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
+  if (existing.length + payloads.length > 10000) throw new Error("Fuzzer payload count cannot exceed 10000.");
   const next = [...existing, ...payloads];
   const text = fuzzerPayloadsThatFit(fuzzerPayloadsTextWith(SniperFuzzerWorkflow.payloadText(next)));
   fuzzerPayloadTextWithinLimits(text);

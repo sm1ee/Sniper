@@ -21,7 +21,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const MAX_FUZZER_PAYLOADS: usize = 5_000;
+/// Every code of four digits.
+const MAX_FUZZER_PAYLOADS: usize = 10_000;
 const MAX_FUZZER_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_FUZZER_TOTAL_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FUZZER_MARKERS_PER_REQUEST: usize = 128;

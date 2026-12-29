@@ -9,7 +9,7 @@
   const POSITION = /\$payload\$|§([^§]*)§/g;
   const positions = value => [...String(value).matchAll(POSITION)];
   const limits = Object.freeze({
-    payloads: 5000,
+    payloads: 10000,
     payloadBytes: 64 * 1024,
     totalPayloadBytes: 4 * 1024 * 1024,
     markers: 128,

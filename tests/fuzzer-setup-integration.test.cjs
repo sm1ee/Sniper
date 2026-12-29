@@ -120,7 +120,7 @@ test('workspace text budget includes delimiters and a rejected load leaves the d
   assert.equal(workflow.validatePayloads(payloads).valid, true);
   assert.throws(() => f.c.applyFuzzerPayloadList(payloads, 'replace'), /including line separators/);
   assert.equal(f.state.fuzzerPayloadsText, 'x');
-  assert.throws(() => f.c.fuzzerPayloadTextWithinLimits('\n'.repeat(5001)), /5000/);
+  assert.throws(() => f.c.fuzzerPayloadTextWithinLimits('\n'.repeat(10001)), /10000/);
 });
 test('UTF-8 file loses the BOM it begins with, and keeps bare CR GUI delimiters, empty entries and literal whitespace', async () => {
   const f = fixture(), text = '\ufeff\ufeffa\r\n \r\r$&\n\ufeffb\n';
@@ -403,8 +403,8 @@ test("lists that only Pitchfork shows leave room for the one that another attack
   const lines = count => Array.from({ length: count }, (_, at) => `p${at}`);
   const chosen = value => ({ target: { value } });
   for (const [first, second, act] of [
-    [1, 1500, f => f.c.applyFuzzerPayloadList(lines(5000), 'replace')],
-    [4000, 1500, () => {}],
+    [1, 1500, f => f.c.applyFuzzerPayloadList(lines(10000), 'replace')],
+    [9000, 1500, () => {}],
   ]) {
     const f = fixture(), nodes = setupNodes(f), listeners = {};
     nodes.fuzzerAttackType = { options: [], addEventListener(type, listener) { listeners[type] = listener; } };
@@ -416,10 +416,10 @@ test("lists that only Pitchfork shows leave room for the one that another attack
     listeners.change(chosen('sniper'));
     act(f);
     f.c.renderFuzzerPayloadsEditor(); f.c.renderFuzzerSetup();
-    const count = Math.max(first, act.length && 5000);
+    const count = Math.max(first, act.length && 10000);
     assert.equal(nodes.fuzzerPreflightSummary.textContent, `${count.toLocaleString('en-US')} requests`);
     // The server saves no draft with more lines than that.
-    assert.ok(f.c.fuzzerPayloadCount(f.state.fuzzerPayloadsText) <= 5000);
+    assert.ok(f.c.fuzzerPayloadCount(f.state.fuzzerPayloadsText) <= 10000);
     const started = f.c.runFuzzerAttack(); f.pending.resolve(1); await started;
     assert.equal(f.requests[0].body.payloads.length, count);
   }
@@ -428,7 +428,7 @@ test("lists that only Pitchfork shows leave room for the one that another attack
   f.state.fuzzerPayloadsText = workflow.withPayloadList('a', 1, 'b');
   f.c.applyFuzzerPayloadList(['c']);
   assert.deepEqual(plain(workflow.payloadLists(f.state.fuzzerPayloadsText)), ['a\nc', 'b']);
-  assert.throws(() => f.c.applyFuzzerPayloadList(lines(5000)), /cannot exceed 5000/);
+  assert.throws(() => f.c.applyFuzzerPayloadList(lines(10000)), /cannot exceed 10000/);
   assert.deepEqual(plain(workflow.payloadLists(f.state.fuzzerPayloadsText)), ['a\nc', 'b']);
 });
 test('empty setup gives one actionable next step; running state remains honest', () => {
@@ -673,7 +673,7 @@ for (const invalid of ['range', 'payload-count', 'payload-size', 'combined-size'
     const generation = f.state._fuzzerFileGeneration;
     assert.throws(() => {
       if (invalid === 'range') f.c.applyFuzzerPayloadList(workflow.numericRange(1, 3, 0), 'replace');
-      else if (invalid === 'payload-count') f.c.applyFuzzerPayloadList(Array(5001).fill('a'), 'replace');
+      else if (invalid === 'payload-count') f.c.applyFuzzerPayloadList(Array(10001).fill('a'), 'replace');
       else if (invalid === 'payload-size') f.c.applyFuzzerPayloadList(['a'.repeat(65537)], 'replace');
       else f.c.applyFuzzerPayloadList(Array(64).fill('a'.repeat(65536)), 'replace');
     });
