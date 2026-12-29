@@ -882,6 +882,15 @@ fn has_the_app(head: &[u8]) -> bool {
         ))
         .expect("valid names")
     });
+    // It makes the tables of an app, and has nothing of them.
+    static A_MIGRATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|/)(?:migrations?/(?:.*/)?[uv]?\d[^/]*|",
+            // A module of Dolibarr.
+            r"htdocs/(?:.*/)?sql/llx_[^/]*)\.sql$",
+        ))
+        .expect("valid names")
+    });
     let names = names_in_an_archive(head);
     let has = |it: &str| names.iter().any(|name| name.contains(it));
     let has_joomla = || {
@@ -892,7 +901,7 @@ fn has_the_app(head: &[u8]) -> bool {
     };
     names
         .iter()
-        .any(|it| NAMES.is_match(it) && !is_of_a_sample(it))
+        .any(|it| NAMES.is_match(it) && !is_of_a_sample(it) && !A_MIGRATION.is_match(it))
         || has_joomla()
         || has("appsettings.Production.json") && has("web.config")
 }
@@ -2213,6 +2222,37 @@ mod tests {
                 zip,
                 &["administrator/com_shop/configuration.php", "site/shop.php"],
             ),
+            // A migration makes the tables, and nothing is in them.
+            (
+                "/downloads/supabase-starter.zip",
+                zip,
+                &[
+                    "kit/package.json",
+                    "kit/supabase/migrations/20260101120000_init.sql",
+                ],
+            ),
+            (
+                "/downloads/api-example.zip",
+                zip,
+                &["api/go.mod", "migrations/20240131120000_init.sql"],
+            ),
+            (
+                "/downloads/spring-demo.zip",
+                zip,
+                &[
+                    "demo/pom.xml",
+                    "demo/src/main/resources/db/migration/V20260101__init.sql",
+                ],
+            ),
+            // The tables of a module of Dolibarr.
+            (
+                "/files/module_shop-1.0.zip",
+                zip,
+                &[
+                    "htdocs/shop/class/shop.class.php",
+                    "htdocs/shop/sql/llx_shop.sql",
+                ],
+            ),
         ];
         for (path, pack, names) in nothing {
             let body = &pack(names);
@@ -2266,6 +2306,18 @@ mod tests {
             ),
             ("/shop_29.12.2026.zip", zip, &["shop/.env"], Medium),
             ("/a.zip", zip, &["shop/.env", "shop/shop-dump.sql"], High),
+            (
+                "/a.zip",
+                zip,
+                &[
+                    "shop/migrations/20260101_init.sql",
+                    "shop/shop-2026-12-29.sql",
+                ],
+                High,
+            ),
+            ("/a.zip", zip, &["migration/wp-config.php"], High),
+            ("/a.zip", zip, &["migration/shop-dump.sql"], High),
+            ("/a.zip", zip, &["htdocs/shop/shop.sql"], High),
             (
                 "/site.zip",
                 zip,
