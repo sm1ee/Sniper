@@ -52,8 +52,8 @@ const BETWEEN: Duration = Duration::from_millis(500);
 const IN_VAIN: usize = 5;
 /// Where no map of a folder is named, so many of its scripts are tried.
 const TRIED: usize = 2;
-/// What the maps of one press may come to, about in bytes.
-const MOST_OF_MAPS: usize = 256 * 1024 * 1024;
+/// What the answers to one press for maps may come to, about in bytes.
+const MOST_OF_MAPS: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
 /// What is read of one text: the names in it, and webpack's functions that make
 /// some, for each of which the text is searched again.
@@ -839,9 +839,12 @@ async fn get(
                 let is_there = matches!(record.status, Some(200..=299));
                 let busy = record.status.filter(|status| matches!(status, 429 | 503));
                 came.stopped_at = busy.map(|status| status.to_string());
+                if for_map {
+                    // Kept as whole as a map, whatever it is.
+                    came.size_of_maps += response.map_or(0, |it| it.body_preview.len());
+                }
                 if for_map && is_there && response.is_some_and(is_map) {
                     came.got.maps += 1;
-                    came.size_of_maps += response.map_or(0, |it| it.body_preview.len());
                 } else if !for_map && is_there && is_javascript_document(&url, &kind) {
                     came.got.read += 1;
                 } else {
@@ -1333,5 +1336,57 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             }
         }
         assert!(over.is_empty(), "{over:?}");
+    }
+
+    // Each answer to such a request is kept whole, whatever it is.
+    #[tokio::test]
+    async fn answers_that_are_no_maps_end_a_run_by_their_size_too() {
+        const MAP: &str = r#"{"version":3,"sources":[],"mappings":""}"#;
+        let shop = axum::Router::new()
+            .route("/0.js.map", axum::routing::get(|| async { MAP }))
+            .fallback(|| async { "x".repeat(600_000) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let shop = tokio::spawn(async move { axum::serve(listener, shop).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("sniper-maps-{}", Uuid::new_v4()));
+        let config = crate::config::AppConfig {
+            data_dir: dir.clone(),
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 1 << 10,
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let empty = crate::model::MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+        let script = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "http".into(),
+            host.clone(),
+            "/a.js".into(),
+            Some(200),
+            1,
+            empty,
+            None,
+            vec![],
+            None,
+            None,
+        );
+        let named_in = script.id;
+        session.store.insert(script).await;
+        let maps: Vec<_> = (0..6)
+            .map(|at| NotLoaded {
+                url: format!("http://{host}/{at}.js.map"),
+                named_in,
+                guessed: false,
+            })
+            .collect();
+        let getting = session.scripts_left.begin().unwrap();
+        let came = get(&state, &session, &maps, &getting, || true).await;
+        assert_eq!(came.says(), "1 of 3 source maps read. Stopped at 1 MB");
+        shop.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
