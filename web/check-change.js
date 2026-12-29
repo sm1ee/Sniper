@@ -72,7 +72,7 @@
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, run = null, plan = null, isDone = false, ours = "", fields = [];
+    let going = null, run = null, plan = null, isDone = false, usual = "", ours = "", fields = [];
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
     const offered = () => {
@@ -172,7 +172,10 @@
         look.value = before;
         return offerFields();
       }
-      look.value = ours = "";
+      // One of before is still right: it is not of who sends the write now.
+      if (!all.some((it) => it.request === usual)) usual = plan.looks[0]?.request ?? "";
+      look.value = ours = usual;
+      if (!plan.also_look && usual !== (plan.looks[0]?.request ?? "")) return offerFields();
       drawFields(shown);
       chooseLook();
       ready();
@@ -184,7 +187,7 @@
     function chooseLook() {
       if (isChosen() || !plan) return;
       const own = fields.some((it) => it.box.checked) && plan.also_look;
-      look.value = ours = (own || plan.looks[0])?.request ?? "";
+      look.value = ours = own ? own.request : usual;
     }
 
     async function offerFields() {
