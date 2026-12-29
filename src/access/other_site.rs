@@ -191,34 +191,8 @@ impl Script {
 
     /// The same of an answer that a browser lets a page of another site run.
     fn in_answer(answer: &TransactionRecord, is_same_site: bool) -> Option<Self> {
-        let response = answer.response.as_ref()?;
-        let header = |name: &str| {
-            response
-                .header_value(name)
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        };
-        let kind = header("content-type");
-        let kind = kind.split(';').next().unwrap_or_default().trim();
-        let is_kept_out = match header("x-content-type-options").trim() {
-            "nosniff" => !kind.ends_with("javascript") && !kind.ends_with("ecmascript"),
-            _ => {
-                kind == "text/csv"
-                    || ["image/", "audio/", "video/"]
-                        .iter()
-                        .any(|it| kind.starts_with(it))
-            }
-        };
-        let is_kept_out = is_kept_out
-            || match header("cross-origin-resource-policy").trim() {
-                "same-origin" => true,
-                "same-site" => !is_same_site,
-                _ => false,
-            };
-        if is_kept_out || !matches!(answer.status, Some(200..=299)) {
-            return None;
-        }
-        Self::of(&text(Some(response))?)
+        runs(answer, is_same_site)?;
+        Self::of(&text(answer.response.as_ref())?)
     }
 
     fn says(&self) -> String {
@@ -227,6 +201,38 @@ impl Script {
             Self::Sets(name) => format!("as a script it sets {name}"),
         }
     }
+}
+
+/// Whether an answer is a script by its type. None where a browser lets no page of another
+/// site run it.
+fn runs(answer: &TransactionRecord, is_same_site: bool) -> Option<bool> {
+    let response = answer.response.as_ref()?;
+    let header = |name: &str| {
+        response
+            .header_value(name)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let kind = header("content-type");
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    let is_script = kind.ends_with("javascript") || kind.ends_with("ecmascript");
+    let is_kept_out = match header("x-content-type-options").trim() {
+        "nosniff" => !is_script,
+        _ => {
+            kind == "text/csv"
+                || ["image/", "audio/", "video/"]
+                    .iter()
+                    .any(|it| kind.starts_with(it))
+        }
+    };
+    let is_kept_out = is_kept_out
+        || match header("cross-origin-resource-policy").trim() {
+            "same-origin" => true,
+            "same-site" => !is_same_site,
+            _ => false,
+        };
+    let is_one = !is_kept_out && matches!(answer.status, Some(200..=299));
+    is_one.then_some(is_script)
 }
 
 /// What to know the data of a script by: the name before the first value that the
@@ -1175,7 +1181,20 @@ impl Run {
             let count = origins.len();
             let what = if is_socket { "opens it" } else { "is allowed" };
             let says = format!("None of {count} origins of another site {what}.");
-            return Ok(Said::new(Came::NotFound, says));
+            let stays = |it: &Cookie| it.signs_in && matches!(it.goes, Goes::Held(_));
+            // It begins with something that tells nothing of what a page gets.
+            let is_untried = !self.plan.is_script
+                && runs(&first, false) == Some(true)
+                && !self.plan.cookies.iter().any(stays);
+            return Ok(match is_untried {
+                true => {
+                    let says = says
+                        + " It is a script, which a page of any site can run, and \
+                                       what such a page gets by that was not tried.";
+                    Said::new(Came::Unclear, says).by(&first)
+                }
+                false => Said::new(Came::NotFound, says),
+            });
         };
         let cookies = match origin.is_same_site || !is_own {
             // They all go along from there, or it got nothing by them.

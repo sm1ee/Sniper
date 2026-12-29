@@ -1162,6 +1162,79 @@ async fn a_script_with_the_data_of_the_person() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// One that begins with something else than its data was called safe, by its origins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_was_not_tried_as_one_is_told() {
+    fn gives(asked: &Asked, kind: &str, more: &[(&'static str, &str)]) -> Response {
+        let mut all = headers(more);
+        all.insert("content-type", kind.parse().unwrap());
+        let body = match asked.is_in() {
+            true => r#"var isLoggedIn = true; var user = {"email":"ada@example.com"};"#,
+            false => r#"var isLoggedIn = false; var user = {"email":""};"#,
+        };
+        (all, body).into_response()
+    }
+    const COUNT: &str = "None of 6 origins of another site is allowed.";
+    const UNTRIED: &str = "None of 6 origins of another site is allowed. It is a script, which a \
+                           page of any site can run, and what such a page gets by that was not \
+                           tried.";
+    let js: Shop = |it| gives(it, "application/javascript; charset=utf-8", &[]);
+    let table: [(&str, Shop, Option<&str>, &str); 7] = [
+        ("its cookie goes along", js, Some(NONE), UNTRIED),
+        ("nothing says how the cookie was set", js, None, UNTRIED),
+        (
+            "a script needs no more than its type",
+            |it| {
+                gives(
+                    it,
+                    "text/javascript",
+                    &[("x-content-type-options", "nosniff")],
+                )
+            },
+            Some(NONE),
+            UNTRIED,
+        ),
+        // No page of another site has the data then.
+        ("a cookie that stays", js, Some(LAX), COUNT),
+        (
+            "a script of the same origin alone",
+            |it| {
+                gives(
+                    it,
+                    "text/javascript",
+                    &[("cross-origin-resource-policy", "same-origin")],
+                )
+            },
+            Some(NONE),
+            COUNT,
+        ),
+        (
+            "a page",
+            |it| gives(it, "text/html", &[]),
+            Some(NONE),
+            COUNT,
+        ),
+        ("it is no script", |it| me(it, false), Some(NONE), COUNT),
+    ];
+    for (name, shop, set, says) in table {
+        let site = Site::with(shop).await;
+        let answer = site.tried("/session.js", &[("cookie", ADA)], set).await;
+        let came = if says == COUNT {
+            "not_found"
+        } else {
+            "unclear"
+        };
+        assert_eq!(
+            (&answer["says"], &answer["came"]),
+            (&json!(says), &json!(came)),
+            "{name}"
+        );
+        // The answer to the request as it is has the script.
+        assert_eq!(answer["shown_by"].is_string(), came == "unclear", "{name}");
+        assert!(site.findings().await.is_empty(), "{name}");
+    }
+}
+
 /// The agent reads the evidence, and Sniper hides a token from it by the name
 /// beside it: a value alone would go through.
 #[tokio::test(flavor = "multi_thread")]

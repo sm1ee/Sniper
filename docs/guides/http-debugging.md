@@ -982,9 +982,11 @@ over http are Low, and so is an answer that differs signed out by a true or fals
 
 Any page can run a script, whoever allows its origin. An answer that calls a function,
 as JSONP does, or that sets a variable, as in `var user = {…}`, is therefore asked for as
-a script too, with a `Referer` of another site and without one. It counts for nothing where a browser would not run it: with
-`X-Content-Type-Options: nosniff` and a type such as JSON, or with
-`Cross-Origin-Resource-Policy`.
+a script too, with a `Referer` of another site and without one. It counts for nothing
+where a browser would not run it: with `X-Content-Type-Options: nosniff` and a type such
+as JSON, or with `Cross-Origin-Resource-Policy`. A script that begins in another way, as
+with `var isLoggedIn = true;`, is not tried as one: where its cookie goes along, the
+result is unclear.
 
 A WebSocket is a row with status 101. Its server has to look at the origin itself: it is
 found when it opens for another site, and signed out it does not. Only the handshake goes
