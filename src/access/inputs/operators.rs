@@ -208,7 +208,7 @@ fn parts(request: &EditableRequest) -> Vec<String> {
 
 /// Each name and each value that says what a request does, beside its path. None where
 /// nobody can tell what its body says.
-pub(super) fn said(request: &EditableRequest) -> Option<Vec<(String, String)>> {
+fn said(request: &EditableRequest) -> Option<Vec<(String, String)>> {
     fn pairs(text: &str, said: &mut Vec<(String, String)>) {
         let plain = |it: &str| percent_decode(&it.replace('+', " "));
         for pair in text.split(['&', ';']) {
@@ -270,7 +270,7 @@ fn acts(word: &str) -> bool {
 }
 
 /// Whether the value of this name can be what the request does.
-fn chooses(name: &str) -> bool {
+pub(super) fn chooses(name: &str) -> bool {
     static CHOOSES: LazyLock<Regex> = LazyLock::new(|| {
         let text = "^(?:acao|accion|act|do|fn|handler|mode|op|rpc|task|verb|\
                     (?:cmd|command|func|method|oper|proc).*|(?:btn|form|soap|sub|user)?action.*)$";
@@ -294,7 +294,7 @@ impl Input {
         value: &str,
     ) -> (AtOnceRequest, String) {
         let mut asks = request.clone();
-        let (text, at) = (self.text(&mut asks), &self.at);
+        let (text, at) = (self.text(&mut asks.request), &self.at);
         let written = match self.part {
             Part::Json => {
                 let written = serde_json::json!({ sign: value }).to_string();

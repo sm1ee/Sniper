@@ -781,7 +781,10 @@ async fn a_header_that_a_value_adds_is_told() {
         ),
         (
             "/go?q=/account",
-            |q, _| leads(&format!("/shop{q}")),
+            |q, _| {
+                let to = [("location", format!("/shop{q}"))];
+                (StatusCode::FOUND, to, "Hello").into_response()
+            },
             |q| format!("302 Found\r\nlocation: /shop{q}"),
             "%0D%0A",
         ),

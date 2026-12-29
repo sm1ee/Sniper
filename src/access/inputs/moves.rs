@@ -37,7 +37,7 @@ impl Moves {
         Self::learn(answers).filter(|_| like == Some(true))
     }
 
-    fn learn(answers: &[Answer]) -> Option<Self> {
+    pub(super) fn learn(answers: &[Answer]) -> Option<Self> {
         let base = answers.first()?;
         let (mut led, mut members) = (HashSet::new(), HashSet::new());
         let is_json = answers.iter().all(is_json);

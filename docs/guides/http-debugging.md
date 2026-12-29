@@ -1055,16 +1055,23 @@ many requests go out: three, or six where the page changes by itself, at most 21
 value, and more for a value that is tried as a path, as an address or in a header. The
 host has to be in Scope.
 
+The captured answer is the measure. Where the request as it is gets another one by now, as
+for a link that was used, the check ends after one or two requests: capture it again.
+
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
 out: a few wrong ones can lock an account. So is a field that a captured page has as
-`type=password` and, beside a user in a request that can change data, a value such as
-`s3cret` under a name that Sniper does not know. Of a request that signs in, only the
-name of the user is tried.
+`type=password` and, in a request that can change data, a number of four to eight digits
+under a name that does not say what it counts. Of a request that signs in, only the name
+of the user is tried. The dialog and the result name what is left out: `Not tried: pin`.
 
-A request with a password, a code or a key goes out only when the server took it: not
-when the captured one was refused, by its status or by what the answer says, and the
-check ends with the first answer that refuses it as it is.
+A request with a password, a PIN or a code goes out with a wrong one first. Where that
+gets the captured answer too, nothing else goes out, since the captured one can have been
+refused. With a status of 401, 403, 423 or 429 in HTTP, it does not go out at all.
+
+In a request that can change data, names a user, or has a password, a code or a key, the
+request as it is goes out behind each two others: many servers lock an account at three
+wrong ones in a row.
 
 For each value **Check** sends, one after the other:
 
@@ -1087,7 +1094,8 @@ each time. What comes back unescaped is seen in one answer. At the end the reque
 out as it is once more, up to eight times after a reaction, and once in between where three
 answers in a row are the same new one. Where it gets another answer by then, as from a
 server that blocks or signs out the check, the values since are unclear and the check ends.
-A value that is refused as a wrong password is gets no other sign, and is unclear. So is
+In a sign-in, a value that the server refuses in another way than before, as with a 403
+behind a 401, gets no other sign, and is unclear. So is
 one where a 403 is another answer a second later, as from a limit that lets some requests
 pass.
 A value that reacted is then in
@@ -1192,7 +1200,7 @@ for others. A 429 or 503 ends the run, and so do three requests in a row without
 answer, but for those that find how long an address the server takes. It also ends when
 the request as it is gets another page than before, such as that of a filter in front:
 the result says how many names were asked for by then. **Stop** ends it too. A request
-with a password or a key that the server refused does not go out, as in Check inputs.
+with a password, a PIN or a code goes out with a wrong one first, as in Check inputs.
 
 ```bash
 sniper-cli findings guess-parameters --request 12 --dry-run

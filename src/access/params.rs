@@ -25,7 +25,10 @@ use super::{
     around::RULE,
     cache::shows_a_cache,
     ended_early,
-    inputs::{counted_in, is_secret, to_send_again, Answer, Asker, Counted, Ended, MOVES},
+    inputs::{
+        controls, is_secret, measure, secrets_in, to_send_again, wrong_ones, Answer, Asker, Ended,
+        Secret, MOVES,
+    },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
@@ -401,8 +404,9 @@ pub(crate) struct Plan {
     flags: Vec<&'static str>,
     /// How many of the names, from the first, the session has.
     of_the_session: usize,
-    /// What it has that a server counts the wrong ones of.
-    counted: Option<Counted>,
+    /// What it has that a server counts the wrong ones of, and what it got with them.
+    secrets: Vec<Secret>,
+    captured: Option<Answer>,
     /// The captured answer was one to somebody signed out.
     is_signed_out: bool,
 }
@@ -423,7 +427,7 @@ impl GuessParameters {
             ));
         }
         // Basic, or a PIN in a header, goes out with each name.
-        let counted = counted_in(session, &captured, &request.request).await?;
+        let secrets = secrets_in(session, &captured, &request.request).await?;
         let mut names: Vec<String> = Vec::new();
         let mut of_the_session = 0;
         let mut flags = Vec::new();
@@ -457,7 +461,8 @@ impl GuessParameters {
             names,
             flags,
             of_the_session,
-            counted,
+            captured: measure(&captured),
+            secrets,
             is_signed_out: looks_signed_out(&captured),
         })
     }
@@ -497,9 +502,15 @@ impl Plan {
         self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME
     }
 
+    /// What goes out beside the names.
+    pub(crate) fn tries(&self) -> Vec<String> {
+        wrong_ones(&self.secrets).collect()
+    }
+
     /// How many go out where no name does anything.
     fn usual(&self) -> usize {
-        3 + groups(&self.names, self.room()).len() + 2 * self.flags().count()
+        let wrong = controls(&self.secrets).count();
+        3 + wrong + groups(&self.names, self.room()).len() + 2 * self.flags().count()
     }
 
     /// The request with these names, and each with its value. Two that no app has
@@ -1524,6 +1535,10 @@ async fn guessed(
         "in": plan.part,
         "names": plan.names(),
     });
+    let tries = plan.tries();
+    if !tries.is_empty() {
+        answer["tries"] = tries.into();
+    }
     if asked.preview {
         answer["preview"] = true.into();
         answer["of_the_session"] = plan.of_the_session.into();
@@ -1537,7 +1552,7 @@ async fn guessed(
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
         let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
-        asker.counted = plan.counted.clone();
+        (asker.secrets, asker.captured) = (plan.secrets.clone(), plan.captured.clone());
         let outcome = serde_json::json!(Run::go(asker, plan).await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {
             answer[name] = value.clone();

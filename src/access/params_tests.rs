@@ -1293,6 +1293,10 @@ async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
         let mut record = app.session.store.get(id).await.unwrap();
         (record.id, record.status) = (Uuid::new_v4(), Some(401));
         let refused = record.id;
+        app.session.store.insert(record.clone()).await;
+        let shoes = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"Shoes", 5);
+        (record.id, record.status, record.response) = (Uuid::new_v4(), Some(200), Some(shoes));
+        let id = record.id;
         app.session.store.insert(record).await;
         for more in [
             json!({ "preview": true }),
@@ -1304,10 +1308,27 @@ async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
         }
         let before = sent(&app).await.len();
         assert_eq!(before, usize::from(name == "x-pin"));
+        // The status says it of one, and a wrong one goes out first of the other.
+        let goes = 1 + usize::from(name == "x-pin");
         // It was right when it was captured.
         let answer = run(&app, id, json!({})).await.unwrap();
-        assert_eq!(sent(&app).await.len(), before + 1, "{answer}");
+        assert_eq!(sent(&app).await.len(), before + goes, "{answer}");
         let says = answer["says"].as_str().unwrap();
         assert!(says.starts_with("Stopped"), "{answer}");
     }
+    // It has the same words for each, so nobody knows whether the captured one was right.
+    let app = serve(|_| status(200, "Wrong PIN")).await;
+    let id = app.walk("/search?q=shoe", &[("x-pin", "4711")]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    let wrong = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"Wrong PIN", 9);
+    (record.id, record.response) = (Uuid::new_v4(), Some(wrong));
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let plan = run(&app, id, json!({ "preview": true })).await.unwrap();
+    assert_eq!(plan["tries"][0], "x-pin: one request with a wrong one");
+    let says = run(&app, id, json!({})).await.unwrap()["says"].clone();
+    let why =
+        "Stopped: a wrong x-pin gets the same answer, so nothing else goes out: each request \
+               can count as a wrong one.";
+    assert_eq!((says, sent(&app).await.len()), (json!(why), 1));
 }

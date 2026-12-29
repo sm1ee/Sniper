@@ -1513,13 +1513,14 @@ async fn guess_parameters(
     }
     let plan = asked.plan(session, state).await?;
     let request = line(&plan.request.request, None);
+    let more: String = plan.tries().into_iter().map(|it| it + "\n").collect();
     let mut act = Act::asks(
         format!("Guess parameters at {}?", plan.place),
         "Send",
         format!("Guessed the parameters of {}", short(&request, 200)),
     )
     .detail(format!(
-        "{request}\n{} in {}\nAt most {}, one after the other",
+        "{request}\n{} in {}\n{more}At most {}, one after the other",
         count_of(plan.names(), "name"),
         match plan.part {
             Part::Query => "the query",

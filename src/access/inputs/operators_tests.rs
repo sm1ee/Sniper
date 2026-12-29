@@ -5,7 +5,7 @@ use serde_json::{json, Map};
 
 use super::super::{
     super::tests::App,
-    tests::{escaped, leads, listed, page, post, run, status},
+    tests::{answered, escaped, leads, listed, page, post, run, status},
     *,
 };
 use crate::model::HeaderRecord;
@@ -28,14 +28,18 @@ fn fields(text: &str) -> Value {
     fields.into()
 }
 
+/// It takes the right password alone, or nobody could tell that the captured one was.
 async fn serve(shop: Shop) -> App {
-    let asked = Arc::new(AtomicUsize::new(0));
+    // The captured answer comes before the first one.
+    let asked = Arc::new(AtomicUsize::new(usize::MAX));
     App::with(axum::Router::new().fallback(move |uri: Uri, body: Bytes| {
-        let at = asked.fetch_add(1, Ordering::SeqCst);
         let body = String::from_utf8(body.to_vec()).unwrap();
         let text = uri.query().unwrap_or(&body);
-        let got = serde_json::from_str(text).unwrap_or_else(|_| fields(text));
-        async move { shop(&got, at) }
+        let got: Value = serde_json::from_str(text).unwrap_or_else(|_| fields(text));
+        let password = got.get("password").or(got.get("userPw"));
+        let is_right = password.is_none_or(|it| it == "s3" || it == "Reset7");
+        let at = is_right.then(|| asked.fetch_add(1, Ordering::SeqCst));
+        async move { at.map_or_else(|| status(401, "Wrong password"), |at| shop(&got, at)) }
     }))
     .await
 }
@@ -63,7 +67,11 @@ fn signs_in(got: &Value) -> Option<&'static str> {
 }
 
 fn token(at: usize) -> String {
-    format!("{}-{}", ["ab", "cd", "ef", "gh", "ij"][at % 5], at * 7919)
+    format!(
+        "{}-{}",
+        ["ab", "cd", "ef", "gh", "ij"][at % 5],
+        at.wrapping_mul(7919)
+    )
 }
 
 const LOGIN: &str = r#"{"email":"bob@example.com","password":"s3"}"#;
@@ -135,7 +143,7 @@ async fn asks(app: &App, method: &str, path: &str, kind: &'static str, body: &st
     (record.id, record.path) = (Uuid::new_v4(), path.to_string());
     let id = record.id;
     app.session.store.insert(record).await;
-    id
+    answered(app, id).await
 }
 
 #[tokio::test]
@@ -468,19 +476,22 @@ async fn the_requests_for_it_are_counted() {
         match () {
             () if sign > 0 => status(500, &"no ".repeat(sign)),
             () if asks.starts_with("id[$eq]=1002&") => page("All".into()),
-            () if asks.starts_with("id=1002&") => page(String::new()),
+            () if asks == "id=1002&password=s3" => page(String::new()),
             () => page("None".into()),
         }
     });
     let app = App::with(router).await;
     let id = asks(&app, "POST", "/login", FORM, "id=1002&password=s3").await;
     let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
-    assert_eq!(answer["says"], "1 of 1 value reacted.", "{answer}");
-    // Twice as it is, all that a value takes, and eight times at the end or less.
-    let most = 2 + MOST_FOR_A_VALUE + MOST_FOR_AN_OPERATOR;
+    let says = "1 of 1 value reacted. Not tried: password.";
+    assert_eq!(answer["says"], says, "{answer}");
+    // One with a wrong password, twice as it is, all that a value takes with one as it is
+    // behind each two, and eight times at the end or less.
+    let changed = MOST_FOR_A_VALUE + MOST_FOR_AN_OPERATOR;
+    let most = 3 + changed + changed / WRONG_IN_A_ROW;
     let sent = answer["sent"].as_u64().unwrap() as usize;
     assert!(
-        (most + 1..=most + 1 + IF_IT_MOVES).contains(&sent),
+        (most - 2..=most + 1 + IF_IT_MOVES).contains(&sent),
         "{answer}"
     );
 }

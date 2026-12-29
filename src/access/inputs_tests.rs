@@ -201,6 +201,29 @@ pub(super) async fn browsed(app: &App, path: &str, page: Page) -> Uuid {
     id
 }
 
+/// Puts what the app answers now into a captured request.
+pub(super) async fn answered(app: &App, id: Uuid) -> Uuid {
+    let mut record = app.session.store.get(id).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy();
+    let client = client.redirect(reqwest::redirect::Policy::none());
+    let method = record.method.parse().unwrap();
+    let client = client.build().unwrap();
+    let mut asks = client.request(method, format!("http://{}{}", app.shop, record.path));
+    for it in &record.request.headers {
+        asks = asks.header(&it.name, &it.value);
+    }
+    let asks = asks.body(record.request.body_preview.clone());
+    let its = asks.send().await.unwrap();
+    let (status, headers) = (its.status().as_u16(), its.headers().clone());
+    let body = its.bytes().await.unwrap();
+    let answer = MessageRecord::from_headers_and_body(&headers, &body, 1 << 16);
+    (record.id, record.status) = (Uuid::new_v4(), Some(status));
+    record.response = Some(answer);
+    let id = record.id;
+    app.session.store.insert(record).await;
+    id
+}
+
 /// What a check of `path` says, and that it kept to what it counted.
 async fn says(app: &App, path: &str) -> (String, Vec<String>) {
     says_of(app, app.walk(path, &[("cookie", ADA)]).await).await
@@ -858,7 +881,7 @@ async fn nothing_is_written_in_doubt() {
             "/me?q=ada",
             |_, at| {
                 Json(match at {
-                    0..=6 => json!({ "name": "ada", "left": 7 - at }),
+                    0..=6 | CAPTURED => json!({ "name": "ada", "left": 7 - at.min(7) }),
                     _ => json!({ "error": "Too many requests" }),
                 })
                 .into_response()
@@ -1262,7 +1285,7 @@ async fn no_value_cuts_the_end_off_a_statement() {
     }
 }
 
-// Four wrong ones, and the right one opens nothing any more.
+// Three wrong ones in a row, and the right one opens nothing any more.
 #[tokio::test]
 async fn no_check_locks_an_account() {
     let router = axum::Router::new().fallback(|body: String| async move {
@@ -1272,9 +1295,15 @@ async fn no_check_locks_an_account() {
             .collect();
         let of = |name: &str| fields.get(name).map(String::as_str);
         match (of("name"), of("pass"), of("certNo")) {
-            _ if WRONG.load(Ordering::SeqCst) > 3 => page("Blocked".to_string()),
-            (Some("bob"), Some("s3"), _) => page("Hello bob".to_string()),
-            (.., Some("483920")) => page("Verified".to_string()),
+            _ if WRONG.load(Ordering::SeqCst) > 2 => page("Blocked".to_string()),
+            (Some("bob"), Some("s3"), _) => {
+                WRONG.store(0, Ordering::SeqCst);
+                page("Hello bob".to_string())
+            }
+            (.., Some("483920")) => {
+                WRONG.store(0, Ordering::SeqCst);
+                page("Verified".to_string())
+            }
             (Some(name), ..) if name != "bob" => page("Unknown".to_string()),
             _ => {
                 WRONG.fetch_add(1, Ordering::SeqCst);
@@ -1292,8 +1321,10 @@ async fn no_check_locks_an_account() {
         (record.id, record.path) = (Uuid::new_v4(), path.to_string());
         let id = record.id;
         app.session.store.insert(record).await;
+        let id = answered(&app, id).await;
         let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
-        assert_eq!(answer["says"], "Nothing reacted.", "{answer}");
+        let says = answer["says"].as_str().unwrap();
+        assert!(says.starts_with("Nothing reacted. Not tried: "), "{answer}");
         for (row, _) in app.sent().await {
             let shown = row.response.unwrap().body_preview;
             assert!(!shown.contains("Blocked"), "{path}: {shown}");
@@ -1306,46 +1337,104 @@ async fn no_check_locks_an_account() {
 async fn a_sign_in_that_was_refused_is_not_sent_again() {
     let app = serve(|q, _| results(q)).await;
     let form = "application/x-www-form-urlencoded";
-    for (path, body, status, location, goes_out) in [
-        ("/login", "user=bob&pass=wrong", 401, "", false),
-        (
-            "/login",
-            "user=bob&pass=wrong",
-            302,
-            "/login?error=1",
-            false,
-        ),
-        (
-            "/oauth/token",
-            "username=bob&password=wrong",
-            400,
-            "",
-            false,
-        ),
-        ("/cert/check", "certNo=000000&phone=010", 422, "", false),
-        ("/login", "user=bob&pass=s3", 302, "/home", true),
-        ("/login", "user=bob&pass=s3", 302, "/login/otp", true),
-        ("/verify", "otpToken=000000&phone=010", 400, "", false),
-        ("/search", "q=shoe&csrf_token=ab12cd34ef56", 403, "", true),
+    for (body, status, goes_out) in [
+        ("user=bob&pass=wrong", 401, false),
+        ("user=bob&pass=wrong", 403, false),
+        ("user=bob&apiKey=wrong", 403, false),
+        ("phone=010&parcel=0000", 429, false),
+        ("q=shoe&csrf_token=ab12cd34ef56", 403, true),
     ] {
         let id = post(&app, "POST", form, body).await;
         let mut record = app.session.store.get(id).await.unwrap();
-        (record.id, record.path) = (Uuid::new_v4(), path.to_string());
-        record.status = Some(status);
-        let headers = &mut record.response.as_mut().unwrap().headers;
-        let (name, value) = ("Location".to_string(), location.to_string());
-        headers.extend((!location.is_empty()).then_some(HeaderRecord { name, value }));
+        (record.id, record.status) = (Uuid::new_v4(), Some(status));
         let id = record.id;
         app.session.store.insert(record).await;
         let before = app.sent().await.len();
         let answer = run(&app, id, json!({ "can_change": true })).await;
-        let case = format!("{path} {status} {location}: {answer:?}");
+        let case = format!("{body} {status}: {answer:?}");
         assert_eq!(answer.is_ok(), goes_out, "{case}");
         if let Err(why) = answer {
             assert!(why.contains("can lock an account"), "{case}");
             assert_eq!(app.sent().await.len(), before, "{case}");
         }
     }
+}
+
+// It was accepted once, and nothing that is said of it now is of its values.
+#[tokio::test]
+async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
+    let cases: [(&str, Page, &str, usize); 5] = [
+        (
+            "an invitation that was used",
+            |_, at| match at {
+                CAPTURED => page("Welcome".to_string()),
+                _ => status(410, "Gone"),
+            },
+            "Stopped: the request as it is answers 410 now.",
+            1,
+        ),
+        (
+            "an order that was paid",
+            |_, at| match at {
+                CAPTURED => Json(json!({ "ok": true })).into_response(),
+                _ => status(409, "It is paid"),
+            },
+            "Stopped: the request as it is answers 409 now.",
+            1,
+        ),
+        (
+            "the same in a page",
+            |_, at| match at {
+                CAPTURED => page("Your order is on its way".to_string()),
+                _ => page("This order was paid before".to_string()),
+            },
+            "Stopped: the request as it is gets another answer now.",
+            2,
+        ),
+        (
+            "a number that is another one",
+            |_, at| Json(json!({ "result": i32::from(at == CAPTURED) })).into_response(),
+            "Stopped: the request as it is gets another answer now.",
+            2,
+        ),
+        // It changes by itself, and all that holds still is as it was.
+        (
+            "a page with a clock",
+            |_, at| page(format!("12 orders. It is {at} past noon.")),
+            "Nothing reacted.",
+            0,
+        ),
+    ];
+    for (what, page, expected, sent) in cases {
+        let app = serve(page).await;
+        let id = browsed(&app, "/order?q=ada", page).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        assert_eq!(answer["says"], expected, "{what}: {answer}");
+        assert!(sent == 0 || answer["sent"] == sent, "{what}: {answer}");
+    }
+}
+
+// Ten wrong ones under a name that nobody knows lock an account in a GET too.
+#[tokio::test]
+async fn no_more_than_two_wrong_ones_go_out_in_a_row() {
+    static IN_A_ROW: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+    let router = axum::Router::new().fallback(|uri: Uri| async move {
+        if uri.query().unwrap().contains("geheim=s3cret&") {
+            IN_A_ROW.store(0, Ordering::SeqCst);
+            return page("Orders".to_string());
+        }
+        MOST.fetch_max(
+            1 + IN_A_ROW.fetch_add(1, Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        status(401, "Who is it?")
+    });
+    let app = App::with(router).await;
+    let path = "/export?user=bob&geheim=s3cret&format=csv";
+    let (told, reacted) = says(&app, path).await;
+    assert_eq!((&*told, reacted.len()), ("Nothing reacted.", 0));
+    assert_eq!(MOST.load(Ordering::SeqCst), WRONG_IN_A_ROW);
 }
 
 #[tokio::test]

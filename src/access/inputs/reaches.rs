@@ -226,7 +226,9 @@ impl Plan {
             let names: Vec<_> = names.map(|(it, _)| &*it.name).collect();
             (!names.is_empty()).then(|| format!("{}: {}", names.join(", "), reach.says()))
         };
-        Reach::ALL.into_iter().filter_map(line).collect()
+        let reaches = Reach::ALL.into_iter().filter_map(line);
+        let more = wrong_ones(&self.secrets).chain(self.not_tried());
+        reaches.chain(more).collect()
     }
 }
 
