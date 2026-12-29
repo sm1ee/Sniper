@@ -52,6 +52,26 @@ test("the focus goes back to where it was before the item that was chosen runs",
   assert.equal(leave({ type: "click" }, { walked: false }), "list");
 });
 
+// "Save sign-in…" and "New group…" put a field in place of the menu. It took the
+// focus with it when it went, and the next Tab began at the top of the page.
+test("the focus goes back to where it was after a name was given or left", () => {
+  const press = (key, value = "Alice") => {
+    const list = { name: "list", focus() { document.activeElement = this; } };
+    const document = { activeElement: list };
+    const input = { name: "field", value, select() {}, focus() { document.activeElement = this; }, addEventListener: (_, handler) => { input.press = handler; } };
+    const c = loadFunctions(["askReplayGroupName", "normalizeReplayTabCustomLabel", "escapeHtml"], {
+      document, sessionContextMenuEl: { querySelector: () => input }, closeSessionContextMenu() { document.activeElement = null; },
+    });
+    c.askReplayGroupName(null, "", () => {});
+    input.press({ key, stopPropagation() {} });
+    return document.activeElement?.name;
+  };
+  assert.equal(press("Enter"), "list");
+  assert.equal(press("Escape"), "list");
+  assert.equal(press("a"), "field");
+  assert.equal(press("Enter", ""), "field");
+});
+
 // The ⋯ menus are <details>: Esc left them open, and in Settings it closed the
 // dialog around them instead.
 test("Esc closes an open ⋯ menu alone, before the dialog around it", () => {

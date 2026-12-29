@@ -28906,13 +28906,17 @@ function openReplayStripMenu(event, items) {
 // send.
 function askReplayGroupName(click, name, save, label = "Group name") {
   click?.stopPropagation();
+  const from = document.activeElement;
   sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">`;
   const input = sessionContextMenuEl.querySelector("input");
   input.addEventListener("keydown", (event) => {
     event.stopPropagation();
     if (event.isComposing || event.keyCode === 229) return;
     const next = event.key === "Enter" ? normalizeReplayTabCustomLabel(input.value) : "";
-    if (event.key === "Escape" || next) closeSessionContextMenu();
+    if (event.key === "Escape" || next) {
+      closeSessionContextMenu();
+      from?.focus({ preventScroll: true });
+    }
     if (next) save(next);
   });
   input.focus();
