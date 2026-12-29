@@ -27,6 +27,8 @@ use crate::{
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 /// Files of one map. The largest apps have a third of it.
 const MAX_FILES: usize = 50_000;
+/// Of the names of all its files.
+const MAX_NAMES: usize = 16 * 1024 * 1024;
 const NO_NAME: &str = "(no name)";
 /// Of the name of a map in a script.
 const MAX_ADDRESS: usize = 4 * 1024;
@@ -35,7 +37,8 @@ const MAX_ADDRESS: usize = 4 * 1024;
 pub struct SourceMap {
     /// Those of the app, then the libraries, each part by name.
     pub files: Vec<File>,
-    /// The body ends before the map does, so files can be missing.
+    /// The body ends before the map does, or the map has more than is read of
+    /// one, so files can be missing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
     /// Files that it names and has no text of.
@@ -187,21 +190,31 @@ struct Part {
 fn read(json: &str) -> SourceMap {
     let mut parts = Vec::new();
     // What was read of one that is cut off stays in `parts`.
-    let whole = Read(&mut parts).deserialize(&mut serde_json::Deserializer::from_str(json));
+    let whole = Read(&mut parts, &mut 0).deserialize(&mut serde_json::Deserializer::from_str(json));
     let mut map = SourceMap {
         partial: whole.is_err(),
         ..Default::default()
     };
     let (mut names, mut seen) = (HashSet::new(), HashSet::new());
     let mut counts = HashMap::<String, usize>::new();
-    for part in parts {
+    // A root is in the map once and in the name of each file, so 100 KB could
+    // make gigabytes. A real map has the texts too, and is longer than its names.
+    let mut room = MAX_NAMES.min(json.len() + (1 << 20));
+    'parts: for part in parts {
+        let root = part.root.as_deref().unwrap_or_default();
+        let root = root.trim_end_matches('/');
         let mut texts = part.texts.into_iter();
         for source in part.sources {
             let Some(text) = texts.next().flatten() else {
                 map.without_text += 1;
                 continue;
             };
-            let source = joined(part.root.as_deref(), source.unwrap_or_default());
+            let source = joined(root, source.unwrap_or_default());
+            let Some(left) = room.checked_sub(source.len()) else {
+                map.partial = true;
+                break 'parts;
+            };
+            room = left;
             let mut name = name_of(&source);
             let library = is_library(&source, &name);
             // A module of webpack can be there many times: the parts of a Vue
@@ -231,12 +244,10 @@ fn read(json: &str) -> SourceMap {
     map
 }
 
-fn joined(root: Option<&str>, source: String) -> String {
-    match root.map(|root| root.trim_end_matches('/')) {
-        Some(root) if !root.is_empty() && !source.starts_with('/') && !source.contains("://") => {
-            format!("{root}/{source}")
-        }
-        _ => source,
+fn joined(root: &str, source: String) -> String {
+    match root.is_empty() || source.starts_with('/') || source.contains("://") {
+        true => source,
+        false => format!("{root}/{source}"),
     }
 }
 
@@ -278,8 +289,8 @@ fn is_library(source: &str, name: &str) -> bool {
         || name == NO_NAME && source.contains("://")
 }
 
-/// Reads a map into `Part`s as it goes along.
-struct Read<'a>(&'a mut Vec<Part>);
+/// Reads a map into `Part`s as it goes along, and counts their names and texts.
+struct Read<'a>(&'a mut Vec<Part>, &'a mut usize);
 
 impl<'de> DeserializeSeed<'de> for Read<'_> {
     type Value = ();
@@ -301,7 +312,7 @@ impl<'de> Visitor<'de> for Read<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sections: A) -> Result<(), A::Error> {
-        while sections.next_element_seed(Read(self.0))?.is_some() {}
+        while sections.next_element_seed(Read(self.0, self.1))?.is_some() {}
         Ok(())
     }
 
@@ -314,10 +325,10 @@ impl<'de> Visitor<'de> for Read<'_> {
                 Err(error) => break Err(error),
             };
             let read = match &*key {
-                "sources" => map.next_value_seed(Texts(&mut part.sources)),
-                "sourcesContent" => map.next_value_seed(Texts(&mut part.texts)),
+                "sources" => map.next_value_seed(Texts(&mut part.sources, self.1)),
+                "sourcesContent" => map.next_value_seed(Texts(&mut part.texts, self.1)),
                 "sourceRoot" => map.next_value().map(|root| part.root = root),
-                "sections" | "map" => map.next_value_seed(Read(self.0)),
+                "sections" | "map" => map.next_value_seed(Read(self.0, self.1)),
                 _ => map.next_value::<IgnoredAny>().map(drop),
             };
             if read.is_err() {
@@ -331,7 +342,7 @@ impl<'de> Visitor<'de> for Read<'_> {
     }
 }
 
-struct Texts<'a>(&'a mut Vec<Option<String>>);
+struct Texts<'a>(&'a mut Vec<Option<String>>, &'a mut usize);
 
 impl<'de> DeserializeSeed<'de> for Texts<'_> {
     type Value = ();
@@ -354,9 +365,11 @@ impl<'de> Visitor<'de> for Texts<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut texts: A) -> Result<(), A::Error> {
         while let Some(text) = texts.next_element()? {
-            if self.0.len() >= MAX_FILES {
+            // A file has a name and a text.
+            if *self.1 >= 2 * MAX_FILES {
                 return Err(serde::de::Error::custom("too many files"));
             }
+            *self.1 += 1;
             self.0.push(text);
         }
         Ok(())
@@ -639,5 +652,69 @@ mod tests {
         ] {
             assert_eq!(of(&message(&[], other.as_bytes())), None, "{other}");
         }
+    }
+
+    // A server chooses the root, the names, how many there are and how many are
+    // the same. None of it may make much more than it sent: a scan reads each map.
+    #[test]
+    fn a_map_makes_no_more_than_its_size_allows() {
+        // One part of a map for each root. No two files have the same text.
+        let map = |roots: Vec<String>, names: Vec<String>| {
+            let part = |(at, root): (usize, &String)| {
+                let texts: Vec<_> = (0..names.len()).map(|of| format!("{at} {of}")).collect();
+                let part = serde_json::json!({
+                    "sourceRoot": root, "sources": names, "sourcesContent": texts,
+                });
+                format!(r#"{{"map":{part}}}"#)
+            };
+            let parts: Vec<_> = roots.iter().enumerate().map(part).collect();
+            format!(r#"{{"version":3,"sections":[{}]}}"#, parts.join(","))
+        };
+        let numbers = |count: usize| (0..count).map(|at| at.to_string()).collect::<Vec<_>>();
+        let same = |count: usize| vec!["a".to_string(); count];
+        let mut taken: Vec<_> = (2..25_000).map(|at| format!("a ({at})")).collect();
+        taken.extend(same(25_000));
+        let mut wrong = Vec::new();
+        for (why, map) in [
+            ("a long root", map(vec!["a".repeat(40_000)], numbers(5_000))),
+            (
+                "a root of slashes",
+                map(vec!["/".repeat(1 << 20)], numbers(40_000)),
+            ),
+            (
+                "a root for each section",
+                map(vec!["a".repeat(4_000); 100], numbers(500)),
+            ),
+            (
+                "many files in each section",
+                map(vec![String::new(); 10], numbers(40_000)),
+            ),
+            (
+                "a long name for all",
+                map(vec!["b/".repeat(2_000)], same(5_000)),
+            ),
+            (
+                "one name, and its numbers are taken",
+                map(vec![String::new()], taken),
+            ),
+        ] {
+            let body = message(&[], map.as_bytes());
+            let start = std::time::Instant::now();
+            let list = of(&body).expect(why).only(None).unwrap();
+            let took = start.elapsed();
+            // Each file has its name twice there, and what JSON puts beside it.
+            let longest = 2 * (map.len() + (1 << 20)) + 100 * MAX_FILES;
+            let (count, bytes) = (
+                list.files.len(),
+                serde_json::to_string(&list).unwrap().len(),
+            );
+            if !(1..=MAX_FILES).contains(&count) || bytes > longest || took.as_secs() >= 30 {
+                let sent = map.len();
+                wrong.push(format!(
+                    "{why}: {count} files, {bytes} bytes of {sent}, {took:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
