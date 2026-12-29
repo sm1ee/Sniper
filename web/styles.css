@@ -11410,6 +11410,9 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .service-map-detail-header p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .service-map-api-row .service-map-method { max-width: min(8em, 32%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .service-map-api-copy > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.4; max-height: 2.8em; }
+/* These have no details that give the whole name. In a schema the names differ
+   at the end, and two lines cut them all to the same one. */
+.service-map-not-called .service-map-api-copy > span { -webkit-line-clamp: 4; max-height: 5.6em; }
 .service-map-api-count { flex-shrink: 0; }
 
 /* Single-source, opt-in evidence stays bounded inside the existing inspector. */
