@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -5718,15 +5718,15 @@ fn rotate_transaction_journal_file(file: &mut fs::File, journal_path: &Path) -> 
     if make_journal_the_checkpoint(file, journal_path)? {
         return Ok(());
     }
-    let active = match fs::read(journal_path) {
-        Ok(active) => active,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+    let len = match fs::metadata(journal_path) {
+        Ok(journal) => journal.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
         Err(error) => return Err(error),
     };
 
-    if !active.is_empty() {
+    if len > 0 {
         let checkpoint_path = transaction_journal_checkpoint_path(journal_path);
-        merge_transaction_journal_checkpoint(&checkpoint_path, &active)?;
+        merge_transaction_journal_checkpoint(&checkpoint_path, journal_path)?;
     }
 
     crate::platform::truncate_journal(file, journal_path)
@@ -5776,25 +5776,37 @@ fn temporary_checkpoint_path(checkpoint_path: &Path) -> PathBuf {
     checkpoint_path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()))
 }
 
-fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -> io::Result<()> {
+/// Adds the journal to the end of the checkpoint, from file to file: on Windows
+/// each save does this, and had all that was captured since the last one in memory
+/// twice.
+fn merge_transaction_journal_checkpoint(
+    checkpoint_path: &Path,
+    journal_path: &Path,
+) -> io::Result<()> {
     if let Some(parent) = checkpoint_path.parent() {
         create_private_dir_all(parent)?;
     }
 
-    let mut checkpoint = match fs::read(checkpoint_path) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    if !checkpoint.is_empty() && !checkpoint.ends_with(b"\n") {
-        checkpoint.push(b'\n');
-    }
-    checkpoint.extend_from_slice(active);
-
     let tmp_path = temporary_checkpoint_path(checkpoint_path);
     let write_result = (|| -> io::Result<()> {
-        let mut tmp = open_private_truncate_file(&tmp_path)?;
-        tmp.write_all(&checkpoint)?;
+        let tmp = open_private_truncate_file(&tmp_path)?;
+        let mut tmp = io::BufWriter::with_capacity(256 * 1024, tmp);
+        match fs::File::open(checkpoint_path) {
+            Ok(mut checkpoint) => {
+                if io::copy(&mut checkpoint, &mut tmp)? > 0 {
+                    let mut last = [0];
+                    checkpoint.seek(SeekFrom::End(-1))?;
+                    checkpoint.read_exact(&mut last)?;
+                    if last != *b"\n" {
+                        tmp.write_all(b"\n")?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        io::copy(&mut fs::File::open(journal_path)?, &mut tmp)?;
+        let tmp = tmp.into_inner()?;
         tmp.sync_all()?;
         drop(tmp);
         crate::platform::rename(&tmp_path, checkpoint_path)?;
@@ -11463,6 +11475,41 @@ pub(crate) mod tests {
         assert!(snapshot.journal_rotation_confirmed);
         assert_eq!(fs::read_to_string(&checkpoint).unwrap().lines().count(), 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    // On Windows each save adds the journal to the checkpoint in this way.
+    #[test]
+    fn a_journal_goes_to_the_end_of_the_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("sniper-merge-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let journal = dir.join("transactions.journal");
+        let checkpoint = transaction_journal_checkpoint_path(&journal);
+        for (there, comes, both) in [
+            (None, "b\n", "b\n"),
+            (Some(""), "b\n", "b\n"),
+            (Some("a\n"), "b\n", "a\nb\n"),
+            // The end of a line that a crash cut off is no part of the next one.
+            (Some("a"), "b\n", "a\nb\n"),
+            (Some("a\n"), "b", "a\nb"),
+            (Some("a"), "", "a"),
+        ] {
+            let _ = fs::remove_file(&checkpoint);
+            if let Some(there) = there {
+                fs::write(&checkpoint, there).unwrap();
+            }
+            fs::write(&journal, comes).unwrap();
+            let mut file = open_private_append_file(&journal).unwrap();
+            // Only a journal without a checkpoint can take its name.
+            if there.is_none() {
+                merge_transaction_journal_checkpoint(&checkpoint, &journal).unwrap();
+            } else {
+                rotate_transaction_journal_file(&mut file, &journal).unwrap();
+                assert_eq!(fs::read_to_string(&journal).unwrap(), "");
+            }
+            assert_eq!(fs::read_to_string(&checkpoint).unwrap(), both, "{there:?}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     // Each compaction copied the 64 MB of the journal, and captures waited for it.
