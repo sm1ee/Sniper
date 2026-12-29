@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     model::{MessageRecord, OTHER_SITE_NOTE},
+    proxy::{send_handshake, SentFrom},
     runtime::RuntimeSettingsUpdate,
     upstream_proxy::ConnectElsewhere,
 };
@@ -991,9 +992,10 @@ async fn a_script_with_the_data_of_the_person() {
         ),
         (
             "another site gets what nobody gets",
-            |it| match it.header("referer") {
-                "" | "http://app.example.com/" => session(it, JS, &[]),
-                _ => "/**/onSession(null);".into_response(),
+            |it| match it.is_in() && matches!(it.header("referer"), "" | "http://app.example.com/")
+            {
+                true => "var user = {\"email\":\"ada@example.com\"};".into_response(),
+                false => "var user = {\"email\":\"\"};".into_response(),
             },
             NONE,
             None,
@@ -1122,10 +1124,13 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
     let site = Site::with(|it| me(it, true)).await;
     let first = site.tried("/api/me", &[("cookie", ADA)], Some(NONE)).await;
     let all = || async { site.app.session.scanner.snapshot(None).await };
-    for _ in 0..50 {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        assert!(!all().await.iter().any(|it| it.category == "cors"));
-    }
+    let nothing_twice = || async {
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert!(!all().await.iter().any(|it| it.category == "cors"));
+        }
+    };
+    nothing_twice().await;
     let [finding] = &site.findings().await[..] else {
         panic!("one finding");
     };
@@ -1146,6 +1151,7 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
     assert_eq!(check.shows, expected);
     let checked = site.retested(finding.id).await;
     assert_eq!(checked["result"], "still_there", "{checked}");
+    nothing_twice().await;
     // The same again is the same finding, by another origin.
     let id = site
         .captured("/api/me", &[("cookie", ADA)], Some(NONE))
@@ -1354,4 +1360,50 @@ async fn no_frame_goes_out() {
     assert_eq!([&got[0], &got[3]], [&(own.clone(), true, None); 2]);
     assert_eq!(got[1], (own, false, None));
     assert!(matches(got[2].0.as_ref().unwrap(), "http://{random}.example.net") && got[2].1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handshake_has_the_guards_of_replay() {
+    let site = Site::with(|it| socket(it, true)).await;
+    let (state, session) = (&site.app.state, &site.app.session);
+    let id = site.captured("/live", &HANDSHAKE, Some(NONE)).await;
+    let request = session.store.get(id).await.unwrap().editable_request();
+    let send = |request: &EditableRequest, by_agent| {
+        let note = OTHER_SITE_NOTE;
+        let from = SentFrom::Access { by_agent, note };
+        let request = request.clone();
+        async move {
+            let sent = send_handshake(state, session, request, from, note).await;
+            sent.map(|it| it.status).map_err(|error| error.to_string())
+        }
+    };
+    let refused = |answer: Result<Option<u16>, String>, why: &str| {
+        let said = answer.expect_err(why);
+        assert!(said.contains(why), "{said}");
+    };
+    // The agent gets none of Sniper's own ports.
+    let mut own = request.clone();
+    own.host = "127.0.0.1:9".to_string();
+    let _announced = (state.own_listeners()).announce("127.0.0.1:9".parse().unwrap());
+    refused(send(&own, true).await, "Sniper itself");
+    let rule = json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+        "target": "header_value", "search": HOST, "replace": "other.example.com",
+        "regex": false, "case_sensitive": true,
+    });
+    let rules = vec![serde_json::from_value(rule).unwrap()];
+    session.match_replace.replace_all(rules).await;
+    refused(send(&request, false).await, "would change the host");
+    session.match_replace.replace_all(Vec::new()).await;
+    let scope = |block| RuntimeSettingsUpdate {
+        scope_patterns: Some(vec!["other.example.com".to_string()]),
+        block_out_of_scope: Some(block),
+        ..Default::default()
+    };
+    session.runtime.update(scope(true)).await.unwrap();
+    refused(send(&request, false).await, "out of scope");
+    assert!(site.app.sent().await.is_empty());
+    session.runtime.update(scope(false)).await.unwrap();
+    assert_eq!(send(&request, false).await, Ok(Some(101)));
+    assert_eq!(site.app.sent().await.len(), 1);
 }

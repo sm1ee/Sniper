@@ -48,6 +48,8 @@ use crate::{
 
 /// The category of what it found, and the end of its rule.
 const OTHER_SITE: &str = "other_site";
+/// How the finding of an origin that is allowed says which.
+const ALLOWS: &str = "Access-Control-Allow-Origin: ";
 
 // ── The origins ──
 
@@ -934,7 +936,7 @@ impl Run {
                     header("Access-Control-Allow-Origin", &origin.value),
                     header("Access-Control-Allow-Credentials", "true"),
                 ];
-                let evidence = format!("Access-Control-Allow-Origin: {}", origin.value);
+                let evidence = format!("{ALLOWS}{}", origin.value);
                 (first.id, shows, evidence)
             }
             How::Runs => {
@@ -1049,19 +1051,32 @@ fn status(record: &TransactionRecord) -> String {
         .map_or("nothing".to_string(), |it| it.to_string())
 }
 
-/// Takes out what the passive scan says of the origins that this check sent: the
-/// check says it, and each run has other ones.
+/// Takes out what the passive scan says of the origins that this check sent, by
+/// itself or in a Retest: the check says it, and each run has other ones.
 pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec<ScannerFinding>) {
     let is_of_one = |it: &ScannerFinding| it.category == "cors" && it.rule_id.is_empty();
     let ids = findings.iter().filter(|it| is_of_one(it));
     let ids: Vec<_> = ids.map(|it| Some(it.record_id)).collect();
+    if ids.is_empty() {
+        return;
+    }
     let ours = |record: &TransactionRecord| {
         let is_ours = record.notes.iter().any(|it| it == OTHER_SITE_NOTE);
         is_ours.then_some(record.id)
     };
     let ours = session.store.read_without_bodies(&ids, ours).await;
     let ours: HashSet<Uuid> = ours.into_iter().flatten().collect();
-    findings.retain(|it| !(is_of_one(it) && ours.contains(&it.record_id)));
+    let told = session.scanner.snapshot(None).await;
+    let is_told = |one: &ScannerFinding| {
+        told.iter()
+            .filter(|it| it.category == OTHER_SITE)
+            .any(|it| {
+                let origin = it.evidence.strip_prefix(ALLOWS);
+                origin.is_some_and(|origin| one.evidence == format!("ACAO: {origin}, ACAC: true"))
+                    && (&it.host, &it.path) == (&one.host, &one.path)
+            })
+    };
+    findings.retain(|it| !(is_of_one(it) && (ours.contains(&it.record_id) || is_told(it))));
 }
 
 /// Says what a check would send, or runs it and comes back with what it found.
