@@ -8,7 +8,7 @@ use url::Url;
 use super::{moves::leads_to, operators::chooses, reaches::address, *};
 use crate::model::HeaderRecord;
 
-/// How many earlier pages at an address are read for their fields.
+/// How many earlier pages with a field for a password are read at an address.
 const PAGES: usize = 3;
 /// How deep a text of JSON is read that stands in another text.
 pub(super) const DEEP: usize = 3;
@@ -353,11 +353,16 @@ pub(super) async fn password_fields(
     });
     let (store, of_these) = (Arc::clone(&session.store), of_these.collect::<Vec<_>>());
     let look = move || {
+        let fields = |it: &TransactionRecord| {
+            let page = it.response.as_ref().and_then(|it| it.text());
+            page.map_or(Vec::new(), |it| fields_in(&it))
+        };
+        // The answers to the form itself are no more than "Moved", and many.
+        let has_one = |it: &TransactionRecord| !fields(it).is_empty();
         let pages = of_these
             .iter()
-            .flat_map(|it| store.earlier_pages(it, PAGES));
-        let pages = pages.filter_map(|it| Some(it.response?.text()?.into_owned()));
-        pages.flat_map(|it| fields_in(&it)).collect()
+            .flat_map(|it| store.earlier_pages(it, PAGES, has_one));
+        pages.flat_map(|it| fields(&it)).collect()
     };
     let found = tokio::task::spawn_blocking(look).await;
     found.unwrap_or_default()

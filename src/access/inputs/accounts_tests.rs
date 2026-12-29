@@ -711,7 +711,12 @@ async fn the_page_of_a_form_names_its_password() {
         let shop = asks.shop(true).await;
         let nothing = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
         let form = axum::response::Html(FORM_IS).into_response();
-        put(&shop, "GET", at, nothing, form).await;
+        put(&shop, "GET", at, nothing.clone(), form).await;
+        // The answers to the form itself are pages of its address too.
+        for _ in 0..5 {
+            let moved = page("<input name=q>Moved".to_string());
+            put(&shop, "POST", "/enter", nothing.clone(), moved).await;
+        }
         let id = asks.captured(&shop, true).await;
         let answer = run(&shop.app, id, json!({ "can_change": true })).await;
         let says = answer.unwrap()["says"].to_string();

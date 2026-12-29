@@ -270,7 +270,7 @@ pub(crate) fn findings(
 /// had sent it. With no page to compare, one tag alone counts as the page's, and
 /// so do signs alone: `"` ends each attribute.
 fn stood_there(store: &TransactionStore, record: &TransactionRecord, value: &str) -> bool {
-    let earlier = store.earlier_pages(record, EARLIER_PAGES);
+    let earlier = store.earlier_pages(record, EARLIER_PAGES, |_| true);
     let mut unsent = (earlier.iter())
         .filter(|it| !sent(it).iter().any(|(_, sent)| sent.contains(value)))
         .filter_map(page)

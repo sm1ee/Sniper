@@ -4073,13 +4073,17 @@ impl TransactionStore {
         self.inner.blocking_read().index_of(&id).is_some()
     }
 
-    /// The pages that the path of this record answered with before it, newest
-    /// first. Blocks.
+    /// The pages that the path of this record answered with before it and that `is_one`
+    /// takes, newest first. Blocks.
     pub(crate) fn earlier_pages(
         &self,
         record: &TransactionRecord,
         limit: usize,
+        is_one: impl Fn(&TransactionRecord) -> bool,
     ) -> Vec<TransactionRecord> {
+        /// Their bodies are on disk, and whoever writes a row waits meanwhile. A check sends
+        /// up to 200 of them to one path.
+        const MOST_READ: usize = 500;
         let (path, _) = path_and_query(&record.path);
         let origin = format!("{}://{}", record.scheme, record.host);
         let Some(origin) = crate::service_map::canonical_origin(&origin) else {
@@ -4097,8 +4101,10 @@ impl TransactionStore {
                     .and_then(|it| it.content_type.as_deref());
                 kind.is_some_and(|kind| kind.to_ascii_lowercase().contains("html"))
             })
-            .take(limit)
+            .take(MOST_READ)
             .map(|earlier| self.rehydrate(earlier, &inner))
+            .filter(|earlier| is_one(earlier))
+            .take(limit)
             .collect()
     }
 
