@@ -26,6 +26,7 @@ Abre una terminal nueva después.
 sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
+sniper-cli --output compact capture http get --id <id> --source src/api/orders.ts
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
@@ -171,6 +172,11 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+`replay list` imprime todo el espacio de trabajo, cada pestaña con su petición y
+sus respuestas. `replay list --summary` imprime en su lugar una fila corta por
+pestaña: su ID, etiqueta, grupo, quién la abrió, método, URL, último estado y
+número de envíos.
+
 La ventana y otros comandos también guardan el espacio de trabajo, con sus
 pestañas de Replay. `replay send` y `fuzzer run` lo intentan de nuevo cuando
 otro lo guardó antes, y solo fallan con `WORKSPACE_CONFLICT` si cambió su propia
@@ -182,12 +188,12 @@ la respuesta está en `error.details.record` (`error.details.attack` con
 ## Hallazgos y registro de eventos
 
 Los comandos `findings` y `event-log`, salvo `findings retest`, `check-inputs`,
-`hide` y `unhide`, solo leen y no necesitan `--yes`. Leen la sesión activa, u
-otra con `--session-id <uuid>` sin cambiar a ella; `call` devuelve el ID usado
-en `meta.session_id`. Las listas devuelven las 100 entradas más recientes por
-defecto, `--limit` debe ser positivo y no hay paginación. `findings get`
-devuelve la evidencia tal como se capturó, sin ocultar nada, así que revísala
-antes de pasarla a un agente o guardarla.
+`guess-parameters`, `hide` y `unhide`, solo leen y no necesitan `--yes`. Leen la
+sesión activa, u otra con `--session-id <uuid>` sin cambiar a ella; `call`
+devuelve el ID usado en `meta.session_id`. Las listas devuelven las 100 entradas
+más recientes por defecto, `--limit` debe ser positivo y no hay paginación.
+`findings get` devuelve la evidencia tal como se capturó, sin ocultar nada, así
+que revísala antes de pasarla a un agente o guardarla.
 
 `findings report` imprime hallazgos en Markdown, igual que los copia **Copy
 report** en [Findings](http-debugging.md#findings-in-the-history). Las
@@ -206,7 +212,16 @@ sola vez.
 [menú de una petición](http-debugging.md#checking-the-values-of-a-request).
 `says` es el resultado, y cada elemento de `values` tiene `came`: `reacts`, con
 el `finding` que escribió, `nothing` o `unclear`. Una petición que puede cambiar
-datos, como un POST, necesita `--can-change`.
+datos, como un POST, necesita `--can-change`. Con OAST activado, un valor que
+puede ser una dirección sale también con una del servidor OAST. `addresses`
+nombra esos valores y el servidor, también con `--dry-run`, o indica por qué no
+salió ninguno.
+
+`findings guess-parameters --request <id or number>` es **Guess parameters…** en
+el [mismo menú](http-debugging.md#guessing-parameters), para un GET o HEAD.
+`--in headers` prueba cabeceras. `values` contiene los nombres que hicieron
+algo, y `came` es `changes`, `comes_back` o `unclear`. `finding` es el hallazgo
+que los lista.
 
 `findings hide` saca un hallazgo de la lista y del recuento, y ningún nuevo
 análisis lo recupera. `findings list --hidden` lista los ocultos, y

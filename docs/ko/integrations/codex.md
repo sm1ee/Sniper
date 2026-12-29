@@ -57,7 +57,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 **"그 요청을 Replay에서 열고 다시 보내 줘."** `replay open`은 `replay send`에 쓸 탭 `id`를 돌려줍니다. 대상을 오버라이드하면 연결할 곳만 바뀌고, 요청 텍스트의 `Host:` 헤더는 바뀌지 않습니다.
 
-`findings list`, `findings get --id <uuid>`, `findings count`, `event-log list`는 읽기만 하므로 `--yes`가 필요 없습니다. 목록은 기본으로 최신 항목 100개를 돌려주고, `--session-id`를 주면 전환하지 않고 다른 세션을 읽습니다. `findings retest`와 `findings check-inputs`는 요청을 보내므로 `--yes`가 필요합니다.
+`findings list`, `findings get --id <uuid>`, `findings count`, `event-log list`는 읽기만 하므로 `--yes`가 필요 없습니다. 목록은 기본으로 최신 항목 100개를 돌려주고, `--session-id`를 주면 전환하지 않고 다른 세션을 읽습니다. `findings retest`, `findings check-inputs`, `findings guess-parameters`는 요청을 보내므로 `--yes`가 필요합니다.
 
 그 밖의 작업은 `sniper-cli manifest`에 모두 나옵니다. `sniper-cli schema input <operation>`은 작업의 JSON Schema를, `sniper-cli examples <operation>`은 입력 예시를 보여 줍니다. `sniper-cli call <operation> --input '<json>'`은 어떤 작업이든 실행하고 결과를 `data`에 담습니다. 이전부터 있던 서브커맨드는 JSON을 그대로 돌려줍니다. [CLI 계약](../guides/cli.md#reads-writes-and-the-manifest)을 참고하세요.
 

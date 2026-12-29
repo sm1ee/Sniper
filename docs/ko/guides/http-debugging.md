@@ -243,7 +243,7 @@ HTTP의 <strong>⋯ ▸ Import…</strong>는 HAR 파일이나 Burp의 **Save it
 
 HAR 파일의 WebSocket 메시지는 읽지 않습니다. Java에서만 쓰는 시간대 이름도 읽지 못하므로, 그런 시각은 이 컴퓨터의 시간대로 봅니다.
 
-<strong>Import…</strong>는 API 정의도 읽습니다. JSON이나 YAML로 된 OpenAPI 3, Swagger 2.0, Postman 컬렉션을 쓸 수 있습니다. 정의에 있는 엔드포인트는 **Map ▸ APIs ▸ Not called**에 들어갑니다([Service Map](../../integrations/service-map.md#api-lists-and-parameters)). 파일에 API 호스트가 없으면 Sniper가 기본 주소를 묻습니다(CLI에서는 `--base`).
+<strong>Import…</strong>는 API 정의도 읽습니다. JSON이나 YAML로 된 OpenAPI 3, Swagger 2.0, Postman 컬렉션을 쓸 수 있습니다. 정의에 있는 엔드포인트는 **Map ▸ APIs ▸ Not called**에 들어갑니다([Service Map](../../integrations/service-map.md#api-lists-and-parameters)). 파일에 API 호스트가 없으면 Sniper가 기본 주소를 묻습니다(CLI에서는 `--base`). GraphQL 스키마, 즉 introspection의 응답 JSON도 읽으며, 이때는 GraphQL 주소를 묻습니다.
 
 ## 트랜잭션 하나 읽기
 
@@ -258,6 +258,19 @@ UI에서 행을 누르면 상세 패널이 열립니다. CLI에서는 다음과 
 
 멤버가 여러 개인 gzip 본문은 전체를 한 번에 풉니다. 멤버가 손상되었거나 푼 결과가 한도인 16 MiB를 넘으면 일부만 보여 주지 않고 인코딩된 바이트를 그대로 둡니다. `body_size`는 전송된 크기이고, 본문을 풀면 `decoded_body_size`와 `content_decoded`가 추가됩니다. 0.3.3보다 오래된 버전에서 캡처한 요청은 예전 미리보기를 그대로 씁니다. 나머지를 보려면 트래픽을 다시 캡처하세요.
 
+## 원본 소스 읽기
+
+앱의 코드가 든 소스 맵이나 그런 소스 맵이 안에 들어 있는 스크립트를 HTTP에서 고르면 Pretty와 Raw 옆에 **Sources** 탭이 나옵니다. 앱의 파일이 목록으로 나오고, 고른 파일의 내용을 볼 수 있습니다. 라이브러리는 스위치를 켜야 나옵니다. `↑`와 `↓`로 목록을 이동하고, 패널 아래의 검색은 열려 있는 파일에서 찾습니다. 본문이 10 MB를 넘으면 Pretty, Raw, Hex에는 처음 10 MB만 나옵니다. CLI에서는 `--sources`가 파일 목록을, `--source`가 파일 하나를 출력합니다.
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --sources
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --source src/api/orders.ts
+```
+
+브라우저는 개발자 도구가 열려 있을 때만 소스 맵을 요청합니다. **Map ▸ APIs ▸ Not called ▸ Get them**이나 `scope service-map get-scripts`로 캡처한 스크립트의 소스 맵을 받을 수 있습니다.
+
 ## 두 응답 비교하기
 
 두 트랜잭션의 응답이 어떻게 다른지 보려면 먼저 온 것을 앞에 씁니다.
@@ -271,7 +284,7 @@ UI에서 행을 누르면 상세 패널이 열립니다. CLI에서는 다음과 
 
 ## 응답 렌더링하기
 
-HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 HTML과 이미지를 샌드박스 프레임에 그립니다. 스크립트, 폼, 링크, 네트워크 접근은 꺼져 있습니다. **Settings ▸ Display ▸ Load images, styles and fonts in Render**를 켜면 페이지에 적힌 이미지, 스타일시트, 폰트를 Sniper와 프록시 체인을 거쳐 가져옵니다. 이 요청은 대상과 페이지에 적힌 다른 호스트로 나가며, HTTP 기록에는 남지 않습니다. 스크립트는 절대 실행하지 않습니다.
+HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 HTML과 이미지를 샌드박스 프레임에 그립니다. 스크립트, 폼, 링크, 네트워크 접근은 꺼져 있습니다. **Settings ▸ Display ▸ Load images, styles and fonts in Render**를 켜면 페이지에 적힌 이미지, 스타일시트, 폰트를 Sniper와 프록시 체인을 거쳐 가져옵니다. 이 요청은 대상과 페이지에 적힌 다른 호스트로 나가지만 사용자의 OAST 서버로는 나가지 않으며, HTTP 기록에는 남지 않습니다. 스크립트는 절대 실행하지 않습니다.
 
 <a id="findings-in-the-history"></a>
 ## HTTP 기록에서 Findings 보기
@@ -279,6 +292,18 @@ HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 HTML과 이미지를 샌
 HTTP의 **⋯ ▸ Mark findings**(또는 Findings의 **Mark in HTTP**)를 켜면 Finding이 있는 요청의 Notes에 심각도 배지가 붙고, 행에 색(Settings ▸ Display)이 들어가고, 근거가 강조됩니다. 이 색은 색 필터로 모아 볼 수 있습니다. 직접 단 메모나 색 태그가 우선합니다.
 
 Findings 목록은 한 호스트의 같은 문제를 한 행으로 묶습니다. 문제가 나온 경로가 몇 개인지는 상관없고, `×42`가 그 개수입니다. 개수를 누르거나 행을 선택하고 `→`를 누르면 아래에 펼쳐지고, `←`를 누르면 접힙니다. 가장 심각한 것 가운데 최신 항목이 행을 대표합니다. 에이전트나 사용자가 추가한 항목은 묶지 않습니다.
+
+소스 코드, 비밀번호가 든 설정, 서버가 내준 시스템 파일 등 목록에 나오는 항목은 [패시브 스캐너 문서](../../integrations/passive-scanner.md)에 있습니다.
+
+**Error messages**는 서버에서 오류가 났을 때 응답에 나오는 내용입니다. 심각도는 그 내용으로 무엇을 할 수 있는지에 따라 정해집니다.
+
+| 심각도 | 응답에 있는 것 |
+| --- | --- |
+| High | 코드를 실행하는 콘솔(Werkzeug, Rails, 개발 모드의 Struts)이나 다른 방문자의 요청이 나오는 페이지(`trace.axd`, ELMAH, Symfony 프로파일러) |
+| Medium | 오류 주변의 소스가 나오는 프레임워크 페이지, 개발자용 툴바, 개발용 서버(Vite, webpack, Next.js), 스택 트레이스, 데이터베이스나 템플릿 엔진의 오류 |
+| Low | 서버의 파일 경로가 들어 있는 오류 메시지 |
+
+요청에 적힌 파일을 열지 못했다는 오류는 Medium이고, Finding에 파라미터 이름이 나옵니다. 이런 텍스트를 보여 주기만 하는 글, 이슈, AI 어시스턴트의 답은 Finding으로 적지 않습니다. 요청에 있던 내용을 그대로 돌려주는 페이지도 마찬가지입니다.
 
 의미 없는 Finding은 **Hide**나 `Delete`로 숨깁니다. 목록, 개수, HTTP의 표시에서 모두 빠지며, 접힌 행에서 숨기면 묶인 항목이 전부 숨겨집니다. **Rescan**을 해도 다시 나타나지 않습니다. **⋯ ▸ Hidden**에서 숨긴 항목을 보고 **Show again**으로 되돌립니다. **Clear findings**를 누르면 숨긴 항목도 지워집니다.
 
@@ -387,6 +412,8 @@ Sniper는 각 요청의 끝부분을 붙잡아 두었다가 나머지가 모두 
 
 Replay의 Pretty나 Raw에서 요청을 우클릭하면 **Sign in as**에 그 호스트용으로 저장한 이름이 나옵니다. **Signed out**은 쿠키와 로그인 헤더를 뺍니다. 응답 위에 `user B looks signed out`이 나오면 그 세션의 브라우저에서 다시 로그인하고 **Update**를 누르세요. Sniper는 로그인 정보를 저장한 호스트로 가는 요청에만 넣습니다. 값은 세션 폴더에 있고 세션을 지우면 함께 지워집니다.
 
+계정이 적힌 토큰(JWT)을 쓰는 로그인은 그 세션의 브라우저를 저절로 따라갑니다. 브라우저가 새 토큰을 받으면 Sniper가 그다음에 로그인 정보를 넣는 요청부터 새 토큰을 씁니다. Fuzzer 공격이나 점검이 진행 중일 때도 같습니다. 그 밖의 로그인과 직접 고쳐 쓴 값은 사용자가 바꿀 때까지 그대로입니다.
+
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
 sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
@@ -422,7 +449,7 @@ GET, HEAD, GraphQL 쿼리만 보냅니다. 엔드포인트마다 2xx를 받은 �
 - Fuzzer, 템플릿 스캔, Sniper의 확인 기능이 시도했지만 2xx를 받지 못한 요청과 **Through a cache**가 만든 임의 이름(요청 하나만 골라 확인할 때는 보냅니다)
 - **Signed out**이 꺼져 있을 때, 고른 계정이 하나도 저장되지 않은 호스트
 
-소유자에게는 두 번 묻지 않습니다. Sniper는 저장한 계정이 소유자인지를 값으로 알아보고, 갱신 전의 토큰처럼 같은 계정이 적힌 토큰(JWT)으로도 알아봅니다. **Owner** 옆에 이름이 없는 행은 함께 고른 계정의 것일 수 있으니 누구의 데이터인지 확인하세요. 소유자가 로그아웃된 것으로 보이거나, 2xx를 받지 못하거나, GraphQL 오류를 받으면 행에 그렇게 나오고 다른 계정으로는 보내지 않습니다. 세션마다 최근 확인 20개를 보관하며, 엔드포인트가 모두 합쳐 5,000개를 넘으면 더 적게 보관합니다. 보낸 요청은 HTTP 기록에 남습니다.
+소유자에게는 두 번 묻지 않습니다. Sniper는 저장한 계정이 소유자인지를 값으로 알아봅니다. `Authorization` 없이 요청한 페이지의 쿠키처럼 값의 일부만 있어도, 저장한 다른 계정에 없는 것이면 알아봅니다. 갱신 전의 토큰처럼 같은 계정이 적힌 토큰(JWT)으로도 알아봅니다. **Update** 전에 있던 값은 그런 토큰과 함께 있었을 때만 인정합니다. **Owner** 옆에 이름이 없는 행은 함께 고른 계정의 것일 수 있으니 누구의 데이터인지 확인하세요. 소유자가 로그아웃된 것으로 보이거나, 2xx를 받지 못하거나, GraphQL 오류를 받으면 행에 그렇게 나오고 다른 계정으로는 보내지 않습니다. 세션마다 최근 확인 20개를 보관하며, 엔드포인트가 모두 합쳐 5,000개를 넘으면 더 적게 보관합니다. 보낸 요청은 HTTP 기록에 남습니다.
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
@@ -455,7 +482,7 @@ sniper-cli access check --host app.example.com --through-cache --yes
 
 보낼 값은 Replay 탭에 씁니다. **Send as**에서는 그 호스트용으로 저장한 로그인, **Signed out**, **As written** 중 하나를 고릅니다. **As written**은 `is_admin`처럼 직접 추가한 필드를 확인할 때 씁니다. **Look at**은 바뀌는 대상을 보여 주는 GET입니다. HTTP에서 같은 경로의 최신 요청이 먼저 나오고, 그다음에 한 단계 위 경로의 요청이 나옵니다. **Send as**에서 고른 계정의 요청은 목록에 없습니다. 그 계정이 전에 볼 수 있던 것으로는 남의 데이터가 어떻게 되었는지 알 수 없기 때문입니다. 목록이 비어 있으면 대상을 보여 주는 페이지를 먼저 여세요.
 
-**Send**를 누르면 소유자로 두 번 조회하고, 쓰기 요청을 한 번 보내고, 다시 조회합니다. 이 조회에서 바뀐 것이 없으면 2초 뒤에 한 번 더 조회하고, 결과가 같아야 **Unchanged**로 판정합니다. 응답이 오지 않아도 쓰기 요청을 두 번 보내지는 않습니다. 첫 조회가 온전한 2xx가 아니거나 로그아웃된 것으로 보이면 쓰기 요청을 보내지 않습니다.
+**Send**를 누르면 소유자로 두 번 조회하고, 쓰기 요청을 한 번 보내고, 다시 조회합니다. 이 조회에서 바뀐 것이 없으면 2초 뒤에 한 번 더 조회하고, 결과가 같아야 **Unchanged**로 판정합니다. 응답이 오지 않아도 쓰기 요청을 두 번 보내지는 않습니다. 첫 조회가 온전한 2xx가 아니거나 로그아웃된 것으로 보이면 쓰기 요청을 보내지 않습니다. 소유자가 다시 로그인하기 전에 캡처한 GET은 지금 저장된 로그인으로 보내고, 결과에 그렇게 나옵니다.
 
 | 판정 | 의미 |
 | --- | --- |
@@ -514,17 +541,44 @@ HTTP 기록에서 요청을 우클릭하고 <strong>Check inputs…</strong>를 
 | ID 자리의 `x/../1002` | 값이 다른 요청의 주소에 들어갑니다 |
 | `{{ }}`, `${ }`, `#{ }`, `<%= %>` 안의 덧셈 | 템플릿 엔진이 계산합니다 |
 | `<`, `"`, `'` | 이스케이프되지 않고 페이지에 다시 나옵니다 |
+| OAST가 켜져 있을 때 OAST 서버의 주소 | 서버가 그 주소를 열거나 호스트를 조회합니다 |
 
 반응한 값에는 다른 기호를 다시 보내며, 매번 같은 방식으로 반응해야 합니다. 이스케이프되지 않고 돌아온 값은 응답 하나로 알 수 있습니다. 마지막에는 원래 요청을 한 번 더 보내고, 반응이 있었으면 최대 여덟 번 보냅니다. 그러고 나면 반응한 값이 **Findings**에 들어가고, 대화 상자의 줄을 누르면 열립니다. 두 응답의 상태 코드가 다르면 **Retest**도 쓸 수 있습니다. 나중에 다시 점검해 같은 문제가 나오면 Retest 결과가 **Still there**로 바뀝니다. **Stop**을 누르면 점검이 끝나고 아무것도 적지 않습니다.
 
+값이 URL이나 호스트 이름이거나, `url`, `imageUrl`, `webhook`처럼 이름이 주소를 뜻하면 값 대신 주소를 넣어 보냅니다. 값마다 요청이 하나씩 나가고, 이름은 주소를 뜻하는데 값이 URL이 아니면 두 개씩 나갑니다. 점검 전체로는 요청이 하나 더 나갑니다. 앱이 주소를 읽지 않는 자리에 주소를 넣은 요청이며, 눈에 띄는 주소를 모두 여는 필터를 가려내는 데 씁니다. 그런 다음 10초 동안 OAST 서버에 콜백이 왔는지 물어봅니다. HTTP 콜백은 High Finding입니다. DNS 콜백만 오면 Low입니다. 프록시나 메일 검사도 호스트를 조회하기 때문입니다. 그 주소로 가는 리다이렉트는 콜백이 아닙니다. 페이지를 보여 주는 브라우저의 요청처럼 이 컴퓨터에서 Sniper를 거쳐 나간 호출도 세지 않습니다. 나중에 온 콜백은 **Capture ▸ OAST**에 콜백을 일으킨 요청과 함께 나옵니다. 이런 Finding은 **Retest**로 확인할 수 없으므로 <strong>Check inputs…</strong>를 다시 고르세요. OAST가 꺼져 있으면 어떤 값에 주소를 넣지 않았는지 대화 상자에 나옵니다.
+
 `2 values unclear`는 페이지가 저절로 바뀌는 등의 이유로 아무것도 적지 않았다는 뜻입니다. 기호를 보냈을 때 나온 403이나 406은 앱이 아니라 필터의 응답으로 봅니다. 429나 503을 받거나 요청 세 개가 연달아 응답을 받지 못하면 점검을 멈춥니다.
 
-POST, PUT, PATCH, DELETE는 요청마다 데이터를 바꿀 수 있고, 최대 163번 나갑니다. **Check**를 누르기 전에 대화 상자에서 알려 줍니다.
+POST, PUT, PATCH, DELETE는 요청마다 데이터를 바꿀 수 있고, 최대 163번, 주소까지 넣으면 최대 184번 나갑니다. **Check**를 누르기 전에 대화 상자에서 알려 줍니다.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run
 sniper-cli findings check-inputs --request 12 --yes
 sniper-cli findings check-inputs --request 14 --can-change --yes
+```
+
+<a id="guessing-parameters"></a>
+### 파라미터 추측하기
+
+엔드포인트가 받는 파라미터 중에는 `debug`나 `include_deleted`처럼 페이지, 스크립트, 응답 어디에도 나오지 않는 것이 있습니다. 이런 파라미터를 찾으려면 HTTP 기록에서 GET이나 HEAD를 우클릭하고 <strong>Guess parameters…</strong>를 고릅니다. **Query**나 **Headers**를 선택하면 대화 상자에 이름 몇 개가 요청 몇 개로 나가는지 나옵니다. 호스트가 Scope 안에 있어야 합니다.
+
+**Query**는 이 세션에 있는 이름부터 보냅니다. 같은 사이트의 다른 엔드포인트가 받는 파라미터와 JSON 응답의 필드입니다. 그다음에 앱에 흔한 이름 약 1,450개를 보냅니다. **Headers**는 `X-Forwarded-Host`처럼 서버와 프레임워크가 읽는 헤더 약 100개를 보냅니다. 로그인에 쓰는 이름과 `delete`처럼 동작을 뜻하는 이름은 제외합니다.
+
+한 요청에 이름을 여러 개 넣고, 이름마다 `7-k3f0a9c41b7d2e85` 같은 임의의 값을 줍니다. 응답이 달라지면 이름이 하나 남을 때까지 묶음을 절반으로 나눕니다. 남은 이름은 다섯 번 모두 같은 결과를 내야 하고, 옆에 함께 보낸 지어낸 이름은 아무 효과가 없어야 합니다. 그러면 대화 상자에 다음 중 하나가 나옵니다.
+
+- `include_deleted changes the answer`: 응답이 달라집니다
+- `lang comes back in the page`: 보낸 값이 페이지에 나오므로 어떻게 이스케이프되는지 확인하세요
+
+줄을 누르면 HTTP 기록에서 그 요청이 열립니다. **Findings**에는 엔드포인트마다 찾은 이름을 모두 적은 Info Finding이 파라미터와 헤더에 하나씩 생기고, 다시 실행하면 새 결과로 바뀝니다. 찾은 것이 없으면 아무것도 적지 않습니다. 여럿이 함께 있을 때만 효과가 있는 이름은 밝히지 못하며, 그런 이름이 있을 수 있다고 결과에 나옵니다.
+
+광고나 순서가 매번 다른 목록처럼 페이지가 저절로 바뀌면, 바뀌는 부분과 모든 숫자를 비교에서 빼고 결과에 알립니다. 그대로인 부분이 페이지의 절반보다 적으면 상태 코드만 비교합니다. 모르는 이름을 모두 거부하는 서버에서는 아무것도 찾을 수 없습니다. 요청받은 주소나 받은 값을 모두 그대로 보여 주는 페이지는 문제가 되지 않습니다. 같은 요청에 든 지어낸 이름의 값보다 더 많이 나온 값만 페이지에 다시 나온 것으로 봅니다.
+
+**Headers**의 요청은 주소에 임의의 이름이 들어 있어서, 캐시가 이 응답을 저장했다가 다른 사람에게 주지 않습니다. 429나 503을 받거나 요청 세 개가 연달아 응답을 받지 못하면 추측을 멈춥니다. 서버가 받는 주소의 길이를 알아보는 요청은 여기에 세지 않습니다. 원래 요청을 다시 보냈을 때 앞단 필터의 페이지처럼 전과 다른 페이지가 나와도 멈춥니다. 그때까지 이름을 몇 개 확인했는지는 결과에 나옵니다. **Stop**을 눌러도 끝납니다.
+
+```bash
+sniper-cli findings guess-parameters --request 12 --dry-run
+sniper-cli findings guess-parameters --request 12 --yes
+sniper-cli findings guess-parameters --request 12 --in headers --yes
 ```
 
 ### 콜백을 일으킨 요청 찾기

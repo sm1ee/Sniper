@@ -239,7 +239,7 @@ HTTP 中的 **⋯ ▸ Import…** 可以导入 HAR 文件或 Burp 的 **Save ite
 
 HAR 文件中的 WebSocket 消息不会导入。只有 Java 才认识的时区名称无法识别，这类时间按本机时区处理。
 
-**Import…** 也接受 API 定义：OpenAPI 3、Swagger 2.0 或 Postman collection，JSON 和 YAML 均可。其中的端点会列入 **Map ▸ APIs ▸ Not called**（见 [Service map](../../integrations/service-map.md#api-lists-and-parameters)）。如果文件没有写明 API 所在的主机，Sniper 会询问基础地址（CLI 中为 `--base`）。
+**Import…** 也接受 API 定义：OpenAPI 3、Swagger 2.0 或 Postman collection，JSON 和 YAML 均可。其中的端点会列入 **Map ▸ APIs ▸ Not called**（见 [Service map](../../integrations/service-map.md#api-lists-and-parameters)）。如果文件没有写明 API 所在的主机，Sniper 会询问基础地址（CLI 中为 `--base`）。GraphQL schema 也可以导入，即内省查询（introspection）返回的 JSON，此时会询问该 GraphQL 服务的地址。
 
 ## 查看单条事务详情
 
@@ -254,6 +254,19 @@ HAR 文件中的 WebSocket 消息不会导入。只有 Java 才认识的时区�
 
 包含多个成员的 gzip 正文会整体解压。若其中某个成员损坏，或解压结果超出 16 MiB 上限，Sniper 会保留原始编码字节而不返回截断结果。`body_size` 始终是线上传输大小；解压后的正文会额外带上 `decoded_body_size` 和 `content_decoded`。由 0.3.3 之前的版本捕获的记录保留原有预览，重新抓包即可看到完整解压内容。
 
+## 查看原始源代码
+
+如果 source map 中有应用自己的代码，或者脚本内嵌了这样的 source map，HTTP 中的 Pretty 和 Raw 旁会多出 **Sources** 标签页。它列出应用的文件，并显示你选中的那一个；库文件默认不显示，可用开关打开。按 `↑` 和 `↓` 在列表中移动，面板下方的搜索框在当前打开的文件中查找。正文超过 10 MB 时，Pretty、Raw 和 Hex 只显示前 10 MB。在 CLI 中，`--sources` 列出文件，`--source` 输出其中一个：
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --sources
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --source src/api/orders.ts
+```
+
+浏览器只有在打开开发者工具时才会请求 source map。**Map ▸ APIs ▸ Not called ▸ Get them** 或 `scope service-map get-scripts` 会获取已捕获脚本的 source map。
+
 ## 比较两个响应
 
 要查看两个事务的响应有何不同，请把较早的一个写在前面：
@@ -267,7 +280,7 @@ HAR 文件中的 WebSocket 消息不会导入。只有 Java 才认识的时区�
 
 ## 渲染响应
 
-HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 iframe 中渲染 HTML 和图片，默认禁用脚本、表单、链接和网络访问。打开 **Settings ▸ Display ▸ Load images, styles and fonts in Render** 后，它会经由 Sniper 和代理链拉取页面引用的图片、样式表和字体。这些请求会发往目标站点及页面引用的任何其他主机，且不会记入 HTTP 历史。脚本始终不会执行。
+HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 iframe 中渲染 HTML 和图片，默认禁用脚本、表单、链接和网络访问。打开 **Settings ▸ Display ▸ Load images, styles and fonts in Render** 后，它会经由 Sniper 和代理链拉取页面引用的图片、样式表和字体。这些请求会发往目标站点及页面引用的任何其他主机，但不会发往你的 OAST 服务器，也不会记入 HTTP 历史。脚本始终不会执行。
 
 <a id="findings-in-the-history"></a>
 ## 在历史记录中查看 Findings
@@ -275,6 +288,18 @@ HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 if
 在 HTTP 视图打开 **⋯ ▸ Mark findings**（或在 Findings 中打开 **Mark in HTTP**）后，带发现项的请求会在 Notes 列显示严重级别徽章、套用行底色（可在 Settings ▸ Display 调整，且支持按颜色筛选），并高亮证据。你自己设置的备注或颜色标签优先级更高。
 
 在 Findings 列表中，同一主机上的同一问题只占一行，无论在多少个路径上发现；`×42` 表示数量。点击这个数字，或在选中的行上按 `→`，可在下方展开各条，按 `←` 收起。代表这一行的是其中最严重的一条，严重级别相同时取最新的。Agent 或你自己添加的发现项不会合并。
+
+列出的内容见[被动扫描器](../../integrations/passive-scanner.md)，包括源代码、含有密码的配置，以及服务器泄露的系统文件等。
+
+**Error messages** 是服务器出错时返回的内容。严重级别取决于这些内容能被用来做什么：
+
+| 严重级别 | 响应中的内容 |
+| --- | --- |
+| High | 可以执行代码的控制台（Werkzeug、Rails、开发模式下的 Struts），或显示其他访客请求的页面（`trace.axd`、ELMAH、Symfony profiler） |
+| Medium | 显示出错处源代码的框架页面、开发者工具栏、开发服务器（Vite、webpack、Next.js）、堆栈跟踪，或者数据库、模板引擎的错误 |
+| Low | 带有服务器路径的错误消息 |
+
+如果错误消息说无法打开某个文件，而这个文件名来自请求，则为 Medium，发现项会写出对应的参数。文章、issue 或 AI 助手只是展示这类文字时，不会产生发现项；把请求内容原样返回的页面也不会。
 
 点击 **Hide** 或按 `Delete`，可以去掉没有意义的发现项：它不再出现在列表、计数和 HTTP 的标记中。在收起的行上操作时，会隐藏该行的全部发现项。**Rescan** 不会让它们重新出现。**⋯ ▸ Hidden** 列出已隐藏的发现项，可用 **Show again** 恢复。**Clear findings** 会把隐藏记录也一并清除。
 
@@ -383,6 +408,8 @@ Sniper 先扣住每个请求的末尾，等其他请求都就位后再一起放�
 
 在 Replay 中，右键点击 Pretty 或 Raw 中的请求：**Sign in as** 列出为该主机保存的名称，**Signed out** 去掉 Cookie 和登录请求头。响应上方出现 `user B looks signed out` 时，请在那个会话的浏览器中重新登录，然后点击 **Update**。Sniper 只在发往已保存主机的请求中使用登录信息。这些值存放在会话的目录中，随会话一起删除。
 
+如果登录信息中的令牌写明了账号（JWT），它会自动跟随那个会话的浏览器：浏览器拿到新令牌后，Sniper 下一次用该登录发送请求时就会使用新令牌，Fuzzer 攻击或检查进行到一半时也是如此。其他登录信息，以及你手动改过的值，都不会自动更新，只有你自己修改时才会变。
+
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
 sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
@@ -418,7 +445,7 @@ GraphQL 服务的所有请求都发往同一个路径，因此 HTTP 历史会在
 - Fuzzer、模板扫描或 Sniper 的检查尝试过但没有得到 2xx 的请求，以及 **Through a cache** 使用的随机名称。单独检查某一条时仍会发送。
 - 未选 **Signed out** 时，所选账号都没有为其保存登录的主机。
 
-所有者不会被重复检查。Sniper 通过登录值识别已保存的账号，也通过指向同一账号的令牌（JWT）识别，例如刷新之前的令牌。**Owner** 旁没有名称的行，可能属于你同时勾选的某个账号，请留意那是谁的数据。如果所有者看起来已退出登录、没有得到 2xx 或得到 GraphQL 错误，该行会说明原因，并且不再以其他账号发送。每个会话保留最近 20 次检查；端点总数超过 5,000 时保留得更少。这些请求都在 HTTP 历史中。
+所有者不会被重复检查。Sniper 通过以下任意一项识别已保存的账号：它的登录值；登录值中其他已保存账号都没有的部分，例如不带 `Authorization` 的页面请求中的 Cookie；指向同一账号的令牌（JWT），例如刷新之前的令牌。点击 **Update** 之前的旧值，只有当时同时带有这样的令牌才算数。**Owner** 旁没有名称的行，可能属于你同时勾选的某个账号，请留意那是谁的数据。如果所有者看起来已退出登录、没有得到 2xx 或得到 GraphQL 错误，该行会说明原因，并且不再以其他账号发送。每个会话保留最近 20 次检查；端点总数超过 5,000 时保留得更少。这些请求都在 HTTP 历史中。
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
@@ -449,7 +476,7 @@ sniper-cli access check --host app.example.com --through-cache --yes
 
 在 Replay 标签页中填好要发送的值。**Send as** 可以选择为该主机保存的登录、**Signed out**，或 **As written**，后者用于你自己添加的字段，例如 `is_admin`。**Look at** 选择一个能看到该对象的 GET：先列出 HTTP 中同一路径的最新请求，再列出上一级路径的。**Send as** 中那个账号的请求不会列出，因为它原来能看到什么，并不能说明哪些数据属于别人。如果没有可选的 GET，请先打开显示该对象的页面。
 
-**Send** 先以所有者身份查看两次，发送一次写请求，然后再查看一次。如果没有看到变化，两秒后会再查看一次，结果一致才显示 **Unchanged**。写请求绝不会发送第二次，没有收到响应时也不会。如果第一次查看没有得到完整的 2xx，或看起来已退出登录，就不发送写请求。
+**Send** 先以所有者身份查看两次，发送一次写请求，然后再查看一次。如果没有看到变化，两秒后会再查看一次，结果一致才显示 **Unchanged**。写请求绝不会发送第二次，没有收到响应时也不会。如果第一次查看没有得到完整的 2xx，或看起来已退出登录，就不发送写请求。如果 GET 是所有者重新登录之前捕获的，会改用现在保存的登录信息发送，并在结果中注明。
 
 | 判定 | 含义 |
 | --- | --- |
@@ -508,17 +535,44 @@ sniper-cli access around --request 12 --yes
 | 把 ID 换成 `x/../1002` | 该值被放进了另一个请求的地址 |
 | 写在 `{{ }}`、`${ }`、`#{ }` 和 `<%= %>` 中的算式 | 模板引擎计算了它 |
 | `<`、`"` 和 `'` | 它们未经转义就出现在返回的页面中 |
+| 你的 OAST 服务器上的地址（开启 OAST 时） | 服务器访问了该地址，或查询了它的主机名 |
 
 对于有反应的值，会换用其他符号再次检查，每次都必须有同样的反应。未经转义的内容在一个响应中就能看出。最后按原样再发送一次请求；如果有值产生过反应，最多发送八次。之后，该值会列入 **Findings**，点击对话框中对应的行即可打开。如果两个响应的状态码不同，也可以使用 **Retest**；以后的检查再次发现该问题时，会用 **Still there** 替换 Retest 的结果。**Stop** 会结束检查，且不写入任何内容。
 
+如果值是 URL 或主机名，或者它的名称表明这是地址，例如 `url`、`imageUrl` 或 `webhook`，就会换成 OAST 服务器上的地址发送。每个值用一个请求；名称表明是地址而值不是 URL 时用两个。整次检查还会多发一个请求，把地址放在应用不会读取的位置，这样可以排除见到地址就访问的过滤器。随后的 10 秒内，检查会向 OAST 服务器查询回调。收到 HTTP 回调时为 High 发现项；只收到 DNS 回调时为 Low，因为代理或邮件检查也会查询主机名。重定向到该地址不算，从本机经过 Sniper 的访问也不算，例如显示该页面的浏览器发出的请求。更晚收到的回调列在 **Capture ▸ OAST** 中，并附有引起它的请求。**Retest** 不能检查这类发现项，请重新选择 **Check inputs…**。OAST 关闭时不会发送这类地址，对话框会说明哪些值因此没有尝试。
+
 `2 values unclear` 表示没有写入任何内容，例如因为页面会自行变化。符号引起的 403 或 406 视为过滤器的响应，不算应用的反应。收到 429 或 503 时检查结束，连续三个请求没有响应时也会结束。
 
-检查 POST、PUT、PATCH 或 DELETE 时，每个请求都可能修改数据，最多 163 次。点击 **Check** 之前，对话框会提示这一点。
+检查 POST、PUT、PATCH 或 DELETE 时，每个请求都可能修改数据，最多 163 次，发送地址时最多 184 次。点击 **Check** 之前，对话框会提示这一点。
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run
 sniper-cli findings check-inputs --request 12 --yes
 sniper-cli findings check-inputs --request 14 --can-change --yes
+```
+
+<a id="guessing-parameters"></a>
+### 猜测参数
+
+有些端点接受的参数在页面、脚本和响应中都没有出现过，例如 `debug` 或 `include_deleted`。要查找它们，在 HTTP 历史中右键点击 GET 或 HEAD，选择 **Guess parameters…**，再选择 **Query** 或 **Headers**。对话框会说明将发送多少个名称、用多少个请求。主机必须在 Scope 内。
+
+**Query** 先尝试本会话中的名称：该站点其他端点接受的参数，以及其 JSON 响应中的字段；然后是应用中常见的约 1,450 个名称。**Headers** 尝试服务器和框架会读取的约 100 个请求头，例如 `X-Forwarded-Host`。用于登录的名称，以及 `delete` 这类表示操作的名称，都不会发送。
+
+一个请求带上许多名称，每个名称都有一个随机值，例如 `7-k3f0a9c41b7d2e85`。如果响应不同，Sniper 就把这一组对半拆分，直到只剩一个名称。这个名称必须五次都有同样的效果，而旁边编造的名称没有效果。之后，对话框会为每个找到的名称给出以下两种结果之一：
+
+- `include_deleted changes the answer`
+- `lang comes back in the page`：它的值出现在页面中，请查看该值是如何转义的
+
+点击其中一行，可在 HTTP 历史中打开对应的请求。**Findings** 为每个端点的参数和请求头各保留一条 Info 发现项，列出找到的全部名称，以后再次运行时会替换它。没有找到时不写入任何内容。只有放在一起才有效果的名称不会列出，结果会说明可能有这样的名称。
+
+如果页面会自行变化，例如带有广告或顺序随机的列表，变化的部分和所有数字都不计入比较，并在结果中注明。如果页面中保持不变的部分不到一半，就只比较状态码。如果服务器拒绝所有不认识的名称，则什么也找不到。页面重复自己的地址，或显示收到的全部内容，都不影响判断：只有某个值出现的次数多于同一请求中编造名称的值，才算返回到页面中。
+
+**Headers** 的请求在地址中带有随机名称，因此缓存不会把响应留给其他人。收到 429 或 503 时运行结束，连续三个请求没有响应时也会结束，但用来测试服务器能接受多长地址的请求不计在内。如果原样的请求得到的页面与之前不同，例如应用前面的过滤器返回的页面，运行也会结束，结果会说明到那时已检查多少个名称。**Stop** 同样会结束运行。
+
+```bash
+sniper-cli findings guess-parameters --request 12 --dry-run
+sniper-cli findings guess-parameters --request 12 --yes
+sniper-cli findings guess-parameters --request 12 --in headers --yes
 ```
 
 ### 查找触发回调的请求

@@ -931,7 +931,7 @@ parameters…** to look for them. Choose **Query** or **Headers**: the dialog sa
 names go out, and in how many requests. The host has to be in Scope.
 
 For **Query** the names of this session go first: parameters that other endpoints of the
-site take, and fields of its JSON answers. Then come some 1,400 that apps often have.
+site take, and fields of its JSON answers. Then come some 1,450 that apps often have.
 **Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
 Names that sign in are left out, and so are those that say what to do, such as `delete`.
 
@@ -944,8 +944,8 @@ that does nothing. The dialog then says one of two things:
 - `lang comes back in the page`: its value stands there, so look at how it is escaped
 
 A line opens the request in HTTP history. **Findings** has one Info finding for the
-endpoint with all the names, and a later run replaces it. When nothing is found, nothing
-is written. Names that do something only together are not named: the result says that
+endpoint with all the names, and one for its headers, which a later run replaces. When
+nothing is found, nothing is written. Names that do something only together are not named: the result says that
 there may be some.
 
 Where a page changes by itself, as with an ad or a list in random order, what changes and
