@@ -134,6 +134,7 @@ const HTTP_HISTORY_PAGE_SIZE = 5000;
 // 5,000 numbers of up to seven digits fit in the address of one request.
 const HISTORY_BODY_HITS_MAX = 5000;
 const HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
+const HISTORY_ONLY_TUNNELS = "This session has only CONNECT tunnels, which the list hides. To read HTTPS here, the client must trust the Sniper Root CA.";
 // Two pages: with one, each page read put out all the rows on screen, and the
 // list went back and forth between the two. The server gives this many at once.
 const HTTP_HISTORY_MAX_LOADED_ITEMS = 2 * HTTP_HISTORY_PAGE_SIZE;
@@ -2103,6 +2104,11 @@ function bindEvents() {
     const bodies = event.target.closest?.("[data-search-bodies]");
     if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
     if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
+    if (event.target.closest?.("[data-show-certificate]")) {
+      openDisplaySettingsModal();
+      // The section below this button is out of view as Settings opens.
+      els.openCertFolderButton.focus();
+    }
     if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();
     const proxy = event.target.closest?.("[data-copy-proxy]");
     if (proxy) copyTextToClipboard(proxy.dataset.copyProxy).then(() => showToast("Proxy address copied"), () => showToast("Could not copy.", "error"));
@@ -8038,7 +8044,7 @@ function renderInterceptRules() {
   const rules = listedInterceptRules();
   const play = trackMoves(container, ".intercept-rule-row", (row) => row.dataset.ruleId);
   if (!rules.length) {
-    container.innerHTML = `<div class="intercept-rules-empty">No rules, so both requests and responses are held.</div>`;
+    container.innerHTML = `<div class="intercept-rules-empty">Without rules, Intercept holds all requests and responses.</div>`;
     return;
   }
   // A row being edited stays: another rule's change, a new read or a refused
@@ -16699,6 +16705,7 @@ function renderHistory(options = {}) {
     return;
   }
 
+  els.lowerWorkbench?.classList.toggle("nothing-listed", !visibleEntries.length);
   if (!visibleEntries.length) {
     // A session with nothing in it yet is the one moment someone is looking for
     // how to get traffic in, so the way to do that is offered here and not only in
@@ -16708,7 +16715,8 @@ function renderHistory(options = {}) {
     const hidden = hiddenExtensionOfSearch();
     const actions = nothingCaptured ? emptySessionActions()
       : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>'
-        : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>` : "";
+        : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>`
+          : message === HISTORY_ONLY_TUNNELS ? '<button class="secondary-action" type="button" data-show-certificate>Certificate…</button>' : "";
     const emptyMarkup = message && `
       <tr class="empty-row">
         <td colspan="${shownHistoryColumns().length}">
@@ -16848,7 +16856,7 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
       && paging.querySignature
       && isCurrentHistoryQuerySignature(paging.querySignature);
     if (onlyTunnels) {
-      return "This session has only CONNECT tunnels, which the list hides. To read HTTPS here, the client must trust the Sniper Root CA.";
+      return HISTORY_ONLY_TUNNELS;
     }
     return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP.";
   }
@@ -18764,6 +18772,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
 
   updateWebsocketSortIndicators();
 
+  els.websocketWorkbench?.classList.toggle("nothing-listed", !sortedEntries.length);
   if (!sortedEntries.length) {
     const emptyMarkup = `
         <tr class="empty-row">
@@ -18778,7 +18787,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
                 : (websocketFilterIsActive() && state.websocketPaging?.capReached
                   ? "WebSocket history cap reached for this filter."
                   : "No WebSocket connections match the filter."))
-              : "No WebSocket connections"))
+              : "No WebSocket connections yet"))
           )}</td>
         </tr>
       `;

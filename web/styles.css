@@ -4497,6 +4497,10 @@ input.switch-input:focus-visible {
   font-weight: 600;
 }
 
+/* The empty list above has said it. */
+.nothing-listed .pane-empty,
+.tcp-conversation.is-empty.nothing-listed { visibility: hidden; }
+
 /* With nothing selected a workbench says so once, in its first pane, and hides
    what works on a message. Hidden, not gone: nothing moves with the first click. */
 .pane-empty {

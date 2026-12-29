@@ -440,10 +440,11 @@
         });
         body.append(row);
       }
+      el("tcpStreamBytes").classList.toggle("nothing-listed", !shown.length);
       if (!shown.length) {
         const row = document.createElement("tr"), cell = document.createElement("td");
         cell.colSpan = 9; cell.className = "tcp-empty";
-        cell.textContent = search ? "No connection contains it" : records.length ? "No live connections" : "No TCP connections";
+        cell.textContent = search ? "No connection contains it" : records.length ? "No live connections" : "No TCP connections yet";
         row.append(cell); body.append(row);
       }
     }

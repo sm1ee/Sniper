@@ -26,7 +26,7 @@ function fixture(options = {}) {
   const nodes = new Map(), requests = [], focusCalls = [], documentListeners = {};
   function node() {
     return { value:"", children:[], dataset:{}, listeners:{}, textContent:"", disabled:false,
-      classList:{toggle(){}}, setAttribute(){}, addEventListener(e,fn){this.listeners[e]=fn},
+      classList:{toggle(name,on){this[name]=on}}, setAttribute(){}, addEventListener(e,fn){this.listeners[e]=fn},
       append(...n){this.children.push(...n)}, replaceChildren(){this.children=[]},querySelectorAll(){return []},
       focus(options){focusCalls.push(options); document.activeElement = this}};
   }
@@ -218,7 +218,8 @@ test("empty filtered history does not suggest configuring another listener", asy
   assert.match(f.get("tcpHistoryStatus").textContent,/History full \(256\/256\)/);
   f.get("tcpLiveOnly").listeners.click();
   await pollStatus(f,status);
-  assert.equal(f.get("tcpHistoryRows").children[0].children[0].textContent,"No TCP connections");
+  assert.equal(f.get("tcpHistoryRows").children[0].children[0].textContent,"No TCP connections yet");
+  assert.equal(f.get("tcpStreamBytes").classList["nothing-listed"],true);
   assert.equal(f.get("tcpLiveOnly").hidden,true);
 });
 test("history counts above the cap remain blocked rather than appearing recovered", async () => {

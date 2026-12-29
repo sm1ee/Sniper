@@ -8,7 +8,7 @@ const tunnel = { id: "tunnel", method: "CONNECT", host: "tunnel.example.com:443"
 
 function fixture(rows = [http, tunnel], query = "") {
   const state = { query, method: "", items: [], historyListError: "", historyColumnOrder: ["method"], sortKey: "index", sortDirection: "desc" };
-  const els = { historyMeta: {}, historyFirst: toggleButton(), historyTableBody: {} };
+  const els = { historyMeta: {}, historyFirst: toggleButton(), historyTableBody: {}, lowerWorkbench: toggleButton() };
   let visibleRows = [], browserLaunchers = 0;
   const c = loadFunctions([
     "createDefaultFilterSettings", "summaryMatchesActiveHistoryFilters", "summaryMatchesStatusFilter",
@@ -125,7 +125,19 @@ test("exact complete counts allow a conditional CA hint for an entirely tunnel-o
   const html = f.render();
   assert.match(html, /This session has only CONNECT tunnels, which the list hides\./);
   assert.match(html, /Sniper Root CA/);
+  // The certificate is in Settings, which nothing here said.
+  assert.match(html, /<button[^>]*data-show-certificate>Certificate…</);
   assert.doesNotMatch(html, /data-browser-launcher/);
+});
+
+test("the pane below asks to select a request only where the list has one", () => {
+  const f = fixture(), asks = () => !f.els.lowerWorkbench.classList.contains("nothing-listed");
+  f.render();
+  assert.equal(asks(), true);
+  f.state.items = [];
+  f.render();
+  assert.equal(asks(), false);
+  assert.doesNotMatch(f.els.historyTableBody.innerHTML, /data-show-certificate/);
 });
 
 for (const [name, overrides, loading] of [
