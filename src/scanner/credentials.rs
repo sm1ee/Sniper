@@ -177,7 +177,8 @@ fn named_beside(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)
             .expect("valid name")
     });
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)"(?:val|(?-u:\w){0,20}value)"\s*:\s*"([^"\\]+)""#).expect("valid value")
+        Regex::new(r#"(?i)"(?:val|(?-u:\w){0,20}value)"\s*:\s*"((?:[^"\\]|\\.)+)""#)
+            .expect("valid value")
     });
     const MOST: usize = 1000;
     NAME.find_iter(text).filter_map(|name| {
@@ -801,7 +802,9 @@ fn password_beside_its_name(
 ) -> Option<ScannerFinding> {
     let mut left = MOST_SEARCHED;
     let shown = named_beside(body).take(200).find_map(|(name, at)| {
-        let value = &body[at.clone()];
+        // Some write `&`, `/` and `<` with a backslash.
+        let value = format!("\"{}\"", &body[at.clone()]);
+        let value = &serde_json::from_str::<String>(&value).ok()?;
         let counts = is_a_password(value)
             && !is_a_place(value)
             && !answer.is_quoted(at)
@@ -1904,6 +1907,11 @@ mod tests {
             (JSON, r#"[{"propertyName":"smtp.password","propertyValue":"Birch-Canoe17"}]"#, IN_A_SETTING),
             (JSON, r#"[{"name":"DB_PASSWORD","value":"arn:aws:secretsmanager:eu:1:secret:db"}]"#, ""),
             (JSON, r#"[{"variable_type":"env_var","value":"Birch-Canoe17","protected":true,"key":"DEPLOY_PWD"}]"#, IN_A_SETTING),
+            // As Go, PHP and Python write some letters.
+            (JSON, r#"[{"name":"smtp.password","value":"Birch\u0026Canoe17"}]"#, IN_A_SETTING),
+            (JSON, r#"[{"name":"smtp_password","value":"Birch\/Canoe17"}]"#, IN_A_SETTING),
+            (JSON, r#"[{"name":"smtp_password","value":"Birch\"Canoe\\17"}]"#, IN_A_SETTING),
+            (JSON, r#"[{"name":"smtp_password","value":"\u003cset in the vault\u003e"},{"name":"db_password","value":"\u002a\u002a\u002a\u002a\u002a\u002a\u002a\u002a1"}]"#, ""),
             // A label, a place, a rule, and a field of a form.
             (JSON, r#"[{"key":"login.password","value":"Kennwort"},{"key":"forgot_password","value":"Kennwort vergessen?"}]"#, ""),
             (JSON, r#"[{"name":"DB_PASSWORD","value":"${ssm:/shop/db}"},{"name":"DB_PASSWORD","value":"********"}]"#, ""),
