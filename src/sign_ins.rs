@@ -264,7 +264,13 @@ impl SignIns {
             let saved = self.saved();
             let mut named = saved.values().flatten().filter(|sign_in| {
                 let mut hosts = sign_in.hosts.iter().filter(|host| host.host == place);
-                hosts.any(|host| names_the_account(&own, &identity(&host.headers)))
+                hosts.any(|host| {
+                    // A cookie from before an Update says nobody else beside a token
+                    // of the account that has the name now.
+                    let had = |it: &Pair| account(it).is_none() && host.earlier.contains(it);
+                    let own = own.iter().filter(|it| !had(it)).cloned().collect();
+                    names_the_account(&own, &identity(&host.headers))
+                })
             });
             let first = named.next()?;
             named.next().is_none().then(|| first.name.clone())
@@ -940,7 +946,9 @@ async fn newest_with(
             && !record.is_sent_by_sniper()
             && !looks_signed_out(record)
             && place_of(record).is_ok_and(|it| it == place)
-            && state.sign_ins.owner(headers, place).as_deref() == Some(name)
+            // One of a session that ended has the token of that session.
+            && (names_the_account(&identity(headers), &identity(sign_in))
+                || state.sign_ins.carried(headers, place).as_deref() == Some(name))
     };
     let mut newest = session.store.newest(is_its_own).await;
     let home = state.sign_ins.session_of(name).ok()?;

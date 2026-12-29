@@ -807,6 +807,37 @@ async fn a_token_of_the_same_account_tells_whose_a_request_is() {
     assert_eq!(owner(&[("Cookie", &elsewhere)]), None);
 }
 
+// Somebody signs in anew, and History has what they sent before that.
+#[tokio::test]
+async fn a_request_from_before_an_update_is_of_the_same_account() {
+    let place = "https://shop.example.com";
+    let of = |sub: &str, at: u32| {
+        let claims = json!({ "sub": sub, "iat": at, "exp": at + 900 });
+        format!("Bearer {}", token(claims))
+    };
+    let app = App::new();
+    let session = app.session("a").await;
+    let save = |cookie: &'static str, bearer: String| {
+        let sent = [("Authorization", &*bearer), ("Cookie", cookie)];
+        let record = row("https://shop.example.com/api/me", &sent, 200, &[]);
+        app.save(&session, "user B", record)
+    };
+    let owner = |lines: &[(&str, &str)]| app.state.sign_ins.owner(&headers(lines), place);
+    let before = of("18", 1_760_000_000);
+    save(B, of("18", 1_760_000_900)).await.unwrap();
+    save(NEWER_B, of("18", 1_760_009_000)).await.unwrap();
+    let name = Some("user B".to_string());
+    assert_eq!(owner(&[("Authorization", &before), ("Cookie", B)]), name);
+    // The cookie of somebody else, and somebody else with the cookie.
+    assert_eq!(owner(&[("Authorization", &before), ("Cookie", A)]), None);
+    let other = of("19", 1_760_000_000);
+    assert_eq!(owner(&[("Authorization", &other), ("Cookie", B)]), None);
+
+    // The name goes to another account, and what it had says nothing of that.
+    save(A, other).await.unwrap();
+    assert_eq!(owner(&[("Authorization", &before), ("Cookie", B)]), None);
+}
+
 #[tokio::test]
 async fn a_token_without_an_account_tells_nobody() {
     let place = "https://shop.example.com";
@@ -1894,10 +1925,12 @@ async fn an_account_keeps_its_header_against_forgery_when_its_token_is_renewed()
         of("18", 1_760_000_900),
         of("18", 1_760_001_800),
     );
-    let sent = [("authorization", &*first), ("cookie", B)];
-    app.save(&here, "user B", row(shop, &sent, 200, &[]))
-        .await
-        .unwrap();
+    let before = "sid=5c6b7a8d9e0f1a2b3c4d";
+    for cookie in [before, B] {
+        let sent = [("authorization", &*first), ("cookie", cookie)];
+        let saved = app.save(&here, "user B", row(shop, &sent, 200, &[]));
+        saved.await.unwrap();
+    }
     let mut later = Utc::now();
     let mut add = |lines: &[(&str, &str)]| {
         later += chrono::Duration::seconds(1);
@@ -1911,6 +1944,13 @@ async fn an_account_keeps_its_header_against_forgery_when_its_token_is_renewed()
         ("x-csrf-token", "9c8b7a6d-of-b"),
     ];
     add(&writes).await;
+    // A session from before an Update has a token of its own.
+    let ended = [
+        ("authorization", &*wrote),
+        ("cookie", before),
+        ("x-csrf-token", "of-the-session-before"),
+    ];
+    add(&ended).await;
     // An admin's cookie beside a token of the account is not the account.
     let as_b = [
         ("authorization", &*newest),
