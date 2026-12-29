@@ -416,7 +416,7 @@ function loadFunctions(names, globals = {}) {
     "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
   ];
   if (names.some(name => interceptQueueCallers.includes(name))) {
-    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "heldMessageAfter", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
   }
   // The list asks what a search of the bodies found.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
@@ -435,7 +435,7 @@ function loadFunctions(names, globals = {}) {
     if (!names.includes("loadIntercepts")) context.forwardInterceptEdits ??= async () => {};
     else names = [...new Set([...names, "forwardInterceptEdits"])];
   }
-  const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "selectInterceptQueueItem",
+  const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "loadInterceptForMenu", "selectInterceptQueueItem",
     "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];
   if (names.some(name => interceptDraftCallers.includes(name))) {
     names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",

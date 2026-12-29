@@ -104,3 +104,48 @@ test("Forward lets a request out as it is written, and an upgrade only as a clie
     assert.throws(() => forward(true), /Transfer-Encoding|Content-Length/);
   }
 });
+
+// The queue of requests had a menu, that of responses had none.
+test("the menu of a held response copies its URL and the response as the editor shows it", async () => {
+  const response = { id: "held-r", scheme: "https", host: "example.com", method: "GET", path: "/cart", status: 200, response: {
+    status: 200, headers: [{ name: "Content-Type", value: "text/plain" }, { name: "Content-Length", value: "3" }], body: "two", body_encoding: "utf8" } };
+  const f = { copied: [], toasts: [], text: "", chosen: [] };
+  const state = { activeSession: { id: "session-a" }, responseIntercepts: [response], selectedResponseInterceptId: "held-r",
+    selectedResponseInterceptRecord: response, responseInterceptEditorSeedId: "held-r" };
+  const c = loadFunctions(["showResponseInterceptMenu", "copyHeldResponse", "loadInterceptForMenu", "copyMessageContentForRecord", "readableMessage",
+    "buildRawResponse", "buildRawResponseHead", "buildEditableRawResponse", "parseEditableRawResponse", "interceptDraft", "interceptForwardPayload",
+    "normalizedHeaders", "headerNameEquals", "splitRawHttpMessage", "editableResponseBodyLength", "decodedBase64Length", "responseMustNotIncludeBody", "responseStatusMustNotIncludeBody",
+    "responseContentLengthMayDescribeRepresentation", "validateRawHttpBodyFraming", "createRecordClipboardOwner", "copyMenuTargetUrl",
+    "transactionUrlFromSource", "forwardSelectedResponseIntercept"], {
+    state, els: {}, URL, TextEncoder, TextDecoder, atob, btoa, document: { getElementById: () => ({ checked: true }) },
+    currentSessionId: () => "session-a", sessionQueryPath: path => path, getHistoryItem: () => null,
+    getCMView: key => key === "interceptRes" ? { getText: () => f.text, preservesLineEndings: true } : null,
+    fetch: async path => { assert.equal(path, "/api/response-intercepts/held-r"); return { ok: true, json: async () => structuredClone(response) }; },
+    requireOkResponse: async () => {}, showToast: message => f.toasts.push(message), copyTextToClipboard: async text => { f.copied.push(text); },
+    buildUrlFromTarget: (scheme, host, _port, path) => `${scheme}://${host}${path}`,
+    handleClipboardActionError: error => f.toasts.push(error.message),
+    selectInterceptQueueItem: async (queue, id) => { f.chosen.push([queue, id]); },
+    renderBody: message => message.body_preview, openReplayStripMenu: (event, items) => { f.menu = new Map(items); },
+  });
+  // The document closes a menu at every contextmenu that reaches it.
+  const open = (id = "held-r") => {
+    let stopped = false;
+    c.showResponseInterceptMenu({ preventDefault() {}, stopPropagation() { stopped = true; } }, id);
+    assert.equal(stopped, true);
+  };
+  const run = async label => { f.copied.length = 0; f.menu.get(label)(); await tick(); await tick(); return f.copied[0]; };
+  f.text = c.buildEditableRawResponse(response.response, { bytes: true });
+  open();
+  assert.deepEqual([...f.menu.keys()], ["Copy URL", "Copy response headers", "Copy response body", "Copy response raw"]);
+  assert.deepEqual(f.chosen, []);
+  assert.equal(await run("Copy URL"), "https://example.com/cart");
+  assert.equal(await run("Copy response headers"), "HTTP/1.1 200\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n");
+  assert.equal(await run("Copy response body"), "two");
+  // Edited here, and not forwarded yet.
+  f.text = f.text.replace("200", "404").replace("two", "three");
+  assert.equal(await run("Copy response body"), "three");
+  assert.match(await run("Copy response raw"), /^HTTP\/1\.1 404\r?\n[^]*Content-Length: 5\r?\n\r?\nthree$/);
+  state.selectedResponseInterceptId = "held-b";
+  open();
+  assert.deepEqual(f.chosen, [["response", "held-r"]]);
+});

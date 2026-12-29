@@ -141,7 +141,7 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     c.onRowMenuKey(event);
     return [opened, event.taken];
   };
-  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows", "interceptTableBody", "eventLogList"]) {
+  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows", "interceptTableBody", "responseInterceptTableBody", "eventLogList"]) {
     assert.deepEqual(press({ [name]: list(name) }), [[[name, "contextmenu", 26, 40]], true]);
   }
   const http = { historyTableBody: list("http") };

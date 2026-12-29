@@ -7923,13 +7923,14 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
   // A pending or failed newer poll need not block a usable snapshot, but an
   // older snapshot must never resurrect a queue after a newer one was accepted.
   state[q.acceptedGenKey] = generation;
+  const shown = q.visible();
   state[q.itemsKey] = items;
 
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
     keepInterceptDraft(q.kind);
     state[q.draftKey] = null;
-    state[q.selectedIdKey] = visible[0]?.id ?? null;
+    state[q.selectedIdKey] = heldMessageAfter(preserveSelection ? shown : [], state[q.selectedIdKey], visible);
     state[q.detailReadKey] = null;
     state[q.recordKey] = null;
     state[q.seedKey] = null;
@@ -8000,14 +8001,24 @@ async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
   }
 }
 
+// What is chosen once the message `id` has left `shown`: the next below it that
+// is still held, or the last. A person goes down the queue like this.
+function heldMessageAfter(shown, id, held) {
+  const at = shown.findIndex((item) => item.id === id);
+  if (at < 0) return held[0]?.id ?? null;
+  const ids = held.map((item) => item.id);
+  return shown.slice(at + 1).find((item) => ids.includes(item.id))?.id ?? ids.at(-1) ?? null;
+}
+
 function takeHeldMessageOffScreen(kind, id) {
   const q = interceptQueueSpec(kind);
+  const shown = q.visible();
   state.interceptDrafts.delete(`${kind} ${id}`);
   state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
   if (state[q.selectedIdKey] === id) {
     state[q.recordKey] = null;
     state[q.seedKey] = null;
-    state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+    state[q.selectedIdKey] = heldMessageAfter(shown, id, q.visible());
   }
   q.render();
   updateInterceptQueueBadges();
@@ -8091,7 +8102,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
     showToast(e?.message || errorMessage, "error");
-    await q.loadList(edited).catch(console.error);
+    await q.loadList(true).catch(console.error);
   }
   if (document.activeElement === document.body) from?.focus({ preventScroll: true });
 }
@@ -27574,6 +27585,7 @@ function renderResponseIntercepts() {
       row.addEventListener("click", () => {
         selectInterceptQueueItem("response", row.dataset.id).catch((error) => console.error(error));
       });
+      row.addEventListener("contextmenu", (event) => showResponseInterceptMenu(event, row.dataset.id));
     });
   }
   updateInterceptQueueSelectionStatus("response", filteredResponseIntercepts);
@@ -38817,11 +38829,41 @@ function interceptRecordAsTransactionShape(intercept) {
   };
 }
 
-async function loadInterceptForMenu(interceptId) {
+async function loadInterceptForMenu(interceptId, queue = "request") {
   const sessionId = currentSessionId();
-  const response = await fetch(sessionQueryPath(`/api/intercepts/${interceptId}`, sessionId));
-  await requireOkResponse(response, "Could not load the intercepted request.");
+  const response = await fetch(sessionQueryPath(`${interceptQueueSpec(queue).basePath}/${interceptId}`, sessionId));
+  await requireOkResponse(response, `Could not load the intercepted ${queue}.`);
   return response.json();
+}
+
+// A held response has no request beside it, so there is nothing for Replay.
+function showResponseInterceptMenu(event, id) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (state.selectedResponseInterceptId !== id) {
+    selectInterceptQueueItem("response", id).catch((error) => console.error(error));
+  }
+  const isCurrent = createRecordClipboardOwner();
+  const target = { id, sessionId: currentSessionId(), record: state.responseIntercepts.find((item) => item.id === id) };
+  openReplayStripMenu(event, [
+    ["Copy URL", () => copyMenuTargetUrl(target)],
+    ...["headers", "body", "raw"].map((part) => [`Copy response ${part}`, () => copyHeldResponse(id, part, isCurrent)]),
+  ]);
+}
+
+async function copyHeldResponse(id, part, isCurrent) {
+  // As with a held request, the editor alone has an edit.
+  const draft = state.selectedResponseInterceptRecord?.id === id && state.responseInterceptEditorSeedId === id
+    ? interceptDraft("response", state.selectedResponseInterceptRecord) : null;
+  try {
+    const held = await loadInterceptForMenu(id, "response");
+    if (!isCurrent()) return;
+    const response = draft?.edited ? interceptForwardPayload("response", held, draft).response : held.response;
+    await copyMessageContentForRecord({ ...held, status: response.status, response: { ...response, body_preview: response.body } },
+      `response-${part}`, { isCurrent });
+  } catch (error) {
+    if (isCurrent()) handleClipboardActionError(error);
+  }
 }
 
 // An edit of a held request as Replay takes it.
@@ -39565,7 +39607,7 @@ function onRowMenuKey(event) {
   if (!row) {
     if (isEditableTarget(event.target)) return;
     row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows,
-      els.interceptTableBody, els.eventLogList]
+      els.interceptTableBody, els.responseInterceptTableBody, els.eventLogList]
       .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected, .event-log-row.selected"))
       .find((chosen) => chosen?.getClientRects().length);
   }

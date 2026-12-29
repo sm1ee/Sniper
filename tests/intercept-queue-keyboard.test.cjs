@@ -519,7 +519,11 @@ test("Forward has the focus again when the next held message is there", async ()
     const button = { name: "Forward", isOff: false, focus() { if (!this.isOff) document.activeElement = this; } };
     document.activeElement = button;
     const goesOff = () => { button.isOff = true; document.activeElement = body; };
-    const loadList = async () => { if (meanwhile) document.activeElement = meanwhile; button.isOff = false; };
+    const loadList = async (keepsTheChosen) => {
+      assert.equal(keepsTheChosen, true, "the place in the queue");
+      if (meanwhile) document.activeElement = meanwhile;
+      button.isOff = false;
+    };
     const c = loadFunctions(["performSelectedInterceptAction"], {
       document, console: { error() {} }, state: { held: { id: "a" }, selected: "a", interceptEditSending: new Set() },
       interceptQueueSpec: () => ({ recordKey: "held", selectedIdKey: "selected", noun: "request", basePath: "/api/intercepts", loadList }),
@@ -533,3 +537,31 @@ test("Forward has the focus again when the next held message is there", async ()
   assert.equal(await forward({ refused: true }), "Forward");
   assert.equal(await forward({ meanwhile: { name: "Search" } }), "Search");
 });
+
+// After Forward of the second of six the first was chosen, so a person who goes
+// down the queue began at its top after each message.
+for (const mode of Object.keys(modes)) {
+  test(`${mode}: once a held message has left, the one below it is chosen, or the last`, async () => {
+    const after = async (chosen, leave) => {
+      const f = fixture(mode), m = f.config;
+      f.state[m.selected] = `${mode}-${chosen}`;
+      await leave(f, m);
+      return f.state[m.selected];
+    };
+    const sent = (id) => (f) => f.c.takeHeldMessageOffScreen(mode, `${mode}-${id}`);
+    assert.equal(await after("b", sent("b")), `${mode}-c`);
+    assert.equal(await after("c", sent("c")), `${mode}-b`);
+    assert.equal(await after("b", sent("a")), `${mode}-b`, "another one left");
+    // Its client gave up, or somebody else sent it: the next read has it no more.
+    const readAs = (...ids) => async (f, m) => {
+      f.c[m.load]();
+      f.respond(0, ids.map((id) => record(`${mode}-${id}`)));
+      await tick();
+    };
+    assert.equal(await after("b", readAs("a", "c", "d")), `${mode}-c`);
+    assert.equal(await after("a", readAs("c")), `${mode}-c`);
+    assert.equal(await after("c", readAs("a", "b", "d")), `${mode}-d`);
+    assert.equal(await after("c", readAs()), null);
+    assert.equal(await after("z", readAs("a", "b")), `${mode}-a`, "nothing was chosen here");
+  });
+}
