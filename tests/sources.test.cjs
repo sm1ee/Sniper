@@ -316,6 +316,17 @@ test("a body that the editor cannot take whole shows its start", () => {
   const shown = (body) => c.buildMessagePresentation("response", { status: 200, response: { headers: [], body_preview: body } });
   assert.equal(shown("0123456789"), "HTTP/1.1 200\n\n0123456789");
   assert.equal(shown("0123456789abcde"), "HTTP/1.1 200\n\n0123456789\n\n[first 10 B of 15 B shown]");
+
+  const given = {};
+  const file = { text: "0123456789abcde", name: "a.ts" };
+  const pane = loadFunctions(["renderMessagePanes", "formatSize"], {
+    state: { ...state, selectedRecord: { id: "m" }, messageSearch: {} }, els: {}, LONGEST_SHOWN_BODY: 10, shownHistoryResponseView: () => "sources", recordPageUrl: () => "",
+    buildMessagePresentation: () => "", historySources: () => ({ show: () => file }),
+    getHistoryPacketViewer: () => ({ update(side, text, options) { given[side] = { text, source: options.source }; } }),
+  });
+  pane.renderMessagePanes();
+  assert.equal(given.response.text, "0123456789\n\n[first 10 B of 15 B shown]");
+  assert.equal(file.text, "0123456789abcde", "Copy file copies all of it");
 });
 
 test("the page has the tab in HTTP's response, hidden, and the script before app.js", () => {

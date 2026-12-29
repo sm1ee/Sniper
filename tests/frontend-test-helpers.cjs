@@ -39,7 +39,7 @@ function loadFunctions(names, globals = {}) {
   // The response pane of HTTP also shows the files of a source map, and the
   // start of a body that the editor cannot take whole.
   if (names.some(name => ["renderMessagePanes", "renderViewTabs", "buildMessagePresentation", "shownHistoryResponseView"].includes(name))) {
-    names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources"].filter(name => !(name in globals))])];
+    names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
     context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
   // The settings say how Replay's two panes lie.

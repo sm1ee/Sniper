@@ -17766,7 +17766,7 @@ function renderMessagePanes() {
   // The list of the files stands beside the editor, which has the one that is chosen.
   const source = resMode === "sources" ? historySources().show(record) : null;
   if (!source) _historySources?.hide();
-  const responseText = source ? source.text : responseRecord
+  const responseText = source ? shownStart(source.text) : responseRecord
     ? buildMessagePresentation("response", responseRecord)
     : (state.historyDetailError || (detailLoading ? "Loading response details." : ""));
   // Map view mode to CM highlight mode: pretty/raw → http, hex → hex, diff → diff
@@ -33171,11 +33171,17 @@ async function openCertificateFolder() {
 // that Get scripts got is kept whole, and the editor fails on a line of 16 MB.
 const LONGEST_SHOWN_BODY = 10 * 1024 * 1024;
 
+// What the editor gets of a text: all of it, or its start and a line that says so.
+function shownStart(text, present = (part) => part) {
+  if (text.length <= LONGEST_SHOWN_BODY) return present(text);
+  return `${present(text.slice(0, LONGEST_SHOWN_BODY))}\n\n[first ${formatSize(LONGEST_SHOWN_BODY)} of ${formatSize(text.length)} shown]`;
+}
+
 function buildMessagePresentation(target, record) {
   const message = record[target];
   if (message?.body_encoding !== "base64" && message?.body_preview?.length > LONGEST_SHOWN_BODY) {
-    const first = { ...message, body_preview: message.body_preview.slice(0, LONGEST_SHOWN_BODY) };
-    return `${buildMessagePresentation(target, { ...record, [target]: first })}\n\n[first ${formatSize(LONGEST_SHOWN_BODY)} of ${formatSize(message.body_preview.length)} shown]`;
+    return shownStart(message.body_preview, (first) =>
+      buildMessagePresentation(target, { ...record, [target]: { ...message, body_preview: first } }));
   }
   const mode = target === "response" ? shownHistoryResponseView(record) : state.messageViews[target];
   const text = target === "request" ? buildRawRequest(record) : buildRawResponse(record);
