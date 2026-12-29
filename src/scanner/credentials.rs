@@ -29,6 +29,32 @@ const PRIVATE_JWK: &str = "Private key of a JWK in response";
 const IN_XML: &str = "Password in XML in response";
 const IN_A_TABLE: &str = "Passwords in a table in response";
 const VPN_KEY: &str = "WireGuard key in response";
+const IN_A_SETTING: &str = "Password in a setting in response";
+const IN_A_FORM: &str = "Password in a form in response";
+const OF_A_COMMAND: &str = "Password of a command in response";
+const IN_BASE64: &str = "Private key in Base64 in response";
+/// How a form, a table or a person of another country calls a password.
+const PASSWORDS: &[&str] = &[
+    "contrasena",
+    "contraseña",
+    "haslo",
+    "hasło",
+    "kennwort",
+    "mot de passe",
+    "mot_de_passe",
+    "motdepasse",
+    "parola",
+    "passwort",
+    "senha",
+    "wachtwoord",
+    "şifre",
+    "пароль",
+    "비밀번호",
+    "패스워드",
+    "パスワード",
+    "密码",
+    "密碼",
+];
 /// An answer with more of them says no more with the next.
 const MOST: usize = 5;
 
@@ -65,6 +91,23 @@ static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "_digest\"",
         // 23
         "\"kty\"",
+        // 24: `-----BEGIN `.
+        "LS0tLS1CRUdJTi",
+        // 25..34: programs that take a password as an option.
+        "sshpass",
+        "mysql",
+        "sqlplus",
+        "redis-cli",
+        "PGPASSWORD=",
+        "curl ",
+        "/user:",
+        "smbclient",
+        "ldapsearch",
+        // 34..38: the name of a setting beside its value.
+        "\"value\"",
+        "\"val\"",
+        "\"Value\"",
+        "\"setting_value\"",
     ])
     .expect("valid signs")
 });
@@ -121,6 +164,54 @@ fn under_a_name_in_xml(name: &str, value: &str) -> Regex {
     ))
     .expect("valid XML")
 }
+
+/// The settings that say their name in one field and their value in another, as
+/// the variables of a build, a task or a container do: where the name of a
+/// password stands, and its value.
+fn named_beside(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)"(?:key|name|id|property|setting|parameter|setting_?name|variable)"\s*:\s*"[^"\\]{0,80}(?:passw(?:or)?d|pwd|passphrase)(?:[._-](?:secured|value|plain))?""#)
+            .expect("valid name")
+    });
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)"(?:value|val|setting_?value)"\s*:\s*"([^"\\]+)""#).expect("valid value")
+    });
+    const MOST: usize = 1000;
+    NAME.find_iter(text).filter_map(|name| {
+        let before = previous_char_boundary(text, name.start().saturating_sub(MOST));
+        let from = before + text[before..name.start()].rfind('{')?;
+        let to = next_char_boundary(text, (name.end() + MOST).min(text.len()));
+        let to = name.end() + text[name.end()..to].find('}')?;
+        let value = VALUE.captures(&text[from..to])?.get(1)?.range();
+        Some((name.range(), from + value.start..from + value.end))
+    })
+}
+
+/// A command with its password, as a log or the history of a shell has it.
+static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    let commands = [
+        r"sshpass\s+-p\s*",
+        r"mysql(?:dump|admin|import)?\s[^\n]{0,160}?\s(?:-p|--password=)",
+        r"sqlplus\s+(?:-\w+\s+)*[\w$#]+/",
+        r"redis-cli\s[^\n]{0,80}?-a\s+",
+        "PGPASSWORD=",
+        r"curl\s[^\n]{0,200}?\s(?:-u\s*|--user[ =])[\w.@-]+:",
+        r"net\s+use\s[^\n]{0,80}?/user:\S+\s+",
+        r"smbclient\s[^\n]{0,80}?-U\s*[\w.\\/-]+%",
+        r"ldapsearch\s[^\n]{0,120}?-w\s+",
+    ];
+    let commands = commands.join("|");
+    Regex::new(&format!(
+        r#"(?:^|[^\w.-])(?:{commands})["']?([^\s"'\\@]{{6,80}})"#
+    ))
+    .expect("valid commands")
+});
+
+/// More than a few letters: a document shows how one begins.
+static KEY_IN_BASE64: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"LS0tLS1CRUdJTi(?:BQUklWQVRFIEtFW|BSU0EgUFJJVkFURSBLRV|BFQyBQUklWQVRFIEtFW|BPUEVOU1NIIFBSSVZBVEUgS0VZ|BFTkNSWVBURUQgUFJJVkFURSBLRV)((?:[A-Za-z0-9+/=]|\\n){200,})")
+        .expect("valid key")
+});
 
 /// The base point times this number is the public key: 32 bytes, so the last
 /// letter has only two of its six bits.
@@ -264,8 +355,8 @@ fn cells_under(
 fn in_a_table(body: &str) -> Vec<Range<usize>> {
     let cells = cells_under(body, |name, names| {
         let ends = ["passphrase", "password", "passwd", "pwd"];
-        ends.iter().any(|it| name.ends_with(it))
-            && !name.contains(' ')
+        (ends.iter().any(|it| name.ends_with(it)) && !name.contains(' ')
+            || PASSWORDS.contains(&name))
             && !is_about_a_password(name)
             // It says whose they are. `rank,password` is a list of words.
             && names.iter().any(|it| {
@@ -289,6 +380,7 @@ pub(super) fn secret_cells(body: &str) -> Vec<Range<usize>> {
             "pass", "pwd", "secret", "token", "hash", "salt", "api_key", "apikey",
         ]
         .iter()
+        .chain(PASSWORDS)
         .any(|it| name.contains(it))
     });
     cells.into_iter().map(|it| it.0).collect()
@@ -329,11 +421,18 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         found
     };
     match title {
-        PASSWORD_HASH => [of(&HASH, &[2, 3]), secret_fields(text)].concat(),
+        PASSWORD_HASH => {
+            let of_a_form = fields_of_a_form(text).map(|it| it.1).collect();
+            [of(&HASH, &[2, 3]), secret_fields(text), of_a_form].concat()
+        }
         ONE_TIME => of(&NAMED, &[4, 5]),
         BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
         PRIVATE_JWK => of(&PARTS, &[1]),
         IN_XML | VPN_KEY => secret_fields(text),
+        IN_A_SETTING => named_beside(text).map(|it| it.1).collect(),
+        IN_A_FORM => fields_of_a_form(text).map(|it| it.1).collect(),
+        OF_A_COMMAND => of(&COMMAND, &[1]),
+        IN_BASE64 => of(&KEY_IN_BASE64, &[1]),
         _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
         _ => Vec::new(),
     }
@@ -350,7 +449,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     let essence = response_mime_essence(response);
     let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
     let json = body.trim_start().starts_with(['{', '[']) && !page;
-    let (mut settings, mut seen) = (Vec::new(), [false; 24]);
+    let (mut settings, mut seen) = (Vec::new(), [false; 38]);
     for sign in SIGNS.find_iter(body) {
         let which = sign.pattern().as_usize();
         seen[which] = true;
@@ -393,6 +492,18 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     }
     if json && matches!(record.status, Some(200..=299)) {
         findings.extend(one_time(record, body));
+    }
+    if any(24..25) {
+        findings.extend(key_in_base64(record, body, &shown));
+    }
+    if any(25..34) && !page {
+        findings.extend(password_of_a_command(record, body, &answer));
+    }
+    if json && any(34..38) {
+        findings.extend(password_beside_its_name(record, body, &answer));
+    }
+    if page {
+        findings.extend(password_of_a_form(record, body, &shown));
     }
     let mut listed: Vec<String> = Vec::new();
     let mut at = 0;
@@ -561,6 +672,156 @@ fn password_of_a_file(
         IN_A_TABLE,
         format!("The first line names a column of passwords, and line {} has one that can be read. Whoever has the table signs in as those users.", row + 1),
         names,
+    ))
+}
+
+/// The fields of a form that have a password already: what shows of each, and
+/// the value.
+fn fields_of_a_form(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
+    static FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<input\s[^<>]{0,1000}>").expect("valid field"));
+    static OF_A_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\stype\s*=\s*["']?password\b|\s(?:name|id)\s*=\s*["']?[^\s"'>]*(?:passwd|password|pwd)\b"#)
+            .expect("valid field")
+    });
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\svalue\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))"#).expect("valid value")
+    });
+    static CALLED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\s(?:name|id)\s*=\s*["']?([^\s"'>]*)"#).expect("valid name")
+    });
+    FIELD.find_iter(text).filter_map(|field| {
+        let mut names = CALLED.captures_iter(field.as_str());
+        let is_one = OF_A_PASSWORD.is_match(field.as_str())
+            && !names.any(|name| is_about_a_password(&name[1]));
+        let value = VALUE.captures(is_one.then_some(field.as_str())?)?;
+        let value = value.iter().skip(1).flatten().next()?.range();
+        let (from, value) = (
+            field.start(),
+            field.start() + value.start..field.start() + value.end,
+        );
+        Some((from..value.start, value))
+    })
+}
+
+/// A form that shows the password it was saved with, and the hash that Domino
+/// has in a hidden field of each person.
+fn password_of_a_form(
+    record: &TransactionRecord,
+    body: &str,
+    shown: &dyn Fn(usize) -> bool,
+) -> Option<ScannerFinding> {
+    static OF_DOMINO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\((?:G[A-Za-z0-9+/]{19}|[0-9A-F]{32})\)$").expect("valid hash")
+    });
+    if !["password", "passwd", "pwd"]
+        .iter()
+        .any(|it| contains_ascii_ci(body, it))
+    {
+        return None;
+    }
+    let mut left = MOST_SEARCHED;
+    let (field, is_a_hash) = fields_of_a_form(body)
+        .take(200)
+        .find_map(|(field, value)| {
+            let value = &body[value];
+            let is_a_hash = is_a_hash(value) || OF_DOMINO.is_match(value);
+            let counts = (is_a_hash || is_a_password(value))
+                && !shown(field.start)
+                && !request_names(record, value, &mut left);
+            counts.then_some((field, is_a_hash))
+        })?;
+    if is_a_hash {
+        return Some(hashes_of(record, 1, &body[field]));
+    }
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        IN_A_FORM,
+        "A field of this form has the password that was saved, behind the dots that a browser shows. Whoever opens the page reads it in its source.",
+        &body[field],
+    ))
+}
+
+/// A setting with its name in one field and a password in the next.
+fn password_beside_its_name(
+    record: &TransactionRecord,
+    body: &str,
+    answer: &Answer,
+) -> Option<ScannerFinding> {
+    let mut left = MOST_SEARCHED;
+    let shown = named_beside(body).take(200).find_map(|(name, at)| {
+        let value = &body[at.clone()];
+        let counts = is_a_password(value)
+            && !is_a_place(value)
+            && !answer.is_quoted(at)
+            && !request_names(record, value, &mut left);
+        counts.then_some(name)
+    })?;
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        IN_A_SETTING,
+        "The answer has a setting of the server with its password. Whoever reads it signs in where the setting belongs.",
+        &body[shown],
+    ))
+}
+
+/// Where a password is, in place of one: a variable or a reference.
+fn is_a_place(value: &str) -> bool {
+    value.starts_with(['$', '%', '<', '*', '{', '('])
+}
+
+/// A command in a log, a build or a history that has a password as its option.
+fn password_of_a_command(
+    record: &TransactionRecord,
+    body: &str,
+    answer: &Answer,
+) -> Option<ScannerFinding> {
+    if answer.is_a_text_for_readers() {
+        return None;
+    }
+    let mut left = MOST_SEARCHED;
+    let shown = COMMAND.captures_iter(body).take(200).find_map(|command| {
+        let (whole, value) = (command.get(0)?, command.get(1)?);
+        let counts = is_a_password(value.as_str())
+            && !is_a_place(value.as_str())
+            && !answer.is_quoted(value.range())
+            && !answer.is_in_a_fence(value.start())
+            && !request_names(record, value.as_str(), &mut left);
+        counts.then_some(whole.start()..value.start())
+    })?;
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        OF_A_COMMAND,
+        "The answer has a command with a password as its option. Whoever reads it signs in where the command did.",
+        body[shown].trim_start_matches(|it: char| !it.is_ascii_alphanumeric()),
+    ))
+}
+
+/// A PEM file in Base64, as Kubernetes and the settings of a build keep it.
+fn key_in_base64(
+    record: &TransactionRecord,
+    body: &str,
+    shown: &dyn Fn(usize) -> bool,
+) -> Option<ScannerFinding> {
+    let keys = KEY_IN_BASE64.captures_iter(body).take(20);
+    let key = keys
+        .filter_map(|it| it.get(0))
+        .find(|it| !shown(it.start()))?;
+    let line = body[..key.start()].rfind('\n').map_or(0, |at| at + 1);
+    let from = previous_char_boundary(body, line.max(key.start().saturating_sub(60)));
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        IN_BASE64,
+        "The answer has a private key. Base64 hides it from the eye alone: decoded, it is the PEM file that a server or a person proves who they are with.",
+        &body[from..key.start() + 4],
     ))
 }
 
@@ -1404,6 +1665,12 @@ mod tests {
             assert_eq!(hidden, ["made-up-7Q", "made-up-8Z"], "{body}");
             assert_eq!(titles(HTML, &body, "-"), [""; 0], "{body}");
         }
+        for name in ["Passwort", "Mot de passe", "비밀번호", "パスワード"] {
+            let body =
+                format!("\u{feff}\"Nr\";\"Name\";\"{name}\"\n\"7\";\"ann\";\"made-up-7Q\"\n");
+            assert_eq!(titles("text/csv", &body, "made-up"), [IN_A_TABLE], "{body}");
+            assert_eq!(secret_cells(&body).len(), 1, "{body}");
+        }
         for body in [
             "id,email,password\n",
             "id,email,password\n1,ann@example.com,\n",
@@ -1411,6 +1678,7 @@ mod tests {
             "field,label,password\nlogin,Login,required\n",
             "id,email,password_changed\n1,ann@example.com,2026-01-02\n",
             "Your password, please\nmade-up,made-up-7Q\n",
+            "Kundennr;Passwort vergessen\n7;made-up-7Q\n",
             "password\nmade-up-7Q\n",
             // What stands for one, and a column that says something of it.
             "id,email,password\n1,ann@example.com,(hidden)\n",
@@ -1439,6 +1707,115 @@ mod tests {
         }
         let form = listed(("GET", "/import-template.csv", ""), "text/csv", &row(","));
         assert!(form.is_empty(), "{form:?}");
+    }
+
+    /// Each row: the type, the body and what is due. The secret is `Birch`
+    /// and more.
+    fn check_all(rows: &[(&str, &str, &str)]) {
+        for (kind, body, due) in rows {
+            let due: &[&str] = if due.is_empty() { &[] } else { &[due] };
+            assert_eq!(titles(kind, body, "Birch"), due, "{body}");
+            for title in due {
+                let hidden = secrets(body, title);
+                assert!(!hidden.is_empty(), "{title}: {body}");
+                let is_hidden = |at| hidden.iter().any(|it| it.contains(&at));
+                let mut shown = body.match_indices("Birch").map(|it| it.0);
+                assert!(shown.all(is_hidden), "{title}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_beside_its_name_or_behind_a_command_counts() {
+        const TEXT: &str = "text/plain";
+        check_all(&[
+            (JSON, r#"{"settings":[{"key":"email.from","value":"a@example.com"},{"key":"email.smtp_password.secured","value":"Birch%Canoe17","inherited":false}]}"#, IN_A_SETTING),
+            (JSON, r#"{"containerDefinitions":[{"environment":[{"name":"DB_PASSWORD","value":"Birch-Canoe17"}]}]}"#, IN_A_SETTING),
+            (JSON, r#"[{"variable_type":"env_var","value":"Birch-Canoe17","protected":true,"key":"DEPLOY_PWD"}]"#, IN_A_SETTING),
+            // A label, a place, a rule, and a field of a form.
+            (JSON, r#"[{"key":"login.password","value":"Kennwort"},{"key":"forgot_password","value":"Kennwort vergessen?"}]"#, ""),
+            (JSON, r#"[{"name":"DB_PASSWORD","value":"${ssm:/shop/db}"},{"name":"DB_PASSWORD","value":"********"}]"#, ""),
+            (JSON, r#"[{"key":"password_policy","value":"min-12-chars-1-digit"},{"name":"password","type":"password","value":""}]"#, ""),
+            (TEXT, "+ sqlplus -s erpadm/Birch_Stove88@//db1.example.com:1521/ERP @a.sql\n+ sshpass -p Birch_Stove88 scp a.war ann@example.com:/srv/\n", OF_A_COMMAND),
+            (TEXT, ":w !mysql -h db1.example.com -u shop_rw -pBirch!Kestrel88 shop\n", OF_A_COMMAND),
+            (TEXT, "$ curl -sS -u ann:Birch-Kestrel88 https://example.com/a\n", OF_A_COMMAND),
+            (JSON, r#"{"log":"+ PGPASSWORD=Birch-Kestrel88 psql -h db1\n"}"#, OF_A_COMMAND),
+            (TEXT, "+ sshpass -p **** scp a.war ann@example.com:/srv/\n+ mysql -u shop -p$DB_PASS shop\n+ mysql -u shop -p shop\n", ""),
+            // What an assistant or a person shows to somebody.
+            (JSON, r#"{"id":7,"author":"ann","body":"Try this:\n```\nsshpass -p Birch_Stove88 ssh a\n```"}"#, ""),
+            (HTML, "<p>Run it:</p><pre>sshpass -p Birch_Stove88 ssh ann@example.com</pre>", ""),
+        ]);
+        let log = "+ sshpass -p Birch_Stove88 scp a.war ann@example.com:/srv/\n";
+        let found = listed(("GET", "/job/shop/7/consoleText", ""), TEXT, log);
+        assert_eq!(found[0].title, OF_A_COMMAND);
+        let readme = "# Deploy\n\n    sshpass -p Birch_Stove88 ssh a\n";
+        let found = listed(("GET", "/shop/README.md", ""), TEXT, readme);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_form_that_has_the_password_already_counts() {
+        check_all(&[
+            (
+                HTML,
+                r#"<form><input type="text" name="ldapUser" value="svc"><input type="password" name="ldapPassword" value="Birch-Rain-63" maxlength="64"></form>"#,
+                IN_A_FORM,
+            ),
+            (
+                HTML,
+                "<input value='Birch-Rain-63' id=smtp_pwd type=hidden>",
+                IN_A_FORM,
+            ),
+            // The hash that Domino has of a person.
+            (
+                HTML,
+                r#"<input name="HTTPPassword" type="hidden" value="(GBirchkQhT0xWc5Yb1Nd)">"#,
+                PASSWORD_HASH,
+            ),
+            (
+                HTML,
+                r#"<input type="password" name="pw" value="********"><input type="password" name="pw" value="">"#,
+                "",
+            ),
+            (
+                HTML,
+                r#"<input type="submit" name="reset_password" value="Send-link-1"><input name="password_hint" value="Birch-Rain-63">"#,
+                "",
+            ),
+            (
+                HTML,
+                "<pre><code>&lt;input type=\"password\" value=\"Birch-Rain-63\"&gt;</code></pre>",
+                "",
+            ),
+        ]);
+        // Back to who sent it.
+        let page = r#"<input type="password" name="pw" value="Birch-Rain-63">"#;
+        let found = listed(("POST", "/a", "pw=Birch-Rain-63"), HTML, page);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_private_key_in_base64_counts() {
+        for kind in ["RSA ", "EC ", "OPENSSH ", "", "ENCRYPTED "] {
+            let begins = ["-----BEGIN ", kind, "PRIVATE KEY-----\n"].concat();
+            let key = STANDARD.encode(format!("{begins}{}", "bWFkZS11cA".repeat(40)));
+            let file = format!("CLUSTER: shop\nKUBELET_KEY: {key}\nZONE: a\n");
+            assert_eq!(titles("text/plain", &file, &key[..30]), [IN_BASE64]);
+            let hidden = secrets(&file, IN_BASE64);
+            assert_eq!(hidden.len(), 1, "{file}");
+            let page = format!("<pre>{file}</pre>");
+            assert_eq!(titles(HTML, &page, "-"), [""; 0]);
+            let short = format!("KUBELET_KEY: {}...\n", &key[..60]);
+            assert_eq!(titles("text/plain", &short, "-"), [""; 0]);
+        }
+        let public = STANDARD.encode(format!(
+            "-----BEGIN CERTIFICATE-----\n{}",
+            "bWFkZS11cA".repeat(40)
+        ));
+        assert_eq!(
+            titles("text/plain", &format!("CA: {public}\n"), "-"),
+            [""; 0]
+        );
     }
 
     #[test]

@@ -3919,7 +3919,13 @@ fn password_response_matches(
             .or(captures.get(2))
             .and_then(|value| password_quoted_end(body, value.start() - 1))
             .unwrap_or(m.end());
-        if is_excluded(m.start()) {
+        // The fields of a line by their names: `name:password:UID:GID`.
+        let is_a_field = body[..m.start()].ends_with(':')
+            && body[..m.start() - 1].ends_with(|it: char| it.is_ascii_alphanumeric())
+            && captures
+                .get(3)
+                .is_some_and(|value| value.as_str().contains(':'));
+        if is_a_field || is_excluded(m.start()) {
             return None;
         }
         Some(m.start()..end)
@@ -4064,7 +4070,7 @@ fn is_minified_code(value: &str) -> bool {
 fn names_the_place_of_a_value(value: &str) -> bool {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"^(?:\$[A-Z][A-Z0-9_]+$|(?:config|data|env|local|params|process|secrets|self|settings|values|var|vars)\.[A-Za-z_]|(?:[A-Za-z_]\w*\.){2,}[A-Za-z_]\w*(?:\[|$))",
+            r"^(?:\$[A-Z][A-Z0-9_]+$|os\.(?:environ|getenv)\b|ENV(?:\[|\.fetch\b)|(?:config|data|env|local|params|process|secrets|self|settings|values|var|vars)\.[A-Za-z_]|(?:[A-Za-z_]\w*\.){2,}[A-Za-z_]\w*(?:\[|$))",
         )
         .expect("valid reference")
     });
@@ -4269,7 +4275,11 @@ fn has_letters_of_another_script(value: &str) -> bool {
     };
     foreign(value)
         || spells_letters_of_another_script(value)
-        || (value.contains(['%', '\\']) && foreign(&percent_decode(&value.replace("\\x", "%"))))
+        || (value.contains(['%', '\\']) && {
+            // One byte alone is a sign of a password: `Birch%Canoe17`.
+            let decoded = percent_decode(&value.replace("\\x", "%"));
+            foreign(&decoded.replacen('\u{fffd}', "", 1))
+        })
         || value
             .split("&#")
             .skip(1)
@@ -12601,6 +12611,11 @@ mod tests {
             ("text/plain", "# db_password = data.vault_secret.db.data[\"pw\"]"),
             ("text/plain", "  admin_password = module.db.admin_pw\n"),
             ("text/plain", "password: values.smtp.secret\n"),
+            ("text/plain", "password = os.environ[\"SHOP_PASSWORD\"]\n"),
+            ("application/json", r#"{"patch":"+password = os.environ[\"SHOP_PASSWORD\"]\n"}"#),
+            ("text/plain", "password: ENV[\"SHOP_PASSWORD\"]\n"),
+            // The fields of a line.
+            ("text/html", "<pre>name:password:UID:GID:GECOS:directory:shell</pre>"),
             ("text/plain", "DB_PASSWORD=$DB_PASS_PROD\n"),
             // A template of the settings, and none of a value.
             ("text/plain", "DB_PASSWORD=\nMAIL_FROM=shop@example.com\n"),
