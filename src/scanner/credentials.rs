@@ -94,7 +94,9 @@ static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "\"kty\"",
         // 24: `-----BEGIN `.
         "LS0tLS1CRUdJTi",
-        // 25..34: programs that take a password as an option.
+        // 25..36: what a program takes a password with.
+        "docker login",
+        "--pass",
         "sshpass",
         "mysql",
         "sqlplus",
@@ -104,11 +106,11 @@ static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "/user:",
         "smbclient",
         "ldapsearch",
-        // 34..38: the name of a setting beside its value.
+        // 36..40: the name of a setting beside its value.
         "\"value\"",
         "\"val\"",
-        "\"Value\"",
-        "\"setting_value\"",
+        "Value\"",
+        "_value\"",
     ])
     .expect("valid signs")
 });
@@ -171,11 +173,11 @@ fn under_a_name_in_xml(name: &str, value: &str) -> Regex {
 /// password stands, and its value.
 fn named_beside(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)"(?:key|name|id|property|setting|parameter|setting_?name|variable)"\s*:\s*"[^"\\]{0,80}(?:passw(?:or)?d|pwd|passphrase)(?:[._-](?:secured|value|plain))?""#)
+        Regex::new(r#"(?i)"(?:key|id|property|setting|parameter|variable|(?-u:\w){0,20}name)"\s*:\s*"[^"\\]{0,80}(?:passw(?:or)?d|pwd|passphrase)(?:[._-](?:secured|value|plain))?""#)
             .expect("valid name")
     });
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)"(?:value|val|setting_?value)"\s*:\s*"([^"\\]+)""#).expect("valid value")
+        Regex::new(r#"(?i)"(?:val|(?-u:\w){0,20}value)"\s*:\s*"([^"\\]+)""#).expect("valid value")
     });
     const MOST: usize = 1000;
     NAME.find_iter(text).filter_map(|name| {
@@ -190,16 +192,20 @@ fn named_beside(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)
 
 /// A command with its password, as a log or the history of a shell has it.
 static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    // An option in quotes, and no other field of JSON.
     let commands = [
-        r"sshpass\s+-p\s*",
-        r"mysql(?:dump|admin|import)?\s[^\n]{0,160}?\s(?:-p|--password=)",
-        r"sqlplus\s+(?:-\w+\s+)*[\w$#]+/",
-        r"redis-cli\s[^\n]{0,80}?-a\s+",
+        "sshpass -p *",
+        r#"mysql(?:dump|admin|import)? (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,160}? )?-p"#,
+        r#"sqlplus +(?:-\w+ +)*[\w$#]+/"#,
+        r#"redis-cli (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,80}? )?-a +"#,
         "PGPASSWORD=",
-        r"curl\s[^\n]{0,200}?\s(?:-u\s*|--user[ =])[\w.@-]+:",
-        r"net\s+use\s[^\n]{0,80}?/user:\S+\s+",
-        r"smbclient\s[^\n]{0,80}?-U\s*[\w.\\/-]+%",
-        r"ldapsearch\s[^\n]{0,120}?-w\s+",
+        r#"curl (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,200}? )?(?:-u *|--user[ =])[\w.@-]+:"#,
+        r#"docker login (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,160}? )?-p[ =]?"#,
+        r#"net +use (?:[^\n"]|"[^\n",:][^\n"]*"){0,80}?/user:\S+ +"#,
+        r#"smbclient (?:[^\n"]|"[^\n",:][^\n"]*"){0,80}?-U *[\w.\\/-]+%"#,
+        r#"ldapsearch (?:[^\n"]|"[^\n",:][^\n"]*"){0,120}?-w +"#,
+        // Whatever the program is. The rule for passwords knows one behind `=`.
+        "--pass(?:word|wd|phrase)? +",
     ];
     let commands = commands.join("|");
     Regex::new(&format!(
@@ -237,7 +243,7 @@ fn is_a_password(value: &str) -> bool {
         && !(value.len() > 9 && value.as_bytes()[4] == b'-' && value.as_bytes()[7] == b'-'
             && value.as_bytes()[..4].iter().all(u8::is_ascii_digit))
         // Where a vault or an app has it, and a label.
-        && !["${", "vault:", "@string/"].iter().any(|it| value.starts_with(it))
+        && !["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
         && !value.ends_with(':')
 }
 
@@ -451,7 +457,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     let essence = response_mime_essence(response);
     let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
     let json = body.trim_start().starts_with(['{', '[']) && !page;
-    let (mut settings, mut seen) = (Vec::new(), [false; 38]);
+    let (mut settings, mut seen) = (Vec::new(), [false; 40]);
     for sign in SIGNS.find_iter(body) {
         let which = sign.pattern().as_usize();
         seen[which] = true;
@@ -498,10 +504,10 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     if any(24..25) {
         findings.extend(key_in_base64(record, body, &shown));
     }
-    if any(25..34) && !page {
+    if any(25..36) && !page {
         findings.extend(password_of_a_command(record, body, &answer));
     }
-    if json && any(34..38) {
+    if json && any(36..40) {
         findings.extend(password_beside_its_name(record, body, &answer));
     }
     if page {
@@ -689,12 +695,17 @@ fn fields_of_a_form(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usi
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\svalue\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))"#).expect("valid value")
     });
+    static PRESSED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\stype\s*=\s*["']?(?:button|checkbox|image|radio|reset|submit)\b"#)
+            .expect("valid field")
+    });
     static CALLED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\s(?:name|id)\s*=\s*["']?([^\s"'>]*)"#).expect("valid name")
     });
     FIELD.find_iter(text).filter_map(|field| {
         let mut names = CALLED.captures_iter(field.as_str());
-        let is_one = OF_A_PASSWORD.is_match(field.as_str())
+        let is_one = !PRESSED.is_match(field.as_str())
+            && OF_A_PASSWORD.is_match(field.as_str())
             && !names.any(|name| is_about_a_password(&name[1]));
         let value = VALUE.captures(is_one.then_some(field.as_str())?)?;
         let value = value.iter().skip(1).flatten().next()?.range();
@@ -773,7 +784,31 @@ fn password_beside_its_name(
 
 /// Where a password is, in place of one: a variable or a reference.
 fn is_a_place(value: &str) -> bool {
-    value.starts_with(['$', '%', '<', '*', '{', '('])
+    value.starts_with(['$', '%', '<', '*', '{', '(', '[', '-'])
+}
+
+/// Whether a word stands before a command, as in what a person writes: "Use
+/// mysql -p...". A log has a prompt there, the time or nothing.
+fn is_in_a_sentence(body: &str, command: &regex::Match<'_>) -> bool {
+    let command_at = command
+        .as_str()
+        .find(|it: char| it.is_ascii_alphanumeric() || it == '-');
+    let command_at = command.start() + command_at.unwrap_or(0);
+    if body[command_at..].starts_with('-') {
+        return false;
+    }
+    let before = body[..command_at].trim_end_matches(' ');
+    let word = before.rsplit(|it: char| !it.is_alphabetic()).next();
+    let word = word.unwrap_or("");
+    // The `n` of an escaped line.
+    !before
+        .strip_suffix('n')
+        .is_some_and(|it| it.ends_with('\\'))
+        && word.contains(char::is_lowercase)
+        && ![
+            "do", "env", "exec", "export", "nohup", "run", "sudo", "then", "time",
+        ]
+        .contains(&word)
 }
 
 /// A command in a log, a build or a history that has a password as its option.
@@ -786,10 +821,12 @@ fn password_of_a_command(
         return None;
     }
     let mut left = MOST_SEARCHED;
+    let json = body.trim_start().starts_with(['{', '[']);
     let shown = COMMAND.captures_iter(body).take(200).find_map(|command| {
         let (whole, value) = (command.get(0)?, command.get(1)?);
         let counts = is_a_password(value.as_str())
             && !is_a_place(value.as_str())
+            && !(json && is_in_a_sentence(body, &whole))
             && !answer.is_quoted(value.range())
             && !answer.is_in_a_fence(value.start())
             && !request_names(record, value.as_str(), &mut left);
@@ -1834,6 +1871,8 @@ mod tests {
         check_all(&[
             (JSON, r#"{"settings":[{"key":"email.from","value":"a@example.com"},{"key":"email.smtp_password.secured","value":"Birch%Canoe17","inherited":false}]}"#, IN_A_SETTING),
             (JSON, r#"{"containerDefinitions":[{"environment":[{"name":"DB_PASSWORD","value":"Birch-Canoe17"}]}]}"#, IN_A_SETTING),
+            (JSON, r#"[{"propertyName":"smtp.password","propertyValue":"Birch-Canoe17"}]"#, IN_A_SETTING),
+            (JSON, r#"[{"name":"DB_PASSWORD","value":"arn:aws:secretsmanager:eu:1:secret:db"}]"#, ""),
             (JSON, r#"[{"variable_type":"env_var","value":"Birch-Canoe17","protected":true,"key":"DEPLOY_PWD"}]"#, IN_A_SETTING),
             // A label, a place, a rule, and a field of a form.
             (JSON, r#"[{"key":"login.password","value":"Kennwort"},{"key":"forgot_password","value":"Kennwort vergessen?"}]"#, ""),
@@ -1844,7 +1883,10 @@ mod tests {
             (TEXT, "$ curl -sS -u ann:Birch-Kestrel88 https://example.com/a\n", OF_A_COMMAND),
             (JSON, r#"{"log":"+ PGPASSWORD=Birch-Kestrel88 psql -h db1\n"}"#, OF_A_COMMAND),
             (TEXT, "+ sshpass -p **** scp a.war ann@example.com:/srv/\n+ mysql -u shop -p$DB_PASS shop\n+ mysql -u shop -p shop\n", ""),
+            (TEXT, "+ curl --user ann:Birch-Kestrel88 https://example.com/a\n$ docker login -u ann -p Birch-Kestrel88 example.com\n+ ./deploy --db-host db1 --password Birch-Kestrel88\n", OF_A_COMMAND),
+            (TEXT, "+ docker login -u ann --password-stdin\n+ a --password --verbose-2\nredis-cli -a\nredis-cli-2 ping\n", ""),
             // What an assistant or a person shows to somebody.
+            (JSON, r#"{"post":{"title":"mysql in a script","content":"Use mysql -u root -pBirch-Kestrel88 shop, or a file."}}"#, ""),
             (JSON, r#"{"id":7,"author":"ann","body":"Try this:\n```\nsshpass -p Birch_Stove88 ssh a\n```"}"#, ""),
             (HTML, "<p>Run it:</p><pre>sshpass -p Birch_Stove88 ssh ann@example.com</pre>", ""),
         ]);
@@ -1955,7 +1997,7 @@ mod tests {
             ),
             (
                 HTML,
-                r#"<input type="submit" name="reset_password" value="Send-link-1"><input name="password_hint" value="Birch-Rain-63">"#,
+                r#"<input type="checkbox" name="remember_password" value="remember-1"><input type="submit" name="reset_password" value="Send-link-1"><input name="password_hint" value="Birch-Rain-63">"#,
                 "",
             ),
             (

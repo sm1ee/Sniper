@@ -1449,6 +1449,7 @@ pub(super) mod tests {
             (format!("<html><body>{article}<p>Total: {java}"), "Java stack trace in response"),
             // Nobody reads a comment.
             (format!("<html><!-- built today --><body>{article}<!--\n{java}--></body></html>"), "Java stack trace in response"),
+            (format!("<html><body>{article}<!-- PHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}} --></body></html>"), PHP_ERROR),
             (format!("<html><body><!-- error: {query} -->{article}<!-- /page --></body></html>"), DATABASE),
             (format!("<html>{article}</html>\nPHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}}"), PHP_ERROR),
         ] {

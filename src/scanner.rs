@@ -5223,7 +5223,7 @@ fn php_error(
             .expect("valid form of PHP's errors")
     });
     static TEXT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?:^|[\n>"]|\\n)(?:PHP )?(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
+        Regex::new(r#"(?:^|[\n>"]|\\n|<!-- *)(?:PHP )?(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
             .expect("valid form of PHP's errors")
     });
     let body = &response.body_preview;
