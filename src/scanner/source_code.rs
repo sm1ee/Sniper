@@ -1211,6 +1211,19 @@ mod tests {
             ("/ann/shop/-/raw/main/a.php", text, php, ""),
             ("/ann/shop/-/raw/main/a.py", text, flask, ""),
             ("/gh/ann/shop@1.2.0/a.php", text, php, ""),
+            // A path that leaves such a folder is after another file.
+            (
+                "/node_modules/../../etc/passwd",
+                text,
+                TWO_ACCOUNTS,
+                "/etc/passwd in response",
+            ),
+            (
+                "/node_modules/%2e%2e/app.py",
+                text,
+                flask,
+                "Python source code in response",
+            ),
             // What was asked for counts wherever it stands.
             (
                 "/a?file=../a.php",

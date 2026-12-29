@@ -313,7 +313,8 @@ impl<'a> Answer<'a> {
 }
 
 /// Whether a host gives this file to whoever wants it: one of a code host or
-/// of a package, `/shop@1.2.0/index.php`.
+/// of a package, `/shop@1.2.0/index.php`. A path that leaves its folder is
+/// after another file.
 pub(super) fn is_kept_for_others(record: &TransactionRecord) -> bool {
     let (host, path) = (host_of(record), record.path.to_ascii_lowercase());
     let of_a_version = |part: &str| {
@@ -325,8 +326,9 @@ pub(super) fn is_kept_for_others(record: &TransactionRecord) -> bool {
     HOSTS.iter().any(|name| {
         host.strip_suffix(name)
             .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-    }) || PATHS.iter().any(|part| path.contains(part))
-        || path.split(['?', '/']).any(of_a_version)
+    }) || !percent_decode(&path).contains("..")
+        && (PATHS.iter().any(|part| path.contains(part))
+            || path.split(['?', '/']).any(of_a_version))
 }
 
 fn host_of(record: &TransactionRecord) -> String {
