@@ -565,7 +565,8 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             wrong.push(format!("{path}\n  is  {told}\n  not {expected}"));
         }
         assert_eq!(set.is_array(), told.starts_with("changed"), "{path}");
-        assert_eq!(sent.unwrap().len(), 1, "{path}: the write goes out once");
+        let sent = sent.map_or(0, |it| it.len());
+        assert_eq!(sent, 1, "{path}: the write goes out once: {told}");
         if path == "/me/one" {
             assert_eq!(set, json!(["is_admin"]));
         }

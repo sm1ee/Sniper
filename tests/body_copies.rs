@@ -14,7 +14,7 @@ use std::{
 
 use sniper::{
     config::AppConfig,
-    proxy::serve_proxy,
+    proxy::{serve_proxy, session_has_active_proxy_work},
     state::AppState,
     store::{ListFilters, TransactionStore},
 };
@@ -76,13 +76,20 @@ fn since_the_last() -> (f64, f64) {
 }
 
 /// Until nothing works on the last answer. Its scan reads 8 MB in more than one
-/// step, and what comes after a short rest would count for the save.
-async fn settled() {
+/// step, and what comes after a short rest would count for the save. The first scan
+/// makes the rules ready without a large block for seconds, so quiet is not enough.
+/// An answer that stays open is work without an end: None is for that one.
+async fn settled(state: Option<&AppState>) {
+    let mut session = None;
+    if let Some(state) = state {
+        session = Some(state.session().await.id());
+    }
     let (mut before, mut quiet) = ((0, 0), 0);
     for _ in 0..600 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let now = (ASKED.load(Relaxed), HELD.load(Relaxed));
-        quiet = if now == before { quiet + 1 } else { 0 };
+        let rests = now == before && !session.is_some_and(session_has_active_proxy_work);
+        quiet = if rests { quiet + 1 } else { 0 };
         if quiet == 10 {
             return;
         }
@@ -147,17 +154,17 @@ async fn a_large_answer_is_not_copied_again_and_again() {
     // The first makes ready what stays, such as the rules of the scanner. Its
     // row is one of the bodies that are held below, and the server's is another.
     assert!(get().await > BODY);
-    settled().await;
+    settled(Some(&state)).await;
     since_the_last();
 
     assert!(get().await > BODY);
-    settled().await;
+    settled(Some(&state)).await;
     let (asked, held) = since_the_last();
     println!("captured: {asked:.2} bodies asked for, {held:.2} held at once");
     assert!(asked < 6.0 && held < 6.5, "{asked:.2} and {held:.2}");
 
     state.session().await.persist().await.unwrap();
-    settled().await;
+    settled(Some(&state)).await;
     let (asked, held) = since_the_last();
     println!("saved: {asked:.2} bodies asked for, {held:.2} held at once");
     assert!(asked < 8.0 && held < 7.0, "{asked:.2} and {held:.2}");
@@ -169,7 +176,7 @@ async fn a_large_answer_is_not_copied_again_and_again() {
     while !got.ends_with(b"\r\n\r\nfunction ") {
         assert!(client.read_buf(&mut got).await.unwrap() > 0);
     }
-    settled().await;
+    settled(None).await;
     let (asked, _) = since_the_last();
     assert_eq!(asked, 0.0, "bodies asked for by a length alone");
     let _ = std::fs::remove_dir_all(&data_dir);
