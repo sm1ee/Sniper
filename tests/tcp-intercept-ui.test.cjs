@@ -34,8 +34,32 @@ test('pending editor uses raw bytes, direction labels, and one explicit revision
   // The Stream shows what was written; a forward needs no notice of its own.
   assert.equal(f.get('tcpInterceptNotice').textContent,'');
   await resolveRefresh(f,[{...pending,pending_id:'p2',sequence:2}]);
-  assert.equal(f.get('tcpForward').disabled,true,'next chunk must be explicitly selected after decision');
-  assert.equal(f.get('tcpPendingHex').value,'');
+  assert.equal(f.get('tcpPendingPicker').value,'p2','the next range is chosen, as the next message is in HTTP');
+  assert.equal(f.get('tcpForward').disabled,false);
+});
+test('after a decision of the person the next range is chosen, whenever it comes',async()=>{
+  for(const [action,state] of [['tcpForward','forwarding'],['tcpDrop','dropped']]){
+    const f=fixture();await ready(f);f.get(action).listeners.click();
+    f.requests[2].resolve({});await tick();await resolveRefresh(f,[{...pending,state}]);
+    assert.equal(f.get('tcpForward').disabled,true);
+    let poll=f.controller.refresh();await resolveRefresh(f);await poll;
+    assert.equal(f.get('tcpPendingPicker').value,'');
+    poll=f.controller.refresh();await resolveRefresh(f,[{...pending,pending_id:'s1',sequence:3,direction:'server_to_client',state:'forwarding'},{...pending,pending_id:'p2',sequence:4}]);await poll;
+    assert.equal(f.get('tcpPendingPicker').value,'p2',action);
+    assert.equal(f.get('tcpForward').disabled,false);
+  }
+  const f=fixture();await ready(f);f.get('tcpForwardAll').listeners.click();
+  f.requests[2].resolve({});await tick();await resolveRefresh(f,[{...pending,pending_id:'p2',sequence:2}]);
+  assert.equal(f.get('tcpPendingPicker').value,'p2');
+});
+test('the second click of a double click does not send the range that came after',async()=>{
+  const f=fixture();await ready(f);f.get('tcpForward').listeners.click({detail:1});
+  f.requests[2].resolve({});await tick();await resolveRefresh(f,[{...pending,pending_id:'p2',sequence:2}]);
+  const sent=f.requests.length;
+  for(const id of ['tcpForward','tcpDrop'])f.get(id).listeners.click({detail:2});
+  assert.equal(f.requests.length,sent);
+  f.get('tcpForward').listeners.click({detail:1});
+  assert.match(f.requests[sent].path,/pending\/p2\/decision/);
 });
 test('unchanged forward omits replacement, drop never sends editor content',async()=>{
   for(const action of ['tcpForward','tcpDrop']){

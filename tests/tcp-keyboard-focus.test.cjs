@@ -186,13 +186,13 @@ test('connection changes away and back and session reset discard obsolete action
   }
 });
 
-test('Forward and Drop move to unselected pending navigation or stable tab without forwarding new bytes', async () => {
+test('Forward and Drop keep the focus for the next bytes or move to a stable tab, and send nothing by themselves', async () => {
   for (const id of ['tcpForward', 'tcpDrop']) for (const remaining of [[], [{...pending, pending_id:'p2'}]]) {
     const f = fixture(); await ready(f); f.click('tcpPendingTab');
     f.get(id).focus(); f.click(id); await complete(f, remaining);
-    assert.equal(f.document.activeElement, f.get(remaining.length ? 'tcpPendingPicker' : 'tcpPendingTab'));
-    assert.equal(f.get('tcpPendingPicker').value, ''); assert.equal(f.get('tcpPendingHex').value, '');
-    assert.equal(f.get('tcpForward').disabled, true);
+    assert.equal(f.document.activeElement, f.get(remaining.length ? id : 'tcpPendingTab'));
+    assert.equal(f.get('tcpPendingPicker').value, remaining.length ? 'p2' : ''); assert.equal(f.get('tcpPendingHex').value, remaining.length ? '41' : '');
+    assert.equal(f.get('tcpForward').disabled, !remaining.length);
     assert.equal(f.requests.filter(request => request.options).length, 1);
   }
 });
@@ -278,15 +278,15 @@ test('accepted forwarding moves action focus to selected read-only bytes without
   }
 });
 
-test('selected byte focus moves to safe navigation when forwarding settles, without selecting new bytes', async () => {
+test('selected byte focus stays for the bytes that follow, or moves to safe navigation when none do', async () => {
   for (const remaining of [[], [{...pending, pending_id:'p2'}]]) {
     const f = fixture(); await ready(f); f.click('tcpPendingTab');
     f.get('tcpForward').focus(); f.click('tcpForward');
     await complete(f, [{...pending, state:'forwarding', edited:true, selected_length:1, selected_base64:'/w=='}]);
     assert.equal(f.document.activeElement, f.get('tcpPendingHex'));
     const poll = f.controller.refresh(); await resolveRead(f, remaining); await poll;
-    assert.equal(f.document.activeElement, f.get(remaining.length ? 'tcpPendingPicker' : 'tcpPendingTab'));
-    assert.equal(f.get('tcpPendingPicker').value, ''); assert.equal(f.get('tcpForward').disabled, true);
+    assert.equal(f.document.activeElement, f.get(remaining.length ? 'tcpPendingHex' : 'tcpPendingTab'));
+    assert.equal(f.get('tcpPendingPicker').value, remaining.length ? 'p2' : ''); assert.equal(f.get('tcpForward').disabled, !remaining.length);
     assert.equal(f.requests.filter(request => request.options).length, 1);
   }
 });

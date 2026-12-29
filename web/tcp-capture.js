@@ -957,8 +957,7 @@
       if (!current(saved.token) || saved.owner !== connectionEpoch || saved.id !== connection?.id) { cancelActionFocus(); return; }
       if (busy || !fresh) return;
       let target = saved.element;
-      // A resolved range must not leave focus on a now-unusable decision. The
-      // picker is only a navigation target: new bytes remain unselected.
+      // A resolved range must not leave focus on a now-unusable decision.
       if (target.disabled && ["forward", "drop"].includes(saved.action) && tab === "pending" &&
           (selected !== saved.pendingId || chosen()?.state !== "pending")) {
         target = selected === saved.pendingId && !el("tcpPendingHex").disabled ? el("tcpPendingHex")
@@ -1138,10 +1137,11 @@
           ]);
           if (!owns()) return;
           policy = nextPolicy; items = pending.items; fresh = true; showError("", "read");
-          if (!items.some(item => item.pending_id === selected)) selected = autoSelect ? items[0]?.pending_id || null : null;
-          // Once bytes have been presented, a replacement must be chosen explicitly,
-          // including when another client resolved the previous pending item.
-          if (selected) autoSelect = false;
+          const next = items.find(item => item.state === "pending") || items.find(item => item.state !== "dropped");
+          if (!items.some(item => item.pending_id === selected)) selected = autoSelect && next?.pending_id || null;
+          // Bytes that another client resolves while they are on screen are not
+          // replaced by others under a press. After a decision here the next are.
+          if (chosen()?.state === "pending") autoSelect = false;
           // Only this connection's successful, current response can retire its
           // drafts. Failed/stale reads and activity elsewhere preserve them.
           const pendingIds = new Set(items.filter(item => item.state === "pending").map(item => item.pending_id));
@@ -1214,7 +1214,6 @@
           }
         }
       }
-      if (action === "forward" || action === "drop") autoSelect = false;
       generation++; version++; reading = null; busy = true; fresh = false;
       const token = stamp(), owner = connectionEpoch;
       const trigger = el({toggle: "tcpInterceptToggle", policy: "tcpInterceptDirection", forward: "tcpForward", drop: "tcpDrop", close: "tcpCloseConnection", "forward-all": "tcpForwardAll", "drop-all": "tcpDropAll"}[action]);
@@ -1232,6 +1231,7 @@
           if (!current(token)) return;
         }
         await json(writePath(path, token.session), {method, headers:{"content-type":"application/json"}, ...(body ? {body:JSON.stringify(body)} : {})});
+        if (current(token) && /^(forward|drop)/.test(action)) autoSelect = true;
         if (current(token) && (action === "forward" || action === "drop")) {
           drafts.delete(draftKey(id, item.pending_id));
           if (action === "drop" && id === connection?.id && selected === item.pending_id) selected = null;
@@ -1265,7 +1265,10 @@
     el("tcpPendingHex").addEventListener("input", saveDraft);
     el("tcpPendingHex").addEventListener("paste", event => pasteWithCr(document, event, pendingMode));
     el("tcpPendingReset").addEventListener("click", () => { const item = chosen(); if (item && !busy && fresh) { drafts.delete(draftKey(connection.id, item.pending_id)); showError(""); render(); } });
-    for (const [id, action] of [["tcpForward", "forward"], ["tcpDrop", "drop"], ["tcpCloseConnection", "close"]]) el(id).addEventListener("click", () => mutate(action));
+    for (const [id, action] of [["tcpForward", "forward"], ["tcpDrop", "drop"], ["tcpCloseConnection", "close"]]) {
+      // The second click of a double click would send bytes that nobody has read.
+      el(id).addEventListener("click", event => { if (!(event?.detail > 1)) mutate(action); });
+    }
     for (const [id, next] of [["tcpStreamTab", "stream"], ["tcpPendingTab", "pending"]]) el(id).addEventListener("click", () => { tab = next; reopenReplay = false; render(); });
     el("tcpReplayTab").addEventListener("click", () => { if (tab !== "replay") onReplay(); tab = "replay"; render(); });
     function showStream() { tab = "stream"; reopenReplay = false; render(); }

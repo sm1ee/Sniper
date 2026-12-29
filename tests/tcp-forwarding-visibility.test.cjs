@@ -53,7 +53,7 @@ test('authoritative external forwarding replaces local draft without sending or 
   assert.equal(f.requests.filter(r=>r.options).length,0);
 });
 
-test('accepted local forward retains its own read-only selection but never selects following bytes',async()=>{
+test('accepted local forward retains its own read-only selection until it is written, then shows the bytes that follow',async()=>{
   for(const edited of [false,true]) {
     const f=fixture();await ready(f);
     if(edited){f.get('tcpPendingHex').value='41';f.get('tcpPendingHex').listeners.input();}
@@ -64,8 +64,8 @@ test('accepted local forward retains its own read-only selection but never selec
     assert.equal(f.get('tcpPendingPicker').value,'p1');assert.equal(f.get('tcpPendingHex').value,edited?'41':'00 ff');
     assert.equal(f.get('tcpPendingHex').readOnly,true);assert.match(f.get('tcpPendingMeta').textContent,/forwarding/);
     await refresh(f,[{...pending,pending_id:'p2',sequence:2,original_base64:'Qg==',original_length:1}]);
-    assert.equal(f.get('tcpPendingPicker').value,'');assert.equal(f.get('tcpPendingHex').value,'');assert.equal(f.get('tcpPendingOriginal').hidden,true);
-    assert.equal(f.get('tcpForward').disabled,true);assert.equal(f.requests.filter(r=>r.options).length,1);
+    assert.equal(f.get('tcpPendingPicker').value,'p2');assert.equal(f.get('tcpPendingHex').value,'42');assert.equal(f.get('tcpPendingOriginal').hidden,true);
+    assert.equal(f.get('tcpForward').disabled,false);assert.equal(f.requests.filter(r=>r.options).length,1);
   }
 });
 
