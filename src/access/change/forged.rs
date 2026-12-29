@@ -348,8 +348,9 @@ pub(super) fn judge(
         Judged::new(Outcome::Unchanged, stood)
     });
     match first.filter(|it| judged.changes.is_empty() && !it.changes.is_empty()) {
-        // In a message, or in the form that a refusal leads back to.
-        Some(first) if judged.verdict == Outcome::Unchanged => Judged {
+        // In a message, or in the form that a refusal leads back to. The time of the page
+        // can be a newer one then.
+        Some(first) if shows_nothing(looks[2], looks[1]).is_none() => Judged {
             why: Some("The page showed it once".to_string()),
             ..first.clone()
         },

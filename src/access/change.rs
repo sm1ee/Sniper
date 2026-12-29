@@ -1240,9 +1240,15 @@ impl CheckChange {
             return judged;
         }
         tokio::time::sleep(LATER).await;
-        looking
+        let (changes, more) = (judged.changes.clone(), judged.more);
+        let mut last = looking
             .after(&before, move |looks| again(looks, Some(&judged)))
-            .await
+            .await;
+        // Where this look says nothing, as one that was stopped, the one before it does.
+        if last.verdict == Outcome::Unclear && last.changes.is_empty() {
+            (last.changes, last.more) = (changes, more);
+        }
+        last
     }
 }
 

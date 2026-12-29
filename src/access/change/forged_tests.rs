@@ -590,6 +590,19 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             &["line 3: nothing → (hidden).", "line 5: ada → eve"],
         ),
         (
+            "what was typed comes back once, and the page has a newer time then",
+            |it| it.back("", Some("eve")),
+            |it| {
+                let (_, typed) = it.me.flash.take().unwrap_or_default();
+                let day = 28 + it.me.writes.len();
+                let at = format!("2026-12-{day}T10:15:00Z");
+                Json(json!({ "name": typed.unwrap_or("ada"), "tried": at })).into_response()
+            },
+            form(NAME),
+            "The write answers 302 to /me. The page showed it once.",
+            took,
+        ),
+        (
             "a message stands there once beside what stays",
             |it| {
                 it.me.name = "eve";
@@ -1203,6 +1216,14 @@ async fn a_stopped_forgery_goes_out_no_second_time() {
     })
     .await;
     its.app.walk("/me", &[("cookie", ADA)]).await;
+    let answer = stopped(&its).await;
+    let why = answer["why"].as_str().unwrap();
+    assert!(why.ends_with(" Stopped after 3 requests."), "{why}");
+    its.went().await;
+}
+
+/// Runs a check as another site that is stopped on its way.
+async fn stopped(its: &Stops) -> Value {
     let asked = json!({
         "session_id": its.app.session.id(),
         "request": {
@@ -1214,9 +1235,25 @@ async fn a_stopped_forgery_goes_out_no_second_time() {
     });
     let asked = serde_json::from_value(asked).unwrap();
     let state = Arc::clone(&its.app.state);
-    let answer = checked(state, &None, &its.headers, asked).await.unwrap();
+    checked(state, &None, &its.headers, asked).await.unwrap()
+}
+
+/// The change was there in the look after the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_was_seen_stays_when_it_is_stopped() {
+    let its = Stops::at(4, |method, _, now| match *method {
+        Method::GET => {
+            let name = if now > 3 { "eve" } else { "ada" };
+            Json(json!({ "id": 7, "name": name })).into_response()
+        }
+        _ => Json(json!({ "ok": true })).into_response(),
+    })
+    .await;
+    its.app.walk("/me", &[("cookie", ADA)]).await;
+    let answer = stopped(&its).await;
     let why = answer["why"].as_str().unwrap();
-    assert!(why.ends_with(" Stopped after 3 requests."), "{why}");
+    assert!(why.ends_with(" Stopped after 4 requests."), "{why}");
+    assert_eq!(changes(&answer), [r#"name: "ada" → "eve""#]);
     its.went().await;
 }
 
