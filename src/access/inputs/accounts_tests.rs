@@ -281,6 +281,24 @@ fn of_an_account() -> Vec<Asks> {
             |_| no(401),
         ),
         asks(
+            "a sign-in in other words, with more beside it",
+            "POST /user/login",
+            FORM,
+            "email=bob%40example.com&geheim=sunshine&sprog=da",
+            "sunshine",
+            "sunshin3",
+            |_| no(400),
+        ),
+        asks(
+            "a PIN of a sign-in in other words",
+            "POST /user/login",
+            JSON,
+            r#"{"user":"bob","nip":4711,"lang":"pl"}"#,
+            "4711",
+            "4712",
+            |_| no(400),
+        ),
+        asks(
             "JSON in a form",
             "POST /pay.php",
             FORM,
@@ -526,8 +544,8 @@ async fn a_captured_refusal_goes_out_once_at_most() {
         },
         |left| {
             status(
-                400,
-                &format!(r#"{{"error":"INVALID_PIN","remainingAttempts":{left}}}"#),
+                200,
+                &format!(r#"{{"errors":{{"password":["Wrong password, {left} left."]}}}}"#),
             )
         },
         |left| {
@@ -551,7 +569,7 @@ async fn a_captured_refusal_goes_out_once_at_most() {
         sent == 1 && its["says"] == "Stopped: the request as it is gets another answer now."
     })
     .await;
-    let by_status = |it: &Asks| matches!((it.refuses)(9).status().as_u16(), 401 | 403);
+    let by_status = |it: &Asks| matches!((it.refuses)(9).status().as_u16(), 400..=499);
     let of = of_an_account().into_iter().filter(by_status).collect();
     all_of(of, true, false, |answer, sent, _| {
         sent == 0
@@ -911,6 +929,23 @@ fn what_the_person_says_yes_to() {
         (json!({ "phone": "010", "code": "483920" }), "code"),
         (json!({ "deptCode": "4711", "parcel": "4711" }), ""),
         (json!({ "apiKey": "ab12", "license_key": "cd34" }), ""),
+        (
+            json!({ "username": "admin", "secretkey": "ab12" }),
+            "secretkey",
+        ),
+        // As SquirrelMail has it.
+        (
+            json!({ "login_username": "bob", "secretkey": "ab12" }),
+            "secretkey",
+        ),
+        (
+            json!({ "do": "login", "mail": "bob", "secret": "ab12" }),
+            "secret",
+        ),
+        (
+            json!({ "do": "login", "mail": "bob", "kodeord": "ab12", "nip": 4711, "sprog": "da" }),
+            "kodeord, nip",
+        ),
         (json!({ "otpRequired": true, "password": "" }), ""),
         (json!({ "a": { "b": inner } }), "pin"),
         (

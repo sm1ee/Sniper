@@ -52,10 +52,13 @@ pub(crate) fn can_lock(secrets: &[Secret]) -> bool {
 /// Why nothing goes out, where the captured one was refused by its status, or where
 /// nobody can tell.
 pub(super) fn refuses(secrets: &[Secret], captured: &TransactionRecord) -> Result<(), String> {
-    let Some(Secret { name, .. }) = secrets.first() else {
-        return Ok(());
+    let refused = match captured.status {
+        Some(401 | 403 | 423 | 429) => secrets.first(),
+        // Many answer 400, 404 or 422 to a wrong password.
+        Some(400..=499) => that_lock(secrets).next(),
+        _ => None,
     };
-    if matches!(captured.status, Some(401 | 403 | 423 | 429)) {
+    if let Some(Secret { name, .. }) = refused {
         return Err(format!(
             "This request was refused when it was captured. Each request of the check would \
              send its {name} again, and a wrong one can lock an account."
@@ -278,28 +281,36 @@ impl Accounts<'_> {
     ) -> Vec<Secret> {
         let all = found.iter().flat_map(|it| self.held(it, DEEP));
         let mut all: Vec<_> = all.take(MOST_VALUES).collect();
-        // In a sign-in the one value that is not the user is one under whatever name.
+        // In a sign-in each value that is neither the user nor a choice can be one, under
+        // whatever name.
         if signs_in && all.is_empty() {
             let is_one = |it: &&Input| {
-                matches!(it.part, Part::Form | Part::Json)
+                (matches!(it.part, Part::Form | Part::Json) || it.is_number())
+                    && it.part != Part::Path
                     && !names_the_user(&it.name)
                     && !chooses(&it.name)
                     && !is_secret(&it.name, &it.value)
                     && !matches!(&*it.value, "" | "0" | "1" | "true" | "false")
             };
-            let mut ones = found.iter().filter(is_one);
-            if let (Some(it), None) = (ones.next(), ones.next()) {
-                all.push(it.clone());
+            let mut ones: Vec<_> = found.iter().filter(is_one).collect();
+            if ones.len() > 1 {
+                // `lang=da`.
+                ones.retain(|it| it.value.len() > 3);
             }
+            all.extend(ones.into_iter().take(MOST_VALUES).cloned());
         }
-        let secret = |(name, value): (String, String)| Secret {
-            locks: !is_a_key(&name),
+        let secret = |name: String, value: String, is_a_users: bool| Secret {
+            // Many call a password `secretkey`.
+            locks: is_a_users || !is_a_key(&name),
             name,
             value,
         };
+        let is_a_users = signs_in || self.has_user;
+        let all = all.into_iter();
+        let all = all.map(|it| secret(it.name, it.value, is_a_users));
         let in_headers = headers.iter().filter_map(in_a_header);
-        let all = all.into_iter().map(|it| (it.name, it.value));
-        let mut secrets: Vec<_> = all.chain(in_headers).map(secret).collect();
+        let in_headers = in_headers.map(|(name, value)| secret(name, value, false));
+        let mut secrets: Vec<_> = all.chain(in_headers).collect();
         let is_one = |it: &&Input| it.part != Part::Raw && self.has_digits(it);
         // It can be the number of an order, so no finding hides it.
         secrets.extend(found.iter().find(is_one).map(|it| Secret {

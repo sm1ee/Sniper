@@ -294,7 +294,8 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let writes = !matches!(&*request.method, "GET" | "HEAD");
     let is_a_user = |it: &Input| {
         let name = it.name.to_ascii_lowercase();
-        matches!(&*name, "u" | "user" | "username")
+        // `login_username` too.
+        matches!(&*name, "u" | "user") || name.ends_with("username")
     };
     let has_user = found.iter().any(is_a_user);
     let accounts = Accounts {
