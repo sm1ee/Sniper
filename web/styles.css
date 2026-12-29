@@ -11761,6 +11761,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .templates-results-table .templates-match-mark { color: var(--point-text, var(--point)); text-align: center; }
 /* A scan's card is the way to its results. */
 .templates-job { cursor: pointer; }
+button.recon-job-target { padding: 2px 0; border: 0; border-radius: 3px; background: none; color: inherit; text-align: left; cursor: pointer; }
 .templates-job:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .templates-job.recon-selected { background: var(--point-soft); }
 /* The two parts of an exchange, edge to edge; the pane scrolls as one. */

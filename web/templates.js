@@ -897,14 +897,18 @@
       // The click is the consent; the plan above it says what it sends.
       els.ScanStart.disabled = !canStartScan();
       els.ScanStart.textContent = running ? "A scan is running" : "Start scan";
-      const nodes = [];
+      const nodes = [], buttons = [], held = doc.activeElement;
       for (const job of scanJobs) {
         const open = view === "results" && openJob?.id === job.id;
         const card = element("article", `recon-job templates-job${open ? " recon-selected" : ""}`);
         card.dataset.openScan = job.id;
         card.title = jobFacts(job, formatTime(job.started_at));
         const header = element("div", "recon-job-header");
-        header.append(element("strong", "recon-job-target", (job.targets || []).join(", ") || "Manual scan"));
+        const name = element("button", "recon-job-target", (job.targets || []).join(", ") || "Manual scan");
+        name.type = "button";
+        name.dataset.scanName = job.id;
+        buttons.push(name);
+        header.append(name);
         if (job.auto) header.append(element("span", "detail-chip", "auto"));
         // The counts say that a scan is through; only another end is news.
         if (job.status !== "completed") header.append(element("span", `detail-chip ${job.status === "running" ? "info" : "warn"}`, job.status));
@@ -913,6 +917,7 @@
           stop.type = "button";
           stop.dataset.stopScan = job.id;
           stop.disabled = scanBusy;
+          buttons.unshift(stop);
           header.append(stop);
         }
         card.append(header, element("p", "recon-help", jobCounts(job)));
@@ -920,6 +925,11 @@
         nodes.push(card);
       }
       els.ScanJobs.replaceChildren(...nodes);
+      // Each refresh draws the cards anew, and the button in focus with them.
+      if (held?.isConnected === false) {
+        const { stopScan, scanName = stopScan } = held.dataset;
+        buttons.find((button) => !button.disabled && (stopScan && button.dataset.stopScan === stopScan || button.dataset.scanName === scanName))?.focus({ preventScroll: true });
+      }
       renderViews();
       renderResults();
     }
