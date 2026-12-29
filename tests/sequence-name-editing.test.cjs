@@ -135,6 +135,8 @@ test('field is labelled, static outside step markup, unconstrained, and scoped t
   assert.match(css, /\.sequence-editor-heading h2 \{[^]*?text-overflow: ellipsis;/);
   const list = css.match(/\.sequence-shell \.seq-select \{([^]*?)\}/)[1];
   assert.match(list, /overflow-wrap: anywhere/); assert.doesNotMatch(list, /ellipsis|nowrap|overflow: hidden/);
+  // One is named after its first request: a path of 9,000 characters filled the list.
+  assert.match(css, /\.sequence-list-card \.seq-select \{\s*overflow: hidden;\s*text-overflow: ellipsis;\s*white-space: nowrap;/);
 });
 
 test('no selection hides/disables the field and ignores input/change', () => {

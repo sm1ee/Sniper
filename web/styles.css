@@ -5525,6 +5525,12 @@ body.pane-resizing-y {
   cursor: pointer;
   overflow-wrap: anywhere;
 }
+/* A name can be a whole path. The editor has all of it. */
+.sequence-list-card .seq-select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .sequence-shell .seq-select:focus-visible {
   outline: 2px solid var(--point);
   outline-offset: 3px;
