@@ -43,7 +43,7 @@ use crate::{
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
     service_map_auth::{credentials as scheme_of, has_key_in_url, signs_in},
     session::SessionContext,
-    sign_ins::{self, is_against_forgery, looks_signed_out, may_sign_in, place_of, who},
+    sign_ins::{self, is_against_forgery, looks_signed_out, may_sign_in, who},
     state::AppState,
 };
 
@@ -311,6 +311,14 @@ pub(super) const NO_SAME_SITE: &str = "has no SameSite, which Chrome takes as La
 pub(super) const PARTITIONED: &str = "is Partitioned";
 
 impl Cookie {
+    /// Why a browser holds it back.
+    fn stays(&self) -> Option<String> {
+        match self.goes {
+            Goes::Held(why) => Some(format!("the cookie {} {why}", self.name)),
+            _ => None,
+        }
+    }
+
     /// What is left to say of it, where it does not simply go along.
     pub(super) fn says(&self) -> Option<String> {
         let name = &self.name;
@@ -471,6 +479,33 @@ pub(super) fn is_secret(name: &str, value: &str) -> bool {
         || is_random(value) && Uuid::parse_str(value).is_err()
 }
 
+/// Takes the cookies out of a request of such a page that no browser sends with
+/// it, by what HTTP says of them now, and names the first.
+pub(crate) async fn without_held(
+    session: &SessionContext,
+    request: &mut EditableRequest,
+) -> Option<String> {
+    if asked_from(request).1.is_same_site {
+        return None;
+    }
+    let [held, _] = may_stay(&cookies(session, request).await);
+    let is_held = |name: &str| held.iter().any(|it| it.name == name);
+    keep_cookies(request, |name| !is_held(name));
+    held.first().and_then(Cookie::stays)
+}
+
+/// Leaves the cookies in a request that `has` lets through.
+fn keep_cookies(request: &mut EditableRequest, has: impl Fn(&str) -> bool) {
+    let is_cookie = |it: &HeaderRecord| it.name.trim().eq_ignore_ascii_case("cookie");
+    for header in request.headers.iter_mut().filter(|it| is_cookie(it)) {
+        let pairs = header.value.split(';').map(str::trim);
+        let pairs = pairs.filter(|it| has(it.split('=').next().unwrap_or_default().trim()));
+        header.value = pairs.collect::<Vec<_>>().join("; ");
+    }
+    let is_left = |it: &HeaderRecord| !is_cookie(it) || !it.value.is_empty();
+    request.headers.retain(is_left);
+}
+
 /// How a request asks that such a page sent, and from where, as `sent_from`
 /// wrote it.
 fn asked_from(request: &EditableRequest) -> (How, Origin) {
@@ -526,16 +561,7 @@ pub(super) fn sent_from(
         without.extend((!is_known).then(|| header.name.trim().to_string()));
         is_browsers
     });
-    for header in &mut request.headers {
-        if named(header) == "cookie" {
-            let pairs = header.value.split(';').map(str::trim);
-            let pairs = pairs.filter(|it| has(it.split('=').next().unwrap_or_default().trim()));
-            header.value = pairs.collect::<Vec<_>>().join("; ");
-        }
-    }
-    request
-        .headers
-        .retain(|it| named(it) != "cookie" || !it.value.is_empty());
+    keep_cookies(&mut request, has);
     let mut add = |name: &str, value: String| {
         let name = name.to_string();
         request.headers.push(HeaderRecord { name, value });
@@ -1194,21 +1220,16 @@ impl Run {
             signed_id: self.own,
             ..FindingCheck::proved(state, &row, &nobody, shows)
         });
-        let generation = session.scanner.clear_generation();
-        let mut id = session.list_finding(finding.clone(), generation).await;
-        if id.is_none() {
-            id = session.scanner.listed_as(&finding).await;
-            // A retest can have said "Gone" of it since.
-            if let Some(listed) = session.scanner.get(id?).await {
-                let sign_in = place_of(&row)
-                    .ok()
-                    .and_then(|place| state.sign_ins.carried(&row.request.headers, &place));
-                let again = recheck::Checked::found_again(row.id, Some(control), sign_in);
-                session.scanner.set_checked(&listed, again).await;
-            }
+        let is_listed = session.scanner.listed_as(&finding).await.is_some();
+        let id = list(session, finding).await?;
+        // A retest can have said "Gone" of it since.
+        if let Some(listed) = session.scanner.get(id).await.filter(|_| is_listed) {
+            let sign_in = listed.check.as_ref().and_then(|it| it.sign_in.clone());
+            let again = recheck::Checked::found_again(row.id, Some(control), sign_in);
+            session.scanner.set_checked(&listed, again).await;
         }
         session.schedule_state_persist();
-        id
+        Some(id)
     }
 
     async fn go(mut self) -> Result<Outcome, String> {
@@ -1226,6 +1247,24 @@ impl Run {
             severity,
             finding,
         })
+    }
+}
+
+/// Lists a finding, and gives its id. One that is listed gets what is known now,
+/// and the newer requests: the session of the older ones ends.
+pub(super) async fn list(session: &Arc<SessionContext>, finding: ScannerFinding) -> Option<Uuid> {
+    let scanner = &session.scanner;
+    let generation = scanner.clear_generation();
+    let listed = match scanner.listed_as(&finding).await {
+        Some(id) => scanner.get(id).await,
+        None => None,
+    };
+    match listed {
+        Some(it) => {
+            let newer = scanner.replace_listed(finding, it.record_id, generation);
+            newer.await
+        }
+        None => session.list_finding(finding, generation).await,
     }
 }
 

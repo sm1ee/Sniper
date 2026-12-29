@@ -33,7 +33,9 @@ use super::{
     around::RULE,
     credentials,
     inputs::to_send_again,
-    other_site::{capital, finding, no_measure, status, Came, Ended, Found, Outcome, Row, Said},
+    other_site::{
+        capital, finding, list, no_measure, status, Came, Ended, Found, Outcome, Row, Said,
+    },
     random_name, session_load_error,
     verdict::{judge, Verdict},
     wait_for, Sender, Sent,
@@ -799,30 +801,17 @@ impl Run {
         Ok(found(own, it, &Way::Broken, broken, &it.nobody.0, &refused))
     }
 
-    /// Lists a finding, and gives its id. One that is listed gets the newer
-    /// requests, as the token of the older ones ends.
+    /// Lists a finding, and gives its id.
     async fn write(&self, found: Found) -> Option<Uuid> {
         let (state, session) = (&self.sender.state, &self.sender.session);
-        let (mut finding, scanner) = (found.finding, &session.scanner);
+        let mut finding = found.finding;
         let (control, shows) = (Some(found.control), Some(found.shows));
         let check = FindingCheck::new(state, session, &found.row, control, shows).await;
         finding.check = check.ok().flatten().map(|check| FindingCheck {
             signed_id: self.signed,
             ..check
         });
-        let generation = scanner.clear_generation();
-        let listed = match scanner.listed_as(&finding).await {
-            Some(id) => scanner.get(id).await,
-            None => None,
-        };
-        let id = match listed {
-            Some(it) => {
-                scanner
-                    .replace_listed(finding, it.record_id, generation)
-                    .await
-            }
-            None => session.list_finding(finding, generation).await,
-        };
+        let id = list(session, finding).await;
         session.schedule_state_persist();
         id
     }

@@ -1495,6 +1495,45 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
     assert_eq!(site.findings().await.len(), 1);
 }
 
+/// What HTTP says of a cookie can come later than the finding.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_has_what_is_known_of_the_cookie_now() {
+    const SENT: [(&str, &str); 1] = [("cookie", "sid=3f9a8b7c6d5e4f3a2b1c; theme=dark")];
+    let site = Site::with(|it| me(it, true)).await;
+    let id = site.captured("/api/me", &SENT, None).await;
+    let first = site.asked(id, false).await.unwrap();
+    assert_eq!(first["severity"], "medium", "{first}");
+
+    site.captured("/login", &[], Some(NONE)).await;
+    let again = site.asked(id, false).await.unwrap();
+    assert_eq!(again["severity"], "high", "{again}");
+    assert_eq!(again["finding"], first["finding"]);
+    let [finding] = &site.findings().await[..] else {
+        panic!("one finding");
+    };
+    assert_eq!(finding.severity, Severity::High);
+    assert_eq!(again["says"], finding.detail);
+    let check = finding.check.as_ref().unwrap();
+    assert_eq!(check.last.as_ref().unwrap().says, "Still there");
+
+    // One that stays and that nobody asks for repairs nothing.
+    site.captured("/theme", &[], Some("theme=dark; SameSite=Lax"))
+        .await;
+    let checked = site.retested(finding.id).await;
+    assert_eq!(checked["says"], "Still there", "{checked}");
+    // The session itself is another thing.
+    site.captured("/login", &[], Some(LAX)).await;
+    let checked = site.retested(finding.id).await;
+    assert_eq!(
+        (&checked["result"], &checked["says"]),
+        (
+            &json!("gone"),
+            &json!("Gone (the cookie sid is SameSite=Lax)")
+        ),
+        "{checked}"
+    );
+}
+
 /// Opens a WebSocket, for who may.
 fn socket(asked: &Asked, is_let_in: bool) -> Response {
     use tokio_tungstenite::tungstenite::handshake::derive_accept_key;

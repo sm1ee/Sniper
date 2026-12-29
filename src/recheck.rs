@@ -321,6 +321,9 @@ pub(crate) struct Plan {
     control_was: Option<TransactionRecord>,
     /// What tells a repair from a token or a session that has ended.
     pub(crate) signed: Option<Going>,
+    /// The cookie that a browser does not send with the attack, as HTTP says now.
+    /// It goes out without it.
+    held: Option<String>,
 }
 
 impl Plan {
@@ -339,7 +342,11 @@ impl Plan {
         };
         let check = check.ok_or(why)?;
         let going = |id, saved| Going::of(state, session, id, saved);
-        let attack = going(finding.record_id, check.sign_in.as_ref()).await?;
+        let mut attack = going(finding.record_id, check.sign_in.as_ref()).await?;
+        let held = match finding.category == OTHER_SITE {
+            true => other_site::without_held(session, &mut attack.request).await,
+            false => None,
+        };
         let method = Method::from_bytes(attack.request.method.as_bytes());
         let (times, control) = match method.is_ok_and(|method| method.is_safe()) {
             true => {
@@ -366,6 +373,7 @@ impl Plan {
         };
         Ok(Self {
             attack,
+            held,
             signed,
             times,
             control,
@@ -548,7 +556,8 @@ async fn check(
     let reproduced = answers.iter().filter(|(_, shows)| *shows).count();
     let answer = answers.last().and_then(|(record, _)| {
         let status = record.status.map(|status| status.to_string());
-        other_site::closes(record).or(status)
+        let held = plan.held.clone();
+        held.or_else(|| other_site::closes(record)).or(status)
     });
     // The one to look at is one that shows the bug.
     let shown = answers.iter().rfind(|(_, shows)| *shows).or(answers.last());
