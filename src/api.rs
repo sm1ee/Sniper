@@ -14479,7 +14479,7 @@ mod tests {
         counts["preview"] = true.into();
         let (status, text) = it.at_once("POST", path, counts).await;
         assert!(
-            status == 200 && text.contains("\"planned\":14"),
+            status == 200 && text.contains("\"planned\":13"),
             "{status} {text}"
         );
         for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
@@ -14491,7 +14491,7 @@ mod tests {
             let expected = format!("Check the token of a request at http://{host}?");
             assert_eq!(title, expected);
             let expected =
-                format!("GET http://{host}/me\nAt most 14 requests, one after the other");
+                format!("GET http://{host}/me\nAt most 13 requests, one after the other");
             assert_eq!(detail, expected);
         }
         let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);

@@ -253,18 +253,19 @@ async fn it_finds_a_token_that_nobody_signed() {
             "it reads the claims and no signature",
             |it| me(it.token()),
             in_header.clone(),
-            "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.",
+            "Accepted with a broken signature: it gives the same as the signed token, no token gives 401. Whose the token is was not tried.",
             format!("{HEADER}a broken signature"),
         ),
+        // The page is the same for all, and nobody tried whose the token is.
         (
-            "it knows the signature, and reads whose the token is",
-            |it| {
-                let own = read(&adas()).unwrap().signature;
-                me(it.token().filter(|it| it.alg == "HS256" && it.signature == own))
+            "a gate wants a token that names somebody, before a page for all",
+            |it| match it.token().is_some_and(|it| it.claims["sub"].is_string()) {
+                true => axum::response::Html("<h1>Orders</h1><p>Loading your orders</p>").into_response(),
+                false => (StatusCode::FOUND, [("location", "/login")]).into_response(),
             },
             in_header.clone(),
-            "Accepted with a changed payload: a changed payload gives the same as the signed token, a broken one gives 401.",
-            format!("{HEADER}a changed payload"),
+            "Accepted with a broken signature: it gives the same as the signed token, no token gives 302. Whose the token is was not tried.",
+            format!("{HEADER}a broken signature"),
         ),
         (
             "in a cookie",
@@ -421,14 +422,24 @@ async fn it_finds_a_token_that_nobody_signed() {
         for method in [Method::GET, Method::HEAD] {
             let site = Site::with(shop).await;
             let answer = site.tried(&method, &sent).await;
-            if answer["says"] != says || answer["came"] != "found" || answer["severity"] != "high" {
+            let is_unread = evidence.ends_with("a broken signature");
+            let severity = if is_unread { "medium" } else { "high" };
+            if answer["says"] != says || answer["came"] != "found" || answer["severity"] != severity
+            {
                 wrong.push(format!(
-                    "{method} {name}: {}: {}",
-                    answer["came"], answer["says"]
+                    "{method} {name}: {}, {}: {}",
+                    answer["came"], answer["severity"], answer["says"]
                 ));
                 continue;
             }
             let found = &site.findings().await[0];
+            assert_eq!(json!(found.severity), severity);
+            if is_unread {
+                let none = if says.contains("302") { "302" } else { "401" };
+                let facts = format!("The server gives the same answer for a token whose signature is broken, and {none} without a token. Whose the token is was not tried: check whether the answer has anything of the person's.");
+                assert_eq!(found.title, "JWT accepted with a broken signature");
+                assert!(found.detail.starts_with(&facts), "{}", found.detail);
+            }
             if found.evidence != evidence {
                 wrong.push(format!("{method} {name}: {}", found.evidence));
             }
@@ -460,7 +471,8 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
     let with_session = [token[0], ("cookie", SID)];
     let own = adas();
     let twice = [token[0], ("x-trace", &*own)];
-    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 23] = [
+    const KEPT: &str = "A changed payload gives the same, and a broken signature gives 401. A session that is kept by its signature does the same.";
+    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 22] = [
         (
             "it checks the signature",
             |it| me(it.if_signed_or(|_| false)),
@@ -492,27 +504,6 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             "not_found",
             "The answer is the same without the token.",
         ),
-        // The app behind it gives everybody the same.
-        (
-            "a gate wants a token, whatever it is",
-            |it| match it.header("authorization").is_empty() {
-                true => refused(),
-                false => data(),
-            },
-            &token,
-            "unclear",
-            "A broken signature gives the same, and so does a token that names nobody.",
-        ),
-        (
-            "a gate wants a token that has not ended",
-            |it| match it.token().is_some_and(|it| it.claims["exp"].is_u64()) {
-                true => data(),
-                false => refused(),
-            },
-            &token,
-            "unclear",
-            "A broken signature gives the same, and so does a token that names nobody.",
-        ),
         // It has checked this one before, and does not check it again.
         (
             "a gate keeps the claims it has checked",
@@ -538,7 +529,18 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             },
             &token,
             "unclear",
-            "A changed payload gives the same, and so does a token that names nobody.",
+            KEPT,
+        ),
+        // The same, and it reads the claims too: nobody can tell the two.
+        (
+            "it knows the signature, and reads whose the token is",
+            |it| {
+                let own = read(&adas()).unwrap().signature;
+                me(it.token().filter(|it| it.alg == "HS256" && it.signature == own))
+            },
+            &token,
+            "unclear",
+            KEPT,
         ),
         // It copies all that it gets into the header that it reads.
         (
@@ -741,7 +743,7 @@ async fn hold(method: &Method, table: &[(&str, Shop, Vec<(&'static str, String)>
 /// A request can have several, and what is said names those that were tried.
 #[tokio::test(flavor = "multi_thread")]
 async fn it_tries_each_token_that_the_answer_needs() {
-    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
+    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401. Whose the token is was not tried.";
     let bearer = ("authorization", format!("Bearer {}", adas()));
     let cookie = |all: &[(&str, String)]| {
         let pairs = all.iter().map(|(name, value)| format!("{name}={value}"));
@@ -936,7 +938,7 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
     }
     let sent = || vec![("authorization", format!("Bearer {}", adas()))];
     const NONE: &str = "Accepted without a signature: alg none gives the same as the signed token, a broken one gives 401.";
-    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
+    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401. Whose the token is was not tried.";
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
         ("in a page", |it| page(it, takes_none, str::to_string), sent(), "found", NONE),
         (
@@ -977,8 +979,8 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
                 None => refused(),
             },
             sent(),
-            "unclear",
-            "A broken signature gives the same, and so does a token that names nobody.",
+            "found",
+            BROKEN,
         ),
         (
             "what it was signed with, in the script of a page",
@@ -1102,9 +1104,7 @@ async fn a_claim_that_comes_back_was_read() {
         names.find(|it| super::super::has_random_name(it))
     }
     let sent = || vec![("authorization", format!("Bearer {}", adas()))];
-    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
-    const ONLY: &str =
-        "A broken signature gives the same, and the answer has only what the token says.";
+    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401. Whose the token is was not tried.";
     fn page(it: &Asked, taken: fn(&Read) -> bool) -> Response {
         let Some(Value::Object(claims)) = whose(it, taken) else {
             return refused();
@@ -1114,48 +1114,27 @@ async fn a_claim_that_comes_back_was_read() {
             .map(|(name, value)| format!("<tr><td>{name}</td><td>{value}</td></tr>"));
         axum::response::Html(format!("<table>{}</table>", rows.collect::<String>())).into_response()
     }
-    /// The page is made of the token, and the browser gets the orders later.
-    fn greets(it: &Asked, orders: &str) -> Response {
-        let Some(token) = it.token() else {
-            return (StatusCode::FOUND, [("location", "/login")]).into_response();
-        };
-        let name = token.claims["name"]
-            .as_str()
-            .unwrap_or("undefined")
-            .replace('\'', "&#39;");
-        axum::response::Html(format!(
-            "<header>Hello {name}</header><h1>Orders</h1><p>{orders}</p>"
-        ))
-        .into_response()
-    }
-    let named = || {
-        let claims = json!({ "sub": "1042", "name": "Ada O'Neil", "exp": 4200000000u64 });
-        vec![(
-            "authorization",
-            format!("Bearer {}", signed(json!({ "alg": "HS256" }), claims, KEY)),
-        )]
-    };
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
         (
             "the claims",
             |it| whose(it, |_| true).map_or_else(refused, json_of),
             sent(),
-            "unclear",
-            ONLY,
+            "found",
+            BROKEN,
         ),
         (
             "the claims in an answer",
             |it| whose(it, |_| true).map_or_else(refused, |it| json_of(json!({ "active": true, "claims": it }))),
             sent(),
-            "unclear",
-            ONLY,
+            "found",
+            BROKEN,
         ),
         (
             "a page of them",
             |it| page(it, |_| true),
             sent(),
-            "unclear",
-            ONLY,
+            "found",
+            BROKEN,
         ),
         // A signature is looked at, and one without any is taken.
         (
@@ -1171,32 +1150,6 @@ async fn a_claim_that_comes_back_was_read() {
             sent(),
             "found",
             BROKEN,
-        ),
-        ("the name in a page for all", |it| greets(it, "Loading"), named(), "unclear", ONLY),
-        (
-            "the name, and what the app has for it",
-            |it| match it.token().is_some_and(|it| it.claims["sub"] == "1042") {
-                true => greets(it, "A-1 and A-7"),
-                false => greets(it, "None"),
-            },
-            named(),
-            "found",
-            "Accepted with a broken signature: it gives the same as the signed token, no token gives 302.",
-        ),
-        // It says who asks, whoever that is.
-        (
-            "the claims of anybody",
-            |it| it.token().map_or_else(refused, |it| json_of(it.claims)),
-            sent(),
-            "unclear",
-            ONLY,
-        ),
-        (
-            "the claims of anybody, who has a random id",
-            |it| it.token().map_or_else(refused, |it| json_of(it.claims)),
-            vec![("authorization", format!("Bearer {}", signed(json!({ "alg": "HS256" }), json!({ "sub": "0b8f5a52-6c1e-4b7d-9a43-2f1d7c9e8b60", "sid": "Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1", "exp": 4200000000u64 }), KEY)))],
-            "unclear",
-            ONLY,
         ),
         (
             "they are checked",
@@ -1723,70 +1676,38 @@ async fn a_part_of_the_answer_is_another_answer() {
             "unclear",
             "A broken signature gives 200. Only a part is the same.",
         ),
-        // The session is kept by the signature, and a token has to look like one.
-        (
-            "it knows the signature, and wants a name",
-            |it| {
-                let own = read(&adas()).unwrap().signature;
-                match it
-                    .token()
-                    .filter(|it| it.claims["sub"].is_string() && it.alg == "HS256")
-                {
-                    Some(it) if it.signature == own => data(),
-                    _ => refused(),
-                }
-            },
-            bearer(),
-            "unclear",
-            "A changed payload gives the same, and so does a token that names nobody.",
-        ),
-        // It asks its database for the name before it looks for the session.
-        (
-            "it knows the signature, and wants a number",
-            |it| {
-                let own = read(&adas()).unwrap().signature;
-                match it.token().filter(|it| it.alg == "HS256") {
-                    Some(it) if it.claims["sub"].as_str().is_none_or(|it| it.parse::<u64>().is_err()) => {
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                    }
-                    Some(it) if it.signature == own => data(),
-                    _ => refused(),
-                }
-            },
-            bearer(),
-            "unclear",
-            "A changed payload gives the same, and a token that names nobody gives 500. Its claims may have the wrong form.",
-        ),
     ];
     hold(&Method::GET, &table).await;
 }
 
-/// An app can make an account for each name that it does not know, so where nobody
-/// looks at the signature no name goes out that nobody has.
+/// An app that reads no signature can make an account for a name that it does not
+/// know, or find that of somebody else where there is none. So each token says of
+/// the person what theirs does.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_account_is_made_for_a_name_that_was_made_up() {
-    let shop: Shop = |it| match it
-        .token()
-        .and_then(|it| it.claims["email"].as_str().map(str::to_string))
-    {
-        Some(email) => json_of(
-            json!({ "email": email, "projects": if email == "ada@example.com" { 2 } else { 0 } }),
-        ),
-        None => refused(),
+async fn no_token_goes_out_that_names_anybody_else() {
+    let kept: Shop = |it| {
+        let own = read(&adas()).unwrap().signature;
+        me(it.token().filter(|it| it.signature == own))
     };
-    let site = Site::with(shop).await;
-    let bearer = format!("Bearer {}", adas());
-    let answer = site
-        .tried(&Method::GET, &[("authorization", &bearer)])
-        .await;
-    assert_eq!(answer["came"], "found", "{answer}");
-    for (row, _) in site.app.sent().await {
-        let sent = row.request.header_value("authorization");
-        let claims = sent.and_then(|it| read(it.strip_prefix("Bearer ")?));
-        let email = claims.map(|it| it.claims["email"].clone());
-        let is_known =
-            matches!(&email, None | Some(Value::Null)) || email == Some(json!("ada@example.com"));
-        assert!(is_known, "#{}: {email:?}", row.sequence);
+    for shop in [
+        |it: &Asked| me(it.token()),
+        kept,
+        |it: &Asked| me(it.if_signed_or(|_| false)),
+    ] {
+        let site = Site::with(shop).await;
+        let bearer = format!("Bearer {}", adas());
+        site.tried(&Method::GET, &[("authorization", &bearer)])
+            .await;
+        for (row, _) in site.app.sent().await {
+            let sent = row.request.header_value("authorization");
+            let Some(token) = sent.and_then(|it| read(it.strip_prefix("Bearer ")?)) else {
+                assert_eq!(sent, None, "#{}", row.sequence);
+                continue;
+            };
+            let mut its = token.claims.as_object().unwrap().clone();
+            its.retain(|name, _| !super::super::has_random_name(name));
+            assert_eq!(Value::Object(its), claims(), "#{}", row.sequence);
+        }
     }
 }
 

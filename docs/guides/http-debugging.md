@@ -1014,19 +1014,25 @@ nobody signed:
 
 | Token | Finding |
 | --- | --- |
-| One bit of the signature is another one | JWT accepted with a broken signature |
-| No signature; `alg` `none`, `None`, `NONE` or `nOnE` | JWT accepted without a signature |
-| One more claim, beside the old signature | JWT accepted with a changed payload |
-| RS, PS or ES signed as HS256 with the public key | JWT accepted with the public key as its secret |
+| One bit of the signature is another one | JWT accepted with a broken signature (Medium) |
+| No signature; `alg` `none`, `None`, `NONE` or `nOnE` | JWT accepted without a signature (High) |
+| RS, PS or ES signed as HS256 with the public key | JWT accepted with the public key as its secret (High) |
+| One more claim, beside the old signature | None |
 
 The public key is taken from HTTP history: a JWKS, a certificate or a PEM from the
 issuer of the token or from the site itself. Of a JWKS it is the key with the `kid` of
 the token.
 
-It is a High finding when such a token gives the same as the signed one, twice, and a
-broken one, or none, does not. The result is unclear when a token that names nobody gives
-the same, when the answer has only what the token says, and when the signed token is
-refused at the end. A 429 or 503 ends the check.
+It is a finding when such a token gives the same as the signed one, twice, and the request
+without a token does not. `alg` `none` and the public key are tried only where a broken
+signature is refused. Where it is taken, check whether the answer has anything of the
+person's: a page that is the same for everybody who has a token does this too. Sniper does
+not try whose the token is, as an app that reads no signature can make or change an
+account for another name.
+
+The result is unclear when only the token with one more claim gives the same, as a session
+that is kept by its signature does that too, and when the signed token is refused at the
+end. A 429 or 503 ends the check.
 
 A cookie or a header beside the token that may sign in too, or renew it, goes out in the
 request as it is and never beside a forged token. That is each value of eight signs or

@@ -242,9 +242,9 @@ pub(crate) fn has_one(headers: &[HeaderRecord]) -> bool {
 
 // ── What nobody signed ──
 
-/// The claims that say when and for whom a token was made, and not whose it is.
-const OF_ANYBODY: [&str; 5] = ["iss", "aud", "exp", "nbf", "iat"];
-
+/// None of them says that the token is somebody else's, or nobody's: an app that
+/// reads no signature can make an account for a name that it does not know, or
+/// write into the one that has none.
 #[derive(Clone, Debug, PartialEq)]
 enum Way {
     /// One bit of the signature is another one.
@@ -253,12 +253,6 @@ enum Way {
     None(&'static str),
     /// The old signature, beside one more claim.
     Changed,
-    /// The old signature, beside no claim that says whose it is. An app that reads
-    /// no signature can make an account for a name that it does not know.
-    Nobodys,
-    /// The same with values that nobody has, for a server that refuses a broken
-    /// signature: it can go by that, and want the claims there.
-    Strangers,
     /// HS256, with the public key as its secret, which this row of HTTP has.
     PublicKey(String, u64),
 }
@@ -287,28 +281,6 @@ impl Way {
                 claims.insert(random_name(), true.into());
                 format!("{header}.{}.{signature}", encoded(&claims))
             }
-            Self::Nobodys => {
-                let mut claims = token.claims.clone();
-                claims.retain(|name, _| OF_ANYBODY.contains(&&**name));
-                format!("{header}.{}.{signature}", encoded(&claims))
-            }
-            Self::Strangers => {
-                fn of_nobody(value: &mut Value) {
-                    match value {
-                        Value::String(text) if !text.is_empty() => *text = "nobody".to_string(),
-                        // The largest that each language has.
-                        Value::Number(number) => *number = 9_007_199_254_740_991u64.into(),
-                        Value::Array(items) => items.iter_mut().for_each(of_nobody),
-                        Value::Object(fields) => fields.values_mut().for_each(of_nobody),
-                        _ => {}
-                    }
-                }
-                let mut claims = token.claims.clone();
-                let whose = claims.iter_mut();
-                let whose = whose.filter(|(name, _)| !OF_ANYBODY.contains(&&***name));
-                whose.for_each(|(_, value)| of_nobody(value));
-                format!("{header}.{}.{signature}", encoded(&claims))
-            }
             Self::PublicKey(secret, _) => {
                 let signed = format!("{}.{claims}", with_alg("HS256"));
                 let signature = hmac_sha256(secret.as_bytes(), signed.as_bytes());
@@ -324,20 +296,14 @@ impl Way {
             Self::NoSignature => "an empty signature".to_string(),
             Self::None(alg) => format!("alg {alg}"),
             Self::Changed => "a changed payload".to_string(),
-            Self::Nobodys | Self::Strangers => "a token that names nobody".to_string(),
             Self::PublicKey(_, from) => format!("HS256 with the public key of #{from}"),
         }
     }
 
-    fn is_nobodys(&self) -> bool {
-        matches!(self, Self::Nobodys | Self::Strangers)
-    }
-
     fn accepted(&self) -> &'static str {
         match self {
-            Self::Broken => "with a broken signature",
+            Self::Broken | Self::Changed => "with a broken signature",
             Self::NoSignature | Self::None(_) => "without a signature",
-            Self::Changed | Self::Nobodys | Self::Strangers => "with a changed payload",
             Self::PublicKey(..) => "with the public key as its secret",
         }
     }
@@ -732,12 +698,12 @@ impl Plan {
     /// The most requests that go out: it as it is twice, without what stands beside
     /// the tokens or what of it may sign in, and without each token. Then for each
     /// that is tried it alone, a broken signature, each way, one of them again beside
-    /// a broken one, one that names nobody, and the token as it is.
+    /// a broken one, and the token as it is.
     pub(crate) fn sends(&self) -> usize {
         let (all, count) = (self.beside.len(), self.tokens.len());
         let words = self.beside.iter().filter(|it| !it.may_sign_in).count();
         let beside = usize::from(all > 0) + usize::from((1..all).contains(&words));
-        let mut tried: Vec<_> = self.tokens.iter().map(|it| it.1.len() + 6).collect();
+        let mut tried: Vec<_> = self.tokens.iter().map(|it| it.1.len() + 5).collect();
         tried.sort_by(|a, b| b.cmp(a));
         // The first one is not sent alone again.
         2 + beside + count + tried.iter().take(MOST_TOKENS).sum::<usize>() - 1
@@ -874,28 +840,6 @@ fn values(row: &TransactionRecord) -> HashSet<(String, String)> {
     parts.collect()
 }
 
-/// Whether all that both of the person's `own` answers have, and a token of nobody's
-/// does not get, is said by the token itself. Whoever writes one gets back what
-/// they wrote, and nothing of the server's.
-fn has_only_its_claims(own: [&Row; 2], nobodys: &Row, token: &Token) -> bool {
-    // `'` as `&#39;`
-    static ESCAPED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"&#?\w+;").expect("a valid pattern"));
-    let words = |text: &str| -> HashSet<String> {
-        let text = ESCAPED.replace_all(text, " ");
-        let words = text.split(|it: char| !it.is_alphanumeric());
-        words.map(str::to_string).collect()
-    };
-    let [first, again, nobodys] = [own[0], own[1], nobodys].map(|it| values(it));
-    // A yes or a no is nothing of the person's.
-    let claims = Value::Object(token.claims.clone());
-    let mut said = words(&format!("true false {claims} {}", token.text));
-    said.extend(nobodys.iter().flat_map(|(_, it)| words(it)));
-    let of_both = first.intersection(&again);
-    let mut theirs = of_both.filter(|it| !nobodys.contains(it)).peekable();
-    theirs.peek().is_some() && theirs.all(|(_, it)| words(it).is_subset(&said))
-}
-
 /// Whether an answer has nothing where both of the person's `own` have a value,
 /// also one that changes by itself.
 fn lacks_a_value(own: [&Row; 2], row: &TransactionRecord) -> bool {
@@ -980,21 +924,6 @@ fn unclear(says: String, row: &Row) -> Said {
 fn not_told(what: &str, row: &Row, why: &str) -> Said {
     let what = capital(what);
     unclear(format!("{what} gives {}. {why}.", status(row)), row)
-}
-
-/// Why nothing is said of a way that is `taken`: another one has to be taken too,
-/// and one that names nobody refused.
-fn doubt(taken: &Way, way: &Way, given: Given, row: &Row) -> Option<Said> {
-    let (same, name) = (capital(&taken.name()) + " gives the same", way.name());
-    let says = match (given, way.is_nobodys()) {
-        (Given::Same, false) | (Given::Refused(_), true) => return None,
-        (Given::Same, true) => format!("{same}, and so does {name}."),
-        (Given::Refused(how), false) => format!("{same}, and {name} gives {how}."),
-        (Given::Unclear(why), _) => {
-            format!("{same}, and {name} gives {}. {why}.", status(row))
-        }
-    };
-    Some(unclear(says, row))
 }
 
 /// A request of the person's, and two of its answers.
@@ -1095,8 +1024,6 @@ impl Run {
         let rows = tokio::task::spawn_blocking(move || without_sent(rows, &sent, &signed));
         let [first, again, answer] = rows.await.map_err(|error| error.to_string())?;
         let own = [first, again];
-        // One that names nobody has to get another answer, whatever that has.
-        let refused = if way.is_nobodys() { &[] } else { refused };
         let given = given(&own, &answer, refused).await;
         // An answer that says what is in the token shows that the claim was read.
         let forged = Token::read(&forged).filter(|_| *way == Way::Changed);
@@ -1380,20 +1307,9 @@ impl Run {
                     return Ok(Some(unclear(says, &again)));
                 }
             }
-            // A server can know the person by the signature, whatever stands before it.
             if *way == Way::Changed {
-                let stranger = &Way::Strangers;
-                let (row, given) = self.send_with(asked, it, stranger, &nobody).await?;
-                // It can fail on what is no id there, before it asks whose that is.
-                let given = match row.status {
-                    Some(400 | 422 | 500) => {
-                        Given::Unclear("Its claims may have the wrong form".to_string())
-                    }
-                    _ => given,
-                };
-                if let Some(said) = doubt(way, stranger, given, &row) {
-                    return Ok(Some(said));
-                }
+                let says = format!("A changed payload gives the same, and a broken signature gives {refused}. A session that is kept by its signature does the same.");
+                return Ok(Some(unclear(says, &row)));
             }
             let refused = format!("a broken one gives {refused}");
             return Ok(Some(found(&asked.own, it, way, row, &broken, &refused)));
@@ -1404,30 +1320,26 @@ impl Run {
         Ok(left)
     }
 
-    /// A broken signature is taken. A gate that only wants a token, before an app
-    /// that reads none, does the same: whose the token is has to matter. A gate
-    /// that keeps the tokens it has checked takes the old claims alone.
+    /// A broken signature is taken. A gate that keeps the tokens it has checked takes
+    /// the old claims alone. Whose the token is stays untried, for the reason at `Way`,
+    /// and the finding tells the person to look.
     async fn look_at_an_unread_one(
         &mut self,
         asked: &Asked,
         it: &SignsIn,
         broken: Row,
     ) -> Result<Said, Ended> {
-        for way in [Way::Changed, Way::Nobodys, Way::Broken] {
+        for way in [Way::Changed, Way::Broken] {
             let nobody = std::slice::from_ref(&it.nobody.0);
             let (row, given) = self.send_with(asked, it, &way, nobody).await?;
-            if let Some(said) = doubt(&Way::Broken, &way, given, &row) {
-                return Ok(said);
-            }
-            if way == Way::Nobodys {
-                let ([first, again], token) = (asked.own.clone(), it.token.clone());
-                let has_only = move || has_only_its_claims([&first, &again], &row, &token);
-                let has_only = tokio::task::spawn_blocking(has_only).await;
-                if has_only.map_err(|error| error.to_string())? {
-                    let says = "A broken signature gives the same, and the answer has only what the token says.";
-                    return Ok(unclear(says.to_string(), &broken));
-                }
-            }
+            let gives = match given {
+                Given::Same => continue,
+                Given::Refused(how) => format!("{how}."),
+                Given::Unclear(why) => format!("{}. {why}.", status(&row)),
+            };
+            let name = way.name();
+            let says = format!("A broken signature gives the same, and {name} gives {gives}");
+            return Ok(unclear(says, &row));
         }
         let refused = format!("no token gives {}", it.nobody.1);
         Ok(found(
@@ -1467,6 +1379,8 @@ impl Run {
             said.came = Came::Unclear;
             said.says += &format!(" Not tried: {}.", rest.join(", "));
         }
+        let severity = said.found.as_ref().map(|it| it.finding.severity.clone());
+        let severity = severity.unwrap_or(Severity::High);
         let finding = match said.found {
             Some(found) => self.write(found).await,
             None => self.known,
@@ -1476,7 +1390,7 @@ impl Run {
             says: said.says,
             sent: self.sent,
             shown_by: said.shown_by,
-            severity: (said.came == Came::Found).then_some(Severity::High),
+            severity: (said.came == Came::Found).then_some(severity),
             finding,
         })
     }
@@ -1509,8 +1423,14 @@ fn found(own: &[Row; 2], it: &SignsIn, way: &Way, row: Row, control: &Row, refus
         Way::NoSignature => "an empty one".to_string(),
         _ => way.name(),
     };
-    let says =
+    let mut says =
         format!("Accepted {accepted}: {what} gives the same as the signed token, {refused}.");
+    let (mut severity, mut facts) = (Severity::High, says.clone());
+    if *way == Way::Broken {
+        severity = Severity::Medium;
+        says += " Whose the token is was not tried.";
+        facts = format!("The server gives the same answer for a token whose signature is broken, and {} without a token. Whose the token is was not tried: check whether the answer has anything of the person's.", it.nobody.1);
+    }
     let (places, claims) = (it.token.places.join(" and "), it.token.claims_by_name());
     let claims = match claims.is_empty() {
         true => String::new(),
@@ -1523,8 +1443,8 @@ fn found(own: &[Row; 2], it: &SignsIn, way: &Way, row: Row, control: &Row, refus
         finding: finding(
             TOKEN,
             format!("JWT accepted {accepted}"),
-            Severity::High,
-            format!("{} The token is in the {places}.{claims}", said.says),
+            severity,
+            format!("{facts} The token is in the {places}.{claims}"),
             format!("{}: {}", capital(&places), way.name()),
             &row,
         ),
