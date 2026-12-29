@@ -1991,6 +1991,13 @@ fn as_the_server_has_it(byte: u8) -> String {
     key.to_public_key_pem(rsa::pkcs8::LineEnding::LF).unwrap()
 }
 
+/// The same key as openssl and older libraries write one of RSA.
+fn as_an_older_server_has_it(byte: u8) -> String {
+    use rsa::{pkcs1::EncodeRsaPublicKey, pkcs8::DecodePublicKey};
+    let key = rsa::RsaPublicKey::from_public_key_pem(&as_the_server_has_it(byte)).unwrap();
+    key.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap()
+}
+
 /// An RS256 token as HS256 with the public key as the secret, where HTTP has it.
 #[tokio::test(flavor = "multi_thread")]
 async fn it_signs_with_the_public_key_that_http_has() {
@@ -2001,6 +2008,12 @@ async fn it_signs_with_the_public_key_that_http_has() {
     }
     let two: Shop = |it| takes(it, || as_the_server_has_it(0xab));
     let trimmed: Shop = |it| takes(it, || as_the_server_has_it(0xab).trim_end().to_string());
+    let older: Shop = |it| takes(it, || as_an_older_server_has_it(0xab));
+    let older_trimmed: Shop = |it| {
+        takes(it, || {
+            as_an_older_server_has_it(0xab).trim_end().to_string()
+        })
+    };
     let jwks = json!({ "keys": [jwk("one", 0xcd), jwk("two", 0xab)] }).to_string();
     let pem = as_the_server_has_it(0xab);
     let path = "/.well-known/jwks.json";
@@ -2021,6 +2034,22 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             path,
             &jwks,
+            found(2),
+        ),
+        (
+            "the server has it as RSA PUBLIC KEY",
+            older,
+            "",
+            path,
+            &jwks,
+            found(2),
+        ),
+        (
+            "and HTTP as a PEM",
+            older_trimmed,
+            "",
+            "/public.pem",
+            &pem,
             found(2),
         ),
         (
@@ -2086,9 +2115,9 @@ async fn it_signs_with_the_public_key_that_http_has() {
             .tried(&Method::GET, &[("authorization", &bearer)])
             .await;
         assert_eq!(answer["says"], says, "{name}");
-        // Both forms of the key go out only where HTTP has it.
+        // The forms of the key go out only where HTTP has it.
         if says.starts_with(NONE) {
-            let count = if says == NONE { 9 } else { 7 };
+            let count = if says == NONE { 11 } else { 7 };
             assert_eq!(answer["sent"], 2 + 1 + count + 1, "{name}");
         }
     }

@@ -25,7 +25,10 @@ use base64::{
 };
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use rsa::pkcs8::EncodePublicKey;
+use rsa::{
+    pkcs1::EncodeRsaPublicKey,
+    pkcs8::{DecodePublicKey, EncodePublicKey},
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use url::Url;
@@ -65,8 +68,9 @@ use crate::{
 const TOKEN: &str = "token";
 /// Those that forged ones go out for. The rest is named.
 const MOST_TOKENS: usize = 3;
-/// The key and its certificate, each with and without the last line break.
-const MOST_KEYS: usize = 4;
+/// The key in both of its forms and its certificate, each with and without the last line
+/// break.
+const MOST_KEYS: usize = 6;
 /// Answers that are read for the public key of a token.
 const MOST_KEY_ROWS: usize = 20;
 
@@ -374,6 +378,12 @@ fn of_jwk(key: &Value) -> Vec<String> {
     der.into_iter().chain(certificate).collect()
 }
 
+/// A key of RSA as `RSA PUBLIC KEY`, as openssl and older libraries write one.
+fn as_pkcs1(key: &str) -> Option<String> {
+    let key = rsa::RsaPublicKey::from_public_key_pem(key.trim()).ok()?;
+    Some(pem("RSA PUBLIC KEY", key.to_pkcs1_der().ok()?.as_bytes()))
+}
+
 /// The public keys that an answer has, or the one that `kid` names: of a JWKS, of
 /// a list of certificates by their names, or as they stand there.
 fn keys_in(body: &str, kid: Option<&str>) -> Vec<String> {
@@ -445,7 +455,12 @@ async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(Stri
         let Some(row) = session.store.get(id).await else {
             continue;
         };
-        for key in keys_in(&text(row.response.as_ref()).unwrap_or_default(), kid) {
+        let its = keys_in(&text(row.response.as_ref()).unwrap_or_default(), kid);
+        let its = its.into_iter().flat_map(|key| {
+            let other = as_pkcs1(&key);
+            [Some(key), other].into_iter().flatten()
+        });
+        for key in its {
             for form in [key.clone(), key.trim_end().to_string()] {
                 if found.len() < MOST_KEYS && !found.iter().any(|it| it.0 == form) {
                     found.push((form, row.sequence));
