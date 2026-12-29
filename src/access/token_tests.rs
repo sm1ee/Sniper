@@ -819,6 +819,171 @@ async fn it_tries_each_token_that_the_answer_needs() {
     hold(&Method::GET, &table).await;
 }
 
+/// The answer has the token that it was asked with, and is the person's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_comes_back_makes_no_other_answer() {
+    fn page(it: &Asked, taken: fn(&Read) -> bool, shown: fn(&str) -> String) -> Response {
+        match it
+            .if_signed_or(taken)
+            .filter(|it| it.claims["sub"] == "1042")
+        {
+            Some(it) => {
+                let shown = shown(&it.text);
+                let body = format!("<h1>Ada</h1><p>ada@example.com</p><script>app({{\"plan\":\"team\",\"token\":\"{shown}\"}})</script>");
+                axum::response::Html(body).into_response()
+            }
+            None => refused(),
+        }
+    }
+    let sent = || vec![("authorization", format!("Bearer {}", adas()))];
+    const NONE: &str = "Accepted without a signature: alg none gives the same as the signed token, a broken one gives 401.";
+    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
+    let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        ("in a page", |it| page(it, takes_none, str::to_string), sent(), "found", NONE),
+        (
+            "in JSON, and nobody looks at a signature",
+            |it| match it.token().filter(|it| it.claims["sub"] == "1042") {
+                Some(it) => json_of(json!({ "user": { "id": 1042, "email": "ada@example.com" }, "accessToken": it.text })),
+                None => refused(),
+            },
+            sent(),
+            "found",
+            BROKEN,
+        ),
+        (
+            "its parts, each by itself",
+            |it| match it.token().filter(|it| it.claims["sub"] == "1042") {
+                Some(it) => {
+                    let parts: Vec<_> = it.text.split('.').collect();
+                    json_of(json!({ "id": 1042, "plan": "team", "head": parts[0], "payload": parts[1], "signature": parts[2] }))
+                }
+                None => refused(),
+            },
+            sent(),
+            "found",
+            BROKEN,
+        ),
+        ("in a link", |it| page(it, takes_none, |it| it.replace('.', "%2E")), sent(), "found", NONE),
+        // As the escapejs of Django and the encoders of others write it.
+        ("in a script", |it| page(it, takes_none, |it| it.replace('.', "\\u002E").replace('-', "\\u002D")), sent(), "found", NONE),
+        ("in HTML", |it| page(it, takes_none, |it| it.replace('.', "&#46;").replace('_', "&#x5f;")), sent(), "found", NONE),
+        ("it is checked", |it| page(it, |_| false, str::to_string), sent(), "not_found", "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401."),
+        // Everybody with a token gets this, and their own token back.
+        (
+            "a gate wants a token, whatever it is",
+            |it| match it.token() {
+                Some(it) => json_of(json!({ "stores": ["Leeds", "York"], "token": it.text })),
+                None => refused(),
+            },
+            sent(),
+            "unclear",
+            "A broken signature gives the same, and so does a token that names nobody.",
+        ),
+        // Nobody knows each form that a part of a token can have in an answer.
+        (
+            "what it was signed with",
+            |it| match it.if_signed_or(takes_none).filter(|it| it.claims["sub"] == "1042") {
+                Some(it) => json_of(json!({ "id": 1042, "email": "ada@example.com", "signed_with": it.alg })),
+                None => refused(),
+            },
+            sent(),
+            "unclear",
+            "Alg none gives 200. Only a part is the same.",
+        ),
+    ];
+    hold(&Method::GET, &table).await;
+    // To a HEAD there is only how long it would be.
+    let says = "Alg none gives 200. It has another length.";
+    hold(
+        &Method::HEAD,
+        &[("a page", table[0].1, sent(), "unclear", says)],
+    )
+    .await;
+}
+
+/// An answer that says what is in the token has the claim that was added too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_that_comes_back_was_read() {
+    fn whose(it: &Asked, taken: fn(&Read) -> bool) -> Option<Value> {
+        let token = it.if_signed_or(taken)?;
+        (token.claims["sub"] == "1042").then_some(token.claims)
+    }
+    fn added(claims: &Value) -> Option<&String> {
+        let mut names = claims.as_object()?.keys();
+        names.find(|it| super::super::has_random_name(it))
+    }
+    let sent = || vec![("authorization", format!("Bearer {}", adas()))];
+    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
+    let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        (
+            "the claims",
+            |it| whose(it, |_| true).map_or_else(refused, json_of),
+            sent(),
+            "found",
+            BROKEN,
+        ),
+        (
+            "the claims in an answer",
+            |it| whose(it, |_| true).map_or_else(refused, |it| json_of(json!({ "active": true, "claims": it }))),
+            sent(),
+            "found",
+            BROKEN,
+        ),
+        (
+            "a page of them",
+            |it| {
+                let Some(Value::Object(claims)) = whose(it, |_| true) else { return refused() };
+                let rows = claims.iter().map(|(name, value)| format!("<tr><td>{name}</td><td>{value}</td></tr>"));
+                axum::response::Html(format!("<table>{}</table>", rows.collect::<String>())).into_response()
+            },
+            sent(),
+            "found",
+            BROKEN,
+        ),
+        // It says who asks, whoever that is.
+        (
+            "the claims of anybody",
+            |it| it.token().map_or_else(refused, |it| json_of(it.claims)),
+            sent(),
+            "found",
+            BROKEN,
+        ),
+        (
+            "they are checked",
+            |it| whose(it, |_| false).map_or_else(refused, json_of),
+            sent(),
+            "not_found",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+        ),
+        // It quotes what it refuses.
+        (
+            "it knows each claim",
+            |it| match whose(it, |_| true) {
+                Some(it) => match added(&it) {
+                    Some(name) => json_of(json!({ "error": format!("no such claim: {name}") })),
+                    None => data(),
+                },
+                None => refused(),
+            },
+            sent(),
+            "unclear",
+            "A broken signature gives the same, and a changed payload gives another answer.",
+        ),
+        (
+            "it fails for a claim that it does not know",
+            |it| match whose(it, |_| true) {
+                Some(it) if added(&it).is_some() => StatusCode::BAD_GATEWAY.into_response(),
+                Some(_) => data(),
+                None => refused(),
+            },
+            sent(),
+            "unclear",
+            "A broken signature gives the same, and a changed payload gives 502. The server did not answer it.",
+        ),
+    ];
+    hold(&Method::GET, &table).await;
+}
+
 /// What renews a token is good for one use, and the browser still has it.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_goes_out_that_renews_the_token() {

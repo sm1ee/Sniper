@@ -22,7 +22,7 @@ use base64::{
     Engine as _,
 };
 use chrono::Utc;
-use regex::Regex;
+use regex::{Captures, Regex};
 use rsa::pkcs8::EncodePublicKey;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -47,7 +47,7 @@ use crate::{
         hidden,
     },
     at_once::AtOnceRequest,
-    model::{EditableRequest, HeaderRecord, TransactionRecord, TOKEN_NOTE},
+    model::{BodyEncoding, EditableRequest, HeaderRecord, TransactionRecord, TOKEN_NOTE},
     recheck::{FindingCheck, Shows},
     response_changes::text,
     scanner::{origin_is_same_site, percent_decode, ScannerFinding, Severity},
@@ -660,6 +660,44 @@ async fn given(own: &[Row; 2], other: &Row, nobody: Option<&Row>) -> Given {
     }
 }
 
+/// The answer with the person's own token where it has the one that was `sent`, or
+/// a part of that: a page can give back what it was asked with, and escaped.
+fn with_own(row: &Row, sent: &str, token: &Token) -> Row {
+    // A shorter part is found in other words.
+    const SHORTEST: usize = 16;
+    let as_written = |text: &str| {
+        let sign = |it: char| match it {
+            '.' | '-' | '_' => {
+                let (hex, number) = (format!("{:02x}", it as u32), it as u32);
+                format!(r"(?:\\?[{it}]|(?i:%{hex}|\\u00{hex}|\\x{hex}|&#x0*{hex};)|&#0*{number};)")
+            }
+            it => it.to_string(),
+        };
+        text.chars().map(sign).collect::<String>()
+    };
+    let parts = sent.split('.').enumerate();
+    let parts = parts.map(|(index, part)| (part, token.part(index)));
+    let parts = parts.filter(|(part, _)| part.len() >= SHORTEST);
+    // The own one comes first: one without its signature is the start of it.
+    let whole = [(&*token.text, &*token.text), (sent, &*token.text)];
+    let all: Vec<_> = whole.into_iter().chain(parts).collect();
+    let shapes = all.iter().map(|it| format!("({})", as_written(it.0)));
+    let shape = Regex::new(&shapes.collect::<Vec<_>>().join("|"));
+    let (Ok(shape), Some(body)) = (shape, text(row.response.as_ref())) else {
+        return Arc::clone(row);
+    };
+    let body = shape.replace_all(&body, |found: &Captures| {
+        let which = (0..all.len()).find(|it| found.get(it + 1).is_some());
+        all[which.expect("one of them was found")].1
+    });
+    let mut own = (**row).clone();
+    if let Some(response) = &mut own.response {
+        response.body_preview = body.into_owned();
+        response.body_encoding = BodyEncoding::Utf8;
+    }
+    Arc::new(own)
+}
+
 fn unclear(says: String, row: &Row) -> Said {
     Said::new(Came::Unclear, says).by(row)
 }
@@ -773,12 +811,31 @@ impl Run {
         it: &SignsIn,
         way: &Way,
     ) -> Result<(Row, Given), Ended> {
-        let sent = with_token(&asked.request, &it.token, &way.forge(&it.token));
-        let own = &asked.own;
+        let (forged, own) = (way.forge(&it.token), &asked.own);
+        let sent = with_token(&asked.request, &it.token, &forged);
         let row = self.send(sent).await?;
+        let rows = [Arc::clone(&own[0]), Arc::clone(&own[1]), Arc::clone(&row)];
+        let (token, sent) = (it.token.clone(), forged.clone());
+        let rows = tokio::task::spawn_blocking(move || {
+            let sent = [&token.text, &token.text, &sent];
+            let [first, again, row] = [0, 1, 2].map(|at| with_own(&rows[at], sent[at], &token));
+            ([first, again], row)
+        });
+        let (own, with_own) = rows.await.map_err(|error| error.to_string())?;
         // One that names nobody has to get another answer, whatever that has.
         let nobody = (*way != Way::Nobodys).then_some(&it.nobody.0);
-        let given = given(own, &row, nobody).await;
+        let given = given(&own, &with_own, nobody).await;
+        // An answer that says what is in the token shows that the claim was read.
+        let forged = Token::read(&forged).filter(|_| *way == Way::Changed);
+        let shows_the_claim = forged.is_some_and(|forged| {
+            let body = text(row.response.as_ref()).unwrap_or_default();
+            let mut names = forged.claims.keys();
+            names.any(|name| !it.token.claims.contains_key(name) && body.contains(&**name))
+        });
+        let given = match given {
+            Given::Unclear(_) if shows_the_claim && row.status == own[0].status => Given::Same,
+            given => given,
+        };
         Ok((row, given))
     }
 
