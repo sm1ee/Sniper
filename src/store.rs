@@ -4108,22 +4108,27 @@ impl TransactionStore {
             .collect()
     }
 
-    /// The rows of the last `back` before this one that `may_be` takes, newest first.
-    /// It sees them without the bodies that are on disk. Blocks.
+    /// The rows of the last `back` before this one that `may_be` takes, newest first,
+    /// without the bodies that are on disk: `whole` reads those. Blocks.
     pub(crate) fn earlier(
         &self,
         record: &TransactionRecord,
         back: usize,
         limit: usize,
         may_be: impl Fn(&TransactionRecord) -> bool,
-    ) -> Vec<TransactionRecord> {
+    ) -> Vec<Arc<TransactionRecord>> {
         let inner = self.inner.blocking_read();
         let before = inner.index_of(&record.id).unwrap_or(0);
         (inner.entries.iter().take(before).rev().take(back))
             .filter(|earlier| may_be(earlier))
             .take(limit)
-            .map(|earlier| self.rehydrate(earlier, &inner))
+            .cloned()
             .collect()
+    }
+
+    /// A row of `earlier` with its bodies. Blocks.
+    pub(crate) fn whole(&self, record: &TransactionRecord) -> Arc<TransactionRecord> {
+        Arc::new(self.rehydrate(record, &self.inner.blocking_read()))
     }
 
     pub async fn count_held(&self, ids: &[Uuid]) -> usize {

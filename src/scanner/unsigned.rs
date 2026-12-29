@@ -89,24 +89,39 @@ pub(super) fn finding(
     let is_again = |it: &TransactionRecord| {
         (&it.path, &it.method, &it.host, &it.scheme)
             == (&record.path, &record.method, &record.host, &record.scheme)
+            && it.request.body_size == record.request.body_size
             && is_small(it)
     };
-    let mut rows = store.earlier(record, MOST_BACK, MOST_READ, is_again);
-    rows.retain(|it| it.request.body_preview == record.request.body_preview);
-    let own = answer(record);
-    let is_same = |it: &TransactionRecord| own.1.is_some() && answer(it) == own;
     let at_place = |it: &TransactionRecord| {
         let mut all = signs_in(it).into_iter();
         all.find(|(at, _)| *at == place).map(|(_, value)| value)
     };
-    // Whoever sends none gets it too.
-    if rows.iter().any(|it| is_same(it) && at_place(it).is_none()) {
-        return None;
-    }
     let is_signed = |it: &TransactionRecord| {
         let token = at_place(it).and_then(|value| token_in(&value));
         token.is_some_and(|it| !is_unsigned(&it))
     };
+    let mut rows = store.earlier(record, MOST_BACK, MOST_READ, is_again);
+    // An app can sign none of its tokens: no body is read for each of its rows then.
+    if !rows.iter().any(|it| is_signed(it)) {
+        return None;
+    }
+    let size = |it: &TransactionRecord| {
+        let response = it.original_response.as_ref().or(it.response.as_ref());
+        response.map(|it| it.decoded_body_size.unwrap_or(it.body_size))
+    };
+    let can_be_same = |it: &TransactionRecord| size(it) == size(record);
+    for it in &mut rows {
+        if record.request.body_size > 0 || can_be_same(it) {
+            *it = store.whole(it);
+        }
+    }
+    rows.retain(|it| it.request.body_preview == record.request.body_preview);
+    let own = answer(record);
+    let is_same = |it: &TransactionRecord| can_be_same(it) && own.1.is_some() && answer(it) == own;
+    // Whoever sends none gets it too.
+    if rows.iter().any(|it| is_same(it) && at_place(it).is_none()) {
+        return None;
+    }
     // Newest first, so what comes in front of it was sent behind it.
     let signed_at = rows.iter().position(|it| is_same(it) && is_signed(it))?;
     let signed = rows[signed_at].sequence;
@@ -230,7 +245,10 @@ mod tests {
             path.into(),
             Some(*status),
             1,
-            serde_json::from_value(json!({ "headers": headers, "body_preview": sent })).unwrap(),
+            serde_json::from_value(json!({
+                "headers": headers, "body_preview": sent, "body_size": sent.len(),
+            }))
+            .unwrap(),
             Some(
                 serde_json::from_value(json!({
                     "headers": given, "body_preview": body, "body_size": body.len(),
@@ -282,6 +300,14 @@ mod tests {
         let same = Some(format!("Medium {SAME}"));
         let told = Some("Low JWT with alg:none".to_string());
         let [accepted, same, told] = [&accepted, &same, &told].map(Option::as_deref);
+        let search = |long: usize| format!("POST /graphql {{\"q\":\"{}\"}}", "a".repeat(long));
+        let searches: Vec<_> = (1..27).map(search).collect();
+        let mut others = vec![
+            (&*searches[0], nobody(), 401, "{}"),
+            (&*searches[0], bearer(&signed), 200, ORDERS),
+        ];
+        others.extend((searches[1..].iter()).map(|it| (&**it, bearer(&signed), 200, ORDERS)));
+        others.push((&*searches[0], bearer(&none), 200, ORDERS));
         for (why, rows, expected) in [
             // The server took it: the same request is refused without a token.
             (
@@ -539,6 +565,7 @@ mod tests {
                 ],
                 None,
             ),
+            ("behind 25 others to its address", others, accepted),
         ] {
             assert_eq!(found(&rows), Vec::from_iter(expected), "{why}");
         }
