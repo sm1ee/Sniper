@@ -68,7 +68,7 @@ fn signs_in(got: &Value) -> Option<&'static str> {
 
 fn token(at: usize) -> String {
     format!(
-        "{}-{}",
+        "{}-{:016}",
         ["ab", "cd", "ef", "gh", "ij"][at % 5],
         at.wrapping_mul(7919)
     )

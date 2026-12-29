@@ -29,7 +29,7 @@ use super::{
     ended_early, is_conditional, named, number_of,
     params::without_sent,
     random_name, session_load_error,
-    verdict::{in_body, is_time_spent, SIGNED_OUT},
+    verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
     wait_for, with_why, Sender, STOPPED,
 };
 use crate::{
@@ -60,8 +60,8 @@ mod operators;
 mod reaches;
 
 pub(crate) use accounts::is_of_an_account;
-pub(super) use accounts::{controls, measure, secrets_in, wrong_ones, Secret};
-use accounts::{password_fields, refuses, say_the_same, Accounts};
+use accounts::{came_again, password_fields, refuses, Accounts};
+pub(super) use accounts::{can_lock, measure, secrets_in, warns, Secret};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
@@ -118,6 +118,9 @@ pub struct CheckInputs {
     /// change data.
     #[serde(default)]
     pub can_change: bool,
+    /// And that each has a password, a PIN or a code, by which an account can lock.
+    #[serde(default)]
+    pub can_lock: bool,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -315,7 +318,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
     let signs_in = (signs_in_on(path) || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
-    let secrets = accounts.secrets(request, &found, signs_in);
+    let secrets = accounts.secrets(&request.headers, &found, signs_in);
     let mut seen = HashSet::new();
     found.retain(|it| {
         // The text of an operation is no value of it.
@@ -748,10 +751,26 @@ impl Plan {
 
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
+        let changed = self.changed();
+        AS_IT_IS + IF_IT_MOVES + self.and_between(changed)
+    }
+
+    fn changed(&self) -> usize {
         let signs = MOST_FOR_A_VALUE * self.inputs.len();
         let signs = signs + MOST_FOR_AN_OPERATOR * self.operators();
-        let changed = signs + self.reach_sends() + self.address_sends();
-        AS_IT_IS + IF_IT_MOVES + controls(&self.secrets).count() + self.and_between(changed)
+        signs + self.reach_sends() + self.address_sends()
+    }
+
+    /// What the person has to know of the password in it: at the end the request as it is
+    /// goes out so often, and once more for a value that is refused in another way.
+    pub(crate) fn warns(&self) -> Option<String> {
+        let between = self.and_between(self.changed()) - self.changed();
+        let as_it_is = AS_IT_IS + IF_IT_MOVES + between + TURNS - 1 + self.inputs.len();
+        warns(
+            &self.secrets,
+            self.sends(),
+            Some(as_it_is.min(self.sends())),
+        )
     }
 
     /// So many changed requests, with those as it is between them.
@@ -773,24 +792,42 @@ impl Plan {
         // An operator has a wrong value beside it.
         let signs = self.inputs.iter().map(Input::usual).sum::<usize>() + 2 * self.operators();
         let changed = signs + self.usual_reach_sends() + self.address_sends();
-        AS_IT_IS + controls(&self.secrets).count() + self.and_between(changed)
+        AS_IT_IS + self.and_between(changed)
     }
 
     /// Why it does not go out: the agent sends nothing that can change data, and
-    /// the person when they have said so.
-    pub(crate) fn refuses(&self, by_agent: bool, said_so: bool) -> Option<String> {
+    /// the person when they have said so. That is a yes to the password in it too, for
+    /// which the agent asks by its card.
+    pub(crate) fn refuses(&self, by_agent: bool, asked: &CheckInputs) -> Option<String> {
         let method = &self.request.request.method;
-        let rest = match by_agent {
-            true => ", so only the person checks its values.",
-            false if said_so => return None,
-            false => ". Confirm that it goes out again and again.",
+        let why = match (self.can_change(), by_agent) {
+            (true, true) => {
+                let why = "can change data each time it is sent, so only the person checks its";
+                return Some(format!("{method} {why} values."));
+            }
+            _ if asked.can_change => return None,
+            (true, false) => format!("{method} can change data each time it is sent."),
+            (false, false) if !asked.can_lock => self.warns()?,
+            _ => return None,
         };
-        let can_change = self.can_change();
-        can_change.then(|| format!("{method} can change data each time it is sent{rest}"))
+        Some(format!("{why} Confirm that it goes out again and again."))
     }
 }
 
 // ── Two answers ──
+
+/// What of an answer says nothing after an hour: a page counts what is in stock. A number
+/// alone, and one in JSON, can be all that it says.
+fn counted(captured: &TransactionRecord) -> &'static Regex {
+    static NUMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new("[0-9]+").expect("valid"));
+    let body = text(captured.response.as_ref()).unwrap_or_default();
+    let seen = visible(&body);
+    let has_words = seen.trim().contains(' ') && seen.contains(char::is_alphabetic);
+    match has_words && from_str::<Value>(&body).is_err() {
+        true => &NUMBERS,
+        false => &NOTHING,
+    }
+}
 
 /// What was sent, in each form that a page can write it in. It stands in the
 /// answer to it alone, and says nothing.
@@ -994,9 +1031,9 @@ pub(super) struct Asker {
     /// signed out.
     pub(super) request: AtOnceRequest,
     is_signed_out: bool,
-    /// What it has that a server counts the wrong ones of, and the captured answer to it.
-    pub(super) secrets: Vec<Secret>,
+    /// The captured answer, and whether an account can lock by what it has.
     pub(super) captured: Option<Answer>,
+    pub(super) can_lock: bool,
     /// How many changed ones went out in a row, where `WRONG_IN_A_ROW` is the most.
     in_a_row: Option<usize>,
     /// Whether it signs in, and with which status a value of it was refused last.
@@ -1060,8 +1097,8 @@ impl Asker {
             place: place.to_string(),
             request: request.clone(),
             is_signed_out,
-            secrets: Vec::new(),
             captured: None,
+            can_lock: false,
             in_a_row: None,
             signs_in: false,
             refused: None,
@@ -1341,7 +1378,6 @@ impl Asker {
     /// The request as it is, twice: what differs between the two changes by
     /// itself.
     pub(super) async fn first(&mut self) -> Result<[Answer; 2], Ended> {
-        let wrong = self.wrong_ones().await?;
         let asks = self.request.clone();
         let base = self.send(&asks).await?;
         let base = base.ok_or_else(|| self.unclear())?;
@@ -1356,18 +1392,10 @@ impl Asker {
             if captured.status != base.status {
                 return Err(format!("the request as it is answers {status} now"));
             }
-            // What differs between these two can change by itself. Where a wrong one has no
-            // more than that, the next request can be the last that an account takes.
-            if !wrong.is_empty() && self.says(&captured, &base, &NOTHING).await != Some(true) {
-                let answers = [Arc::clone(&captured), Arc::clone(&base)];
-                let is_another = move |moves: Moves| {
-                    let like = |it| moves.are_alike(&captured, it, &NOTHING, &Default::default());
-                    wrong.iter().all(|it| like(it) == Some(false))
-                };
-                let look = move || Moves::learn(&answers).is_some_and(is_another);
-                if !tokio::task::spawn_blocking(look).await.unwrap_or(false) {
-                    return Err(ANOTHER.to_string());
-                }
+            let answer = Arc::clone(&base);
+            let look = move || came_again(&captured, &answer);
+            if self.can_lock && !tokio::task::spawn_blocking(look).await.unwrap_or(false) {
+                return Err(ANOTHER.to_string());
             }
         }
         a_second().await;
@@ -1382,53 +1410,6 @@ impl Asker {
             None => Some("the page is too long to compare"),
         };
         Ok([base, again])
-    }
-
-    /// The request with a wrong password or code. Where it has the captured answer, that
-    /// was no sign that the right one is taken.
-    async fn wrong_ones(&mut self) -> Result<Vec<Answer>, Ended> {
-        let mut answers = Vec::new();
-        let Some(captured) = self.captured.clone() else {
-            return Ok(answers);
-        };
-        let wrong: Vec<_> = controls(&self.secrets).cloned().collect();
-        for Secret { name, wrong } in wrong {
-            let Some((request, texts)) = wrong else {
-                continue;
-            };
-            let asks = AtOnceRequest {
-                request,
-                ..self.request.clone()
-            };
-            let answer = self.send(&asks).await?;
-            let answer = answer.ok_or_else(|| self.unclear())?;
-            let echo = echo(&texts.each_ref().map(|it| &**it));
-            match self.says(&captured, &answer, &echo).await {
-                Some(true) => {}
-                Some(false) => {
-                    answers.push(answer);
-                    continue;
-                }
-                None => return Err(format!("nobody can tell whether its {name} is right")),
-            }
-            // It can have set the wrong one, as the settings of an account do.
-            let is_a_write = !matches!(&*self.request.request.method, "GET" | "HEAD");
-            if is_a_write && is_a_password(&name) && !self.signs_in {
-                self.send(&self.request.clone()).await?;
-            }
-            return Err(format!(
-                "a wrong {name} gets the same answer, so nothing else goes out: each request can \
-                 count as a wrong one"
-            ));
-        }
-        Ok(answers)
-    }
-
-    /// Whether an answer says what the captured one does.
-    async fn says(&self, captured: &Answer, answer: &Answer, echo: &Regex) -> Option<bool> {
-        let (one, other, echo) = (Arc::clone(captured), Arc::clone(answer), echo.clone());
-        let look = move || say_the_same(&one, &other, &echo);
-        tokio::task::spawn_blocking(look).await.ok().flatten()
     }
 
     /// The same for Check inputs. More answers show what of a page that changes by
@@ -1452,9 +1433,8 @@ impl Asker {
         }
         // It is the measure of what is accepted.
         if let (Some(captured), None) = (self.captured.clone(), self.by_status) {
-            if self.says(&captured, &base, &NOTHING).await == Some(false)
-                && self.alike(&captured, &base, &NOTHING).await == Some(false)
-            {
+            let since = counted(&captured);
+            if !self.can_lock && self.alike(&captured, &base, since).await == Some(false) {
                 return Err(ANOTHER.to_string());
             }
         }
@@ -2146,11 +2126,12 @@ async fn checked(
         answer["values"] = plan.names().into();
         answer["left_out"] = plan.left_out.into();
         answer["can_change"] = plan.can_change().into();
+        answer["can_lock"] = can_lock(&plan.secrets).into();
         answer["usual"] = plan.usual().into();
         answer["planned"] = plan.sends().into();
         return Ok(answer);
     }
-    if let Some(why) = plan.refuses(agent_token(headers).is_some(), asked.can_change) {
+    if let Some(why) = plan.refuses(agent_token(headers).is_some(), &asked) {
         return Err(refused(why));
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
@@ -2159,7 +2140,7 @@ async fn checked(
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
         let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
-        (asker.secrets, asker.captured) = (plan.secrets.clone(), plan.captured.clone());
+        (asker.captured, asker.can_lock) = (plan.captured.clone(), can_lock(&plan.secrets));
         (asker.signs_in, asker.in_a_row) = (plan.signs_in, plan.is_guarded.then_some(0));
         let run = Run { asker, plan };
         let outcome = serde_json::json!(run.go().await?);

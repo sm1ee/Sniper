@@ -149,6 +149,19 @@ test("a request that can change data says so, and no key sends it at once", asyn
   assert.deepEqual(it.buttons(), ["Check again", "Close"]);
 });
 
+test("a request with a password says how often it goes out, and no key sends it at once", async () => {
+  const says = "This request has a password (pin).", tries = [says, "Not tried: pin."];
+  for (const show of [open, guess]) {
+    Node.focused = null;
+    const it = await dialog(() => ({ ...plan, says: "Nothing reacted.", values: [] }), (asked) => ({ ...plan, in: asked.in, names: 9, tries, can_lock: true }), show);
+    const warnings = it.page.all("p").filter((line) => line.className === "recon-warning");
+    assert.deepEqual([it.lines()[1], ...warnings.map((line) => line.textContent)], [says, says]);
+    assert.equal(Node.focused, it.button("Cancel"));
+    await it.submit();
+    assert.equal(it.asked[1][1].can_lock, true);
+  }
+});
+
 test("closing the window ends it, and an error is said", async () => {
   const refused = await dialog(() => result, () => ({ ok: false, text: async () => "shop.example.com is outside Scope." }));
   assert.deepEqual(refused.lines(), ["shop.example.com is outside Scope."]);

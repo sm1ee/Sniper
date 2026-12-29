@@ -179,7 +179,7 @@ fn is_json(answer: &Answer) -> bool {
 }
 
 /// The address that an answer leads to, and behind it what is in its query.
-fn leads_to(record: &TransactionRecord, echo: &Regex) -> Vec<(String, String)> {
+pub(super) fn leads_to(record: &TransactionRecord, echo: &Regex) -> Vec<(String, String)> {
     let response = record.response.as_ref();
     let Some(location) = response.and_then(|it| it.header_value("location")) else {
         return Vec::new();

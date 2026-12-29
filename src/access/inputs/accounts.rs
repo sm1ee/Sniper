@@ -1,23 +1,19 @@
 //! What a server counts the wrong ones of: a password, a PIN, a code for one time or a
 //! key. A few of them lock an account or use the code up. So none is tried, wherever it
-//! stands. Whether the captured one was right is for the server to say: it gets a wrong
-//! one first, and where that has the captured answer, nothing else goes out.
+//! stands, and nothing goes out with another one than the captured one. Whether that is
+//! still right the person says, by a yes of its own, and then the server.
 
 use url::Url;
 
-use super::{operators::chooses, reaches::address, *};
-use crate::access::verdict::visible;
+use super::{moves::leads_to, operators::chooses, reaches::address, *};
+use crate::model::HeaderRecord;
 
 /// How many earlier pages at an address are read for their fields.
 const PAGES: usize = 3;
 /// How deep a text of JSON is read that stands in another text.
 pub(super) const DEEP: usize = 3;
-/// Of so many a wrong one goes out: an account locks at three.
-// shortcut: a third password or code of a request is taken for right. Ask for the
-// request as it is in between when somebody meets one.
-const CONTROLS: usize = 2;
-/// Beside a password that somebody sets.
-const NEW: &str = "again confirm confirmation new re repeat retype";
+/// How long a value is at least that an answer has of its own in the address it leads to.
+const A_TOKEN: usize = 16;
 /// What a number of four to eight digits can be, beside a code.
 const NUMBERS: &str = "age amount area article balance birth birthday budget count customer \
     date day end fax floor from height id invoice item length level limit max member min month \
@@ -28,9 +24,20 @@ const NUMBERS: &str = "age amount area article balance birth birthday budget cou
 #[derive(Clone, Debug)]
 pub(crate) struct Secret {
     pub name: String,
-    /// The request with a wrong one in its place, and what stands there in the two. None
-    /// where a server says by the status that it does not take one, or takes any.
-    pub wrong: Option<(EditableRequest, [String; 2])>,
+    /// What a finding hides of it.
+    pub value: String,
+    /// Whether an account can lock by it. A key and a number that can be anything do not
+    /// say so.
+    locks: bool,
+}
+
+fn that_lock(secrets: &[Secret]) -> impl Iterator<Item = &Secret> {
+    secrets.iter().filter(|it| it.locks)
+}
+
+/// Whether the person has to say yes to them.
+pub(crate) fn can_lock(secrets: &[Secret]) -> bool {
+    that_lock(secrets).next().is_some()
 }
 
 /// Why nothing goes out, where the captured one was refused by its status, or where
@@ -45,7 +52,7 @@ pub(super) fn refuses(secrets: &[Secret], captured: &TransactionRecord) -> Resul
              send its {name} again, and a wrong one can lock an account."
         ));
     }
-    match controls(secrets).next() {
+    match that_lock(secrets).next() {
         Some(it) if measure(captured).is_none() => Err(format!(
             "This request has no captured answer, so nobody can tell whether its {} is right.",
             it.name
@@ -54,17 +61,25 @@ pub(super) fn refuses(secrets: &[Secret], captured: &TransactionRecord) -> Resul
     }
 }
 
-/// Those of which a wrong one goes out on purpose.
-pub(crate) fn controls(secrets: &[Secret]) -> impl Iterator<Item = &Secret> {
-    secrets
-        .iter()
-        .filter(|it| it.wrong.is_some())
-        .take(CONTROLS)
-}
-
-/// What the dry run says of them.
-pub(crate) fn wrong_ones(secrets: &[Secret]) -> impl Iterator<Item = String> + '_ {
-    controls(secrets).map(|it| format!("{}: one request with a wrong one", it.name))
+/// What the person says yes to: a request goes out up to `sends` times, and `as_it_is` of
+/// them at most have nothing else in it.
+pub(crate) fn warns(secrets: &[Secret], sends: usize, as_it_is: Option<usize>) -> Option<String> {
+    let mut names: Vec<String> = Vec::new();
+    for Secret { name, .. } in that_lock(secrets) {
+        let name = name.chars().take(LONGEST_NAME).collect();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let own = as_it_is.map(|it| format!(", up to {it} of them with the captured values"));
+    let own = own.unwrap_or_default();
+    (!names.is_empty()).then(|| {
+        format!(
+            "This request has a password ({}). It goes out up to {sends} times{own}: if the \
+             password is wrong by now, the account can lock.",
+            listed(&names)
+        )
+    })
 }
 
 /// The captured answer, by which the ones of now are measured. A file that was brought in
@@ -126,34 +141,28 @@ impl Accounts<'_> {
         is_one && it.part != Part::Path && !has_a_word(&it.name, NUMBERS)
     }
 
-    /// Those that a value is or has in it, each with the value where that one is wrong.
-    pub(super) fn held(&self, it: &Input, deep: usize) -> Vec<Held> {
+    /// Those that a value is or has in it.
+    pub(super) fn held(&self, it: &Input, deep: usize) -> Vec<Input> {
         if self.counts(it) {
-            return vec![itself(it)];
+            return vec![it.clone()];
         }
         if deep == 0 {
             return Vec::new();
         }
-        let all = read(&it.value, self.is_graphql).into_iter();
-        let all = all.flat_map(|inner| {
-            let its = self.held(&inner, deep - 1).into_iter();
-            its.map(move |held| Held {
-                value: inner.within(&it.value, &held.value),
-                ..held
-            })
-        });
+        let all = read(&it.value, self.is_graphql);
+        let all = all.iter().flat_map(|inner| self.held(inner, deep - 1));
         // Each has the whole text once more.
         all.take(MOST_VALUES).collect()
     }
 
     pub(super) fn secrets(
         &self,
-        request: &EditableRequest,
+        headers: &[HeaderRecord],
         found: &[Input],
         signs_in: bool,
     ) -> Vec<Secret> {
-        let of = |it| self.held(it, DEEP).into_iter().map(move |held| (it, held));
-        let mut all: Vec<_> = found.iter().flat_map(of).take(MOST_VALUES).collect();
+        let all = found.iter().flat_map(|it| self.held(it, DEEP));
+        let mut all: Vec<_> = all.take(MOST_VALUES).collect();
         // In a sign-in the one value that is not the user is one under whatever name.
         if signs_in && all.is_empty() {
             let is_one = |it: &&Input| {
@@ -165,75 +174,26 @@ impl Accounts<'_> {
             };
             let mut ones = found.iter().filter(is_one);
             if let (Some(it), None) = (ones.next(), ones.next()) {
-                all.push((it, itself(it)));
+                all.push(it.clone());
             }
         }
-        // What somebody sets is right whatever it is.
-        let is_old = |it: &Held| has_a_word(&it.name, "current old");
-        let has_old = all.iter().any(|(_, it)| is_old(it));
-        let is_new = |it: &Held| {
-            let same = all.iter().filter(|(_, its)| its.texts[0] == it.texts[0]);
-            is_a_password(&it.name)
-                && (has_old && !is_old(it) || has_a_word(&it.name, NEW) || same.count() > 1)
+        let secret = |(name, value): (String, String)| Secret {
+            locks: !is_a_key(&name),
+            name,
+            value,
         };
-        let secret = |(it, held): &(&Input, Held)| Secret {
-            name: held.name.clone(),
-            wrong: (!is_a_key(&held.name) && !is_new(held))
-                .then(|| (it.instead(request, &held.value), held.texts.clone())),
-        };
-        let mut secrets: Vec<_> = all.iter().map(secret).collect();
-        for (of, header) in request.headers.iter().enumerate() {
-            let Some((name, at)) = in_a_header(&header.name, &header.value) else {
-                continue;
-            };
-            let wrong = at.map(|at| {
-                let (mut request, was) = (request.clone(), header.value[at.clone()].to_string());
-                let wrong = wrong_one(&was);
-                request.headers[of].value.replace_range(at, &wrong);
-                (request, [was, wrong])
-            });
-            secrets.push(Secret { name, wrong });
-        }
+        let in_headers = headers.iter().filter_map(in_a_header);
+        let all = all.into_iter().map(|it| (it.name, it.value));
+        let mut secrets: Vec<_> = all.chain(in_headers).map(secret).collect();
         let is_one = |it: &&Input| it.part != Part::Raw && self.has_digits(it);
+        // It can be the number of an order, so no finding hides it.
         secrets.extend(found.iter().find(is_one).map(|it| Secret {
             name: it.name.clone(),
-            wrong: None,
+            value: String::new(),
+            locks: false,
         }));
         secrets
     }
-}
-
-/// One in a value.
-pub(super) struct Held {
-    name: String,
-    /// The value where it is wrong.
-    value: String,
-    /// What stands in its place, and the wrong one.
-    texts: [String; 2],
-}
-
-fn itself(it: &Input) -> Held {
-    let wrong = wrong_one(&it.value);
-    Held {
-        name: it.name.clone(),
-        value: wrong.clone(),
-        texts: [it.value.clone(), wrong],
-    }
-}
-
-/// Another text of the same length and of the same kind: a server that wants six digits
-/// has other words for five or seven of them.
-fn wrong_one(value: &str) -> String {
-    let Some(at) = value.rfind(|it: char| it.is_ascii_alphanumeric()) else {
-        return format!("{value}1");
-    };
-    let other = match value.as_bytes()[at] {
-        b'9' => '0',
-        // It can be a digit of a hash.
-        b'f' | b'F' | b'z' | b'Z' => char::from(value.as_bytes()[at] - 1),
-        it => char::from(it + 1),
-    };
-    format!("{}{other}{}", &value[..at], &value[at + 1..])
 }
 
 /// Whether it is a password, a code or a key by its name. A token of a session or against
@@ -260,64 +220,49 @@ fn has_a_word(name: &str, of: &str) -> bool {
     of.split(' ').any(|it| words.iter().any(|its| its == it))
 }
 
-/// The name of a password, a code or a key in a header or a cookie, and where it stands. A
-/// key locks nothing, and the refusal of the others is a 401.
-fn in_a_header(name: &str, value: &str) -> Option<(String, Option<Range<usize>>)> {
-    const BY_STATUS: [&str; 4] = ["basic", "digest", "negotiate", "ntlm"];
-    let name = name.trim();
-    let whole = || {
-        (
-            name.to_string(),
-            (!is_a_key(name)).then_some(0..value.len()),
-        )
-    };
-    match &*name.to_ascii_lowercase() {
+/// The name of a password, a code or a key in a header or a cookie, and its value.
+fn in_a_header(header: &HeaderRecord) -> Option<(String, String)> {
+    const SCHEMES: [&str; 4] = ["basic", "digest", "negotiate", "ntlm"];
+    let (name, value) = (header.name.trim(), header.value.trim());
+    let (name, value) = match &*name.to_ascii_lowercase() {
         "authorization" | "proxy-authorization" => {
-            let scheme = value.trim().split(' ').next()?.to_ascii_lowercase();
-            let is_one = BY_STATUS.contains(&&*scheme);
-            is_one.then(|| (name.to_string(), None))
+            let (scheme, value) = value.split_once(' ')?;
+            let is_one = SCHEMES.contains(&&*scheme.to_ascii_lowercase());
+            is_one.then_some((name, value))?
         }
-        "cookie" => value.split(';').find_map(|pair| {
-            let (name, its) = pair.split_once('=')?;
-            let start = its.as_ptr() as usize - value.as_ptr() as usize;
-            let is_one = is_a_password(name) && !its.is_empty();
-            is_one.then(|| (name.trim().to_string(), Some(start..start + its.len())))
-        }),
-        _ => (is_of_an_account(name) && !value.trim().is_empty()).then(whole),
-    }
+        "cookie" => {
+            let mut pairs = value.split(';').filter_map(|it| it.split_once('='));
+            pairs.find(|(name, its)| is_a_password(name) && !its.is_empty())?
+        }
+        _ => (is_of_an_account(name) && !value.is_empty()).then_some((name, value))?,
+    };
+    Some((name.trim().to_string(), value.to_string()))
 }
 
-/// Whether two answers say the same: "4 attempts left" and "3 attempts left" do, and a
-/// `1` in the place of a `0` does not. None when nobody can tell.
-pub(super) fn say_the_same(
-    one: &TransactionRecord,
-    other: &TransactionRecord,
-    echo: &Regex,
-) -> Option<bool> {
-    static TEXTS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("valid"));
-    let plain = |text: &str, seen: &str| {
-        let is_a_word = |it: char| it == ' ' || it.is_alphabetic() && !it.is_ascii();
-        match seen.contains(char::is_alphabetic) && seen.contains(is_a_word) {
-            true => text.replace(|it: char| it.is_ascii_digit(), ""),
-            false => text.to_string(),
-        }
+/// Whether a server gave the captured answer again, but for what each has of its own.
+/// Behind a password the next request can be the last that an account takes, so in doubt
+/// it is another one.
+pub(super) fn came_again(captured: &TransactionRecord, answer: &TransactionRecord) -> bool {
+    let is_like = |(was, is): (&(String, String), &(String, String))| {
+        let is_long = |it: &str| it.len() >= A_TOKEN;
+        was.0 == is.0 && (was.1 == is.1 || is_long(&was.1) && is_long(&is.1) && !was.0.is_empty())
     };
-    let without = |record: &TransactionRecord| {
-        let mut record = record.clone();
-        let body = text(record.response.as_ref()).map(|it| without_sent(&it, echo));
-        if let (Some(response), Some(body)) = (&mut record.response, body) {
-            let in_a_text = |it: &regex::Captures| plain(&it[0], &it[0]);
-            response.body_encoding = BodyEncoding::Utf8;
-            response.body_preview = match from_str::<Value>(&body).is_ok() {
-                true => TEXTS.replace_all(&body, in_a_text).into_owned(),
-                false => plain(&body, visible(&body).trim()),
-            };
-        }
-        record
+    let (was, is) = (leads_to(captured, &NOTHING), leads_to(answer, &NOTHING));
+    // By its name, or by the form of a JWT.
+    let is_a_token = |at: &str, it: &Option<String>| {
+        let it = it.as_deref().unwrap_or_default().trim_matches('"');
+        !matches!(it, "" | "null" | "true" | "false") && is_secret(at, it)
     };
-    let (one, other) = (without(one), without(other));
-    is_like(&one, &other, echo, &Default::default(), false)
+    let is_its_own = |it: &Change| {
+        let both = is_a_token(&it.at, &it.old) && is_a_token(&it.at, &it.new);
+        it.noise || is_time_spent(&it.at) || both
+    };
+    let found = compare(captured.into(), answer.into());
+    captured.status == answer.status
+        && was.len() == is.len()
+        && was.iter().zip(&is).all(is_like)
+        && found.stopped.is_none()
+        && in_body(&found).all(is_its_own)
 }
 
 /// The names of the fields for a password in the page that a request came from, which its

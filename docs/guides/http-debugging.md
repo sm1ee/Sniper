@@ -1070,9 +1070,10 @@ out: a few wrong ones can lock an account. So is a field that a captured page ha
 under a name that does not say what it counts. Of a request that signs in, only the name
 of the user is tried. The dialog and the result name what is left out: `Not tried: pin`.
 
-A request with a password, a PIN or a code goes out with a wrong one first. Where that
-gets the captured answer too, nothing else goes out, since the captured one can have been
-refused. With a status of 401, 403, 423 or 429 in HTTP, it does not go out at all.
+A password, a PIN or a code in the request goes out as it was captured, never another
+one. If it is wrong by now, the account can lock, so the dialog names it and says how
+often it goes out. Where the first request gets another answer than the captured one, the
+check ends there. With a status of 401, 403, 423 or 429 in HTTP, nothing goes out.
 
 In a request that can change data, names a user, or has a password, a code or a key, the
 request as it is goes out behind each two others: many servers lock an account at three
@@ -1205,7 +1206,7 @@ for others. A 429 or 503 ends the run, and so do three requests in a row without
 answer, but for those that find how long an address the server takes. It also ends when
 the request as it is gets another page than before, such as that of a filter in front:
 the result says how many names were asked for by then. **Stop** ends it too. A request
-with a password, a PIN or a code goes out with a wrong one first, as in Check inputs.
+with a password, a PIN or a code is treated as in Check inputs.
 
 ```bash
 sniper-cli findings guess-parameters --request 12 --dry-run

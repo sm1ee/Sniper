@@ -124,7 +124,8 @@
       plan = answer;
       what.textContent = kind.line(plan);
       const lines = [...(plan.tries || []), plan.addresses].filter(Boolean);
-      more.replaceChildren(...lines.map((line) => element("p", "recon-help", line)));
+      // The first one says that a password in it goes out again and again.
+      more.replaceChildren(...lines.map((line, at) => element("p", plan.can_lock && !at ? "recon-warning" : "recon-help", line)));
       say(sendsLine(plan));
       if (plan.can_change) says.append(warning());
       send.disabled = false;
@@ -137,7 +138,7 @@
       start();
       cancel.textContent = "Stop";
       // Whoever presses it has read the warning.
-      const result = await ask({ can_change: plan.can_change });
+      const result = await ask({ can_change: plan.can_change, can_lock: plan.can_lock });
       run = null;
       if (going.signal.aborted) return;
       for (const input of [send, ...choices]) input.disabled = false;
@@ -150,8 +151,8 @@
     });
     cancel.focus();
     return count().then(() => {
-      // Enter must not send what can change data.
-      if (plan && !plan.can_change) send.focus();
+      // Enter must not send what can change data or lock an account.
+      if (plan && !plan.can_change && !plan.can_lock) send.focus();
     });
   }
 

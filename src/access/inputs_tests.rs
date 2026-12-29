@@ -158,7 +158,10 @@ pub(super) async fn serve(page: Page) -> App {
 }
 
 pub(super) async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
-    run_as(app, &HeaderMap::new(), request, more).await
+    let mut asked = json!({ "can_lock": true });
+    let fields = asked.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    run_as(app, &HeaderMap::new(), request, asked).await
 }
 
 pub(super) async fn run_as(
@@ -1363,7 +1366,7 @@ async fn a_sign_in_that_was_refused_is_not_sent_again() {
 // It was accepted once, and nothing that is said of it now is of its values.
 #[tokio::test]
 async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
-    let cases: [(&str, Page, &str, usize); 5] = [
+    let cases: [(&str, Page, &str, usize); 7] = [
         (
             "an invitation that was used",
             |_, at| match at {
@@ -1396,6 +1399,24 @@ async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
             |_, at| Json(json!({ "result": i32::from(at == CAPTURED) })).into_response(),
             "Stopped: the request as it is gets another answer now.",
             2,
+        ),
+        (
+            "the same without a word",
+            |_, at| status(200, &i32::from(at == CAPTURED).to_string()),
+            "Stopped: the request as it is gets another answer now.",
+            2,
+        ),
+        // What a page counts has changed since.
+        (
+            "a page with a count of the day",
+            |_, at| {
+                page(format!(
+                    "{} people look at this",
+                    if at == CAPTURED { 9 } else { 12 }
+                ))
+            },
+            "Nothing reacted.",
+            0,
         ),
         // It changes by itself, and all that holds still is as it was.
         (
@@ -1488,7 +1509,7 @@ async fn what_can_change_data_needs_a_yes() {
     };
     let plan = asked.plan(&app.session, &app.state).await.unwrap();
     let why = "POST can change data each time it is sent, so only the person checks its values.";
-    assert_eq!(plan.refuses(true, true).unwrap(), why);
+    assert_eq!(plan.refuses(true, &asked).unwrap(), why);
 }
 
 // It can be there, in another session: one was forgotten to be named.
@@ -1500,6 +1521,7 @@ async fn a_request_of_another_session_is_not_called_gone() {
         session_id,
         request: request.clone(),
         can_change: false,
+        can_lock: false,
         preview: false,
     };
     let around = crate::access::around::TryAround {

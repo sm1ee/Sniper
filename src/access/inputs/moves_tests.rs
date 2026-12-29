@@ -126,6 +126,7 @@ async fn ran(
         session_id: app.session.id(),
         request: id.to_string(),
         can_change: false,
+        can_lock: true,
         preview: false,
     };
     let plan = asked.plan(&app.session, &app.state).await.unwrap();

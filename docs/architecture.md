@@ -110,9 +110,9 @@ works.
   answer is not given without the token, and a broken one or none is refused.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
-  text answers the first in another way than the second. The captured answer is the
-  measure of what a server takes: a password or a code goes out wrong once, and where
-  that gets the same answer, nothing else does. Where a value is read as a
+  text answers the first in another way than the second. A password or a code in it goes
+  out as it was captured, after a yes, and the check ends where the request as it is gets
+  another answer than the captured one. Where a value is read as a
   path, `/etc/passwd` is asked for, and the file in the answer is the proof: in what
   can change data `/proc/version`, which nothing can change. In a
   sign-in, an operator such as `{"$eq":"bob"}` counts beside one that no database

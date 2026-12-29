@@ -26,13 +26,14 @@ use super::{
     cache::shows_a_cache,
     ended_early,
     inputs::{
-        controls, is_secret, measure, secrets_in, to_send_again, wrong_ones, Answer, Asker, Ended,
+        can_lock, is_secret, measure, secrets_in, to_send_again, warns, Answer, Asker, Ended,
         Secret, MOVES,
     },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
+    api::agent_token,
     at_once::AtOnceRequest,
     event_log::count_of,
     model::{HeaderRecord, TransactionRecord, PARAMS_NOTE},
@@ -253,6 +254,10 @@ pub struct GuessParameters {
     pub request: String,
     #[serde(default, rename = "in")]
     pub part: Part,
+    /// The person knows that each request has a password, a PIN or a code, by which an
+    /// account can lock.
+    #[serde(default)]
+    pub can_lock: bool,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -404,7 +409,7 @@ pub(crate) struct Plan {
     flags: Vec<&'static str>,
     /// How many of the names, from the first, the session has.
     of_the_session: usize,
-    /// What it has that a server counts the wrong ones of, and what it got with them.
+    /// What it has that a server counts the wrong ones of, and what it got with that.
     secrets: Vec<Secret>,
     captured: Option<Answer>,
     /// The captured answer was one to somebody signed out.
@@ -502,15 +507,14 @@ impl Plan {
         self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME
     }
 
-    /// What goes out beside the names.
-    pub(crate) fn tries(&self) -> Vec<String> {
-        wrong_ones(&self.secrets).collect()
+    /// What the person has to know of the password in it.
+    pub(crate) fn warns(&self) -> Option<String> {
+        warns(&self.secrets, self.sends(), None)
     }
 
     /// How many go out where no name does anything.
     fn usual(&self) -> usize {
-        let wrong = controls(&self.secrets).count();
-        3 + wrong + groups(&self.names, self.room()).len() + 2 * self.flags().count()
+        3 + groups(&self.names, self.room()).len() + 2 * self.flags().count()
     }
 
     /// The request with these names, and each with its value. Two that no app has
@@ -1536,16 +1540,24 @@ async fn guessed(
         "in": plan.part,
         "names": plan.names(),
     });
-    let tries = plan.tries();
-    if !tries.is_empty() {
-        answer["tries"] = tries.into();
+    let warns = plan.warns();
+    if let Some(says) = &warns {
+        answer["tries"] = vec![says.clone()].into();
     }
     if asked.preview {
         answer["preview"] = true.into();
         answer["of_the_session"] = plan.of_the_session.into();
         answer["usual"] = plan.usual().into();
         answer["planned"] = plan.sends().into();
+        answer["can_lock"] = warns.is_some().into();
         return Ok(answer);
+    }
+    // The agent asks by its card.
+    let said_so = asked.can_lock || agent_token(headers).is_some();
+    if let Some(why) = warns.filter(|_| !said_so) {
+        return Err(refused(format!(
+            "{why} Confirm that it goes out again and again."
+        )));
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
@@ -1553,7 +1565,7 @@ async fn guessed(
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
         let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
-        (asker.secrets, asker.captured) = (plan.secrets.clone(), plan.captured.clone());
+        (asker.captured, asker.can_lock) = (plan.captured.clone(), can_lock(&plan.secrets));
         let outcome = serde_json::json!(Run::go(asker, plan).await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {
             answer[name] = value.clone();

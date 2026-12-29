@@ -466,54 +466,18 @@ async fn all_of(
     assert!(told.is_empty(), "{}", told.join("\n"));
 }
 
-// The status says it, or that a wrong one gets the same answer.
+// What is captured can name a thing or set what it names: another number cancels
+// somebody else's order, and another PIN is the one of the door from then on.
 #[tokio::test]
-async fn a_captured_refusal_costs_one_wrong_one_at_most() {
-    all_of(
-        of_an_account(),
-        true,
-        false,
-        |answer, sent, _| match answer {
-            Err(why) => {
-                let is_told = ["a wrong one can lock an account.", "no value to check"];
-                sent == 0 && is_told.iter().any(|it| why.contains(it))
-            }
-            Ok(it) => {
-                let says = it["says"].as_str().unwrap();
-                // A password can have been set by it, so the right one comes behind.
-                let most = if says.contains("assword") { 2 } else { 1 };
-                says.contains(" gets the same answer, so nothing else goes out") && sent <= most
-            }
-        },
-    )
-    .await;
-}
-
-// A code is good for one time, and a password can be another one since.
-#[tokio::test]
-async fn one_that_is_used_up_goes_out_once() {
-    all_of(
-        of_an_account(),
-        false,
-        true,
-        |answer, sent, _| match answer {
-            Err(why) => sent == 0 && why.contains("no value to check"),
-            Ok(it) => sent <= 2 && it["says"].as_str().unwrap().starts_with("Stopped: "),
-        },
-    )
-    .await;
-}
-
-// And with the right one all is checked, for the price of one wrong one.
-#[tokio::test]
-async fn the_right_one_is_checked_to_the_end() {
+async fn nothing_goes_out_with_another_one_than_the_captured() {
     let mut all = of_an_account();
     let named = "motdepasse mot_de_passe passe clave claveAcceso parola kennwort sifre haslo \
                  heslo wachtwoord katasandi matkhau 패스워드 upw txtpw cardpw curpw pword psswd \
                  credential accessCode validationCode vcode checkCode unlockCode mpin tpin pinno \
                  cvcode loginKey securityAnswer privKey ssh_key recoveryPhrase seedPhrase \
                  mnemonic licenseKey tan mtan tancode yzm smsotp otpvalue userotp onayKodu \
-                 認証番号 验证码 card_cvn x_card_code csc last4 geheimwort";
+                 認証番号 验证码 card_cvn x_card_code csc last4 geheimwort authNo CardCode certNo \
+                 confirmationNumber";
     for name in named.split_whitespace() {
         // A word, so that its name alone tells.
         let body = format!(r#"{{"email":"bob@example.com","{name}":"sunshine"}}"#);
@@ -529,9 +493,161 @@ async fn the_right_one_is_checked_to_the_end() {
     }
     all_of(all, true, true, |answer, _, wrong| match answer {
         Err(why) => wrong == 0 && why.contains("no value to check"),
-        Ok(it) => wrong <= 1 && !it["says"].as_str().unwrap().starts_with("Stopped"),
+        Ok(it) => wrong == 0 && !it["says"].as_str().unwrap().starts_with("Stopped"),
     })
     .await;
+}
+
+// A code is good for one time, and a password can be another one since.
+#[tokio::test]
+async fn one_that_is_used_up_goes_out_once() {
+    all_of(
+        of_an_account(),
+        false,
+        true,
+        |answer, sent, _| match answer {
+            Err(why) => sent == 0 && why.contains("no value to check"),
+            Ok(it) => sent == 1 && it["says"].as_str().unwrap().starts_with("Stopped: "),
+        },
+    )
+    .await;
+}
+
+// One that was refused already goes out no more where the status says so, and once where
+// a count does. Where neither tells, the person was told that the account can lock.
+#[tokio::test]
+async fn a_captured_refusal_goes_out_once_at_most() {
+    let counts: [Refuses; 3] = [
+        |left| {
+            status(
+                200,
+                &format!(r#"{{"result":"FAIL","failCount":{}}}"#, 20 - left),
+            )
+        },
+        |left| {
+            status(
+                400,
+                &format!(r#"{{"error":"INVALID_PIN","remainingAttempts":{left}}}"#),
+            )
+        },
+        |left| {
+            let token = Uuid::new_v4().simple();
+            page(format!(
+                "<input name=_csrf value={token}><p>Wrong password ({left}/20)</p>"
+            ))
+        },
+    ];
+    let of = counts.map(|refuses| Asks {
+        what: "a count",
+        line: "POST /member/loginProc",
+        kind: FORM,
+        body: "username=bob&password=good1",
+        right: "=good1",
+        wrong: "=wrong",
+        refuses,
+    });
+    all_of(of.into(), true, false, |answer, sent, _| {
+        let its = answer.as_ref().unwrap();
+        sent == 1 && its["says"] == "Stopped: the request as it is gets another answer now."
+    })
+    .await;
+    let by_status = |it: &Asks| matches!((it.refuses)(9).status().as_u16(), 401 | 403);
+    let of = of_an_account().into_iter().filter(by_status).collect();
+    all_of(of, true, false, |answer, sent, _| {
+        sent == 0
+            && answer
+                .as_ref()
+                .unwrap_err()
+                .contains("a wrong one can lock an account.")
+    })
+    .await;
+}
+
+// What the person says yes to, and how often it is true.
+#[tokio::test]
+async fn a_request_with_a_password_or_a_code_needs_a_yes() {
+    for (line, kind, body, names) in [
+        ("GET /export?q=abc&pin=4711", "", "", Some("pin")),
+        (
+            "GET /reports?q=abc\nauthorization: Basic Ym9iOmdvb2Qx",
+            "",
+            "",
+            Some("authorization"),
+        ),
+        (
+            "POST /user/login",
+            FORM,
+            "username=bob&password=good1&otp=483920",
+            Some("password, otp"),
+        ),
+        ("GET /reports?q=abc&api_key=ab12cd34", "", "", None),
+        ("GET /reports?q=abc", "", "", None),
+    ] {
+        let asks = Asks {
+            what: "",
+            line,
+            kind,
+            body,
+            right: "",
+            wrong: "",
+            refuses: |_| no(401),
+        };
+        let shop = asks.shop(true).await;
+        let id = asks.captured(&shop, true).await;
+        let plan = run(&shop.app, id, json!({ "preview": true }))
+            .await
+            .unwrap();
+        assert_eq!(plan["can_lock"], names.is_some(), "{line}: {plan}");
+        let no_yes = run(&shop.app, id, json!({ "can_lock": false })).await;
+        let Some(names) = names else {
+            assert!(no_yes.is_ok(), "{line}: {no_yes:?}");
+            continue;
+        };
+        let (says, sends) = (plan["tries"].to_string(), &plan["planned"]);
+        let begins = format!(
+            "This request has a password ({names}). It goes out up to {sends} times, up to "
+        );
+        let ends = " of them with the captured values: if the password is wrong by now, the account can lock.";
+        assert!(
+            says.contains(&begins) && says.contains(ends),
+            "{line}: {says}"
+        );
+        // In a POST the other sentence comes first, and one yes covers both.
+        let why = no_yes.unwrap_err();
+        assert!(
+            why.ends_with("Confirm that it goes out again and again."),
+            "{why}"
+        );
+        assert!(
+            why.contains(if body.is_empty() {
+                &begins
+            } else {
+                "POST can change"
+            }),
+            "{why}"
+        );
+        assert_eq!(shop.asked.load(Ordering::SeqCst), 0, "{line}");
+        let yes = if body.is_empty() {
+            "can_lock"
+        } else {
+            "can_change"
+        };
+        let answer = run(&shop.app, id, json!({ "can_lock": false, yes: true })).await;
+        assert!(answer.is_ok(), "{line}: {answer:?}");
+        // As often as was said, with the captured values and in all.
+        let said = says.split_once("times, up to ").unwrap().1;
+        let said: usize = said.split(' ').next().unwrap().parse().unwrap();
+        let rows = shop.app.session.store.snapshot(None).await;
+        let captured = rows.iter().find(|it| it.id == id).unwrap();
+        let is_as_it_is = |it: &&TransactionRecord| {
+            it.path == captured.path && it.request.body_bytes() == captured.request.body_bytes()
+        };
+        let as_it_is = rows.iter().filter(is_as_it_is).count() - 1;
+        assert!(
+            (1..=said).contains(&as_it_is),
+            "{line}: {as_it_is} of {said}"
+        );
+    }
 }
 
 // Under a name that nobody knows it is tried, and no server gets three in a row.
@@ -596,21 +712,15 @@ async fn the_page_of_a_form_names_its_password() {
         let nothing = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
         let form = axum::response::Html(FORM_IS).into_response();
         put(&shop, "GET", at, nothing, form).await;
-        // Of one that no page and no name tells of, nobody can know that it was refused.
-        for is_right in [Some(true), is_named.then_some(false)]
-            .into_iter()
-            .flatten()
-        {
-            let id = asks.captured(&shop, is_right).await;
-            let answer = run(&shop.app, id, json!({ "can_change": true })).await;
-            let says = answer.unwrap()["says"].to_string();
-            let its = match (is_named, is_right) {
-                (true, true) => "Not tried: word.",
-                (true, false) => "a wrong word gets the same answer",
-                (false, _) => "Nothing reacted.",
-            };
-            assert!(says.contains(its), "{at}: {is_right}: {says}");
-        }
+        let id = asks.captured(&shop, true).await;
+        let answer = run(&shop.app, id, json!({ "can_change": true })).await;
+        let says = answer.unwrap()["says"].to_string();
+        let its = if is_named {
+            "Not tried: word."
+        } else {
+            "Nothing reacted."
+        };
+        assert!(says.contains(its), "{at}: {says}");
     }
 }
 
@@ -667,14 +777,14 @@ fn an_ordinary_form_keeps_its_values() {
     assert_eq!(names("POST", body).1, "action geheim");
 }
 
-// A wrong one goes out of what is a secret for sure: whatever else is wrong gets the
-// captured answer too, and that would end the check. A long list has not a request for each.
+// Only what an account can lock by needs a yes. A long list is not named to its end.
 #[test]
-fn a_wrong_one_goes_out_of_a_secret_alone() {
-    let controls = |body: Value| {
+fn what_the_person_says_yes_to() {
+    let named = |body: Value| {
         let found = values("POST", &body);
-        let wrong = wrong_ones(&found.secrets).map(|it| it.split(':').next().unwrap().to_string());
-        (wrong.collect::<Vec<_>>().join(" "), found.secrets.len())
+        let says = warns(&found.secrets, 9, None).unwrap_or_default();
+        let names = says.split(['(', ')']).nth(1).unwrap_or_default();
+        (names.to_string(), found.secrets.len())
     };
     let inner = json!({ "pin": "4711" }).to_string();
     for (body, its) in [
@@ -683,42 +793,108 @@ fn a_wrong_one_goes_out_of_a_secret_alone() {
         (json!({ "deptCode": "4711", "parcel": "4711" }), ""),
         (json!({ "apiKey": "ab12", "license_key": "cd34" }), ""),
         (json!({ "otpRequired": true, "password": "" }), ""),
-        (
-            json!({ "current_password": "a1", "password": "b2" }),
-            "current_password",
-        ),
-        (
-            json!({ "password": "a1", "new_password": "b2" }),
-            "password",
-        ),
-        (
-            json!({ "password": "a1", "again": "a1", "password2": "a1" }),
-            "",
-        ),
         (json!({ "a": { "b": inner } }), "pin"),
-        (json!({ "pin": "1", "otp": "2", "cvv": "3" }), "cvv otp"),
+        (
+            json!({ "pin": "1", "otp": "2", "cvv": "3" }),
+            "cvv, otp, pin",
+        ),
+        (
+            json!({ "of": [{ "password": "a1" }, { "password": "b2" }] }),
+            "of.password",
+        ),
     ] {
-        assert_eq!(controls(body.clone()).0, its, "{body}");
+        assert_eq!(named(body.clone()).0, its, "{body}");
     }
     let users: Vec<_> = (0..9000)
         .map(|it| json!({ "password": it.to_string() }))
         .collect();
     let list = json!({ "all": users }).to_string();
-    assert!(controls(json!({ "users": users })).1 <= MOST_VALUES + 1);
-    assert!(controls(json!({ "file": list })).1 <= MOST_VALUES + 1);
+    assert!(named(json!({ "users": users })).1 <= MOST_VALUES + 1);
+    assert!(named(json!({ "file": list })).1 <= MOST_VALUES + 1);
 }
 
-/// The control has to get past what looks at the form of a value.
+// A token is another one each time, and all else that differs can be a refusal.
 #[test]
-fn a_wrong_one_looks_like_the_right_one() {
-    for (right, wrong) in [
-        ("4711", "4712"),
-        ("4719", "4710"),
-        ("s3cret!", "s3creu!"),
-        ("9b1f", "9b1e"),
-        ("ZZ", "ZY"),
-        ("암호", "암호1"),
+fn the_captured_answer_again() {
+    let jwt = |of: &str| {
+        let of = base64::Engine::encode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, of);
+        format!("eyJhbGciOiJIUzI1NiJ9.{of}.{}", Uuid::new_v4().simple())
+    };
+    let its = |of: &str| json!({ "ok": true, "access_token": jwt(of), "at": Utc::now() });
+    let led = |to: String| (302, Some(to), Value::Null);
+    let code = || Uuid::new_v4().simple();
+    for (was, is, is_it) in [
+        (
+            (200, None, its(r#"{"iat":1}"#)),
+            (200, None, its(r#"{"iat":2}"#)),
+            true,
+        ),
+        (
+            (200, None, json!({ "sid": "ab-1" })),
+            (200, None, json!({ "sid": "cd-2" })),
+            true,
+        ),
+        (
+            (200, None, json!({ "sid": "ab-1" })),
+            (200, None, json!({ "sid": null })),
+            false,
+        ),
+        (
+            (200, None, json!({ "ok": true })),
+            (200, None, json!({ "ok": false })),
+            false,
+        ),
+        (
+            (200, None, json!({ "failCount": 1 })),
+            (200, None, json!({ "failCount": 2 })),
+            false,
+        ),
+        (
+            (200, None, json!("Wrong, 2 left")),
+            (200, None, json!("Wrong, 1 left")),
+            false,
+        ),
+        (
+            (200, None, json!({ "ok": true })),
+            (400, None, json!({ "ok": true })),
+            false,
+        ),
+        (led("/home".into()), led("/login".into()), false),
+        (led("/home?try=1".into()), led("/home?try=2".into()), false),
+        (led("/home".into()), led("/home?error".into()), false),
+        (
+            led(format!("/cb?code={}&state=ab", code())),
+            led(format!("/cb?code={}&state=ab", code())),
+            true,
+        ),
     ] {
-        assert_eq!(wrong_one(right), wrong);
+        let record = |(status, to, body): &(u16, Option<String>, Value)| {
+            let mut headers = HeaderMap::new();
+            if let Some(to) = to {
+                headers.insert("location", to.parse().unwrap());
+            }
+            let nothing = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
+            let body = body.to_string();
+            let its = MessageRecord::from_headers_and_body(&headers, body.as_bytes(), 1 << 16);
+            TransactionRecord::http(
+                Utc::now(),
+                "POST".into(),
+                "http".into(),
+                "example.com".into(),
+                "/session".into(),
+                Some(*status),
+                1,
+                nothing,
+                Some(its),
+                Vec::new(),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            came_again(&record(&was), &record(&is)),
+            is_it,
+            "{was:?} {is:?}"
+        );
     }
 }

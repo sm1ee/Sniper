@@ -218,7 +218,8 @@ impl Plan {
         self.reaches.iter().flatten().map(|it| it.usual()).sum()
     }
 
-    /// Which values are tried in which other ways, a line for each way.
+    /// What the person has to know of a password in it, and which values are tried in which
+    /// other ways, a line for each.
     pub(crate) fn tries(&self) -> Vec<String> {
         let line = |reach: Reach| {
             let all = self.inputs.iter().zip(&self.reaches);
@@ -227,8 +228,8 @@ impl Plan {
             (!names.is_empty()).then(|| format!("{}: {}", names.join(", "), reach.says()))
         };
         let reaches = Reach::ALL.into_iter().filter_map(line);
-        let more = wrong_ones(&self.secrets).chain(self.not_tried());
-        reaches.chain(more).collect()
+        let warns = self.warns().into_iter();
+        warns.chain(reaches).chain(self.not_tried()).collect()
     }
 }
 

@@ -910,6 +910,7 @@ async fn run_until<R: Into<Reply>>(
         session_id: app.session.id(),
         request: captured.to_string(),
         part,
+        can_lock: false,
         preview: false,
     };
     let plan = asked.plan(&app.session, &app.state).await.unwrap();
@@ -1300,35 +1301,44 @@ async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
         app.session.store.insert(record).await;
         for more in [
             json!({ "preview": true }),
-            json!({}),
-            json!({ "in": "headers" }),
+            json!({ "can_lock": true }),
+            json!({ "can_lock": true, "in": "headers" }),
         ] {
             let why = run(&app, refused, more).await.unwrap_err();
             assert!(why.contains("can lock an account"), "{why}");
         }
         let before = sent(&app).await.len();
-        assert_eq!(before, usize::from(name == "x-pin"));
-        // The status says it of one, and a wrong one goes out first of the other.
-        let goes = 1 + usize::from(name == "x-pin");
-        // It was right when it was captured.
-        let answer = run(&app, id, json!({})).await.unwrap();
-        assert_eq!(sent(&app).await.len(), before + goes, "{answer}");
+        // It was right when it was captured, and the person says whether it goes out.
+        let plan = run(&app, id, json!({ "preview": true })).await.unwrap();
+        let says = format!(
+            "This request has a password ({name}). It goes out up to {} times: if the password \
+             is wrong by now, the account can lock.",
+            plan["planned"]
+        );
+        assert_eq!(
+            (&plan["tries"][0], &plan["can_lock"]),
+            (&json!(says), &json!(true))
+        );
+        let why = run(&app, id, json!({})).await.unwrap_err();
+        assert_eq!(
+            why,
+            format!("400 {says} Confirm that it goes out again and again.")
+        );
+        assert_eq!(sent(&app).await.len(), before);
+        let answer = run(&app, id, json!({ "can_lock": true })).await.unwrap();
+        assert_eq!(sent(&app).await.len(), before + 1, "{answer}");
         let says = answer["says"].as_str().unwrap();
         assert!(says.starts_with("Stopped"), "{answer}");
     }
-    // It has the same words for each, so nobody knows whether the captured one was right.
-    let app = serve(|_| status(200, "Wrong PIN")).await;
+    // A count in the same status ends it too.
+    let app = serve(|_| status(200, "Wrong PIN, 2 left")).await;
     let id = app.walk("/search?q=shoe", &[("x-pin", "4711")]).await;
     let mut record = app.session.store.get(id).await.unwrap();
-    let wrong = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"Wrong PIN", 9);
+    let wrong = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"Wrong PIN, 3 left", 17);
     (record.id, record.response) = (Uuid::new_v4(), Some(wrong));
     let id = record.id;
     app.session.store.insert(record).await;
-    let plan = run(&app, id, json!({ "preview": true })).await.unwrap();
-    assert_eq!(plan["tries"][0], "x-pin: one request with a wrong one");
-    let says = run(&app, id, json!({})).await.unwrap()["says"].clone();
-    let why =
-        "Stopped: a wrong x-pin gets the same answer, so nothing else goes out: each request \
-               can count as a wrong one.";
+    let says = run(&app, id, json!({ "can_lock": true })).await.unwrap()["says"].clone();
+    let why = "Stopped: the request as it is gets another answer now.";
     assert_eq!((says, sent(&app).await.len()), (json!(why), 1));
 }
