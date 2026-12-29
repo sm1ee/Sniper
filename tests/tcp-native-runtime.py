@@ -123,10 +123,10 @@ try:
  orphan_path.write_bytes(b'{"unfinished":')
  unpublished=dict(detail,id=str(uuid.uuid4()))
  unpublished_path=history/f"{unpublished['id']}.tmp-{uuid.uuid4()}"
- unpublished_bytes=json.dumps(unpublished).encode();unpublished_path.write_bytes(unpublished_bytes)
+ unpublished_path.write_text(json.dumps(unpublished))
  launch();check('restart leaves listener disabled',not api('/api/tcp/status')['enabled'])
  check('orphan atomic writes do not flag history recovery',not api('/api/tcp/status')['load_error'])
- check('orphan atomic writes are preserved without publication',orphan_path.read_bytes()==b'{"unfinished":' and unpublished_path.read_bytes()==unpublished_bytes and not (history/f"{unpublished['id']}.json").exists())
+ check('orphan atomic writes are deleted without publication',not orphan_path.exists() and not unpublished_path.exists() and not (history/f"{unpublished['id']}.json").exists())
  check('orphan recovery leaves durable record bytes unchanged',durable_path.read_bytes()==durable_bytes)
  check('TCP session count survives restart',next(s for s in api('/api/sessions') if s['id']==sid)['tcp_connection_count']==1)
  restored=api('/api/tcp/connections/'+rows[0]['id']);check('closed history and captured bytes survive process restart',restored==detail)
@@ -138,11 +138,11 @@ try:
  shutdown(kill=True);c.close()
  admission_path=history/f"{live['id']}.json"
  terminal_orphan_path=admission_path.with_suffix(f'.tmp-{uuid.uuid4()}')
- terminal_orphan_bytes=json.dumps(terminal_orphan).encode();terminal_orphan_path.write_bytes(terminal_orphan_bytes)
+ terminal_orphan_path.write_text(json.dumps(terminal_orphan))
  launch()
  interrupted=[r for r in api('/api/tcp/connections') if r['status']=='interrupted']
  check('crash recovery marked interrupted, partial and nondurable',len(interrupted)==1 and interrupted[0]['capture_truncated'] and not interrupted[0]['durable'] and interrupted[0]['ended_at'] is None)
- check('complete terminal orphan cannot replace admission snapshot',interrupted[0]['client_bytes'] in (0,17) and terminal_orphan_path.read_bytes()==terminal_orphan_bytes)
+ check('complete terminal orphan cannot replace admission snapshot',interrupted[0]['client_bytes'] in (0,17) and not terminal_orphan_path.exists())
  # A restarted connection tests session switching with a live TCP stream.
  api('/api/tcp/start'+q,settings);c=socket.create_connection(('127.0.0.1',RELAY));c.sendall(b'switch');assert c.recv(6)==b'switch'
  poll(lambda:len(api('/api/tcp/connections'))==3)
@@ -196,13 +196,14 @@ try:
  corrupt_id=str(uuid.uuid4())
  (storage/'tcp-history'/f'{corrupt_id}.json').write_text('invalid fixture')
  (storage/'tcp-history'/f'{corrupt_id}.tmp-{uuid.uuid4()}').write_text(json.dumps(dict(detail,id=corrupt_id)))
- launch();check('corrupt active session count is unknown',next(s for s in api('/api/sessions') if s['id']==corrupt['id'])['tcp_connection_count'] is None)
- check('corrupt history exposes recovery error',api('/api/tcp/status')['load_error'])
- try:api('/api/tcp/start',settings);raise AssertionError('corrupt history start allowed')
- except urllib.error.HTTPError as e:check('corrupt history safely blocks new capture',e.code==400)
+ launch();count=lambda:next(s for s in api('/api/sessions') if s['id']==corrupt['id'])['tcp_connection_count']
+ kept=[f.read_text() for f in (storage/'tcp-history').iterdir()]
+ check('a record that cannot be read is set aside and kept',count()==0 and not api('/api/tcp/status')['load_error'] and kept==['invalid fixture'])
+ check('capture goes on beside it',api('/api/tcp/start',settings)['enabled'] and exchange(b'beside')==b'beside')
+ api('/api/tcp/stop',method='POST');terminal(1)
  clean=api('/api/sessions',{'name':'TCP summary clean restart'})
  shutdown();launch()
- check('corrupt inactive count stays unknown across restart',next(s for s in api('/api/sessions') if s['id']==corrupt['id'])['tcp_connection_count'] is None)
+ check('what came beside it is there after a restart',count()==1)
  api('/api/sessions/'+graceful['id'],method='DELETE')
  check('whole-session deletion removes terminal TCP history',not pathlib.Path(graceful['storage_path']).exists())
  check('all runtime checks finished',True)
