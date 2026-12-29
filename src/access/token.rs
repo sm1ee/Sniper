@@ -7,6 +7,7 @@
 //! nothing that may sign in or renew the token goes out beside a forged one.
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     ops::Range,
     sync::{Arc, LazyLock},
@@ -538,8 +539,11 @@ fn is_a_key_of_the_app(name: &str) -> bool {
     plain(name).contains("apikey")
 }
 
-/// Whether a value may sign in, or renew a token: each that has eight signs and is
-/// no number and no date. A random one can have letters alone, so nothing tells a
+/// The signs of the shortest value that may sign in.
+const SHORTEST_SECRET: usize = 8;
+
+/// Whether a value may sign in, or renew a token: each of some length that is no
+/// number and no date. A random one can have letters alone, so nothing tells a
 /// word from a secret. In JSON it is asked of each value.
 fn may_renew(value: &str) -> bool {
     let value = percent_decode(value);
@@ -553,7 +557,7 @@ fn may_renew(value: &str) -> bool {
         let (digits, others): (Vec<_>, Vec<_>) = signs.partition(char::is_ascii_digit);
         // The largest numbers have twenty of them.
         let is_a_number = digits.len() <= 20 && others.iter().all(|it| "-+.:TZ".contains(*it));
-        digits.len() + others.len() >= 8 && !is_a_number
+        digits.len() + others.len() >= SHORTEST_SECRET && !is_a_number
     })
 }
 
@@ -870,38 +874,69 @@ fn lacks_a_value(own: [&Row; 2], row: &TransactionRecord) -> bool {
         .any(|it| again.contains(it) && !its.contains(it))
 }
 
-/// The answers without the person's own token and the one that was `sent`, or a
-/// part of these: a page can give back what it was asked with, and escaped. It is
-/// nothing of the person's.
-fn without_sent(rows: [Row; 3], sent: &str, own: &str) -> [Row; 3] {
-    // A shorter part is found in other words.
-    const SHORTEST: usize = 16;
+/// Finds each of these values in an answer, also escaped: a page can give back what
+/// it was asked with. It is nothing of the person's.
+fn shape_of<'a>(values: impl Iterator<Item = &'a str>) -> Option<Regex> {
     let as_written = |text: &str| {
         let sign = |it: char| match it {
             '.' | '-' | '_' => {
                 let (hex, number) = (format!("{:02x}", it as u32), it as u32);
                 format!(r"(?:\\?[{it}]|(?i:%{hex}|\\u00{hex}|\\x{hex}|&#x0*{hex};)|&#0*{number};)")
             }
-            it => it.to_string(),
+            it => regex::escape(&it.to_string()),
         };
         text.chars().map(sign).collect::<String>()
     };
+    let shapes: Vec<_> = values.map(as_written).collect();
+    Regex::new(&shapes.join("|"))
+        .ok()
+        .filter(|_| !shapes.is_empty())
+}
+
+/// The answer with `put` in the place of what has this shape.
+fn with_put(row: &Row, shape: &Regex, put: &str) -> Row {
+    let body = text(row.response.as_ref()).unwrap_or_default();
+    let Cow::Owned(body) = shape.replace_all(&body, put) else {
+        return Arc::clone(row);
+    };
+    let mut rest = (**row).clone();
+    if let Some(response) = &mut rest.response {
+        response.body_preview = body;
+        response.body_encoding = BodyEncoding::Utf8;
+    }
+    Arc::new(rest)
+}
+
+/// The answers without the person's own token and the one that was `sent`, or a
+/// part of these.
+fn without_sent(rows: [Row; 3], sent: &str, own: &str) -> [Row; 3] {
+    // A shorter part is found in other words.
+    const SHORTEST: usize = 16;
     // The own one comes first: one without its signature is the start of it.
     let parts = own.split('.').chain(sent.split('.'));
     let parts = parts.filter(|it| it.len() >= SHORTEST);
-    let shapes = [own, sent].into_iter().chain(parts).map(as_written);
-    let shape = Regex::new(&shapes.collect::<Vec<_>>().join("|"));
-    rows.map(|row| {
-        let (Ok(shape), Some(body)) = (&shape, text(row.response.as_ref())) else {
-            return row;
-        };
-        let mut rest = (*row).clone();
-        if let Some(response) = &mut rest.response {
-            response.body_preview = shape.replace_all(&body, "").into_owned();
-            response.body_encoding = BodyEncoding::Utf8;
+    match shape_of([own, sent].into_iter().chain(parts)) {
+        Some(shape) => rows.map(|row| with_put(&row, &shape, "")),
+        None => rows,
+    }
+}
+
+/// The person's answers to `before`, with what `now` lacks of it as if it changed by
+/// itself: an answer can give back an id that was sent, or make one where none was.
+fn without_left_out(own: &[Row; 2], before: &EditableRequest, now: &EditableRequest) -> [Row; 2] {
+    let values = |request: &EditableRequest| -> HashSet<String> {
+        let places = places(&request.headers).into_iter();
+        let values = places.flat_map(|(_, _, value)| value.split_whitespace());
+        let values = values.filter(|it| it.len() >= SHORTEST_SECRET);
+        values.map(str::to_string).collect()
+    };
+    let gone = &values(before) - &values(now);
+    match shape_of(gone.iter().map(String::as_str)) {
+        Some(shape) => {
+            [(&own[0], ""), (&own[1], &random_name())].map(|(row, put)| with_put(row, &shape, put))
         }
-        Arc::new(rest)
-    })
+        None => own.clone(),
+    }
 }
 
 fn unclear(says: String, row: &Row) -> Said {
@@ -1057,7 +1092,10 @@ impl Run {
         request: EditableRequest,
     ) -> Result<Result<(), (Row, Given)>, Ended> {
         let row = self.send(request.clone()).await?;
-        Ok(match given(&asked.own, &row, &[]).await {
+        let (own, before, now) = (asked.own.clone(), asked.request.clone(), request.clone());
+        let own = tokio::task::spawn_blocking(move || without_left_out(&own, &before, &now));
+        let own = own.await.map_err(|error| error.to_string())?;
+        Ok(match given(&own, &row, &[]).await {
             Given::Same => {
                 (asked.request, asked.own[1]) = (request, row);
                 Ok(())

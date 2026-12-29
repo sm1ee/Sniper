@@ -1002,6 +1002,82 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
     .await;
 }
 
+/// An id that the app sends comes back in the answer, and is nothing of the person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_comes_back_is_not_needed() {
+    const ID: &str = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+    /// What came, or one of its own.
+    fn or_new(value: &str) -> String {
+        match value.is_empty() {
+            true => Uuid::new_v4().to_string(),
+            false => value.to_string(),
+        }
+    }
+    let bearer = ("authorization", format!("Bearer {}", adas()));
+    let with_cookie = |name: &str| vec![bearer.clone(), ("cookie", format!("{name}={ID}"))];
+    const NONE: &str = "Accepted without a signature: alg none gives the same as the signed token, a broken one gives 401.";
+    let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        (
+            "in the envelope",
+            |it| match it.if_signed_or(takes_none) {
+                Some(_) => json_of(json!({ "code": 0, "traceId": or_new(it.header("x-call")), "data": { "id": 1042, "plan": "team" } })),
+                None => refused(),
+            },
+            vec![bearer.clone(), ("x-call", ID.to_string())],
+            "found",
+            NONE,
+        ),
+        (
+            "in a page",
+            |it| match it.if_signed_or(takes_none) {
+                Some(_) => {
+                    let id = or_new(it.header("x-call"));
+                    axum::response::Html(format!("<h1>Ada Archer</h1><p>Two orders</p><footer>Call {id}</footer>")).into_response()
+                }
+                None => refused(),
+            },
+            vec![bearer.clone(), ("x-call", ID.to_string())],
+            "found",
+            NONE,
+        ),
+        (
+            "nothing in its place",
+            |it| match it.if_signed_or(takes_none) {
+                Some(_) => {
+                    let id = Some(it.cookie("anonymous")).filter(|it| !it.is_empty());
+                    json_of(json!({ "user": { "id": 1042, "plan": "team" }, "anonymousId": id }))
+                }
+                None => refused(),
+            },
+            with_cookie("anonymous"),
+            "found",
+            NONE,
+        ),
+        (
+            "it is checked",
+            |it| match it.if_signed_or(|_| false) {
+                Some(_) => json_of(json!({ "code": 0, "traceId": or_new(it.header("x-call")), "data": { "id": 1042, "plan": "team" } })),
+                None => refused(),
+            },
+            vec![bearer.clone(), ("x-call", ID.to_string())],
+            "not_found",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+        ),
+        // It does something else with it.
+        (
+            "what is in the cart",
+            |it| match it.if_signed_or(takes_none) {
+                Some(_) => json_of(json!({ "id": 1042, "plan": "team", "cart": if it.cookie("cart").is_empty() { 0 } else { 2 } })),
+                None => refused(),
+            },
+            with_cookie("cart"),
+            "unclear",
+            "The answer is another one without cookie cart.",
+        ),
+    ];
+    hold(&Method::GET, &table).await;
+}
+
 /// An answer that says what is in the token has the claim that was added too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_that_comes_back_was_read() {
