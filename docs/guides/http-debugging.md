@@ -503,10 +503,11 @@ findings** forgets them.
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
 shows it, and what the last retest said. On a closed row it takes all of them, up to
-100. Values that sign in are replaced with `[hidden]`. Where Findings lists a file, a
-secret, source code, an error, a comment or a password form in that response, the report
-leaves the body out, as it can have more passwords, and names the line where the rule
-knows it. Read the rest before you send it to somebody.
+100. Values that sign in are replaced with `[hidden]`, and so is the code of a link that
+resets a password or confirms an address, also in `Referer` and `Location`. Where Findings
+lists a file, a secret, source code, an error, a comment or a password form in that
+response, the report leaves the body out, as it can have more passwords, and names the
+line where the rule knows it. Read the rest before you send it to somebody.
 
 **Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
 your own.

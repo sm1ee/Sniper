@@ -3,7 +3,7 @@
 //! stands, and nothing goes out with another one than the captured one. Whether that is
 //! still right the person says, by a yes of its own, and then the server.
 
-use url::Url;
+use url::{Position, Url};
 
 use super::{moves::leads_to, operators::chooses, reaches::address, *};
 use crate::{model::HeaderRecord, recheck::asks_password};
@@ -14,6 +14,8 @@ const PAGES: usize = 3;
 pub(super) const DEEP: usize = 3;
 /// How long a value is at least that an answer has of its own in the address it leads to.
 const A_TOKEN: usize = 16;
+/// And how long a code is that is looked for beside its own place.
+const A_CODE: usize = 6;
 /// What a finding shows in the place of one.
 const HIDDEN: &str = "[hidden]";
 /// What a number of four to eight digits can be, beside a code.
@@ -115,13 +117,41 @@ pub(crate) async fn secrets_in(
     Ok(secrets)
 }
 
-pub(crate) async fn secrets_of(
+async fn secrets_of(
     session: &SessionContext,
     captured: &TransactionRecord,
     request: &EditableRequest,
 ) -> Vec<Secret> {
     let fields = password_fields(session, captured).await;
     inputs(request, captured.graphql.is_some(), &fields).secrets
+}
+
+/// And what a report of it hides: also the code in the address of the page that sent it,
+/// and in the one that the answer leads to. A check sends none of them in a place of its own.
+pub(crate) async fn secrets_to_hide(
+    session: &SessionContext,
+    captured: &TransactionRecord,
+) -> Vec<Secret> {
+    let mut asks = captured.editable_request();
+    let mut secrets = secrets_of(session, captured, &asks).await;
+    let Some(own) = address(captured) else {
+        return secrets;
+    };
+    let sent = captured.request.headers.iter();
+    let answers = [&captured.response, &captured.original_response];
+    let answers = answers.into_iter().flatten().flat_map(|it| &it.headers);
+    (asks.method, asks.body) = ("GET".into(), String::new());
+    for header in sent.chain(answers) {
+        let name = header.name.to_ascii_lowercase();
+        let url = matches!(&*name, "referer" | "location").then(|| own.join(&header.value));
+        if let Some(Ok(url)) = url {
+            asks.path = url[Position::BeforePath..Position::AfterQuery].to_string();
+            let its = inputs(&asks, false, &HashSet::new()).secrets;
+            // A year or the number of a page would be hidden in all of the report.
+            secrets.extend(its.into_iter().filter(|it| it.value.len() >= A_CODE));
+        }
+    }
+    secrets
 }
 
 /// An address without them, as a finding has it: the page or the place tells some of them,
@@ -145,6 +175,13 @@ pub(crate) fn hide(record: &mut TransactionRecord, secrets: &[Secret]) {
         true => parts_without(body, '&', secrets),
         false => text_without(body, secrets),
     };
+    // `Referer`, and what a framework says of the page: `HX-Current-URL`.
+    let long: Vec<_> = (secrets.iter().cloned())
+        .filter(|it| it.value.len() >= A_CODE)
+        .collect();
+    for header in &mut record.request.headers {
+        header.value = text_without(&header.value, &long);
+    }
     // A server quotes it in its error.
     if let Some(response) = &mut record.response {
         for header in &mut response.headers {

@@ -41,7 +41,7 @@ use crate::{
         percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
     },
     recheck::{self, FindingCheck, Shows},
-    response_changes::{compare, members, text, Change, Stopped},
+    response_changes::{compare, is_random, members, text, Change, Stopped},
     scanner::{
         is_proved_by_inputs, percent_decode, returned_input, ScannerFinding, Severity,
         AGENT_RULE_PREFIX, INPUTS,
@@ -62,7 +62,7 @@ mod reaches;
 
 use accounts::{came_again, password_fields, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns, Secret};
-pub(crate) use accounts::{hide, is_of_an_account, secrets_of, without};
+pub(crate) use accounts::{hide, is_of_an_account, secrets_to_hide, without};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
@@ -262,9 +262,14 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let mut found = Vec::new();
     let whole = request.path.split('#').next().unwrap_or_default();
     let (path, query) = whole.split_at(whole.find('?').unwrap_or(whole.len()));
-    let grouped = path_group(path).unwrap_or_default();
+    let grouped = path_group(path).unwrap_or_else(|| path.to_string());
     let (mut at, mut before) = (0, "");
-    for (part, kind) in path.split('/').zip(grouped.split('/')) {
+    for (part, mut kind) in path.split('/').zip(grouped.split('/')) {
+        // `/reset/MQ/c4x1ab-2c358e…/`, but not `/reset/page-4ed993c7….js`.
+        let is_a_file = || part.rsplit('.').next().is_some_and(|it| it.len() <= 5);
+        if part == kind && is_random(part) && !is_a_file() && is_about_a_code(&path[..at]) {
+            kind = "{token}";
+        }
         if part != kind {
             found.push(Input {
                 name: format!("{before}/{kind}").trim_matches('/').to_string(),

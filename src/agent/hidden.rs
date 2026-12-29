@@ -547,7 +547,7 @@ fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
         || after_cut && begun("password secret token apikey sessionid")
     {
         Some(8)
-    } else if in_url && (ends("signature") || is("sig code ticket samlresponse")) {
+    } else if in_url && (ends("signature") || is("sig code ticket samlresponse key")) {
         Some(SHORTEST)
     } else {
         // In a URL that is in another one it is encoded once more.
@@ -557,6 +557,17 @@ fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
         }
         is_of_an_account(&meant).then_some(SHORTEST_CODE)
     }
+}
+
+/// `?key=` has a word, a file or a time as often as what opens something.
+fn is_a_name(name: &str, value: &str) -> bool {
+    let is_made = |part: &str| {
+        let has_a_digit = part.bytes().any(|it| it.is_ascii_digit());
+        let has_a_letter = part.bytes().any(|it| it.is_ascii_alphabetic());
+        part.len() >= SHORTEST || part.len() >= SHORTEST_PART && has_a_digit && has_a_letter
+    };
+    name.eq_ignore_ascii_case("key")
+        && (value.contains(['/', '.', ':']) || !value.split(['-', '_']).any(is_made))
 }
 
 fn is_word(word: &str) -> bool {
@@ -622,8 +633,10 @@ fn is_told(shortest: usize, value: &str, typed: bool) -> bool {
 pub fn tells(name: &str, value: &str, typed: bool) -> bool {
     // `user[password]`
     let name = name.trim_end_matches(['[', ']']).rsplit('[').next();
-    let shortest = shortest(name.unwrap_or_default(), typed, false);
-    shortest.is_some_and(|shortest| value.len() > LONGEST_LABEL || is_told(shortest, value, typed))
+    let name = name.unwrap_or_default();
+    shortest(name, typed, false).is_some_and(|shortest| {
+        value.len() > LONGEST_LABEL || is_told(shortest, value, typed) && !is_a_name(name, value)
+    })
 }
 
 /// Whether a text looks like a credential and not like a word, a time, a count
@@ -772,7 +785,7 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         };
         // A script's `;a.b=c` and `a = b` are none that was typed.
         let typed = in_url && spaced.is_empty() && !before.ends_with(';');
-        if is_told(shortest, &meant, typed) {
+        if is_told(shortest, &meant, typed) && !is_a_name(its.0, &meant) {
             found.push(value);
         }
     }
@@ -1648,6 +1661,38 @@ mod tests {
         }
     }
 
+    // The link of WordPress to set a new password has it under `key`, and so have
+    // others what they keep a file, a page or a word under.
+    #[test]
+    fn a_key_in_an_address_is_hidden_where_it_can_open_something() {
+        for value in [
+            "9ent1FtGIrAcPd1bBr2i",
+            "FtGIrAcPdbBrixQmZrQh",
+            "wc_order_Ab3dE5fG7hI9j",
+        ] {
+            for text in [
+                format!("/wp-login.php?action=rp&key={value}&login=anna"),
+                format!("action=activate&key={value}"),
+            ] {
+                assert_eq!(told(&text), [value], "{text}");
+            }
+        }
+        for value in [
+            "price",
+            "price-low-to-high-by-name",
+            "iphone-15-pro-max-256gb",
+            "checkout.hero2.title_long",
+            "product:1234:price-list",
+            "2024-12-30T10:00:00Z",
+            "uploads/3f1c9a2b-7d4e-4a51-9c0e-5b7f21d3a6e8/invoice.pdf",
+            "uploads%2F3f1c9a2b7d4e%2Finvoice.pdf",
+        ] {
+            let text = format!("/files?key={value}&page=2");
+            assert!(told(&text).is_empty(), "{text}: {:?}", told(&text));
+        }
+        assert!(told(r#"{"key":"9ent1FtGIrAcPd1bBr2i"}"#).is_empty());
+    }
+
     #[test]
     fn a_name_in_another_field_tells_as_one_beside_the_value() {
         for (name, value, typed, tells) in [
@@ -1665,6 +1710,8 @@ mod tests {
             ("csrf_token", "tk81Lmz0", false, false),
             ("user[name]", "tk81Lmz0", true, false),
             ("password_hint", "tk81Lmz0", true, true),
+            ("key", "9ent1FtGIrAcPd1bBr2i", true, true),
+            ("key", "uploads/3f1c9a2b7d4e.pdf", true, false),
         ] {
             assert_eq!(super::tells(name, value, typed), tells, "{name}: {value}");
         }

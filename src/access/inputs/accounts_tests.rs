@@ -870,21 +870,69 @@ async fn a_password_that_no_name_tells_stands_in_no_finding_and_no_report() {
     }
 }
 
-fn values(method: &str, body: &Value) -> Values {
-    let request = EditableRequest {
+fn at_all() -> EditableRequest {
+    EditableRequest {
         scheme: "http".into(),
         host: "example.com".into(),
-        method: method.into(),
+        method: "POST".into(),
         path: "/profile".into(),
         headers: vec![HeaderRecord {
             name: "content-type".into(),
             value: JSON.into(),
         }],
-        body: body.to_string(),
+        body: String::new(),
         body_encoding: BodyEncoding::Utf8,
         preview_truncated: false,
+    }
+}
+
+fn values(method: &str, body: &Value) -> Values {
+    let request = EditableRequest {
+        method: method.into(),
+        body: body.to_string(),
+        ..at_all()
     };
     inputs(&request, false, &HashSet::new())
+}
+
+#[test]
+fn a_code_in_the_path_is_told_by_its_form() {
+    let secrets = |path: &str| {
+        let request = EditableRequest {
+            method: "GET".into(),
+            path: path.into(),
+            body: String::new(),
+            ..at_all()
+        };
+        let found = inputs(&request, false, &HashSet::new());
+        let secrets = found.secrets.into_iter();
+        (secrets.map(|it| (it.name, it.value))).collect::<Vec<_>>()
+    };
+    let hex = "0123456789abcdef0123456789abcdef";
+    let of_django = format!("c4x1ab-{hex}");
+    for (path, name, value) in [
+        (format!("/reset/MQ/{of_django}/"), "MQ/{token}", &*of_django),
+        (
+            "/users/confirm-reset/Zk3vQ9pLx7Rt2WmN8sYbZk3v?a=1".into(),
+            "confirm-reset/{token}",
+            "Zk3vQ9pLx7Rt2WmN8sYbZk3v",
+        ),
+        (format!("/reset/{hex}"), "reset/{hex}", hex),
+    ] {
+        assert_eq!(secrets(&path), [(name.into(), value.into())], "{path}");
+    }
+    // The name of an article, of an advisory, of a script and of its folder.
+    for path in [
+        "/items/key-features",
+        "/security/advisories/GHSA-jfh8-c2jp-5v3q",
+        "/help/reset/how-to-reset-iphone15-pro-max-in-2024",
+        "/activate/windows-11-pro-n-24h2-x64",
+        "/_next/static/chunks/app/reset-password/page-4ed993c7a1b2c3d4e5f6.js",
+        "/reset/static/4ed993c7a1b2c3d4e5f6a7b8.woff2",
+        "/files/Zk3vQ9pLx7Rt2WmN8sYbZk3v",
+    ] {
+        assert_eq!(secrets(path), [], "{path}");
+    }
 }
 
 // What an ordinary form has beside the name of a user is checked as ever.

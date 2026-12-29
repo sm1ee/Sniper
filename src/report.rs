@@ -97,7 +97,7 @@ async fn markdown(
     };
     // A password that its page or its place tells, and no name.
     let secrets = match &record {
-        Some(it) => inputs::secrets_of(session, it, &it.editable_request()).await,
+        Some(it) => inputs::secrets_to_hide(session, it).await,
         None => Vec::new(),
     };
     let title: Vec<_> = finding.title.split_whitespace().collect();
@@ -475,7 +475,7 @@ mod tests {
         (request, response): (MessageRecord, Option<MessageRecord>),
         finding: impl FnOnce(&mut ScannerFinding),
     ) -> Uuid {
-        let record = TransactionRecord::http(
+        let mut record = TransactionRecord::http(
             chrono::Utc::now(),
             "POST".into(),
             "https".into(),
@@ -509,6 +509,7 @@ mod tests {
             hidden: false,
         };
         finding(&mut found);
+        record.path = found.path.clone();
         session.store.insert(record).await;
         let id = found.id;
         assert!(session.scanner.push(found).await);
@@ -746,6 +747,104 @@ Check the owner.
             assert!(!report.contains("kettle"), "{title}: {report}");
             assert!(report.contains("It has `ghp_[hidden]`."), "{report}");
             assert!(report.contains("are replaced with `[hidden]`"), "{report}");
+        }
+    }
+
+    // The code of a reset link stands in the address of its page, which the form
+    // sends as its `Referer` and the answer leads back to.
+    #[tokio::test]
+    async fn a_report_does_not_show_the_code_of_a_reset_link() {
+        let hex = "0123456789abcdef".repeat(4);
+        let of_django = format!("c4x1ab-{}", &hex[..32]);
+        let page = format!("https://shop.example.com/password/reset/{hex}?email=a%40example.com");
+        let form = format!("token={hex}&email=a%40example.com&password=abc");
+        let back = format!("/password/reset/{hex}");
+        let asks = |path: String, referer: &str, body: &str, location: &str| {
+            let kind = "application/x-www-form-urlencoded";
+            let mut sent = vec![("host", "shop.example.com"), ("content-type", kind)];
+            sent.extend((!referer.is_empty()).then_some(("referer", referer)));
+            (
+                path,
+                message(&sent, body.as_bytes()),
+                message(&[("location", location)], b""),
+            )
+        };
+        let key = "9ent1FtGIrAcPd1bBr2i";
+        for (what, code, (path, request, response)) in [
+            (
+                "WordPress",
+                key,
+                asks(
+                    format!("/wp-login.php?action=rp&key={key}&login=a"),
+                    "",
+                    "",
+                    "/wp-login.php?action=rp",
+                ),
+            ),
+            (
+                "Django",
+                &*of_django,
+                asks(
+                    format!("/reset/MQ/{of_django}/"),
+                    "",
+                    "",
+                    "/reset/MQ/set-password/",
+                ),
+            ),
+            (
+                "the form of Laravel",
+                &*hex,
+                asks("/password/reset".into(), &page, &form, &page),
+            ),
+            (
+                "a script of its page",
+                &*hex,
+                asks("/build/app.js".into(), &page, "", ""),
+            ),
+            (
+                "what leads to it",
+                &*hex,
+                asks("/r/7".into(), "", "", &back),
+            ),
+        ] {
+            let (state, session) = fixture().await;
+            let id = found(&session, (request, Some(response)), |it| {
+                it.path = path.clone()
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(!report.contains(code), "{what}: {report}");
+            assert!(
+                report.contains("replaced with `[hidden]`"),
+                "{what}: {report}"
+            );
+        }
+        // An ordinary one keeps its path, and the page that it came from.
+        for path in [
+            "/items/key-features",
+            "/products?key=price",
+            "/products?key=price-low-to-high-by-name",
+            "/files?key=uploads/2024/12/photo-1234.jpg",
+            "/security/advisories/GHSA-jfh8-c2jp-5v3q",
+            "/help/reset/how-to-reset-iphone15-pro-max-in-2024",
+        ] {
+            let page = format!("https://shop.example.com{path}");
+            let (state, session) = fixture().await;
+            let (path, request, response) = asks(path.into(), &page, "", path);
+            let id = found(&session, (request, Some(response)), |it| {
+                it.path = path.clone()
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            for shown in [
+                format!("Path: `{path}`"),
+                format!("POST {path} HTTP/1.1"),
+                format!("referer: {page}\n"),
+                format!("location: {path}\n"),
+            ] {
+                assert!(report.contains(&shown), "{shown}: {report}");
+            }
+            assert!(!report.contains("[hidden]"), "{report}");
         }
     }
 
