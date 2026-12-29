@@ -593,7 +593,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .merge(crate::not_called::scripts::routes())
         .route(
             "/api/runtime",
-            get(get_runtime_settings).post(update_runtime_settings),
+            get(get_runtime_settings).post(write_runtime_settings),
         )
         .route(
             "/api/workspace-state",
@@ -5097,6 +5097,18 @@ fn is_expected<T: Serialize>(expected: &[T], now: &T) -> bool {
     expected
         .iter()
         .any(|expected| serde_json::to_value(expected).ok() == now)
+}
+
+/// The session can stand in the address, as for other writes. It was read from the
+/// body alone, and the Capture switch of a session with its own port paused the
+/// one at the main proxy.
+async fn write_runtime_settings(
+    state: State<Arc<AppState>>,
+    Query(query): Query<SessionScopedQuery>,
+    Json(mut update): Json<RuntimeSettingsUpdate>,
+) -> Response {
+    update.session_id = update.session_id.or(query.session_id);
+    update_runtime_settings(state, Json(update)).await
 }
 
 async fn update_runtime_settings(
@@ -26683,6 +26695,23 @@ mod tests {
         let response = update_future.await;
         assert_eq!(response.status(), super::StatusCode::OK);
         assert!(original.runtime.snapshot().await.intercept_enabled);
+
+        // The Capture switch names its session in the address.
+        let response = super::write_runtime_settings(
+            State(state.clone()),
+            Query(super::SessionScopedQuery {
+                session_id: Some(inactive_id),
+            }),
+            Json(RuntimeSettingsUpdate {
+                http_capture_enabled: Some(false),
+                ..RuntimeSettingsUpdate::default()
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), super::StatusCode::OK);
+        let active = state.session().await;
+        assert!(!original.runtime.snapshot().await.http_capture_enabled);
+        assert!(active.runtime.snapshot().await.http_capture_enabled);
 
         drop(active_proxy_owner);
         let _ = std::fs::remove_dir_all(data_dir);
