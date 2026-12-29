@@ -1014,7 +1014,7 @@ sniper-cli access token --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, or six where the page changes by itself, at most 20 for each
+many requests go out: three, or six where the page changes by itself, at most 21 for each
 value, and more for a value that is tried as a path, as an address or in a header. The
 host has to be in Scope.
 
