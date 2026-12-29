@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
@@ -2067,7 +2068,7 @@ impl SessionContext {
             .with_context(|| "workspace snapshot is invalid")?;
         // Live HTTP history and journal replay are uncapped. Limiting only the
         // snapshot silently loses older records when the session next reloads.
-        let transactions = self
+        let mut transactions = self
             .store
             .snapshot_for_persistence(None)
             .await
@@ -2110,7 +2111,7 @@ impl SessionContext {
         metadata.event_count = snapshot.event_log.len();
         metadata.fuzzer_count = snapshot.fuzzer_attacks.len();
         metadata.rule_count = snapshot.match_replace_rules.len();
-        let records = transactions.iter().map(|(record, _)| record);
+        let records = transactions.iter().map(|(record, _)| &**record);
         metadata.overview = SessionOverview::new(
             TrafficOverview::from_records(records, &snapshot.runtime),
             &snapshot,
@@ -2148,6 +2149,7 @@ impl SessionContext {
                 invalidate_transactions_meta(&storage_dir)?;
             }
             let locators = prepared.locators.clone();
+            transactions.let_go_of_rows();
             store.publish_persistence_snapshot(&transactions, locators, || {
                 #[cfg(test)]
                 wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::BeforeRename);
@@ -4320,7 +4322,7 @@ pub(crate) fn write_transactions_file_for_test(
 #[cfg(test)]
 pub(crate) fn rewrite_transactions_file_for_test(
     storage_dir: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     write_transactions_file_streaming(&transactions_path(storage_dir), entries, None)
 }
@@ -4328,7 +4330,7 @@ pub(crate) fn rewrite_transactions_file_for_test(
 #[cfg(test)]
 pub(crate) fn write_transactions_file_for_test_returning_locators(
     storage_dir: &Path,
-    records: &[TransactionRecord],
+    records: &[impl Borrow<TransactionRecord>],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     write_transactions_file(&transactions_path(storage_dir), records)
 }
@@ -4897,7 +4899,7 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
 /// file is written anew.
 fn prepare_transactions_save(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
     annotated: Option<&HashMap<Uuid, u64>>,
     rows_are_gone: bool,
 ) -> Result<PreparedTransactionsFile> {
@@ -4906,6 +4908,7 @@ fn prepare_transactions_save(
         let located = || {
             entries
                 .iter()
+                .map(|(row, at)| (row.borrow(), at))
                 .filter(|(row, _)| !annotated.contains_key(&row.id))
                 .filter_map(|(row, at)| Some((row.id, (*at)?)))
         };
@@ -4938,7 +4941,7 @@ fn prepare_transactions_save(
 /// deletes took hundreds of megabytes.
 fn append_transactions(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
     len: u64,
     mut locators: HashMap<Uuid, BodyLocator>,
     rows_are_gone: bool,
@@ -4964,6 +4967,7 @@ fn append_transactions(
         writer.write_all(b"\n")?;
         let mut source = fs::File::open(path)?;
         for (record, old_line) in entries {
+            let record = record.borrow();
             if locators.contains_key(&record.id) {
                 continue;
             }
@@ -5016,7 +5020,8 @@ fn append_transactions(
             next_meta,
             entries
                 .iter()
-                .map(|(record, _)| (record, locators[&record.id])),
+                .map(|(record, _)| record.borrow())
+                .map(|record| (record, locators[&record.id])),
         )?;
     }
     Ok(PreparedTransactionsFile {
@@ -5136,7 +5141,7 @@ fn refuse_on_a_full_disk(path: &Path) -> io::Result<()> {
 
 fn prepare_transactions_file_streaming(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
 ) -> Result<PreparedTransactionsFile> {
     if let Some(parent) = path.parent() {
         // A live session directory is created by the registry, never by a stale
@@ -5169,6 +5174,7 @@ fn prepare_transactions_file_streaming(
             let mut writer = save_writer(&mut file);
             let mut line = Vec::new();
             for (record, locator) in entries {
+                let record: &TransactionRecord = record.borrow();
                 line.clear();
                 if let Some(locator) = locator {
                     let reader = reader
@@ -5284,7 +5290,7 @@ fn prepare_transactions_file_streaming(
 
 fn write_transactions_file_streaming(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
     annotated: Option<&HashMap<Uuid, u64>>,
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     let mut prepared = prepare_transactions_save(path, entries, annotated, false)?;
@@ -5315,7 +5321,7 @@ fn write_transactions_file_streaming(
 #[cfg(test)]
 fn write_transactions_file(
     path: &Path,
-    records: &[TransactionRecord],
+    records: &[impl Borrow<TransactionRecord>],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     if let Some(parent) = path.parent() {
         create_private_dir_all(parent)
@@ -5331,6 +5337,7 @@ fn write_transactions_file(
         {
             let mut writer = save_writer(&mut file);
             for record in records {
+                let record = record.borrow();
                 let line =
                     serde_json::to_vec(record).context("failed to serialize transaction record")?;
                 locators.insert(
@@ -16541,6 +16548,45 @@ mod tests {
             .await;
         session.persist_state_only().await.unwrap();
         (root, registry, session)
+    }
+
+    // A save had a copy of each body that it was to write, beside the row's.
+    #[tokio::test]
+    async fn a_save_shares_its_rows_and_has_no_later_change_of_them() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let (noted, updated) = (deletion_test_record(1), deletion_test_record(2));
+        let ids = [updated.id, noted.id];
+        let bodies = [&updated, &noted].map(|row| row.request.body_preview.as_ptr());
+        session.store.insert(noted).await;
+        session.store.insert(updated).await;
+        let save = session.store.snapshot_for_persistence(None).await.unwrap();
+        let shared: Vec<_> = (save.iter())
+            .map(|(row, _)| row.request.body_preview.as_ptr())
+            .collect();
+        assert_eq!(shared, bodies);
+
+        let note = Some(Some("late".to_string()));
+        let store = &session.store;
+        store.update_annotations(ids[1], None, note).await.unwrap();
+        let update = |row: &mut TransactionRecord| row.request.body_preview = "late".into();
+        store.update_record(ids[0], update).await.unwrap();
+        assert_eq!(save[1].0.user_note, None);
+        assert_eq!(save[0].0.request.body_preview, "fixture request body 2");
+        drop(save);
+
+        session.persist().await.unwrap();
+        drop(session);
+        drop(registry);
+        let (registry, loaded) = SessionRegistry::load_or_create(&root, 32, 32).unwrap();
+        let rows = [ids[0], ids[1]].map(|id| loaded.store.get(id));
+        let rows = futures_util::future::join_all(rows).await;
+        let [updated, noted] = [&rows[0], &rows[1]].map(|row| row.as_ref().unwrap());
+        assert_eq!(updated.request.body_preview, "late");
+        assert_eq!(noted.request.body_preview, "fixture request body 1");
+        assert_eq!(noted.user_note.as_deref(), Some("late"));
+        drop(loaded);
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -337,7 +337,7 @@ pub struct TransactionStore {
 /// which they were captured. A later live mutation must never adopt its bodies.
 #[derive(Debug)]
 pub struct TransactionPersistenceSnapshot {
-    entries: Vec<(TransactionRecord, Option<crate::session::BodyLocator>)>,
+    entries: Vec<(Arc<TransactionRecord>, Option<crate::session::BodyLocator>)>,
     body_generations: HashMap<Uuid, Uuid>,
     file_generation: Uuid,
     complete_capture: bool,
@@ -358,10 +358,16 @@ impl TransactionPersistenceSnapshot {
     pub(crate) fn annotated_since(&self) -> Option<&HashMap<Uuid, u64>> {
         self.lines_are_rows.then_some(&self.annotated)
     }
+
+    /// Once they are written: the store lets go of the bodies then, and would
+    /// have to copy a row that is still shared.
+    pub(crate) fn let_go_of_rows(&mut self) {
+        self.entries = Vec::new();
+    }
 }
 
 impl std::ops::Deref for TransactionPersistenceSnapshot {
-    type Target = [(TransactionRecord, Option<crate::session::BodyLocator>)];
+    type Target = [(Arc<TransactionRecord>, Option<crate::session::BodyLocator>)];
 
     fn deref(&self) -> &Self::Target {
         &self.entries
@@ -369,7 +375,7 @@ impl std::ops::Deref for TransactionPersistenceSnapshot {
 }
 
 impl IntoIterator for TransactionPersistenceSnapshot {
-    type Item = (TransactionRecord, Option<crate::session::BodyLocator>);
+    type Item = (Arc<TransactionRecord>, Option<crate::session::BodyLocator>);
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -611,8 +617,10 @@ pub(crate) struct ServiceMapMetadataEpoch(Uuid);
 struct StoreInner {
     /// Oldest to newest. New captures append, queries iterate in reverse.
     /// `VecDeque` + `head_offset` makes cap-enforcing `trim_to_max_entries` O(1)
-    /// per evicted record instead of O(N) memmove + `by_id` map rebuild.
-    entries: VecDeque<TransactionRecord>,
+    /// per evicted record instead of O(N) memmove + `by_id` map rebuild. A row
+    /// is shared with a save and a scan that read it: a copy of each for them
+    /// took the memory of all the bodies once more.
+    entries: VecDeque<Arc<TransactionRecord>>,
     summaries: VecDeque<CachedSummary>,
     // Parallel to entries, including duplicate IDs. Only annotations retain a token.
     body_generations: VecDeque<Uuid>,
@@ -1458,7 +1466,7 @@ impl StoreInner {
         let body_generations: VecDeque<Uuid> = entries.iter().map(|_| Uuid::new_v4()).collect();
         Self {
             unread: UnreadIndex::of(&entries),
-            entries: entries.into(),
+            entries: entries.into_iter().map(Arc::new).collect(),
             summaries,
             body_generations,
             head_offset: 0,
@@ -1493,7 +1501,7 @@ impl StoreInner {
             self.by_id.insert(record.id, logical);
             self.locators.remove(&record.id);
             self.body_generations.push_back(Uuid::new_v4());
-            self.entries.push_back(record);
+            self.entries.push_back(Arc::new(record));
             self.summaries.push_back(CachedSummary::new(summary));
             return;
         };
@@ -1501,7 +1509,7 @@ impl StoreInner {
         // Reusing an ID creates a new full record, never a view of the old body.
         self.locators.remove(&record.id);
         self.body_generations.push_back(Uuid::new_v4());
-        self.entries.push_back(record);
+        self.entries.push_back(Arc::new(record));
         self.summaries.push_back(CachedSummary::new(summary));
     }
 
@@ -1775,7 +1783,7 @@ impl TransactionStore {
             if inner.locators.contains_key(&record.id) {
                 match rehydrate_checked(&inner.entries[index], &inner, self.storage_dir.as_deref())
                 {
-                    Ok(full) => inner.entries[index] = full,
+                    Ok(full) => inner.entries[index] = Arc::new(full),
                     Err(error) => {
                         let generation = inner.body_generations[index];
                         inner.unresolved_body_generations.insert(generation);
@@ -1942,7 +1950,7 @@ impl TransactionStore {
             .summaries
             .retain(|cached| !selected.contains(&cached.summary.id));
         inner.locators.retain(|id, _| !selected.contains(id));
-        inner.unread = UnreadIndex::of(&inner.entries);
+        inner.unread = UnreadIndex::of(inner.entries.iter().map(|record| &**record));
         inner.rebase_indices();
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.service_map_structure_epoch = Uuid::new_v4();
@@ -3088,6 +3096,7 @@ impl TransactionStore {
                     locked
                         .entries
                         .iter()
+                        .map(|record| &**record)
                         .zip(locked.body_generations.iter().copied())
                         .rev(),
                     max_records,
@@ -3929,7 +3938,8 @@ impl TransactionStore {
         runtime: &crate::runtime::RuntimeSettingsSnapshot,
     ) -> crate::session::TrafficOverview {
         let inner = self.inner.read().await;
-        crate::session::TrafficOverview::from_records(inner.entries.iter(), runtime)
+        let records = inner.entries.iter().map(|record| &**record);
+        crate::session::TrafficOverview::from_records(records, runtime)
     }
 
     /// The cookies and credentials in the headers of the records that are
@@ -4043,6 +4053,17 @@ impl TransactionStore {
         Some(self.rehydrate(record, &inner))
     }
 
+    /// The record with its bodies, without a copy of those that are in memory.
+    pub(crate) async fn shared(&self, id: Uuid) -> Option<Arc<TransactionRecord>> {
+        let inner = self.inner.read().await;
+        let record = inner.entries.get(inner.index_of(&id)?)?;
+        Some(if inner.locators.contains_key(&id) {
+            Arc::new(self.rehydrate(record, &inner))
+        } else {
+            Arc::clone(record)
+        })
+    }
+
     /// What `read` makes of each of these records that is still here. It sees
     /// them without the bodies that are on disk alone.
     pub async fn read_without_bodies<T>(
@@ -4080,7 +4101,8 @@ impl TransactionStore {
         #[cfg(test)]
         self.newest_reads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().await;
-        inner.entries.iter().rev().find(|it| is(it)).cloned()
+        let newest = inner.entries.iter().rev().find(|it| is(it));
+        newest.map(|it| TransactionRecord::clone(it))
     }
 
     /// Calls `look` with every retained record and its bodies, on several
@@ -4379,7 +4401,7 @@ impl TransactionStore {
                         if !needs_bodies {
                             // URL and headers are always resident in memory; avoid
                             // seeking transactions.ndjson when bodies are unchecked.
-                            Some(record.clone())
+                            Some(Arc::clone(record))
                         } else if inner.is_authoritative(&candidate.id, idx) {
                             rehydrate_checked_reusing_file(
                                 record,
@@ -4388,11 +4410,12 @@ impl TransactionStore {
                                 &mut open_file,
                                 &mut line_buf,
                             )
+                            .map(Arc::new)
                             .ok()
                         } else {
                             // An older duplicate owns its resident body, never
                             // the locator belonging to the newest same-ID row.
-                            Some(record.clone())
+                            Some(Arc::clone(record))
                         }
                     }) {
                         Some(record) => record,
@@ -4522,7 +4545,7 @@ impl TransactionStore {
                 .is_authoritative(&record.id, index)
                 .then(|| inner.locators.get(&record.id).copied())
                 .flatten();
-            entries.push((record.clone(), locator));
+            entries.push((Arc::clone(record), locator));
         }
         let structure = inner.service_map_structure_epoch;
         let in_file = *self.structure_in_file.lock().unwrap();
@@ -4660,7 +4683,7 @@ impl TransactionStore {
             inner.unread.note(&updated_record);
         }
         let is_client_answer = is_answer_to_a_client(&updated_record);
-        inner.entries[index] = updated_record;
+        inner.entries[index] = Arc::new(updated_record);
         self.count_client_answer(is_client_answer);
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.body_generations[index] = Uuid::new_v4();
@@ -4812,7 +4835,7 @@ impl TransactionStore {
         let Some(index) = inner.index_of(&id) else {
             return Ok(None);
         };
-        let Some(record) = inner.entries.get_mut(index) else {
+        let Some(record) = inner.entries.get_mut(index).map(Arc::make_mut) else {
             return Ok(None);
         };
         if let Some(tag) = color_tag {
@@ -4942,8 +4965,12 @@ impl TransactionStore {
         rename()?;
         for index in 0..inner.entries.len() {
             let id = inner.entries[index].id;
-            if locators.contains_key(&id) && inner.is_authoritative(&id, index) {
-                strip_transaction_bodies(&mut inner.entries[index]);
+            // Not each row: one that is shared would be copied for it.
+            if transaction_carries_bodies(&inner.entries[index])
+                && locators.contains_key(&id)
+                && inner.is_authoritative(&id, index)
+            {
+                strip_transaction_bodies(Arc::make_mut(&mut inner.entries[index]));
             }
         }
         inner.locators = locators;
@@ -5175,7 +5202,7 @@ impl TransactionStore {
         locators.retain(|id, _| inner.by_id.contains_key(id));
         for record in inner.entries.iter_mut() {
             if locators.contains_key(&record.id) {
-                strip_transaction_bodies(record);
+                strip_transaction_bodies(Arc::make_mut(record));
             }
         }
         inner.locators = locators;
@@ -5314,9 +5341,10 @@ fn newest_scan_end(summaries: &VecDeque<CachedSummary>, before_sequence: Option<
 }
 
 fn snapshot_entries(inner: &StoreInner, limit: Option<usize>) -> Vec<TransactionRecord> {
+    let rows = (inner.entries.iter().rev()).map(|record| TransactionRecord::clone(record));
     match limit {
-        Some(n) => inner.entries.iter().rev().take(n).cloned().collect(),
-        None => inner.entries.iter().rev().cloned().collect(),
+        Some(n) => rows.take(n).collect(),
+        None => rows.collect(),
     }
 }
 
@@ -8047,6 +8075,7 @@ pub(crate) mod tests {
                 locked
                     .entries
                     .iter()
+                    .map(|record| &**record)
                     .zip(locked.body_generations.iter().copied())
                     .rev(),
                 500,
@@ -8314,6 +8343,7 @@ pub(crate) mod tests {
                         locked
                             .entries
                             .iter()
+                            .map(|record| &**record)
                             .zip(locked.body_generations.iter().copied())
                             .rev(),
                         max_records,
@@ -8397,6 +8427,7 @@ pub(crate) mod tests {
                         locked
                             .entries
                             .iter()
+                            .map(|record| &**record)
                             .zip(locked.body_generations.iter().copied())
                             .rev(),
                         max_records,
@@ -8475,6 +8506,7 @@ pub(crate) mod tests {
                         locked
                             .entries
                             .iter()
+                            .map(|record| &**record)
                             .zip(locked.body_generations.iter().copied())
                             .rev(),
                         max_records,
@@ -13919,7 +13951,8 @@ pub(crate) mod tests {
             list.sort_by_key(|row| row.0);
             assert_eq!(list, left, "step {step}");
             let inner = store.inner.read().await;
-            assert_eq!(inner.unread, UnreadIndex::of(&inner.entries), "step {step}");
+            let rows = inner.entries.iter().map(|record| &**record);
+            assert_eq!(inner.unread, UnreadIndex::of(rows), "step {step}");
         }
     }
 

@@ -7755,16 +7755,18 @@ pub(crate) async fn store_record_and_scan_unconditionally(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
-    let insert_outcome =
-        insert_transaction_quiet(session, record.clone(), "captured transaction").await;
-    scan_record_for_session(state, session, record);
+    let id = record.id;
+    let insert_outcome = insert_transaction_quiet(session, record, "captured transaction").await;
+    if let Some(record) = session.store.shared(id).await {
+        scan_record_for_session(state, session, record);
+    }
     persist_transaction_insert_outcome(state, session, insert_outcome).await;
 }
 
 fn scan_record_for_session(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
-    record: TransactionRecord,
+    record: Arc<TransactionRecord>,
 ) {
     let scanner = session.scanner.clone();
     let scan_generation = scanner.clear_generation();
@@ -7817,7 +7819,7 @@ fn scan_record_for_session(
 /// pool, and a record that finds no free permit skips it for Rescan.
 async fn known_vulnerability_findings(
     vulndata: &crate::vulndata::VulnData,
-    record: &TransactionRecord,
+    record: &Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     let Some(index) = vulndata.index() else {
         return Vec::new();
@@ -7828,7 +7830,7 @@ async fn known_vulnerability_findings(
     let Some(permit) = vulndata.try_permit() else {
         return Vec::new();
     };
-    let record = record.clone();
+    let record = Arc::clone(record);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         crate::vulndata::findings::for_record(&index, &record)
@@ -7841,7 +7843,7 @@ async fn known_vulnerability_findings(
 /// same rules: on the blocking pool, and only where a permit is free.
 async fn known_jwt_secret_findings(
     scanner: &Arc<crate::scanner::ScannerStore>,
-    record: &TransactionRecord,
+    record: &Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     if !crate::scanner::jwt_secrets::may_have_a_token(record) {
         return Vec::new();
@@ -7849,7 +7851,7 @@ async fn known_jwt_secret_findings(
     let Some(permit) = crate::scanner::jwt_secrets::try_permit() else {
         return Vec::new();
     };
-    let (scanner, record) = (Arc::clone(scanner), record.clone());
+    let (scanner, record) = (Arc::clone(scanner), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         scanner.jwt_secrets.findings(&record)
@@ -7862,14 +7864,14 @@ async fn known_jwt_secret_findings(
 /// blocking pool too: earlier pages of the endpoint are read for them.
 async fn returned_input_findings(
     session: &Arc<SessionContext>,
-    record: &TransactionRecord,
+    record: &Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     use crate::scanner::returned_input::{findings, may_come_back, permit};
     if !may_come_back(record) {
         return Vec::new();
     }
     let permit = permit().await;
-    let (session, record) = (Arc::clone(session), record.clone());
+    let (session, record) = (Arc::clone(session), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         findings(&session.store, &record, |finding| {
@@ -7887,7 +7889,7 @@ async fn returned_input_findings(
 async fn passive_template_findings(
     templates: &crate::templates::library::TemplateLibrary,
     session: &SessionContext,
-    record: TransactionRecord,
+    record: Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     let Some(set) = templates.passive_set() else {
         return Vec::new();
@@ -9222,18 +9224,19 @@ impl StreamedRecordContext {
             )
             .await
             {
-                let mut scan_record = record;
-                scan_record.id = record_id;
                 // A streamed response finishes a record stored when it began,
                 // so it tells the auto scan here, as store_record_and_scan does.
                 crate::templates::scan::observe(
                     &self.state,
                     &self.session,
-                    &scan_record.scheme,
-                    &scan_record.host,
+                    &record.scheme,
+                    &record.host,
                 )
                 .await;
-                scan_record_for_session(&self.state, &self.session, scan_record);
+                drop(record);
+                if let Some(record) = self.session.store.shared(record_id).await {
+                    scan_record_for_session(&self.state, &self.session, record);
+                }
             }
             // No row to finish: it was cleared or deleted while the response
             // ran, and stays so.
