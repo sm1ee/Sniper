@@ -330,11 +330,11 @@ async fn a_write_that_any_site_can_send() {
                     "application/json",
                     r#"{"user":{"name":"eve","csrfToken":"x"},"n":12345678901234567890}"#,
                 ),
-                "/me?nonce=9f8e7d6c5b4a&of=7",
+                "/me?_csrf=9f8e7d6c5b4a&of=7",
             ),
             Some(NONE),
             "high",
-            "It went as text/plain, without nonce, csrfToken.",
+            "It went as text/plain, without _csrf, csrfToken.",
             took_name,
         ),
         (
@@ -533,7 +533,7 @@ async fn a_write_that_no_other_site_can_send() {
             "",
             "",
         ),
-        // No name tells it, but the cookie has it too.
+        // The cookie has it too, and that of a cart is what the write is about.
         (
             "a cookie that is sent twice",
             |it| {
@@ -546,9 +546,9 @@ async fn a_write_that_no_other_site_can_send() {
                 write.headers[0].1 = twice;
                 write
             },
-            "refused",
-            "",
-            "It went without page_key. HTTP has no Set-Cookie of guard, so whether a browser sends it from another site is not known.",
+            "unclear",
+            "It took effect. Another site can do the same if it can know or choose page_key",
+            "HTTP has no Set-Cookie of guard, so whether a browser sends it from another site is not known.",
         ),
         // The page before it has it in a hidden field.
         (
@@ -686,7 +686,8 @@ async fn a_write_that_no_other_site_can_send() {
     let mut wrong = Vec::new();
     for (name, writes, looks, write, verdict, why, went) in table {
         let site = Site::with(writes, looks).await;
-        let page = r#"<form><input type="hidden" name="page_key" value="4f3a8b1c0d9e8f7a"></form>"#;
+        let page = r#"<form><input type="hidden" name="page_key" value="4f3a8b1c0d9e8f7a">
+            <input type="hidden" name="_token" value="9f8e7d6c5b4a"></form>"#;
         let kind = ("content-type", "text/html; charset=utf-8");
         site.captured("/profile", &[("cookie", ADA)], &[kind], page)
             .await;
@@ -858,55 +859,164 @@ async fn a_stopped_forgery_goes_out_no_second_time() {
 }
 
 /// A server that takes a field that is not there for all, as Prisma does with
-/// `id: undefined`, deleted every note for one.
+/// `id: undefined`, deleted every note for one. So only what HTTP has under a
+/// name against forgery stays behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_goes_out_with_what_it_is_about() {
-    let one = "cm5a1b2c30001qz8xk3f7d9e2";
-    let bodies: [(&str, &str, &str); 6] = [
-        (FORM, "note=cm5a1b2c30001qz8xk3f7d9e2", ""),
+    let json = "application/json";
+    let share = "token=7d1f0a9c3b5e2864";
+    let row = r#"<form action="/shares/delete"><input type="hidden" name="token" value="7d1f0a9c3b5e2864"></form>"#;
+    let given = r#"<input type="hidden" name="_token" value="9f8e7d6c5b4a">"#;
+    let given_twice = r#"<input name='profile[_token]' type=hidden value='9f8e7d6c5b4a'>"#;
+    let meta = r#"<meta name="csrf-token" content="7d1f0a9c3b5e2864">"#;
+    let about = r#"<input type="hidden" name="_csrf" data-value="7d1f0a9c3b5e2864" value="1">"#;
+    let member = r#"<input type="hidden" name="member" value="cm5a1b2c30001qz8xk3f7d9e2">
+        <input type="hidden" name="member" value="4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c">"#;
+    // What the page has, what the request has beside its cookie, and the body
+    // with what goes out of it.
+    let table: Vec<(&str, Option<(&str, &str)>, &str, &str, &str)> = vec![
+        ("", None, FORM, "note=cm5a1b2c30001qz8xk3f7d9e2", ""),
         (
+            given,
+            None,
             FORM,
             "note=cm5a1b2c30001qz8xk3f7d9e2&_token=9f8e7d6c5b4a",
             "&_token=9f8e7d6c5b4a",
         ),
         (
-            "application/json",
+            "",
+            None,
+            json,
             r#"{"notes":["507f1f77bcf86cd799439011"],"state":"deleted"}"#,
             "",
         ),
-        (FORM, "member=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c", ""),
         (
+            member,
+            None,
+            FORM,
+            "member=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c",
+            "",
+        ),
+        (
+            "",
+            None,
             FORM,
             "target=https%3A%2F%2Fhooks.example.org%2Fa1B2c3D4e5F6g7H8i9J0k1",
             "",
         ),
         (
+            "",
+            None,
             FORM,
             "user%5Bpassword%5D=Evil12345&user%5Bpassword_confirmation%5D=Evil12345",
             "",
         ),
+        // A token that is what the write is about: of a share, an invitation, an
+        // app, the sign-in of another device, a cart.
+        ("", None, FORM, share, ""),
+        (row, None, FORM, share, ""),
+        (about, None, FORM, share, ""),
+        (
+            given,
+            None,
+            json,
+            r#"{"inviteToken":"7d1f0a9c3b5e2864"}"#,
+            "",
+        ),
+        (given, None, FORM, "_token=7d1f0a9c3b5e2864", ""),
+        (
+            "",
+            Some((
+                "cookie",
+                "sid=3f9a8b7c6d5e4f3a2b1c; cart_token=7d1f0a9c3b5e2864",
+            )),
+            FORM,
+            "cart_token=7d1f0a9c3b5e2864",
+            "",
+        ),
+        (
+            "",
+            Some((
+                "cookie",
+                "sid=3f9a8b7c6d5e4f3a2b1c; cart=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c",
+            )),
+            FORM,
+            "cart=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c",
+            "",
+        ),
+        ("", None, FORM, "session=3f9a8b7c6d5e4f3a2b1c", ""),
+        (
+            "",
+            Some(("x-cart-token", "7d1f0a9c3b5e2864")),
+            FORM,
+            share,
+            "",
+        ),
+        // The same beside one that is against forgery, or as one.
+        (
+            given,
+            None,
+            FORM,
+            "_token=9f8e7d6c5b4a&token=7d1f0a9c3b5e2864",
+            "_token=9f8e7d6c5b4a&",
+        ),
+        (
+            given_twice,
+            None,
+            FORM,
+            "profile%5Bname%5D=eve&profile%5B_token%5D=9f8e7d6c5b4a",
+            "&profile%5B_token%5D=9f8e7d6c5b4a",
+        ),
+        (
+            meta,
+            None,
+            FORM,
+            "name=eve&token=7d1f0a9c3b5e2864",
+            "&token=7d1f0a9c3b5e2864",
+        ),
+        (
+            "",
+            Some(("x-csrf-token", "7d1f0a9c3b5e2864")),
+            FORM,
+            "name=eve&token=7d1f0a9c3b5e2864",
+            "&token=7d1f0a9c3b5e2864",
+        ),
+        (
+            "",
+            Some((
+                "cookie",
+                "sid=3f9a8b7c6d5e4f3a2b1c; XSRF-TOKEN=7d1f0a9c%2F3b5e2864",
+            )),
+            FORM,
+            "name=eve&token=7d1f0a9c/3b5e2864",
+            "&token=7d1f0a9c/3b5e2864",
+        ),
     ];
-    for (kind, body, out) in bodies {
-        let site = Site::with(|it| it.does(true), |it| it.shows()).await;
-        let page = format!(
-            r#"<input type="hidden" name="member" value="{one}">
-            <input type="hidden" name="member" value="4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c">"#
-        );
-        site.captured(
-            "/team",
-            &[("cookie", ADA)],
-            &[("content-type", "text/html")],
-            &page,
-        )
-        .await;
-        site.captured("/login", &[], &[("set-cookie", NONE)], "")
-            .await;
-        site.captured("/me", &[("cookie", ADA)], &[], "").await;
-        let answer = site.asked(&typed(kind, body), false).await.unwrap();
-        let writes = site.writes();
-        assert_eq!(writes.len(), 1, "{body}: {answer}");
-        assert_eq!(writes[0].2, body.replace(out, ""), "{answer}");
-    }
+    let all = table
+        .into_iter()
+        .map(|(page, has, kind, body, out)| async move {
+            let site = Site::with(|it| it.does(true), |it| it.shows()).await;
+            let html = [("content-type", "text/html")];
+            site.captured("/team", &[("cookie", ADA)], &html, page)
+                .await;
+            site.captured("/login", &[], &[("set-cookie", NONE)], "")
+                .await;
+            site.captured("/me", &[("cookie", ADA)], &[], "").await;
+            let mut write = typed(kind, body);
+            match has {
+                Some(("cookie", cookie)) => write.headers[0].1 = cookie,
+                Some((name, value)) => write = also(write, name, value),
+                None => {}
+            }
+            let answer = site.asked(&write, false).await.unwrap();
+            let writes = site.writes();
+            assert_eq!(writes.len(), 1, "{body}: {answer}");
+            let went = body.replace(out, "");
+            (writes[0].2 != went).then(|| format!("{body}\n  went {}: {answer}", writes[0].2))
+        });
+    let wrong = futures_util::future::join_all(all).await;
+    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -919,6 +1029,7 @@ fn what_is_a_token_and_what_is_not() {
     }
     use Way::*;
     let known = Known {
+        against: ["9f8e7d6c5b4a"].map(String::from).into(),
         cookies: ["7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", "ada"]
             .map(String::from)
             .into(),
@@ -931,9 +1042,13 @@ fn what_is_a_token_and_what_is_not() {
         ("__RequestVerificationToken", "x", Out),
         ("authenticity_token", "x", Out),
         ("_token", "9f8e7d6c5b4a", Out),
-        ("user_token", "9f8e7d6c5b4a", Out),
-        ("_wpnonce", "a1b2c3d4e5", Out),
-        ("state", "9f8e7d6c5b4a", Out),
+        ("profile[_token]", "9f8e7d6c5b4a", Out),
+        // HTTP does not have it under such a name: it can be of a share.
+        ("token", "7d1f0a9c3b5e", Unsure),
+        ("profile[_token]", "7d1f0a9c3b5e", Unsure),
+        ("inviteToken", "7d1f0a9c3b5e", Unsure),
+        ("_wpnonce", "a1b2c3d4e5", Unsure),
+        ("state", "7d1f0a9c3b5e", Unsure),
         // Words, and what the write is about.
         ("state", "cancelled", Stays),
         ("state", "in transit 2", Stays),
@@ -947,7 +1062,7 @@ fn what_is_a_token_and_what_is_not() {
         ("guard", random, Unsure),
         ("guard", "4f3a8b1c0d9e8f7a", Unsure),
         ("order_id", "4f3a8b1c0d9e8f7a", Stays),
-        ("session_id", "7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", Out),
+        ("session_id", "7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", Unsure),
         ("name", "ada", Stays),
         // The names of things in a database, and a place that anybody can choose.
         ("order", "507f1f77bcf86cd799439011", Stays),

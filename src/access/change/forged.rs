@@ -188,12 +188,18 @@ fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
 
 // ── What a page of another site does not know ──
 
-/// Where a token stands besides in the request.
+/// Where the values of the request stand besides in HTTP.
 struct Known {
+    /// Under a name against forgery.
+    against: HashSet<String>,
     cookies: HashSet<String>,
-    /// In the hidden fields of the pages before it.
+    /// In the hidden fields and the meta tags of the pages before it.
     hidden: HashSet<String>,
 }
+
+/// What Laravel and Symfony, WordPress, Moodle and Jira call such a token in their
+/// pages. A plain `token` is there for a share or an invitation too.
+const IN_A_PAGE: [&str; 4] = ["_token", "_wpnonce", "sesskey", "atl_token"];
 
 /// Whether it is something that only the person knows. A new password is what
 /// somebody else chooses.
@@ -202,6 +208,34 @@ fn is_the_persons(name: &str, value: &str) -> bool {
     let is_code = (4..=8).contains(&value.len()) && value.bytes().all(|it| it.is_ascii_digit());
     has(&["passw", "passphrase", "passcode", "pwd"]) && !has(&["new", "confirm", "repeat"])
         || is_code && has(&["otp", "mfa", "2fa", "sms", "verif"])
+}
+
+/// `_token` of `profile[_token]`.
+fn last_name(name: &str) -> String {
+    also::in_form(name).1.to_ascii_lowercase()
+}
+
+/// The fields and the meta tags of a page that have a value: the name, the value,
+/// and whether the page does not show it.
+fn given(page: &str) -> impl Iterator<Item = (&str, &str, bool)> {
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<(?:input|meta)\b[^>]*>").expect("a valid pattern"));
+    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+        let attribute = r#"(?is)[\s"'](name|value|content|type)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)"#;
+        Regex::new(attribute).expect("a valid pattern")
+    });
+    TAG.find_iter(page).filter_map(|tag| {
+        let mut its = HashMap::new();
+        for it in ATTRIBUTE.captures_iter(tag.as_str()) {
+            let [name, value] = [1, 2].map(|at| it.get(at).map_or("", |it| it.as_str()));
+            let value = value.trim_matches(['"', '\'']);
+            its.entry(name.to_ascii_lowercase()).or_insert(value);
+        }
+        let of = |name: &str| its.get(name).copied();
+        let is_hidden = of("content").is_some()
+            || of("type").is_some_and(|it| it.eq_ignore_ascii_case("hidden"));
+        Some((of("name")?, of("value").or(of("content"))?, is_hidden))
+    })
 }
 
 /// Long, with letters and digits in one word.
@@ -220,17 +254,27 @@ impl Known {
             let mut pairs = url::form_urlencoded::parse(value.as_bytes());
             pairs.next().map_or(String::new(), |it| it.0.into_owned())
         };
-        let headers = write.headers.iter();
-        let sent = headers.filter(|it| it.name.eq_ignore_ascii_case("cookie"));
-        let pairs = sent.flat_map(|it| it.value.split(';'));
-        let values = pairs.filter_map(|it| Some(it.split_once('=')?.1.trim()));
-        let cookies = values
-            .flat_map(|it| [it.to_string(), decoded(it)])
-            .collect();
+        let (mut against, mut cookies) = (HashSet::new(), HashSet::new());
+        for header in &write.headers {
+            if is_against_forgery(&header.name) {
+                against.insert(header.value.trim().to_string());
+            }
+            if !header.name.eq_ignore_ascii_case("cookie") {
+                continue;
+            }
+            let pairs = header.value.split(';').filter_map(|it| it.split_once('='));
+            for (name, value) in pairs {
+                let both = [value.trim().to_string(), decoded(value.trim())];
+                if is_against_forgery(name) {
+                    against.extend(both.clone());
+                }
+                cookies.extend(both);
+            }
+        }
 
         let values = all_sent(write).into_iter();
         let values = values.map(|it| unquoted(&it.1).to_string());
-        let values: HashSet<String> = values.filter(|it| is_made(it, 16)).collect();
+        let values: HashSet<String> = values.filter(|it| is_made(it, 8)).collect();
         let mut hidden = HashSet::new();
         if !values.is_empty() {
             let host = write.host.clone();
@@ -242,42 +286,54 @@ impl Known {
             let ids: Vec<_> = ids.collect();
             let pages = session.store.read_without_bodies(&ids, is_page).await;
             let pages = pages.into_iter().flatten().take(MOST_PAGES).collect();
-            let read = move |hidden: &mut HashSet<String>, page: &TransactionRecord| {
-                static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(r"(?is)<input\b[^>]*\bhidden\b[^>]*>").expect("a valid pattern")
-                });
+            let read = move |found: &mut [HashSet<String>; 2], page: &TransactionRecord| {
                 let page = text(page.response.as_ref()).unwrap_or_default();
-                for field in FIELD.find_iter(&page) {
-                    let its = values.iter().filter(|it| field.as_str().contains(&***it));
-                    hidden.extend(its.cloned());
+                for (name, value, is_hidden) in given(&page) {
+                    if !values.contains(value) {
+                        continue;
+                    }
+                    let is_token = is_hidden && IN_A_PAGE.contains(&&*last_name(name));
+                    if is_token || is_against_forgery(name) {
+                        found[0].insert(value.to_string());
+                    } else if is_hidden {
+                        found[1].insert(value.to_string());
+                    }
                 }
             };
-            let read = session.store.visit_these(pages, HashSet::new(), read);
-            hidden = read.await.unwrap_or_default().0;
+            let read = session.store.visit_these(pages, Default::default(), read);
+            let [shown, others] = read.await.unwrap_or_default().0;
+            against.extend(shown);
+            hidden = others;
         }
-        Self { cookies, hidden }
+        Self {
+            against,
+            cookies,
+            hidden,
+        }
     }
 
-    /// Whether it is there against forgery, so that the write goes out without it.
-    /// All else stays: without the note that it names, a delete can be one of all.
+    /// Whether HTTP shows that it is there against forgery, so that the write goes
+    /// out without it. All else stays: without the note that it names, or the
+    /// share whose token it is, a delete can be one of all.
     fn is_token(&self, name: &str, value: &str) -> bool {
-        let short = plain(name);
-        let is_named = short.ends_with("token")
-            || short.ends_with("nonce")
-            || matches!(&*short, "state" | "formkey" | "sesskey");
-        is_against_forgery(name)
-            || is_named && is_made(value, 8)
-            || is_made(value, 16) && self.cookies.contains(value)
+        is_against_forgery(name) || is_made(value, 8) && self.against.contains(value)
     }
 
     /// Whether a page of another site may not know it: a password, a code, or what
     /// looks made up. It can be a token too, or what such a page would choose itself.
     fn is_unsure(&self, name: &str, value: &str) -> bool {
-        let short = plain(name);
+        let short = plain(&last_name(name));
+        let is_named = short.ends_with("token")
+            || short.ends_with("nonce")
+            || matches!(&*short, "state" | "formkey" | "sesskey");
         // An id is what the write is about, however it looks.
         let is_id = short.trim_end_matches('s').ends_with("id");
-        let is_made_up = is_secret(name, value) && !is_an_id(value);
-        is_the_persons(&short, value) || !is_id && (is_made_up || self.hidden.contains(value))
+        let is_made_up = is_secret(name, value) && !is_an_id(value)
+            || is_made(value, 16) && self.hidden.contains(value);
+        is_the_persons(&short, value)
+            || is_named && is_made(value, 8)
+            || is_made(value, 16) && self.cookies.contains(value)
+            || !is_id && is_made_up
     }
 
     /// A query, or the body of a form.
