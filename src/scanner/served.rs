@@ -742,7 +742,7 @@ const FOR_DEVELOPERS: &[(&str, &str, Severity, &str, &str)] = &[
     ),
 ];
 const ARCHIVE: &str = "Archive of the app exposed";
-const DEVICE: &str = "Settings of a network device exposed";
+pub(super) const DEVICE: &str = "Settings of a network device exposed";
 const DEVICE_IS: &str = "This file sets up a firewall, a router or a switch. It has the addresses and the rules of the network, the names of its administrators with their passwords, and the keys of its VPN. Most of these are only encoded, or are hashes that can be guessed offline.";
 const DEBUGGER: &str = "Debugger exposed";
 const DEBUGGER_IS: &str = "A debugger of Node.js or of a browser answers here. Whoever connects to its WebSocket runs code on that machine.";

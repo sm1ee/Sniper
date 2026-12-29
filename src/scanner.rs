@@ -25,6 +25,7 @@ use crate::{
 mod credentials;
 mod debug_pages;
 mod failures;
+mod hidden_values;
 pub(crate) mod jwt_secrets;
 mod leaks;
 mod quoted;
@@ -3036,6 +3037,10 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
             let mut groups = captures.iter().skip(1).flatten();
             let secret = groups.next().or(captures.get(0)).expect("whole match");
             let (start, rest) = (secret.start(), &text[secret.end()..]);
+            // `const password: string = `
+            if ["String", "str", "string"].contains(&secret.as_str()) {
+                continue;
+            }
             if label == "Private Key" {
                 let end = rest.find("-----END").unwrap_or(rest.len());
                 let key = text[start..secret.end() + end].trim_end();
@@ -3071,6 +3076,16 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
     }
     found.extend(whole);
     found.extend(credentials::secrets(text, title));
+    // A name and its password in the header of a request, or in a call of curl.
+    static BASIC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bbasic +([a-z0-9+/]{6,}={0,2})").expect("valid header"));
+    let of_a_name = |it: &str| STANDARD.decode(it).is_ok_and(|it| it.contains(&b':'));
+    let pairs = BASIC.captures_iter(text).filter_map(|it| it.get(1));
+    found.extend(
+        pairs
+            .filter(|it| of_a_name(it.as_str()))
+            .map(|it| it.range()),
+    );
     found
 }
 

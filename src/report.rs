@@ -78,18 +78,19 @@ async fn markdown(
 ) -> String {
     // Zeros stand for what is hidden until the end. The first `head` bytes are
     // headers.
-    let hide = |text: String, head: usize| async move {
+    let mut titles = vec![finding.title.clone()];
+    let hide = async |text: String, head: usize, titles: &[String]| {
         let text = text.replace('\0', " ");
         let shown = state.unseen_in(session, &text).await.blank(&text, head);
         let mut shown = shown.into_bytes();
-        for secret in scanner::secrets_in(&text, &finding.title) {
+        for secret in titles.iter().flat_map(|it| scanner::secrets_in(&text, it)) {
             shown[secret].fill(0);
         }
         String::from_utf8(shown).expect("whole letters")
     };
     let title: Vec<_> = finding.title.split_whitespace().collect();
-    let title = without_tags(&hide(title.join(" "), 0).await);
-    let path = hide(finding.path.clone(), 0).await;
+    let title = without_tags(&hide(title.join(" "), 0, &titles).await);
+    let path = hide(finding.path.clone(), 0, &titles).await;
     let host = host_without_default_port(&finding.host, &finding.scheme);
     let mut head = format!(
         "# {title}\n\nSeverity: {:?} · Host: {host} · Path: {}\n",
@@ -97,11 +98,11 @@ async fn markdown(
         code(&cut_line(&path, 0)),
     );
     if !finding.also_at.is_empty() {
-        let also = hide(finding.also_at.join("\n"), 0).await;
+        let also = hide(finding.also_at.join("\n"), 0, &titles).await;
         let also: Vec<_> = also.lines().map(|at| code(&cut_line(at, 0))).collect();
         head += &format!("\nAlso at: {}\n", also.join(", "));
     }
-    let [summary, impact, fix] = parts(&hide(finding.detail.clone(), 0).await);
+    let [summary, impact, fix] = parts(&hide(finding.detail.clone(), 0, &titles).await);
     head += &section("Summary", &summary);
 
     let mut rest = String::new();
@@ -116,6 +117,12 @@ async fn markdown(
         if scanner::response_is_snipers_own(&record) {
             record.response = None;
         }
+        // What one finding of an answer hides, the report of each other does.
+        let config = scanner::ScannerConfig::default();
+        let also = scanner::scan_transaction(&record, &config).into_iter();
+        titles.extend(also.map(|it| it.title));
+        titles.sort();
+        titles.dedup();
         let response = record.response.as_mut();
         // Whether the line of the finding is still that line. `&` reads both.
         let is_as_scanned =
@@ -123,7 +130,7 @@ async fn markdown(
 
         let (mut text, start) = message(&record, true).unwrap_or_default();
         keep_around(&mut text, start, start);
-        let request = hide(text, start).await;
+        let request = hide(text, start, &titles).await;
         let host = host_without_default_port(&record.host, &record.scheme);
         head += &format!(
             "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`:\n\n{}",
@@ -136,12 +143,21 @@ async fn markdown(
                 .or_else(|| scanner::infer_finding_location(&record, finding))
                 .filter(|location| location.side == "response");
             let line = location.as_ref().and_then(|location| location.line);
-            let at = place(&text, line.unwrap_or(1), finding);
-            let at = keep_around(&mut text, start, at);
+            let was_at = place(&text, line.unwrap_or(1), finding);
             // Of the file alone: a summary with the word "password" says none.
+            let at = keep_around(&mut text, start, was_at);
+            // Code has names where a table or a file of settings has values.
+            let is_code = |it: &&String| it.ends_with(" source code in response");
+            let of_code: Vec<_> = titles.iter().filter(is_code).collect();
+            let is_told = |it: &&String| of_code.is_empty() || of_code.contains(it);
+            let of_a_file = |it| scanner::secrets_of_a_file(&text[start..], it);
             // As it was, or `hide` takes away the name that a value has.
-            let secrets = scanner::secrets_of_a_file(&text[start..], &finding.title);
-            let mut shown = hide(text, start).await.into_bytes();
+            let secrets: Vec<_> = titles
+                .iter()
+                .filter(is_told)
+                .flat_map(|it| of_a_file(it))
+                .collect();
+            let mut shown = hide(text, start, &titles).await.into_bytes();
             for secret in secrets {
                 shown[start..][secret].fill(0);
             }
@@ -812,14 +828,15 @@ Check the owner.
             ("History of a shell exposed", "cd /srv\nmysql -u root -p«made-up» shop\ncurl -u shop:«made-up» https://example.com/"),
             ("Password hash file exposed", "root:«$6$abcdefgh$LONG»:19000:0:99999:7:::\nadmin:«$apr1$abcdefgh$LONG»"),
             ("Database dump exposed", "INSERT INTO users VALUES (1,'someone@example.com','«$2y$10$LONG»');"),
-            ("Environment of a process in response", "{\"text\":\"PATH=/bin\\u0000DB_PASSWORD=«made-up»\\u0000HOME=/root\"}"),
+            // The rule for passwords reads on to the quote.
+            ("Environment of a process in response", "{\"text\":\"PATH=/bin\\u0000DB_PASSWORD=«made-up\\u0000HOME=/root»\"}"),
             ("phpinfo() page exposed", "<tr><td class=\"e\">DB_PASSWORD </td><td class=\"v\">«made-up» </td></tr>"),
             // A table has them under a name in its first line, whatever they
             // are and whatever the finding is about.
             ("Passwords in a table in response", "id,name,password\n1,Ann,«made-up-7Q»\n2,Bob,«sunshine»\n3,\"Carl, C\",\"«a,\"\"b»\"\n4,Dan,«1»\n5,Eve,\n6,Finn"),
             ("A list of users", "login;pwd_hash;role\nann;«made up»;admin"),
             // A type stands between the name and the value.
-            ("TypeScript source code in response", "const password: string = '«made-up»';\nexport const DB_PASSWORD = `«made-up»`;\nif (password === '«made-up»') {}"),
+            ("TypeScript source code in response", "const password: string = '«made-up»';\nexport const DB_PASSWORD = «`made-up`;»\nif (password === '«made-up»') {}"),
             ("Rust source code in response", "pub const PASSWORD: &str = \"«made-up»\";"),
             ("Clojure source code in response", "(ns shop.db)\n(def password \"«made-up»\")"),
             ("Go source code in response", "var password string = \"«made-up»\""),
@@ -833,6 +850,27 @@ Check the owner.
             ("Settings of a Java app exposed", "<property name=\"password\"><value>«made-up»</value></property>"),
             ("Password in XML in response", "<a><user>ann</user><password>«made up»</password><Token>«a»</Token></a>"),
             ("Environment of a process exposed", "SMTP_HOST=db01\nSMTP_PW=«made-up»"),
+            // Behind a letter, a type or a call, and in a list.
+            ("Python source code in response", "app.secret_key = b'«made-up»'\nJWT_SECRET = r\"«made-up»\"\nTOKEN = f\"«made-up»\"\nPASSWORDS = [\"«made-up»\", \"«word»\"]\nDB_PASSWORD = os.getenv(\"DB_PASSWORD\", \"«made-up»\")\nUSERS = {\"ann\": \"«Made-Up-9»\"}\nNAME = 'orders'"),
+            ("C# source code in response", "var password = @\"«made-up»\";\nvar token = $\"«made-up»\";\nvar name = @\"orders\";"),
+            ("Go source code in response", "const dsn = \"root:«made-up»@tcp(db:3306)/shop\"\nvar jwtKey = []byte(\"«made-up»\")\nvar local = \"shop:«made/up»@unix(/tmp/a.sock)/shop\""),
+            ("PHP source code in response", "$auth = base64_encode('«ann:made-up»');\nlogin('ann', '«Made-Up-9»');\n$dsn = 'host=db01;password=«made-up»';"),
+            ("Ruby source code in response", "TOKEN = %q(«Made-Up-9»)\nNAME = %q(orders)"),
+            // What no word of a list tells: in the settings of a server the
+            // values that are known to be harmless are those that stay.
+            (env, "APP_NAME=shop\nMASTERKEY=«kettle»\nADMIN_PIN=«482913»\nSENTRY_DSN=«https://abc@example.com/1»\nDEBUG=true\nWORKERS=4\nPUSHER_CRED=«x»\nDB_PORT=5432\nREDIS_URL=redis://db01:6379"),
+            ("Settings of a Spring app exposed", "shop.name=orders\nshop.signing=«kettle»\nserver.port=8080"),
+            ("Settings with a password exposed", "db:\n  host: db01\n  bind_pw: «kettle»\n  pepper: \"«kettle»\"\nlog:\n  level: info"),
+            ("Docker Compose file with a password exposed", "  image: mysql:8\n  command: [\"app\",\"--password\",\"«made-up»\"]\n  environment:\n    - DB_HOST=db01\n    - PEPPER=«kettle»"),
+            ("Database dump exposed", "INSERT INTO users VALUES (1,'ann@example.com','«Made-Up-9»');"),
+            ("Settings of a network device exposed", "version 15.2\nhostname edge-r1\nenable secret «5 $1$mERr$LONG»\nusername ann privilege 15 password «0 kettle»\nradius-server key «kettle»\ncrypto isakmp key «monkey» address 203.0.113.7\nsnmp-server community «kettle» RO\nsnmp-server host 10.0.0.9 version 2c «kettle»\ninterface GigabitEthernet0/1\n ip ospf message-digest-key «1 md5 kettle»\nend"),
+            ("Settings of a network device exposed", "hostname \"sw1\"\nsnmp-server community \"«kettle»\" unrestricted\nradius-server host 10.0.0.9 key \"«kettle»\""),
+            ("Settings of a network device exposed", "/interface ovpn-server server\nset enabled=yes ipsec-secret=«kettle use-ipsec=yes»\n/snmp community\nset [ find default=yes ] name=«kettle»\n/ip address\nadd address=10.0.0.1/24 interface=ether1"),
+            ("Settings of a network device exposed", "<pfsense>\n<version>21.7</version>\n<rocommunity>«kettle»</rocommunity>\n<prv>«LONG»</prv>\n<tls>«kettle»</tls>\n</pfsense>"),
+            ("Settings of a network device exposed", "set system host-name edge\nset snmp community «kettle» authorization «read-only»\nset security ike policy p pre-shared-key «ascii-text \"kettle\"»"),
+            ("History of a shell exposed", "cd /srv\nredis-cli -a «made-up» ping\nldapsearch -x -w «made-up» -b dc=x\nsmbclient //fs/a -U ann%«made-up»\nsqlplus ann/«made-up»@db01\necho \"«kettle»\" | sudo -S ls\n./deploy --token «kettle --host db01»\nmysqladmin -u root password «kettle»"),
+            ("Password of a command in response", "+ docker login -u ci -p «made-up» example.com\n+ ./deploy --token «kettle» --host db01"),
+            ("Password in a setting in response", "[{\"name\":\"DB_PASSWORD\",\"value\":\"«Made-Up-9»\"},{\"name\":\"DB_PASS\",\"value\":\"«kettle»\"},{\"name\":\"DB_HOST\",\"value\":\"db01\"}]"),
             // It is about no file, and says so of itself.
             ("Verbose answer", "password = 'made-up'"),
         ] {

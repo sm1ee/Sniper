@@ -10,8 +10,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::{Regex, RegexSet};
 
 use super::{
-    credentials, evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
-    location_for_line, make_finding, next_char_boundary, percent_decode, previous_char_boundary,
+    credentials, evidence_window, hidden_values, is_binary_body, is_comment_finding,
+    javascript_or_css_response, location_for_line, make_finding, next_char_boundary,
+    percent_decode, previous_char_boundary,
     quoted::{is_kept_for_others, Answer},
     response_can_contain_html_comments, response_mime_essence,
     returned_input::values,
@@ -823,14 +824,62 @@ fn code_at(text: &str, sign: Range<usize>, language: &str) -> String {
     truncate_evidence(shown.trim(), 120)
 }
 
+/// What the title of a finding has in it where the file is made of settings.
+const OF_SETTINGS: &[&str] = &[
+    ".env",
+    "Backup copy",
+    "Command line of the server",
+    "Credentials",
+    "Deployment file",
+    "Environment",
+    "Kubernetes",
+    "Login",
+    "Settings",
+    "Terraform",
+    "WEB-INF",
+    "actuator",
+    "Actuator",
+    "appsettings",
+    "credentials",
+    "database.yml",
+    "settings",
+    "web.config",
+    "with a password",
+];
+
+/// What it has in it where the finding is one secret among others.
+const OF_A_SECRET: &[&str] = &[
+    "API Key/Secret pattern",
+    "Password detected",
+    "Secret/Token pattern",
+    "onnection string",
+];
+
 /// Where a file that a server gave out has its passwords and keys, for a
 /// finding of this title. A name of the file is no secret, so in doubt it is
 /// more than the secret.
 pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     let mut found = secrets_as_written(text, title);
-    // Whatever the finding is about, a table has them in it.
-    if !title.ends_with(" source code in response") {
+    let is_one_of = |parts: &[&str]| parts.iter().any(|it| title.contains(it));
+    let is_code = title.ends_with(" source code in response");
+    // A script that no rule knows for one has the same strings.
+    if is_code || title == "Database dump exposed" || is_one_of(OF_A_SECRET) {
+        found.extend(chosen_in_strings(text));
+    }
+    if !is_code {
+        // Whatever the finding is about, a table has them in it.
         found.extend(credentials::secret_cells(text));
+    }
+    if title == "Log file exposed" {
+        found.extend(hidden_values::chosen(text));
+    } else if title == served::DEVICE {
+        found.extend(hidden_values::of_a_device(text));
+    } else if title.starts_with("History of ") {
+        found.extend(credentials::secrets(text, credentials::OF_A_COMMAND));
+        found.extend(hidden_values::of_a_history(text));
+    } else if title.ends_with(" exposed") && is_one_of(OF_SETTINGS) {
+        found.extend(credentials::secrets(text, credentials::OF_A_COMMAND));
+        found.extend(hidden_values::of_settings(text));
     }
     // Out of `string.rot13`. Each letter stays as long as it was, so a place is
     // the same in both. A text can have both tags, and is turned once.
@@ -862,6 +911,8 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         let others = [
             r#"(?i)(?-u:\b)(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^,)\n]*,[^"')\n]*["'][^)\n]*)"#,
             r#"\w://[^\s:/@"'<]*:([^\s@/"'<]+)@"#,
+            // The driver of MySQL for Go.
+            r#"[\w.-]+:([^\s"'`]+)@(?:tcp|unix|cloudsql)\("#,
             r"(?-u:\b)mysql\w*(?-u:\b)[^\n]*?\s-p(\S+)",
             r"(?-u:\b)sshpass\s+-p\s*(\S+)",
             r#"\s(?:-u|--user)[ =]["']?[^\s:"']+:([^\s"']+)"#,
@@ -936,13 +987,29 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
             let end = end.map_or(text.len(), |it| inside + it);
             let is_escaped = escaped == 1 && text[inside..end].ends_with('\\');
             found.push(inside..end - usize::from(is_escaped));
+            // `"a" + "b"`
+            if is_code && escaped == 0 {
+                found.extend(strings_of_a_value(text, end + 1));
+            }
         } else {
-            // In code such a value is a name or a call.
+            // In code such a value is a name or a call: `b"..."`,
+            // `getenv("DB_PASSWORD", "...")`. Behind `password=` in a string of
+            // code it is the value.
             let is_none = is_code && !title.starts_with("Shell");
-            if is_none || from < ended || value.starts_with(['{', '[', '<', '=']) {
+            if is_none {
+                found.extend(strings_of_a_value(text, from));
+            }
+            let is_in_a_string = rest.starts_with('=') && from == name.end() + 1 && {
+                let end = ENDS.find(value).map_or("", |it| it.as_str());
+                matches!(end, "\"" | "'" | ";" | "&")
+            };
+            if is_none && !is_in_a_string
+                || from < ended
+                || value.starts_with(['{', '[', '<', '=', '$'])
+            {
                 continue;
             }
-            let end = match is_marked {
+            let end = match is_marked || is_none {
                 true => ENDS.find(value).map(|it| it.start()),
                 false => value.find('\n'),
             };
@@ -975,6 +1042,57 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         _ => {}
     }
     found
+}
+
+/// The strings of code in the value that begins here, up to where the next one
+/// does: behind a letter, in a list or a call, or one after another. The name
+/// that a call looks something up by is none.
+fn strings_of_a_value(text: &str, from: usize) -> Vec<Range<usize>> {
+    static LOOKS_UP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:args|config|cookies?|env|fetch|find|get|headers?|input|lookup(?:env)?|params?|query|var)\s*[(\[]\s*$")
+            .expect("valid call")
+    });
+    let to = next_char_boundary(text, (from + 2000).min(text.len()));
+    let from = from.min(to);
+    let (mut found, mut depth, mut open) = (Vec::new(), 0, None);
+    let mut is_escaped = false;
+    for (at, it) in text[from..to].char_indices().map(|it| (from + it.0, it.1)) {
+        if let Some((quote, start)) = open {
+            if !is_escaped && (it == quote || it == '\n' && quote != '`') {
+                let is_plain = |it: char| it.is_ascii_alphabetic() || "_-.".contains(it);
+                let is_a_name = text[start..at].chars().all(is_plain)
+                    && LOOKS_UP.is_match(&text[from..start - 1]);
+                if !is_a_name {
+                    found.push(start..at);
+                }
+                open = None;
+            }
+            is_escaped = !is_escaped && it == '\\';
+            continue;
+        }
+        match it {
+            '"' | '\'' | '`' => open = Some((it, at + 1)),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth > 0 => depth -= 1,
+            ')' | ']' | '}' | ',' | ';' | '\n' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Whatever looks like a key or a password in the strings of code.
+fn chosen_in_strings(text: &str) -> Vec<Range<usize>> {
+    static STRING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""((?:[^"\\\n]|\\.)+)"|'((?:[^'\\\n]|\\.)+)'|`([^`]+)`|%[qQ]?[({\[]([^)}\]\n]+)[)}\]]"#).expect("valid string")
+    });
+    let strings = STRING.captures_iter(text);
+    let strings = strings.filter_map(|it| Some(it.iter().skip(1).flatten().next()?.range()));
+    let in_one = |it: Range<usize>| {
+        let pieces = hidden_values::chosen(&text[it.clone()]).into_iter();
+        pieces.map(move |piece| it.start + piece.start..it.start + piece.end)
+    };
+    strings.flat_map(in_one).collect()
 }
 
 fn rot13(text: &str) -> String {
