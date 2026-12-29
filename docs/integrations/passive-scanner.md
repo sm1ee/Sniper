@@ -116,8 +116,20 @@ in a Scope that you set, and requests you send from Sniper do not count.
 The `error` rule names the debug page of Django, Werkzeug, Laravel, Symfony,
 Rails and ASP.NET, a stack trace of Node.js, Go, Ruby, PHP, Java, .NET and
 Python, and an error of a database or a template engine such as Jinja2 or Twig.
-A page that was served counts only when the request sent a sign that breaks a
-query or a template, such as `'` or `{{`: an article quotes these errors too.
+An error that names none of these counts by its form: what a database says, the name
+of a class, or the file that failed and its line (**Low**). A page that was served
+counts only when the request sent a sign that breaks a query or a template, such as
+`'` or `{{`, or when the error stands before, after or at the end of the page: an
+article quotes these errors too.
+
+An error that an answer keeps as data is none of the server's: the line of a log, an
+issue, a job, a test, the run of somebody's program, a row of a table, or a message of
+the app in a language. An object that says itself that something failed counts.
+
+The pages that a server keeps for its developers are one finding for each host, such
+as the trace of ASP.NET, Telescope, Horizon, Hangfire, Sidekiq, Flower, Druid, HAProxy
+and the profile of a Go server. The index of Spring Boot Actuator with `health` and
+`info` alone is none.
 
 ## Keys and personal data
 
@@ -135,14 +147,19 @@ The `info` rule lists what a server should run or keep:
 
 - **Source code**: PHP, JSP, ASP, ColdFusion and Ruby templates by their tags, also
   as `highlight_file` prints them; Python, Ruby, Perl, Java, Kotlin, Scala, C#,
-  Visual Basic, Go, Node.js, Lua, Elixir, Rust and shell scripts by the name of the
-  file and a line that only code of a server has. An example for beginners has none.
+  Visual Basic, Go, Node.js, Lua, Elixir, Clojure, Erlang, Swift, Rust and shell scripts
+  by the name of the file and a line that only code of a server has. An example for
+  beginners has none. Where a value of the request left its folder (`../`) or begins at
+  the root of the server, any line of the language is enough, of TypeScript as well.
 - **Files of the system**, and what a command printed: `/etc/passwd`, `/etc/shadow`,
   `win.ini`, `boot.ini`, `/proc/self/environ`, the answer of `id`, and the result of
-  a template expression that the request sent.
+  a template expression that the request sent. The same for what the request reached
+  behind the server: the metadata of a cloud, Redis, Elasticsearch or a cluster.
 - **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, Docker
   Compose and Kubernetes files, Terraform state, the logins of npm, Docker, Git, AWS
-  and a database, and the history of a shell.
+  and a database, the settings of Redis, a mail server or a VPN, the keys of PuTTY and
+  KeePass, a table with a column of passwords, and the history of a shell. A value that
+  stands in for one, such as `${DB_PASSWORD}`, is no login.
 - **The app itself**: a repository, a `.war`, `.class`, `.dll` or `.pyc` file, a
   database or a dump of one, a log, and a copy that an editor left.
 - **What the app is built from**: its packages and its deployment files, **Low**.
