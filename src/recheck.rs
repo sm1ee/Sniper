@@ -664,6 +664,18 @@ async fn retested(
     };
     let plan = Plan::of(state, &session, id).await.map_err(not_sent)?;
     is_as_allowed(allowed, || plan.reads()).map_err(not_sent)?;
+    // What is hidden since then would make each bug look repaired.
+    let captured = session.store.get(plan.finding.record_id).await;
+    let known = plan.finding.check.as_ref().expect("a plan has a check");
+    let is_shown = match &captured {
+        Some(captured) => holds(state, &session, &known.shows, captured).await,
+        None => false,
+    };
+    if !is_shown {
+        let why = "The captured answer does not show this any more, so a retest says nothing. \
+                   Nothing was sent.";
+        return Err(refuse(why.to_string()));
+    }
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
         return Err(not_sent(why));

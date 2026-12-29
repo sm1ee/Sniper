@@ -745,7 +745,7 @@ async fn a_condition_tells_nothing_of_a_hidden_value() {
         assert!(told[0].contains("does not show this"), "{told:?}");
     }
 
-    // The value comes into the answer of the attack once it is sent again.
+    // Nor by a finding that has such a condition already.
     let id = fixture.add_the_bug(&token).await;
     let session = fixture.state.session().await;
     for guess in ["session=a11ce0a7", "session=a11ce0a8"] {
@@ -755,9 +755,36 @@ async fn a_condition_tells_nothing_of_a_hidden_value() {
         check["last"] = Value::Null;
         finding.check = serde_json::from_value(check).unwrap();
         session.scanner.replace_all(vec![finding]).await;
-        let told = fixture.retest(Some(&token), id, "").await.unwrap();
-        assert_eq!(told["says"], "Reproduced 0 of 3");
+        let told = fixture.retest(Some(&token), id, "").await.unwrap_err();
+        assert_eq!(told, NOT_SHOWN);
     }
+    assert!(fixture.seen().is_empty());
+}
+
+const NOT_SHOWN: &str = "The captured answer does not show this any more, so a retest says \
+                         nothing. Nothing was sent.";
+
+// A value that is hidden since then would make each bug look repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_that_the_captured_answer_no_longer_shows_is_not_retested() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let control = fixture.capture("GET", 1001, ALICE).await;
+    let shows = json!([{ "text": "\"id\":1002,\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(told["says"], "Still there");
+    // Somebody signs in with the same text.
+    let cookie = "session=\"id\":1002,\"owner\":\"bob\"";
+    fixture.capture("GET", 1001, cookie).await;
+    fixture.toy.seen.lock().unwrap().clear();
+    assert_eq!(fixture.retest(None, id, "").await.unwrap_err(), NOT_SHOWN);
+    assert!(fixture.seen().is_empty());
+    assert_eq!(fixture.says(id).await, "Still there");
+    let error = fixture.retest_by_cli(id).await;
+    assert_eq!(error["details"]["status"], 409, "{error}");
 }
 
 // The limit of History takes the oldest rows, which are these.
