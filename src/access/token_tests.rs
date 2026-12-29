@@ -1587,6 +1587,23 @@ async fn a_part_of_the_answer_is_another_answer() {
             "unclear",
             "A changed payload gives the same, and so does a token that names nobody.",
         ),
+        // It asks its database for the name before it looks for the session.
+        (
+            "it knows the signature, and wants a number",
+            |it| {
+                let own = read(&adas()).unwrap().signature;
+                match it.token().filter(|it| it.alg == "HS256") {
+                    Some(it) if it.claims["sub"].as_str().is_none_or(|it| it.parse::<u64>().is_err()) => {
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    }
+                    Some(it) if it.signature == own => data(),
+                    _ => refused(),
+                }
+            },
+            bearer(),
+            "unclear",
+            "A changed payload gives the same, and a token that names nobody gives 500. Its claims may have the wrong form.",
+        ),
     ];
     hold(&Method::GET, &table).await;
 }

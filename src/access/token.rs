@@ -1299,6 +1299,13 @@ impl Run {
             if *way == Way::Changed {
                 let stranger = &Way::Strangers;
                 let (row, given) = self.send_with(asked, it, stranger, &nobody).await?;
+                // It can fail on what is no id there, before it asks whose that is.
+                let given = match row.status {
+                    Some(400 | 422 | 500) => {
+                        Given::Unclear("Its claims may have the wrong form".to_string())
+                    }
+                    _ => given,
+                };
                 if let Some(said) = doubt(way, stranger, given, &row) {
                     return Ok(Some(said));
                 }
