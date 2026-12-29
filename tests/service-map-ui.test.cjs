@@ -3426,7 +3426,7 @@ test('an operation that nobody called opens in Replay with its body', async () =
   assert.equal(JSON.stringify(sent[0][2]), JSON.stringify({ method: 'POST', path: '/graphql', origin: originA, request: row.request }));
 });
 
-test('the scripts that the app did not load are fetched by one button, and Stop gives them up', async (t) => {
+test('the scripts that the app did not load are fetched by one button, and Stop keeps what came', async (t) => {
   // What is left is asked for every two seconds; the timer and the clock run
   // when the test says.
   const timers = new Map();
@@ -3436,7 +3436,8 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   context.setTimeout = (run, wait) => { id += 1; if (wait === 2000) timers.set(id, run); return id; };
   context.clearTimeout = (id) => timers.delete(id);
   t.after(() => { delete context.setTimeout; delete context.clearTimeout; context.Date = itsDate; });
-  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  let ids = 0;
+  const f = fixture({ newId: () => `run-${ids += 1}` }, { callControls: node(), called: node(), notCalled: node() });
   await f.load();
   f.controller.setVisible(true, 'apis');
   f.controller.showNotCalled();
@@ -3502,21 +3503,39 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come');
   assert.equal(timers.size, 0, 'and is left alone after it');
 
-  // Stop is the end of the request, and what was left is offered again.
+  // Stop asks for what came by then, and what was left is offered again.
   f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
   await list([`${originB}/js/2.js`]);
   assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it', 'what was said is not said for ever');
   click({ serviceGetScripts: '' });
   click({ serviceStopScripts: '' });
-  assert.equal(runs()[1].options.signal.aborted, true);
-  runs()[1].reject(new Error('aborted'));
+  const stop = f.requests.at(-1);
+  assert.deepEqual([stop.url, stop.options.method], [`/api/access/runs/${runs()[1].options.headers['x-sniper-run']}`, 'POST']);
+  assert.equal(words(), 'Stopping… Stop');
+  stop.resolve(response({ sent: 1, waits: false }));
+  await flush();
+  assert.equal(runs()[1].options.signal.aborted, false);
+  runs()[1].resolve(response({ says: '1 script read, 2 endpoints more. Stopped after 1 request' }));
+  await flush();
+  await list([`${originB}/js/2.js`]);
+  assert.match(words(), /^1 script read, 2 endpoints more\. Stopped after 1 request The app names 1 script .* Get it$/);
+
+  // One that Sniper does not know ends when nobody waits for it.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originB}/js/2.js`]);
+  click({ serviceGetScripts: '' });
+  click({ serviceStopScripts: '' });
+  f.requests.at(-1).resolve({ ok: false, status: 404 });
+  await flush();
+  assert.equal(runs()[2].options.signal.aborted, true);
+  runs()[2].reject(new Error('aborted'));
   await flush();
   await list([`${originB}/js/2.js`]);
   assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it');
 
   // Somebody else's run has no Stop here, and a refusal is said as it is.
   click({ serviceGetScripts: '' });
-  runs()[2].resolve({ ok: false, status: 409, text: async () => 'The scripts are being fetched already.' });
+  runs()[3].resolve({ ok: false, status: 409, text: async () => 'The scripts are being fetched already.' });
   await flush();
   await list([`${originB}/js/2.js`], { getting: 1 });
   assert.equal(words(), 'Getting scripts, 1 left');

@@ -21705,6 +21705,7 @@ function initializeTargetWorkspace() {
     onApiDocsOpen: () => { compareLoadGeneration += 1; },
     isActiveModal: (modal) => getActiveModalAction()?.modal === modal,
     restoreFocus: (previous) => restoreModalFocus(previous, document.querySelector("[data-target-view].active")),
+    newId: () => generateUuid(),
     copyText: (text, label, isCurrent = () => true) => copyTextToClipboard(text, { isCurrent })
       .then(() => { if (isCurrent()) showToast(label); })
       .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); }),

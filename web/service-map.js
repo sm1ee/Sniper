@@ -1938,7 +1938,7 @@
     }
   }
   const referenceOrigin = (id) => ({ origin: id, captured: false, in_scope: false, endpoints: [], technology_clues: [], technology_observations: [], technology_observations_present: false, redirects: [], header_links: [], references: [], referencesOmitted: 0 });
-  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, document: doc = root.document }) {
+  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, newId = () => "", document: doc = root.document }) {
     // Request kinds whose links are not drawn. The app keeps them in UI
     // settings; without it they live for this controller only.
     let localHiddenLinkKinds = [...DEFAULT_HIDDEN_LINK_KINDS];
@@ -3029,14 +3029,22 @@
       renderCatalog();
       followScripts();
     }
-    // It goes on for as long as somebody waits for its answer, so Stop is to
-    // wait no longer.
+    // It then answers with what came. One that Sniper does not know goes on for
+    // as long as somebody waits for its answer.
+    async function stopScripts() {
+      const run = gettingScripts;
+      if (!run) return;
+      run.isStopping = true;
+      renderCatalog();
+      const response = await request(`/api/access/runs/${run.id}`, { method: "POST" }).catch(() => null);
+      if (!response?.ok) run.abort();
+    }
     async function getScripts() {
       const sessionId = getSessionId();
       if (gettingScripts || !sessionId) return;
-      const run = gettingScripts = new AbortController();
+      const run = gettingScripts = Object.assign(new AbortController(), { id: newId() });
       state.scriptsSaid = "";
-      const going = request("/api/target/service-map/get-scripts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }), signal: run.signal });
+      const going = request("/api/target/service-map/get-scripts", { method: "POST", headers: { "Content-Type": "application/json", "x-sniper-run": run.id }, body: JSON.stringify({ session_id: sessionId }), signal: run.signal });
       if (state.notCalled) state.notCalled.getting = null;
       renderCatalog();
       loadNotCalled();
@@ -4487,6 +4495,7 @@
       const button = (name, label) => `<button class="secondary-action" type="button" data-service-${name}-scripts data-service-focus="scripts">${label}</button>`;
       // The maps go last.
       const kind = maps.length && !scripts.length ? "source maps" : "scripts";
+      if (gettingScripts?.isStopping) return line([["Stopping…"]], button("stop", "Stop"));
       if (gettingScripts || getting !== null) return line([[getting ? `Getting ${kind}, ${getting.toLocaleString()} left` : `Getting ${kind}…`]], gettingScripts ? button("stop", "Stop") : "");
       const said = state.scriptsSaid ? [[state.scriptsSaid]] : [];
       const all = [...scripts, ...maps];
@@ -4638,7 +4647,7 @@
         if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
       else if (data.serviceGetScripts !== undefined) getScripts();
-      else if (data.serviceStopScripts !== undefined) gettingScripts?.abort();
+      else if (data.serviceStopScripts !== undefined) stopScripts();
       else if (data.serviceDefinition) takeDefinitionAway(data.serviceDefinition);
       else if (data.serviceEndpoint !== undefined) {
         if (state.view === "apis") {
