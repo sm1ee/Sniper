@@ -1546,6 +1546,12 @@ async fn it_does_not_begin_where_it_can_only_do_harm() {
             vec![("cookie", format!("at={ended}; rt=3f9a8b7c6d5e4f3a2b1c"))],
             "The token in the cookie at has ended, and cookie rt may renew it.",
         ),
+        // The refresh token goes wherever the other one does.
+        (
+            "/api/me".to_string(),
+            vec![("cookie", format!("session=%7B%22access_token%22%3A%22{own}%22%2C%22refresh_token%22%3A%22rt-3f9a8b7c6d5e4f3a2b1c%22%7D"))],
+            "The cookie session has something beside the token that may renew it.",
+        ),
         (
             format!("/api/me?access_token={own}"),
             vec![("authorization", bearer.clone())],
@@ -1576,6 +1582,24 @@ async fn it_does_not_begin_where_it_can_only_do_harm() {
     let id = site.app.walk(&path, &[("authorization", &bearer)]).await;
     let answer = site.asked(id, false).await.unwrap();
     let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: address.";
+    assert_eq!(
+        (&answer["came"], &answer["says"]),
+        (&json!("unclear"), &json!(says))
+    );
+}
+
+/// A value that has more than its token in it stays whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_shares_its_cookie_is_not_tried() {
+    let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
+    let bearer = format!("Bearer {}", adas());
+    let both = format!(
+        "session=%7B%22at%22%3A%22{}%22%2C%22rt%22%3A%22rt-3f9a8b7c6d5e4f3a2b1c%22%7D",
+        early_anon()
+    );
+    let sent = [("authorization", &*bearer), ("cookie", &*both)];
+    let answer = site.tried(&Method::GET, &sent).await;
+    let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie session.";
     assert_eq!(
         (&answer["came"], &answer["says"]),
         (&json!("unclear"), &json!(says))

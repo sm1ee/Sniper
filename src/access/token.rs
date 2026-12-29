@@ -117,7 +117,9 @@ impl Token {
 
     /// The tokens of a request in what signs in there, a header before a cookie,
     /// and the one that ends first before all: another one can be what renews it.
-    fn all(headers: &[HeaderRecord]) -> Vec<Self> {
+    /// Beside them the places of those that share a value with a secret: a forged
+    /// one would go out with it, so such a value is not taken apart.
+    fn all(headers: &[HeaderRecord]) -> (Vec<Self>, Vec<String>) {
         let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(|it| is_cookie(it));
         let others = others.into_iter().map(|header| {
             let its = signs_in(&header.name, &header.value).then_some(&*header.value);
@@ -128,7 +130,7 @@ impl Token {
             .iter()
             .flat_map(|it| it.value.split(';'))
             .map(cookie);
-        let mut all: Vec<Self> = Vec::new();
+        let (mut all, mut shared) = (Vec::<Self>::new(), Vec::new());
         for (place, value) in others.chain(cookies) {
             for found in JWT.find_iter(value) {
                 // One with five parts is encrypted.
@@ -137,6 +139,10 @@ impl Token {
                 let Some(mut token) = Self::read(found.as_str()).filter(is_one) else {
                     continue;
                 };
+                if !token.is_alone_in(value) {
+                    shared.push(place);
+                    break;
+                }
                 match all.iter_mut().find(|it| it.text == token.text) {
                     Some(known) => known.places.push(place.clone()),
                     None => {
@@ -147,7 +153,11 @@ impl Token {
             }
         }
         all.sort_by(|a, b| a.ends().total_cmp(&b.ends()));
-        all
+        (all, shared)
+    }
+
+    fn is_alone_in(&self, value: &str) -> bool {
+        value.contains(&self.text) && !has_a_secret(&value.replace(&self.text, " "))
     }
 
     /// Whether it is the key of an app, which is the same for all of its people.
@@ -195,7 +205,11 @@ impl Token {
 /// Whether a request has a token that a check can try, for the menu of its row.
 pub(crate) fn has_one(headers: &[HeaderRecord]) -> bool {
     // Most rows are out here.
-    headers.iter().any(|it| it.value.contains("eyJ")) && !Token::all(headers).is_empty()
+    let (all, shared) = match headers.iter().any(|it| it.value.contains("eyJ")) {
+        true => Token::all(headers),
+        false => return false,
+    };
+    !(all.is_empty() && shared.is_empty())
 }
 
 // ── What nobody signed ──
@@ -497,7 +511,7 @@ impl Beside {
     fn all(request: &EditableRequest, tokens: &[Token]) -> Vec<Self> {
         let mut found = Vec::new();
         with_those(request, |name, value| {
-            if !tokens.iter().any(|it| value.contains(&it.text)) {
+            if !tokens.iter().any(|it| it.is_alone_in(value)) {
                 let may_be = match name.strip_prefix("cookie ") {
                     Some(name) => may_sign_in(&[HeaderRecord {
                         name: "cookie".to_string(),
@@ -597,10 +611,14 @@ impl CheckToken {
         if !is_read {
             return Err("This is for a GET or HEAD.".to_string());
         }
-        let all = Token::all(&request.request.headers);
+        let (all, shared) = Token::all(&request.request.headers);
         if all.is_empty() {
-            let why = "This request has no signed JWT in what signs it in.";
-            return Err(why.to_string());
+            return Err(match shared.first() {
+                Some(place) => {
+                    format!("The {place} has something beside the token that may renew it.")
+                }
+                None => "This request has no signed JWT in what signs it in.".to_string(),
+            });
         }
         let address = percent_decode(&request.request.path);
         // It would sign in from there, and a finding names the address.
@@ -614,7 +632,8 @@ impl CheckToken {
         let others = all
             .iter()
             .fold(request.request.clone(), |it, token| without(&it, token));
-        let rest = elsewhere(&others, &address);
+        let mut rest = elsewhere(&others, &address);
+        rest.extend(shared);
         let now = Utc::now().timestamp() as f64;
         for token in all.iter().filter(|it| it.ends() < now) {
             // What renews it is good for one use, and this sends it many times.
