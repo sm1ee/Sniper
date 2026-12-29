@@ -366,7 +366,10 @@ fn hide_rest(change: &mut Seen, wrote: &[String]) {
         return;
     }
     let is_page = change.at.starts_with("line ");
+    let sides = change.old.as_deref().zip(change.new.as_deref());
+    let is_count = sides.is_some_and(|(old, new)| is_near(old, new));
     let of = |value: &str| match is_page {
+        _ if is_count => value.to_string(),
         true => of_a_page(value, wrote),
         false => of_json(value, wrote),
     };
@@ -385,6 +388,19 @@ fn hide_rest(change: &mut Seen, wrote: &[String]) {
         false => it[0].to_string(),
     });
     change.at = at.into_owned();
+}
+
+/// Whether two numbers of more than three digits are near each other, as a count is
+/// to the one before. A new PIN seldom is.
+fn is_near(old: &str, new: &str) -> bool {
+    let number = |value: &str| {
+        let value = plainly(value).replace(',', "");
+        let (whole, part) = digits(&value)?;
+        let number = format!("{whole}.{part}").parse::<f64>().ok()?;
+        (whole.trim_start_matches('-').len() > 3).then_some(number)
+    };
+    let sides = number(old).zip(number(new));
+    sides.is_some_and(|(old, new)| (new - old).abs() * 10.0 < old.abs())
 }
 
 fn of_json(value: &str, wrote: &[String]) -> String {
@@ -438,7 +454,8 @@ fn shown(text: &str, wrote: &[String]) -> String {
     static HARMLESS: LazyLock<Regex> = LazyLock::new(|| {
         let stands = r"[a-z]{2,15}ed|open|new|draft|(?:in)?active|pending|paid|sent|done|public|private|on|off|yes|no|true|false|null|hidden";
         let of = r"(?:[ _-](?:by|for|from|in|on|to)[ _-][a-z]{2,15})?";
-        let number = r"\d{1,5}(?:[.,]\d{1,3})?|\d{4}-\d\d-\d\d[T\d:.Z +-]*";
+        // A PIN has four digits.
+        let number = r"\d{1,3}(?:[.,]\d{1,3})?|\d{4}-\d\d-\d\d[T\d:.Z +-]*";
         Regex::new(&format!(r"^(?i:(?:{stands}){of}|{number})$")).expect("a valid pattern")
     });
     let core = text.trim_matches(|it: char| !it.is_alphanumeric());

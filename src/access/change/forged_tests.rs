@@ -871,6 +871,34 @@ fn only_what_was_sent_is_shown_of_a_change() {
             Some(r#""Wq8nB4yU6hJc1Mf5""#),
             r#"integration.value: "(hidden)" → "(hidden)""#,
         ),
+        // A count is near the one before, and a new PIN is not.
+        ("views", Some("1290"), Some("1291"), "views: 1290 → 1291"),
+        (
+            "balance",
+            Some(r#""12,500.00""#),
+            Some(r#""11,950.50""#),
+            r#"balance: "12,500.00" → "11,950.50""#,
+        ),
+        (
+            "line 3",
+            Some("1290"),
+            Some("4821"),
+            "line 3: (hidden) → (hidden)",
+        ),
+        (
+            "line 4",
+            none,
+            Some("<tr><td>mallory</td><td>48213</td></tr>"),
+            "line 4: nothing → mallory (hidden)",
+        ),
+        (
+            "doorCode",
+            Some(r#""1111""#),
+            Some(r#""5932""#),
+            r#"doorCode: "(hidden)" → "(hidden)""#,
+        ),
+        ("bridge", none, Some("74821"), "bridge: nothing → (hidden)"),
+        ("count", Some("1000"), Some("999"), "count: 1000 → 999"),
         // The key of an object.
         (
             "tokens.5f4dcc3b5aa765d61d8327deb882cf99",
