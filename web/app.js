@@ -2163,7 +2163,8 @@ function bindEvents() {
     const row = event.target.closest?.(".session-sidebar-row");
     const id = row?.dataset.id;
     if (!id || id === currentSessionId()) return;
-    withButtonProgress(row, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+    openSessionOfList(row, id, () => Array.from(els.sessionSidebarList.querySelectorAll(".session-sidebar-row"))
+      .find((item) => item.dataset.id === id));
   });
   // "Not receiving" opens the two actions that change it.
   els.proxyStatusIndicator?.addEventListener("click", (event) => {
@@ -11884,7 +11885,8 @@ function renderDashboard({ selectedRow = null } = {}) {
       if (!row) return;
       const { id } = row.dataset;
       if (!id) return;
-      withButtonProgress(btn, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+      openSessionOfList(btn, id, () => Array.from(els.dashboardSessionsBody.querySelectorAll("tr[data-id]"))
+        .find((item) => item.dataset.id === id)?.querySelector(".session-select-button"));
     });
   });
 
@@ -12081,6 +12083,17 @@ function renderSessionSidebar(changedIds = null) {
   }
   // After the row: a rename just started takes the focus from it.
   if (editing) wireSessionRenameInput(selection, list);
+}
+
+let pressedSession = null;
+// The keys stay in the list, whatever the tool on screen shows of the session. The
+// list is drawn anew while it opens, so what `inList` finds is another element then.
+async function openSessionOfList(button, id, inList) {
+  pressedSession = button;
+  button.blur();
+  leaveCaret();
+  await withButtonProgress(button, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+  if (pressedSession === button && document.activeElement === document.body) inList()?.focus({ preventScroll: true });
 }
 
 function sessionCapturePaused(sessionId) {
