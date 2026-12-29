@@ -82,6 +82,8 @@ const SILENT: usize = 3;
 /// So many in a row with the same answer, which is not the one of the request as it is,
 /// and that one goes out in between, once for a value: the server can have enough.
 const IN_A_ROW: usize = 3;
+/// Of the answers to a value that a limit can have given, so many are asked for again.
+const MOST_AGAIN: usize = 3;
 /// How often the request as it is goes out at the end, when a value reacted and
 /// so many of the requests that were counted are left.
 const TURNS: usize = 8;
@@ -846,6 +848,22 @@ fn short() -> String {
     random_name()[..5].to_string()
 }
 
+async fn a_second() {
+    // Hundreds of checks in the tests have a page that shows no time.
+    #[cfg(test)]
+    let waits = tests::WAITS.get();
+    #[cfg(not(test))]
+    let waits = true;
+    if waits {
+        tokio::time::sleep(A_SECOND).await;
+    }
+}
+
+/// Whether a filter in front can have stopped a request, so that the app did not see it.
+fn is_a_filter(answer: &Answer, own: &Answer) -> bool {
+    matches!(answer.status, Some(403 | 406)) && answer.status != own.status
+}
+
 /// Sends the requests of a check, counts them, and compares the answers.
 pub(super) struct Asker {
     pub(super) sender: Sender,
@@ -879,6 +897,10 @@ pub(super) struct Asker {
     own: Option<Answer>,
     /// The last answer that is another one, and how often it came in a row.
     news: Option<(Answer, usize)>,
+    /// The first answer of each such row, and what a limit can have answered in the place
+    /// of the app: a refusal, or a row that came before.
+    rows: Vec<Answer>,
+    by_a_limit: Vec<(AtOnceRequest, Answer)>,
     /// Whether the request as it is went out for this value.
     looked: bool,
     /// How many results there are, and how many of them the server gave before it last
@@ -925,6 +947,8 @@ impl Asker {
             doubt: None,
             own: None,
             news: None,
+            rows: Vec::new(),
+            by_a_limit: Vec::new(),
             looked: false,
             results: 0,
             sure: 0,
@@ -942,7 +966,7 @@ impl Asker {
             if self.is_refused(&own, answer).await {
                 return Err(REFUSED.to_string());
             }
-            self.watch(&own, answer).await?;
+            self.watch(&own, asks, answer).await?;
         }
         Ok(answer)
     }
@@ -965,13 +989,36 @@ impl Asker {
     }
 
     /// Asks for the request as it is where the server can have enough of the check.
-    async fn watch(&mut self, own: &Answer, answer: &Answer) -> Result<(), Ended> {
+    async fn watch(
+        &mut self,
+        own: &Answer,
+        asks: &AtOnceRequest,
+        answer: &Answer,
+    ) -> Result<(), Ended> {
         if self.is_same(own, answer, own).await {
             self.news = None;
             return Ok(());
         }
+        let is_on = match self.news.clone() {
+            Some((last, _)) => self.is_same(&last, answer, own).await,
+            None => false,
+        };
+        if self.by_a_limit.len() < MOST_AGAIN {
+            let mut is_one = is_a_filter(answer, own);
+            if !is_one && !is_on {
+                for row in self.rows.clone() {
+                    is_one = is_one || self.is_same(&row, answer, own).await;
+                }
+                if !is_one && self.rows.len() < MOST_AGAIN {
+                    self.rows.push(Arc::clone(answer));
+                }
+            }
+            if is_one {
+                self.by_a_limit.push((asks.clone(), Arc::clone(answer)));
+            }
+        }
         let times = match self.news.take() {
-            Some((last, times)) if self.is_same(&last, answer, own).await => times + 1,
+            Some((_, times)) if is_on => times + 1,
             _ => 1,
         };
         self.news = Some((Arc::clone(answer), times));
@@ -979,6 +1026,29 @@ impl Asker {
             return Ok(());
         }
         self.look_between().await
+    }
+
+    /// Why nothing can be said of a value where no answer shows anything: a limit that
+    /// lets some requests pass answers one of them in another way by now, and a filter
+    /// does not.
+    async fn is_limited(&mut self) -> Result<Option<String>, Ended> {
+        let again = std::mem::take(&mut self.by_a_limit);
+        let Some(own) = self.own.clone().filter(|_| !again.is_empty()) else {
+            return Ok(None);
+        };
+        a_second().await;
+        for (asks, was) in again {
+            let Some(answer) = self.send_once(&asks).await? else {
+                return Ok(Some(self.unclear()));
+            };
+            if !self.is_same(&was, &answer, &own).await {
+                return Ok(Some(match was.status.unwrap_or_default() {
+                    status @ 400.. => format!("the server answers {status} now and then"),
+                    _ => DIFFER.to_string(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn look_between(&mut self) -> Result<(), Ended> {
@@ -1151,14 +1221,7 @@ impl Asker {
             return Err(SIGNED_OUT.to_string());
         }
         self.is_taken(&base).await?;
-        // Hundreds of checks in the tests have a page that shows no time.
-        #[cfg(test)]
-        let waits = tests::WAITS.get();
-        #[cfg(not(test))]
-        let waits = true;
-        if waits {
-            tokio::time::sleep(A_SECOND).await;
-        }
+        a_second().await;
         let again = self.send(&asks).await?;
         let again = again.ok_or_else(|| self.unclear())?;
         self.is_taken(&again).await?;
@@ -1244,6 +1307,7 @@ impl Run {
         for (input, reaches) in inputs.zip(self.plan.reaches.clone()) {
             self.asker.doubt = None;
             (self.asker.looked, self.asker.results) = (false, values.len());
+            (self.asker.rows, self.asker.by_a_limit) = Default::default();
             let name = input.name.clone();
             self.asker.wary = (input.part == Part::Path || !names_the_user(&input.name))
                 .then(|| self.plan.wary.contains(&name));
@@ -1279,9 +1343,16 @@ impl Run {
             }
             for judged in reached {
                 match judged {
-                    Judged::Reacts(_) => proven.push((name.clone(), judged)),
+                    Judged::Reacts(_) => proven.push((name.clone(), Some(judged))),
                     _ => values.push((name.clone(), Some(judged))),
                 }
+            }
+            let is_told = |(it, judged): &(String, Option<Judged>)| *it == name && judged.is_some();
+            if went.is_ok() && !values.iter().chain(&proven).any(is_told) {
+                went = self.asker.is_limited().await.map(|why| {
+                    let judged = why.map(Judged::Unclear);
+                    values.extend(judged.map(|it| (name.clone(), Some(it))));
+                });
             }
             if let Err(why) = went {
                 // Nothing came of it by then, which is not all that can.
@@ -1316,13 +1387,11 @@ impl Run {
         }
         if stopped.is_none() {
             let (found, went) = self.addresses().await;
-            proven.extend(found);
+            proven.extend(found.into_iter().map(|(name, it)| (name, Some(it))));
             stopped = went.err();
         }
         let mut told: Vec<Checked> = Vec::new();
-        let proven = proven
-            .into_iter()
-            .map(|(name, it)| (name, Some(it), &Ok(())));
+        let proven = proven.into_iter().map(|(name, it)| (name, it, &Ok(())));
         let values = values.into_iter().map(|(name, it)| (name, it, &last));
         for (name, judged, last) in values.chain(proven) {
             let mut value = Checked {
@@ -1537,8 +1606,6 @@ impl Run {
         echo: &Regex,
         plain: bool,
     ) -> Result<bool, Ended> {
-        // A filter in front stops the sign, and the app does not see it.
-        let is_filter = matches!(answer.status, Some(403 | 406));
         let beside = |other: &str| [other, text].map(|it| lengths(&asked.input.value, it));
         let (as_it_is, with_word) = (beside(""), beside(&asked.word));
         let base = &asked.base;
@@ -1546,7 +1613,7 @@ impl Run {
         if self.asker.moves.is_some() && answer.status != base.status {
             self.asker.by_status = Some(MOVES);
         }
-        if is_filter && answer.status != base.status
+        if is_a_filter(answer, base)
             || self.asker.alike_but(base, answer, echo, as_it_is).await != Some(false)
         {
             return Ok(false);

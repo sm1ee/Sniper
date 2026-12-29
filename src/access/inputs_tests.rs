@@ -1569,6 +1569,55 @@ async fn a_server_that_has_enough_in_the_middle_leaves_what_came_since_unclear()
     }
 }
 
+/// Which requests a limit lets through that lets some pass in between.
+type Lets = fn(usize) -> bool;
+
+// The value stands in a query, and the limit had answered in its place.
+#[tokio::test]
+async fn a_limit_that_blocks_now_and_then_is_no_filter() {
+    const ON: usize = 8;
+    let limits: [(&str, fn() -> Response); 3] = [
+        ("403", || status(403, "Too many requests")),
+        ("a page", || page("Too many requests".to_string())),
+        ("a page to sign in on", || leads("/login")),
+    ];
+    let ways: [(&str, Lets); 3] = [
+        ("each second", |at| at % 2 == 0),
+        ("each third", |at| at % 3 == 0),
+        ("two of three", |at| at % 3 != 0),
+    ];
+    let mut wrong = Vec::new();
+    for (what, blocked) in limits {
+        for (way, lets) in ways {
+            for from in ON..ON + 14 {
+                let asked = Arc::new(AtomicUsize::new(0));
+                let app = App::with(axum::Router::new().fallback(move |uri: Uri| {
+                    let at = asked.fetch_add(1, Ordering::SeqCst);
+                    let query = uri.query().unwrap_or_default().as_bytes();
+                    let name = form_urlencoded::parse(query).find(|(name, _)| name == "name");
+                    let name = name.map(|(_, value)| value.into_owned());
+                    async move {
+                        match between_quotes(&name.unwrap_or_default(), '\'') {
+                            _ if at >= from && !lets(at - from) => blocked(),
+                            Some(name) => results(&name),
+                            None => sql_error(),
+                        }
+                    }
+                }))
+                .await;
+                let id = app.walk("/list?cat=shoes&name=shoe", &[]).await;
+                let answer = run(&app, id, json!({})).await.unwrap();
+                let values = answer["values"].as_array().unwrap().iter();
+                let mut name = values.filter(|it| it["name"] == "name");
+                if name.any(|it| it["came"] == "nothing") {
+                    wrong.push(format!("{what}, {way}, from {from}: {}", answer["says"]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
 thread_local! {
     /// Whether a check lets a second pass, as it does outside of tests.
     pub(super) static WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
