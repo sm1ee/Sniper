@@ -481,9 +481,10 @@ pub(crate) struct RetentionStatusDetails {
     pub identity_conflict: bool,
 }
 
-/// Whether somebody marked the row, which is a reason to keep it.
+/// Whether somebody marked the row, which is a reason to keep it. A Replace rule
+/// can give a color to each row that comes, and leaves the revision at 0.
 fn is_marked(record: &TransactionRecord) -> bool {
-    record.user_note.is_some() || record.color_tag.is_some()
+    record.user_note.is_some() || record.color_tag.is_some() && record.annotation_revision > 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9747,6 +9748,9 @@ pub(crate) mod tests {
             let mut records = records(6);
             records[0].user_note = Some("the order of somebody else".into());
             records[2].color_tag = Some("red".into());
+            records[2].annotation_revision = 1;
+            // A Replace rule did this one, and can do every row that comes.
+            records[1].color_tag = Some("blue".into());
             let ids: Vec<_> = records.iter().map(|record| record.id).collect();
             let (store, path) = journal_store(records);
             let none = HashSet::new();

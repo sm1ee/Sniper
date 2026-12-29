@@ -208,7 +208,7 @@ test('a conclusive 400 rejection keeps the draft without claiming unknown or doi
 test('protected soft limits, durability/storage blocking and deferred disk reclamation are distinct statuses', async () => {
   const f = fixture();
   await f.load(snapshot({ mode: 'keep_newest', max_entries: 1 }, TOKEN_A, { protected_count: 2, blocked_reason: 'protected_records', pending: true }));
-  assert.match(f.els.historyRetentionStatus.textContent, /Protected records prevent reaching the target. The limit is soft/);
+  assert.match(f.els.historyRetentionStatus.textContent, /Requests that are kept fill the limit, so new ones are deleted/);
   await f.load(snapshot({ mode: 'off' }, TOKEN_B, { blocked_reason: 'workspace_durability_uncertain', disk_cleanup_pending: true }));
   assert.match(f.els.historyRetentionStatus.textContent, /saved HTTP tab protection is durable/);
   assert.match(f.els.historyRetentionStatus.textContent, /disk space reclamation is pending/);

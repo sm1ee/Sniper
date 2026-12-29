@@ -19789,7 +19789,7 @@ function renderHistoryRetentionSettings() {
   if (saved) {
     const status = saved.status;
     if (status.pending) parts.push("Cleanup pending.");
-    if (status.blocked_reason === "protected_records") parts.push("Protected records prevent reaching the target. The limit is soft.");
+    if (status.protected_count >= saved.policy.max_entries) parts.push("Requests that are kept fill the limit, so new ones are deleted. Raise the limit.");
     if (status.blocked_reason === "record_identity_conflict") parts.push("Duplicate record IDs prevent further automatic cleanup.");
     if (status.blocked_reason === "workspace_durability_uncertain") parts.push("Cleanup paused until saved HTTP tab protection is durable.");
     if (status.blocked_reason === "persistence_error") parts.push("Cleanup paused after a storage error. Retry save to confirm durability; cleanup may still be blocked.");
