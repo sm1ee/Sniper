@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{
     contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
     is_binary_body, make_finding, next_char_boundary, previous_char_boundary, request_names,
-    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder,
+    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder, signed,
     stands_in_a_code_sample, stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity,
     MOST_SEARCHED,
 };
@@ -103,6 +103,11 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     static PARTS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#""(?:d|k|p|q|dp|dq|qi)"\s*:\s*"([A-Za-z0-9_-]{20,}=*)"#).expect("valid parts")
     });
+    // In an address, in JSON and in a field of a form.
+    static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:sig|[\w-]*signature)(?:=|"\s*(?::|value=)\s*")([^&\s"'<>\\]{8,})"#)
+            .expect("valid signature")
+    });
     let of = |pattern: &Regex, groups: &[usize]| {
         let mut found = Vec::new();
         for it in pattern.captures_iter(text) {
@@ -119,6 +124,7 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         ONE_TIME => of(&NAMED, &[4, 5]),
         BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
         PRIVATE_JWK => of(&PARTS, &[1]),
+        _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
         _ => Vec::new(),
     }
 }

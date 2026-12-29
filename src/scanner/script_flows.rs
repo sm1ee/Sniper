@@ -483,6 +483,10 @@ pub(super) fn leads_elsewhere(record: &TransactionRecord) -> Option<ScannerFindi
         Regex::new(r#"(?i)(?:<meta\b[^>]*\brefresh\b[^>]*\burl\s*=\s*['"]?|\blocation(?:\.href)?\s*=\s*["'`]|\blocation\.(?:replace|assign)\(\s*["'`])\s*$"#)
             .expect("valid redirect")
     });
+    // Not `0;url=/leave?to=`: that is an address of this site.
+    static REFRESHES_TO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^\s*[\d.]+\s*[;,]\s*(?:url\s*=\s*)?["']?$"#).expect("valid refresh")
+    });
     let response = record.response.as_ref()?;
     let (_, query) = record.path.split_once('?')?;
     if is_binary_body(response) || !matches!(record.status, Some(200..=299)) {
@@ -491,7 +495,8 @@ pub(super) fn leads_elsewhere(record: &TransactionRecord) -> Option<ScannerFindi
     let query = query.split('#').next().unwrap_or(query);
     let body = response.body_preview.as_str();
     let page = is_html_page_response(response);
-    let refresh = response.header_value("refresh").unwrap_or("");
+    let refresh = response.header_value("refresh").unwrap_or("").trim_end();
+    let refreshes_to = refresh.strip_suffix(['"', '\'']).unwrap_or(refresh);
     url::form_urlencoded::parse(query.as_bytes())
         .filter(|(_, value)| {
             (8..2048).contains(&value.len())
@@ -505,7 +510,10 @@ pub(super) fn leads_elsewhere(record: &TransactionRecord) -> Option<ScannerFindi
                 value.replace('&', "&amp;"),
                 value.replace('/', "\\/"),
             ];
-            let shown = if refresh.ends_with(value.as_ref()) {
+            let is_refresh = refreshes_to
+                .strip_suffix(value.as_ref())
+                .is_some_and(|before| REFRESHES_TO.is_match(before));
+            let shown = if is_refresh {
                 format!("Refresh: {}", truncate_evidence(refresh, 80))
             } else {
                 let at = forms.iter().filter(|_| page).find_map(|form| {
@@ -728,6 +736,43 @@ mod tests {
             crate::scanner::finding_scope(&found[0])
         };
         assert_eq!(key("/a"), key("/b?c=1"));
+    }
+
+    #[test]
+    fn a_refresh_header_counts_when_it_goes_to_the_address_itself() {
+        let to = "https://other.example.org/a";
+        let refreshes = |refresh: &str| {
+            let answer = json!({ "headers": [{ "name": "Refresh", "value": refresh }] });
+            let record = TransactionRecord::http(
+                chrono::Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                format!("/out?url={to}"),
+                Some(200),
+                1,
+                serde_json::from_value(json!({})).unwrap(),
+                Some(serde_json::from_value(answer).unwrap()),
+                vec![],
+                None,
+                None,
+            );
+            leads_elsewhere(&record).is_some()
+        };
+        for goes in [
+            format!("0;url={to}"),
+            format!("3; URL='{to}'"),
+            format!("0, {to}"),
+        ] {
+            assert!(refreshes(&goes), "{goes}");
+        }
+        for stays in [
+            format!("0;url=/leave?to={to}"),
+            format!("0;url=/login?next=/a&from={to}"),
+            "5".to_string(),
+        ] {
+            assert!(!refreshes(&stays), "{stays}");
+        }
     }
 
     #[test]

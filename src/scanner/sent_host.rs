@@ -3,8 +3,8 @@
 //! mail with a link made the same way leads its reader to the other host.
 
 use super::{
-    is_binary_body, make_finding, next_char_boundary, previous_char_boundary, returned_input,
-    site_of, truncate_evidence, ScannerFinding, Severity,
+    host_is_ip_literal, is_binary_body, make_finding, next_char_boundary, previous_char_boundary,
+    returned_input, site_of, truncate_evidence, ScannerFinding, Severity,
 };
 use crate::model::TransactionRecord;
 
@@ -27,7 +27,10 @@ pub(super) fn finding(record: &TransactionRecord) -> Option<ScannerFinding> {
                 let mut parts = header.value.split([';', ',']);
                 parts.find_map(|it| it.trim().strip_prefix("host="))?
             }
-            "host" => &header.value,
+            // Asked at the address of its server, the site says its own name.
+            "host" if !host_is_ip_literal(&record.host) && record.host.contains('.') => {
+                &header.value
+            }
             _ if NAMES.contains(&&*name) => &header.value,
             _ => return None,
         };
@@ -127,6 +130,16 @@ mod tests {
         answered: &[(&str, &str)],
         body: &str,
     ) -> Vec<ScannerFinding> {
+        listed_at("www.example.com", path, asked, answered, body)
+    }
+
+    fn listed_at(
+        host: &str,
+        path: &str,
+        asked: &[(&str, &str)],
+        answered: &[(&str, &str)],
+        body: &str,
+    ) -> Vec<ScannerFinding> {
         let headers = |all: &[(&str, &str)]| {
             let all = all
                 .iter()
@@ -137,7 +150,7 @@ mod tests {
             chrono::Utc::now(),
             "GET".into(),
             "https".into(),
-            "www.example.com".into(),
+            host.into(),
             path.into(),
             Some(200),
             1,
@@ -256,5 +269,12 @@ mod tests {
             "https://example.com/?next=https://other.example.org/",
         )];
         assert!(listed("/a", &[sent], &to, "").is_empty());
+        // The site itself, asked at the address of its server.
+        for server in ["192.0.2.7", "[2001:db8::7]", "localhost"] {
+            let host = [("Host", "other.example.org")];
+            let found = listed_at(server, "/a", &host, &[], page);
+            assert!(found.is_empty(), "{server}: {found:?}");
+            assert_eq!(listed_at(server, "/a", &[sent], &[], page).len(), 1);
+        }
     }
 }

@@ -719,6 +719,26 @@ Check the owner.
                         .map(|part| format!("\"{part}\":\"[hidden]\""))
                         .join(",\n"),
             ),
+            (
+                "Azure link can change a whole container",
+                "sp=rwdl&sr=c&sig=",
+                format!(
+                    "{{\"href\":\"https://example.com/docs?sp=rwdl&sr=c&sig={}%3D&a=1\"}}",
+                    &line[..40]
+                ),
+                "{\"href\":\"https://example.com/docs?sp=rwdl&sr=c&sig=[hidden]&a=1\"}"
+                    .to_string(),
+            ),
+            // The policy works with its signature alone.
+            (
+                "Upload policy allows any file name",
+                "eyJleHBpcmF0aW9u",
+                format!(
+                    "{{\"policy\":\"eyJleHBpcmF0aW9u\",\"signature\":\"{line}\",\n\"x-amz-signature\": \"{line}\"}}<input name=\"signature\" value=\"{line}\">"
+                ),
+                "{\"policy\":\"eyJleHBpcmF0aW9u\",\"signature\":\"[hidden]\",\n\"x-amz-signature\": \"[hidden]\"}<input name=\"signature\" value=\"[hidden]\">"
+                    .to_string(),
+            ),
             // It signs nobody in.
             (
                 "Internal IP address detected in response",
