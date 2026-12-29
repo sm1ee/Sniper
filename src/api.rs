@@ -8685,7 +8685,7 @@ async fn get_source_map(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let Some(record) = session.store.get(id).await else {
-        return there_is_no("request", id);
+        return (StatusCode::NOT_FOUND, "This response is no longer in HTTP.").into_response();
     };
     // One of 60 MB takes a while.
     let read = tokio::task::spawn_blocking(move || {
