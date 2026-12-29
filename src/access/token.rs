@@ -960,6 +960,8 @@ struct SignsIn {
 #[derive(Default)]
 struct Refused {
     places: Vec<String>,
+    /// Those whose public key could be the secret of one, and is not known.
+    without_key: Vec<String>,
     /// What a broken signature gives.
     how: Vec<String>,
     shown_by: Option<Uuid>,
@@ -967,6 +969,11 @@ struct Refused {
 
 impl Refused {
     fn add(&mut self, it: &SignsIn, how: String, broken: &Row) {
+        let has_none = |alg: &str| alg.starts_with("HS") || alg.eq_ignore_ascii_case("none");
+        let is_tried = it.ways.iter().any(|it| matches!(it, Way::PublicKey(..)));
+        if !is_tried && !has_none(it.token.alg()) {
+            self.without_key.push(it.token.place());
+        }
         self.places.push(it.token.place());
         self.how.extend((!self.how.contains(&how)).then_some(how));
         self.shown_by = Some(broken.id);
@@ -974,9 +981,16 @@ impl Refused {
 
     fn said(&self) -> Said {
         let (places, how) = (self.places.join(" and "), self.how.join(" or "));
-        let says = format!(
+        let mut says = format!(
             "No forged token in the {places} is accepted, and a broken signature gives {how}."
         );
+        if !self.without_key.is_empty() {
+            says += &format!(
+                " The public key of the token in the {} was not tried as a secret, as Sniper \
+                 found none in HTTP that it can use.",
+                self.without_key.join(" and ")
+            );
+        }
         Said {
             shown_by: self.shown_by,
             ..Said::new(Came::NotFound, says)

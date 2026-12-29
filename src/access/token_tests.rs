@@ -2008,6 +2008,10 @@ async fn it_signs_with_the_public_key_that_http_has() {
         format!("Accepted with the public key as its secret: HS256 with the public key of #{number} gives the same as the signed token, a broken one gives 401.")
     };
     const NONE: &str = "No forged token in the authorization header is accepted, and a broken signature gives 401.";
+    let untried = format!(
+        "{NONE} The public key of the token in the authorization header was not tried as a secret, \
+         as Sniper found none in HTTP that it can use."
+    );
     let bearer = format!("Bearer {}", rs256());
     for (name, shop, host, path, body, says) in [
         ("a JWKS", two, "", path, &*jwks, found(2)),
@@ -2049,7 +2053,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/api/other",
             &jwks,
-            NONE.to_string(),
+            untried.clone(),
         ),
         (
             "the key of another site",
@@ -2057,7 +2061,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "keys.example.org",
             path,
             &jwks,
-            NONE.to_string(),
+            untried.clone(),
         ),
         (
             "it has another name",
@@ -2065,7 +2069,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             path,
             &json!({ "keys": [jwk("one", 0xab)] }).to_string(),
-            NONE.to_string(),
+            untried.clone(),
         ),
         (
             "it is refused",
@@ -2083,8 +2087,8 @@ async fn it_signs_with_the_public_key_that_http_has() {
             .await;
         assert_eq!(answer["says"], says, "{name}");
         // Both forms of the key go out only where HTTP has it.
-        if says == NONE {
-            let count = if name == "it is refused" { 9 } else { 7 };
+        if says.starts_with(NONE) {
+            let count = if says == NONE { 9 } else { 7 };
             assert_eq!(answer["sent"], 2 + 1 + count + 1, "{name}");
         }
     }

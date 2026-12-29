@@ -1028,7 +1028,7 @@ nobody signed:
 
 The public key is taken from HTTP history: a JWKS, a certificate or a PEM from the
 issuer of the token or from the site itself. Of a JWKS it is the key with the `kid` of
-the token.
+the token. Without one the result says that the public key was not tried.
 
 It is a finding when such a token gives the same as the signed one, twice, and the request
 without a token does not. `alg` `none` and the public key are tried only where a broken
