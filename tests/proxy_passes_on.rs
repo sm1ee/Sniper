@@ -1229,3 +1229,35 @@ async fn an_answer_with_a_refused_transfer_encoding_is_in_the_row() {
         }
     }
 }
+
+// Nothing said that it had come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_1xx_that_goes_no_further_is_in_a_note() {
+    let proxy = Proxy::start("early-hints").await;
+    let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nX-Other: 1\r\nlink: </b.js>; rel=preload\r\n\r\n";
+    let going = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n";
+    let last = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let answer = [hints, going, last].concat();
+    let early = "103 Early Hints came before the answer, and Sniper did not pass it on. Link: </a.css>; rel=preload, </b.js>; rel=preload";
+    let on = "100 Continue came before the answer, and Sniper did not pass it on.";
+    let busy = "102 Processing came before the answer, and Sniper did not pass it on.";
+    // Who asks to go on with an upload expects a 100.
+    for (path, extra, notes) in [
+        ("/plain", "", vec![early, on, busy]),
+        ("/expects", "Expect: 100-continue\r\n", vec![early, busy]),
+    ] {
+        // It answers once on a connection.
+        let site = answers_early(answer.clone()).await;
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}{path} HTTP/1.1\r\nHost: {site}\r\n{extra}\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        assert!(read_head(&mut client).await.starts_with("HTTP/1.1 200"));
+        let row = proxy.row(path, |row| row.response.is_some()).await;
+        assert_eq!(row.response.unwrap().body_preview, "ok");
+        assert_eq!(row.notes, notes);
+    }
+    let row = proxy.replay("http", answers_early(answer).await).await;
+    assert!([early, on, busy]
+        .iter()
+        .all(|note| row.notes.iter().any(|it| it == note)));
+}

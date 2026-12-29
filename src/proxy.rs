@@ -8634,6 +8634,7 @@ async fn execute_streaming_http_exchange(
             let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let response_version = response.version();
             let response_headers = response.headers().clone();
+            notes.extend(interim_notes(&response, &request_capture));
             remember_connection_sign_in(session.id(), &request.host, &response_headers);
             let method_text = method.to_string();
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
@@ -9878,6 +9879,7 @@ async fn finish_buffered_http_exchange(
             let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let resp_version = response.version();
             let response_headers = response.headers().clone();
+            notes.extend(interim_notes(&response, &meta.request_capture));
             remember_connection_sign_in(session.id(), &meta.host, &response_headers);
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
                 let message = format!("Unsupported upstream response transfer encoding: {error}");
@@ -10865,6 +10867,38 @@ fn interim_heads(began: &[u8]) -> (Vec<&[u8]>, usize) {
         }
         heads.push(head);
     }
+}
+
+/// Says that a 1xx came, which goes no further than Sniper. The links of a 103
+/// are what a page loads next.
+fn interim_notes(response: &reqwest::Response, request: &MessageRecord) -> Vec<String> {
+    let Some(Began(began)) = response.extensions().get() else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for head in interim_heads(began).0 {
+        let head = String::from_utf8_lossy(head);
+        let mut lines = head.lines();
+        let status = lines.next().and_then(|line| line.split_once(' '));
+        let status = status.map_or("", |(_, status)| status.trim());
+        // Who asks for it gets one from Sniper.
+        if status.starts_with("100") && request.header_value("expect").is_some() {
+            continue;
+        }
+        let links: Vec<&str> = lines
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+            .map(|(_, link)| link.trim())
+            .collect();
+        let mut note = format!("{status} came before the answer, and Sniper did not pass it on.");
+        if !links.is_empty() {
+            note += &format!(" Link: {}", links.join(", "));
+        }
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    notes
 }
 
 /// What the server sent of an answer that Sniper refuses: its head, and of its
