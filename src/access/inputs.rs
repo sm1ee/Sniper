@@ -793,11 +793,15 @@ impl Plan {
     pub(crate) fn warns(&self) -> Option<String> {
         let between = self.and_between(self.changed()) - self.changed();
         let as_it_is = AS_IT_IS + IF_IT_MOVES + between + TURNS - 1 + self.inputs.len();
-        warns(
-            &self.secrets,
-            self.sends(),
-            Some(as_it_is.min(self.sends())),
-        )
+        let as_it_is = as_it_is.min(self.sends());
+        let says = warns(&self.secrets, self.sends(), Some(as_it_is))?;
+        Some(match self.signs_in {
+            true => {
+                says + " The others are failed sign-ins: a server that counts them for your \
+                        address can lock that out, even with the right password."
+            }
+            false => says,
+        })
     }
 
     /// So many changed requests, with those as it is between them.

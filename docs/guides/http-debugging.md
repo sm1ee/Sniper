@@ -1094,7 +1094,8 @@ in HTTP, nothing goes out.
 
 In a request that can change data, names a user, or has a password, a code or a key, the
 request as it is goes out behind each two others: many servers lock an account at three
-wrong ones in a row.
+wrong ones in a row. In a request that signs in, the others are failed sign-ins. A server
+that counts them for your address can lock that out, even with the right password.
 
 For each value **Check** sends, one after the other:
 

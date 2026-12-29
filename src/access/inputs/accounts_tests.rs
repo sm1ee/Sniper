@@ -639,6 +639,14 @@ async fn a_request_with_a_password_or_a_code_needs_a_yes() {
             says.contains(&begins) && says.contains(ends),
             "{line}: {says}"
         );
+        // Another name is a failed sign-in, whatever the password is.
+        let fails = "The others are failed sign-ins: a server that counts them for your address \
+                     can lock that out, even with the right password.";
+        assert_eq!(
+            says.contains(fails),
+            line.contains("login"),
+            "{line}: {says}"
+        );
         // In a POST the other sentence stands before it, and one yes covers both.
         let why = no_yes.unwrap_err();
         assert!(
