@@ -138,10 +138,10 @@ async fn markdown(
             let line = location.as_ref().and_then(|location| location.line);
             let at = place(&text, line.unwrap_or(1), finding);
             let at = keep_around(&mut text, start, at);
-            let shown = hide(text, start).await;
             // Of the file alone: a summary with the word "password" says none.
-            let secrets = scanner::secrets_of_a_file(&shown[start..], &finding.title);
-            let mut shown = shown.into_bytes();
+            // As it was, or `hide` takes away the name that a value has.
+            let secrets = scanner::secrets_of_a_file(&text[start..], &finding.title);
+            let mut shown = hide(text, start).await.into_bytes();
             for secret in secrets {
                 shown[start..][secret].fill(0);
             }
@@ -779,6 +779,9 @@ Check the owner.
         for (title, page) in [
             (php, "<?php\n$pass = '«made-up 9»';\n$db = [\"db_password\" => \"«made-up 9»\", 'port' => 3306];"),
             (php, "<?php define( 'AUTH_KEY', '«made-up 9»' );\n$c = mysqli_connect(«'db01', 'shop', 'made-up'»);\n$p = $_POST['pass'];"),
+            // A name of one can stand where the value of another would.
+            (php, "<?php $a = ['password', '«secret»' => '«made-up»'];"),
+            (env, "{\"a\":\"password=«token=»'«made-up»'\"}"),
             // As highlight_file prints it, in a string of JSON, and out of
             // `php://filter`.
             (php, "&lt;?php&nbsp;$pass</span><span style=\"color: #007700\">&nbsp;=&nbsp;</span><span style=\"color: #DD0000\">'«made-up»'</span>;"),

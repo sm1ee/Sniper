@@ -459,7 +459,9 @@ fn files_in_json(body: &str) -> Vec<String> {
 /// A piece of code as a finding shows it: from its sign on, without what a
 /// password or a key stands in.
 fn code_at(text: &str, sign: Range<usize>) -> String {
-    let end = (sign.end + 200).min(sign.start + 1000).min(text.len());
+    // Of 120 letters, and more than that: a password is known by what stands
+    // behind it too.
+    let end = (sign.start + 2000).min(text.len());
     let text = &text[sign.start..next_char_boundary(text, end)];
     let mut secrets = secrets(text, " source code in response");
     secrets.sort_by_key(|it| it.start);
@@ -1469,6 +1471,19 @@ mod tests {
                 (rot13, "application/json", &json, php),
                 ("/a", "application/json", &json, ""),
             ]);
+        }
+    }
+
+    #[test]
+    fn a_password_at_the_end_of_what_is_read_is_not_shown() {
+        let first = "a".repeat(150);
+        for length in 0..60 {
+            let code = format!(
+                "<?php $password = '{first}'; $a = '{}'; $b = 'mysql://shop:made-up-9@db01/a';",
+                "b".repeat(length)
+            );
+            let found = listed(&record("/a.php", "text/html", code.as_bytes()));
+            assert!(!found[0].evidence.contains("made"), "{}", found[0].evidence);
         }
     }
 
