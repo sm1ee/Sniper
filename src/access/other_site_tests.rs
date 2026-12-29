@@ -1748,7 +1748,7 @@ async fn a_websocket_that_another_site_can_open() {
             false => socket(asked, false),
         }
     }
-    let table: [(&str, Shop, &str, &str, &str, &str); 33] = [
+    let table: [(&str, Shop, &str, &str, &str, &str); 37] = [
         ("any", |it| socket(it, it.is_in()), "/live", NONE, "high", ANY),
         (
             "it greets, and hangs up on another origin a moment later",
@@ -1857,13 +1857,56 @@ async fn a_websocket_that_another_site_can_open() {
         ),
         (
             "it greets, and then a clock goes on",
-            |it| goes_on(it, &format!(r#"{{"tick":{}}}"#, 7001 + it.count)),
+            |it| goes_on(it, &format!(r#"{{"type":"tick","at":{}}}"#, 7001 + it.count)),
+            "/live",
+            NONE,
+            "high",
+            ANY,
+        ),
+        (
+            "it greets, and then gives the data with an id of its own each time",
+            |it| goes_on(it, &format!(r#"a["{{\"id\":{},\"user\":\"ada\"}}"]"#, 7001 + it.count)),
             "/live",
             NONE,
             "high",
             ANY,
         ),
         // The ways to be wrong.
+        (
+            "it greets, and then says a number that is another one each time",
+            |it| goes_on(it, &(7001 + it.count).to_string()),
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there: its later messages are not the person's.",
+        ),
+        (
+            "it greets, and then refuses another origin, with an id of its own each time",
+            |it| {
+                let (what, id) = (if is_own(it) { "session" } else { "error" }, 7001 + it.count);
+                goes_on(it, &format!(r#"{{"id":{id},"type":"{what}"}}"#))
+            },
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there: its later messages are not the person's.",
+        ),
+        (
+            "it greets, and another origin gets one message less, with an id each time",
+            |it| {
+                let config = said(r#"{"lang":"en"}"#).frames;
+                let data = said(&format!(r#"{{"id":{},"user":"ada"}}"#, 7001 + it.count)).frames;
+                let all = if is_own(it) { [config, data].concat() } else { config };
+                match it.is_in() {
+                    true => Speaks { later: Some((100, all)), ..said(HELLO) }.on(it),
+                    false => socket(it, false),
+                }
+            },
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there: its later messages are not the person's.",
+        ),
         (
             "it greets, and then refuses another origin",
             |it| goes_on(it, if is_own(it) { r#"{"orders":[1042]}"# } else { r#"{"error":"origin"}"# }),
@@ -2273,6 +2316,25 @@ async fn what_a_retest_says_after_a_change() {
             |it| socket(it, it.is_in() || it.later),
             "",
             SAME,
+        ),
+        socket_row(
+            "a WebSocket that refuses another origin behind its greeting, with an id each time",
+            |it| {
+                let is_refused = it.later && !is_own(it);
+                let what = if is_refused { "error" } else { "session" };
+                let id = 7001 + it.count;
+                let next = said(&format!(r#"{{"id":{id},"type":"{what}"}}"#));
+                match it.is_in() {
+                    true => Speaks {
+                        later: Some((100, next.frames)),
+                        ..said("hello, ada")
+                    }
+                    .on(it),
+                    false => socket(it, false),
+                }
+            },
+            "",
+            NOTHING,
         ),
         row(
             "another site gets something else",

@@ -845,23 +845,46 @@ fn cut_to_first(row: &mut Row) -> Vec<String> {
 
 /// `judge`, for bodies that take a while to read, and for WebSockets: whether it
 /// opens and stays open, and the first message where the server sends one. Behind that a
-/// server can still refuse, so a later one that only the person gets leaves it unclear.
+/// server can still refuse, so in doubt a later one leaves it unclear.
 async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<String>) {
     let ([mut first, mut again], mut other) = (own.map(Arc::clone), Arc::clone(other));
     if first.status != Some(101) {
         return judged_by_first(first, again, other, nobody).await;
     }
-    let [own, same, its] = [&mut first, &mut again, &mut other].map(cut_to_first);
+    let later = [&mut first, &mut again, &mut other].map(cut_to_first);
+    let row = TransactionRecord {
+        status: Some(200),
+        response: None,
+        ..(*first).clone()
+    };
     let judged = judged_by_first(first, again, other, nobody).await;
-    let is_none = its.is_empty() && !own.is_empty() && !same.is_empty();
-    let mut all = own.iter().zip(&same).zip(&its);
-    let is_another = is_none || all.any(|((own, same), its)| own == same && own != its);
-    match judged.0 == Verdict::Same && is_another {
-        true => (
+    if judged.0 != Verdict::Same {
+        return judged;
+    }
+    let look = move || {
+        let [own, same, its] = later;
+        let said = |text: &String| {
+            let text = text.as_bytes();
+            let said = MessageRecord::from_headers_and_body(&HeaderMap::new(), text, text.len());
+            let mut row = row.clone();
+            row.response = Some(said);
+            row
+        };
+        // To the letter, or but for what is another one for the person each time.
+        let is_like = |((own, same), its): ((&String, &String), &String)| {
+            let is_the_same = || judge(&said(own), &said(same), &said(its), nobody).0;
+            own == its || same == its || own != same && is_the_same() == Verdict::Same
+        };
+        let are_all = its.len() >= own.len().min(same.len());
+        are_all && own.iter().zip(&same).zip(&its).all(is_like)
+    };
+    let is_alike = tokio::task::spawn_blocking(look).await.unwrap_or(false);
+    match is_alike {
+        true => judged,
+        false => (
             Verdict::Unclear,
             Some("its later messages are not the person's".to_string()),
         ),
-        false => judged,
     }
 }
 
