@@ -26,6 +26,7 @@ mod credentials;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
+mod quoted;
 pub(crate) mod returned_input;
 mod script_flows;
 mod sent_host;
@@ -34,6 +35,8 @@ mod served;
 mod sign_in_flow;
 mod signed;
 mod source_code;
+
+use quoted::Answer;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
@@ -4810,11 +4813,12 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     // Only check 4xx/5xx responses
     let status = record.status.unwrap_or(0);
-    let shown = failures::finding(record, response);
+    let answer = Answer::new(record, response);
+    let shown = failures::finding(record, response, &answer);
     if status < 400 {
         match shown {
             Some(shown) => findings.push(shown),
-            None => check_success_error_signatures(record, response, findings),
+            None => check_success_error_signatures(record, response, &answer, findings),
         }
         return;
     }
@@ -4841,7 +4845,14 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     };
     // An error page that names the URL it could not serve repeats the words in
     // it: `/error_mysql` is the client's word, not the server's.
-    let body_lower = without_request_target(record, body.to_ascii_lowercase());
+    let mut body_lower = without_request_target(record, body.to_ascii_lowercase());
+    // So does a page of the site itself, in its scripts and in its menu.
+    if is_html_page_response(response) {
+        let mut menu = element_spans(&body_lower, &["script", "nav", "a"]);
+        // An anchor that is never closed runs on to the end of the next link.
+        menu.retain(|it| it.len() < 500 || !body_lower[it.start..].starts_with("<a"));
+        body_lower = blanked(body_lower, menu);
+    }
 
     static ERROR_PATTERNS: &[(&str, &str, Severity)] = &[
         // ── SQL / Database ──
@@ -5004,6 +5015,9 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             }
             // It says more than the words around it, "Internal server error".
             if let Some((label, m)) = stack_trace(body) {
+                if answer.was_sent(m.as_str()) {
+                    return;
+                }
                 let mut finding = make_finding(
                     record,
                     Severity::Medium,
@@ -5126,9 +5140,10 @@ fn stack_trace(body: &str) -> Option<(&'static str, regex::Match<'_>)> {
 fn check_success_error_signatures(
     record: &TransactionRecord,
     response: &MessageRecord,
+    answer: &Answer,
     findings: &mut Vec<ScannerFinding>,
 ) {
-    if is_binary_body(response) || javascript_or_css_response(record, response) {
+    if is_binary_body(response) || answer.is_of_others() {
         return;
     }
     let body = &response.body_preview;
@@ -5151,7 +5166,14 @@ fn check_success_error_signatures(
         findings.push(finding);
     };
     if body.contains("<b>") {
-        if let Some(captures) = PHP_HTML_ERROR.captures(body) {
+        // PHP puts two blanks before what it says. Whoever copies it from a
+        // page into a forum has one.
+        let error = PHP_HTML_ERROR.captures_iter(body).find(|captures| {
+            let m = captures.get(0).expect("whole match");
+            (m.as_str().contains("</b>:  ") || body[..m.start()].trim().is_empty())
+                && !answer.is_quoted(m.range())
+        });
+        if let Some(captures) = error {
             let m = captures.get(0).expect("whole match");
             let severity = match &captures[1] {
                 "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
@@ -5174,7 +5196,11 @@ fn check_success_error_signatures(
         || body.contains(".scala:")
         || body.contains(".groovy:");
     let java = if has_jvm_ext {
-        JAVA_STACK_FRAME.find_iter(body).take(2).collect::<Vec<_>>()
+        JAVA_STACK_FRAME
+            .find_iter(body)
+            .filter(|m| !answer.is_quoted(m.range()))
+            .take(2)
+            .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -5185,35 +5211,30 @@ fn check_success_error_signatures(
             java[0].start(),
             java[0].len(),
         );
-    } else if body.contains(":line ") {
-        if let Some(m) = DOTNET_STACK_FRAME.find(body) {
-            push(
-                Severity::Medium,
-                ".NET stack trace in response",
-                m.start(),
-                m.len(),
-            );
-            return;
-        }
-        if body.contains("Traceback (most recent call last):") {
-            if let Some(m) = PYTHON_TRACEBACK.find(body) {
-                push(
-                    Severity::Medium,
-                    "Python traceback in response",
-                    m.start(),
-                    m.len(),
-                );
-            }
-        }
-    } else if body.contains("Traceback (most recent call last):") {
-        if let Some(m) = PYTHON_TRACEBACK.find(body) {
-            push(
-                Severity::Medium,
-                "Python traceback in response",
-                m.start(),
-                m.len(),
-            );
-        }
+        return;
+    }
+    let dotnet = body.contains(":line ").then(|| {
+        DOTNET_STACK_FRAME
+            .find_iter(body)
+            .find(|m| !answer.is_quoted(m.range()))
+    });
+    // A manual shows what an interpreter says to whoever types into it.
+    let typed = |m: &regex::Match| {
+        ["<stdin>", "<console>", "<ipython", "<pyshell"]
+            .iter()
+            .any(|file| m.as_str().contains(file))
+    };
+    let python = || {
+        PYTHON_TRACEBACK
+            .find_iter(body.contains("Traceback (most").then_some(body)?)
+            .find(|m| !typed(m) && !answer.is_quoted(m.range()))
+    };
+    let trace = match dotnet.flatten() {
+        Some(m) => Some((".NET stack trace in response", m)),
+        None => python().map(|m| ("Python traceback in response", m)),
+    };
+    if let Some((title, m)) = trace {
+        push(Severity::Medium, title, m.start(), m.len());
     }
 }
 
@@ -5546,21 +5567,26 @@ fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool 
         ]
         .iter()
         .any(|marker| context.contains(marker)),
-        "runtime error" | "fatal error" => [
-            "exception",
-            "stack trace",
-            "traceback",
-            " in /",
-            ".php on line",
-            ".js:",
-            ".rb:",
-            ".py:",
-            ".java:",
-            "line ",
-            " at ",
-        ]
-        .iter()
-        .any(|marker| context.contains(marker)),
+        "runtime error" | "fatal error" => {
+            [
+                "exception",
+                "stack trace",
+                "traceback",
+                " in /",
+                ".php on line",
+                ".js:",
+                ".rb:",
+                ".py:",
+                ".java:",
+                " at /",
+            ]
+            .iter()
+            .any(|marker| context.contains(marker))
+                || context
+                    .split("line ")
+                    .skip(1)
+                    .any(|after| after.starts_with(|digit: char| digit.is_ascii_digit()))
+        }
         _ => true,
     }
 }
@@ -7482,15 +7508,19 @@ fn request_target_repetitions(
 /// byte, so that an offset into it still indexes the original text.
 fn without_request_target(record: &TransactionRecord, text_lower: String) -> String {
     let repetitions = request_target_repetitions(record, &text_lower);
-    if repetitions.is_empty() {
-        return text_lower;
+    blanked(text_lower, repetitions)
+}
+
+/// The text with blanks in these ranges. Each is a whole string or element, so
+/// it starts and ends on a character boundary and the text stays valid.
+fn blanked(text: String, ranges: Vec<std::ops::Range<usize>>) -> String {
+    if ranges.is_empty() {
+        return text;
     }
-    let mut bytes = text_lower.into_bytes();
-    for range in repetitions {
+    let mut bytes = text.into_bytes();
+    for range in ranges {
         bytes[range].fill(b' ');
     }
-    // Each range matched a whole string, so it starts and ends on a character
-    // boundary and blanking it leaves the text valid.
     String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }

@@ -10,9 +10,8 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 
 use super::{
-    evidence_window, is_binary_body, is_html_page_response, javascript_or_css_response,
-    location_for_line, make_finding, next_char_boundary, previous_char_boundary,
-    response_mime_essence, returned_input::values, truncate_evidence, ScannerFinding, Severity,
+    evidence_window, is_binary_body, is_html_page_response, location_for_line, make_finding,
+    quoted::Answer, returned_input::values, truncate_evidence, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -205,21 +204,16 @@ static QUERY_ERRORS: &[(&str, &str)] = &[
 pub(super) fn finding(
     record: &TransactionRecord,
     response: &MessageRecord,
+    answer: &Answer,
 ) -> Option<ScannerFinding> {
     let body = &response.body_preview;
-    // A model that writes about a trace sends it a word at a time.
-    if is_binary_body(response)
-        || javascript_or_css_response(record, response)
-        || response_mime_essence(response) == "text/event-stream"
-    {
+    if is_binary_body(response) || answer.is_of_others() {
         return None;
     }
     let status = record.status.unwrap_or(0);
     let (failed, page) = (status >= 400, is_html_page_response(response));
     let odd = odd_input(record);
-    let start = &body[..next_char_boundary(body, body.len().min(600))];
-    let feed = start.contains("<rss") || start.contains("<feed");
-    if (page || feed) && !failed && odd.is_none() {
+    if page && !failed && odd.is_none() {
         return None;
     }
     let shown = |severity: &Severity, title: &str, detail: String, at: usize, len: usize| {
@@ -266,19 +260,33 @@ pub(super) fn finding(
     });
     let sql = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
     let errors = sql + QUERY_ERRORS.len();
+    // Where nothing failed, and nothing that was sent could have made it, a
+    // person can have written it.
+    let written = !failed && odd.is_none();
+    let quoted = |m: &aho_corasick::Match| match written {
+        true => answer.is_quoted(m.range()) || answer.is_behind_words(m.start()),
+        false => answer.was_sent(&body[m.range()]),
+    };
     let mut error: Option<aho_corasick::Match> = None;
     let mut near = [false; 6];
+    let mut asked = 0;
     for m in TEXTS.find_iter(body) {
         match m.pattern().as_usize().checked_sub(errors) {
             Some(frame) => near[frame] = true,
-            // A template that made a query is told by the engine's error.
-            None if error.is_none_or(|it| m.pattern() < it.pattern()) => error = Some(m),
+            // A template that made a query is told by the engine's error. An
+            // answer with a hundred of them is a list of others.
+            None if error.is_none_or(|it| m.pattern() < it.pattern()) && asked < 100 => {
+                asked += 1;
+                if written && is_a_part(&body[m.range()], &body[m.end()..]) {
+                    (error, asked) = (None, 100);
+                } else if !quoted(&m) {
+                    error = Some(m);
+                }
+            }
             None => {}
         }
     }
-    // Nothing had failed, and nothing sent could have made it.
-    let quoted = !failed && odd.is_none() && error.is_some_and(|m| is_quoted(body, &m));
-    if let Some(m) = error.filter(|_| !quoted) {
+    if let Some(m) = error {
         let sent = odd.map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
@@ -312,7 +320,12 @@ pub(super) fn finding(
         .iter()
         .zip(near)
         .find_map(|((title, _, frame), near)| {
-            let mut frames = frame.find_iter(near.then_some(body)?);
+            let mut frames = frame
+                .find_iter(near.then_some(body)?)
+                .filter(|m| match failed {
+                    true => !answer.was_sent(m.as_str()),
+                    false => !answer.is_quoted(m.range()),
+                });
             let (first, _) = (frames.next()?, frames.next()?);
             let detail = format!(
             "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
@@ -322,29 +335,17 @@ pub(super) fn finding(
         })
 }
 
-/// Whether a text only quotes the error: in a string of JSON behind a new
-/// paragraph or in code, as in an answer of a forum or of an assistant, or a
-/// part of what MySQL says, which always names its manual. A driver can put the
-/// query before its error, with each name of it in backticks.
-fn is_quoted(body: &str, error: &aho_corasick::Match) -> bool {
-    let (before, after) = (&body[..error.start()], &body[error.end()..]);
-    if body[error.range()] == *SQL_ERRORS[0] && !after.starts_with("; check the manual") {
-        return true;
+/// Whether a text is only a part of what a database says, as in the list of a
+/// firewall or of a scanner: MySQL always names its manual, and a state of SQL
+/// is followed by what it means.
+fn is_a_part(text: &str, after: &str) -> bool {
+    match text {
+        _ if text == SQL_ERRORS[0] => !after.starts_with("; check the manual"),
+        "SQLSTATE[42" | "SQLSTATE[HY" => !after
+            .split_once(']')
+            .is_some_and(|(state, says)| state.len() == 3 && says.starts_with([':', ' '])),
+        _ => false,
     }
-    if !before.trim_start().starts_with(['{', '[']) {
-        return false;
-    }
-    let from = previous_char_boundary(before, before.len().saturating_sub(2000));
-    let string = before[from..]
-        .rmatch_indices('"')
-        .find(|(at, _)| !before[from..from + at].ends_with('\\'))
-        .map_or(&before[from..], |(at, _)| &before[from + at..]);
-    // Prisma puts its own call and two new lines before each.
-    !string.contains("Invalid `prisma.")
-        && (string.matches('`').count() % 2 == 1
-            || ["<pre", "<code", r"\u003cpre", r"\u003ccode", r"\n\n"]
-                .iter()
-                .any(|sign| string.contains(sign)))
 }
 
 /// The name of the first value in the request that has a sign with which a

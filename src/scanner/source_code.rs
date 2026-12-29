@@ -9,10 +9,10 @@ use aho_corasick::AhoCorasick;
 use regex::Regex;
 
 use super::{
-    element_spans, evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
-    location_for_line, make_finding, percent_decode, previous_char_boundary, request_names,
-    response_can_contain_html_comments, response_mime_essence, returned_input::values, served,
-    truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
+    evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
+    location_for_line, make_finding, percent_decode, previous_char_boundary, quoted::Answer,
+    request_names, response_can_contain_html_comments, response_mime_essence,
+    returned_input::values, served, truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 
@@ -312,33 +312,8 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     if essence == "application/json" || essence.ends_with("+json") {
         return;
     }
-    // Documentation quotes code too: a plugin's README or changelog shows how
-    // to call it. Rescanning a real session, every PHP source finding that was
-    // not a script's own text came from one.
-    let file = record
-        .path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    // A name that begins as a document's is one with a document's extension
-    // or with none: `upgrade.php.bak` is the backup of a script.
-    let document = matches!(
-        file.rsplit_once('.').map(|(_, extension)| extension),
-        None | Some("txt" | "html" | "htm")
-    );
-    if essence.contains("markdown")
-        || [".md", ".markdown", ".rst"]
-            .iter()
-            .any(|ext| file.ends_with(ext))
-        || (document
-            && ["readme", "changelog", "changes", "upgrade", "license"]
-                .iter()
-                .any(|name| file.starts_with(name)))
-    {
+    let answer = Answer::new(record, response);
+    if answer.is_of_others() {
         return;
     }
     if body.is_empty() {
@@ -385,33 +360,12 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     });
     // What is not the server's own code. An editor in a page, such as a
     // CMS's theme editor, holds the code it edits in a textarea; inline
-    // scripts and SSR JSON payloads carry code-like strings as client data.
-    // And a page that shows a request what it sent, as a search for
-    // `<?php echo 1;?>` does, shows the client's code: the request's target
-    // and body are looked at as sent and as a server decodes them.
-    let mut ignored_spans: Option<Vec<std::ops::Range<usize>>> = None;
-    let mut sent: Option<String> = None;
-    let mut left = MOST_SEARCHED;
-    let mut is_the_servers = |start: usize, code: &str| {
-        let spans =
-            ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
-        let next = spans.partition_point(|span| span.end <= start);
-        if spans.get(next).is_some_and(|span| span.start <= start) {
-            return false;
-        }
-        let sent = sent.get_or_insert_with(|| {
-            let mut sent = format!(
-                "{}\n{}",
-                record.path,
-                String::from_utf8_lossy(&record.request.body_bytes())
-            );
-            let decoded = percent_decode(&sent.replace('+', " "));
-            sent.push('\n');
-            sent.push_str(&decoded);
-            sent
-        });
-        left = left.saturating_sub(sent.len());
-        left > 0 && !sent.contains(code)
+    // scripts and SSR JSON payloads carry code-like strings as client data;
+    // an article can forget to mask its samples. And a page that shows a
+    // request what it sent, as a search for `<?php echo 1;?>` does, shows the
+    // client's code.
+    let is_the_servers = |start: usize, code: &str| {
+        !answer.is_quoted(start..start + code.len()) && !answer.is_in_a_sample(start)
     };
     // Every SOURCE_CODE pattern starts with one of the prefilter's literals
     // and every SERVER_SIDE_INCLUDE with `<!--`: a body without them skips
