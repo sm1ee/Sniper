@@ -145,21 +145,35 @@ async fn markdown(
             let line = location.as_ref().and_then(|location| location.line);
             let was_at = place(&text, line.unwrap_or(1), finding);
             // Of the file alone: a summary with the word "password" says none.
-            let at = keep_around(&mut text, start, was_at);
+            // And of all of it: its first line can say what a table has.
             // Code has names where a table or a file of settings has values.
             let is_code = |it: &&String| it.ends_with(" source code in response");
             let of_code: Vec<_> = titles.iter().filter(is_code).collect();
             let is_told = |it: &&String| of_code.is_empty() || of_code.contains(it);
             let of_a_file = |it| scanner::secrets_of_a_file(&text[start..], it);
-            // As it was, or `hide` takes away the name that a value has.
             let secrets: Vec<_> = titles
                 .iter()
                 .filter(is_told)
                 .flat_map(|it| of_a_file(it))
                 .collect();
+            let at = keep_around(&mut text, start, was_at);
+            let [from, to] = [text[start..].starts_with(CUT), text.ends_with(CUT)].map(|is_cut| {
+                if is_cut {
+                    CUT.len_utf8()
+                } else {
+                    0
+                }
+            });
+            let kept = start + from..text.len() - to;
+            // As it was, or `hide` takes away the name that a value has.
             let mut shown = hide(text, start, &titles).await.into_bytes();
             for secret in secrets {
-                shown[start..][secret].fill(0);
+                let place = |it: usize| (start + it + at).saturating_sub(was_at);
+                let from = place(secret.start).max(kept.start);
+                let to = place(secret.end).min(kept.end);
+                if from < to {
+                    shown[from..to].fill(0);
+                }
             }
             let shown = String::from_utf8(shown).expect("whole letters");
             rest += &format!(
@@ -894,6 +908,31 @@ Check the owner.
             assert!(says.starts_with(&format!("# {title}\n")), "{says}");
             assert!(says.contains("It has the passwords of the server."), "{says}");
             assert!(says.contains("=[hidden] HTTP/1.1\n"), "{says}");
+        }
+    }
+
+    /// The first line of a table says what its cells are, and a finding deep in
+    /// one shows the lines around it.
+    #[tokio::test]
+    async fn a_report_of_a_place_deep_in_a_table_has_none_of_its_passwords() {
+        let (state, session) = fixture().await;
+        let row = |at: usize| format!("{at},ann{at},kettle-{at}-ä,here\n");
+        let table = "id,name,password,note\n".to_string();
+        let table = table + &(1000..5000).map(row).collect::<String>();
+        for at in [1000, 1003, 1500, 3000, 4990, 4999] {
+            let table = table.replace(&format!("-{at}-ä,here"), &format!("-{at}-ä,needle"));
+            let answer = message(&[("content-type", "text/csv")], table.as_bytes());
+            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                finding.title = format!("Something at {at}");
+                finding.evidence = "needle".into();
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(
+                report.contains(&format!("{at},ann{at},[hidden],needle\n")),
+                "{report}"
+            );
+            assert!(!report.contains("kettle"), "{report}");
         }
     }
 
