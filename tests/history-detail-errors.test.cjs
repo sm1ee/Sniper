@@ -75,7 +75,7 @@ function fixture() {
     prepareHistoryItem() {}, adjustHistoryScrollAfterHeadTrim() {}, scheduleUiSettingsSave() {}, scheduleRefresh() {},
     updateCodePane(view, _lines, text) { view.textContent = text; return { lineCount: text.split("\n").length, matchCount: 0 }; },
     buildSearchMeta: () => "", renderResponsePreview: (_elements, _active, subject) => previews.push(subject),
-    recordPageUrl: () => "https://example.com/",
+    recordPageUrl: () => "https://example.com/", isHttpHistoryVisible: () => true, changedLineRanges: () => [],
   });
   const initial = appSource.match(/^const state = \{[^]*?^\};/m);
   assert.ok(initial, "real application state initializer");
@@ -288,4 +288,40 @@ test("omitted summary fields force a fresh detail and cannot keep old note, tag,
   assert.doesNotMatch(f.els.summaryList.innerHTML, /Synthetic old note|Color tag/);
   assert.doesNotMatch(f.els.responseHeadersBody.innerHTML, /x-fixture-response/);
   assert.equal(f.els.responseView.textContent, "No response was captured for this exchange.");
+});
+
+test("an open answer is read again while it is on screen, until it is whole", async () => {
+  const f = fixture();
+  const answer = (body, notes = []) => record("fixture-a", { notes, original_request: { headers: [] }, response: { body_preview: body, body_size: body.length, headers: [] } });
+  const open = (body) => answer(body, ["Streaming response capture is still in progress."]);
+  const reads = () => f.requests.length;
+  f.click("fixture-a"); f.succeed(0, open("")); await tick();
+  f.runTimers();
+  assert.equal(reads(), 2);
+  f.state.showOriginal.request = true;
+  f.succeed(1, open("data: 1\n\n")); await tick();
+  assert.match(f.els.responseView.textContent, /data: 1/);
+  assert.equal(f.state.showOriginal.request, true, "what is shown of the request stays");
+  assert.equal(f.c.canReuseSelectedHistoryRecord("fixture-a"), true, "a list that is read again does not start the pane anew");
+
+  // The headers did not change, so a selection in them is still there.
+  f.els.responseHeadersBody.innerHTML = "untouched";
+  for (const away of [() => { f.c.isHttpHistoryVisible = () => false; }, () => { f.c.isHttpHistoryVisible = () => true; f.c.document.hidden = true; }]) {
+    away(); f.runTimers();
+    assert.equal(reads(), 2, "nobody looks at it");
+  }
+  f.c.document.hidden = false; f.runTimers();
+  f.succeed(2, answer("data: 1\n\ndata: 2\n\n")); await tick();
+  assert.match(f.els.responseView.textContent, /data: 2/);
+  assert.equal(f.els.responseHeadersBody.innerHTML, "untouched");
+  f.runTimers();
+  assert.equal(reads(), 3);
+});
+
+test("an open answer that the person left is not read again", async () => {
+  const f = fixture();
+  f.click("fixture-a"); f.succeed(0, record("fixture-a", { notes: ["Streaming response capture is still in progress."] })); await tick();
+  f.click("fixture-b"); f.succeed(1, record("fixture-b")); await tick();
+  f.runTimers();
+  assert.equal(f.requests.length, 2);
 });

@@ -42,6 +42,11 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
     context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
+  // An answer that is still open is read again while its row is on screen.
+  if (names.some(name => ["renderDetail", "canReuseSelectedHistoryRecord", "flushTransactionDeltas"].includes(name))) {
+    names = [...new Set([...names, ...["answerIsOpen", "followOpenAnswer"].filter(name => !(name in globals))])];
+    context._openAnswerTimer ??= 0;
+  }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {
     names = [...new Set([...names, ...["clamp", "sanitizeReplayRequestPercent", "applyReplayArrangement", "centreWithin"].filter(name => !(name in globals))])];

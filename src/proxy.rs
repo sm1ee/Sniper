@@ -3420,9 +3420,11 @@ struct LiveBody {
 
 type Heard = Arc<Mutex<HeardBody>>;
 
+#[derive(Default)]
 struct HeardBody {
-    /// The first bytes, as many as a row keeps.
-    first: Vec<u8>,
+    /// The first bytes, as many as a row keeps. Whoever looks at them holds
+    /// their `Arc`, and the body goes on meanwhile.
+    first: Arc<Vec<u8>>,
     size: usize,
     /// The size that its `Content-Length` gives.
     promised: Option<usize>,
@@ -3439,7 +3441,7 @@ impl LiveBody {
         append_body_preview(&mut first, &read, max_preview);
         let rest_size = hyper::body::Body::size_hint(&rest).exact();
         let heard = Arc::new(Mutex::new(HeardBody {
-            first,
+            first: Arc::new(first),
             size: read.len(),
             promised: rest_size.map(|rest| read.len() + rest as usize),
             broke_off: false,
@@ -3512,7 +3514,7 @@ impl hyper::body::Body for ReadOn {
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref() {
                     heard.size = heard.size.saturating_add(data.len());
-                    append_body_preview(&mut heard.first, data, self.max_preview);
+                    append_body_preview(Arc::make_mut(&mut heard.first), data, self.max_preview);
                 }
             }
             Some(Err(_)) => heard.broke_off = true,
@@ -8739,7 +8741,7 @@ async fn execute_streaming_http_exchange(
             };
 
             if response_must_not_include_body(status, &method_text) {
-                context.store(Vec::new(), 0).await;
+                context.store(&[], 0).await;
                 return with_reason(
                     rebuild_streaming_response(
                         response_headers,
@@ -8855,7 +8857,7 @@ async fn stream_upstream_response_body(
         }
     }
     if ended {
-        context.store(Vec::new(), 0).await;
+        context.store(&[], 0).await;
         return Body::empty();
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<
@@ -8886,12 +8888,16 @@ async fn stream_upstream_response_body(
         }
         let mut upstream = futures_util::stream::iter(here).chain(upstream);
         let told = length.map_or(0, |length| length.min(context.max_preview as u64)) as usize;
-        let mut preview = Vec::with_capacity(told.min(64 * 1024));
+        let heard = Arc::new(Mutex::new(HeardBody {
+            first: Arc::new(Vec::with_capacity(told.min(64 * 1024))),
+            ..Default::default()
+        }));
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
         if !whole {
             context.insert_provisional_record().await;
+            context.show_so_far(&heard);
             drop(listed);
         }
         let mut notes = std::mem::take(&mut context.notes);
@@ -8930,6 +8936,10 @@ async fn stream_upstream_response_body(
                         Some(Ok(frame)) => {
                             if let Some(bytes) = frame.data_ref() {
                                 body_size = body_size.saturating_add(bytes.len());
+                                let mut heard =
+                                    heard.lock().unwrap_or_else(|error| error.into_inner());
+                                heard.size = body_size;
+                                let preview = Arc::make_mut(&mut heard.first);
                                 // By doubling, a body asks for four times its bytes;
                                 // at once, a server gets the memory for a length alone.
                                 let needed = preview.len() + bytes.len();
@@ -8937,7 +8947,7 @@ async fn stream_upstream_response_body(
                                     let room = (8 * preview.capacity()).clamp(needed, told);
                                     preview.reserve_exact(room - preview.len());
                                 }
-                                append_body_preview(&mut preview, bytes, context.max_preview);
+                                append_body_preview(preview, bytes, context.max_preview);
                             } else if let Some(trailers) = frame.trailers_ref() {
                                 context.response_trailers.extend(trailers.clone());
                             }
@@ -8996,8 +9006,12 @@ async fn stream_upstream_response_body(
             }
         }
 
+        // Left where it is: who opens the row before it is filled in needs it.
+        let preview = (heard.lock().unwrap_or_else(|error| error.into_inner()))
+            .first
+            .clone();
         context
-            .store_with_notes(preview, body_size, notes, complete)
+            .store_with_notes(&preview, body_size, notes, complete)
             .await;
         forget_streamed_response_pump(pump_id);
     });
@@ -9246,7 +9260,7 @@ impl StreamedRecordContext {
         }
         let mut notes = self.notes.clone();
         notes.push(crate::session::STREAMING_NOTE.to_string());
-        let record = self.build_record(Vec::new(), 0, notes);
+        let record = self.build_record(&[], 0, notes);
         self.record_id = Some(record.id);
         let (insert_outcome, protection) = self
             .session
@@ -9257,14 +9271,49 @@ impl StreamedRecordContext {
         persist_transaction_insert_outcome(&self.state, &self.session, insert_outcome).await;
     }
 
-    async fn store(self, preview: Vec<u8>, body_size: usize) {
+    /// Lets who opens the row while the answer still comes see what has come of
+    /// it. Nothing is saved for that: the row itself is filled in at the end.
+    fn show_so_far(&self, heard: &Heard) {
+        let Some(protection) = &self._record_protection else {
+            return;
+        };
+        let (heard, started, max_preview) = (heard.clone(), self.started, self.max_preview);
+        let headers = self.response_headers.clone();
+        let original_headers = self.original_response_headers.clone();
+        let live_request = self.live_request.clone();
+        protection.show_so_far(move |row| {
+            let (first, size) = {
+                let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
+                (heard.first.clone(), heard.size)
+            };
+            let capture = |headers: &HeaderMap| {
+                MessageRecord::from_headers_and_body_truncated_wire(
+                    headers,
+                    &first,
+                    size,
+                    max_preview,
+                )
+            };
+            row.duration_ms = started.elapsed().as_millis() as u64;
+            row.response = Some(capture(&headers));
+            row.original_response = original_headers.as_ref().map(capture);
+            if let Some((headers, heard)) = &live_request {
+                row.request = capture_heard(&row.request, headers, heard, max_preview);
+                if let Some(original) = &mut row.original_request {
+                    has_body_of(original, &row.request);
+                }
+            }
+        });
+    }
+
+    async fn store(self, preview: &[u8], body_size: usize) {
         let notes = self.notes.clone();
         self.store_with_notes(preview, body_size, notes, true).await;
     }
 
     async fn store_with_notes(
         self,
-        preview: Vec<u8>,
+        preview: &[u8],
         body_size: usize,
         mut notes: Vec<String>,
         complete: bool,
@@ -9274,7 +9323,7 @@ impl StreamedRecordContext {
             self.original_response_headers
                 .as_ref()
                 .unwrap_or(&self.response_headers),
-            &preview,
+            preview,
             complete,
             body_size,
             self.max_preview,
@@ -9324,12 +9373,12 @@ impl StreamedRecordContext {
 
     fn build_record(
         &self,
-        preview: Vec<u8>,
+        preview: &[u8],
         body_size: usize,
         notes: Vec<String>,
     ) -> TransactionRecord {
         let capture =
-            |headers: &HeaderMap| capture_streamed(headers, &preview, body_size, self.max_preview);
+            |headers: &HeaderMap| capture_streamed(headers, preview, body_size, self.max_preview);
         let request_capture = match &self.live_request {
             Some((headers, heard)) => {
                 capture_heard(&self.request_capture, headers, heard, self.max_preview)
@@ -13655,7 +13704,7 @@ mod tests {
             })
             .await
             .unwrap();
-        context.store(b"synthetic".to_vec(), 9).await;
+        context.store(b"synthetic", 9).await;
         let rows = session
             .store
             .list(&crate::store::ListFilters::default())
@@ -13725,6 +13774,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // Whoever tests a chat or a feed saw an empty body for as long as it was open.
+    #[tokio::test]
+    async fn the_row_of_an_open_answer_has_what_has_come_so_far() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-open-answer");
+        let session = state.session().await;
+        let peer_capture = SocketPeerCapture::Disabled.freeze(&session).await;
+        let (send, frames) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Bytes>>();
+        let frames = futures_util::stream::unfold(frames, |mut frames| async {
+            Some((frames.recv().await?, frames))
+        });
+        let answer = synthetic_peer_response(200, reqwest::Body::wrap_stream(frames));
+        let mut context =
+            synthetic_stream_context(state.clone(), session.clone(), &answer, &peer_capture);
+        context.request_capture =
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), b"question", 1024);
+        let body = stream_upstream_response_body(answer, Bytes::new(), context).await;
+        let mut body = body.into_data_stream();
+        let id = session.store.snapshot(None).await[0].id;
+        let shown = || async {
+            let row = session.store.get(id).await.unwrap();
+            let open = (row.notes.iter()).any(|note| note == crate::session::STREAMING_NOTE);
+            let answer = row.response.unwrap();
+            assert!(answer.body_size == 0 || answer.preview_truncated == open);
+            assert_eq!(row.request.body_preview, "question");
+            (answer.body_preview, answer.body_size, open)
+        };
+        let kept = || async {
+            let row = session.store.snapshot(None).await[0].clone();
+            (row.response.unwrap().body_preview, row.duration_ms)
+        };
+        let journal = session.storage_dir().join("transactions.journal");
+        let written = || std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(shown().await, (String::new(), 0, true));
+        let (at_first, saved_at_first) = (kept().await, written());
+
+        // The second event ends in the middle of its last character.
+        let events = ["data: one\n\n", "data: caf\u{e9}"].map(str::as_bytes);
+        let (last, second) = events[1].split_last().unwrap();
+        for (event, text) in [
+            (events[0], "data: one\n\n"),
+            (second, "data: one\n\ndata: caf"),
+            (&[*last][..], "data: one\n\ndata: caf\u{e9}"),
+        ] {
+            send.send(Ok(Bytes::copy_from_slice(event))).unwrap();
+            body.next().await.unwrap().unwrap();
+            let size = shown().await.1;
+            assert_eq!(shown().await, (text.to_string(), size, true));
+        }
+        assert_eq!(shown().await.1, 22);
+        // Nothing is written or kept for an event: it is all said at the end.
+        assert_eq!((kept().await, written()), (at_first, saved_at_first));
+
+        // A save in the middle leaves the request on disk alone.
+        state.persist_active_session().await.unwrap();
+        assert_eq!(
+            shown().await,
+            ("data: one\n\ndata: caf\u{e9}".into(), 22, true)
+        );
+
+        drop(send);
+        assert!(body.next().await.is_none());
+        drain_proxy_connections(Duration::from_secs(30)).await;
+        assert_eq!(
+            shown().await,
+            ("data: one\n\ndata: caf\u{e9}".into(), 22, false)
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn a_row_cleared_while_its_response_runs_does_not_come_back() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
@@ -13741,7 +13860,7 @@ mod tests {
             .await
             .is_some());
         session.store.delete_all().await.unwrap();
-        context.store(b"synthetic".to_vec(), 9).await;
+        context.store(b"synthetic", 9).await;
         let rows = session
             .store
             .list(&crate::store::ListFilters::default())
@@ -15165,7 +15284,7 @@ mod tests {
             max_preview: 1024,
         };
 
-        context.store(b"ok".to_vec(), 2).await;
+        context.store(b"ok", 2).await;
         drain_proxy_connections(Duration::from_secs(1)).await;
 
         assert!(pending_session_context(session_id).is_none());
@@ -15294,7 +15413,7 @@ mod tests {
             }
             // A changed live configuration must not alter the frozen response snapshot.
             session.match_replace.replace_all(Vec::new()).await;
-            context.store(b"flag".to_vec(), 4).await;
+            context.store(b"flag", 4).await;
             let record = session.store.get(id).await.unwrap();
             let color = match action {
                 "untouched" => Some("yellow"),
@@ -15540,7 +15659,7 @@ mod tests {
             .expect("annotation should update");
 
         context
-            .store_with_notes(b"complete".to_vec(), 8, vec!["done".to_string()], true)
+            .store_with_notes(b"complete", 8, vec!["done".to_string()], true)
             .await;
 
         let listed = session

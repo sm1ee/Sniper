@@ -416,7 +416,7 @@ impl MessageRecord {
 
         let preview_len = max_preview.min(body_ref.len());
         let preview_bytes = &body_ref[..preview_len];
-        let preview_truncated = body_ref.len() > max_preview;
+        let preview_truncated = !allow_decode || body_ref.len() > max_preview;
         let textual =
             is_textual_body_preview(content_type.as_deref(), preview_bytes, preview_truncated);
         let preview_bytes = if textual {

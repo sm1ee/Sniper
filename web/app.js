@@ -7599,8 +7599,9 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
       }
       state.loadingDetailId = null;
       observeAnnotationRevision(record);
+      const again = state.selectedRecord?.id === id;
       state.selectedRecord = record;
-      renderDetail(state.selectedRecord);
+      renderDetail(state.selectedRecord, { again });
       return record;
     }
   } catch (_error) {
@@ -7611,6 +7612,26 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
     }
     return null;
   }
+}
+
+// STREAMING_NOTE of src/session.rs.
+function answerIsOpen(record) {
+  return Boolean(record?.notes?.includes("Streaming response capture is still in progress."));
+}
+
+// The server tells of an answer when it begins and when it ends. In between, the
+// one on screen is read again: a megabyte a second at most.
+let _openAnswerTimer = 0;
+function followOpenAnswer(record) {
+  if (_openAnswerTimer) window.clearTimeout(_openAnswerTimer);
+  _openAnswerTimer = 0;
+  if (!answerIsOpen(record)) return;
+  const wait = Math.max(1000, (record.response?.body_preview?.length || 0) / 1000);
+  _openAnswerTimer = window.setTimeout(() => {
+    if (state.selectedRecord?.id !== record.id) return;
+    if (document.hidden || !isHttpHistoryVisible()) followOpenAnswer(record);
+    else loadTransactionDetail(record.id);
+  }, wait);
 }
 
 function historyRecordSummarySignature(source) {
@@ -7645,10 +7666,12 @@ function historyRecordSummarySignature(source) {
 }
 
 function canReuseSelectedHistoryRecord(id) {
+  // An open answer has grown past its summary, and is read again by itself.
   return Boolean(
     id
     && state.selectedRecord?.id === id
-    && historyRecordSummarySignature(state.selectedRecord) === historyRecordSummarySignature(getHistoryItem(id))
+    && (answerIsOpen(state.selectedRecord)
+      || historyRecordSummarySignature(state.selectedRecord) === historyRecordSummarySignature(getHistoryItem(id)))
   );
 }
 
@@ -10897,7 +10920,8 @@ function flushTransactionDeltas() {
     resortLoadedHistoryItemsForCurrentSort();
     // The inspector may be showing the record as it was when it was listed.
     const selectedId = state.selectedId;
-    if (selectedId && latest.has(selectedId) && !canReuseSelectedHistoryRecord(selectedId)) {
+    if (selectedId && latest.has(selectedId)
+      && (answerIsOpen(state.selectedRecord) || !canReuseSelectedHistoryRecord(selectedId))) {
       loadTransactionDetail(selectedId).catch((error) => console.error(error));
     }
   }
@@ -17602,12 +17626,18 @@ function scheduleHistoryDetailLoading(id, message = "Loading the request…", op
   }, DETAIL_LOADING_DELAY_MS);
 }
 
-function renderDetail(record, options = {}) {
+// `again`: the record on screen changed. What stays the same is left alone, with
+// the selection in it, and nothing scrolls.
+function renderDetail(record, { again = false } = {}) {
   if (!els.summaryList) return;
+  const draw = (element, markup) => {
+    if (!again || element._markup !== markup) element.innerHTML = element._markup = markup;
+  };
+  followOpenAnswer(record);
   cancelHistoryDetailLoading();
   state.loadingDetailId = null;
   state.historyDetailError = "";
-  if (!options.preserveOriginalToggles) {
+  if (!again) {
     state.showOriginal.request = false;
     state.showOriginal.response = false;
   }
@@ -17629,21 +17659,21 @@ function renderDetail(record, options = {}) {
     ...(record.color_tag ? [["Color tag", record.color_tag]] : []),
   ];
 
-  els.summaryList.innerHTML = renderSummaryRows(attributes);
+  draw(els.summaryList, renderSummaryRows(attributes));
 
   els.requestHeaderCount.textContent = String(requestHeaders.length);
   els.responseHeaderCount.textContent = String(responseHeaders.length);
-  els.requestHeadersBody.innerHTML = renderHeaderList(requestHeaders);
-  els.responseHeadersBody.innerHTML = response
+  draw(els.requestHeadersBody, renderHeaderList(requestHeaders));
+  draw(els.responseHeadersBody, response
     ? renderHeaderList(responseHeaders)
-    : "<p class=\"empty-copy\">No response headers</p>";
+    : "<p class=\"empty-copy\">No response headers</p>");
 
   const shownNotes = [record.user_note, ...notes].filter(Boolean);
-  els.notesCard.innerHTML = shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join("");
+  draw(els.notesCard, shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join(""));
   els.notesPanel.classList.toggle("hidden", !shownNotes.length);
 
   renderViewTabs();
-  renderMessagePanes();
+  renderMessagePanes({ again });
 }
 
 function renderEmptyDetail(errorMessage = "") {
@@ -17703,12 +17733,12 @@ function createPacketViewerController({ panes, bindControls = true, onMode, onVa
     if (onMenu) listen(pane.column, "contextmenu", event => { if (!destroyed && isCurrent()) onMenu(event, side); });
   }
   return {
-    update(side, text, { mode = "raw", query = "", owner, changedRanges = [], evidenceRanges = [], source = null, renderSubject = null, notice = "" } = {}) {
+    update(side, text, { mode = "raw", query = "", owner, changedRanges = [], evidenceRanges = [], source = null, renderSubject = null, notice = "", again = false } = {}) {
       if (destroyed || !isCurrent()) return null;
       const pane = panes[side];
       const cmMode = source ? "source" : mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
       // Each file has an editor of its own, which begins at the first line.
-      const result = pane.cm ? updateCodePaneCM(pane.key, pane.cm, text, { mode: cmMode, search: query, owner: source?.name ?? owner, changedRanges, evidenceRanges })
+      const result = pane.cm ? updateCodePaneCM(pane.key, pane.cm, text, { mode: cmMode, search: query, owner: source?.name ?? owner, changedRanges, evidenceRanges, again })
         : pane.legacy && pane.lines ? updateCodePane(pane.legacy, pane.lines, text, mode, side) : null;
       if (pane.search && pane.search.value !== query) pane.search.value = query;
       if (pane.meta) pane.meta.innerHTML = buildSearchMeta(result?.lineCount || 0, result?.matchCount || 0);
@@ -17815,7 +17845,7 @@ function originalResponseRecord(record) {
   };
 }
 
-function renderMessagePanes() {
+function renderMessagePanes({ again = false } = {}) {
   const record = state.selectedRecord;
   const detailLoading = Boolean(state.selectedId && state.loadingDetailId === state.selectedId);
   // The request line comes off the record, so the original view has to swap the
@@ -17874,9 +17904,11 @@ function renderMessagePanes() {
 
   const viewer = getHistoryPacketViewer();
   viewer.update("request", requestText, { mode: reqMode, query: state.messageSearch.request, changedRanges: requestChanged,
-    evidenceRanges: requestEvidence });
+    evidenceRanges: requestEvidence, again });
+  // Render draws a page from its top, so the rest of an open one waits for its end.
+  if (again && resMode === "render" && answerIsOpen(record)) return;
   viewer.update("response", responseText, { mode: resMode, query: state.messageSearch.response, changedRanges: responseChanged,
-    evidenceRanges: responseEvidence, source,
+    evidenceRanges: responseEvidence, source, again,
     renderSubject: responseRecord ? { response: responseRecord.response || null,
       key: `${responseRecord.id}:${state.showOriginal.response}`, url: recordPageUrl(responseRecord) }
       : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "") } });
@@ -39411,7 +39443,7 @@ async function flushPendingAnnotations(transactionId, options = {}) {
         if (summary.annotation_revision !== undefined) {
           state.selectedRecord.annotation_revision = summary.annotation_revision;
         }
-        renderDetail(state.selectedRecord, { preserveOriginalToggles: true });
+        renderDetail(state.selectedRecord, { again: true });
       }
     }
   } catch (error) {
@@ -42756,11 +42788,13 @@ function updateCodePaneCM(key, container, text, options = {}) {
     cv._onChange = options.onChange;
     cv._onChangeWired = true;
   }
-  cv.setContent(text || "");
+  if (!options.again) cv.setContent(text || "");
+  else if (cv.getText() !== (text || "")) cv.setContentPreservingSelection(text);
 
   // Preserve the same literal query used while typing, including whitespace.
   const query = options.search || "";
-  const searchResult = cv.applySearch(query, { classes: options.searchClasses });
+  const found = options.again ? cv.view.state.field(searchDecoField) : null;
+  const searchResult = found?.query === query ? found : cv.applySearch(query, { classes: options.searchClasses });
 
   // Changed-line highlights (Modified view). Applied after setContent, which
   // clears them, so this is the authoritative re-apply for the new text.

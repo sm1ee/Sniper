@@ -14,7 +14,9 @@ use std::{
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{
+    broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard,
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -383,11 +385,15 @@ impl IntoIterator for TransactionPersistenceSnapshot {
     }
 }
 
+/// Puts what has come so far of an open answer into a copy of its row.
+type SoFar = Arc<dyn Fn(&mut TransactionRecord) + Send + Sync>;
+
 /// Metadata-only ownership of provisional records. The synchronous mutex is
 /// never held across an await, filesystem operation, or callback.
 #[derive(Default)]
 struct InProgressTransactions {
     leases: Mutex<HashMap<Uuid, HashSet<Uuid>>>,
+    so_far: Mutex<HashMap<Uuid, SoFar>>,
     notify: Arc<Notify>,
 }
 
@@ -407,6 +413,11 @@ impl InProgressTransactions {
         }
     }
 
+    fn so_far(&self, id: &Uuid) -> Option<SoFar> {
+        let so_far = self.so_far.lock().unwrap_or_else(|it| it.into_inner());
+        so_far.get(id).cloned()
+    }
+
     fn release(&self, id: Uuid, token: Uuid) {
         let mut leases = self
             .leases
@@ -420,6 +431,9 @@ impl InProgressTransactions {
         }
         drop(leases);
         if remove {
+            let mut so_far = self.so_far.lock().unwrap_or_else(|it| it.into_inner());
+            so_far.remove(&id);
+            drop(so_far);
             self.notify.notify_one();
         }
     }
@@ -455,6 +469,20 @@ pub struct InProgressTransactionGuard {
     registry: Arc<InProgressTransactions>,
     id: Uuid,
     token: Uuid,
+}
+
+impl InProgressTransactionGuard {
+    /// Whoever opens the row gets `so_far` of its answer until this guard is
+    /// dropped. The row in memory, and with it all that is saved, stays as it is.
+    pub(crate) fn show_so_far(
+        &self,
+        so_far: impl Fn(&mut TransactionRecord) + Send + Sync + 'static,
+    ) {
+        let mut all = (self.registry.so_far)
+            .lock()
+            .unwrap_or_else(|it| it.into_inner());
+        all.insert(self.id, Arc::new(so_far));
+    }
 }
 
 impl Drop for InProgressTransactionGuard {
@@ -4082,10 +4110,29 @@ impl TransactionStore {
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
         let inner = self.inner.read().await;
         let index = inner.index_of(&id)?;
+        self.opened(inner, index)
+    }
+
+    /// A row for who opens it: with the bodies that are on disk, and with what
+    /// has come so far of an answer that is still open.
+    fn opened(
+        &self,
+        inner: RwLockReadGuard<'_, StoreInner>,
+        index: usize,
+    ) -> Option<TransactionRecord> {
         let record = inner.entries.get(index)?;
-        // This is the one caller that needs the body text, so it is where a record
-        // whose bodies live on disk gets them back.
-        Some(self.rehydrate(record, &inner))
+        // Asked while the row cannot be filled in: one that says it is open has
+        // its bytes here still.
+        let is_open = |note: &String| note == crate::session::STREAMING_NOTE;
+        let so_far = (record.notes.iter().any(is_open))
+            .then(|| self.in_progress.so_far(&record.id))
+            .flatten();
+        let mut record = self.rehydrate(record, &inner);
+        drop(inner);
+        if let Some(so_far) = so_far {
+            so_far(&mut record);
+        }
+        Some(record)
     }
 
     /// The record with its bodies, without a copy of those that are in memory.
@@ -4124,8 +4171,8 @@ impl TransactionStore {
         let index = inner
             .entries
             .partition_point(|record| record.sequence < sequence);
-        let record = inner.entries.get(index)?;
-        (record.sequence == sequence).then(|| self.rehydrate(record, &inner))
+        (inner.entries.get(index)?.sequence == sequence).then_some(())?;
+        self.opened(inner, index)
     }
 
     /// The newest record that `is` it, without its bodies.
