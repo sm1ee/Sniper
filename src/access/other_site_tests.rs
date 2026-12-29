@@ -2155,6 +2155,24 @@ async fn what_a_retest_says_after_a_change() {
             "The server answered 502, which says nothing of the finding.",
         ),
         row(
+            "it is not there any more",
+            |it| match it.later {
+                true => StatusCode::NOT_FOUND.into_response(),
+                false => me(it, true),
+            },
+            "",
+            "The owner gets 404, which says nothing of the finding.",
+        ),
+        socket_row(
+            "a WebSocket that hangs up on everybody now",
+            |it| match it.later {
+                true => closed(1013).on(it),
+                false => socket(it, it.is_in()),
+            },
+            "",
+            "The WebSocket closes at once with 1013 now, which says nothing of the finding.",
+        ),
+        row(
             "it is for all now",
             |it| user(it.is_in() || it.later, "null"),
             "",

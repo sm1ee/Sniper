@@ -923,8 +923,11 @@ pub(crate) async fn read_again(
     let nothing = |why: String| format!("{why}, which says nothing of the finding.");
     answers.iter_mut().for_each(|(_, shows)| *shows = false);
     let (how, origin) = asked_from(asks);
-    let is_as_nobody =
-        |it: &Row| it.status == nobody.status && is_turned_away(it) && is_turned_away(nobody);
+    // As nobody was before, too: everybody gets 404 where the page is gone.
+    let is_as_nobody = |it: &Row| {
+        let mut all = [was, nobody, it].into_iter();
+        all.all(|row| is_turned_away(row) && row.status == it.status)
+    };
     let is_ended = |it: &Row| looks_signed_out(it) || is_as_nobody(it);
     if own.into_iter().any(is_ended) {
         return Ok(true);
