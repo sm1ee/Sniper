@@ -55,6 +55,13 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "findingsArrowNav"].includes(name))) {
     names = [...new Set([...names, ...["openFindingDetailPane", "keepFindingInView"].filter(name => !(name in globals))])];
   }
+  // More than one finding can be chosen, and whatever draws the list says which.
+  if (names.some(name => ["renderFindingsVirtual", "updateFindingsSelection", "findingsArrowNav", "clearFindingDetail"].includes(name))) {
+    names = [...new Set([...names, ...["chosenFindings", "markChosenFindings", "chooseFinding"].filter(name => !(name in globals))])];
+    // A fixture's table that finds one row by its id has no others to unmark.
+    const body = globals.els?.findingsBody;
+    if (body?.querySelector) body.querySelectorAll ??= () => [];
+  }
   // A session left keeps what is unsaved in Scope, Replace and Settings. A
   // fixture that says nothing of it has none.
   if (names.includes("reloadSessionWorkspace") && !names.includes("keepUnsavedEdits")) {

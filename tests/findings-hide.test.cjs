@@ -28,6 +28,7 @@ function fixture(findings) {
     "loadFindings", "fetchFindingsCount", "commitFindingsBadgeCount", "updateFindingsBadge", "isSevereFinding", "groupFindings",
     "findingsOfRow", "hideFindings", "showHiddenFindings", "renderFindings", "getFilteredFindings", "sessionQueryPath", "sessionWritePath",
     "expectedActiveSessionIdForWrite", "requireOkResponse", "handleFindingActionError", "jsonArray",
+    "chosenFindings", "chooseFinding", "showChosenFindingsMenu",
   ], {
     els, state, URLSearchParams, console: { error() {} },
     findingsData: [], findingsBadgeCount: 0, findingsBadgeSevere: false, findingsLoadPromise: null, findingsLoadSessionId: null,
@@ -40,6 +41,8 @@ function fixture(findings) {
     renderFindingsVirtual() {}, writeRows() {}, updateFindingsSelection() {},
     clearFindingDetail() { c.selectedFindingId = null; },
     loadFindingDetail(id) { f.read.push(id); },
+    openReplayStripMenu: (_event, items) => { f.menu = items; },
+    copyFindingsReport: (target) => { f.reported = target.findings; },
     showToast: (message) => f.failed.push(message),
     showActionToast(message, label, action) { f.toasts.push({ message, label, action }); },
     async fetch(url, options) {
@@ -80,6 +83,49 @@ test("Hide takes the finding from the list, the badge and the marks, and reads t
   f.c.selectedFindingId = "c";
   await f.c.hideFindings(["c"]);
   assert.equal(f.c.selectedFindingId, "b");
+});
+
+// Whoever had forty of no meaning here hid each by itself.
+test("Shift takes every row up to this one, Cmd adds or leaves out one, and any other click ends it", async () => {
+  const f = fixture(["a", "b", "c", "d", "e"].map((id) => finding(id)));
+  await f.c.loadFindings();
+  const choose = (id, keys) => { f.c.chooseFinding(id, keys); return [f.c.chosenFindings().join(), f.c.selectedFindingId]; };
+  const shiftKey = true, metaKey = true;
+  assert.deepEqual(choose("b"), ["b", "b"]);
+  assert.deepEqual(choose("d", { shiftKey }), ["b,c,d", "d"]);
+  // From the same row, the other way round.
+  assert.deepEqual(choose("a", { shiftKey }), ["a,b", "a"]);
+  assert.deepEqual(choose("e", { metaKey }), ["a,b,e", "e"]);
+  assert.deepEqual(choose("a", { ctrlKey: true }), ["b,e", "e"], "the one that is read stays");
+  assert.deepEqual(choose("e", { metaKey }), ["b", "b"], "it was read: another of them is");
+  assert.deepEqual(choose("b", { metaKey }), ["b", "b"], "one is always chosen");
+  assert.deepEqual(choose("d", { shiftKey }), ["b,c,d", "d"]);
+  assert.deepEqual(choose("c"), ["c", "c"]);
+  // Another list, a search for one, may have none of them.
+  choose("d", { shiftKey });
+  f.c.selectedFindingId = "a";
+  assert.deepEqual([...f.c.chosenFindings()], ["a"]);
+  f.c.selectedFindingId = "z";
+  assert.deepEqual(choose("c", { shiftKey }), ["c", "c"], "no row to start from");
+});
+
+test("the menu of several hides them all in one step, or copies one report of them", async () => {
+  const f = fixture(["a", "b", "c", "d"].map((id) => finding(id)));
+  await f.c.loadFindings();
+  f.c.chooseFinding("b");
+  f.c.chooseFinding("c", { shiftKey: true });
+  f.c.showChosenFindingsMenu({}, f.c.chosenFindings().flatMap(f.c.findingsOfRow));
+  assert.deepEqual([...f.menu].map(([label]) => label), ["Copy report of 2 findings", "Hide 2 findings"]);
+  f.menu[0][1]();
+  assert.deepEqual([...f.reported], ["b", "c"]);
+  await f.menu[1][1]();
+  assert.deepEqual([f.rows(), f.posts.length, f.c.selectedFindingId], ["a,d", 1, "d"]);
+  assert.deepEqual(f.toasts.map(({ message }) => message), ["2 findings hidden"]);
+  await f.toasts[0].action();
+  assert.equal(f.rows(), "a,b,c,d");
+  f.state._hiddenFindings = [];
+  f.c.showChosenFindingsMenu({}, ["a", "b"]);
+  assert.equal(f.menu[1][0], "Show 2 findings again");
 });
 
 // Another window had it hidden, and this list is read again a moment later.

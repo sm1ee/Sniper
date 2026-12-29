@@ -2520,6 +2520,13 @@ function bindEvents() {
         const recordId = row?.dataset.transactionId || row?.dataset.recordId;
         if (!recordId) return;
         e.preventDefault();
+        const chosen = rows === els.findingsBody ? chosenFindings() : [];
+        if (chosen.length > 1 && chosen.includes(row.dataset.findingId)) {
+          e.stopPropagation();
+          paneCtx.classList.add("hidden");
+          showChosenFindingsMenu(e, chosen.flatMap(findingsOfRow));
+          return;
+        }
         if (rows !== sequenceSteps) row.click();
         paneMenuOpen(e, {
           ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody,
@@ -14236,6 +14243,17 @@ async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) 
   }
 }
 
+// What else a menu of one offers is about its request.
+function showChosenFindingsMenu(event, findings) {
+  const hides = !state._hiddenFindings;
+  const target = { findings, sessionId: currentSessionId(), clipboardSessionGeneration: state._recordClipboardSessionGeneration };
+  const count = findings.length.toLocaleString();
+  openReplayStripMenu(event, [
+    [`Copy report of ${count} findings`, () => copyFindingsReport(target)],
+    [hides ? `Hide ${count} findings` : `Show ${count} findings again`, () => hideFindings(findings, hides, target.sessionId)],
+  ]);
+}
+
 // The server writes it, for the CLI and the agent too, and hides what signs in.
 async function copyFindingsReport({ findings, sessionId, clipboardSessionGeneration }) {
   const isCurrent = createRecordClipboardOwner(sessionId, clipboardSessionGeneration);
@@ -14521,14 +14539,7 @@ function renderFindingsVirtual() {
       (topPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
       rows.join("") +
       (bottomPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : ""));
-    if (hasQuery) {
-      for (const row of els.findingsBody.querySelectorAll(".history-row.selected")) {
-        if (row.dataset.findingId !== selectedFindingId) row.classList.remove("selected");
-      }
-      if (selectedFindingId) {
-        els.findingsBody.querySelector(`tr[data-finding-id="${selectedFindingId}"]`)?.classList.add("selected");
-      }
-    }
+    if (hasQuery) markChosenFindings();
 
     if (attempt === 0 && getFindingsRowHeight() !== rowHeight) continue;
     if (shell.scrollTop !== scrollTop) shell.scrollTop = scrollTop;
@@ -15664,16 +15675,49 @@ function setToggleButton(button, on) {
 }
 
 function updateFindingsSelection(newId) {
-  const prev = els.findingsBody.querySelector(".history-row.selected");
-  if (prev) prev.classList.remove("selected");
-  if (newId) {
-    const next = els.findingsBody.querySelector(`tr[data-finding-id="${newId}"]`);
-    if (next) {
-      next.classList.add("selected");
-    } else {
-      scrollFindingsToId(newId);
-    }
+  markChosenFindings();
+  if (newId && !els.findingsBody.querySelector(`tr[data-finding-id="${newId}"]`)) scrollFindingsToId(newId);
+}
+
+function markChosenFindings() {
+  const chosen = new Set(chosenFindings());
+  for (const row of els.findingsBody.querySelectorAll("tr[data-finding-id]")) {
+    row.classList.toggle("selected", chosen.has(row.dataset.findingId));
   }
+}
+
+// The rows that a menu or Delete takes: the one that is read, and those chosen
+// with it. They end as soon as another finding is read.
+function chosenFindings() {
+  if (!selectedFindingId) return [];
+  const chosen = new Set(state._findingsChosen);
+  const rows = chosen.has(selectedFindingId) ? state._findingsEntries.map(({ id }) => id).filter((id) => chosen.has(id)) : [];
+  return rows.length ? rows : [selectedFindingId];
+}
+
+// As on Replay's strip: Shift takes every row up to this one, Cmd or Ctrl adds
+// one or leaves it out, and anything else ends the selection.
+function chooseFinding(id, { shiftKey = false, metaKey = false, ctrlKey = false } = {}) {
+  const before = chosenFindings();
+  if (!before.includes(state._findingsChosenFrom)) state._findingsChosenFrom = selectedFindingId;
+  const rows = state._findingsEntries.map((finding) => finding.id);
+  const from = rows.indexOf(state._findingsChosenFrom), to = rows.indexOf(id);
+  let chosen = [];
+  if (shiftKey && from >= 0) {
+    chosen = rows.slice(Math.min(from, to), Math.max(from, to) + 1);
+  } else {
+    if (metaKey || ctrlKey) {
+      chosen = before.includes(id) ? before.filter((other) => other !== id) : [...before, id];
+      if (before.includes(id)) id = chosen.includes(selectedFindingId) ? selectedFindingId : chosen.at(-1) || id;
+    }
+    state._findingsChosenFrom = id;
+  }
+  state._findingsChosen = chosen;
+  const isRead = id === selectedFindingId;
+  selectedFindingId = id;
+  updateFindingsSelection(id);
+  // With one more row beside it, the finding that is read stays as it is.
+  if (!isRead || !chosen.length) loadFindingDetail(id);
 }
 
 function scrollFindingsToId(targetId) {
@@ -15692,7 +15736,7 @@ function scrollFindingsToId(targetId) {
     : centeredTop;
 }
 
-function findingsArrowNav(direction) {
+function findingsArrowNav(direction, shiftKey = false) {
   const entries = state._findingsEntries;
   if (!entries || !entries.length) return;
   const currentIdx = entries.findIndex((f) => f.id === selectedFindingId);
@@ -15704,11 +15748,8 @@ function findingsArrowNav(direction) {
     if (nextIdx < 0) nextIdx = 0;
     if (nextIdx >= entries.length) nextIdx = entries.length - 1;
   }
-  const f = entries[nextIdx];
-  selectedFindingId = f.id;
-  updateFindingsSelection(f.id);
+  chooseFinding(entries[nextIdx].id, { shiftKey });
   keepFindingInView(nextIdx);
-  loadFindingDetail(f.id);
 }
 
 function keepFindingInView(index) {
@@ -16108,9 +16149,7 @@ function bindFindingsEvents() {
         toggleFindingsGroup(id, !state._findingsOpenGroups.has(state._findingsGroups.get(id).key));
         return;
       }
-      selectedFindingId = id;
-      updateFindingsSelection(id);
-      loadFindingDetail(id);
+      chooseFinding(id, event);
     });
     els.findingsBody.addEventListener("dblclick", (event) => {
       const row = event.target.closest("tr[data-finding-id]");
@@ -16222,15 +16261,15 @@ function bindFindingsEvents() {
     if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
     if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Backspace"].includes(e.key)) return;
     if (e.defaultPrevented || getActiveModalAction()) return;
-    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const upOrDown = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+    if (e.metaKey || e.ctrlKey || e.altKey || (e.shiftKey && !upOrDown)) return;
     if (isEditableTarget(e.target)) return;
     if (e.key === "Delete" || e.key === "Backspace") {
       if (!selectedFindingId || state._hiddenFindings) return;
       e.preventDefault();
-      hideFindings(findingsOfRow(selectedFindingId));
+      hideFindings(chosenFindings().flatMap(findingsOfRow));
     }
-    if (e.key === "ArrowDown") { e.preventDefault(); findingsArrowNav(1); }
-    if (e.key === "ArrowUp") { e.preventDefault(); findingsArrowNav(-1); }
+    if (upOrDown) { e.preventDefault(); findingsArrowNav(upOrDown, e.shiftKey); }
     if (e.key === "ArrowRight" && toggleFindingsGroup(selectedFindingId, true)) e.preventDefault();
     if (e.key === "ArrowLeft" && toggleFindingsGroup(selectedFindingId, false)) e.preventDefault();
   });
@@ -38718,7 +38757,8 @@ const SHORTCUT_REFERENCE = [
     ["shift+f10", "Open the menu of the selected result"],
   ]],
   ["Findings", [
-    ["delete", "Hide the selected finding"],
+    ["delete", "Hide the selected findings"],
+    ["shift+up / shift+down", "Select one more"],
   ]],
   ["Findings and Map details", [
     ["mod+r", "Send to Replay"],
