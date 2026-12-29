@@ -1519,7 +1519,7 @@ async fn a_part_of_the_answer_is_another_answer() {
         ]
     };
     let bearer = || vec![("authorization", format!("Bearer {}", adas()))];
-    const ALONE: &str = "The token does not sign in without cookie sid.";
+    const ALONE: &str = "The answer is another one without cookie sid.";
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
         // Without the session it says who it was, by the token as it stands.
         (
@@ -1549,6 +1549,17 @@ async fn a_part_of_the_answer_is_another_answer() {
             with_session(),
             "unclear",
             ALONE,
+        ),
+        // The proxy failed once, and the token has signed in all the same.
+        (
+            "a proxy that fails for the token alone",
+            |it| match it.cookie("sid").is_empty() && it.count == 2 {
+                true => StatusCode::BAD_GATEWAY.into_response(),
+                false => me(it.if_signed_or(|_| false)),
+            },
+            with_session(),
+            "unclear",
+            "The request without cookie sid gives 502. The server did not answer it.",
         ),
         // What shows the refusal is a field that changes by itself.
         (

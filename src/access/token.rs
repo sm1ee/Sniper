@@ -1075,7 +1075,7 @@ impl Run {
         let all = self.plan.beside.clone();
         let (may_sign_in, words): (Vec<_>, Vec<_>) =
             all.iter().cloned().partition(|it| it.may_sign_in);
-        let mut row = Arc::clone(&asked.own[1]);
+        let mut last = None;
         let with_words = (!words.is_empty()).then_some(words);
         for left in std::iter::once(Vec::new()).chain(with_words) {
             if left.len() == all.len() {
@@ -1090,12 +1090,25 @@ impl Run {
             });
             match self.is_enough(asked, request).await? {
                 Ok(()) => return Ok(Ok(left)),
-                Err(other) => row = other.0,
+                Err(other) => last = Some(other),
             }
         }
         let (tokens, others) = (self.tokens(), names(&may_sign_in));
         let does = if tokens == "token" { "does" } else { "do" };
-        let says = format!("The {tokens} {does} not sign in without {others}.");
+        let (row, given) = last.expect("one went out");
+        let says = match given {
+            Given::Unclear(why) => {
+                return Ok(Err(not_told(
+                    &format!("the request without {others}"),
+                    &row,
+                    &why,
+                )));
+            }
+            Given::Refused(how) if how == ANOTHER => {
+                format!("The answer is another one without {others}.")
+            }
+            _ => format!("The {tokens} {does} not sign in without {others}."),
+        };
         Ok(Err(unclear(says, &row)))
     }
 
