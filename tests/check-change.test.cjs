@@ -64,20 +64,28 @@ const plan = (asked) => ({
 });
 
 async function dialog(answer, preview = plan) {
-  const it = { asked: [], opened: [], found: [], closes: 0 };
+  const it = { asked: [], opened: [], found: [], runs: [], ids: 0, closes: 0 };
   open({
     document: { createElement: (tag) => new Node(tag) },
     sessionId: () => "s1",
-    request: async (to, { body, signal }) => {
+    newId: () => `run-${it.ids += 1}`,
+    request: async (to, { method, headers, body, signal }) => {
+      // How far a run is, and Stop.
+      if (to.startsWith("/api/access/runs/")) {
+        it.runs.push([method, to]);
+        if (method === "POST") it.stopped();
+        return { ok: true, json: async () => ({ sent: 42, waits: false }) };
+      }
       const asked = JSON.parse(body);
       it.asked.push([to, asked]);
+      it.run = headers["x-sniper-run"];
       it.signal = signal;
       const given = await (asked.preview ? preview : answer)(asked, signal);
       return given.ok === undefined ? { ok: true, status: 200, json: async () => given } : given;
     },
     openDialog: (backdrop, onClose) => {
       it.page = backdrop;
-      return () => { it.closes += 1; onClose(); };
+      return it.close = () => { it.closes += 1; onClose(); };
     },
     openRow: (id) => it.opened.push(id),
     askForFinding: (...what) => it.found.push(what),
@@ -122,8 +130,10 @@ test("the write goes out once, and what it changed opens and becomes a finding",
   assert.equal(it.says().textContent, "Changed");
   assert.equal(it.warning(), undefined);
   assert.deepEqual(it.page.all("li").map((line) => line.textContent), ['status: "open" → "cancelled"']);
-  // A second press must not send it again.
+  // A second press where Send was must not send it again.
   assert.equal(it.button("Send"), undefined);
+  const buttons = it.page.all("button").map((button) => button.textContent);
+  assert.deepEqual(buttons.slice(-3), ["Send again", "Close", "Add finding…"]);
   assert.equal(it.as.disabled && it.look.disabled, true);
   assert.equal(Node.focused.textContent, "Close");
   it.button("Write · 404").listeners.click();
@@ -131,6 +141,22 @@ test("the write goes out once, and what it changed opens and becomes a finding",
   it.button("Add finding…").listeners.click();
   assert.equal(it.found[0][0], "r3");
   assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 takes effect as user B");
+});
+
+test("after its end the same check starts again in the same window", async () => {
+  let answer = changed;
+  const it = await dialog(() => answer);
+  await it.submit();
+  answer = { verdict: "not_sent", why: "Not sent: the owner's GET answers 401.", changes: [], more: 0, sent: sent.slice(0, 1) };
+  const again = it.submit();
+  assert.equal(it.says().textContent, "0 of at most 5 requests");
+  assert.deepEqual(it.page.all("button").map((button) => button.textContent), ["Stop", "Send"]);
+  assert.equal(it.page.all("ul")[0].hidden, true, "what the last one found is not told of this one");
+  await again;
+  assert.deepEqual(it.asked.at(-1), it.asked.at(-2));
+  assert.equal(it.says().textContent, answer.why);
+  // This one wrote nothing, so another account can be chosen for the next.
+  assert.deepEqual([it.button("Send").disabled, it.as.disabled, it.closes], [false, false, 0]);
 });
 
 test("only a change is offered as a finding, and what did not go out can be sent again", async () => {
@@ -171,14 +197,35 @@ test("without a GET that shows it nothing goes out, and a closed dialog ends the
     signal.addEventListener("abort", () => failed(new Error("aborted")));
   }));
   await it.submit();
-  assert.equal(it.says().textContent, "Sending…");
+  assert.equal(it.says().textContent, "0 of at most 5 requests");
   const { length } = it.asked;
   await it.submit();
   assert.equal(it.asked.length, length);
-  it.button("Stop").listeners.click();
+  it.close();
   await settle();
   assert.equal(it.signal.aborted, true);
-  assert.equal(it.says().textContent, "Sending…");
+  assert.equal(it.says().textContent, "0 of at most 5 requests");
+});
+
+// The person has to know whether the write went out.
+test("after Stop the window says what went, and the write goes again only if it did not", async () => {
+  for (const [verdict, why, went, offers] of [
+    ["not_sent", "Not sent: it was stopped.", 2, true],
+    ["unclear", "Stopped after 3 requests", 3, false],
+  ]) {
+    let done;
+    const it = await dialog(() => new Promise((answer) => { done = answer; }));
+    it.stopped = () => done({ verdict, why, changes: [], more: 0, sent: sent.slice(0, went) });
+    await it.submit();
+    it.button("Stop").listeners.click();
+    assert.equal(it.says().textContent, "Stopping…");
+    await settle();
+    assert.deepEqual(it.runs, [["POST", `/api/access/runs/${it.run}`]]);
+    assert.equal(it.says().textContent, resultLine({ verdict, why }));
+    assert.deepEqual([it.signal.aborted, it.closes, !!it.button("Send"), !!it.button("Write · 404")], [false, 0, offers, !offers]);
+    it.button("Close").listeners.click();
+    assert.equal(it.closes, 1);
+  }
 });
 
 // It said that HTTP has no GET of it, beside those that the choice before had.
@@ -219,7 +266,7 @@ test("the request goes as the tab has it, to its target", () => {
   const opened = [], toasts = [];
   const tab = { requestText: "/a", sourceTransactionId: "r1", httpVersionMode: "HTTP/2" };
   const { checkReplayTabChange } = loadFunctions(["checkReplayTabChange", "replayTabSend", "replaySendLine", "replayDialogHost"], {
-    SniperCheckChange: { open: (app, what) => opened.push([app, what]) }, document: {}, currentSessionId() {}, jumpToTransaction() {}, askForFinding() {},
+    SniperCheckChange: { open: (app, what) => opened.push([app, what]) }, document: {}, currentSessionId() {}, generateUuid() {}, jumpToTransaction() {}, askForFinding() {},
     createDefaultEditableRequest: () => ({}), openOneUseDialog() {}, fetch() {},
     parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "PUT", path: text, preview_truncated: text === "/cut" }),
     getRepeaterTargetConfig: (it) => it.target, replayTargetOverridePayload: (_tab, _request, target) => target || null,
