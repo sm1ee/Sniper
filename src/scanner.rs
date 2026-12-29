@@ -1215,10 +1215,15 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
                 new.insert(distinct.len());
                 distinct.push(finding);
             }
-            Entry::Occupied(first) if is_one_cause_for_a_site(&finding) => {
-                distinct[*first.get()].seen_also_at(&finding);
+            Entry::Occupied(first) => {
+                let first = &mut distinct[*first.get()];
+                // An earlier version listed it for each host: what the person
+                // put away on one of them must not come back with another.
+                first.hidden |= finding.hidden;
+                if is_one_cause_for_a_site(&finding) {
+                    first.seen_also_at(&finding);
+                }
             }
-            Entry::Occupied(_) => {}
         }
     }
     distinct
@@ -16767,6 +16772,48 @@ mod tests {
                 .await;
         }
         assert_eq!(store.snapshot(None).await[0].also_at.len(), MAX_ADDRESSES);
+    }
+
+    // A version before listed a missing header for each host. The person hid it
+    // on one of them, and another host's was found later.
+    #[tokio::test]
+    async fn what_was_hidden_on_one_host_stays_hidden_for_the_site() {
+        let title = "Missing Strict-Transport-Security";
+        let page = |host: &str| {
+            let page = make_record(vec![], vec![("content-type", "text/html")], "<p>", 200);
+            at(host, "/", page)
+        };
+        let of = |host: &str| found(&[page(host)], title).remove(0);
+        let mut hidden = of("www.example.com");
+        hidden.hidden = true;
+        let saved = vec![
+            of("api.example.com"),
+            of("shop.example.org"),
+            hidden.clone(),
+            of("m.example.com"),
+        ];
+        let store = ScannerStore::from_findings(100, saved);
+        let counts = (store.count().await, store.hidden_count().await);
+        assert_eq!(counts, (1, 1), "after the start");
+        assert_eq!(store.list(None).await[0].host, "shop.example.org");
+        let put_away = store.list_hidden(None).await;
+        let mut hosts = put_away[0].also_at.clone();
+        hosts.push(put_away[0].host.clone());
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            ["api.example.com", "m.example.com", "www.example.com"]
+        );
+
+        // Found again by a live scan and by a rescan.
+        assert!(!store.push(of("api.example.com")).await);
+        let sites = ["api.example.com", "www.example.com", "shop.example.org"];
+        let again = found(&sites.map(page), title);
+        let kept = store.snapshot(None).await;
+        let kept = kept.into_iter().filter(|it| it.hidden);
+        store.replace_all(kept.chain(again).collect()).await;
+        assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
+        assert_eq!(store.list(None).await[0].host, "shop.example.org");
     }
 
     #[tokio::test]
