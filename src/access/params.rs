@@ -26,8 +26,8 @@ use super::{
     cache::shows_a_cache,
     ended_early,
     inputs::{
-        can_lock, is_secret, measure, secrets_in, to_send_again, warns, without, Answer, Asker,
-        Ended, Secret, MOVES,
+        can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again, warns, without,
+        Answer, Asker, Ended, Secret, MOVES,
     },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
@@ -1570,6 +1570,7 @@ async fn guessed(
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
         let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
         (asker.captured, asker.can_lock) = (plan.captured.clone(), can_lock(&plan.secrets));
+        asker.has_to_come_again = has_to_come_again(&plan.secrets);
         let outcome = serde_json::json!(Run::go(asker, plan).await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {
             answer[name] = value.clone();

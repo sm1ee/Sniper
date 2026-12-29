@@ -6,7 +6,7 @@
 use url::Url;
 
 use super::{moves::leads_to, operators::chooses, reaches::address, *};
-use crate::model::HeaderRecord;
+use crate::{model::HeaderRecord, recheck::asks_password};
 
 /// How many earlier pages with a field for a password are read at an address.
 const PAGES: usize = 3;
@@ -35,6 +35,13 @@ pub(crate) struct Secret {
 
 fn that_lock(secrets: &[Secret]) -> impl Iterator<Item = &Secret> {
     secrets.iter().filter(|it| it.locks)
+}
+
+/// Whether the captured answer has to come again where an account can lock. What Basic or
+/// its like signs in is mostly data, which goes on, and there the status tells a wrong one.
+pub(crate) fn has_to_come_again(secrets: &[Secret]) -> bool {
+    let of_a_header = ["authorization", "proxy-authorization"];
+    that_lock(secrets).any(|it| !of_a_header.contains(&&*it.name.to_ascii_lowercase()))
 }
 
 /// Whether the person has to say yes to them.
@@ -351,19 +358,44 @@ fn in_a_header(header: &HeaderRecord) -> Option<(String, String)> {
 /// Behind a password the next request can be the last that an account takes, so in doubt
 /// it is another one.
 pub(super) fn came_again(captured: &TransactionRecord, answer: &TransactionRecord) -> bool {
+    // A sentence is none, whatever its name is: "3 attempts left".
+    let is_a_word = |it: &str| !it.contains(char::is_whitespace);
     let is_like = |(was, is): (&(String, String), &(String, String))| {
-        let is_long = |it: &str| it.len() >= A_TOKEN;
+        let is_long =
+            |it: &str| it.len() >= A_TOKEN && is_a_word(&percent_decode(&it.replace('+', " ")));
         was.0 == is.0 && (was.1 == is.1 || is_long(&was.1) && is_long(&is.1) && !was.0.is_empty())
     };
     let (was, is) = (leads_to(captured, &NOTHING), leads_to(answer, &NOTHING));
-    // By its name, or by the form of a JWT.
+    // By the name of a session, or by the form of a JWT. `{"auth":"failed"}` has none, nor
+    // has a count.
     let is_a_token = |at: &str, it: &Option<String>| {
         let it = it.as_deref().unwrap_or_default().trim_matches('"');
-        !matches!(it, "" | "null" | "true" | "false") && is_secret(at, it)
+        let has_both = it.contains(char::is_alphabetic) && it.contains(|it: char| it.is_numeric());
+        let is_named = holds_a_session(at) || is_against_forgery(at) || names_a_session("x", it);
+        has_both && is_a_word(it) && is_named && !is_a_password(at)
+    };
+    // A page counts and shows its time. One that refuses can say how many tries are left.
+    // shortcut: beside the name of a password only words in English tell that one refuses,
+    // add others where such a page is found.
+    let refuses = |it: &String| {
+        let word = "attempt attempts tries failed invalid incorrect wrong denied locked";
+        is_a_code(it) || word.split(' ').any(|word| word == it)
+    };
+    let page = text(captured.response.as_ref()).unwrap_or_default();
+    let seen = visible(&page);
+    let is_a_refusal =
+        asks_password(captured) || is_a_password(&seen) || words(&seen).iter().any(refuses);
+    let counts = match is_a_refusal {
+        true => &NOTHING,
+        false => counted(captured),
+    };
+    let is_a_count = |it: &Change| {
+        let rest = |it: &Option<String>| Some(without_sent(it.as_deref()?, counts));
+        it.old.is_some() && rest(&it.old) == rest(&it.new)
     };
     let is_its_own = |it: &Change| {
         let both = is_a_token(&it.at, &it.old) && is_a_token(&it.at, &it.new);
-        it.noise || is_time_spent(&it.at) || both
+        it.noise || is_time_spent(&it.at) || both || is_a_count(it)
     };
     let found = compare(captured.into(), answer.into());
     captured.status == answer.status

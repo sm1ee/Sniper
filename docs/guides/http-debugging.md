@@ -1086,7 +1086,8 @@ of the user is tried. The dialog and the result name what is left out: `Not trie
 A password, a PIN or a code in the request goes out as it was captured, never another
 one. If it is wrong by now, the account can lock, so the dialog names it and says how
 often it goes out. Where the first request gets another answer than the captured one, the
-check ends there. With a status of 401, 403, 423 or 429 in HTTP, nothing goes out.
+check ends there; behind `Authorization: Basic` the status alone tells. With a 4xx status
+in HTTP, nothing goes out.
 
 In a request that can change data, names a user, or has a password, a code or a key, the
 request as it is goes out behind each two others: many servers lock an account at three

@@ -60,7 +60,7 @@ mod operators;
 mod reaches;
 
 use accounts::{came_again, password_fields, refuses, text_without, Accounts};
-pub(super) use accounts::{can_lock, measure, secrets_in, warns, Secret};
+pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns, Secret};
 pub(crate) use accounts::{hide, is_of_an_account, secrets_of, without};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
@@ -1038,6 +1038,8 @@ pub(super) struct Asker {
     /// The captured answer, and whether an account can lock by what it has.
     pub(super) captured: Option<Answer>,
     pub(super) can_lock: bool,
+    /// Whether it has to come again then, and not its status alone.
+    pub(super) has_to_come_again: bool,
     /// How many changed ones went out in a row, where `WRONG_IN_A_ROW` is the most.
     in_a_row: Option<usize>,
     /// Whether it signs in, and with which status a value of it was refused last.
@@ -1105,6 +1107,7 @@ impl Asker {
             is_signed_out,
             captured: None,
             can_lock: false,
+            has_to_come_again: false,
             in_a_row: None,
             signs_in: false,
             refused: None,
@@ -1413,7 +1416,7 @@ impl Asker {
             }
             let answer = Arc::clone(&base);
             let look = move || came_again(&captured, &answer);
-            if self.can_lock && !tokio::task::spawn_blocking(look).await.unwrap_or(false) {
+            if self.has_to_come_again && !tokio::task::spawn_blocking(look).await.unwrap_or(false) {
                 return Err(ANOTHER.to_string());
             }
         }
@@ -2182,6 +2185,7 @@ async fn checked(
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
         let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
         (asker.captured, asker.can_lock) = (plan.captured.clone(), can_lock(&plan.secrets));
+        asker.has_to_come_again = has_to_come_again(&plan.secrets);
         (asker.signs_in, asker.in_a_row) = (plan.signs_in, plan.is_guarded.then_some(0));
         let run = Run { asker, plan };
         let outcome = serde_json::json!(run.go().await?);

@@ -644,6 +644,41 @@ async fn a_request_with_a_password_or_a_code_needs_a_yes() {
     }
 }
 
+// What Basic signs in is mostly data, which goes on since it was captured.
+#[tokio::test]
+async fn behind_basic_the_status_tells_whether_it_is_right_still() {
+    let answers = Arc::new(AtomicUsize::new(0));
+    let answer = move |request: axum::extract::Request| async move {
+        let count = answers.fetch_add(1, Ordering::SeqCst);
+        if request.headers()["authorization"] != "Basic Ym9iOmdvb2Qx" {
+            return no(401);
+        }
+        let path = request.uri().to_string().replace("%27", "'");
+        match path.replace("''", "").contains('\'') {
+            true => status(500, "Oops"),
+            false => Json(json!({ "queues": ["orders"], "messages": count })).into_response(),
+        }
+    };
+    for (key, says) in [
+        ("Ym9iOmdvb2Qx", "1 of 1 value reacted."),
+        ("Ym9iOndyb25n", "Stopped: Looks signed out."),
+    ] {
+        let app = App::with(axum::Router::new().fallback(answer.clone())).await;
+        let (asked, wrong) = Default::default();
+        let shop = Shop { app, asked, wrong };
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Basic {key}").parse().unwrap());
+        let asks = MessageRecord::from_headers_and_body(&headers, &[], 0);
+        let its = Json(json!({ "queues": ["orders"], "messages": 90 })).into_response();
+        let id = put(&shop, "GET", "/queues?name=orders", asks, its).await;
+        let answer = run(&shop.app, id, json!({})).await.unwrap();
+        assert_eq!(answer["says"], says, "{answer}");
+    }
+    // The form of a router can have the same in a field.
+    let body = json!({ "do": "login", "login_authorization": "Ym9iOmdvb2Qx" });
+    assert!(has_to_come_again(&values("POST", &body).secrets));
+}
+
 // Under a name that nobody knows it is tried, and no server gets three in a row.
 #[tokio::test]
 async fn a_password_under_a_name_that_nobody_knows() {
@@ -907,6 +942,7 @@ fn the_captured_answer_again() {
     let its = |of: &str| json!({ "ok": true, "access_token": jwt(of), "at": Utc::now() });
     let led = |to: String| (302, Some(to), Value::Null);
     let code = || Uuid::new_v4().simple();
+    let page_of = |it: &str| (200, None, json!(format!("<p>{it}</p>")));
     for (was, is, is_it) in [
         (
             (200, None, its(r#"{"iat":1}"#)),
@@ -943,6 +979,73 @@ fn the_captured_answer_again() {
             (400, None, json!({ "ok": true })),
             false,
         ),
+        // A refusal under the name of the field, of a session or in the address.
+        (
+            (
+                200,
+                None,
+                json!({ "password": ["Wrong password. 3 attempts left."] }),
+            ),
+            (
+                200,
+                None,
+                json!({ "password": ["Wrong password. 2 attempts left."] }),
+            ),
+            false,
+        ),
+        (
+            (200, None, json!({ "email": "ok", "password": "ok" })),
+            (200, None, json!({ "email": "ok", "password": "wrong" })),
+            false,
+        ),
+        (
+            (200, None, json!({ "auth": "ok" })),
+            (200, None, json!({ "auth": "failed" })),
+            false,
+        ),
+        (
+            (200, None, json!({ "session": "refused, 3 left" })),
+            (200, None, json!({ "session": "refused, 2 left" })),
+            false,
+        ),
+        (
+            led("/login?says=Wrong%20password%2C%203%20left".into()),
+            led("/login?says=Wrong%20password%2C%202%20left".into()),
+            false,
+        ),
+        // A page counts and shows its time, and where it is of a password that can say more.
+        (
+            page_of("<h1>Welcome</h1>Online: 12"),
+            page_of("<h1>Welcome</h1>Online: 9"),
+            true,
+        ),
+        (
+            page_of("Orders, at 10:01:09 in 7 ms"),
+            page_of("Orders, at 11:32:40 in 12 ms"),
+            true,
+        ),
+        (page_of("Welcome"), page_of("Locked"), false),
+        (page_of("3"), page_of("2"), false),
+        (
+            page_of("Wrong password (3/20)"),
+            page_of("Wrong password (4/20)"),
+            false,
+        ),
+        (
+            page_of("Login failed. 3 attempts left."),
+            page_of("Login failed. 2 attempts left."),
+            false,
+        ),
+        (
+            page_of("Wrong PIN, 3 left"),
+            page_of("Wrong PIN, 2 left"),
+            false,
+        ),
+        (
+            page_of("<input type=password name=word>3 left"),
+            page_of("<input type=password name=word>2 left"),
+            false,
+        ),
         (led("/home".into()), led("/login".into()), false),
         (led("/home?try=1".into()), led("/home?try=2".into()), false),
         (led("/home".into()), led("/home?error".into()), false),
@@ -958,7 +1061,10 @@ fn the_captured_answer_again() {
                 headers.insert("location", to.parse().unwrap());
             }
             let nothing = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
-            let body = body.to_string();
+            let body = match body.as_str().filter(|it| it.starts_with('<')) {
+                Some(page) => page.to_string(),
+                None => body.to_string(),
+            };
             let its = MessageRecord::from_headers_and_body(&headers, body.as_bytes(), 1 << 16);
             TransactionRecord::http(
                 Utc::now(),
