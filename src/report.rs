@@ -15,6 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
+    access::inputs,
     agent::hidden::{from_its_key, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
     model::{BodyEncoding, MessageRecord, TransactionRecord},
@@ -94,9 +95,14 @@ async fn markdown(
         }
         String::from_utf8(shown).expect("whole letters")
     };
+    // A password that its page or its place tells, and no name.
+    let secrets = match &record {
+        Some(it) => inputs::secrets_of(session, it, &it.editable_request()).await,
+        None => Vec::new(),
+    };
     let title: Vec<_> = finding.title.split_whitespace().collect();
     let title = without_tags(&hide(title.join(" "), 0, &titles).await);
-    let path = hide(finding.path.clone(), 0, &titles).await;
+    let path = hide(inputs::without(&finding.path, &secrets), 0, &titles).await;
     let host = host_without_default_port(&finding.host, &finding.scheme);
     let mut head = format!(
         "# {title}\n\nSeverity: {:?} · Host: {host} · Path: {}\n",
@@ -134,6 +140,7 @@ async fn markdown(
         let is_as_scanned =
             !read_body(&mut record.request) & !response.is_some_and(read_body) & !is_changed;
 
+        inputs::hide(&mut record, &secrets);
         let (mut text, start) = message(&record, true).unwrap_or_default();
         keep_around(&mut text, start, start);
         let request = hide(text, start, &titles).await;
@@ -211,7 +218,8 @@ async fn markdown(
     }
     rest += &section("Impact", &impact);
     rest += &section("Fix", &fix);
-    if [&head, &rest].iter().any(|text| text.contains('\0')) {
+    let is_hidden = |text: &&String| text.contains('\0') || text.contains("[hidden]");
+    if [&head, &rest].iter().any(is_hidden) {
         head += "\nValues that sign in are replaced with `[hidden]`.\n";
     }
     printable(&(head + &rest))

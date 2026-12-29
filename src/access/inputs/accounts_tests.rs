@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::body::Bytes;
+use axum::{body::Bytes, extract::Query};
 use serde_json::json;
 
 use super::{
@@ -721,6 +721,79 @@ async fn the_page_of_a_form_names_its_password() {
             "Nothing reacted."
         };
         assert!(says.contains(its), "{at}: {says}");
+    }
+}
+
+// Only the page, or the place, tells that it is a password: no name does.
+#[tokio::test]
+async fn a_password_that_no_name_tells_stands_in_no_finding_and_no_report() {
+    const FORM_IS: &str = "<form><input name=q><input type=password name=word></form>";
+    for (line, kind, body, kept) in [
+        (
+            "GET /export?q=abc&word=P%40ss!word&n=x",
+            "",
+            "",
+            "&word=[hidden]&n=x",
+        ),
+        (
+            "POST /enter",
+            FORM,
+            "q=abc&word=P%40ss!word&n=x",
+            "&word=[hidden]&n=x",
+        ),
+        (
+            "POST /enter",
+            JSON,
+            r#"{"q":"abc","word":"P@\"ss!word","n":"x"}"#,
+            r#","word":"[hidden]","n":"x"#,
+        ),
+    ] {
+        let answer = |uri: axum::http::Uri, body: Bytes| async move {
+            let all = format!("{uri} {}", String::from_utf8_lossy(&body)).replace("%27", "'");
+            match all.replace("''", "").contains('\'') {
+                true => status(500, "Oops"),
+                false => welcome(),
+            }
+        };
+        let app = App::with(axum::Router::new().fallback(answer)).await;
+        let (asked, wrong) = Default::default();
+        let shop = Shop { app, asked, wrong };
+        let asks = Asks {
+            what: "",
+            line,
+            kind,
+            body,
+            right: "",
+            wrong: "",
+            refuses: |_| no(400),
+        };
+        let nothing = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
+        let form = axum::response::Html(FORM_IS).into_response();
+        let at = line.split([' ', '?']).nth(1).unwrap();
+        put(&shop, "GET", at, nothing, form).await;
+        let id = asks.captured(&shop, true).await;
+        let yes = json!({ "can_change": true });
+        run(&shop.app, id, yes.clone()).await.unwrap();
+        run(&shop.app, id, yes).await.unwrap();
+        let found = shop.app.session.scanner.snapshot(None).await;
+        let found: Vec<_> = found.iter().filter(|it| it.category == INPUTS).collect();
+        let names: Vec<_> = found.iter().map(|it| &*it.title).collect();
+        assert_eq!(names.len(), 2, "{line}: {names:?}");
+        for finding in found {
+            let query =
+                json!({ "session_id": shop.app.session.id(), "ids": finding.id.to_string() });
+            let query = serde_json::from_value(query).unwrap();
+            let report = crate::report::report(State(Arc::clone(&shop.app.state)), Query(query));
+            let report = axum::body::to_bytes(report.await.into_body(), 1 << 20).await;
+            let report: String = serde_json::from_slice(&report.unwrap()).unwrap();
+            let all = serde_json::to_string(finding).unwrap() + &report;
+            assert!(!all.contains("ss!word"), "{line}: {all}");
+            assert!(report.contains(kept), "{line}: {report}");
+            assert!(
+                report.contains("replaced with `[hidden]`"),
+                "{line}: {report}"
+            );
+        }
     }
 }
 

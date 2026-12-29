@@ -14,6 +14,8 @@ const PAGES: usize = 3;
 pub(super) const DEEP: usize = 3;
 /// How long a value is at least that an answer has of its own in the address it leads to.
 const A_TOKEN: usize = 16;
+/// What a finding shows in the place of one.
+const HIDDEN: &str = "[hidden]";
 /// What a number of four to eight digits can be, beside a code.
 const NUMBERS: &str = "age amount area article balance birth birthday budget count customer \
     date day end fax floor from height id invoice item length level limit max member min month \
@@ -98,10 +100,77 @@ pub(crate) async fn secrets_in(
     captured: &TransactionRecord,
     request: &EditableRequest,
 ) -> Result<Vec<Secret>, String> {
-    let fields = password_fields(session, captured).await;
-    let secrets = inputs(request, captured.graphql.is_some(), &fields).secrets;
+    let secrets = secrets_of(session, captured, request).await;
     refuses(&secrets, captured)?;
     Ok(secrets)
+}
+
+pub(crate) async fn secrets_of(
+    session: &SessionContext,
+    captured: &TransactionRecord,
+    request: &EditableRequest,
+) -> Vec<Secret> {
+    let fields = password_fields(session, captured).await;
+    inputs(request, captured.graphql.is_some(), &fields).secrets
+}
+
+/// An address without them, as a finding has it: the page or the place tells some of them,
+/// which the text alone does not.
+pub(crate) fn without(address: &str, secrets: &[Secret]) -> String {
+    match address.split_once('?') {
+        Some((path, query)) => {
+            let path = parts_without(path, '/', secrets);
+            format!("{path}?{}", parts_without(query, '&', secrets))
+        }
+        None => parts_without(address, '/', secrets),
+    }
+}
+
+/// And a request, for a report of it.
+pub(crate) fn hide(record: &mut TransactionRecord, secrets: &[Secret]) {
+    record.path = without(&record.path, secrets);
+    let is_a_form = record.editable_request().has_form_body();
+    let body = &mut record.request.body_preview;
+    *body = match is_a_form {
+        true => parts_without(body, '&', secrets),
+        false => text_without(body, secrets),
+    };
+}
+
+fn parts_without(text: &str, end: char, secrets: &[Secret]) -> String {
+    let shown = text.split_inclusive(end).map(|part| {
+        let own = part.trim_end_matches(end);
+        let at = own.find('=').map_or(0, |at| at + 1);
+        let value = percent_decode(&own[at..].replace('+', " "));
+        match text_without(&value, secrets) == value {
+            true => part.to_string(),
+            false => format!("{}{HIDDEN}{}", &own[..at], &part[own.len()..]),
+        }
+    });
+    shown.collect()
+}
+
+/// A part of a word is none.
+fn text_without(text: &str, secrets: &[Secret]) -> String {
+    let is_a_part = |it: Option<char>| it.is_some_and(char::is_alphanumeric);
+    let mut text = text.to_string();
+    for Secret { value, .. } in secrets.iter().filter(|it| !it.value.is_empty()) {
+        let in_json = Value::from(&**value).to_string();
+        for value in [value, &in_json[1..in_json.len() - 1]] {
+            let mut from = 0;
+            while let Some(at) = text[from..].find(value).map(|at| from + at) {
+                let end = at + value.len();
+                let is_in_a_word = is_a_part(text[..at].chars().next_back())
+                    || is_a_part(text[end..].chars().next());
+                from = end;
+                if !is_in_a_word {
+                    text.replace_range(at..end, HIDDEN);
+                    from = at + HIDDEN.len();
+                }
+            }
+        }
+    }
+    text
 }
 
 /// Which values of a request a server counts the wrong ones of.

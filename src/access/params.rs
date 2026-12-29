@@ -26,8 +26,8 @@ use super::{
     cache::shows_a_cache,
     ended_early,
     inputs::{
-        can_lock, is_secret, measure, secrets_in, to_send_again, warns, Answer, Asker, Ended,
-        Secret, MOVES,
+        can_lock, is_secret, measure, secrets_in, to_send_again, warns, without, Answer, Asker,
+        Ended, Secret, MOVES,
     },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
@@ -1466,7 +1466,8 @@ impl Run {
             Some(number) => format!("{} (#{number})", it.says),
             None => it.says.clone(),
         };
-        let path = request.path.split(['?', '#']).next().unwrap_or_default();
+        let shown = without(&request.path, &self.plan.secrets);
+        let path = shown.split(['?', '#']).next().unwrap_or_default();
         let (title, what) = match self.plan.part {
             Part::Query => ("Parameters that nothing shows", "parameters"),
             Part::Headers => ("Headers that nothing shows", "headers"),
@@ -1488,7 +1489,7 @@ impl Run {
             evidence: evidence.join("\n"),
             scheme: first.scheme.clone(),
             host: first.host.clone(),
-            path: request.path.clone(),
+            path: shown.clone(),
             location: None,
             check: None,
             hidden: false,

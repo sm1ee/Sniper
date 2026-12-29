@@ -59,9 +59,9 @@ mod moves;
 mod operators;
 mod reaches;
 
-pub(crate) use accounts::is_of_an_account;
 use accounts::{came_again, password_fields, refuses, Accounts};
 pub(super) use accounts::{can_lock, measure, secrets_in, warns, Secret};
+pub(crate) use accounts::{hide, is_of_an_account, secrets_of, without};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
@@ -2038,7 +2038,7 @@ impl Run {
             scheme: shown_by.scheme.clone(),
             host: shown_by.host.clone(),
             // Without the sign, so that a second check finds it listed.
-            path: self.plan.request.request.path.clone(),
+            path: without(&self.plan.request.request.path, &self.plan.secrets),
             location: None,
             check: None,
             hidden: false,
@@ -2056,6 +2056,9 @@ impl Run {
             let check =
                 FindingCheck::new(state, session, shown_by, Some(control), Some(vec![shows]));
             finding.check = check.await.ok().flatten();
+            if let Some(check) = &mut finding.check {
+                check.control = without(&check.control, &self.plan.secrets);
+            }
         }
         let generation = session.scanner.clear_generation();
         let mut id = session.list_finding(finding.clone(), generation).await;
