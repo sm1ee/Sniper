@@ -22517,7 +22517,7 @@ fn parse_response_status_line(status_line: &str) -> Result<u16> {
         .ok_or_else(|| anyhow::anyhow!("missing response status code"))?
         .parse::<u16>()
         .with_context(|| format!("invalid response status code in line: {status_line}"))?;
-    if !(100..=599).contains(&status) {
+    if !(100..=999).contains(&status) {
         bail!("response status code out of range: {status}");
     }
     Ok(status)
@@ -29471,6 +29471,11 @@ mod tests {
             parse_editable_raw_response("HTTP/1.1 nope\ncontent-type: text/plain", Some(&fallback))
                 .unwrap_err();
         assert!(error.to_string().contains("invalid response status code"));
+
+        // Some sites answer with a 999.
+        let edited = parse_editable_raw_response("HTTP/1.1 999 No\n\n", Some(&fallback));
+        assert_eq!(edited.unwrap().status, 999);
+        assert!(parse_editable_raw_response("HTTP/1.1 1000 No\n\n", Some(&fallback)).is_err());
     }
 
     #[test]

@@ -2035,7 +2035,7 @@ fn validate_editable_response_for_request_method(
     response: &EditableResponse,
     request_method: &str,
 ) -> std::result::Result<(), String> {
-    if !(100..=599).contains(&response.status) {
+    if !(100..=999).contains(&response.status) {
         return Err(format!("invalid response status: {}", response.status));
     }
     for header in &response.headers {
@@ -18121,8 +18121,15 @@ mod tests {
         };
         assert!(validate_editable_response(&response).is_ok());
 
-        response.status = 700;
-        assert!(validate_editable_response(&response).is_err());
+        // Some sites answer with a 999.
+        for (status, is_ok) in [(99, false), (700, true), (999, true), (1000, false)] {
+            response.status = status;
+            assert_eq!(
+                validate_editable_response(&response).is_ok(),
+                is_ok,
+                "{status}"
+            );
+        }
 
         response.status = 200;
         response.headers[0].name = "Bad Header".to_string();
