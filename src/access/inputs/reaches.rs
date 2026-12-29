@@ -167,14 +167,19 @@ impl Input {
     /// Whether it looks like a path or the name of a file, or has the name of one.
     /// The path of the request is none: whatever stands in front tidies that up.
     pub(super) fn can_name_a_file(&self) -> bool {
+        const KIND: &str = r"\.[A-Za-z][A-Za-z0-9]{0,4}$";
         static PATH: LazyLock<Regex> = LazyLock::new(|| {
             let name = r"[^\s/\\?#:*<>|@]+";
             Regex::new(&format!(
-                r"^[/\\]?{name}(?:[/\\]{name})+$|^[/\\]?{name}\.[A-Za-z][A-Za-z0-9]{{0,4}}$"
+                r"^[/\\]?{name}(?:[/\\]{name})+$|^[/\\]?{name}{KIND}"
             ))
             .expect("valid")
         });
-        static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\w.-]+$").expect("valid"));
+        // `Annual report.pdf`, where the name says that it is a file.
+        static WORD: LazyLock<Regex> = LazyLock::new(|| {
+            let name = r"[^\r\n/\\?#:*<>|]+";
+            Regex::new(&format!(r"^[\w.-]+$|^[/\\]?{name}(?:[/\\]{name})*{KIND}")).expect("valid")
+        });
         let value = &*self.value;
         let named = || self.words().any(|it| FILE_WORDS.contains(&&*it)) && WORD.is_match(value);
         // Not `2026/12/29`, nor an ID.

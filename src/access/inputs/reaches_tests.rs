@@ -104,6 +104,8 @@ fn the_values_that_can_name_a_file() {
         ("templateName", "welcome"),
         ("user[file]", "report-7"),
         ("image", "a.png"),
+        ("file", "Annual report.pdf"),
+        ("file", "docs/logo@2x.txt"),
     ] {
         assert!(can(name, value), "{name}={value}");
     }
@@ -120,6 +122,9 @@ fn the_values_that_can_name_a_file() {
         ("mail", "ada@example.com"),
         ("file", "64a7c3f29b1d0e8f5a6b7c8d"),
         ("text", "red and/or blue"),
+        ("q", "Annual report.pdf"),
+        ("image", "//example.com/a.png"),
+        ("content", "Hello. See you!"),
         ("filter", "a?b/c"),
     ] {
         assert!(!can(name, value), "{name}={value}");
