@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
@@ -47,6 +47,8 @@ use crate::{
     },
     state::AppState,
 };
+
+pub(crate) mod at_once;
 
 const MOST_LOOKS: usize = 10;
 /// Of those that no address tells, for the person to choose from.
@@ -164,17 +166,13 @@ impl CheckChange {
         let has_others_token =
             !is_as_written && put_as(state, session, &mut write.request, name, &place).await?;
         let path = &write.request.path;
-        let looks_of = |sender| looks(session, &state.sign_ins, &place, Some(path), sender);
+        let not_of = |sender| move |_: &_, look: &Look| is_not_of(sender, look);
+        let looks_of = |sender| {
+            let wanted = not_of(sender);
+            looks(session, &state.sign_ins, &place, Some(path), wanted)
+        };
         let looks = match &self.look {
-            Some(look) => {
-                let id = named(session, look).await?;
-                let read = |record: &TransactionRecord| Look::of(record, &state.sign_ins, &place);
-                let look = session.store.read_without_bodies(&[Some(id)], read).await;
-                let look = look.into_iter().next().flatten();
-                vec![look.ok_or_else(|| {
-                    format!("Look at a signed-in GET or GraphQL query of {place} that was answered with 2xx.")
-                })?]
-            }
+            Some(look) => vec![Look::named(session, state, &place, look).await?],
             None => looks_of(name).await,
         };
         let no_look = if !looks.is_empty() {
@@ -191,7 +189,9 @@ impl CheckChange {
             return Err(why);
         }
         let others = match no_look.as_deref() {
-            Some(NO_LOOK) => self::looks(session, &state.sign_ins, &place, None, name).await,
+            Some(NO_LOOK) => {
+                self::looks(session, &state.sign_ins, &place, None, not_of(name)).await
+            }
             _ => Vec::new(),
         };
         Ok(Plan {
@@ -206,6 +206,32 @@ impl CheckChange {
 }
 
 impl Look {
+    /// "Looks at GET https://shop.example.com/me as ada", for a card.
+    pub(crate) fn line(&self, place: &str, shown: impl Fn(&str) -> String) -> String {
+        let what = self.operation.as_deref();
+        let what = what.map_or("GET".to_string(), &shown);
+        let owner = self.owner.iter().map(|name| format!(" as {name}"));
+        let owner: String = owner.collect();
+        format!("Looks at {what} {place}{}{owner}", shown(&self.path))
+    }
+
+    /// The one that was asked for, by its id or its number.
+    async fn named(
+        session: &SessionContext,
+        state: &AppState,
+        place: &str,
+        look: &str,
+    ) -> Result<Self, String> {
+        let id = named(session, look).await?;
+        let read = |record: &TransactionRecord| Self::of(record, &state.sign_ins, place);
+        let look = session.store.read_without_bodies(&[Some(id)], read).await;
+        look.into_iter().next().flatten().ok_or_else(|| {
+            format!(
+                "Look at a signed-in GET or GraphQL query of {place} that was answered with 2xx."
+            )
+        })
+    }
+
     fn of(record: &TransactionRecord, sign_ins: &SignIns, place: &str) -> Option<Self> {
         let headers = &record.request.headers;
         let only_reads = match &record.graphql {
@@ -231,15 +257,13 @@ impl Look {
 }
 
 /// The GETs of the path itself and the queries of its GraphQL, then the GETs of
-/// the path above it, the newest first, or without a path all but files. `sender`
-/// sends the write, so what it was shown before says nothing of what is somebody
-/// else's.
+/// the path above it, the newest first, or without a path all but files.
 async fn looks(
     session: &SessionContext,
     sign_ins: &SignIns,
     place: &str,
     path: Option<&str>,
-    sender: Option<&str>,
+    wanted: impl Fn(&TransactionRecord, &Look) -> bool,
 ) -> Vec<Look> {
     let without_query = |path: &str| {
         let path = path.split(['?', '#']).next().unwrap_or_default();
@@ -247,17 +271,20 @@ async fn looks(
     };
     let most = path.map_or(MOST_OTHERS, |_| MOST_LOOKS);
     let path = path.map(without_query);
+    let of = |record: &TransactionRecord| {
+        Look::of(record, sign_ins, place).filter(|look| wanted(record, look))
+    };
     let read = |record: &TransactionRecord| {
         let at = without_query(&record.path);
         let Some(path) = &path else {
-            let look = Look::of(record, sign_ins, place).filter(|_| !static_path(&at));
+            let look = of(record).filter(|_| !static_path(&at));
             return look.map(|look| (false, look));
         };
         let above = path.rsplit_once('/').map_or("", |(above, _)| above);
         if at != *path && (at != above || record.graphql.is_some()) {
             return None;
         }
-        Look::of(record, sign_ins, place).map(|look| (at != *path, look))
+        of(record).map(|look| (at != *path, look))
     };
     let ids = session.store.ids().await;
     let ids: Vec<_> = ids.into_iter().rev().map(Some).collect();
@@ -280,15 +307,20 @@ async fn looks(
     let mut seen = HashSet::new();
     let found = found.into_iter().map(|(_, look)| look).filter(|look| {
         let asks = asks.remove(&look.request);
-        (sender.is_none() || look.owner.as_deref() != sender)
-            && seen.insert((
-                look.path.clone(),
-                look.operation.clone(),
-                asks,
-                look.owner.clone(),
-            ))
+        seen.insert((
+            look.path.clone(),
+            look.operation.clone(),
+            asks,
+            look.owner.clone(),
+        ))
     });
     found.take(most).collect()
+}
+
+/// `sender` sends the write, so what it was shown before says nothing of what is
+/// somebody else's.
+fn is_not_of(sender: Option<&str>, look: &Look) -> bool {
+    sender.is_none() || look.owner.as_deref() != sender
 }
 
 // ── What it says ──
@@ -410,6 +442,28 @@ fn json(record: &TransactionRecord) -> Option<Value> {
     serde_json::from_str(&text(record.response.as_ref())?).ok()
 }
 
+/// What the looks say, whatever was answered to what went out between them.
+/// None when nothing changed.
+fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> Option<Judged> {
+    let [_, before, after] = looks;
+    if matches!(after.status, Some(404 | 410)) {
+        let status = |record: &TransactionRecord| record.status.map(|it| it.to_string());
+        return Some(Judged::changed(vec![Seen {
+            at: "HTTP status".to_string(),
+            old: status(before),
+            new: status(after),
+        }]));
+    }
+    if let Some(why) = shows_nothing(after, before) {
+        return Some(Judged::unclear(format!("The last look failed: {why}")));
+    }
+    let (changes, doubt) = changes(looks, sent);
+    match changes.is_empty() {
+        true => doubt.map(Judged::unclear),
+        false => Some(Judged::changed(changes)),
+    }
+}
+
 /// What came of the write, by what its owner is given before and after it.
 /// `answer` is None when the server gave none.
 fn judge(
@@ -418,25 +472,9 @@ fn judge(
     write: &EditableRequest,
     has_others_token: bool,
 ) -> Judged {
-    let [_, before, after] = looks;
-    if matches!(after.status, Some(404 | 410)) {
-        let status = |record: &TransactionRecord| record.status.map(|it| it.to_string());
-        return Judged::changed(vec![Seen {
-            at: "HTTP status".to_string(),
-            old: status(before),
-            new: status(after),
-        }]);
-    }
-    if let Some(why) = shows_nothing(after, before) {
-        return Judged::unclear(format!("The last look failed: {why}"));
-    }
     let sent = values_sent(write);
-    let (changes, doubt) = changes(looks, &sent);
-    if !changes.is_empty() {
-        return Judged::changed(changes);
-    }
-    if let Some(doubt) = doubt {
-        return Judged::unclear(doubt);
+    if let Some(seen) = seen(looks, &sent) {
+        return seen;
     }
     let Some(answer) = answer else {
         return Judged::unclear("The write got no answer");
@@ -446,7 +484,7 @@ fn judge(
     }
     // Before the refusal: some say 404 and do it, and then this look has the
     // values because of an earlier run.
-    if stood_there(&sent, before) {
+    if stood_there(&sent, looks[1]) {
         return Judged::unclear("Every value sent stood there before. Type another value.");
     }
     let error = graphql_error(answer);
@@ -692,41 +730,33 @@ struct Row {
     why: Option<String>,
 }
 
-struct Run {
+/// The look of a check: a GET or a query that goes out as its owner, before and
+/// after what can change something.
+struct Looking {
     sender: Sender,
-    asked: CheckChange,
-    plan: Plan,
+    owner: Option<String>,
+    asks: AtOnceRequest,
+    captured: TransactionRecord,
+    /// What to say of its sign-in, where that is a newer one.
+    renewed: Option<String>,
+    /// All that went out for the check.
+    rows: Vec<Row>,
 }
 
-impl Run {
-    async fn send(
-        &self,
-        does: &'static str,
-        sent: &AtOnceRequest,
-    ) -> (Row, Option<TransactionRecord>) {
-        let Sent { answer, record } = self.sender.send(sent).await;
-        let row = Row {
-            does,
-            request: answer.request,
-            number: answer.number,
-            status: answer.status,
-            why: answer.why,
-        };
-        (row, record)
-    }
+fn not_sent(why: &str) -> Judged {
+    Judged::new(Outcome::NotSent, with_why("Not sent", why))
+}
 
-    /// The GET as it goes out, as it was captured, and what to say of the two.
-    async fn look(&self) -> Result<(AtOnceRequest, TransactionRecord, Option<String>), String> {
-        let Sender { state, session, .. } = &self.sender;
-        let look = self.plan.looks.first().ok_or(NO_LOOK)?;
-        let captured = session.store.get(look.request).await;
+impl Looking {
+    async fn at(look: &Look, place: &str, sender: Sender) -> Result<Self, String> {
+        let captured = sender.session.store.get(look.request).await;
         let captured = captured.ok_or("The GET to look at is no longer in HTTP.")?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
         let mut renewed = None;
         if let Some(owner) = &look.owner {
-            let (place, own) = (&self.plan.place, request.headers.clone());
-            sign_ins::renew_as(state, owner, place, &mut request.headers).await?;
+            let own = request.headers.clone();
+            sign_ins::renew_as(&sender.state, owner, place, &mut request.headers).await?;
             let is_newer = request.headers != own;
             renewed = is_newer
                 .then(|| format!("The GET went out with the sign-in that {owner} has now."));
@@ -738,93 +768,95 @@ impl Run {
             http_version: version_to_send_again(captured.http_version.as_deref()),
             unspaced: Vec::new(),
         };
-        Ok((asks, captured, renewed))
+        Ok(Self {
+            sender,
+            owner: look.owner.clone(),
+            asks,
+            captured,
+            renewed,
+            rows: Vec::new(),
+        })
     }
 
-    async fn go(&self, asks: AtOnceRequest, captured: &TransactionRecord) -> (Judged, Vec<Row>) {
-        let write = self.plan.write.clone();
-        let is_as = |sent: &AtOnceRequest, record: &TransactionRecord| {
-            credentials(&record.request.headers) == credentials(&sent.request.headers)
-        };
-        let not_sent = |why: String| Judged::new(Outcome::NotSent, with_why("Not sent", &why));
+    /// Sends one request, and says why it got no answer.
+    async fn send(
+        &mut self,
+        does: &'static str,
+        sent: &AtOnceRequest,
+    ) -> Result<TransactionRecord, String> {
+        let Sent { answer, record } = self.sender.send(sent).await;
+        let why = answer.why.clone().unwrap_or_default();
+        self.rows.push(Row {
+            does,
+            request: answer.request,
+            number: answer.number,
+            status: answer.status,
+            why: answer.why,
+        });
+        record.ok_or(why)
+    }
 
-        let (mut rows, mut looks) = (Vec::new(), Vec::new());
-        for _ in 0..2 {
-            let (row, record) = self.send("look", &asks).await;
-            let failed = row.why.clone();
-            rows.push(row);
-            let Some(record) = record else {
-                return (not_sent(failed.unwrap_or_default()), rows);
-            };
-            if !is_as(&asks, &record) {
-                return (not_sent(RULE.to_string()), rows);
-            }
-            if let Some(why) = shows_nothing(&record, captured) {
-                let mut judged = not_sent(why);
-                if record.status == Some(401) || looks_signed_out(&record) || asks_password(&record)
-                {
-                    judged.why = judged
-                        .why
-                        .map(|why| format!("{why} {}", self.sign_in_again()));
-                }
-                return (judged, rows);
-            }
-            looks.push(record);
+    /// Looks twice, so that what changes by itself is known. The error says why
+    /// nothing else may go out.
+    async fn before(&mut self) -> Result<[TransactionRecord; 2], Judged> {
+        let (first, second) = (self.one_before().await?, self.one_before().await?);
+        Ok([first, second])
+    }
+
+    async fn one_before(&mut self) -> Result<TransactionRecord, Judged> {
+        let asks = self.asks.clone();
+        let record = self.send("look", &asks).await;
+        let record = record.map_err(|why| not_sent(&why))?;
+        if !is_as(&asks, &record) {
+            return Err(not_sent(RULE));
         }
-        let (row, answer) = self.send("write", &write).await;
-        let (left, failed) = (row.request.is_some(), row.why.clone());
-        rows.push(row);
-        if !left {
-            return (not_sent(failed.unwrap_or_default()), rows);
+        let Some(why) = shows_nothing(&record, &self.captured) else {
+            return Ok(record);
+        };
+        let mut judged = not_sent(&why);
+        if record.status == Some(401) || looks_signed_out(&record) || asks_password(&record) {
+            judged.why = judged
+                .why
+                .map(|why| format!("{why} {}", self.sign_in_again()));
         }
-        let is_as_written = self.asked.account.is_none() && !self.asked.signed_out;
-        let kept = answer.as_ref().is_none_or(|it| is_as(&write, it));
-        let token = self.plan.has_others_token;
-        let is_accepted = answer.as_ref().is_some_and(|it| it.status == Some(202));
-        let (answer, write) = (Arc::new(answer), Arc::new(write.request));
-        let mut is_later = false;
-        loop {
-            let (row, last) = self.send("look", &asks).await;
-            let last_failed = row.why.clone();
-            rows.push(row);
-            let Some(last) = last else {
-                let why = last_failed.unwrap_or_default();
-                let why = match &*why {
-                    STOPPED => ended_early("", STOPPED, rows.len() - 1),
-                    _ => format!("The last look failed: {why}"),
-                };
-                return (Judged::unclear(why), rows);
-            };
-            if !is_as(&asks, &last) || !is_as_written && !kept {
-                return (Judged::unclear(RULE), rows);
+        Err(judged)
+    }
+
+    /// Looks once more, and has `judge` say what the three looks tell.
+    async fn after(
+        &mut self,
+        before: &[TransactionRecord; 2],
+        judge: impl FnOnce([&TransactionRecord; 3]) -> Judged + Send + 'static,
+    ) -> Judged {
+        let asks = self.asks.clone();
+        let last = match self.send("look", &asks).await {
+            Ok(last) if is_as(&asks, &last) => last,
+            Ok(_) => return Judged::unclear(RULE),
+            Err(why) if why == STOPPED => {
+                let sent = self.sender.going.progress.sent.load(Ordering::Relaxed);
+                return Judged::unclear(ended_early("", STOPPED, sent));
             }
-            let looks = [looks[0].clone(), looks[1].clone(), last];
-            let (answer, write) = (Arc::clone(&answer), Arc::clone(&write));
-            // A long body takes a while to compare.
-            let judging = tokio::task::spawn_blocking(move || {
-                judge(looks.each_ref(), (*answer).as_ref(), &write, token)
-            });
-            // The write is out: its row must be said whatever happens here.
-            let failed = |_| Judged::unclear("The answers could not be compared");
-            let mut judged = judging.await.unwrap_or_else(failed);
-            let may_come = match judged.verdict {
-                Outcome::Unchanged => true,
-                Outcome::Unclear => is_accepted,
-                _ => false,
-            };
-            if may_come && !is_later {
-                is_later = true;
-                tokio::time::sleep(LATER).await;
-                continue;
-            }
-            self.hide(&mut judged.changes).await;
-            return (judged, rows);
-        }
+            Err(why) => return Judged::unclear(format!("The last look failed: {why}")),
+        };
+        let [first, second] = before.clone();
+        // A long body takes a while to compare.
+        let judging = tokio::task::spawn_blocking(move || judge([&first, &second, &last]));
+        // The write is out: its row must be said whatever happens here.
+        let failed = |_| Judged::unclear("The answers could not be compared");
+        let mut judged = judging.await.unwrap_or_else(failed);
+        self.hide(&mut judged.changes).await;
+        judged
+    }
+
+    /// The rows of what went. "Write · no answer" would say that it went out.
+    fn rows(&mut self) -> Value {
+        self.rows.retain(|row| row.why.as_deref() != Some(STOPPED));
+        serde_json::json!(self.rows)
     }
 
     /// What to do about a GET that was answered as to nobody.
     fn sign_in_again(&self) -> String {
-        match self.plan.looks.first().and_then(|look| look.owner.as_ref()) {
+        match &self.owner {
             Some(name) => format!("Sign in again as {name}, then update that sign-in."),
             None => {
                 "Update the sign-in of its owner, then open the page again as them.".to_string()
@@ -846,6 +878,46 @@ impl Run {
                 }
             }
         }
+    }
+}
+
+/// Whether it went out with the sign-in that it was given.
+fn is_as(sent: &AtOnceRequest, record: &TransactionRecord) -> bool {
+    credentials(&record.request.headers) == credentials(&sent.request.headers)
+}
+
+impl CheckChange {
+    /// Sends the write once, between the looks.
+    async fn go(&self, plan: Plan, looking: &mut Looking) -> Judged {
+        let before = match looking.before().await {
+            Ok(before) => before,
+            Err(why) => return why,
+        };
+        let write = plan.write;
+        let answer = looking.send("write", &write).await;
+        if looking.rows.last().is_none_or(|it| it.request.is_none()) {
+            return not_sent(&answer.err().unwrap_or_default());
+        }
+        let answer = answer.ok();
+        let is_as_written = self.account.is_none() && !self.signed_out;
+        let kept = is_as_written || answer.as_ref().is_none_or(|it| is_as(&write, it));
+        let is_accepted = answer.as_ref().is_some_and(|it| it.status == Some(202));
+        let (answer, write) = (Arc::new(answer), Arc::new(write.request));
+        let judge = move |looks: [&TransactionRecord; 3]| match kept {
+            true => judge(looks, (*answer).as_ref(), &write, plan.has_others_token),
+            false => Judged::unclear(RULE),
+        };
+        let judged = looking.after(&before, judge.clone()).await;
+        let may_come = match judged.verdict {
+            Outcome::Unchanged => true,
+            Outcome::Unclear => is_accepted,
+            _ => false,
+        };
+        if !may_come {
+            return judged;
+        }
+        tokio::time::sleep(LATER).await;
+        looking.after(&before, judge).await
     }
 }
 
@@ -893,21 +965,14 @@ async fn checked(
     let changed = |why: String| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, CHANGE_NOTE, |sender| async move {
-        let run = Run {
-            sender,
-            asked,
-            plan,
-        };
-        let (asks, captured, renewed) = run.look().await?;
-        let (judged, mut rows) = run.go(asks, &captured).await;
-        // "Write · no answer" would say that it went out.
-        rows.retain(|row| row.why.as_deref() != Some(STOPPED));
-        let mut answer = serde_json::json!(judged);
-        if let Some(renewed) = renewed {
+        let look = plan.looks.first().ok_or(NO_LOOK)?;
+        let mut looking = Looking::at(look, &plan.place, sender).await?;
+        let mut answer = serde_json::json!(asked.go(plan, &mut looking).await);
+        if let Some(renewed) = looking.renewed.take() {
             answer["renewed"] = renewed.into();
         }
-        answer["session_id"] = run.sender.session.id().to_string().into();
-        answer["sent"] = serde_json::json!(rows);
+        answer["session_id"] = looking.sender.session.id().to_string().into();
+        answer["sent"] = looking.rows();
         Ok(answer)
     })
     .await

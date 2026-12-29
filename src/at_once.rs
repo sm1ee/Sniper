@@ -726,17 +726,22 @@ pub async fn start(
     let by_agent = crate::agent::is_from_agent(&headers);
     let sent = send(&state, &session, sends, by_agent).await;
     if let Some(token) = api::agent_token(&headers) {
-        let to = crate::agent::acts::origins(&asked.requests);
-        let went = requests_sent(sent.together, 0, sent.asked);
-        let step = Step {
-            text: format!("{went} at the same moment to {to}"),
-            record_id: sent.row(),
-            screen: Some("replay".to_string()),
-            ..Step::default()
-        };
-        state.agents.step(token, step);
+        tell(&state, token, &asked.requests, &sent);
     }
     Json(sent).into_response()
+}
+
+/// Says in the panel of the agent how many of its requests went.
+pub(crate) fn tell(state: &AppState, token: &str, requests: &[AtOnceRequest], sent: &SentAtOnce) {
+    let to = crate::agent::acts::origins(requests);
+    let went = requests_sent(sent.together, 0, sent.asked);
+    let step = Step {
+        text: format!("{went} at the same moment to {to}"),
+        record_id: sent.row(),
+        screen: Some("replay".to_string()),
+        ..Step::default()
+    };
+    state.agents.step(token, step);
 }
 
 #[cfg(test)]

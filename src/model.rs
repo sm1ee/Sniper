@@ -693,6 +693,8 @@ pub const REPLAY_NOTE: &str = "Sent from Replay.";
 
 /// What a row says as well that went out at the same moment as others.
 pub const AT_ONCE_NOTE: &str = "Sent at the same moment as others.";
+/// The note of a look before and after those.
+pub const AT_ONCE_LOOK_NOTE: &str = "Sent by Send at once, to look.";
 
 /// The note a row Active Scan sent carries; only matched ones are kept.
 pub const TEMPLATE_SCAN_NOTE: &str = "Sent by Active Scan.";
@@ -752,6 +754,7 @@ impl TransactionRecord {
                 PARAMS_NOTE,
                 AROUND_NOTE,
                 CHANGE_NOTE,
+                AT_ONCE_LOOK_NOTE,
                 SOURCE_MAP_NOTE,
             ]
             .contains(&note.as_str())
@@ -804,6 +807,7 @@ impl TransactionRecord {
                 PARAMS_NOTE,
                 AROUND_NOTE,
                 CHANGE_NOTE,
+                AT_ONCE_LOOK_NOTE,
                 SCRIPT_NOTE,
                 SOURCE_MAP_NOTE,
                 AGENT_NOTE,

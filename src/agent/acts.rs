@@ -17,7 +17,7 @@ use super::Outgoing;
 use crate::{
     access::{
         around::TryAround,
-        change::{CheckChange, NO_LOOK},
+        change::{at_once::LookAtOnce, CheckChange, NO_LOOK},
         inputs::CheckInputs,
         params::{GuessParameters, Part},
         StartCheck,
@@ -1216,6 +1216,40 @@ fn at_once(asked: &AtOncePayload, texts: &[String]) -> Result<Act, String> {
     .sending(sends.collect()))
 }
 
+async fn send_at_once(
+    state: &AppState,
+    session: &SessionContext,
+    asked: &AtOncePayload,
+) -> Result<Act, String> {
+    for AtOnceRequest {
+        request, target, ..
+    } in &asked.requests
+    {
+        let checked = check_agent_ask(state, session, request, target.as_ref(), false);
+        checked.await.map_err(|why| why.to_string())?;
+    }
+    let texts = at_once_texts(&asked.requests);
+    at_once(asked, &without_values(state, session, texts).await)
+}
+
+/// The same card, for requests that go between looks at one page.
+async fn look_at_once(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: LookAtOnce = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let mut act = send_at_once(state, session, &asked.sends).await?;
+    let looks = plan.look.line(&plan.place, |it| cut(it, VALUE));
+    act.detail += &format!("\n\n{looks}, twice before and once after");
+    act.sends.push(Destination::url(&plan.place)?);
+    Ok(act.reading(plan.reads()))
+}
+
 /// One card for all that a check of access sends.
 async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
     let check: StartCheck = read(body)?;
@@ -1292,16 +1326,8 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     if !body.is_empty() {
         detail += &format!("{body}\n\n");
     }
-    let owner = look.owner.iter().map(|name| format!(" as {name}"));
-    detail += &format!(
-        "Looks at {} {}{}{}, twice before and at most twice after",
-        look.operation
-            .as_deref()
-            .map_or("GET".into(), |it| cut(it, 200)),
-        plan.place,
-        cut(&look.path, VALUE),
-        owner.collect::<String>(),
-    );
+    detail += &look.line(&plan.place, |it| cut(it, VALUE));
+    detail += ", twice before and at most twice after";
     let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());
     sends.push(Destination::url(&plan.place)?);
     let mut act = Act::asks(
@@ -2569,18 +2595,11 @@ pub async fn read_act(
         }
         ("POST", ["replay", "at-once"]) => {
             let asked: AtOncePayload = read(body)?;
-            for AtOnceRequest {
-                request, target, ..
-            } in &asked.requests
-            {
-                let checked = check_agent_ask(state, session, request, target.as_ref(), false);
-                checked.await.map_err(|why| why.to_string())?;
-            }
-            let texts = at_once_texts(&asked.requests);
-            at_once(&asked, &without_values(state, session, texts).await)?
+            send_at_once(state, session, &asked).await?
         }
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "change"]) => change(state, session, body).await?,
+        ("POST", ["access", "at-once"]) => look_at_once(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
         ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
         ("POST", ["access", "params"]) => guess_parameters(state, session, body).await?,

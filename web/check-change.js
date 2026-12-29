@@ -18,8 +18,6 @@
     return now === undefined ? `${what}: ${old} is gone` : `${what}: ${old} → ${now}`;
   }
 
-  const lookLabel = ({ number, path, operation, owner }) => [`#${number} ${operation || path}`, owner].filter(Boolean).join(" · ");
-
   // The rows as they went: "Look 1 · 200", "Look 2 · 200", "Write · 403".
   function rowLabels(sent) {
     let looks = 0;
@@ -43,7 +41,8 @@
   // the dialog says of it.
   function open(app, { send: asked, summary }) {
     const session = app.sessionId();
-    const { backdrop, form, body, footer, element, button, warning } = root.SniperAtOnce.frame(app.document, "Check change");
+    const { frame, lookLabel } = root.SniperAtOnce;
+    const { backdrop, form, body, footer, element, button, warning } = frame(app.document, "Check change");
     const field = (label) => {
       const wrap = element("label", "settings-field"), list = element("select");
       wrap.append(element("span", "", label), list);

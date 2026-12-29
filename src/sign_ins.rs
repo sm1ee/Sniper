@@ -1369,6 +1369,12 @@ fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
     these.map(|(pair, _)| pair).collect()
 }
 
+/// Whether two requests are of one account, by what they carry alone.
+pub(crate) fn is_same_account(one: &[HeaderRecord], other: &[HeaderRecord]) -> bool {
+    let (one, other) = (identity(one), identity(other));
+    one == other || names_the_account(&one, &other)
+}
+
 /// Whether a request is of a saved account though it lacks a value of it: a page
 /// has no `Authorization`, and one from before a refresh has the token before.
 /// Each token of it has to name that account, and the rest has to be the same.

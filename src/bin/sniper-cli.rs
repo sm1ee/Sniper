@@ -1361,6 +1361,7 @@ impl AccessCommand {
 const ACCESS_CHECKS: &str = "/api/access/checks";
 const ACCESS_CHANGE: &str = "/api/access/change";
 const ACCESS_AROUND: &str = "/api/access/around";
+const ACCESS_AT_ONCE: &str = "/api/access/at-once";
 
 async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
     let session_id = match &command {
@@ -3890,8 +3891,15 @@ struct ReplayAtOnceArgs {
     /// How many times, 2 to 50; 20 unless given
     #[arg(long)]
     count: Option<usize>,
+    /// The captured GET, or query of GraphQL, that shows what they do, by its ID
+    /// or its number in HTTP: it goes out twice before them and once after
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    look: Option<String>,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -5643,7 +5651,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("replay.duplicate", "replay duplicate --tab-id <exact-id> [--session-id <uuid>]", "Duplicate one saved HTTP Replay tab unchanged with a new UUID, unpinned and without changing focus. No traffic is sent; conflicts and lost responses are never retried.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1"})]);
         ("replay.set_pinned", "replay set-pinned --tab-id <exact-id> --pinned <true|false> [--session-id <uuid>]", "Set one saved HTTP tab's pin state using one revision-checked write. Focus and saved array order are preserved; no traffic is sent.", Write, true, &["tab_id", "pinned"], vec![json!({"tab_id":"tab-1","pinned":true})]);
         ("replay.send", "replay send --tab-id <id>", "Send a Replay tab request to the network.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1"})]);
-        ("replay.at_once", "replay at-once --tab-id <id> [--count <2-50>] | --group <name>", "Send the request of a Replay tab `count` times (20 unless given, 50 at most), or each HTTP tab of a group once, so that all of them arrive at the same moment: for a race, where a check and what follows it meet twice. Counts the answers by kind and gives the ids of their rows in History; the tab does not change.", Write, true, &[], vec![json!({"tab_id":"tab-1","count":20}), json!({"group":"checkout"})]);
+        ("replay.at_once", "replay at-once --tab-id <id> [--count <2-50>] | --group <name>", "Send the request of a Replay tab `count` times (20 unless given, 50 at most), or each HTTP tab of a group once, so that all of them arrive at the same moment: for a race, where a check and what follows it meet twice. Counts the answers by kind and gives the ids of their rows in History; the tab does not change. The answers alone prove no race: with `look`, a captured GET or query of GraphQL that shows the balance or the count goes out twice before them and once two seconds after, and `says` has what changed, such as `10 of 10 gave 200. balance: 100 → -500.`, with every change in `look.changes`. It gives no verdict, since Sniper does not know how often is right: a like that counts once is no race. dry_run lists the requests to look at: `looks` fit by their address, `others` are the rest of the host.", Write, true, &[], vec![json!({"tab_id":"tab-1","count":20,"look":118}), json!({"group":"checkout"})]);
         ("fuzzer.set_template", "fuzzer set-template", "Set the Fuzzer request template.", Write, false, &[], vec![json!({"transaction_id":"00000000-0000-0000-0000-000000000000"})]);
         ("fuzzer.set_payloads", "fuzzer set-payloads", "Set Fuzzer payloads. With several `files`, one list for each position, for attack_type pitchfork.", Write, false, &[], vec![json!({"payloads":["admin","test"]}), json!({"files":["users.txt","passwords.txt"]})]);
         ("fuzzer.run", "fuzzer run", "Run the Fuzzer, sending the HTTP requests its positions and payloads make, and wait for the attack to end unless `async` is set.", Write, true, &[], vec![ json!({}), json!({"attack_type":"sniper","concurrency":4}), json!({"attack_type":"pitchfork"}), json!({"attack_type":"sniper","delay":"200-800","stop_on_match":"Welcome"}), ]);
@@ -8254,6 +8262,14 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 "count",
                 json!({"type":["integer","null"],"minimum":2,"maximum":50,"description":"How many times a tab goes out; omitted or null is 20."}),
             ),
+            (
+                "look",
+                json!({"type":["string","integer","null"],"description":"The captured GET, or query of GraphQL, that shows what they do, by its number in HTTP history or its ID. Omitted or null looks at nothing."}),
+            ),
+            (
+                "dry_run",
+                json!({"type":"boolean","description":"Give the requests to look at, and send nothing."}),
+            ),
         ] {
             properties.insert(name.into(), about);
         }
@@ -8584,7 +8600,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "fuzzer.set_template" => "session_id transaction_id request_file stdin scheme host port body_positions body_position sign_in signed_out",
         "replay.update" => "tab_id session_id request_file stdin scheme host port label group sign_in signed_out",
         "replay.send" => "tab_id session_id",
-        "replay.at_once" => "tab_id group count session_id",
+        "replay.at_once" => "tab_id group count look session_id dry_run",
         "fuzzer.set_payloads" => "session_id payloads payload files file stdin",
         "fuzzer.run" => "session_id async attack_type raw_payloads concurrency delay stop_on_match stop_on_regex",
         "fuzzer.status" | "fuzzer.stop" => "id session_id",
@@ -9300,9 +9316,13 @@ fn replay_api_preview(command: &ReplayCommand) -> Value {
             "/api/replay/send",
             Some(json!({ "note": "sends the selected Replay tab request" })),
         ),
-        ReplayCommand::AtOnce(_) => api_preview(
+        ReplayCommand::AtOnce(args) => api_preview(
             "POST",
-            "/api/replay/at-once",
+            if args.look.is_some() || args.dry_run {
+                ACCESS_AT_ONCE
+            } else {
+                "/api/replay/at-once"
+            },
             Some(json!({ "note": "sends the requests of the tabs at the same moment" })),
         ),
     }
@@ -10367,10 +10387,9 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "access.change" => {
-            let look: Option<Value> = call_optional(operation, input, "look")?;
             let args = AccessChangeArgs {
                 tab_id: call_required(operation, input, "tab_id")?,
-                look: look.map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string)),
+                look: call_id_or_number(operation, input, "look")?,
                 account: call_optional(operation, input, "as")?,
                 signed_out: call_bool(operation, input, "signed_out")?,
                 session_id: call_optional(operation, input, "session_id")?,
@@ -11040,7 +11059,9 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 tab_id: call_optional(operation, input, "tab_id")?,
                 group: call_optional(operation, input, "group")?,
                 count: call_optional(operation, input, "count")?,
+                look: call_id_or_number(operation, input, "look")?,
                 session_id: call_optional(operation, input, "session_id")?,
+                dry_run: call_bool(operation, input, "dry_run")?,
             };
             if args.tab_id.is_some() == args.group.is_some() {
                 bail!("operation `{operation}` takes one of `tab_id` and `group`");
@@ -11561,6 +11582,12 @@ fn call_templates_filter(operation: &str, input: &Value) -> Result<TemplatesFilt
     })
 }
 
+/// A request, by its ID or its number in HTTP.
+fn call_id_or_number(operation: &str, input: &Value, field: &str) -> Result<Option<String>> {
+    let value = call_optional::<Value>(operation, input, field)?;
+    Ok(value.map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string)))
+}
+
 fn call_bool(operation: &str, input: &Value, field: &str) -> Result<bool> {
     Ok(call_optional::<bool>(operation, input, field)?.unwrap_or(false))
 }
@@ -11946,6 +11973,9 @@ async fn run(cli: Cli) -> Result<()> {
                 AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. })
                 | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. })
                 | AccessCommand::Around(AccessAroundArgs { dry_run: asked, .. }),
+        }
+        | Command::Replay {
+            command: ReplayCommand::AtOnce(ReplayAtOnceArgs { dry_run: asked, .. }),
         }
         | Command::Findings {
             command:
@@ -15556,10 +15586,16 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     "unspaced": request.unspaced_in(&tab.request_text),
                 }));
             }
-            let body = json!({
+            let mut body = json!({
                 "session_id": workspace.session_id, "requests": requests, "copies": copies,
             });
-            let sent: Value = api.post_json_long("/api/replay/at-once", &body).await?;
+            let mut path = "/api/replay/at-once";
+            if args.look.is_some() || args.dry_run {
+                path = ACCESS_AT_ONCE;
+                body["look"] = args.look.into();
+                body["preview"] = args.dry_run.into();
+            }
+            let sent: Value = api.post_json_long(path, &body).await?;
             print_json(&sent)
         }
         ReplayCommand::Send(args) => {

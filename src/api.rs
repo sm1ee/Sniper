@@ -554,6 +554,10 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             get(crate::access::list).post(crate::access::start),
         )
         .route("/api/access/change", post(crate::access::change::check))
+        .route(
+            "/api/access/at-once",
+            post(crate::access::change::at_once::check),
+        )
         .route("/api/access/around", post(crate::access::around::check))
         .route("/api/access/inputs", post(crate::access::inputs::check))
         .route("/api/access/params", post(crate::access::params::guess))

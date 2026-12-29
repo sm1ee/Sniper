@@ -663,6 +663,7 @@ item in the menu of a tab group sends each of its tabs once. From the CLI:
 
 ```bash
 sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --look 118
 sniper-cli replay at-once --group "checkout" --dry-run
 ```
 
@@ -672,6 +673,16 @@ over HTTP/1.1 the last byte of each connection. A server that takes fewer HTTP/2
 requests at a time gets no more than that, and the result says so. The answers
 are counted by kind, such as `18 × 200, 2 × 409`; press one to open a row of it
 in HTTP. An end that waits 10 seconds goes without the others.
+
+The answers do not tell a race: twenty 200s are right for a like that counts once.
+**Look at** is a GET that shows what the requests do, such as the balance, or a query
+of GraphQL. It goes out twice before them and once two seconds after, and the result
+begins with what it shows: `10 of 10 gave 200. balance: 100 → -500.` What differs
+between the first two looks, such as a view counter, is left out. Sniper gives no
+verdict, as it does not know how often is right. Chosen by itself is the newest GET of
+the same path, or of the path above, from the account that sends the requests. With
+**None** they go out alone. When the first look fails, none of them goes out.
+`--dry-run` lists what can be looked at.
 
 ### Sending as another user
 
