@@ -20,6 +20,7 @@ use super::{
     ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
+use crate::recon_sources::entity_decode;
 
 const SETTING: &str = "Secret in a setting in response";
 const SERVICE_ROLE: &str = "Supabase service_role key in response";
@@ -921,7 +922,9 @@ fn password_of_a_file(
             // An example, and what a person wrote.
             let told = is_open(whole.start(), "<!--", "-->")
                 || is_open(whole.start(), "<![CDATA[", "]]>")
-                || is_about_a_password(&body[shown.clone()]);
+                || is_about_a_password(&body[shown.clone()])
+                // A label of an app: `Ancien&#160;mot`.
+                || entity_decode(value.as_str()).contains(char::is_whitespace);
             if !told && is_a_hash(value.as_str()) {
                 hash.get_or_insert(shown.clone());
             }
@@ -2247,6 +2250,8 @@ mod tests {
             "<resources><string name=\"password\">@string/pw_label</string></resources>",
             "<resources><string name=\"hint_password\">At_least_8</string></resources>",
             "<config><resetPassword>by-email-1</resetPassword></config>",
+            "<root><data name=\"OldPassword\"><value>Ancien&#160;mot</value></data></root>",
+            "<root><data name=\"NewPassword\"><value>Neues&#xA0;Kennwort&#160;2</value></data></root>",
             "<form><field name=\"password\">text_field</field></form>",
             "<EditText android:inputType=\"textPassword\" name=\"password\" value=\"pw-hint-1\"/>",
             "<a:Password Type=\"http://example.com/#PasswordDigest\">bWFkZS11cC13b3JkLTdR</a:Password>",
