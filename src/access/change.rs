@@ -532,11 +532,8 @@ pub(crate) fn is_an_error(before: &TransactionRecord, after: &TransactionRecord)
 
 /// Whether a field of an answer has an error in it.
 fn is_told(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(_) => true,
-    }
+    let none = ["null", "false", "0", "[]", "{}", r#""""#, r#""0""#];
+    value.is_some_and(|it| !none.contains(&&*it.to_string()))
 }
 
 fn json(record: &TransactionRecord) -> Option<Value> {
@@ -592,6 +589,9 @@ fn judge(
     }
 }
 
+/// Before a status that is no refusal of the account.
+const ANSWERS: &str = "The write answers";
+
 /// What the answer to the write says where the looks show no change.
 fn answered(
     answer: Option<&TransactionRecord>,
@@ -613,7 +613,7 @@ fn answered(
     let error = graphql_error(answer);
     let is_refused = matches!(answer.status, Some(401 | 403 | 404 | 405))
         || looks_signed_out(answer)
-        || asks_password(answer)
+        || asks_password(answer) && !asks_password(before)
         || error.is_some();
     if is_refused {
         return Judged::new(Outcome::Refused, error);
@@ -621,7 +621,7 @@ fn answered(
     match answer.status {
         Some(202) => Judged::unclear("The write answers 202: the server may do it later"),
         Some(200..=299) => Judged::new(Outcome::Unchanged, None),
-        Some(status) => Judged::unclear(format!("The write answers {status}")),
+        Some(status) => Judged::unclear(format!("{ANSWERS} {status}")),
         None => Judged::unclear("The write got no answer"),
     }
 }
@@ -1159,7 +1159,7 @@ impl CheckChange {
             };
             match &owner {
                 Some(its) if shows_nothing(looks[2], looks[1]).is_none() || is_gone(looks[2]) => {
-                    forged::held(judged, first, &its.0, answer, &write, &its.1)
+                    forged::held(judged, first, looks, &its.0, answer, &write, &its.1)
                 }
                 // A look that failed has its own reason.
                 _ => judged,

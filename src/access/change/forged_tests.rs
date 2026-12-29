@@ -115,7 +115,10 @@ struct Site {
 }
 
 impl Site {
-    async fn with(writes: Shop, looks: Shop) -> Self {
+    async fn with(
+        writes: impl Fn(&mut Asked) -> Response + Clone + Send + Sync + 'static,
+        looks: impl Fn(&mut Asked) -> Response + Clone + Send + Sync + 'static,
+    ) -> Self {
         let me = Arc::new(Mutex::new(Me {
             name: "ada",
             status: "open",
@@ -129,19 +132,22 @@ impl Site {
         let router = axum::Router::new().fallback(
             move |method: Method, uri: Uri, headers: HeaderMap, body: String| async move {
                 let path = uri.path_and_query().unwrap().as_str();
-                let shop = match method == Method::GET {
-                    true => looks,
-                    false => {
-                        let write = (headers.clone(), path.to_string(), body.clone());
-                        its.lock().unwrap().writes.push(write);
-                        writes
+                let is_look = method == Method::GET;
+                if !is_look {
+                    let write = (headers.clone(), path.to_string(), body.clone());
+                    its.lock().unwrap().writes.push(write);
+                }
+                let answer = {
+                    let mut asked = Asked {
+                        headers: &headers,
+                        body: &body,
+                        me: &mut its.lock().unwrap(),
+                    };
+                    match is_look {
+                        true => looks(&mut asked),
+                        false => writes(&mut asked),
                     }
                 };
-                let answer = shop(&mut Asked {
-                    headers: &headers,
-                    body: &body,
-                    me: &mut its.lock().unwrap(),
-                });
                 if answer.status() == StatusCode::GATEWAY_TIMEOUT {
                     std::future::pending::<()>().await;
                 }
@@ -610,7 +616,7 @@ async fn a_write_that_no_other_site_can_send() {
             shows,
             form(NAME),
             "unclear",
-            "What changed has nothing of what was sent",
+            "The write was refused, and yet the look changed",
             "",
         ),
         (
@@ -669,7 +675,7 @@ async fn a_write_that_no_other_site_can_send() {
             },
             shows,
             typed("application/json", r#"{"name":"eve"}"#),
-            "unclear",
+            "refused",
             "The write answers 415",
             "It went as text/plain.",
         ),
@@ -743,6 +749,7 @@ async fn what_is_shown_once_or_only_quoted_is_no_finding() {
     let once = "The page showed it once";
     let quoted = "What changed only quotes what was sent";
     let not_its = "What changed has nothing of what was sent";
+    let refused = "The write was refused, and yet the look changed";
     let table: Vec<(&str, Shop, Shop, Write, &str, &str)> = vec![
         (
             "it is gone, and nobody knows whether the site can send it",
@@ -803,7 +810,7 @@ async fn what_is_shown_once_or_only_quoted_is_no_finding() {
             page,
             to(form(""), "/me/cancel"),
             "unclear",
-            not_its,
+            refused,
         ),
         (
             "a message in place of another one has it",
@@ -826,7 +833,7 @@ async fn what_is_shown_once_or_only_quoted_is_no_finding() {
             shows,
             form(NAME),
             "unclear",
-            quoted,
+            refused,
         ),
         (
             "a list has the very value that was blocked",
@@ -839,7 +846,7 @@ async fn what_is_shown_once_or_only_quoted_is_no_finding() {
             shows,
             form(NAME),
             "unclear",
-            quoted,
+            refused,
         ),
         (
             "a list says it with a 200 that says no",
@@ -851,7 +858,7 @@ async fn what_is_shown_once_or_only_quoted_is_no_finding() {
             shows,
             form(NAME),
             "unclear",
-            quoted,
+            refused,
         ),
         (
             "it leads back with an error, and a list says what was tried",
@@ -942,16 +949,6 @@ async fn what_stays_is_a_finding() {
             &["ada", "eve"],
         ),
         (
-            "it says 403 and does it",
-            |it| {
-                it.does(true);
-                StatusCode::FORBIDDEN.into_response()
-            },
-            shows,
-            form(NAME),
-            &["\"ada\"", "\"eve\""],
-        ),
-        (
             "the thing is gone",
             |it| {
                 it.me.status = "gone";
@@ -979,12 +976,13 @@ async fn what_stays_is_a_finding() {
         (
             "one more in a list that says more",
             |it| {
-                it.me.notices.push(json!({ "text": "Ada: hello there" }));
+                let new = json!({ "by": "Ada", "text": "hello there" });
+                it.me.notices.push(new);
                 StatusCode::CREATED.into_response()
             },
             shows,
             form("comment=hello+there"),
-            &["", r#"{"text":"Ada: hello there"}"#],
+            &["", r#"{"by":"Ada","text":"hello there"}"#],
         ),
     ];
     let all = table
@@ -1009,6 +1007,181 @@ async fn what_stays_is_a_finding() {
     let wrong = futures_util::future::join_all(all).await;
     let wrong: Vec<_> = wrong.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A page of each shape: `was` before the write and `now` after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_has_the_whole_value_that_was_sent() {
+    const CHANGED: &str = "";
+    const NOT_ITS: &str = "What changed has nothing of what was sent";
+    const QUOTED: &str = "What changed only quotes what was sent";
+    const REFUSED: &str = "The write was refused, and yet the look changed";
+    const EMAIL: &str = "email=eve%40example.com";
+    const ADA_IS: &str = r#"{"email":"ada@example.com"}"#;
+    const SAID: &str = "text=hello+there+from+afar";
+    const COMMENTS: &str = r#"{"comments":[{"id":1,"text":"first one"}]}"#;
+    const ONE_MORE: &str =
+        r#"{"comments":[{"id":1,"text":"first one"},{"id":2,"text":"hello there from afar"}]}"#;
+    const LOG: &str = r#"{"email":"ada@example.com","log":["Signed in"]}"#;
+    const LOGGED: &str = r#"{"email":"ada@example.com","log":["Signed in","Blocked a change of the email to eve@example.com (no token)"]}"#;
+    let cancel = |body| to(form(body), "/me/7/cancel");
+    let table = vec![
+        // The old and the new value have a part in common.
+        (302, "", form(EMAIL), "<input name=email value=\"ada@example.com\">", "<input name=email value=\"eve@example.com\">", CHANGED),
+        (302, "", form(EMAIL), "<dt>Email</dt><dd>ada@example.com</dd>", "<dt>Email</dt><dd>eve@example.com</dd>", CHANGED),
+        (302, "", form(EMAIL), "<p>You sign in with ada@example.com</p>", "<p>You sign in with eve@example.com</p>", CHANGED),
+        (302, "", form("name=Eve+Lovelace"), "<title>Edit Ada Lovelace - Shop</title>", "<title>Edit Eve Lovelace - Shop</title>", CHANGED),
+        (302, "", form("name=Eve+%26+Bob"), "<h1>Ada &amp; Bob</h1>", "<h1>Eve &amp; Bob</h1>", CHANGED),
+        (302, "", form("bio=I+like+coffee"), "<textarea>I like tea</textarea>", "<textarea>I like coffee</textarea>", CHANGED),
+        (302, "", form("user%5Bqty%5D=3"), "<input value='1' name='user[qty]'>", "<input value='3' name='user[qty]'>", CHANGED),
+        (200, "", form(EMAIL), r#"{"email":null}"#, r#"{"email":"eve@example.com"}"#, CHANGED),
+        (200, "", form("mail=off"), r#"{"mail":true}"#, r#"{"mail":false}"#, CHANGED),
+        (200, "", form("mail=false"), r#"{"mail":true}"#, r#"{"mail":false}"#, CHANGED),
+        // A list that is chosen from, and a text of all that was sent.
+        (302, "", form("theme=dark"), "<select name=theme><option value=light selected>Light<option value=dark>Dark</select>", "<select name=theme><option value=light>Light<option value=dark selected>Dark</select>", CHANGED),
+        (302, "", form("plan=pro"), "<input type=radio name=plan value=free checked><input type=radio name=plan value=pro>", "<input type=radio name=plan value=free><input type=radio name=plan value=pro checked>", CHANGED),
+        (302, "", form("name=Eve&role=admin"), "<li>Ada - owner</li>", "<li>Ada - owner</li><li>Eve - admin</li>", CHANGED),
+        (302, "", form("name=Eve&role=admin"), "<li>Ada - owner</li>", "<li>Ada - owner</li><li>Eve - admin?</li><li>Blocked</li>", QUOTED),
+        // An answer that has the field for an error, and none in it.
+        (200, r#"{"error":0,"data":{"id":2}}"#, form(SAID), COMMENTS, ONE_MORE, CHANGED),
+        (200, r#"{"errors":{},"id":2}"#, form(SAID), COMMENTS, ONE_MORE, CHANGED),
+        (200, r#"{"error":"","id":2}"#, form(SAID), COMMENTS, ONE_MORE, CHANGED),
+        (
+            200,
+            "<p>Saved.</p><input type=password>",
+            form(SAID),
+            "<p>first one</p><input type=password>",
+            "<p>first one</p><p>hello there from afar</p><input type=password>",
+            CHANGED,
+        ),
+        // How a thing stands, by the path or the body.
+        (200, "", cancel(""), r#"{"status":"OPEN"}"#, r#"{"status":"CANCELLED_BY_USER"}"#, CHANGED),
+        (200, "", cancel(""), r#"{"status":"open"}"#, r#"{"status":"order cancelled"}"#, CHANGED),
+        (302, "", cancel(""), "<p>Status: open</p>", "<p>Status: cancelled by you</p>", CHANGED),
+        (302, "", cancel(""), "<i class=\"dot open\"></i> Open", "<i class=\"dot cancelled\"></i> Cancelled", CHANGED),
+        (200, "", form("action=archive&id=7"), r#"{"status":"open"}"#, r#"{"status":"archived"}"#, CHANGED),
+        (200, "", cancel(""), r#"{"status":"open"}"#, r#"{"status":"not cancelled"}"#, NOT_ITS),
+        // The thing is no longer in its list.
+        (302, "", form("item=beta"), "<li>alpha</li><li>beta</li>", "<li>alpha</li>", CHANGED),
+        (200, "", to(form(""), "/me/7/delete"), r#"[{"id":7,"on":true},{"id":8,"on":true}]"#, r#"[{"id":8,"on":true}]"#, CHANGED),
+        (302, "", to(form(""), "/me/1234/delete"), "<p>2 notes</p><li>Order #1234</li><li>Order #1235</li>", "<p>1 note</p><li>Order #1235</li>", CHANGED),
+        (302, "", to(form(""), "/me/notes/delete"), "<p>2 notes</p><li>one</li><li>two</li>", "<p>1 note</p><li>one</li>", NOT_ITS),
+        // It is refused, and a page keeps a log of it.
+        (200, "<p>The CSRF token is invalid.</p>", form(EMAIL), LOG, LOGGED, QUOTED),
+        (200, "-1", form(EMAIL), LOG, LOGGED, REFUSED),
+        (200, r#"{"status":"error"}"#, form(EMAIL), LOG, LOGGED, REFUSED),
+        (200, r#"{"code":403}"#, form(EMAIL), LOG, LOGGED, REFUSED),
+        (200, r#"{"Success":false}"#, form(EMAIL), LOG, LOGGED, REFUSED),
+        (200, r#"{"isSuccess":false}"#, form(EMAIL), LOG, LOGGED, REFUSED),
+        (200, r#"{"result":"fail"}"#, form(EMAIL), LOG, LOGGED, REFUSED),
+        (
+            302,
+            "",
+            form(EMAIL),
+            "<p>ada@example.com</p><table><td>login</td><td>ok</td></table>",
+            "<p>ada@example.com</p><table><td>login</td><td>ok</td><td>email</td><td>eve@example.com</td><td>blocked</td></table>",
+            QUOTED,
+        ),
+        (
+            200,
+            "",
+            form(EMAIL),
+            r#"{"tried":[]}"#,
+            r#"{"tried":[{"email":"eve@example.com","ok":false}]}"#,
+            QUOTED,
+        ),
+        (200, "", form("comment=All+done%2C+thank+you"), r#"{"job":"pending"}"#, r#"{"job":"done"}"#, NOT_ITS),
+        // A form has what was typed, and the page still says the old one.
+        (
+            302,
+            "",
+            form(EMAIL),
+            "<p>Now: ada@example.com</p><input name=email value=ada@example.com>",
+            "<p>Now: ada@example.com</p><input name=email value=eve@example.com>",
+            QUOTED,
+        ),
+        // Whatever takes the value after a refusal can be a record of it.
+        (403, "", form(EMAIL), r#"{"email":"ada@example.com","blocked":null}"#, r#"{"email":"ada@example.com","blocked":{"email":"eve@example.com"}}"#, REFUSED),
+        (403, "", form(EMAIL), ADA_IS, r#"{"email":"eve@example.com"}"#, REFUSED),
+        (403, "", form("rating=5"), r#"{"used":10}"#, r#"{"used":15}"#, REFUSED),
+        (403, "", to(form("x=1"), "/me/email"), r#"{"last":"login"}"#, r#"{"last":"email"}"#, REFUSED),
+        // The refusal ends the session, and the page is nobody's then.
+        (422, "", form(EMAIL), ADA_IS, "", REFUSED),
+        (302, "", form(EMAIL), ADA_IS, "", CHANGED),
+    ];
+    let all = table
+        .into_iter()
+        .map(|(status, says, write, was, now, why)| async move {
+            let page = |body: &'static str| match body {
+                "" => StatusCode::NOT_FOUND.into_response(),
+                _ if body.starts_with('<') => {
+                    ([("content-type", "text/html")], body).into_response()
+                }
+                _ => ([("content-type", "application/json")], body).into_response(),
+            };
+            let status = StatusCode::from_u16(status).unwrap();
+            let answers = move |_: &mut Asked| {
+                let mut answer = (status, [("location", "/me")], says).into_response();
+                if says.starts_with('<') {
+                    answer
+                        .headers_mut()
+                        .insert("content-type", "text/html".parse().unwrap());
+                }
+                answer
+            };
+            let looks = move |it: &mut Asked| page(if it.me.writes.is_empty() { was } else { now });
+            let site = Site::with(answers, looks).await;
+            let above = write.path.rsplit_once('/').unwrap().0;
+            let of = if above.is_empty() { write.path } else { above };
+            let kind = if was.starts_with('<') {
+                "text/html"
+            } else {
+                "application/json"
+            };
+            let got = [("set-cookie", NONE), ("content-type", kind)];
+            site.captured(of, &[("cookie", ADA)], &got, was).await;
+            let answer = site.asked(&write, false).await.unwrap();
+            let verdict = if why.is_empty() { "changed" } else { "unclear" };
+            let is_right = answer["verdict"] == verdict
+                && answer["why"].as_str().unwrap_or_default() == why
+                && site.findings().await.is_empty() != why.is_empty()
+                && site.writes().len() == 1;
+            (!is_right).then(|| {
+                format!(
+                    "{status} {says} {now}: not {why:?}: {} {}",
+                    answer["verdict"], answer["why"]
+                )
+            })
+        });
+    let wrong = futures_util::future::join_all(all).await;
+    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An answer that says no is a refusal, whatever its status, where nothing changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_without_a_change_is_refused() {
+    let table = [
+        (400, "", "refused", "The write answers 400"),
+        (422, "", "refused", "The write answers 422"),
+        (200, r#"{"ok":false}"#, "refused", ""),
+        (200, r#"{"status":"error"}"#, "refused", ""),
+        (200, r#"{"status":"ok","error":0}"#, "unchanged", ""),
+        // Neither is a word on who sends it.
+        (429, "", "unclear", "The write answers 429"),
+        (500, "", "unclear", "The write answers 500"),
+    ];
+    let all = table.map(|(status, says, verdict, why)| async move {
+        let answers =
+            move |_: &mut Asked| (StatusCode::from_u16(status).unwrap(), says).into_response();
+        let site = Site::with(answers, |it| it.shows()).await;
+        site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+            .await;
+        let answer = site.asked(&form(NAME), false).await.unwrap();
+        assert_eq!(answer["verdict"], verdict, "{status} {says}: {answer}");
+        assert_eq!(answer["why"].as_str().unwrap_or_default(), why, "{answer}");
+    });
+    futures_util::future::join_all(all).await;
 }
 
 /// What no page of another site can have a browser send does not go out.
