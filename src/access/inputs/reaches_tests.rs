@@ -134,7 +134,7 @@ fn the_values_that_can_name_a_file() {
 
 #[tokio::test]
 async fn a_file_of_the_server_that_a_value_opens_is_told() {
-    let cases: [(&str, &str, Page, &str); 15] = [
+    let cases: [(&str, &str, Page, &str); 16] = [
         // As `path.join` and PHP read it.
         (
             "it tidies up the path",
@@ -249,6 +249,13 @@ async fn a_file_of_the_server_that_a_value_opens_is_told() {
                     it.lines().map(line).collect()
                 })
             },
+            "../",
+        ),
+        // As macOS and FreeBSD have it.
+        (
+            "with comments above",
+            "/file?q=mail/welcome",
+            |q, _| shown(&below(q), |it| format!("##\n# User Database\n##\n{it}")),
             "../",
         ),
         (

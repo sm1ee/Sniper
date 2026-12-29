@@ -462,7 +462,8 @@ pub(crate) fn given_to(record: &TransactionRecord) -> Option<ScannerFinding> {
         LazyLock::new(|| Regex::new(r"(?:\s*<[^<>]+>\s*)+").expect("valid"));
     let response = record.response.as_ref()?;
     let (body, answer) = (response.text_or_bytes(), Answer::new(record, response));
-    let asked = [(Some(String::new()), "/etc/passwd".to_string())];
+    // By its whole path it would be any file of the system, which begins with a comment.
+    let asked = [(Some(String::new()), "passwd".to_string())];
     let look = |body: &str| given(record, &asked, &answer, body);
     // JSON with tags in its texts can be read only as it is.
     look(&body).or_else(|| look(&TAGS.replace_all(&body, "\n")))
