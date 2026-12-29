@@ -8,6 +8,7 @@ use std::{
     collections::HashSet,
     ops::Range,
     sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 use axum::{
@@ -68,6 +69,9 @@ const MOST_FOR_A_VALUE: usize = 17;
 const AS_IT_IS: usize = 3;
 /// And so often more where these show that the page changes by itself.
 const IF_IT_MOVES: usize = 3;
+/// How long the second of them waits for: a page that shows its time in whole seconds
+/// has another one by then, and what differs between these two changes by itself.
+const A_SECOND: Duration = Duration::from_millis(1_100);
 /// How often a sign has to be answered in the same way.
 const ROUNDS: usize = 3;
 /// The requests in a row without an answer that end a check.
@@ -982,6 +986,14 @@ impl Asker {
         }
         if looks_signed_out(&base) && !self.is_signed_out {
             return Err(SIGNED_OUT.to_string());
+        }
+        // Hundreds of checks in the tests have a page that shows no time.
+        #[cfg(test)]
+        let waits = tests::WAITS.get();
+        #[cfg(not(test))]
+        let waits = true;
+        if waits {
+            tokio::time::sleep(A_SECOND).await;
         }
         let again = self.send(&asks).await?;
         let again = again.ok_or_else(|| self.unclear())?;

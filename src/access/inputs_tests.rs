@@ -1403,6 +1403,67 @@ async fn a_server_that_has_enough_in_the_middle_leaves_what_came_since_unclear()
     }
 }
 
+thread_local! {
+    /// Whether a check lets a second pass, as it does outside of tests.
+    pub(super) static WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// The first two requests came within one second, and the next ones did not: so nothing
+// that a sign did was ever the same twice.
+#[tokio::test]
+async fn a_page_that_shows_its_time_in_seconds_is_checked_too() {
+    WAITS.set(true);
+    let pages: [(&str, fn(Option<String>, u64) -> Response); 5] = [
+        ("JSON", |name, now| {
+            let names = name.map_or(json!({ "error": "syntax" }), |it| json!({ "names": [it] }));
+            Json(json!({ "found": names, "server_time": now })).into_response()
+        }),
+        ("JSON with an error of its own", |name, now| {
+            let status = match name {
+                Some(_) => StatusCode::OK,
+                None => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let found = json!({ "ok": name.is_some(), "server_time": now });
+            (status, Json(found)).into_response()
+        }),
+        ("a page with the seconds", |name, now| match name {
+            Some(_) => page(format!("<h1>Shoes</h1><p>Red</p><i>{now}</i>")),
+            None => page(format!("<h1>Syntax error</h1><i>{now}</i>")),
+        }),
+        ("a page with a clock", |name, now| {
+            let (hours, minutes, seconds) = (now / 3600 % 24, now / 60 % 60, now % 60);
+            let clock = format!("Server time {hours:02}:{minutes:02}:{seconds:02}");
+            match name {
+                Some(_) => page(format!("<h1>Shoes</h1><p>Red</p><i>{clock}</i>")),
+                None => page(format!("<h1>Syntax error</h1><i>{clock}</i>")),
+            }
+        }),
+        ("a token and the time", |name, now| {
+            let token = random_name();
+            Json(json!({ "ok": name.is_some(), "token": token, "at": now })).into_response()
+        }),
+    ];
+    for (what, shows) in pages {
+        // Each answer takes 100 ms more of its time than it does here.
+        let (began, asked) = (std::time::Instant::now(), Arc::new(AtomicUsize::new(0)));
+        let router = axum::Router::new().fallback(move |uri: Uri| {
+            let at = asked.fetch_add(1, Ordering::SeqCst) as u64;
+            let now = 1_767_000_000_000 + at * 100 + began.elapsed().as_millis() as u64;
+            let query = uri.query().unwrap_or_default().as_bytes();
+            let name = form_urlencoded::parse(query).next().unwrap().1;
+            let answer = shows(between_quotes(&name, '\''), now / 1000);
+            async move { answer }
+        });
+        let app = App::with(router).await;
+        let (told, reacted) = says(&app, "/list?name=shoe").await;
+        assert_eq!(reacted.len(), 1, "{what}: {told}");
+        assert!(
+            reacted[0].starts_with("name reacts to a quote"),
+            "{reacted:?}"
+        );
+    }
+}
+
 // What a value did is sure once the page has kept still to the end.
 #[tokio::test]
 async fn a_stop_writes_nothing_that_is_not_sure() {
