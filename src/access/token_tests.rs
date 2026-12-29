@@ -1591,6 +1591,35 @@ async fn a_part_of_the_answer_is_another_answer() {
     hold(&Method::GET, &table).await;
 }
 
+/// An app can make an account for each name that it does not know, so where nobody
+/// looks at the signature no name goes out that nobody has.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_account_is_made_for_a_name_that_was_made_up() {
+    let shop: Shop = |it| match it
+        .token()
+        .and_then(|it| it.claims["email"].as_str().map(str::to_string))
+    {
+        Some(email) => json_of(
+            json!({ "email": email, "projects": if email == "ada@example.com" { 2 } else { 0 } }),
+        ),
+        None => refused(),
+    };
+    let site = Site::with(shop).await;
+    let bearer = format!("Bearer {}", adas());
+    let answer = site
+        .tried(&Method::GET, &[("authorization", &bearer)])
+        .await;
+    assert_eq!(answer["came"], "found", "{answer}");
+    for (row, _) in site.app.sent().await {
+        let sent = row.request.header_value("authorization");
+        let claims = sent.and_then(|it| read(it.strip_prefix("Bearer ")?));
+        let email = claims.map(|it| it.claims["email"].clone());
+        let is_known =
+            matches!(&email, None | Some(Value::Null)) || email == Some(json!("ada@example.com"));
+        assert!(is_known, "#{}: {email:?}", row.sequence);
+    }
+}
+
 /// The token signs in by itself, and the page it opens is in another language.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_that_opens_another_page_goes_out_alone() {

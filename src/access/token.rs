@@ -252,8 +252,12 @@ enum Way {
     None(&'static str),
     /// The old signature, beside one more claim.
     Changed,
-    /// The old signature, beside the same claims with values that nobody has.
+    /// The old signature, beside no claim that says whose it is. An app that reads
+    /// no signature can make an account for a name that it does not know.
     Nobodys,
+    /// The same with values that nobody has, for a server that refuses a broken
+    /// signature: it can go by that, and want the claims there.
+    Strangers,
     /// HS256, with the public key as its secret, which this row of HTTP has.
     PublicKey(String, u64),
 }
@@ -283,6 +287,11 @@ impl Way {
                 format!("{header}.{}.{signature}", encoded(&claims))
             }
             Self::Nobodys => {
+                let mut claims = token.claims.clone();
+                claims.retain(|name, _| OF_ANYBODY.contains(&&**name));
+                format!("{header}.{}.{signature}", encoded(&claims))
+            }
+            Self::Strangers => {
                 fn of_nobody(value: &mut Value) {
                     match value {
                         Value::String(text) if !text.is_empty() => *text = "nobody".to_string(),
@@ -314,16 +323,20 @@ impl Way {
             Self::NoSignature => "an empty signature".to_string(),
             Self::None(alg) => format!("alg {alg}"),
             Self::Changed => "a changed payload".to_string(),
-            Self::Nobodys => "a token that names nobody".to_string(),
+            Self::Nobodys | Self::Strangers => "a token that names nobody".to_string(),
             Self::PublicKey(_, from) => format!("HS256 with the public key of #{from}"),
         }
+    }
+
+    fn is_nobodys(&self) -> bool {
+        matches!(self, Self::Nobodys | Self::Strangers)
     }
 
     fn accepted(&self) -> &'static str {
         match self {
             Self::Broken => "with a broken signature",
             Self::NoSignature | Self::None(_) => "without a signature",
-            Self::Changed | Self::Nobodys => "with a changed payload",
+            Self::Changed | Self::Nobodys | Self::Strangers => "with a changed payload",
             Self::PublicKey(..) => "with the public key as its secret",
         }
     }
@@ -904,10 +917,10 @@ fn not_told(what: &str, row: &Row, why: &str) -> Said {
 /// and one that names nobody refused.
 fn doubt(taken: &Way, way: &Way, given: Given, row: &Row) -> Option<Said> {
     let (same, name) = (capital(&taken.name()) + " gives the same", way.name());
-    let says = match (given, *way != Way::Nobodys) {
-        (Given::Same, true) | (Given::Refused(_), false) => return None,
-        (Given::Same, false) => format!("{same}, and so does {name}."),
-        (Given::Refused(how), true) => format!("{same}, and {name} gives {how}."),
+    let says = match (given, way.is_nobodys()) {
+        (Given::Same, false) | (Given::Refused(_), true) => return None,
+        (Given::Same, true) => format!("{same}, and so does {name}."),
+        (Given::Refused(how), false) => format!("{same}, and {name} gives {how}."),
         (Given::Unclear(why), _) => {
             format!("{same}, and {name} gives {}. {why}.", status(row))
         }
@@ -1014,7 +1027,7 @@ impl Run {
         let [first, again, answer] = rows.await.map_err(|error| error.to_string())?;
         let own = [first, again];
         // One that names nobody has to get another answer, whatever that has.
-        let refused = if *way == Way::Nobodys { &[] } else { refused };
+        let refused = if way.is_nobodys() { &[] } else { refused };
         let given = given(&own, &answer, refused).await;
         // An answer that says what is in the token shows that the claim was read.
         let forged = Token::read(&forged).filter(|_| *way == Way::Changed);
@@ -1284,8 +1297,9 @@ impl Run {
             }
             // A server can know the person by the signature, whatever stands before it.
             if *way == Way::Changed {
-                let (row, given) = self.send_with(asked, it, &Way::Nobodys, &nobody).await?;
-                if let Some(said) = doubt(way, &Way::Nobodys, given, &row) {
+                let stranger = &Way::Strangers;
+                let (row, given) = self.send_with(asked, it, stranger, &nobody).await?;
+                if let Some(said) = doubt(way, stranger, given, &row) {
                     return Ok(Some(said));
                 }
             }
