@@ -17065,7 +17065,14 @@ mod tests {
                 title.is_empty() || titles.iter().any(|it| it == title),
                 "{body}: {titles:?}"
             );
-            for letter in ["비", "🔑"] {
+            for letter in [
+                "비",
+                "🔑",
+                "\u{3000}\u{3000}",
+                "\u{a0}\u{3000}",
+                "\u{2003}",
+                "\u{200b}",
+            ] {
                 for (at, _) in body.char_indices().chain([(body.len(), ' ')]) {
                     scan(
                         *status,
@@ -17074,7 +17081,7 @@ mod tests {
                     );
                 }
                 // As far as a rule looks before and after a sign.
-                for shift in 0..letter.len() {
+                for shift in 0..4 {
                     let (far, shift) = (letter.repeat(1600), &"abc"[..shift]);
                     scan(*status, kind, &format!("{far}{shift}{body}{shift}{far}"));
                 }
@@ -17090,7 +17097,14 @@ mod tests {
             scan_transaction(&at("example.com", path, record), &ScannerConfig::default());
         };
         for path in paths {
-            for letter in ["비", "🔑"] {
+            for letter in [
+                "비",
+                "🔑",
+                "\u{3000}\u{3000}",
+                "\u{a0}\u{3000}",
+                "\u{2003}",
+                "\u{200b}",
+            ] {
                 for (at, _) in path.char_indices().chain([(path.len(), ' ')]) {
                     scan(&format!("{}{letter}{}", &path[..at], &path[at..]));
                 }

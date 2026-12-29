@@ -443,7 +443,7 @@ fn private_jwk(
     static KIND: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#""kty"\s*:\s*"(RSA|EC|OKP|oct)""#).expect("valid kind"));
     static PART: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""(?:(d)"\s*:\s*"[A-Za-z0-9_-]{40,}|(k)"\s*:\s*"[A-Za-z0-9_-]{20,})=*""#)
+        Regex::new(r#""(?:d"\s*:\s*"([A-Za-z0-9_-]{40,})|k"\s*:\s*"([A-Za-z0-9_-]{20,}))=*""#)
             .expect("valid part")
     });
     KIND.captures_iter(body).take(50).find_map(|kind| {
@@ -455,14 +455,14 @@ fn private_jwk(
         let to = next_char_boundary(body, (at.end() + 4000).min(body.len()));
         let key = &body[from..to];
         let key = &key[..key.find('}').unwrap_or(key.len())];
-        let part = PART
+        let group = if &kind[1] == "oct" { 2 } else { 1 };
+        let (part, value) = PART
             .captures_iter(key)
-            .find(|part| part.get(if &kind[1] == "oct" { 2 } else { 1 }).is_some())?;
-        let start = from + part.get(0)?.start();
+            .find_map(|part| Some((part.get(0)?.start(), part.get(group)?.start())))?;
+        let start = from + part;
         if shown(start) {
             return None;
         }
-        let begins = body[start + 3..].find(|it| !matches!(it, '"' | ':' | ' '))? + start + 3;
         Some(make_finding(
             record,
             Severity::High,
@@ -473,7 +473,7 @@ fn private_jwk(
                  that the key is for, or reads what is encrypted to it.",
                 &kind[1]
             ),
-            truncate_evidence(&body[start..begins + 4], 120),
+            truncate_evidence(&body[start..from + value + 4], 120),
         ))
     })
 }
