@@ -3500,7 +3500,8 @@ a.secondary-action {
 
 .filter-bar > .select-box {
   flex: 1 1 100px;
-  max-width: 120px;
+  /* "All methods" and its arrow, also with large text. */
+  max-width: max(120px, calc(var(--font-xs) * 5.1 + 46px));
 }
 
 .filter-bar > .agent-chip {
