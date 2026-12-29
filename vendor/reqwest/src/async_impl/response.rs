@@ -120,6 +120,15 @@ impl Response {
             .map(|info| info.remote_addr())
     }
 
+    /// Sniper patch: how this answer began on its HTTP/1 connection: the 1xx
+    /// before it, its head, and what came with that. To be asked before the body
+    /// is read, as the connection goes to another request after it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn answer_began(&self) -> Option<Vec<u8>> {
+        let began = self.extensions().get::<crate::answer::Began>()?;
+        Some(began.bytes())
+    }
+
     /// Returns a reference to the associated extensions.
     pub fn extensions(&self) -> &http::Extensions {
         self.res.extensions()

@@ -8548,6 +8548,7 @@ async fn execute_streaming_http_exchange(
             }
         }
     }
+    keep_how_it_began(&mut send_result, as_written.as_ref());
     let holds = should_buffer_for_response_intercept(&session, &request).await;
     // Before the guard gives the row's parts back: a client can leave while
     // the body is read, too.
@@ -8648,6 +8649,7 @@ async fn execute_streaming_http_exchange(
                         ("history", record_id),
                     )
                     .await;
+                let came = what_was_refused(response, ahead).await;
                 let (response, response_capture) = synthetic_error_response_for_method(
                     StatusCode::BAD_GATEWAY,
                     &message,
@@ -8674,6 +8676,7 @@ async fn execute_streaming_http_exchange(
                 )
                 .with_observed_socket_peer(observed_socket_peer);
                 record.id = record_id;
+                add_what_came(&mut record, came);
                 store_record_and_scan(
                     &state,
                     &session,
@@ -9799,6 +9802,7 @@ async fn execute_http_exchange_with_rules(
         request_capture.headers = over_http2;
         note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
     }
+    keep_how_it_began(&mut send_result, as_written.as_ref());
     let row_host = sent_to.unwrap_or(&request.host);
     notes.extend(led_note(client, &absolute_uri, row_host, &send_result));
     let came = what_came(&send_result, as_written.as_ref());
@@ -9888,13 +9892,17 @@ async fn finish_buffered_http_exchange(
                         ("history", meta.id),
                     )
                     .await;
-                return meta.into_error_exchange(
+                let read = read.map(|(body, _)| body).unwrap_or_default();
+                let came = what_was_refused(response, read).await;
+                let mut exchange = meta.into_error_exchange(
                     &state,
                     StatusCode::BAD_GATEWAY,
                     message,
                     notes,
                     observed_socket_peer,
                 );
+                add_what_came(&mut exchange.record, came);
+                return exchange;
             }
             let (response_bytes, ended) = match read {
                 Some(read) => read,
@@ -10819,6 +10827,69 @@ fn what_came(
         Some(as_written) => as_written.answer_began(),
         None => error.answer_began(),
     }
+}
+
+/// How an answer began, as it came: the 1xx before it, its head, and what came
+/// with that.
+#[derive(Clone)]
+struct Began(Vec<u8>);
+
+/// Kept with the answer before its body is read: its connection goes to another
+/// request after that.
+fn keep_how_it_began(
+    sent: &mut std::result::Result<reqwest::Response, reqwest::Error>,
+    as_written: Option<&AsWritten>,
+) {
+    let Ok(response) = sent else { return };
+    let began = match as_written {
+        Some(as_written) => as_written.answer_began(),
+        None => response.answer_began(),
+    };
+    if let Some(began) = began {
+        response.extensions_mut().insert(Began(began));
+    }
+}
+
+/// The heads of the 1xx before an answer, and where the head of the answer ends.
+fn interim_heads(began: &[u8]) -> (Vec<&[u8]>, usize) {
+    let (mut heads, mut at) = (Vec::new(), 0);
+    loop {
+        let rest = &began[at..];
+        let blank = rest.windows(4).position(|part| part == b"\r\n\r\n");
+        let head = &rest[..blank.map_or(rest.len(), |blank| blank + 4)];
+        at += head.len();
+        // A 101 is an answer.
+        let code = head.get(9..12).unwrap_or_default();
+        if !head.starts_with(b"HTTP/1.") || !code.starts_with(b"1") || code == b"101" {
+            return (heads, at);
+        }
+        heads.push(head);
+    }
+}
+
+/// What the server sent of an answer that Sniper refuses: its head, and of its
+/// body what comes within a moment. `read` was read before.
+async fn what_was_refused(mut response: reqwest::Response, read: Bytes) -> Option<Vec<u8>> {
+    let Began(mut came) = response.extensions_mut().remove()?;
+    let head = interim_heads(&came).1;
+    came.truncate(head);
+    came.extend(read);
+    // hyper goes by the coding, and takes no notice of the length.
+    let length = response.headers().get(CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
+    let end = head + length.unwrap_or(usize::MAX).min(16 * 1024);
+    let rest = async {
+        while came.len() < end {
+            let Ok(Some(part)) = response.chunk().await else {
+                break;
+            };
+            came.extend(part);
+        }
+    };
+    // The client waits for its 502, and the body may have no end.
+    let _ = tokio::time::timeout(Duration::from_millis(500), rest).await;
+    came.truncate(end);
+    Some(came)
 }
 
 /// Puts what the server sent under Sniper's own answer, in the row alone. The

@@ -1173,3 +1173,59 @@ async fn a_compressed_answer_without_a_good_end_is_shown_up_to_there() {
         }
     }
 }
+
+// The row had the 502 alone, and nobody saw what the server had sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_with_a_refused_transfer_encoding_is_in_the_row() {
+    let proxy = Proxy::start("refused-coding").await;
+    for (at, (framing, body)) in [
+        (
+            "Transfer-Encoding: identity\r\nContent-Length: 5",
+            "hello and more",
+        ),
+        (
+            "Transfer-Encoding: gzip, chunked",
+            "5\r\nhello\r\n0\r\n\r\n",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let head = format!("HTTP/1.1 203 Fine\r\nX-Site: one\r\n{framing}\r\n\r\n");
+        let sent = head.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let head = head.clone();
+                tokio::spawn(async move {
+                    read_head(&mut socket).await;
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}/{at} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let answer = read_head(&mut client).await;
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        let mut told = vec![0; header(&answer, "content-length").unwrap().parse().unwrap()];
+        client.read_exact(&mut told).await.unwrap();
+        assert!(!String::from_utf8_lossy(&told).contains("X-Site"));
+
+        let path = format!("/{at}");
+        let relayed = proxy.row(&path, |row| row.status.is_some()).await;
+        for row in [relayed, proxy.replay("http", site).await] {
+            assert_eq!(row.status, Some(502));
+            let shown = row.response.unwrap().body_preview;
+            let (own, came) = shown
+                .split_once("\n\nThe server sent:\n\n")
+                .unwrap_or((&shown, ""));
+            assert!(own.contains("unsupported Transfer-Encoding"), "{own}");
+            assert_eq!(came, format!("{sent}hello"));
+        }
+    }
+}

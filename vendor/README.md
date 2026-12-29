@@ -19,10 +19,10 @@ Changing escaping is not an equivalent fix.
 
 ## Local changes
 
-Five files differ from the published source, `src/answer.rs`,
+Six files differ from the published source, `src/answer.rs`,
 `src/as_written.rs` and `src/held.rs` are added, and each place is marked with
-`Sniper`: `src/async_impl/request.rs`, `src/async_impl/client.rs`,
-`src/connect.rs`, `src/error.rs` and `src/lib.rs`.
+`Sniper`: `src/async_impl/request.rs`, `src/async_impl/response.rs`,
+`src/async_impl/client.rs`, `src/connect.rs`, `src/error.rs` and `src/lib.rs`.
 
 ### The target
 
@@ -108,8 +108,9 @@ before the end of the request is still read. Only Replay's Send at once sets it.
 hyper refuses an answer whose head is not clean, and drops what it read of it.
 Each HTTP/1 connection is wrapped in `AnswerConn` (`src/answer.rs`), which keeps
 the first 16 KB since the last request, and `Error::answer_began()` gives them
-for an answer whose head could not be read or did not end. Only Sniper's row
-shows them. A connection that ALPN made HTTP/2 is not wrapped.
+for an answer whose head could not be read or did not end. `Response::answer_began()`
+gives them for one that was read, with the 1xx that hyper leaves out. Only Sniper's
+row shows them. A connection that ALPN made HTTP/2 is not wrapped.
 
 `ClientBuilder::http1_max_headers(max)` passes hyper's own setting on, which
 reqwest does not: hyper takes 100 headers.
