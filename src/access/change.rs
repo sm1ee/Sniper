@@ -128,6 +128,9 @@ pub(crate) struct Plan {
     has_others_token: bool,
     /// The one that was asked for, or all that fit.
     pub looks: Vec<Look>,
+    /// The first of those for a field that is added: what it sets is shown to
+    /// the account that sends it.
+    also_look: Option<Look>,
     /// What else of the host reads anything, where none fits. Which of them
     /// shows the change is for the person to say: another one would show none.
     others: Vec<Look>,
@@ -153,6 +156,7 @@ impl CheckChange {
         &self,
         session: &SessionContext,
         state: &AppState,
+        by_agent: bool,
     ) -> Result<Plan, String> {
         let method = &*self.request.method;
         if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -180,10 +184,34 @@ impl CheckChange {
             let wanted = not_of(sender);
             looks(session, &state.sign_ins, &place, Some(path), wanted)
         };
-        let looks = match &self.look {
+        let mut looks = match &self.look {
             Some(look) => vec![Look::named(session, state, &place, look).await?],
             None => looks_of(name).await,
         };
+        let mut also_look = None;
+        // An own page beside what the agent typed would tell it whose that is.
+        let is_known = !(is_as_written && by_agent);
+        if self.look.is_none() && is_known && (self.preview || !self.also.is_empty()) {
+            let sender = match name {
+                Some(name) => Some(name.to_string()),
+                None => state.sign_ins.owner(&write.request.headers, &place),
+            };
+            let is_own = |record: &TransactionRecord, look: &Look| {
+                look.owner.is_some() && look.owner == sender
+                    || is_same_account(&record.request.headers, &write.request.headers)
+            };
+            let mut own = self::looks(session, &state.sign_ins, &place, Some(path), is_own).await;
+            let rest = looks
+                .iter()
+                .filter(|it| own.iter().all(|own| own.request != it.request));
+            let rest: Vec<_> = rest.cloned().collect();
+            own.extend(rest);
+            own.sort_by_key(|it| address(&it.path).0 != address(path).0);
+            also_look = own.first().filter(|_| !looks.is_empty()).cloned();
+            if !self.also.is_empty() {
+                looks = own;
+            }
+        }
         let no_look = if !looks.is_empty() {
             None
         } else if name.is_some() && !looks_of(None).await.is_empty() {
@@ -214,6 +242,7 @@ impl CheckChange {
             write,
             has_others_token,
             looks,
+            also_look,
             others,
             no_look,
             also_at,
@@ -1108,14 +1137,17 @@ async fn checked(
     let refused = |why: String| (StatusCode::BAD_REQUEST, why).into_response();
     let session = state.session_context_for_id(asked.session_id).await;
     let session = session.map_err(|error| session_load_error(error).into_response())?;
-    let plan = asked.plan(&session, &state).await.map_err(refused)?;
+    let by_agent = agent_token(headers).is_some();
+    let plan = asked.plan(&session, &state, by_agent).await;
+    let plan = plan.map_err(refused)?;
     if asked.preview {
         // Of what the agent typed, a name would tell it that its guess is right.
-        let owner = match agent_token(headers) {
-            Some(_) => None,
-            None => state.sign_ins.carried(&asked.request.headers, &plan.place),
+        let owner = match by_agent {
+            true => None,
+            false => state.sign_ins.carried(&asked.request.headers, &plan.place),
         };
-        let shown = plan.looks.first().map(|it| it.request);
+        let shown = plan.also_look.as_ref().or(plan.looks.first());
+        let shown = shown.map(|it| it.request);
         let shown = session.store.get(shown.unwrap_or_default()).await;
         // As it is typed, and from whom it goes out.
         let mut write = asked.request.clone();
@@ -1128,6 +1160,7 @@ async fn checked(
             "accounts": state.sign_ins.names_for(&plan.place),
             "carries": owner,
             "looks": plan.looks,
+            "also_look": plan.also_look,
             "others": plan.others,
             "no_look": plan.no_look,
             "fields": fields.unwrap_or_default(),

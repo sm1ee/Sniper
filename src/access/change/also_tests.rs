@@ -605,6 +605,51 @@ async fn a_page_of_another_account_says_nothing_of_what_the_sender_got() {
 }
 
 #[tokio::test]
+async fn a_field_is_looked_for_where_its_sender_is_shown() {
+    let (app, site) = app().await;
+    let own = app.walk("/me/two", &[("cookie", BOB)]).await;
+    let ada = open(&app, "/me/two").await;
+    let list = app.walk("/me", &[("cookie", BOB)]).await;
+    let mut asked = asks(&app, "/me/two", r#"{"name":"Bob"}"#, json!({}));
+    asked["as"] = "bob".into();
+    asked["preview"] = true.into();
+    let preview = run(&app, asked.clone()).await.unwrap();
+    // What it does to ada's is told by her page alone, and what it sets by that
+    // of bob.
+    assert_eq!(preview["looks"][0]["request"], ada.to_string());
+    assert_eq!(preview["also_look"]["request"], own.to_string());
+    asked["also"] = json!({ "role": "admin" });
+    let looks = run(&app, asked.clone()).await.unwrap()["looks"].clone();
+    let looks: Vec<_> = looks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| &it["request"])
+        .collect();
+    // The page above shows less of the thing.
+    assert_eq!(
+        looks,
+        [&*own.to_string(), &ada.to_string(), &list.to_string()]
+    );
+    // The person says otherwise.
+    asked["look"] = ada.to_string().into();
+    let looks = run(&app, asked.clone()).await.unwrap()["looks"].clone();
+    assert_eq!(looks[0]["request"], ada.to_string());
+
+    asked["look"] = Value::Null;
+    asked["preview"] = false.into();
+    let answer = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(told(&answer), "unchanged: role is still \"member\"");
+    // As it is written it is ada's, whose newest is not the newest of all.
+    asked["as"] = Value::Null;
+    app.walk("/me/two", &[("cookie", BOB)]).await;
+    let answer = run(&app, asked).await.unwrap();
+    let expected = r#"changed; role "member" > "admin"; name "Ada" > "Bob""#;
+    assert_eq!(told(&answer), expected);
+    assert_eq!(site.lock().unwrap().sent["/me/two"].len(), 2);
+}
+
+#[tokio::test]
 async fn the_fields_are_those_of_the_thing_that_the_write_is_about() {
     let (app, site) = app().await;
     let preview = async |path: &str, body: &str, look: Uuid| {

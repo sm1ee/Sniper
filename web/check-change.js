@@ -69,10 +69,13 @@
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, run = null, plan = null, isDone = false, fields = [];
+    let going = null, run = null, plan = null, isDone = false, ours = "", fields = [];
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
-    const offered = () => [...(plan?.looks || []), ...(plan?.others || [])];
+    const offered = () => {
+      const all = [...(plan?.looks || []), ...(plan?.others || [])], own = plan?.also_look;
+      return own && !all.some((it) => it.request === own.request) ? [...all, own] : all;
+    };
 
     function lock() {
       as.disabled = look.disabled = !!going || isDone;
@@ -157,13 +160,26 @@
         // What that account was shown itself is no look at somebody else's.
         if (other !== undefined) return preview();
       }
-      const before = look.value, all = offered(), { fields: shown } = plan;
+      const before = isChosen() && look.value, all = offered(), { fields: shown } = plan;
       // One that does not show the change would say that there was none.
       look.replaceChildren(...(plan.looks.length ? [] : [option("", "Choose…")]), ...all.map((it) => option(it.request, lookLabel(it))));
-      look.value = all.some((it) => it.request === before) ? before : plan.looks[0]?.request ?? "";
-      if (look.value !== plan.looks[0]?.request) return offerFields();
+      if (before && all.some((it) => it.request === before)) {
+        look.value = before;
+        return offerFields();
+      }
+      look.value = ours = "";
       drawFields(shown);
+      chooseLook();
       ready();
+    }
+
+    // What a field sets shows on the own page of who sends it, and what is done
+    // to somebody else's on theirs.
+    const isChosen = () => look.value !== ours;
+    function chooseLook() {
+      if (isChosen() || !plan) return;
+      const own = fields.some((it) => it.box.checked) && plan.also_look;
+      look.value = ours = (own || plan.looks[0])?.request ?? "";
     }
 
     async function offerFields() {
@@ -186,7 +202,11 @@
         input.spellcheck = false;
         input.value = ticked.get(name) ?? was;
         input.setAttribute("aria-label", `Value of ${at}`);
-        input.addEventListener("input", () => { box.checked = true; });
+        input.addEventListener("input", () => {
+          box.checked = true;
+          chooseLook();
+        });
+        box.addEventListener("change", chooseLook);
         label.append(box, element("span", "", at));
         return { name, value, was, box, input, label };
       });

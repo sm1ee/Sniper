@@ -1315,7 +1315,7 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     if asked.preview {
         return Ok(Act::free(""));
     }
-    let plan = asked.plan(session, state).await?;
+    let plan = asked.plan(session, state, true).await?;
     let look = plan.looks.first().ok_or(NO_LOOK)?;
     let to = origin(&asked.request, asked.target.as_ref());
     let whom = match (&asked.account, asked.signed_out) {

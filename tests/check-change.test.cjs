@@ -240,6 +240,29 @@ test("a field is shown with the place where it goes, and is sent by its name", a
   assert.deepEqual(it.asked.at(-1)[1].also, { role: "admin" });
 });
 
+test("a ticked field is looked for on the own page of who sends it, unless another was chosen", async () => {
+  const own = { request: "r5", number: 5, path: "/orders/7", owner: "user B" };
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields, also_look: own }));
+  const [, , label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
+  const box = label.all("input")[0];
+  const tick = (on) => { box.checked = on; box.listeners.change(); };
+  assert.equal(it.look.value, "r8");
+  tick(true);
+  assert.equal(it.look.value, "r5");
+  assert.ok(it.look.children.some((one) => one.value === "r5"));
+  tick(false);
+  assert.equal(it.look.value, "r8");
+  input.value = "admin";
+  input.listeners.input();
+  assert.equal(it.look.value, "r5");
+  // What the person chose stays.
+  it.look.value = "r7";
+  await it.look.listeners.change();
+  tick(false);
+  tick(true);
+  assert.equal(it.look.value, "r7");
+});
+
 test("a field without a value starts empty, and takes whatever is typed", async () => {
   const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields: [{ name: "role" }] }));
   const [label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
