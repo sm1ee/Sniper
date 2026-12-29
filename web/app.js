@@ -12415,10 +12415,12 @@ function openSidebarGroupName(edit) {
 }
 
 function closeSidebarGroupName() {
+  const focused = document.activeElement === els.sessionSidebarGroupName;
   sidebarGroupEdit = null;
   els.sessionSidebarGroupName.value = "";
   els.sessionSidebarGroup.classList.add("hidden");
   els.sessionSidebarNewGroupButton.classList.remove("hidden");
+  if (focused) els.sessionSidebarNewGroupButton.focus();
 }
 
 // A name the server refuses stays in the field, to be put right.
@@ -12562,11 +12564,13 @@ function openSidebarSessionCreate(group) {
 }
 
 function closeSidebarSessionCreate() {
+  const focused = document.activeElement === els.sessionSidebarCreateName;
   // A create already sent reads the name after the drafts it saves first.
   if (!sidebarSessionCreating) els.sessionSidebarCreateName.value = "";
   sidebarCreateGroup = null;
   els.sessionSidebarCreate.classList.add("hidden");
   els.sessionSidebarNewButton.classList.remove("hidden");
+  if (focused) els.sessionSidebarNewButton.focus();
 }
 
 async function createSidebarSession() {
