@@ -232,7 +232,7 @@ async fn goes_out(
     (method, path, kind, body): (&str, &str, &'static str, &str),
     header: Option<(&str, &str)>,
 ) -> bool {
-    let app = serve(|_, _| status(404, "Nobody")).await;
+    let app = serve(|_, _| page("Hello".to_string())).await;
     let mut id = asks(&app, method, path, kind, body).await;
     if let Some((name, value)) = header {
         let mut record = app.session.store.get(id).await.unwrap();

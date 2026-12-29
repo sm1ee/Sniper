@@ -502,20 +502,20 @@ fn kernel_in(record: &TransactionRecord) -> Option<String> {
 }
 
 /// Where an answer sends a browser by itself.
-struct Leads {
-    to: Url,
+pub(super) struct Leads {
+    pub to: Url,
     /// None where the page says it.
     header: Option<&'static str>,
     text: String,
 }
 
-fn address(record: &TransactionRecord) -> Option<Url> {
+pub(super) fn address(record: &TransactionRecord) -> Option<Url> {
     Url::parse(&format!("{}{}", place_of(record).ok()?, record.path)).ok()
 }
 
 // shortcut: a script that goes elsewhere is not read. The scanner has a rule for
 // an address of the query in one.
-fn leads_to(record: &TransactionRecord) -> Option<Leads> {
+pub(super) fn leads_to(record: &TransactionRecord) -> Option<Leads> {
     static AFTER: LazyLock<Regex> = LazyLock::new(|| {
         let text = r#"(?is)^\s*[\d.]+\s*[;,\s]\s*(?:url\s*=\s*)?(?:"([^"]*)|'([^']*)|([^"'].*))"#;
         Regex::new(text).expect("valid")

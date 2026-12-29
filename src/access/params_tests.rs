@@ -1283,3 +1283,31 @@ async fn only_a_get_or_head_in_scope_goes_out() {
     assert_eq!(why, format!("400 {} is outside Scope.", app.shop));
     assert!(sent(&app).await.is_empty());
 }
+
+// Hundreds of requests with a wrong one lock an account.
+#[tokio::test]
+async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
+    let app = serve(|_| status(401, "Who is it?")).await;
+    for (name, value) in [("authorization", "Basic Ym9iOndyb25n"), ("x-pin", "4711")] {
+        let id = app.walk("/search?q=shoe", &[(name, value)]).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.status) = (Uuid::new_v4(), Some(401));
+        let refused = record.id;
+        app.session.store.insert(record).await;
+        for more in [
+            json!({ "preview": true }),
+            json!({}),
+            json!({ "in": "headers" }),
+        ] {
+            let why = run(&app, refused, more).await.unwrap_err();
+            assert!(why.contains("can lock an account"), "{why}");
+        }
+        let before = sent(&app).await.len();
+        assert_eq!(before, usize::from(name == "x-pin"));
+        // It was right when it was captured.
+        let answer = run(&app, id, json!({})).await.unwrap();
+        assert_eq!(sent(&app).await.len(), before + 1, "{answer}");
+        let says = answer["says"].as_str().unwrap();
+        assert!(says.starts_with("Stopped"), "{answer}");
+    }
+}

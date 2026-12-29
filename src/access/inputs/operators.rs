@@ -208,7 +208,7 @@ fn parts(request: &EditableRequest) -> Vec<String> {
 
 /// Each name and each value that says what a request does, beside its path. None where
 /// nobody can tell what its body says.
-fn said(request: &EditableRequest) -> Option<Vec<(String, String)>> {
+pub(super) fn said(request: &EditableRequest) -> Option<Vec<(String, String)>> {
     fn pairs(text: &str, said: &mut Vec<(String, String)>) {
         let plain = |it: &str| percent_decode(&it.replace('+', " "));
         for pair in text.split(['&', ';']) {
@@ -222,7 +222,10 @@ fn said(request: &EditableRequest) -> Option<Vec<(String, String)>> {
             Value::Array(list) => list.iter().for_each(|it| members(it, name, said)),
             Value::Object(object) => {
                 for (key, value) in object {
-                    let name = format!("{name}.{key}");
+                    let name = match name {
+                        "" => key.clone(),
+                        _ => format!("{name}.{key}"),
+                    };
                     if value.is_object() || value.is_array() {
                         said.push((name.clone(), String::new()));
                     }

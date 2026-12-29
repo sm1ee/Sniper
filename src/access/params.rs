@@ -25,7 +25,7 @@ use super::{
     around::RULE,
     cache::shows_a_cache,
     ended_early,
-    inputs::{is_secret, to_send_again, Answer, Asker, Ended, MOVES},
+    inputs::{counted_in, is_secret, to_send_again, Answer, Asker, Counted, Ended, MOVES},
     number_of, random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
@@ -401,6 +401,8 @@ pub(crate) struct Plan {
     flags: Vec<&'static str>,
     /// How many of the names, from the first, the session has.
     of_the_session: usize,
+    /// What it has that a server counts the wrong ones of.
+    counted: Option<Counted>,
     /// The captured answer was one to somebody signed out.
     is_signed_out: bool,
 }
@@ -420,6 +422,8 @@ impl GuessParameters {
                 "Only a GET or HEAD is guessed at: a {method} can change data each time."
             ));
         }
+        // Basic, or a PIN in a header, goes out with each name.
+        let counted = counted_in(session, &captured, &request.request).await?;
         let mut names: Vec<String> = Vec::new();
         let mut of_the_session = 0;
         let mut flags = Vec::new();
@@ -453,6 +457,7 @@ impl GuessParameters {
             names,
             flags,
             of_the_session,
+            counted,
             is_signed_out: looks_signed_out(&captured),
         })
     }
@@ -1531,7 +1536,8 @@ async fn guessed(
     wait_for(state, session, headers, PARAMS_NOTE, |sender| async move {
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
-        let asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        asker.counted = plan.counted.clone();
         let outcome = serde_json::json!(Run::go(asker, plan).await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {
             answer[name] = value.clone();

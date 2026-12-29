@@ -446,7 +446,7 @@ fn says(answer: &TransactionRecord, refusal: &TransactionRecord) -> Option<Judge
 /// Whether a short text, or what a page is headed with, says that somebody may
 /// not see it.
 // shortcut: the words of a few languages, add those that somebody meets.
-fn denies(body: &str) -> bool {
+pub(super) fn denies(body: &str) -> bool {
     const SHORT: usize = 600;
     static DENIES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(

@@ -53,11 +53,14 @@ use crate::{
     state::AppState,
 };
 
+mod accounts;
 mod addresses;
 mod moves;
 mod operators;
 mod reaches;
 
+use accounts::{beside_the_values, password_fields, was_refused, Accounts};
+pub(super) use accounts::{counted_in, Counted};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
@@ -208,9 +211,20 @@ fn words(text: &str) -> Vec<String> {
     words.map(str::to_ascii_lowercase).collect()
 }
 
-/// The values that are worth a check, each name once, and the names of those that are
-/// left out.
-fn inputs(request: &EditableRequest, is_graphql: bool) -> (Vec<Input>, Vec<String>) {
+/// What a request has for a check.
+struct Values {
+    /// Those that are worth one, each name once.
+    inputs: Vec<Input>,
+    /// The names of those that are left out.
+    left_out: Vec<String>,
+    /// What a server counts the wrong ones of.
+    counted: Option<Counted>,
+    /// Those that get no other wrong value once one is refused.
+    wary: HashSet<String>,
+}
+
+/// `fields` are those for a password in the page that it came from.
+fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>) -> Values {
     let mut found = Vec::new();
     let whole = request.path.split('#').next().unwrap_or_default();
     let (path, query) = whole.split_at(whole.find('?').unwrap_or(whole.len()));
@@ -239,12 +253,16 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> (Vec<Input>, Vec<Strin
     } else if request.has_json_body() && from_str::<Value>(body).is_ok() {
         strings(body, "", body.trim(), &mut found);
     }
+    let said = operators::said(request);
+    let accounts = Accounts::of(request, said.as_deref().unwrap_or_default(), fields);
+    let counts = |it: &Input| match it.part {
+        Part::Path => is_about_a_code(&path[..it.at.start]),
+        _ => accounts.counts(&it.name, &it.value),
+    };
     let is_left_out = |it: &Input| {
-        let is_of_a_code = match it.part {
-            Part::Path => is_about_a_code(&path[..it.at.start]),
-            _ => is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name),
-        };
-        is_of_a_code || is_secret(&it.name, &it.value)
+        let is_of_a_code =
+            is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name);
+        counts(it) || it.part != Part::Path && is_of_a_code || is_secret(&it.name, &it.value)
     };
     // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in
     // on is none.
@@ -257,35 +275,34 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> (Vec<Input>, Vec<Strin
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
         !name.is_empty() && !is_an_operation && seen.insert(it.name.clone())
     });
-    let (mut found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
+    let (found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
         !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
     });
-    let shown = |name: &str| name.chars().take(LONGEST_NAME).collect();
-    for input in &mut found {
-        input.name = shown(&input.name);
-    }
-    (found, left_out.iter().map(|it| shown(&it.name)).collect())
-}
-
-/// Whether a server took no password or code: by its status, or by sending the browser
-/// back to the page that it came from.
-// shortcut: not a refusal that comes as 200, which only its words tell. Read those when
-// somebody locks an account by one.
-fn was_refused(record: &TransactionRecord) -> bool {
-    let headers = record.response.iter().flat_map(|it| &it.headers);
-    let mut to = headers.filter(|it| it.name.eq_ignore_ascii_case("location"));
-    match record.status.unwrap_or_default() {
-        400 | 401 | 403 | 422 | 423 | 429 => true,
-        300..=399 => to.next().is_some_and(|to| {
-            let from = place_of(record)
-                .ok()
-                .and_then(|it| url::Url::parse(&it).ok());
-            let from = from.and_then(|it| it.join(&record.path).ok());
-            let to = from.as_ref().and_then(|it| it.join(to.value.trim()).ok());
-            from.zip(to)
-                .is_some_and(|(from, to)| from.path() == to.path())
-        }),
-        _ => false,
+    let shown = |name: &str| name.chars().take(LONGEST_NAME).collect::<String>();
+    // In a sign-in it is one under whatever name.
+    let is_of_the_user = |it: &&Input| {
+        let can_be = signs_in && matches!(it.part, Part::Form | Part::Json);
+        let is_known = names_the_user(&it.name) || accounts::is_harmless(&it.name);
+        can_be && !is_known && !it.value.is_empty() && !is_secret(&it.name, &it.value)
+    };
+    let first = left_out.iter().find(|it| counts(it));
+    let first = first.or_else(|| left_out.iter().find(is_of_the_user));
+    let first = first.map(|it| Counted::in_a_value(shown(&it.name)));
+    let counted =
+        first.or_else(|| beside_the_values(request, said.as_deref(), &accounts, is_graphql));
+    let is_wary = |it: &&Input| accounts.is_wary_of(it, counted.as_ref());
+    let wary = found.iter().filter(is_wary).map(|it| shown(&it.name));
+    Values {
+        wary: wary.collect(),
+        left_out: left_out.iter().map(|it| shown(&it.name)).collect(),
+        counted,
+        inputs: found
+            .into_iter()
+            .map(|it| Input {
+                name: shown(&it.name),
+                ..it
+            })
+            .collect(),
     }
 }
 
@@ -454,6 +471,9 @@ pub(crate) struct Plan {
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
     inputs: Vec<Input>,
+    /// What a server counts the wrong ones of, and the values that can be one too.
+    counted: Option<Counted>,
+    wary: HashSet<String>,
     /// What else is tried in each of them.
     reaches: Vec<Vec<Reach>>,
     /// Whether an operator of a database is tried in them.
@@ -512,21 +532,15 @@ impl CheckInputs {
         let (captured, place, sign_in, request) =
             to_send_again(session, state, &self.request).await?;
         let is_graphql = captured.graphql.is_some();
-        let (mut inputs, secrets) = inputs(&request.request, is_graphql);
-        // A token of a session or against forgery locks nothing.
-        let of_account = |it: &&String| {
-            let words = words(it);
-            let is_code = |it: &String| it != "token" && CODES.contains(&&**it);
-            let is_a_token = words.iter().any(|it| it == "token") && !words.iter().any(is_code);
-            is_a_password(it) || is_a_code_or_key(it) && !is_a_token
-        };
-        if let Some(name) = secrets.iter().find(of_account) {
-            if was_refused(&captured) {
-                return Err(format!(
-                    "This request was refused when it was captured. Each request of the check \
-                     would send its {name} again, and a wrong one can lock an account."
-                ));
-            }
+        let fields = password_fields(session, &captured).await;
+        let Values {
+            mut inputs,
+            left_out: secrets,
+            counted,
+            wary,
+        } = inputs(&request.request, is_graphql, &fields);
+        if let Some(counted) = &counted {
+            counted.refuses(&captured)?;
         }
         if inputs.is_empty() {
             let are = match secrets.len() {
@@ -556,6 +570,8 @@ impl CheckInputs {
             sign_in,
             reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
             inputs,
+            counted,
+            wary,
             operators,
             left_out,
             is_signed_out: looks_signed_out(&captured),
@@ -784,6 +800,9 @@ struct Asked {
 pub(super) const DIFFER: &str = "its answers do not agree";
 pub(super) const MOVES: &str = "the page changes by itself";
 const NOT_SURE: &str = "the check ended before it was sure";
+/// Then the value gets no other sign: it can be a password under a name that nobody here
+/// knows, and a few wrong ones lock the account.
+const REFUSED: &str = "the server refuses a wrong one";
 
 fn short() -> String {
     random_name()[..5].to_string()
@@ -800,6 +819,11 @@ pub(super) struct Asker {
     /// signed out.
     pub(super) request: AtOnceRequest,
     is_signed_out: bool,
+    /// What it has that a server counts the wrong ones of.
+    pub(super) counted: Option<Counted>,
+    /// Whether any refusal ends what is asked of a value now, or only one that is of a
+    /// sign-in by its status. None for the name of a user, of whom there are many.
+    wary: Option<bool>,
     /// The most that go out.
     most: usize,
     pub(super) sent: usize,
@@ -852,6 +876,8 @@ impl Asker {
             place: place.to_string(),
             request: request.clone(),
             is_signed_out,
+            counted: None,
+            wary: None,
             most,
             sent: 0,
             silent: 0,
@@ -875,9 +901,29 @@ impl Asker {
     pub(super) async fn send(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
         let answer = self.send_once(asks).await?;
         if let (Some(own), Some(answer)) = (self.own.clone(), &answer) {
+            if self.is_refused(&own, answer).await {
+                return Err(REFUSED.to_string());
+            }
             self.watch(&own, answer).await?;
         }
         Ok(answer)
+    }
+
+    /// Whether a value is refused as a wrong password is.
+    async fn is_refused(&self, own: &Answer, answer: &Answer) -> bool {
+        let Some(by_any) = self.wary else {
+            return false;
+        };
+        let signs_in = |it: &Answer| matches!(it.status, Some(423)) || looks_signed_out(it);
+        if !by_any || signs_in(answer) {
+            return signs_in(answer) && !signs_in(own);
+        }
+        let (own, answer, counted) = (Arc::clone(own), Arc::clone(answer), self.counted.clone());
+        let look = move || {
+            let is_it = |it: &Answer| was_refused(it, counted.as_ref());
+            is_it(&answer) && !is_it(&own)
+        };
+        tokio::task::spawn_blocking(look).await.unwrap_or(false)
     }
 
     /// Asks for the request as it is where the server can have enough of the check.
@@ -894,6 +940,10 @@ impl Asker {
         if times < IN_A_ROW || self.looked {
             return Ok(());
         }
+        self.look_between().await
+    }
+
+    async fn look_between(&mut self) -> Result<(), Ended> {
         self.looked = true;
         let looked = self.look().await;
         self.news = None;
@@ -1062,6 +1112,7 @@ impl Asker {
         if looks_signed_out(&base) && !self.is_signed_out {
             return Err(SIGNED_OUT.to_string());
         }
+        self.is_taken(&base).await?;
         // Hundreds of checks in the tests have a page that shows no time.
         #[cfg(test)]
         let waits = tests::WAITS.get();
@@ -1072,6 +1123,7 @@ impl Asker {
         }
         let again = self.send(&asks).await?;
         let again = again.ok_or_else(|| self.unclear())?;
+        self.is_taken(&again).await?;
         if base.status != again.status {
             return Err(MOVES.to_string());
         }
@@ -1081,6 +1133,23 @@ impl Asker {
             None => Some("the page is too long to compare"),
         };
         Ok([base, again])
+    }
+
+    /// A code is good for one time, and a password can be another one by now: each request
+    /// more is a wrong try then.
+    async fn is_taken(&self, answer: &Answer) -> Result<(), Ended> {
+        let Some(counted) = self.counted.clone() else {
+            return Ok(());
+        };
+        let its = Arc::clone(answer);
+        let look = move || was_refused(&its, Some(&counted));
+        match tokio::task::spawn_blocking(look).await {
+            Ok(true) => Err(match answer.status.unwrap_or_default() {
+                status @ 400.. => format!("the request as it is answers {status} now"),
+                _ => "the server refuses the request as it is now".to_string(),
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// The same for Check inputs. More answers show what of a page that changes by
@@ -1094,7 +1163,10 @@ impl Asker {
         let asks = self.request.clone();
         for _ in 0..IF_IT_MOVES {
             match self.send(&asks).await? {
-                Some(more) if more.status == base.status => answers.push(more),
+                Some(more) if more.status == base.status => {
+                    self.is_taken(&more).await?;
+                    answers.push(more);
+                }
                 _ => return Ok(base),
             }
         }
@@ -1135,6 +1207,8 @@ impl Run {
             self.asker.doubt = None;
             (self.asker.looked, self.asker.results) = (false, values.len());
             let name = input.name.clone();
+            self.asker.wary = (input.part == Part::Path || !names_the_user(&input.name))
+                .then(|| self.plan.wary.contains(&name));
             let (base, word) = (Arc::clone(&base), short());
             let plain = None;
             let mut asked = Asked {
@@ -1143,23 +1217,28 @@ impl Run {
                 word,
                 plain,
             };
-            match self.check(&mut asked).await {
-                Ok(Some(judged)) => values.push((name.clone(), Some(judged))),
-                Ok(None) => {
+            let mut reached = Vec::new();
+            let mut went = match self.check(&mut asked).await {
+                Ok(judged) => {
                     let why = self.asker.by_status.map(str::to_string);
-                    let judged = self.asker.doubt.take().or(why).map(Judged::Unclear);
+                    let doubt = || self.asker.doubt.take().or(why).map(Judged::Unclear);
+                    let judged = judged.or_else(doubt);
                     values.push((name.clone(), judged));
+                    self.reaches(&asked, &reaches, &mut reached).await
                 }
                 Err(why) => {
                     if self.asker.is_lost {
-                        values.push((name, None));
+                        values.push((name.clone(), None));
                     }
-                    stopped = Some(why);
-                    break;
+                    Err(why)
                 }
+            };
+            if went.as_ref().is_err_and(|why| why == REFUSED) {
+                // The right one again, as many servers count the wrong ones in a row.
+                went = self.asker.look_between().await;
+                let judged = Judged::Unclear(REFUSED.to_string());
+                values.push((name.clone(), Some(judged)));
             }
-            let mut reached = Vec::new();
-            let went = self.reaches(&asked, &reaches, &mut reached).await;
             for judged in reached {
                 match judged {
                     Judged::Reacts(_) => proven.push((name.clone(), judged)),
@@ -1184,7 +1263,7 @@ impl Run {
             Some(_) => Err(NOT_SURE.to_string()),
             None => self.last(reacts).await,
         };
-        self.asker.own = None;
+        (self.asker.own, self.asker.wary) = (None, None);
         if let (Err(why), true) = (&last, self.asker.is_lost) {
             let sure = values.iter().take(self.asker.sure).map(|(name, _)| name);
             checked = sure.collect::<HashSet<_>>().len();
@@ -1784,7 +1863,8 @@ async fn checked(
     wait_for(state, session, headers, INPUTS_NOTE, |sender| async move {
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
-        let asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        asker.counted = plan.counted.clone();
         let run = Run { asker, plan };
         let outcome = serde_json::json!(run.go().await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {

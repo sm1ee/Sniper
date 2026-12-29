@@ -253,11 +253,11 @@ fn the_values_of_a_request() {
             http_version: None,
             unspaced: Vec::new(),
         };
-        let found = inputs(&sent.request, graphql).0;
+        let found = inputs(&sent.request, graphql, &HashSet::new()).inputs;
         // What stands there is the value, and a sign goes in without a loss.
         for input in &found {
             let asks = input.put(&sent, "a/", "'\"\\ é").request;
-            let again = inputs(&asks, graphql).0;
+            let again = inputs(&asks, graphql, &HashSet::new()).inputs;
             let written = |it: &&Input| it.part == input.part && it.value.ends_with("'\"\\ é");
             if input.part != Part::Path {
                 let again = again.iter().find(written).map(|it| it.value.clone());
