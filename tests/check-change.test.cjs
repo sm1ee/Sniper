@@ -46,6 +46,11 @@ test("the result names the old value and the new one, and each row", () => {
     title: "Any site can make this change",
     note: `${why}\nstatus: "open" → "cancelled"\n${went}\nWrite: #13. Looks: #11, #12, #14.`,
   });
+  // Not any, where the write has what such a page cannot know.
+  for (const needs of ['"current_password"', '"to", part 2 of the path', '"a.b"']) {
+    const { title } = finding({ ...changed, verdict: "sent", why: `${why} Another site has to know ${needs}.`, went }, "", "");
+    assert.equal(title, `Any site that knows ${needs} can make this change`);
+  }
 });
 
 // As much of a page as the dialog asks for.
@@ -182,7 +187,7 @@ test("the write goes out once, and what it changed opens and becomes a finding",
 test("another site is offered where a page of one can send it, and the person says whether it is a finding", async () => {
   const held = "The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
   let refuses = null;
-  const why = "The write answers 200. Another site has to know _token.";
+  const why = 'The write answers 200. Another site has to know "_token".';
   let changes = changed.changes;
   const it = await dialog(() => ({ ...changed, changes, verdict: "sent", why, went: "It went as text/plain." }),
     (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : {
@@ -214,7 +219,7 @@ test("another site is offered where a page of one can send it, and the person sa
   assert.deepEqual(it.page.all("li").map((line) => line.textContent), ['status: "open" → "cancelled"']);
   assert.equal(it.button("Add finding…").className, "secondary-action");
   it.button("Add finding…").listeners.click();
-  assert.deepEqual([it.found[0][0], it.found[0][1].title, it.closes], ["r3", "Any site can make this change", 1]);
+  assert.deepEqual([it.found[0][0], it.found[0][1].title, it.closes], ["r3", 'Any site that knows "_token" can make this change', 1]);
   // Where nothing changed there is nothing to say.
   changes = [];
   await it.submit();
