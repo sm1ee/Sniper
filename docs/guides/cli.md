@@ -37,6 +37,7 @@ sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
@@ -175,7 +176,7 @@ with `--async`). Do not send it again for that.
 
 ## Findings and the event log
 
-The `findings` and `event-log` commands but `findings retest`, `check-inputs`,
+The `findings` and `event-log` commands but `findings add`, `retest`, `check-inputs`,
 `guess-parameters`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
@@ -187,9 +188,22 @@ before you give it to an agent or save it.
 sign in are replaced with `[hidden]`, and the body of a file, a secret or an error is
 left out.
 
+`findings add` writes a finding of your own for a captured request, as **Add finding…**
+in the menu of a request does. `--control` names a captured request where the bug must
+not show, and each `--shows` a part of the response that tells the two apart:
+
+```bash
+sniper-cli findings add --record 14 --title 'Any order can be read' --severity high \
+  --detail 'Another account gets the order.' --control 12 \
+  --shows '{"status":200}' --shows '{"text":"\"owner\":\"bob\""}' --yes
+```
+
+`text` is a text of the body, and `{"header":{"name":"Location","value":"…"}}` one of a
+header. It sends nothing.
+
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,
-and `says` the same in words. It works for a finding the agent wrote with a
+and `says` the same in words. It works for a finding with a
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
 

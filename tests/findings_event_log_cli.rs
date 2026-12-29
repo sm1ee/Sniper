@@ -867,6 +867,7 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
             "findings.hide",
             "findings.unhide",
             "findings.report",
+            "findings.add",
             "findings.retest",
             "findings.check_inputs",
             "findings.guess_parameters"
@@ -879,6 +880,7 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
     for name in [
         "findings.hide",
         "findings.unhide",
+        "findings.add",
         "findings.retest",
         "findings.check_inputs",
         "findings.guess_parameters",

@@ -265,16 +265,22 @@ impl Fixture {
         }
     }
 
-    /// The error that `sniper-cli findings retest` gives.
-    async fn retest_by_cli(&self, id: Uuid) -> Value {
+    /// What `sniper-cli findings` prints.
+    async fn cli(&self, args: &[&str]) -> Value {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
             .env("SNIPER_DATA_DIR", &self.dir)
             .args(["--output", "compact", "--api", &self.api])
-            .args(["findings", "retest", "--yes", "--id", &id.to_string()])
+            .args(["findings", "--yes"])
+            .args(args)
             .output()
             .await
             .unwrap();
-        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// The error that `sniper-cli findings retest` gives.
+    async fn retest_by_cli(&self, id: Uuid) -> Value {
+        let answer = self.cli(&["retest", "--id", &id.to_string()]).await;
         answer["error"].clone()
     }
 
@@ -403,6 +409,52 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
             .await;
         assert_eq!(fixture.says(added.unwrap()).await, "Not checked");
     }
+}
+
+// Who drives Sniper from outside has no tool for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_is_added_from_the_command_line_and_checked_again() {
+    let fixture = Fixture::start().await;
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let control = fixture.capture("GET", 1001, ALICE).await;
+    let store = &fixture.state.session().await.store;
+    let number = store.get(attack).await.unwrap().sequence.to_string();
+    let sent = fixture.seen().len();
+    let add = |record: &str, shows: &str| {
+        let line =
+            format!("add --severity high --record {record} --control {control} --shows {shows}");
+        let mut args: Vec<_> = line.split(' ').map(str::to_string).collect();
+        args.extend(["--title", "Any order can be read"].map(str::to_string));
+        args.extend(["--detail", "No owner check."].map(str::to_string));
+        let fixture = &fixture;
+        async move {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            fixture.cli(&args).await
+        }
+    };
+    let bob = r#"{"text":"\"owner\":\"bob\""}"#;
+    // The sentence of the server, and none of its own.
+    let same = add(&number, r#"{"status":200}"#).await;
+    let message = same["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("The control request gives the same."),
+        "{same}"
+    );
+    let unknown = add("999", bob).await;
+    let message = unknown["error"]["message"].as_str().unwrap();
+    assert!(message.contains("HTTP has no request #999"), "{unknown}");
+
+    let added = add(&number, bob).await;
+    let id: Uuid = added["id"].as_str().unwrap().parse().unwrap();
+    let finding = fixture.state.session().await.scanner.get(id).await.unwrap();
+    assert_eq!(
+        (finding.record_id, finding.path.as_str()),
+        (attack, "/orders/1002")
+    );
+    assert_eq!(fixture.says(id).await, "Not checked");
+    assert_eq!(fixture.seen().len(), sent, "to add one sends nothing");
+    let told = fixture.cli(&["retest", "--id", &id.to_string()]).await;
+    assert_eq!(told["says"], "Still there", "{told}");
 }
 
 // What the person does not see any more, they cannot judge.

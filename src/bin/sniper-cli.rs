@@ -31,7 +31,7 @@ use sniper::{
         BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride,
         TransactionRecord, TransactionSummary, WebSocketSessionRecord, WebSocketSessionSummary,
     },
-    recheck::Checked,
+    recheck::{Checked, Shows},
     recon::{ReconEndpoint, ReconJob, StartRecon},
     response_changes::compare,
     runtime::{
@@ -99,6 +99,55 @@ struct FindingRetestArgs {
     /// Send a request that can change something, such as a POST. It goes out once.
     #[arg(long)]
     once: bool,
+}
+
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingAddArgs {
+    /// The captured request that shows it, by its ID or its number in HTTP history
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    record: String,
+    /// The problem in one line
+    #[arg(long)]
+    title: String,
+    #[arg(long, value_parser = SEVERITIES)]
+    severity: String,
+    /// What is wrong, how to repeat it, and what an attacker gets
+    #[arg(long)]
+    detail: String,
+    /// The part of the response that shows it
+    #[arg(long, default_value = "")]
+    evidence: String,
+    /// The captured request where the bug must not show, by its ID or its number:
+    /// the same request to the same host, signed out, with another id or with a
+    /// harmless value. With it `findings retest` can check the finding
+    #[arg(long, value_name = "ID_OR_NUMBER", requires = "shows")]
+    control: Option<String>,
+    /// What the response of --record has and that of --control does not:
+    /// {"status":200}, {"text":"..."} for a text of the body, or
+    /// {"header":{"name":"Location","value":"..."}}. Repeat it for up to three,
+    /// which all have to be there
+    #[arg(long, value_name = "JSON", value_parser = parse_shows, requires = "control")]
+    shows: Vec<Shows>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+const SEVERITIES: [&str; 5] = ["info", "low", "medium", "high", "critical"];
+
+fn parse_shows(text: &str) -> Result<Shows, String> {
+    serde_json::from_str(text).map_err(|error| error.to_string())
+}
+
+impl FindingAddArgs {
+    /// Its requests are named by what the person gave until `request_id` has
+    /// found them.
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        json!({
+            "session_id": session_id, "record_id": self.record, "title": self.title,
+            "severity": self.severity, "detail": self.detail, "evidence": self.evidence,
+            "control_id": self.control, "shows": (!self.shows.is_empty()).then_some(&self.shows),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
@@ -584,6 +633,8 @@ enum FindingsCommand {
     Count(SessionIdArgs),
     /// Print findings as a report in Markdown, without the values that sign in.
     Report(FindingReportArgs),
+    /// Write a finding of your own to Findings. It sends nothing.
+    Add(FindingAddArgs),
     /// Send the requests of a finding again and say whether it is still there.
     Retest(FindingRetestArgs),
     /// Send harmless signs in each value of one request, and list the values
@@ -5572,7 +5623,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Add => "findings.add", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -5649,6 +5700,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.unhide", "findings unhide --id <uuid>", "Put a hidden finding back into the list. findings.list with hidden names them. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.count", "findings count", "Count findings currently retained in one session, and in `hidden` those that were hidden, if there are any. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
         ("findings.report", "findings report <uuid>...", "Write findings up as a report in Markdown, ready to paste into a bug bounty program: severity, host and path, what the finding says, the raw request, the part of the response that shows it, and what the last retest said. Values that sign in are replaced with [hidden], and the body of a file, a secret, source code or an error is left out. The command prints the Markdown; call returns it as a string. At most 100 findings. Omitted session_id pins the active session.", Read, false, &["ids"], vec![json!({"ids":["00000000-0000-0000-0000-000000000000"]})]);
+        ("findings.add", "findings add --record <id or number> --title <title> --severity <severity> --detail <text>", "Write a finding of your own to Findings, beside those of the scanner, for a captured request whose response shows it. With control and shows, findings.retest can check it: control is a captured request where the bug must not show, and shows what the response of record has and that of control does not. Both are compared now, and nothing is sent. Answers with the id of the finding. Omitted session_id pins the active session.", Write, false, &["record", "title", "severity", "detail"], vec![json!({"record":12,"title":"Any order can be read","severity":"high","detail":"GET /orders/1002 answers another account with the order of its owner.","control":11,"shows":[{"status":200},{"text":"\"owner\":\"bob\""}]})]);
         ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, not_reproduced, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.check_inputs", "findings check-inputs --request <id or number>", "Send harmless signs in the values of one request of HTTP, and tell which value the server stumbles over: a quote, a double quote and a backslash (each beside two of it), /0 and /1 behind a number, a comment, ../ in an id, a sum in the marks of a template, signs that a page has to escape, and an operator of a document database in place of the value ({\"$eq\":\"bob\"} in JSON, name[$eq]=bob in a query or a form). That last one goes out only in a sign-in with a password. The values are those of the query, of a form and of JSON, and the ids of the path; what signs in, passwords, PINs, codes for one time, keys of an API and tokens against forgery are left out, and of a request that signs in all but the name of the user. The captured answer is the measure: where the request as it is gets another one by now, nothing else goes out. A password, a PIN or a code in the request goes out as it was captured, and never another one: if it is wrong by now, the account can lock, and dry_run says how often it goes out. A value that looks like a path, or has a name such as file, lang or template, is also tried as one: where `./` and `x/../` in front of it lead back to the same answer, /etc/passwd (and win.ini, where a backslash parts folders too) is asked for with ../ and four more ways, and only the text of that file in an answer is a finding. In all but a GET without a word such as delete or save, that is /proc/version, which nothing can change. A value that the captured answer leads to, by Location, Refresh or a meta refresh, goes out as an address at a made-up host under example.com, in up to ten forms, and a finding says that a browser would go there. Sniper does not. A value that a header of that answer has goes out with a line break and a header behind it, and that header in the answer is a finding. tries names these values, the password or code in the request, and what is not tried. It writes a finding only where the answers differ in the same way each time, and in doubt none. What changes by itself, such as a new token, is left out of the comparison. `says` is the result in words. values has each one with came: `reacts` (`finding` is its id, for findings.get; one without it is worth to know and no fault by itself), `nothing` or `unclear`. At most 21 requests for a value, 16 more for a path, 11 more for an address, 3 more for a header, and 3 more, or 6 where the page changes by itself, for at most 10 values, one after the other, and the request as it is behind each two in one that can change data, names a user, or has a password, a code or a key; a 429 or 503 ends it, and so does a request as it is that gets another answer by then: the values since the last time that it got its own are unclear. While OAST is on, a value that is a URL or a host, or has a name such as url or webhook, also goes out with an address under the name of the OAST server: once or twice for the value and once more for the check, which then waits 10 seconds for callbacks. A value whose address the server called reacts. addresses names these values and that server, or says why none goes out. The host has to be in Scope. A request that can change data, such as a POST, goes out only with can_change. dry_run names the values and counts the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12})]);
         ("findings.guess_parameters", "findings guess-parameters --request <id or number>", "Find parameters that a GET or HEAD of HTTP takes and no page, script or answer shows, such as debug or include_deleted. Names of the session go first (parameters of its other endpoints, fields of its JSON answers), then a list of Sniper's own. Many go out in one request, each with a random value, and a group that is answered in another way is halved until one name is left; that one has to do the same five times, with a made-up name beside it that does nothing. Flags such as debug go out with 1 and true too, and one of them is told as debug=1. in is `query` (the default) or `headers`, which puts a random name in each address so that no cache gives the answer to others. `says` is the result in words. values has each name that did something, with came: `changes` (another answer), `comes_back` (its value stands in the answer) or `unclear`, and `request` as its row in HTTP. What was found is one Info finding of the endpoint (`finding`), which a second run replaces. Names that sign in, and those that say what to do, such as delete, are left out. A password, a PIN or a code in the request goes out each time: if it is wrong by now, the account can lock, and `tries` of a dry_run says so. A 429 or 503 ends it. The host has to be in Scope. dry_run counts the names and the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12}), json!({"request":12,"in":"headers"})]);
@@ -8515,6 +8567,37 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             ),
         );
     }
+    if operation == "findings.add" {
+        for (name, schema) in [
+            ("record", json!({"type":["string","integer"],"description":"The captured request that shows it, by its number in HTTP history or its ID."})),
+            ("title", json!({"type":"string","minLength":1,"description":"The problem in one line."})),
+            ("severity", json!({"type":"string","enum":SEVERITIES})),
+            ("detail", json!({"type":"string","description":"What is wrong, how to repeat it, and what an attacker gets."})),
+            ("evidence", json!({"type":["string","null"],"description":"The part of the response that shows it."})),
+            ("control", json!({"type":["string","integer","null"],"description":"The captured request where the bug must not show, by its number or its ID: the same request to the same host, signed out, with another id or with a harmless value. It goes with shows."})),
+            ("shows", json!({
+                "type":["array","null"],"minItems":1,"maxItems":3,
+                "description":"What the response of record has and that of control does not. All of it has to be there.",
+                "items":{
+                    "type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,
+                    "properties":{
+                        "status":{"type":"integer","description":"The status, such as 200."},
+                        "text":{"type":"string","description":"A text of the body, letter by letter."},
+                        "header":{
+                            "type":"object","additionalProperties":false,"required":["name","value"],
+                            "properties":{
+                                "name":{"type":"string","description":"Such as Location."},
+                                "value":{"type":"string","description":"A text of its value."}
+                            }
+                        }
+                    }
+                }
+            })),
+            ("session_id", legacy_uuid_input_schema(true, "Work in this session without switching it; omitted or null pins the active session.")),
+        ] {
+            properties.insert(name.into(), schema);
+        }
+    }
     if operation == "findings.check_inputs" {
         for (name, schema) in [
             ("request", json!({"type":["string","integer"],"description":"The request, by its number in HTTP history or its ID."})),
@@ -8632,6 +8715,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "findings.get" | "findings.hide" | "findings.unhide" => "id session_id",
         "findings.count" => "session_id",
         "findings.report" => "ids session_id",
+        "findings.add" => "record title severity detail evidence control shows session_id",
         "findings.retest" => "id session_id once",
         "findings.check_inputs" => "request session_id can_change dry_run",
         "findings.guess_parameters" => "request in session_id dry_run",
@@ -8796,6 +8880,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::Get(args) => json_preview(args),
             FindingsCommand::Count(args) => json_preview(args),
             FindingsCommand::Report(args) => json_preview(args),
+            FindingsCommand::Add(args) => json_preview(args),
             FindingsCommand::Retest(args) => json_preview(args),
             FindingsCommand::CheckInputs(args) => json_preview(args),
             FindingsCommand::GuessParameters(args) => json_preview(args),
@@ -9750,6 +9835,9 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
         }
         FindingsCommand::Count(args) => session_query_path("/api/findings/count", args.session_id),
         FindingsCommand::Report(args) => finding_report_path(args, args.session_id),
+        FindingsCommand::Add(args) => {
+            return api_preview("POST", "/api/findings", Some(args.body(args.session_id)))
+        }
         FindingsCommand::Retest(args) => {
             return api_preview("POST", finding_retest_path(args, args.session_id), None)
         }
@@ -9895,6 +9983,9 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
     }
     if matches!(command, Command::Findings { .. } | Command::EventLog { .. }) {
         notes.push("Dry-run is offline. An omitted session_id is resolved once and pinned before the read; call output includes it in meta.session_id.");
+    }
+    if command.operation_name() == "findings.add" {
+        notes.push("A request given by its number is looked up first: the route takes its ID.");
     }
     if matches!(
         command.operation_name(),
@@ -10751,6 +10842,19 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 }),
             }
         }
+        "findings.add" => Command::Findings {
+            command: FindingsCommand::Add(FindingAddArgs {
+                record: call_id_or_number(operation, input, "record")?
+                    .ok_or_else(|| anyhow!("missing required field `record` for `{operation}`"))?,
+                title: call_required(operation, input, "title")?,
+                severity: call_required_enum_string(operation, input, "severity", &SEVERITIES)?,
+                detail: call_required(operation, input, "detail")?,
+                evidence: call_optional(operation, input, "evidence")?.unwrap_or_default(),
+                control: call_id_or_number(operation, input, "control")?,
+                shows: call_optional(operation, input, "shows")?.unwrap_or_default(),
+                session_id: call_optional(operation, input, "session_id")?,
+            }),
+        },
         "findings.retest" => Command::Findings {
             command: FindingsCommand::Retest(FindingRetestArgs {
                 id: call_required(operation, input, "id")?,
@@ -18614,6 +18718,15 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             }
             write_stdout_bytes(&mut io::stdout().lock(), report.as_bytes())
         }
+        FindingsCommand::Add(mut args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            for request in std::iter::once(&mut args.record).chain(&mut args.control) {
+                *request = request_id(&api, session_id, request).await?.to_string();
+            }
+            let body = args.body(Some(session_id));
+            let added: Value = api.post_json("/api/findings", &body).await?;
+            print_session_read_json(&added, session_id)
+        }
         FindingsCommand::Retest(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = finding_retest_path(&args, Some(session_id));
@@ -18655,6 +18768,38 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             print_session_read_json(&changed, session_id)
         }
     }
+}
+
+/// The ID of a request, given by that or by its number in HTTP.
+async fn request_id(api: &ApiClient, session_id: Uuid, request: &str) -> Result<Uuid> {
+    if let Ok(id) = Uuid::parse_str(request) {
+        return Ok(id);
+    }
+    let number = request.parse();
+    let number = number.context("a request is named by its ID or its number in HTTP")?;
+    Ok(numbered_row(api, session_id, number).await?.id)
+}
+
+async fn numbered_row(
+    api: &ApiClient,
+    session_id: Uuid,
+    number: u64,
+) -> Result<TransactionSummary> {
+    let args = HistoryListArgs {
+        before_sequence: Some(number.saturating_add(1)),
+        limit: Some(1),
+        page: true,
+        ..Default::default()
+    };
+    let path = history_list_path(Some(session_id), &args)?;
+    // No time limit: a search of a long session takes its time.
+    let page = api
+        .request_json_with_client(&api.long_client, Method::GET, &path, None::<()>)
+        .await?;
+    let row = mcp::page_rows(page)
+        .into_iter()
+        .find(|row| row.sequence == number);
+    row.with_context(|| format!("HTTP has no request #{number}"))
 }
 
 async fn handle_event_log(api: ApiClient, command: EventLogCommand) -> Result<()> {
@@ -27581,6 +27726,65 @@ mod tests {
             assert_eq!(fields["id"].is_null(), method == "GET");
             assert_eq!(fields["hidden"].is_null(), method == "POST");
         }
+    }
+
+    #[test]
+    fn a_finding_is_added_with_what_the_tool_of_the_agent_takes() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let line = "findings add --record 12 --title Orders --severity high --detail Any";
+        let line = || line.split(' ').chain(["--session-id", id]);
+        let mut input = json!({
+            "session_id": id, "record": 12, "title": "Orders", "severity": "high", "detail": "Any",
+        });
+        let mut body = json!({
+            "session_id": id, "record_id": "12", "title": "Orders", "severity": "high",
+            "detail": "Any", "evidence": "", "control_id": null, "shows": null,
+        });
+        for with_control in [false, true] {
+            let mut argv: Vec<_> = ["sniper-cli"].into_iter().chain(line()).collect();
+            if with_control {
+                argv.extend(["--evidence", "bob", "--control", id]);
+                argv.extend(["--shows", r#"{"status":200}"#, "--shows"]);
+                argv.push(r#"{"header":{"name":"X-Owner","value":"bob"}}"#);
+                let shows = json!([
+                    {"status":200}, {"header":{"name":"X-Owner","value":"bob"}},
+                ]);
+                input["evidence"] = json!("bob");
+                body["evidence"] = json!("bob");
+                input["control"] = json!(id);
+                body["control_id"] = json!(id);
+                input["shows"] = shows.clone();
+                body["shows"] = shows;
+            }
+            let direct = Cli::try_parse_from(argv).unwrap().command;
+            let call = command_from_operation_input("findings.add", &input).unwrap();
+            assert_eq!(command_input_preview(&direct), command_input_preview(&call));
+            assert!(call.requires_confirmation());
+            let plan = dry_run_command(&call).unwrap();
+            assert_eq!(plan["side_effect"], "write");
+            assert_eq!(plan["api"]["method"], "POST");
+            assert_eq!(plan["api"]["path"], "/api/findings");
+            assert_eq!(plan["api"]["body"], body);
+            let notes = plan["notes"].to_string();
+            assert!(notes.contains("is looked up first"), "{notes}");
+            assert!(!notes.contains("may send traffic"));
+        }
+        for wrong in [
+            // One without the other, and what no response can show.
+            vec!["--control", "11"],
+            vec!["--shows", r#"{"status":200}"#],
+            vec!["--control", "11", "--shows", "200"],
+            vec!["--control", "11", "--shows", r#"{"body":"bob"}"#],
+            vec!["--severity", "worst"],
+        ] {
+            let argv = ["sniper-cli"]
+                .into_iter()
+                .chain(line())
+                .chain(wrong.clone());
+            assert!(Cli::try_parse_from(argv).is_err(), "{wrong:?}");
+        }
+        input["severity"] = json!("worst");
+        assert!(command_from_operation_input("findings.add", &input).is_err());
     }
 
     #[test]

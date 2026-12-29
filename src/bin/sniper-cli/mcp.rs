@@ -1148,15 +1148,7 @@ impl Tools {
 
     /// A captured request by the number the person sees in History.
     async fn record(&self, number: u64) -> Result<TransactionRecord> {
-        let args = HistoryListArgs {
-            before_sequence: Some(number.saturating_add(1)),
-            limit: Some(1),
-            page: true,
-            ..Default::default()
-        };
-        let rows = self.rows(&args).await?;
-        let row = rows.iter().find(|row| row.sequence == number);
-        let row = row.with_context(|| format!("HTTP has no request #{number}"))?;
+        let row = numbered_row(&self.api, self.session, number).await?;
         self.by_id(row.id).await
     }
 
@@ -2243,7 +2235,7 @@ fn cut(text: &str, longest: usize) -> String {
     }
 }
 
-fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
+pub(super) fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
     match page {
         HistoryListResponse::Items(items) | HistoryListResponse::Page { items, .. } => items,
     }

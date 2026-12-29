@@ -31,6 +31,7 @@ const NOT_OFFERED: &[&str] = &[
     "findings.list",
     "findings.get",
     "findings.count",
+    "findings.add",
     "session.reveal",
     "templates.library.download",
     "templates.library.import",
