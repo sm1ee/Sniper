@@ -12340,6 +12340,19 @@ mod tests {
         assert_eq!(files, written);
     }
 
+    /// Waits for the moment at which `call` stands still. A call that failed never
+    /// comes to it, and the test waited for ever with the lock that others need.
+    async fn reached<T: std::fmt::Debug>(
+        moment: tokio::sync::oneshot::Receiver<()>,
+        call: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            biased;
+            moment = moment => moment.unwrap(),
+            ended = call => panic!("the call ended before that: {ended:?}"),
+        }
+    }
+
     async fn api_route_response(
         state: Arc<AppState>,
         method: reqwest::Method,
@@ -15901,8 +15914,8 @@ mod tests {
         assert!(status < 300, "{status} {text}");
         it.state.agents.set_mode(it.session, Mode::Any);
         let own = serde_json::json!({ "session_id": it.session });
-        let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
-        accepted.await.unwrap();
+        let mut run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+        reached(accepted, &mut run).await;
         let mode = |body| api_route_json(it.state.clone(), reqwest::Method::POST, settings, body);
         assert_eq!(mode(look.clone()).await.0, 204);
         release.send(()).unwrap();
@@ -16004,8 +16017,8 @@ mod tests {
             let (status, text) = it.at_once("POST", "/api/sequences", sequence).await;
             assert!(status < 300, "{status} {text}");
             let own = serde_json::json!({ "session_id": it.session });
-            let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
-            accepted.await.unwrap();
+            let mut run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+            reached(accepted, &mut run).await;
             run.abort();
             let _ = run.await;
             // The server hears of the closed connection before the answer comes.
@@ -34760,11 +34773,11 @@ mod tests {
         for refused_meanwhile in [true, false] {
             let (entered, resume) =
                 session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
-            let save = tokio::spawn({
+            let mut save = tokio::spawn({
                 let (state, session) = (state.clone(), session.clone());
                 async move { state.persist_session_context(&session).await }
             });
-            entered.await.unwrap();
+            reached(entered, &mut save).await;
             let ended = session.store.update_record_durable(rows[0].id, |row| {
                 row.status = Some(201);
             });
@@ -34935,9 +34948,9 @@ mod tests {
             // A request that comes meanwhile is none of those that were cleared.
             let (entered, resume) =
                 session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
-            let cleared =
+            let mut cleared =
                 tokio::spawn(api_route_response(state.clone(), method, path, Some(input)));
-            entered.await.unwrap();
+            reached(entered, &mut cleared).await;
             let late = test_replay_response_record("/late", 200);
             session.store.insert(late).await;
             resume.send(()).unwrap();
