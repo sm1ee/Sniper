@@ -11089,11 +11089,10 @@ pub(crate) fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
 }
 
 /// How long a server gets to speak behind its 101. Many look at the cookie and
-/// at the origin only there, and hang up on who may not.
+/// at the origin only there, some after a first message, and hang up on who may not.
 const LISTENS_FOR: Duration = Duration::from_secs(1);
-/// And behind its first message, which can say why it hangs up.
-const LISTENS_ON_FOR: Duration = Duration::from_millis(200);
-/// The most that is read of what it says.
+/// The most that is kept of its first message. All handshakes keep as much, or the
+/// beginnings of one message would be different texts.
 const MOST_HEARD: usize = 1 << 20;
 /// How the note of a row begins whose WebSocket the server hung up on. The code
 /// and the reason of a close frame stand behind it.
@@ -11102,59 +11101,72 @@ pub(crate) const HUNG_UP: &str = "The server closed the WebSocket at once";
 /// What a server says by itself behind its 101.
 #[derive(Default)]
 struct Spoken {
+    /// Its first message, whether that has ended, and whether some of it was not kept.
     message: Vec<u8>,
-    is_whole: bool,
+    is_over: bool,
+    is_cut: bool,
     hung_up: Option<String>,
+    /// What is still to come of a frame of data, and whether it ends a message.
+    left: usize,
+    is_last: bool,
 }
 
-/// Reads its first message in the frames that came so far, and its close.
-fn heard_in(read: &[u8]) -> Spoken {
-    use tokio_tungstenite::tungstenite::protocol::frame::{
-        coding::{Control, OpCode},
-        FrameHeader,
-    };
-    let mut heard = Spoken::default();
-    let mut rest = std::io::Cursor::new(read);
-    while let Ok(Some((head, length))) = FrameHeader::parse(&mut rest) {
-        let from = rest.position() as usize;
-        let length = usize::try_from(length).unwrap_or(usize::MAX);
-        let end = from.saturating_add(length);
-        let payload = &read[from..end.min(read.len())];
-        let is_all = end <= read.len();
-        match head.opcode {
-            OpCode::Control(Control::Close) if is_all => {
+impl Spoken {
+    /// Takes the frames that have come out of `read`.
+    fn hear(&mut self, read: &mut Vec<u8>) {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Control, OpCode},
+            FrameHeader,
+        };
+        while self.hung_up.is_none() {
+            let came = read.len().min(self.left);
+            if !self.is_over {
+                let kept = came.min(MOST_HEARD - self.message.len());
+                self.message.extend_from_slice(&read[..kept]);
+                self.is_cut |= kept < came;
+            }
+            read.drain(..came);
+            self.left -= came;
+            if self.left > 0 {
+                return;
+            }
+            self.is_over |= self.is_last;
+            let mut rest = std::io::Cursor::new(&*read);
+            let Ok(Some((head, length))) = FrameHeader::parse(&mut rest) else {
+                return;
+            };
+            let from = rest.position() as usize;
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            if let OpCode::Data(_) = head.opcode {
+                read.drain(..from);
+                (self.left, self.is_last) = (length, head.is_final);
+                continue;
+            }
+            let end = from.saturating_add(length);
+            let Some(payload) = read.get(from..end) else {
+                return;
+            };
+            if head.opcode == OpCode::Control(Control::Close) {
                 let code = payload.first_chunk().map(|code| u16::from_be_bytes(*code));
                 let why = String::from_utf8_lossy(payload.get(2..).unwrap_or_default());
                 let said = code.map_or(String::new(), |code| format!(": {code} {why}"));
-                heard.hung_up = Some(said.trim_end().to_string());
-                break;
+                self.hung_up = Some(said.trim_end().to_string());
             }
-            OpCode::Data(_) if !heard.is_whole => {
-                heard.message.extend_from_slice(payload);
-                heard.is_whole = is_all && head.is_final;
-            }
-            _ => {}
+            read.drain(..end);
         }
-        if !is_all {
-            break;
-        }
-        rest.set_position(end as u64);
     }
-    heard
 }
 
 /// Listens to a WebSocket that has just opened. Nothing is written, no answer to
 /// a ping either.
 async fn listen(mut opened: ConnectedWebSocket) -> Spoken {
-    use tokio::io::AsyncReadExt as _;
-    let mut until = tokio::time::Instant::now() + LISTENS_FOR;
+    use tokio::{io::AsyncReadExt as _, time::Instant};
+    let until = Instant::now() + LISTENS_FOR;
+    let mut heard = Spoken::default();
     loop {
-        let mut heard = heard_in(&opened.read);
-        if heard.hung_up.is_some() || opened.read.len() >= MOST_HEARD {
+        heard.hear(&mut opened.read);
+        if heard.hung_up.is_some() || Instant::now() >= until {
             return heard;
-        }
-        if heard.is_whole {
-            until = until.min(tokio::time::Instant::now() + LISTENS_ON_FOR);
         }
         let more = opened.stream.read_buf(&mut opened.read);
         match tokio::time::timeout_at(until, more).await {
@@ -11237,7 +11249,7 @@ pub(crate) async fn send_handshake(
                 notes.push("The body is the first message of the server.".to_string());
             }
             notes.extend(heard.hung_up.map(|why| format!("{HUNG_UP}{why}.")));
-            let is_whole = heard.is_whole || heard.message.is_empty();
+            let is_whole = heard.is_over && !heard.is_cut || heard.message.is_empty();
             let status = StatusCode::SWITCHING_PROTOCOLS;
             (status, headers, heard.message.into(), is_whole)
         }
@@ -18729,6 +18741,14 @@ mod tests {
 
     #[test]
     fn what_a_server_says_behind_its_101() {
+        fn heard(read: &[u8], size: usize) -> Spoken {
+            let (mut said, mut came) = (Spoken::default(), Vec::new());
+            for part in read.chunks(size) {
+                came.extend_from_slice(part);
+                said.hear(&mut came);
+            }
+            said
+        }
         // The frames, the first message, whether it is whole, and the close.
         let table: [(&[u8], &str, bool, Option<&str>); 10] = [
             (b"", "", false, None),
@@ -18750,10 +18770,24 @@ mod tests {
             ),
         ];
         for (read, message, is_whole, hung_up) in table {
-            let said = heard_in(read);
-            assert_eq!(said.message, message.as_bytes(), "{read:x?}");
-            assert_eq!(said.is_whole, is_whole, "{read:x?}");
-            assert_eq!(said.hung_up.as_deref(), hung_up, "{read:x?}");
+            // At once, and byte by byte.
+            for size in [read.len().max(1), 1] {
+                let said = heard(read, size);
+                assert_eq!(said.message, message.as_bytes(), "{read:x?}");
+                assert_eq!(said.is_over && !said.is_cut, is_whole, "{read:x?}");
+                assert_eq!(said.hung_up.as_deref(), hung_up, "{read:x?}");
+            }
+        }
+        // As much of a long one is kept, however the network parts it, and what comes
+        // behind it is heard.
+        let long = vec![b'x'; 3 * MOST_HEARD];
+        let length = (long.len() as u64).to_be_bytes();
+        let read = [&b"\x81\x7f"[..], &length, &long, b"\x88\x02\x11\x33"].concat();
+        for size in [70_001, 1_000_003, read.len()] {
+            let said = heard(&read, size);
+            assert_eq!(said.message.len(), MOST_HEARD, "{size}");
+            assert!(said.is_over && said.is_cut, "{size}");
+            assert_eq!(said.hung_up.as_deref(), Some(": 4403"), "{size}");
         }
     }
 

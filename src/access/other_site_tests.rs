@@ -88,6 +88,8 @@ fn host_of(origin: &str) -> &str {
 struct Speaks {
     frames: Vec<u8>,
     hangs_up: bool,
+    /// What it says after a while.
+    later: Option<(u64, Vec<u8>)>,
 }
 
 impl Speaks {
@@ -97,6 +99,10 @@ impl Speaks {
         let mut stream = hyper_util::rt::TokioIo::new(stream);
         // Who has heard enough hangs up before the end of a long one.
         let _ = stream.write_all(&self.frames).await;
+        if let Some((after, frames)) = &self.later {
+            tokio::time::sleep(std::time::Duration::from_millis(*after)).await;
+            let _ = stream.write_all(frames).await;
+        }
         if !self.hangs_up {
             // As long as the other side is there.
             let _ = stream.read_to_end(&mut Vec::new()).await;
@@ -117,17 +123,18 @@ fn said(text: &str) -> Speaks {
     assert!(head[1] < 126);
     Speaks {
         frames: [&head, text.as_bytes()].concat(),
-        hangs_up: false,
+        ..Speaks::default()
     }
 }
 
 /// The beginning of a message of 5 MB, in one frame.
 fn begun(text: &str, length: usize) -> Speaks {
     let whole: u64 = 5 << 20;
-    let text = text.repeat(length / text.len());
+    let mut text = text.repeat(length / text.len() + 1);
+    text.truncate(length);
     Speaks {
         frames: [&[0x81, 127][..], &whole.to_be_bytes(), text.as_bytes()].concat(),
-        hangs_up: false,
+        ..Speaks::default()
     }
 }
 
@@ -136,7 +143,7 @@ fn closed(code: u16) -> Speaks {
     let frames = [&[0x88, 6][..], &code.to_be_bytes(), b"wait"].concat();
     Speaks {
         frames,
-        hangs_up: false,
+        ..Speaks::default()
     }
 }
 
@@ -1720,8 +1727,33 @@ async fn a_websocket_that_another_site_can_open() {
     fn is_own(asked: &Asked) -> bool {
         asked.origin() == "http://app.example.com"
     }
-    let table: [(&str, Shop, &str, &str, &str, &str); 27] = [
+    /// The close comes once the server has looked up the origin.
+    fn hangs_up_later(asked: &Asked, greets: Speaks, after: u64) -> Response {
+        let bye = Some((after, closed(4403).frames));
+        let later = bye.filter(|_| !is_own(asked));
+        match asked.is_in() {
+            true => Speaks { later, ..greets }.on(asked),
+            false => socket(asked, false),
+        }
+    }
+    let table: [(&str, Shop, &str, &str, &str, &str); 29] = [
         ("any", |it| socket(it, it.is_in()), "/live", NONE, "high", ANY),
+        (
+            "it greets, and hangs up on another origin a moment later",
+            |it| hangs_up_later(it, said(HELLO), 600),
+            "/live",
+            NONE,
+            "not_found",
+            COUNT,
+        ),
+        (
+            "it greets with 5 MB, and hangs up on another origin a moment later",
+            |it| hangs_up_later(it, begun(HELLO, 5 << 20), 300),
+            "/live",
+            NONE,
+            "not_found",
+            COUNT,
+        ),
         // Sniper keeps the beginning of such a message, and the handshake shows the rest.
         (
             "a first message of 5 MB",
