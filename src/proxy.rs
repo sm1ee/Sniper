@@ -2082,7 +2082,7 @@ pub(crate) async fn fetch_render_resource(
     }
     let content_type = render_resource_content_type(response.headers())
         .context("not an image, stylesheet or font")?;
-    let (body, ended) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES).await;
+    let (body, ended) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES, true).await;
     ended.map(|_| RenderResource { content_type, body })
 }
 
@@ -8193,15 +8193,22 @@ const NO_STATUS: &str = "the server ended the call without its status";
 
 /// Whether a body that is over without its end was cancelled. A gRPC error of
 /// headers alone is whole without one, and a server that has answered can stop
-/// an `upload` that still comes in the same way.
+/// a request that has not all left in the same way.
 ///
-/// shortcut: beside such an upload only the length tells that bytes are missing;
+/// shortcut: beside such a request only the length tells that bytes are missing;
 /// have hyper keep the reason of a reset if one without a length is met.
-fn can_be_cancelled(version: Version, headers: &HeaderMap, upload: Option<&Heard>) -> bool {
-    let is_whole = |heard: &Heard| heard.lock().unwrap_or_else(|it| it.into_inner()).whole;
-    version == Version::HTTP_2
-        && !headers.contains_key("grpc-status")
-        && upload.is_none_or(is_whole)
+fn can_be_cancelled(version: Version, headers: &HeaderMap, has_left: bool) -> bool {
+    version == Version::HTTP_2 && !headers.contains_key("grpc-status") && has_left
+}
+
+/// Whether nothing of a request waits in h2, which forgets the end of an answer
+/// when a reset comes behind it and something does. It sends 16 KB at a time.
+fn has_left(size: usize, live: Option<&Heard>) -> bool {
+    let left = |size| size <= 16 * 1024;
+    live.map_or(left(size), |heard| {
+        let heard = heard.lock().unwrap_or_else(|it| it.into_inner());
+        heard.whole && left(heard.size)
+    })
 }
 
 /// Why a body that ended is not whole. HTTP/2 alone comes to this, for the same
@@ -8498,7 +8505,8 @@ async fn execute_streaming_http_exchange(
         Ok(response) if waits_for_the_whole_body(response, holds, &response_rules) => {
             let wait = (holds && response.content_length().is_none()).then_some(HOLD_READ_WAIT);
             let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
-            Some(read_ahead(response, limit, wait, heard.as_ref()).await)
+            let has_left = || has_left(request_body.len(), heard.as_ref());
+            Some(read_ahead(response, limit, wait, has_left).await)
         }
         _ => None,
     };
@@ -8923,9 +8931,11 @@ async fn stream_upstream_response_body(
                                 && !context.response_trailers.contains_key("grpc-status");
                             let why = no_status.then(|| NO_STATUS.to_string());
                             drop(upstream);
-                            let upload = context.live_request.as_ref().map(|(_, heard)| heard);
+                            let live = context.live_request.as_ref().map(|(_, heard)| heard);
+                            let size = context.request_capture.body_size;
+                            let has_left = length.is_some() || has_left(size, live);
                             let is_cancelled = !rest.is_end_stream()
-                                && can_be_cancelled(version, &context.response_headers, upload);
+                                && can_be_cancelled(version, &context.response_headers, has_left);
                             let early = || ended_early(length, body_size, is_cancelled);
                             let Some(why) = why.or_else(early) else {
                                 complete = true;
@@ -9020,6 +9030,7 @@ fn append_body_preview(preview: &mut Vec<u8>, chunk: &[u8], max_preview: usize) 
 async fn read_response_body_limited(
     mut response: reqwest::Response,
     limit: usize,
+    has_left: bool,
 ) -> (Bytes, Result<HeaderMap>) {
     let wait = SCAN_WAIT.try_with(Arc::clone).ok();
     let left = wait.as_ref().map(|wait| {
@@ -9027,7 +9038,7 @@ async fn read_response_body_limited(
         wait.until
             .saturating_duration_since(tokio::time::Instant::now())
     });
-    let (mut body, ended) = read_ahead(&mut response, limit, left, None).await;
+    let (mut body, ended) = read_ahead(&mut response, limit, left, || has_left).await;
     let ended = match (ended, wait) {
         (Ok(Some(trailers)), _) => Ok(trailers),
         (Err(error), _) => Err(error),
@@ -9050,7 +9061,7 @@ async fn read_ahead(
     response: &mut reqwest::Response,
     limit: usize,
     wait: Option<Duration>,
-    upload: Option<&Heard>,
+    has_left: impl Fn() -> bool,
 ) -> (Bytes, Result<Option<HeaderMap>>) {
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let lacks_its_status = lacks_its_status(response);
@@ -9081,8 +9092,9 @@ async fn read_ahead(
                 break Err(anyhow!(NO_STATUS))
             }
             Ok(None) => {
+                let has_left = length.is_some() || has_left();
                 let is_cancelled = !response.is_end_stream()
-                    && can_be_cancelled(response.version(), response.headers(), upload);
+                    && can_be_cancelled(response.version(), response.headers(), has_left);
                 match ended_early(length, body.len(), is_cancelled) {
                     Some(why) => break Err(anyhow!(why)),
                     None => break Ok(Some(trailers)),
@@ -9782,8 +9794,9 @@ async fn finish_buffered_http_exchange(
             let (response_bytes, ended) = match read {
                 Some(read) => read,
                 None => {
-                    read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES)
-                        .await
+                    let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
+                    let has_left = has_left(meta.request_capture.body_size, None);
+                    read_response_body_limited(response, limit, has_left).await
                 }
             };
             let (trailers, cut) = match ended {
@@ -14171,7 +14184,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let (body, cut) = super::read_response_body_limited(response, 1 << 20).await;
+        let (body, cut) = super::read_response_body_limited(response, 1 << 20, true).await;
         let error = cut.expect_err("the body has no end");
         assert!(body.starts_with(b"aa"), "what came is kept");
         let elapsed = started.elapsed();
@@ -14334,7 +14347,7 @@ mod tests {
             let raw = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\nabcd").leak();
             let response = response_from_raw(raw.as_bytes()).await;
 
-            let (body, cut) = read_response_body_limited(response, 3).await;
+            let (body, cut) = read_response_body_limited(response, 3, true).await;
 
             assert_eq!(body.as_ref(), b"abc", "{framing}");
             assert!(cut.unwrap_err().to_string().contains("exceeds 3 bytes"));
@@ -14351,12 +14364,12 @@ mod tests {
         sender.send(Ok(Bytes::from("tick 1\n"))).unwrap();
         let wait = Some(Duration::from_millis(100));
 
-        let read = read_ahead(&mut response, 1 << 20, wait, None).await;
+        let read = read_ahead(&mut response, 1 << 20, wait, || true).await;
 
         assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 1\n"), None));
         sender.send(Ok(Bytes::from("tick 2\n"))).unwrap();
         drop(sender);
-        let read = read_ahead(&mut response, 1 << 20, wait, None).await;
+        let read = read_ahead(&mut response, 1 << 20, wait, || true).await;
         let whole = Some(HeaderMap::new());
         assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 2\n"), whole));
     }

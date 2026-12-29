@@ -1422,7 +1422,11 @@ async fn an_answer_that_is_cancelled_is_none_that_came_whole() {
     fn end(stream: u32) -> Vec<u8> {
         frame(DATA, END_STREAM, stream, b"a part")
     }
-    let answers: [(fn(u32) -> Vec<u8>, &str); 8] = [
+    // SETTINGS that let more of each request come.
+    fn more() -> Vec<u8> {
+        frame(SETTINGS, 0, 0, &[0, 4, 0, 32, 0, 0])
+    }
+    let answers: [(fn(u32) -> Vec<u8>, &str); 9] = [
         (
             |id| [head(0, id, &LONG), part(id), reset(id, 8)].concat(),
             "6 of 700 bytes",
@@ -1450,6 +1454,11 @@ async fn an_answer_that_is_cancelled_is_none_that_came_whole() {
             "",
         ),
         (|id| head(END_STREAM, id, &UNTOLD), ""),
+        // The rest of a long request is about to go out when it comes.
+        (
+            |id| [more(), head(0, id, &UNTOLD), end(id), reset(id, 0)].concat(),
+            "",
+        ),
     ];
     let (state, proxy) = start_proxy("h2-cancelled").await;
     for (at, (answer, expected)) in answers.into_iter().enumerate() {
@@ -1488,10 +1497,12 @@ async fn an_answer_that_is_cancelled_is_none_that_came_whole() {
         long.body = "x".repeat(1 << 20);
         (long.headers).retain(|it| !it.name.eq_ignore_ascii_case("content-length"));
         let uploaded = replay(long).await;
-        for (what, record) in [
-            ("relayed", &relayed),
-            ("replayed", &replayed),
-            ("uploaded", &uploaded),
+        // Beside one, a cancelled answer looks as a whole one does.
+        let told = Some(expected).filter(|it| it.contains(" of "));
+        for (what, record, expected) in [
+            ("relayed", &relayed, expected),
+            ("replayed", &replayed, expected),
+            ("uploaded", &uploaded, told.unwrap_or_default()),
         ] {
             let why = record.cut_off().unwrap_or_default();
             assert_eq!(why.is_empty(), expected.is_empty(), "{at}, {what}: {why}");
