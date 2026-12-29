@@ -551,7 +551,7 @@ impl<'a> Answer<'a> {
         !call
             && (string.matches('`').count() % 2 == 1
                 || string.contains(r"\n\n")
-                || [" see ", " saw ", " get ", " got ", "What is "]
+                || [" see ", " saw ", " get ", " got ", "What is ", "What does "]
                     .iter()
                     .any(|words| string.ends_with(words)))
     }

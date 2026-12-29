@@ -814,6 +814,25 @@ Check the owner.
             ("Database dump exposed", "INSERT INTO users VALUES (1,'someone@example.com','«$2y$10$LONG»');"),
             ("Environment of a process in response", "{\"text\":\"PATH=/bin\\u0000DB_PASSWORD=«made-up»\\u0000HOME=/root\"}"),
             ("phpinfo() page exposed", "<tr><td class=\"e\">DB_PASSWORD </td><td class=\"v\">«made-up» </td></tr>"),
+            // A table has them under a name in its first line, whatever they
+            // are and whatever the finding is about.
+            ("Passwords in a table in response", "id,name,password\n1,Ann,«made-up-7Q»\n2,Bob,«sunshine»\n3,\"Carl, C\",\"«a,\"\"b»\"\n4,Dan,«1»\n5,Eve,\n6,Finn"),
+            ("A list of users", "login;pwd_hash;role\nann;«made up»;admin"),
+            // A type stands between the name and the value.
+            ("TypeScript source code in response", "const password: string = '«made-up»';\nexport const DB_PASSWORD = `«made-up»`;\nif (password === '«made-up»') {}"),
+            ("Rust source code in response", "pub const PASSWORD: &str = \"«made-up»\";"),
+            ("Clojure source code in response", "(ns shop.db)\n(def password \"«made-up»\")"),
+            ("Go source code in response", "var password string = \"«made-up»\""),
+            ("Swift source code in response", "let password: String = \"«made-up»\""),
+            // The files with a login in them, each in its own form.
+            ("Login in a settings file exposed", ": PSK \"«made up»\"\nann : EAP \"«made-up»\"\n: RSA a.key \"«made-up»\""),
+            ("Login in a settings file exposed", "network={\n\tssid=\"shop\"\n\tpsk=\"«made-up»\"\n}"),
+            ("Login in a settings file exposed", "requirepass «made-up»\nmasterauth «made-up»"),
+            ("Login in a settings file exposed", "<Host>db01</Host>\n<Pass encoding=\"base64\">«bWFkZQ==»</Pass>"),
+            ("WireGuard key in response", "PrivateKey = «bWFkZS11cA=»\nPublicKey = bWFk\nPresharedKey = «bWFkZS11cA=»"),
+            ("Settings of a Java app exposed", "<property name=\"password\"><value>«made-up»</value></property>"),
+            ("Password in XML in response", "<a><user>ann</user><password>«made up»</password><Token>«a»</Token></a>"),
+            ("Environment of a process exposed", "SMTP_HOST=db01\nSMTP_PW=«made-up»"),
             // It is about no file, and says so of itself.
             ("Verbose answer", "password = 'made-up'"),
         ] {

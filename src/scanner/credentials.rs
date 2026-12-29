@@ -103,14 +103,24 @@ static NAMED: LazyLock<Regex> = LazyLock::new(|| {
 /// A password under its name in XML: an element, a property with a name, and
 /// the pairs of a property list and of `web.xml`. The rule for passwords reads
 /// an attribute.
-static PASSWORD_IN_XML: LazyLock<Regex> = LazyLock::new(|| {
-    const NAME: &str = r"[\w.:-]*(?:passphrase|passw(?:or)?d|pwd)";
-    const VALUE: &str = r"\s*(?:<!\[CDATA\[)?([^<>\s\]]{8,200})(?:\]\]>)?\s*</";
+static PASSWORD_IN_XML: LazyLock<Regex> =
+    LazyLock::new(|| under_a_name_in_xml("(?:passphrase|passw(?:or)?d|pwd)", r"[^<>\s\]]{8,200}"));
+/// More names and each value, for a report.
+static SECRET_IN_XML: LazyLock<Regex> = LazyLock::new(|| {
+    under_a_name_in_xml(
+        r"(?:pass(?:phrase|w(?:or)?d)?|pwd|secret|token|psk)",
+        "[^<>]*?",
+    )
+});
+
+fn under_a_name_in_xml(name: &str, value: &str) -> Regex {
+    let name = format!(r"[\w.:-]*{name}");
+    let element = format!(r"\s*(?:<!\[CDATA\[)?({value})(?:\]\]>)?\s*</");
     Regex::new(&format!(
-        r#"(?i)<{NAME}(?:\s[^<>]*)?>\s*(?:<value>)?{VALUE}|<[\w:.-]+\s(?:[^<>]{{0,200}}\s)?(?:name|key)="{NAME}"(?:\s+value="([^"<>\s]{{8,200}})"|\s*>\s*(?:<value>)?{VALUE})|<(?:key|name|param-name|env-entry-name)>\s*{NAME}\s*</[\w-]+>\s*<(?:string|value|param-value|env-entry-value)>{VALUE}"#
+        r#"(?i)<{name}(?:\s[^<>]*)?>\s*(?:<value>)?{element}|<[\w:.-]+\s(?:[^<>]{{0,200}}\s)?(?:name|key)="{name}"(?:\s+value="({value})"|\s*>\s*(?:<value>)?{element})|<(?:key|name|param-name|env-entry-name)>\s*{name}\s*</[\w-]+>\s*<(?:string|value|param-value|env-entry-value)>{element}"#
     ))
     .expect("valid XML")
-});
+}
 
 /// The base point times this number is the public key: 32 bytes, so the last
 /// letter has only two of its six bits.
@@ -122,39 +132,178 @@ static WIREGUARD: LazyLock<Regex> = LazyLock::new(|| {
 /// Whether somebody wrote this value: no encrypted one, no stand-in, and no
 /// word that a form shows beside its field.
 fn is_a_password(value: &str) -> bool {
+    let wrapped = |open: char, close: char| value.starts_with(open) && value.ends_with(close);
     password_value_looks_like_secret(value, true, false)
         && !secret_candidate_is_masked(value)
-        && !(value.starts_with('{') && value.ends_with('}'))
-        && !value.chars().all(char::is_alphabetic)
-        && !value.starts_with("${")
-        // When it was changed.
+        && !is_a_hash(value)
+        && !wrapped('{', '}')
+        && !wrapped('(', ')')
+        // A word, and the name of a field or of a constant.
+        && !value.chars().all(|it| it.is_alphabetic() || it == '_')
+        // A number, and when it was changed.
+        && value.contains(char::is_alphabetic)
         && !(value.len() > 9 && value.as_bytes()[4] == b'-' && value.as_bytes()[7] == b'-'
             && value.as_bytes()[..4].iter().all(u8::is_ascii_digit))
+        // Where a vault or an app has it, and a label.
+        && !["${", "vault:", "@string/"].iter().any(|it| value.starts_with(it))
+        && !value.ends_with(':')
+}
+
+/// Whether a value is what a server keeps in place of a password.
+fn is_a_hash(value: &str) -> bool {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:\$(?:2[abxy]|argon2\w*|pbkdf2[\w-]*|scrypt|[156yPHS]|apr1)\$|\$P\$|",
+            r"(?:pbkdf2|bcrypt|argon2|scrypt|sha\d+|md5)[\w:$-]*[:$]|",
+            r"\{(?:S?SHA\d*|S?MD5|CRYPT|PBKDF2)[^}]*\}).{8}",
+        ))
+        .expect("valid forms")
+    });
+    FORM.is_match(value)
+        || matches!(value.len(), 32 | 40 | 56 | 64 | 96 | 128)
+            && value.bytes().all(|it| it.is_ascii_hexdigit())
+}
+
+/// `has_password`, `resetPassword`, `hint_password`: a flag, a link or a label.
+fn is_about_a_password(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "chang",
+        "confirm",
+        "digest",
+        "enter_pass",
+        "enterpass",
+        "expir",
+        "forgot",
+        "has_",
+        "haspass",
+        "hint",
+        "input",
+        "invalid",
+        "label",
+        "must",
+        "requir",
+        "reset",
+        "show",
+        "wrong",
+    ]
+    .iter()
+    .any(|it| name.contains(it))
+}
+
+/// The cells of a table under the names that count, and whether their row has
+/// as many cells as the first line.
+fn cells_under(
+    body: &str,
+    mut counts: impl FnMut(&str, &[String]) -> bool,
+) -> Vec<(Range<usize>, bool)> {
+    let first = body.split('\n').next().unwrap_or("");
+    // One cell alone is a list of words.
+    let count = |by: &char| first.matches(*by).count();
+    let by = [',', ';', '\t', '|'].into_iter().max_by_key(count);
+    // `| user | password |` is an example in Markdown.
+    let is_one = first.len() < 4000 && !first.starts_with('|');
+    let Some(by) = by.filter(|by| is_one && count(by) > 0) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = first
+        .split(by)
+        .map(|it| {
+            it.trim_matches(['\u{feff}', ' ', '"', '\'', '\r'])
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let which: Vec<bool> = names.iter().map(|name| counts(name, &names)).collect();
+    let mut found = Vec::new();
+    if !which.contains(&true) {
+        return found;
+    }
+    let (bytes, by) = (body.as_bytes(), by as u8);
+    let mut at = first.len() + 1;
+    while at < bytes.len() {
+        let (mut cell, row) = (0, found.len());
+        loop {
+            let ends = |it: &u8| *it == by || *it == b'\n';
+            let rest = &bytes[at..];
+            let mut from = rest.iter().take_while(|it| **it == b' ').count();
+            let mut to = rest.iter().position(ends).unwrap_or(rest.len());
+            // A quoted cell has separators and lines of its own.
+            let mut next = to;
+            if rest.get(from) == Some(&b'"') {
+                let mut inside = from + 1;
+                while let Some(quote) = rest[inside..].iter().position(|it| *it == b'"') {
+                    inside += quote + 1;
+                    if rest.get(inside) != Some(&b'"') {
+                        (from, to) = (from + 1, inside - 1);
+                        let after = rest[inside..].iter().position(ends);
+                        next = after.map_or(rest.len(), |it| inside + it);
+                        break;
+                    }
+                    inside += 1;
+                }
+            }
+            let value = body[at + from.min(to)..at + to].trim_end();
+            if which.get(cell) == Some(&true) && !value.is_empty() {
+                let from = at + from.min(to);
+                found.push((from..from + value.len(), true));
+            }
+            cell += 1;
+            at += next + 1;
+            if bytes.get(at - 1) != Some(&by) {
+                break;
+            }
+        }
+        found[row..]
+            .iter_mut()
+            .for_each(|it| it.1 = cell == names.len());
+    }
+    found
 }
 
 /// The passwords in a table whose first line says which cell has them.
-fn in_a_table(body: &str) -> Option<Vec<Range<usize>>> {
-    let first = body.lines().next().filter(|it| it.len() < 4000)?;
-    let count = |by: &char| first.matches(*by).count();
-    let by = [',', ';', '\t', '|'].into_iter().max_by_key(count)?;
-    let bare = |cell: &str| cell.trim_matches(['\u{feff}', ' ', '"', '\'']).to_string();
-    let which = first.split(by).position(|cell| {
-        let name = bare(cell).to_ascii_lowercase();
+fn in_a_table(body: &str) -> Vec<Range<usize>> {
+    let cells = cells_under(body, |name, names| {
         let ends = ["passphrase", "password", "passwd", "pwd"];
-        ends.iter().any(|it| name.ends_with(it)) && !name.contains(' ')
-    })?;
-    // One cell alone is a list of words.
-    let cells = first.split(by).count();
-    let rows = body.lines().skip(1).filter(|_| cells > 1);
-    let found = rows.filter_map(|row| {
-        // A comma inside quotes shifts the cells behind it.
-        let cell = row.split(by).nth(which)?;
-        let value = bare(cell);
-        let is_one = row.split(by).count() == cells && is_a_password(&value);
-        let at = cell.as_ptr() as usize - body.as_ptr() as usize + cell.find(&value)?;
-        is_one.then(|| at..at + value.len())
+        ends.iter().any(|it| name.ends_with(it))
+            && !name.contains(' ')
+            && !is_about_a_password(name)
+            // It says whose they are. `rank,password` is a list of words.
+            && names.iter().any(|it| {
+                ["user", "login", "mail", "account", "name", "host", "server", "url", "site"]
+                    .iter()
+                    .any(|of| it.contains(of))
+                    || it == "id"
+                    || it.ends_with("_id")
+                    || !it.is_ascii()
+            })
     });
-    Some(found.collect())
+    let whole = cells.into_iter().filter(|it| it.1);
+    whole.map(|it| it.0).collect()
+}
+
+/// What a report leaves out of a table: each cell under a name of a secret,
+/// whatever it is.
+pub(super) fn secret_cells(body: &str) -> Vec<Range<usize>> {
+    let cells = cells_under(body, |name, _| {
+        [
+            "pass", "pwd", "secret", "token", "hash", "salt", "api_key", "apikey",
+        ]
+        .iter()
+        .any(|it| name.contains(it))
+    });
+    cells.into_iter().map(|it| it.0).collect()
+}
+
+/// The secrets under their names in XML, and the keys of a VPN.
+pub(super) fn secret_fields(text: &str) -> Vec<Range<usize>> {
+    static KEYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:Private|Preshared)Key[ \t]*=[ \t]*([^\s\\"]+)"#).expect("valid keys")
+    });
+    let signs = [&*SECRET_IN_XML, &*KEYS].into_iter();
+    let found = signs.flat_map(|sign| sign.captures_iter(text));
+    found
+        .filter_map(|it| it.iter().skip(1).flatten().next().map(|it| it.range()))
+        .collect()
 }
 
 /// Where a text has the secrets that a finding of this title is about.
@@ -180,13 +329,11 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         found
     };
     match title {
-        PASSWORD_HASH => of(&HASH, &[2, 3]),
+        PASSWORD_HASH => [of(&HASH, &[2, 3]), secret_fields(text)].concat(),
         ONE_TIME => of(&NAMED, &[4, 5]),
         BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
         PRIVATE_JWK => of(&PARTS, &[1]),
-        IN_XML => of(&PASSWORD_IN_XML, &[1, 2, 3, 4]),
-        VPN_KEY => of(&WIREGUARD, &[1]),
-        IN_A_TABLE => in_a_table(text).unwrap_or_default(),
+        IN_XML | VPN_KEY => secret_fields(text),
         _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
         _ => Vec::new(),
     }
@@ -344,8 +491,11 @@ fn password_of_a_file(
 ) -> Option<ScannerFinding> {
     let starts = body.trim_start_matches('\u{feff}').trim_start();
     let mut left = MOST_SEARCHED;
+    let mut hashes = 0;
     let mut is_real = |at: &Range<usize>| {
-        is_a_password(&body[at.clone()]) && !request_names(record, &body[at.clone()], &mut left)
+        let value = &body[at.clone()];
+        hashes += usize::from(is_a_hash(value));
+        is_a_password(value) && !request_names(record, value, &mut left)
     };
     if starts.starts_with('<') {
         if !["pass", "pwd"].iter().any(|it| contains_ascii_ci(body, it)) {
@@ -355,18 +505,26 @@ fn password_of_a_file(
             let opened = body[..at].rfind(open);
             opened.is_some_and(|from| !body[from..at].contains(close))
         };
-        let shown = PASSWORD_IN_XML
-            .captures_iter(body)
-            .take(20)
-            .find_map(|it| {
-                let (whole, value) = (it.get(0)?, it.iter().skip(1).flatten().next()?);
-                // An example, and what a person wrote.
-                let told = is_open(whole.start(), "<!--", "-->")
-                    || is_open(whole.start(), "<![CDATA[", "]]>");
-                (!told && is_real(&value.range())).then_some(whole.start()..value.start())
-            })?;
+        let mut hash = None;
+        let shown = PASSWORD_IN_XML.captures_iter(body).take(20).find_map(|it| {
+            let (whole, value) = (it.get(0)?, it.iter().skip(1).flatten().next()?);
+            let shown = whole.start()..value.start();
+            // An example, and what a person wrote.
+            let told = is_open(whole.start(), "<!--", "-->")
+                || is_open(whole.start(), "<![CDATA[", "]]>")
+                || is_about_a_password(&body[shown.clone()]);
+            if !told && is_a_hash(value.as_str()) {
+                hash.get_or_insert(shown.clone());
+            }
+            (!told && is_real(&value.range())).then_some(shown)
+        });
+        let is_a_hash = shown.is_none();
+        let shown = shown.or(hash)?;
         if answer.is_of_others() {
             return None;
+        }
+        if is_a_hash {
+            return Some(hashes_of(record, hashes, &body[shown]));
         }
         return Some(make_finding(
             record,
@@ -380,7 +538,11 @@ fn password_of_a_file(
     if starts.starts_with(['{', '[']) {
         return None;
     }
-    let first = in_a_table(body)?.into_iter().find(is_real)?;
+    let names = truncate_evidence(body.lines().next().unwrap_or(""), 120);
+    let first = in_a_table(body).into_iter().find(is_real);
+    if first.is_none() && hashes == 0 {
+        return None;
+    }
     let path = record.path.to_ascii_lowercase();
     let is_a_form = ["example", "sample", "template"]
         .iter()
@@ -388,6 +550,9 @@ fn password_of_a_file(
     if is_a_form || answer.is_of_others() {
         return None;
     }
+    let Some(first) = first else {
+        return Some(hashes_of(record, hashes, &names));
+    };
     let row = body[..first.start].matches('\n').count();
     Some(make_finding(
         record,
@@ -395,7 +560,7 @@ fn password_of_a_file(
         "disclosure",
         IN_A_TABLE,
         format!("The first line names a column of passwords, and line {} has one that can be read. Whoever has the table signs in as those users.", row + 1),
-        truncate_evidence(body.lines().next().unwrap_or(""), 120),
+        names,
     ))
 }
 
@@ -536,18 +701,22 @@ fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFindin
         first.get_or_insert(hash.get(0)?.start()..value.start() + form);
         found.insert(value.as_str());
     }
-    let detail = match found.len() {
+    Some(hashes_of(record, found.len(), &body[first?]))
+}
+
+fn hashes_of(record: &TransactionRecord, many: usize, shown: &str) -> ScannerFinding {
+    let detail = match many {
         1 => "The answer has the hash of a password. Whoever gets it can guess the password without asking the server.".to_string(),
         many => format!("The answer has the hashes of {many} passwords. Whoever gets them can guess the passwords without asking the server."),
     };
-    Some(make_finding(
+    make_finding(
         record,
         Severity::High,
         "disclosure",
         PASSWORD_HASH,
         detail,
-        &body[first?],
-    ))
+        shown,
+    )
 }
 
 /// The code or the link that proves who has the phone or the address, in the
@@ -1207,6 +1376,12 @@ mod tests {
             "<user><passwordExpired>made-up-word-7Q</passwordExpired></user>",
             "<element name=\"password\" type=\"xs:string\"/>",
             "<resources><string name=\"password\">Kennwort</string></resources>",
+            "<resources><string name=\"password\">@string/pw_label</string></resources>",
+            "<resources><string name=\"hint_password\">At_least_8</string></resources>",
+            "<config><resetPassword>by-email-1</resetPassword></config>",
+            "<form><field name=\"password\">text_field</field></form>",
+            "<EditText android:inputType=\"textPassword\" name=\"password\" value=\"pw-hint-1\"/>",
+            "<a:Password Type=\"http://example.com/#PasswordDigest\">bWFkZS11cC13b3JkLTdR</a:Password>",
         ] {
             assert_eq!(titles(XML, body, "-"), [""; 0], "{body}");
         }
@@ -1224,7 +1399,7 @@ mod tests {
             format!("\u{feff}{}", row(",")),
         ] {
             assert_eq!(titles("text/csv", &body, "made-up"), [IN_A_TABLE], "{body}");
-            let hidden = secrets(&body, IN_A_TABLE);
+            let hidden = secret_cells(&body);
             let hidden: Vec<_> = hidden.into_iter().map(|it| &body[it]).collect();
             assert_eq!(hidden, ["made-up-7Q", "made-up-8Z"], "{body}");
             assert_eq!(titles(HTML, &body, "-"), [""; 0], "{body}");
@@ -1237,8 +1412,30 @@ mod tests {
             "id,email,password_changed\n1,ann@example.com,2026-01-02\n",
             "Your password, please\nmade-up,made-up-7Q\n",
             "password\nmade-up-7Q\n",
+            // What stands for one, and a column that says something of it.
+            "id,email,password\n1,ann@example.com,(hidden)\n",
+            "id,email,password\n1,ann@example.com,vault:v1:bWFkZS11cA==\n",
+            "id,email,password\n1,ann@example.com,12/29/2026\n",
+            "id,email,password\n1,ann@example.com,1735430400\n",
+            "id,email,has_password\n1,ann@example.com,enabled_2fa\n",
+            "id,email,must_change_password\n1,ann@example.com,next-login-1\n",
+            "key,forgot_password\nde,Passwort-vergessen-1?\n",
+            "rank,password\n1,password1\n2,made-up-7Q\n",
+            "| user | password |\n|---|---|\n| ann | made-up-7Q |\n",
         ] {
             assert_eq!(titles("text/csv", body, "-"), [""; 0], "{body}");
+        }
+        // Nobody signs in with a hash, but it can be guessed.
+        for hash in [
+            "$2y$10$abcdefghijklmnopqrstuuJ6cPOt8N5p1h1c4bYyY8sH9kE4XjTqW".to_string(),
+            "0123456789abcdef".repeat(2),
+            "0123456789abcdef".repeat(4),
+            "pbkdf2_sha256$260000$abc$bWFkZS11cC13b3Jk".to_string(),
+        ] {
+            let body = format!("id,email,password\n1,ann@example.com,{hash}\n");
+            assert_eq!(titles("text/csv", &body, &hash), [PASSWORD_HASH], "{body}");
+            let body = format!("<?xml version=\"1.0\"?><user><password>{hash}</password></user>");
+            assert_eq!(titles("text/xml", &body, &hash), [PASSWORD_HASH], "{body}");
         }
         let form = listed(("GET", "/import-template.csv", ""), "text/csv", &row(","));
         assert!(form.is_empty(), "{form:?}");
