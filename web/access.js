@@ -161,7 +161,7 @@
         mine.counts = counts;
         const on = new Map(boxes().map((box) => [box.value, box.checked]));
         els.Whom.replaceChildren(
-          element("span", "recon-help", "Send as"),
+          element("span", "", "Send as"),
           ...counts.accounts.map((name) => box(`as:${name}`, name, on.get(`as:${name}`) || false)),
           box(NOBODY, "Signed out", on.get(NOBODY) ?? true),
           ...(counts.cache_requests ? [box(CACHE, "Through a cache", on.get(CACHE) || false)] : []),
@@ -175,7 +175,7 @@
     // For the request with this id, or for all that HTTP history shows.
     async function ask(id) {
       const mine = asked = { session: app.sessionId(), id, all: [], requests: [], counts: null, busy: false, focus: document.activeElement };
-      const row = app.row(id), cancel = els.Form.querySelector("[data-close]");
+      const row = app.row(id) || open?.rows.find((it) => it.request === id), cancel = els.Form.querySelector("[data-close]");
       const what = row ? `${row.method} ${nameOf({ ...row, path: row.path.split("?")[0] })}` : "This request";
       els.Which.replaceChildren(element("p", "recon-help", what));
       els.Whom.replaceChildren();

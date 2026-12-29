@@ -259,6 +259,16 @@ test("a check has a column for what a cache gives away", async () => {
   assert.equal(f.get("accessRows").querySelectorAll("tr").length, 1);
 });
 
+test("a request of a check has its name, also where HTTP does not show it", async () => {
+  const f = fixture({ checks: [{ ...summary(), rows: ROWS }] });
+  f.app.showScreen();
+  await settle();
+  await f.controller.ask("q7");
+  assert.equal(f.get("accessWhich").children[0].textContent, "GET /invoices/7");
+  await f.controller.ask("gone");
+  assert.equal(f.get("accessWhich").children[0].textContent, "This request");
+});
+
 test("a request with nothing to check cannot be sent", async () => {
   const f = fixture({ preview: { endpoints: 0, accounts: [], left_out: { method: 1 } }, shown: ["q2"] });
   await f.controller.ask("q2");
