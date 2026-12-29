@@ -249,11 +249,30 @@ fn the_values_of_a_request() {
 
 #[tokio::test]
 async fn a_value_that_reacts_is_told_with_its_proof() {
-    let cases: [(&str, Page, &str, &str); 12] = [
+    let cases: [(&str, Page, &str, &str); 14] = [
         // `LIKE '%<q>%'`: with two quotes it looks for one, and has no result.
         (
             "/search?q=shoe",
             |q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q)),
+            "q reacts to a quote",
+            "' gives 500, '' gives 200",
+        ),
+        // A page that has the length of what it got, or that of what it is.
+        (
+            "/search?q=shoe",
+            |q, _| match between_quotes(q, '\'') {
+                Some(_) => page(format!("<p>{} letters</p>", q.len())),
+                None => sql_error(),
+            },
+            "q reacts to a quote",
+            "' gives 500, '' gives 200",
+        ),
+        (
+            "/search?q=shoe",
+            |q, _| match between_quotes(q, '\'') {
+                Some(q) => Json(json!({ "length": q.len(), "q": q })).into_response(),
+                None => sql_error(),
+            },
             "q reacts to a quote",
             "' gives 500, '' gives 200",
         ),
@@ -429,7 +448,7 @@ async fn nothing_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let moves = "1 value unclear: the page changes by itself.";
-    let cases: [(&str, &str, Page, &str); 17] = [
+    let cases: [(&str, &str, Page, &str); 19] = [
         (
             "a search that echoes",
             "/search?q=shoe",
@@ -458,6 +477,21 @@ async fn nothing_is_written_in_doubt() {
             |q, _| match between_quotes(q, '\'') {
                 Some(_) => results("shoe"),
                 None => status(406, "Blocked"),
+            },
+            nothing,
+        ),
+        (
+            "the length of it",
+            "/a?q=shoe",
+            |q, _| page(format!("<p>{} letters</p>", q.len())),
+            nothing,
+        ),
+        (
+            "the length of it, up to a limit",
+            "/a?q=shoe",
+            |q, _| match q.len() {
+                0..=5 => page(format!("<p>{} letters</p>", q.len())),
+                _ => status(400, "Too long"),
             },
             nothing,
         ),

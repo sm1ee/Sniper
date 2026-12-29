@@ -40,7 +40,7 @@ use crate::{
         percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
     },
     recheck::{self, FindingCheck, Shows},
-    response_changes::{compare, members, text, Stopped},
+    response_changes::{compare, members, text, Change, Stopped},
     scanner::{
         percent_decode, returned_input, ScannerFinding, Severity, AGENT_RULE_PREFIX, INPUTS,
     },
@@ -402,12 +402,20 @@ fn echo(texts: &[&str]) -> Regex {
     Regex::new(&format!("(?i)(?:{})+", texts.join("|"))).expect("a valid pattern")
 }
 
-/// Whether two answers are the same but for what was sent. None when nobody can
-/// tell.
+/// The lengths that a page can show of a value with `text` behind it. What reads
+/// two signs as one counts half of them.
+fn lengths(value: &str, text: &str) -> Vec<usize> {
+    let of = |value: usize| [value + text.len(), value + text.len() / 2];
+    [value.len(), value.chars().count()].map(of).concat()
+}
+
+/// Whether two answers are the same but for what was sent, and for its length
+/// where `lengths` has those of the two. None when nobody can tell.
 fn is_like(
     one: &TransactionRecord,
     other: &TransactionRecord,
     echo: &Regex,
+    lengths: &[Vec<usize>; 2],
     by_status: bool,
 ) -> Option<bool> {
     let leads_to = |record: &TransactionRecord| {
@@ -435,7 +443,14 @@ fn is_like(
         None | Some(Stopped::ManyChanges) => {}
         Some(_) => return None,
     }
-    let is_like = in_body(&found).all(|it| it.noise || is_time_spent(&it.at));
+    let shows = |text: &Option<String>, of: &[usize]| {
+        let number = text.as_ref().and_then(|it| it.parse().ok());
+        number.is_some_and(|it| of.contains(&it))
+    };
+    // Both have to be the length of their own value: `5 results` are none.
+    let [was, is] = lengths;
+    let is_length = |it: &Change| shows(&it.old, was) && shows(&it.new, is);
+    let is_like = in_body(&found).all(|it| it.noise || is_time_spent(&it.at) || is_length(it));
     Some(is_like)
 }
 
@@ -636,10 +651,21 @@ impl Asker {
         other: &Answer,
         echo: &Regex,
     ) -> Option<bool> {
+        self.alike_but(one, other, echo, Default::default()).await
+    }
+
+    /// The same where a page can show how long each of the two values is.
+    async fn alike_but(
+        &mut self,
+        one: &Answer,
+        other: &Answer,
+        echo: &Regex,
+        lengths: [Vec<usize>; 2],
+    ) -> Option<bool> {
         let (one, other, echo) = (Arc::clone(one), Arc::clone(other), echo.clone());
         let by_status = self.by_status.is_some();
         // A long body takes a while to read.
-        let like = move || is_like(&one, &other, &echo, by_status);
+        let like = move || is_like(&one, &other, &echo, &lengths, by_status);
         let like = tokio::task::spawn_blocking(like).await.ok().flatten();
         if like.is_none() {
             self.doubt = Some("its answers cannot be compared".to_string());
@@ -876,9 +902,9 @@ impl Run {
                         0 => {
                             let was = shown.as_ref().map(|(it, _)| it.status);
                             was.is_none_or(|it| it == answer.status)
-                                && self.is_open(asked, &answer, echo, plain).await?
+                                && self.is_open(asked, &answer, text, echo, plain).await?
                         }
-                        _ => self.is_closed(asked, &answer, echo, plain).await,
+                        _ => self.is_closed(asked, &answer, text, echo, plain).await,
                     };
                     answers[at] = Some(answer);
                 }
@@ -900,13 +926,17 @@ impl Run {
         &mut self,
         asked: &mut Asked,
         answer: &Answer,
+        text: &str,
         echo: &Regex,
         plain: bool,
     ) -> Result<bool, Ended> {
         // A filter in front stops the sign, and the app does not see it.
         let is_filter = matches!(answer.status, Some(403 | 406));
-        if is_filter && answer.status != asked.base.status
-            || self.asker.alike(&asked.base, answer, echo).await != Some(false)
+        let beside = |other: &str| [other, text].map(|it| lengths(&asked.input.value, it));
+        let (as_it_is, with_word) = (beside(""), beside(&asked.word));
+        let base = &asked.base;
+        if is_filter && answer.status != base.status
+            || self.asker.alike_but(base, answer, echo, as_it_is).await != Some(false)
         {
             return Ok(false);
         }
@@ -918,7 +948,10 @@ impl Run {
             asked.plain = self.asker.send(&asks).await?;
         }
         Ok(match &asked.plain {
-            Some(plain) => self.asker.alike(plain, answer, echo).await == Some(false),
+            Some(plain) => {
+                let like = self.asker.alike_but(plain, answer, echo, with_word);
+                like.await == Some(false)
+            }
             None => false,
         })
     }
@@ -927,12 +960,16 @@ impl Run {
         &mut self,
         asked: &Asked,
         answer: &Answer,
+        text: &str,
         echo: &Regex,
         plain: bool,
     ) -> bool {
         let plain = asked.plain.as_ref().filter(|_| plain);
-        for like in [Some(&asked.base), plain].into_iter().flatten() {
-            if self.asker.alike(like, answer, echo).await == Some(true) {
+        let base = Some((&asked.base, ""));
+        let plain = plain.map(|it| (it, &*asked.word));
+        for (like, behind) in [base, plain].into_iter().flatten() {
+            let lengths = [behind, text].map(|it| lengths(&asked.input.value, it));
+            if self.asker.alike_but(like, answer, echo, lengths).await == Some(true) {
                 return true;
             }
         }
