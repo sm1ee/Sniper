@@ -156,7 +156,9 @@ fn secret_setting(
     let to = next_char_boundary(body, (end + 260).min(body.len()));
     let value = VALUE.captures(&body[end..to])?.get(1)?;
     let secret = value.as_str();
-    if !generic_secret_value_looks_like_secret(secret)
+    // A key has no other letters, and the evidence ends after four of its bytes.
+    if !secret.is_ascii()
+        || !generic_secret_value_looks_like_secret(secret)
         || stands_in_for_a_secret(secret)
         || !secret.bytes().any(|byte| byte.is_ascii_digit())
         // A template's variable, a path, or where a vault has it.

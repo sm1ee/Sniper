@@ -16876,6 +16876,176 @@ mod tests {
         }
     }
 
+    // An offset that fell into a letter of several bytes ended the scan of the
+    // row: whoever runs the site could keep a row out of the scan.
+    #[test]
+    fn a_letter_of_several_bytes_beside_any_sign_ends_no_scan() {
+        const JSON: &str = "application/json";
+        const JS: &str = "application/javascript";
+        const HTML: &str = "text/html";
+        let setting = "Secret in a setting in response";
+        let hash = "Password hash in response";
+        let code = "One-time code or reset link in the answer";
+        let secret = "Zk3vQ9pLx7Rt2WmN8sYb";
+        let long = secret.repeat(3);
+        let part = |text: &str| URL_SAFE_NO_PAD.encode(text);
+        let supabase = format!(
+            "{}.{}.{long}",
+            part(r#"{"alg":"HS256"}"#),
+            part(r#"{"iss":"supabase","ref":"a","role":"service_role"}"#)
+        );
+        let bcrypt = format!("$2y$10$N9qo8uLOickgx2ZMRZoMye{}", &long[..31]);
+        let bodies = [
+            (200, setting, JSON, format!(r#"{{"userSecret":"{secret}"}}"#)),
+            (200, setting, JS, format!("a={{user_secret:'{secret}'}}")),
+            (200, setting, JS, format!("var JWT_SECRET=`{secret}`;")),
+            (200, setting, JS, format!("a={{appPrivateKey: \"{secret}\"}}")),
+            (200, setting, JS, format!("a={{APP_PRIVATE_KEY:\"{secret}\"}}")),
+            (200, setting, HTML, format!("<script>app_private_key=\"{secret}\"</script>")),
+            (
+                200,
+                "Supabase service_role key in response",
+                JS,
+                format!("k=\"{supabase}\";"),
+            ),
+            (
+                200,
+                "Basic credentials in response",
+                JS,
+                format!("h={{Authorization:\"Basic {}\"}}", STANDARD.encode("svc:Nq72kLm0xZ")),
+            ),
+            (
+                200,
+                "Basic credentials in response",
+                JS,
+                "a=btoa(\"svc:Nq72kLm0xZ\")".to_string(),
+            ),
+            (200, hash, JSON, format!(r#"{{"passwordHash":"{bcrypt}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"$argon2id$v=19$m=65536,t=3,p=4${long}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"pbkdf2:sha256:600000${long}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"scrypt:32768:8:1${long}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"$P$B{}"}}"#, &long[..31])),
+            (200, hash, JSON, format!(r#"{{"password_digest":"{}"}}"#, "9f86d081".repeat(8))),
+            (200, code, JSON, r#"{"otp":"482913"}"#.to_string()),
+            (200, code, JSON, r#"{"smsCode":482913}"#.to_string()),
+            (200, code, JSON, format!(r#"{{"resetToken":"{secret}"}}"#)),
+            (
+                200,
+                code,
+                JSON,
+                format!(r#"{{"resetUrl":"https://example.com/r?t={secret}"}}"#),
+            ),
+            (
+                200,
+                "Private key of a JWK in response",
+                JSON,
+                format!(r#"{{"keys":[{{"kty":"EC","d":"{long}"}}]}}"#),
+            ),
+            (
+                200,
+                "Private key of a JWK in response",
+                JSON,
+                format!(r#"{{"k":"{long}","kty":"oct"}}"#),
+            ),
+            (
+                200,
+                "Password detected in response",
+                HTML,
+                r#"<pre><code>{"password": "S3cur3P@ss!"}</code></pre>"#.to_string(),
+            ),
+            (
+                200,
+                "HTML comment contains 'password'",
+                HTML,
+                "<p>a</p><!-- password: hunter2 -->".to_string(),
+            ),
+            (
+                200,
+                "",
+                HTML,
+                "<!-- wp:group {\"a\":1} --><!-- /.admin-token -->".to_string(),
+            ),
+            (
+                500,
+                failures::QUERY,
+                JSON,
+                r#"{"error":"MongoServerError: unknown operator: $foo"}"#.to_string(),
+            ),
+            (
+                200,
+                "",
+                JSON,
+                r#"{"a":"It says\n\n`MongoServerError: x` and \"b\""}"#.to_string(),
+            ),
+            (
+                500,
+                "SQL error message in error response",
+                "text/plain",
+                "You have an error in your SQL syntax; check the manual that".to_string(),
+            ),
+            (
+                500,
+                "Python traceback in error response",
+                "text/plain",
+                "Traceback (most recent call last):\n  File \"/a.py\", line 3, in b\n    c()\nKeyError: 1"
+                    .to_string(),
+            ),
+            (
+                500,
+                "PHP stack trace in response",
+                JSON,
+                r#"{"trace":[{"file":"/srv/a.php","line":31},{"file":"/srv/b.php","line":3}]}"#
+                    .to_string(),
+            ),
+        ];
+        let scan = |status: u16, kind: &str, body: &str| {
+            let record = make_record(vec![], vec![("content-type", kind)], body, status);
+            scan_transaction(&record, &ScannerConfig::default())
+        };
+        for (status, title, kind, body) in &bodies {
+            let titles: Vec<_> = scan(*status, kind, body)
+                .into_iter()
+                .map(|it| it.title)
+                .collect();
+            assert!(
+                title.is_empty() || titles.iter().any(|it| it == title),
+                "{body}: {titles:?}"
+            );
+            for letter in ["비", "🔑"] {
+                for (at, _) in body.char_indices().chain([(body.len(), ' ')]) {
+                    scan(
+                        *status,
+                        kind,
+                        &format!("{}{letter}{}", &body[..at], &body[at..]),
+                    );
+                }
+                // As far as a rule looks before and after a sign.
+                for shift in 0..letter.len() {
+                    let (far, shift) = (letter.repeat(1600), &"abc"[..shift]);
+                    scan(*status, kind, &format!("{far}{shift}{body}{shift}{far}"));
+                }
+            }
+        }
+        let paths = [
+            "/login?password=Nq72kLm0xZ&old_password=Zk3vQ9pLx7",
+            "/t?access_token=Zk3vQ9pLx7Rt2WmN8sYb&client_secret=Zk3vQ9pLx7Rt2WmN8sYb",
+            "/a;jsessionid=Zk3vQ9pLx7Rt2WmN8sYb?pwd=Nq72kLm0xZ#id_token=Zk3vQ9pLx7",
+        ];
+        let scan = |path: &str| {
+            let record = make_record(vec![], vec![], "", 200);
+            scan_transaction(&at("example.com", path, record), &ScannerConfig::default());
+        };
+        for path in paths {
+            for letter in ["비", "🔑"] {
+                for (at, _) in path.char_indices().chain([(path.len(), ' ')]) {
+                    scan(&format!("{}{letter}{}", &path[..at], &path[at..]));
+                }
+                let far = letter.repeat(60);
+                scan(&format!("/{far}{path}{far}"));
+            }
+        }
+    }
+
     #[test]
     fn a_password_or_a_token_of_a_sign_in_counts_in_the_address() {
         let listed = |path: &str| {
