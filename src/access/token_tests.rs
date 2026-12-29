@@ -942,7 +942,7 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
         (
             "in JSON, and nobody looks at a signature",
             |it| match it.token().filter(|it| it.claims["sub"] == "1042") {
-                Some(it) => json_of(json!({ "user": { "id": 1042, "email": "ada@example.com" }, "accessToken": it.text })),
+                Some(it) => json_of(json!({ "user": { "id": 1042, "plan": "team" }, "accessToken": it.text })),
                 None => refused(),
             },
             sent(),
@@ -1091,46 +1091,100 @@ async fn a_claim_that_comes_back_was_read() {
     }
     let sent = || vec![("authorization", format!("Bearer {}", adas()))];
     const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
+    const ONLY: &str =
+        "A broken signature gives the same, and the answer has only what the token says.";
+    fn page(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        let Some(Value::Object(claims)) = whose(it, taken) else {
+            return refused();
+        };
+        let rows = claims
+            .iter()
+            .map(|(name, value)| format!("<tr><td>{name}</td><td>{value}</td></tr>"));
+        axum::response::Html(format!("<table>{}</table>", rows.collect::<String>())).into_response()
+    }
+    /// The page is made of the token, and the browser gets the orders later.
+    fn greets(it: &Asked, orders: &str) -> Response {
+        let Some(token) = it.token() else {
+            return (StatusCode::FOUND, [("location", "/login")]).into_response();
+        };
+        let name = token.claims["name"]
+            .as_str()
+            .unwrap_or("undefined")
+            .replace('\'', "&#39;");
+        axum::response::Html(format!(
+            "<header>Hello {name}</header><h1>Orders</h1><p>{orders}</p>"
+        ))
+        .into_response()
+    }
+    let named = || {
+        let claims = json!({ "sub": "1042", "name": "Ada O'Neil", "exp": 4200000000u64 });
+        vec![(
+            "authorization",
+            format!("Bearer {}", signed(json!({ "alg": "HS256" }), claims, KEY)),
+        )]
+    };
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
         (
             "the claims",
             |it| whose(it, |_| true).map_or_else(refused, json_of),
             sent(),
-            "found",
-            BROKEN,
+            "unclear",
+            ONLY,
         ),
         (
             "the claims in an answer",
             |it| whose(it, |_| true).map_or_else(refused, |it| json_of(json!({ "active": true, "claims": it }))),
             sent(),
-            "found",
-            BROKEN,
+            "unclear",
+            ONLY,
         ),
         (
             "a page of them",
-            |it| {
-                let Some(Value::Object(claims)) = whose(it, |_| true) else { return refused() };
-                let rows = claims.iter().map(|(name, value)| format!("<tr><td>{name}</td><td>{value}</td></tr>"));
-                axum::response::Html(format!("<table>{}</table>", rows.collect::<String>())).into_response()
-            },
+            |it| page(it, |_| true),
+            sent(),
+            "unclear",
+            ONLY,
+        ),
+        // A signature is looked at, and one without any is taken.
+        (
+            "a page of them, and alg none is taken",
+            |it| page(it, takes_none),
+            sent(),
+            "found",
+            "Accepted without a signature: alg none gives the same as the signed token, a broken one gives 401.",
+        ),
+        (
+            "the claims, and what the app gives the person",
+            |it| whose(it, |_| true).map_or_else(refused, |it| json_of(json!({ "authorities": ["ROLE_USER"], "claims": it }))),
             sent(),
             "found",
             BROKEN,
+        ),
+        ("the name in a page for all", |it| greets(it, "Loading"), named(), "unclear", ONLY),
+        (
+            "the name, and what the app has for it",
+            |it| match it.token().is_some_and(|it| it.claims["sub"] == "1042") {
+                true => greets(it, "A-1 and A-7"),
+                false => greets(it, "None"),
+            },
+            named(),
+            "found",
+            "Accepted with a broken signature: it gives the same as the signed token, no token gives 302.",
         ),
         // It says who asks, whoever that is.
         (
             "the claims of anybody",
             |it| it.token().map_or_else(refused, |it| json_of(it.claims)),
             sent(),
-            "found",
-            BROKEN,
+            "unclear",
+            ONLY,
         ),
         (
             "the claims of anybody, who has a random id",
             |it| it.token().map_or_else(refused, |it| json_of(it.claims)),
             vec![("authorization", format!("Bearer {}", signed(json!({ "alg": "HS256" }), json!({ "sub": "0b8f5a52-6c1e-4b7d-9a43-2f1d7c9e8b60", "sid": "Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1", "exp": 4200000000u64 }), KEY)))],
-            "found",
-            BROKEN,
+            "unclear",
+            ONLY,
         ),
         (
             "they are checked",

@@ -862,6 +862,28 @@ fn values(row: &TransactionRecord) -> HashSet<(String, String)> {
     parts.map(|it| (String::new(), it.to_string())).collect()
 }
 
+/// Whether all that both of the person's `own` answers have, and a token of nobody's
+/// does not get, is said by the token itself. Whoever writes one gets back what
+/// they wrote, and nothing of the server's.
+fn has_only_its_claims(own: [&Row; 2], nobodys: &Row, token: &Token) -> bool {
+    // `'` as `&#39;`
+    static ESCAPED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&#?\w+;").expect("a valid pattern"));
+    let words = |text: &str| -> HashSet<String> {
+        let text = ESCAPED.replace_all(text, " ");
+        let words = text.split(|it: char| !it.is_alphanumeric());
+        words.map(str::to_string).collect()
+    };
+    let [first, again, nobodys] = [own[0], own[1], nobodys].map(|it| values(it));
+    // A yes or a no is nothing of the person's.
+    let claims = Value::Object(token.claims.clone());
+    let mut said = words(&format!("true false {claims} {}", token.text));
+    said.extend(nobodys.iter().flat_map(|(_, it)| words(it)));
+    let of_both = first.intersection(&again);
+    let mut theirs = of_both.filter(|it| !nobodys.contains(it)).peekable();
+    theirs.peek().is_some() && theirs.all(|(_, it)| words(it).is_subset(&said))
+}
+
 /// Whether an answer has nothing where both of the person's `own` have a value,
 /// also one that changes by itself.
 fn lacks_a_value(own: [&Row; 2], row: &TransactionRecord) -> bool {
@@ -1384,6 +1406,15 @@ impl Run {
             let (row, given) = self.send_with(asked, it, &way, nobody).await?;
             if let Some(said) = doubt(&Way::Broken, &way, given, &row) {
                 return Ok(said);
+            }
+            if way == Way::Nobodys {
+                let ([first, again], token) = (asked.own.clone(), it.token.clone());
+                let has_only = move || has_only_its_claims([&first, &again], &row, &token);
+                let has_only = tokio::task::spawn_blocking(has_only).await;
+                if has_only.map_err(|error| error.to_string())? {
+                    let says = "A broken signature gives the same, and the answer has only what the token says.";
+                    return Ok(unclear(says.to_string(), &broken));
+                }
             }
         }
         let refused = format!("no token gives {}", it.nobody.1);
