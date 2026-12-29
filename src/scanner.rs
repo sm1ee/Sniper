@@ -25,7 +25,6 @@ use crate::{
 mod credentials;
 mod debug_pages;
 mod failures;
-mod hidden_values;
 pub(crate) mod jwt_secrets;
 mod leaks;
 mod quoted;
@@ -38,8 +37,9 @@ mod sign_in_flow;
 mod signed;
 mod source_code;
 
+pub(crate) use credentials::named;
 use quoted::Answer;
-pub(crate) use source_code::{given_to, secrets as secrets_of_a_file};
+pub(crate) use source_code::given_to;
 
 /// A pattern of a rule that asks for other words first, built once an answer
 /// has them. All of them together take 50 MB, and most sessions need a few.
@@ -1038,6 +1038,19 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
 /// on every page of a site. It is one issue wherever it is seen, as a comment
 /// the keyword rule reports is, so the finding's evidence is the comment and
 /// nothing of the page after it.
+/// Whether a rule found a file, a secret, code or an error, whose answer has
+/// more secrets than those that a report could hide.
+pub(crate) fn is_of_a_file(finding: &ScannerFinding) -> bool {
+    finding.rule_id.is_empty()
+        && ["disclosure", "error", "info"].contains(&finding.category.as_str())
+}
+
+/// The evidence as somebody reads it.
+pub(crate) fn evidence_of(finding: &ScannerFinding) -> &str {
+    let digest = finding.evidence.rfind(KEY_DIGEST);
+    &finding.evidence[..digest.unwrap_or(finding.evidence.len())]
+}
+
 fn is_comment_finding(title: &str) -> bool {
     title.ends_with("in HTML comment") || title == "Server-side include directive in response"
 }
@@ -3084,6 +3097,15 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
     }
     found.extend(whole);
     found.extend(credentials::secrets(text, title));
+    // Whatever a comment says about a password can be one.
+    if let Some(word) = title.strip_prefix("HTML comment contains '") {
+        let word = word.trim_end_matches('\'').as_bytes();
+        for (start, _) in text.match_indices("<!--") {
+            let end = text[start..].find("-->").unwrap_or(text.len() - start);
+            let said = find_ascii_ci(&text.as_bytes()[start..start + end], word);
+            found.extend(said.map(|it| start + it + word.len()..start + end));
+        }
+    }
     // A name and its password in the header of a request, or in a call of curl.
     static BASIC: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\bbasic +([a-z0-9+/]{6,}={0,2})").expect("valid header"));

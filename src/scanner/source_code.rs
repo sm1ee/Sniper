@@ -7,12 +7,12 @@ use std::{cell::LazyCell, collections::HashSet, ops::Range, sync::LazyLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use regex::{Regex, RegexSet};
+use regex::{Captures, Regex, RegexSet};
 
 use super::{
-    credentials, evidence_window, hidden_values, is_binary_body, is_comment_finding,
-    javascript_or_css_response, late, location_for_line, make_finding, next_char_boundary,
-    percent_decode, previous_char_boundary,
+    credentials, evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
+    late, location_for_line, make_finding, next_char_boundary, percent_decode,
+    previous_char_boundary,
     quoted::{is_kept_for_others, Answer},
     response_can_contain_html_comments, response_mime_essence,
     returned_input::values,
@@ -528,7 +528,7 @@ fn given(
         };
         // The first line of a file can be a password that is not used any more.
         let shown = shown.as_str();
-        let hidden = secrets(shown, title).iter().map(|it| it.start).min();
+        let hidden = credentials::named(shown).iter().map(|it| it.start).min();
         let mut finding = make_finding(
             record,
             severity,
@@ -821,331 +821,50 @@ fn files_in_json(body: &str) -> Vec<String> {
     found
 }
 
-/// A piece of code as a finding shows it: from its sign on, without what a
-/// password or a key stands in.
+/// A piece of code as a finding shows it: from its sign on, up to where its tag
+/// ends. Of what stands between quotes only a path, a tag and what is of the
+/// sign itself stay, and no comment: any other can be a password.
 fn code_at(text: &str, sign: Range<usize>, language: &str) -> String {
-    // Of 120 letters, and more than that: a password is known by what stands
-    // behind it too.
+    // In some languages one `'` begins a comment, or a name.
+    static HIDDEN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        [r"'(?:[^'\\]|\\.)*(?:'|\z)", r"'[^\n]*"].map(|single| {
+            let comments = r"/\*.*?(?:\*/|\z)|<!--.*?(?:-->|\z)|<%--.*?(?:--%>|\z)|//[^\n]*|(?m:^|\s)(?:#|--|;|%[^>\n])[^\n]*";
+            let strings = r#""""(?:.*?"""|.*)|'''(?:.*?'''|.*)|"(?:[^"\\]|\\.)*(?:"|\z)|`[^`]*(?:`|\z)|&quot;.*?(?:&quot;|\z)|&#0?39;.*?(?:&#0?39;|\z)"#;
+            // `<<<END`, `= q{...}`, `= %q(...)` and a number.
+            let others = r#"<<<?[-~]?["']?[A-Za-z_].*|[=(,]\s*(?:q[qwx]?\s*[{(\[|!/]|%)[^\n]*|\b\d{4,}\b"#;
+            Regex::new(&format!("(?s)({comments})|{strings}|{single}|{others}")).expect("valid code")
+        })
+    });
+    static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^.(?:\.{0,2}(?:/[a-z_.-]+){2,}/?|(?:[\w.-]*/)*[\w-]+\.(?:php\d?|phtml|inc|jspx?|aspx?|as[chm]x|cf[mc]|erb|html?|js|css|py|rb|pl|xml|sql|tpl|twig)|</?[a-z]\w*/?>|(?i:java|c#|vb|vbscript|jscript|javascript|text/html|utf-8)).$")
+            .expect("valid text")
+    });
     let end = (sign.start + 2000).min(text.len());
     let text = &text[sign.start..next_char_boundary(text, end)];
-    let mut secrets = secrets(text, &format!("{language} source code in response"));
-    secrets.sort_by_key(|it| it.start);
-    let (mut shown, mut from) = (String::new(), 0);
-    for secret in secrets.iter().filter(|it| !it.is_empty()) {
-        if secret.start >= from {
-            shown += &text[from..secret.start];
-            shown += "...";
+    let to = match language {
+        // Its passwords stand between no quotes.
+        "Shell" if text.starts_with("#!") => text.find('\n'),
+        "Shell" => Some(sign.len()),
+        _ => ["?>", "%>"]
+            .iter()
+            .filter_map(|it| Some(text.find(it)? + 2))
+            .min(),
+    };
+    let text = &text[..to.unwrap_or(text.len())];
+    let single = usize::from(["ASP", "Rust", "Visual Basic"].contains(&language));
+    let shown = HIDDEN[single].replace_all(text, |it: &Captures| {
+        let (whole, at) = (&it[0], it.get(0).expect("whole match").range());
+        if it.get(1).is_some() {
+            return whole[..whole.len() - whole.trim_start().len()].to_string();
         }
-        from = from.max(secret.end);
-    }
-    shown += &text[from..];
+        let is_of_the_sign = at.start < sign.len() && at.end >= sign.len();
+        if is_of_the_sign || PLAIN.is_match(whole) {
+            return whole.to_string();
+        }
+        let quote = &whole[..usize::from(whole.starts_with(['"', '\'', '`']))];
+        format!("{quote}...{quote}")
+    });
     truncate_evidence(shown.trim(), 120)
-}
-
-/// What the title of a finding has in it where the file is made of settings.
-const OF_SETTINGS: &[&str] = &[
-    ".env",
-    "Backup copy",
-    "Command line of the server",
-    "Credentials",
-    "Deployment file",
-    "Environment",
-    "Kubernetes",
-    "Login",
-    "Settings",
-    "Terraform",
-    "WEB-INF",
-    "actuator",
-    "Actuator",
-    "appsettings",
-    "credentials",
-    "database.yml",
-    "settings",
-    "web.config",
-    "with a password",
-];
-
-/// How the title of a finding of source code ends.
-const SOURCE: &str = " source code in response";
-
-/// What it has in it where the finding is one secret among others.
-const OF_A_SECRET: &[&str] = &[
-    "API Key/Secret pattern",
-    "Password detected",
-    "Secret/Token pattern",
-    "onnection string",
-];
-
-/// Where a file that a server gave out has its passwords and keys, for a
-/// finding of this title. A name of the file is no secret, so in doubt it is
-/// more than the secret.
-pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
-    let mut found = secrets_as_written(text, title);
-    let is_one_of = |parts: &[&str]| parts.iter().any(|it| title.contains(it));
-    let is_code = title.ends_with(" source code in response");
-    // A script that no rule knows for one has the same strings.
-    let is_a_secret = is_one_of(OF_A_SECRET);
-    if is_code || is_a_secret || title == "Database dump exposed" {
-        found.extend(chosen_in_strings(text));
-    }
-    if is_a_secret {
-        found.extend(secrets_as_written(text, SOURCE));
-    }
-    if !is_code {
-        // Whatever the finding is about, a table has them in it.
-        found.extend(credentials::secret_cells(text));
-    }
-    if title == "Log file exposed" {
-        found.extend(hidden_values::chosen(text));
-    } else if title == served::DEVICE {
-        found.extend(hidden_values::of_a_device(text));
-    } else if title.starts_with("History of ") {
-        found.extend(credentials::secrets(text, credentials::OF_A_COMMAND));
-        found.extend(hidden_values::of_a_history(text));
-    } else if title.ends_with(" exposed") && is_one_of(OF_SETTINGS) {
-        found.extend(credentials::secrets(text, credentials::OF_A_COMMAND));
-        found.extend(hidden_values::of_settings(text));
-    }
-    // Out of `string.rot13`. Each letter stays as long as it was, so a place is
-    // the same in both. A text can have both tags, and is turned once.
-    if title.ends_with(" source code in response") && text.contains("<?cuc") {
-        found.extend(secrets_as_written(&rot13(text), title));
-    }
-    found
-}
-
-fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
-    static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|(?-u:\b)psk|masterauth|_pw(?-u:\b)|(?-u:\b)pw(?-u:\b)|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|(?-u:\b)_?auth(?:orization)?(?-u:\b)").expect("valid")
-    });
-    // What stands between a name and its value. `highlight_file` has tags
-    // there, and `phpinfo()` cells.
-    static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
-        let blank = r"(?:[ \t]|&nbsp;|</?span[^>]*>)*";
-        let sign = format!("(?:value *)?(?:=&gt;|=>|!?={{1,3}}|[:,>]){blank}|</td><td[^>]*>");
-        Regex::new(&format!(r#"\A\\?["']?\]?{blank}(?:{sign})"#)).expect("valid")
-    });
-    // `password: string = "`, `PASSWORD: &str = "` and `(def password "`.
-    static TYPED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"\A(?:[ \t:][^=\n"'`;,(){}/]{0,40}=[ \t]*|[ \t]+)["'`]"#).expect("valid")
-    });
-    static ENDS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"["'<;&\n]|\\u0000|\\[nr]"#).expect("valid"));
-    // Each has the secret in its group.
-    static OTHERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-        let others = [
-            r#"(?i)(?-u:\b)(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^,)\n]*,[^"')\n]*["'][^)\n]*)"#,
-            r#"\w://[^\s:/@"'<]*:([^\s@/"'<]+)@"#,
-            // The driver of MySQL for Go.
-            r#"[\w.-]+:([^\s"'`]+)@(?:tcp|unix|cloudsql)\("#,
-            r"(?-u:\b)mysql\w*(?-u:\b)[^\n]*?\s-p(\S+)",
-            r"(?-u:\b)sshpass\s+-p\s*(\S+)",
-            r#"\s(?:-u|--user)[ =]["']?[^\s:"']+:([^\s"']+)"#,
-            r#"(\$(?:2[aby]|argon2\w+|[156y]|apr1)\$[^\s:'",<]{8,})"#,
-            // `/etc/ipsec.secrets`
-            r#"(?m)^[^\n":]*:\s*(?:PSK|EAP|XAUTH|NTLM|RSA|ECDSA|PKCS\d+|P12|PKCS8)\s[^\n"]{0,200}"([^"\n]*)"#,
-        ];
-        let others = others.iter().map(|it| Regex::new(it));
-        others.collect::<Result<_, _>>().expect("valid")
-    });
-    static BASE64: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"[A-Za-z0-9+/\\]{20}([A-Za-z0-9+/\\]{40,}=*)").expect("valid")
-    });
-    static LINES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^\s+[\w.-]+:[ \t]*(\S.*)$").expect("valid"));
-    static PGPASS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^[^\s:]+:(?:\d+|\*):[^\s:]*:[^\s:]+:(.+)$").expect("valid")
-    });
-    static HASHES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^[^\s:]+:(?:[^\n:]+:)??([^\s:]{13,})").expect("valid"));
-    static OF_PUTTY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"Private-Lines: \d+\s+((?:[A-Za-z0-9+/=]+\s+)+)").expect("valid")
-    });
-
-    let is_code = title.ends_with(SOURCE);
-    let is_given = GIVEN.iter().any(|row| row.0 == title);
-    if !is_code && !is_given && !title.ends_with(" exposed") {
-        return vec![];
-    }
-    let mut found = Vec::new();
-    // Each place is read once, or a line of a megabyte takes minutes. `ended`
-    // is where the last value without quotes ended, and `is_marked` says of the
-    // line up to `read` whether it has a quote or a tag.
-    let (mut ended, mut read, mut is_marked) = (0, 0, false);
-    for name in NAME.find_iter(text) {
-        let before = &text[read..name.start()];
-        let line = before.rsplit('\n').next().unwrap_or("");
-        is_marked &= line.len() == before.len();
-        is_marked |= line.contains(['"', '\'', '<']);
-        read = name.start();
-
-        let rest = &text[name.end()..];
-        let next = rest.trim_start_matches([' ', '\t']);
-        // Tags can have names in them, so it looks no further than two tags go.
-        let near = &rest[..previous_char_boundary(rest, rest.len().min(300))];
-        let from = match TYPED.find(near).or_else(|| BETWEEN.find(near)) {
-            Some(typed) if near[..typed.end()].ends_with(['"', '\'', '`']) => {
-                name.end() + typed.end() - 1
-            }
-            Some(between) => name.end() + between.end(),
-            // `SetEnv PASSWORD word`, but no `<machineKey validationKey="..."`.
-            None if !is_code && next.len() < rest.len() => {
-                let word = next.split(char::is_whitespace).next().unwrap_or("");
-                if word.contains("=\"") {
-                    continue;
-                }
-                text.len() - next.len()
-            }
-            None => continue,
-        };
-        let value = &text[from..];
-        if let Some(long) = is_code.then(|| a_long_string(value)).flatten() {
-            found.push(from + long.start..from + long.end);
-            continue;
-        }
-        let escaped = usize::from(value.starts_with('\\'));
-        let quote = value[escaped..].chars().next();
-        if let Some(quote @ ('"' | '\'' | '`')) = quote {
-            let inside = from + escaped + 1;
-            let mut is_one = false;
-            let end = text[inside..].find(|it: char| {
-                let is_plain = !std::mem::take(&mut is_one);
-                is_one = is_plain && escaped == 0 && it == '\\';
-                is_plain && (it == quote || it == '\n')
-            });
-            let end = end.map_or(text.len(), |it| inside + it);
-            let is_escaped = escaped == 1 && text[inside..end].ends_with('\\');
-            found.push(inside..end - usize::from(is_escaped));
-            // `"a" + "b"`
-            if is_code && escaped == 0 {
-                found.extend(strings_of_a_value(text, end + 1));
-            }
-        } else {
-            // In code such a value is a name or a call: `b"..."`,
-            // `getenv("DB_PASSWORD", "...")`. Behind `password=` in a string of
-            // code it is the value.
-            let is_none = is_code && !title.starts_with("Shell");
-            let is_in_a_string = rest.starts_with('=') && from == name.end() + 1 && {
-                let end = ENDS.find(value).map_or("", |it| it.as_str());
-                matches!(end, "\"" | "'" | ";" | "&")
-            };
-            if is_none && !is_in_a_string {
-                found.extend(strings_of_a_value(text, from));
-            }
-            if is_none && !is_in_a_string
-                || from < ended
-                || value.starts_with(['{', '[', '<', '=', '$'])
-            {
-                continue;
-            }
-            let end = match is_marked || is_none {
-                true => ENDS.find(value).map(|it| it.start()),
-                false => value.find('\n'),
-            };
-            ended = from + end.unwrap_or(value.len());
-            found.push(from..from + text[from..ended].trim_end().len());
-        }
-    }
-    if !is_code {
-        found.extend(credentials::secret_fields(text));
-    }
-    let mut add = |sign: &Regex, start: usize| {
-        let signs = sign.captures_iter(&text[start..]);
-        let values = signs.filter_map(|it| Some(it.get(1)?.range()));
-        found.extend(values.map(|it| start + it.start..start + it.end));
-    };
-    OTHERS.iter().for_each(|sign| add(sign, 0));
-    if is_code || is_given {
-        add(&BASE64, 0);
-    }
-    match title {
-        "Login of a database exposed" => add(&PGPASS, 0),
-        "Password hash file exposed" => add(&HASHES, 0),
-        "Private key of PuTTY exposed" => add(&OF_PUTTY, 0),
-        "Kubernetes secret exposed" => {
-            let mut data = ["\ndata:", "\nstringData:"].iter();
-            if let Some(at) = data.find_map(|it| text.find(it)) {
-                add(&LINES, at);
-            }
-        }
-        _ => {}
-    }
-    found
-}
-
-/// A string of several lines at the start of a value: `"""..."""`, `<<<END`.
-fn a_long_string(value: &str) -> Option<Range<usize>> {
-    static OPENS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"\A(?-u:\w){0,2}(?:("""|''\')|<<<?[-~]?["']?((?-u:\w)+)["']?[^\n]*\n)"#)
-            .expect("valid string")
-    });
-    let opens = OPENS.captures(value)?;
-    let from = opens.get(0)?.end();
-    let end = match opens.get(1) {
-        Some(quotes) => value[from..].find(quotes.as_str()),
-        None => {
-            let mut lines = value[from..].split_inclusive('\n');
-            let mut length = 0;
-            let is_open = |line: &&str| !line.trim_start().starts_with(&opens[2]);
-            lines
-                .by_ref()
-                .take_while(is_open)
-                .for_each(|it| length += it.len());
-            Some(length)
-        }
-    };
-    Some(from..end.map_or(value.len(), |it| from + it))
-}
-
-/// The strings of code in the value that begins here, up to where the next one
-/// does: behind a letter, in a list or a call, or one after another. The name
-/// that a call looks something up by is none.
-fn strings_of_a_value(text: &str, from: usize) -> Vec<Range<usize>> {
-    static LOOKS_UP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:args|config|cookies?|env|fetch|find|get|headers?|input|lookup(?:env)?|params?|query|var)\s*[(\[]\s*$")
-            .expect("valid call")
-    });
-    let to = next_char_boundary(text, (from + 2000).min(text.len()));
-    let from = from.min(to);
-    let (mut found, mut depth, mut open) = (Vec::new(), 0, None);
-    let mut is_escaped = false;
-    for (at, it) in text[from..to].char_indices().map(|it| (from + it.0, it.1)) {
-        if let Some((quote, start)) = open {
-            if !is_escaped && (it == quote || it == '\n' && quote != '`') {
-                let is_plain = |it: char| it.is_ascii_alphabetic() || "_-.".contains(it);
-                let is_a_name = text[start..at].chars().all(is_plain)
-                    && LOOKS_UP.is_match(&text[from..start - 1]);
-                if !is_a_name {
-                    found.push(start..at);
-                }
-                open = None;
-            }
-            is_escaped = !is_escaped && it == '\\';
-            continue;
-        }
-        match it {
-            '"' | '\'' | '`' => open = Some((it, at + 1)),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' if depth > 0 => depth -= 1,
-            ')' | ']' | '}' | ',' | ';' | '\n' if depth == 0 => break,
-            _ => {}
-        }
-    }
-    found
-}
-
-/// Whatever looks like a key or a password in the strings of code.
-fn chosen_in_strings(text: &str) -> Vec<Range<usize>> {
-    static STRING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""((?:[^"\\\n]|\\.)+)"|'((?:[^'\\\n]|\\.)+)'|`([^`]+)`|%[qQ]?[({\[]([^)}\]\n]+)[)}\]]"#).expect("valid string")
-    });
-    let strings = STRING.captures_iter(text);
-    let strings = strings.filter_map(|it| Some(it.iter().skip(1).flatten().next()?.range()));
-    let in_one = |it: Range<usize>| {
-        let pieces = hidden_values::chosen(&text[it.clone()]).into_iter();
-        pieces.map(move |piece| it.start + piece.start..it.start + piece.end)
-    };
-    strings.flat_map(in_one).collect()
 }
 
 fn rot13(text: &str) -> String {
@@ -2525,16 +2244,6 @@ mod tests {
             "<?php $pass = 'made-up'; $cnff = 'znqr-hc';\n\n// <?cuc\n",
             "<?cuc $cnff = 'znqr-hc'; $pass = 'made-up';\n\n<?php $a = 1;\n",
         ] {
-            let mut left = code.as_bytes().to_vec();
-            for secret in secrets(code, php) {
-                left[secret].fill(b'.');
-            }
-            let left = String::from_utf8(left).unwrap();
-            assert!(
-                !left.contains("made-up") && !left.contains("znqr-hc"),
-                "{left}"
-            );
-
             let json = serde_json::json!({ "text": code }).to_string();
             let rot13 = "/a?f=php://filter/string.rot13/resource=a.php";
             check_all(&[
@@ -2573,8 +2282,10 @@ mod tests {
             "mysql ",
             "connect(,'",
             "<?cuc pass ",
+            "secret = <<A\n",
+            "<td>pass<tr>",
         ] {
-            secrets(&fill(unit), "Shell source code in response");
+            credentials::named(&fill(unit));
         }
         let many = |file: &str| format!("/a?{}", vec![file; 3000].join("&"));
         let json = serde_json::json!([fill("import a\n")]).to_string();
@@ -2645,10 +2356,8 @@ mod tests {
                     let filter = "/a?f=php://filter/convert.base64-encode/resource=a";
                     let base64 = STANDARD.encode(&body);
                     listed(&record(filter, "text/html", base64.as_bytes()));
-                    for title in ["PHP source code in response", "Kubernetes secret exposed"] {
-                        let mut ranges = secrets(&body, title).into_iter();
-                        assert!(ranges.all(|it| body.get(it).is_some()), "{title}: {body}");
-                    }
+                    let mut ranges = credentials::named(&body).into_iter();
+                    assert!(ranges.all(|it| body.get(it).is_some()), "{body}");
                 }
             }
         }

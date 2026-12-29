@@ -12,12 +12,11 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::{
-    contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, hidden_values,
-    is_api_description, is_binary_body, javascript_or_css_response, make_finding,
-    next_char_boundary, password_value_looks_like_secret, previous_char_boundary, quoted::Answer,
-    request_names, response_mime_essence, secret_candidate_is_masked,
-    secret_candidate_is_placeholder, signed, stands_in_for_a_secret, truncate_evidence,
-    ScannerFinding, Severity, MOST_SEARCHED,
+    contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
+    is_binary_body, javascript_or_css_response, make_finding, next_char_boundary,
+    password_value_looks_like_secret, previous_char_boundary, quoted::Answer, request_names,
+    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder, signed,
+    stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 use crate::recon_sources::entity_decode;
@@ -180,22 +179,6 @@ fn named_beside(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)
     });
     NAME.find_iter(text)
         .filter_map(|name| Some((name.range(), value_beside(text, name.range())?)))
-}
-
-/// Each setting of that form, under whatever name: the name alone, and the
-/// value.
-pub(super) fn pairs_beside(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
-    static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)"(?:key|id|property|setting|parameter|variable|[a-z_]{0,20}name)"\s*:\s*"([^"\\]{1,120})""#)
-            .expect("valid name")
-    });
-    let names = NAME.captures_iter(text);
-    names
-        .filter_map(|name| {
-            let whole = name.get(0)?.range();
-            Some((name.get(1)?.range(), value_beside(text, whole)?))
-        })
-        .collect()
 }
 
 /// The value in the object that has this name in another field.
@@ -391,7 +374,7 @@ fn is_about_a_password(name: &str) -> bool {
 }
 
 /// The words of a name in lower case: `minPassword`, `min_password`.
-pub(super) fn words_of(name: &str) -> Vec<String> {
+fn words_of(name: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let mut before = ' ';
     for it in name.chars() {
@@ -545,7 +528,7 @@ fn is_of_a_service(name: &str) -> bool {
 
 /// `icon-eye-2`, `state.form.f2`, `3f9a1c07be`: what a program calls something,
 /// in small letters. A password can look so too, so the name has to tell more.
-pub(super) fn is_a_slug(value: &str) -> bool {
+fn is_a_slug(value: &str) -> bool {
     static FORM: LazyLock<Regex> = LazyLock::new(|| {
         let part = r"(?:[a-z]+[0-9]{0,4}|v?[0-9]{1,4}[a-z]{0,3})";
         Regex::new(&format!(
@@ -651,20 +634,48 @@ fn in_a_table(body: &str) -> Vec<Range<usize>> {
 
 /// What a report leaves out of a table: each cell under a name of a secret,
 /// whatever it is.
-pub(super) fn secret_cells(body: &str) -> Vec<Range<usize>> {
-    let cells = cells_under(body, |name, _| {
-        [
+fn secret_cells(body: &str) -> Vec<Range<usize>> {
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)</?t(able|[rhd])\b[^<>]*>").expect("valid table"));
+    let is_a_secret = |name: &str| {
+        let names = [
             "pass", "pwd", "secret", "token", "hash", "salt", "api_key", "apikey",
-        ]
-        .iter()
-        .chain(PASSWORDS)
-        .any(|it| name.contains(it))
-    });
-    cells.into_iter().map(|it| it.0).collect()
+        ];
+        let name = name.to_lowercase();
+        names.iter().chain(PASSWORDS).any(|it| name.contains(it))
+    };
+    // `password: 'a', user: 'b'` is no first line of a table.
+    let is_a_name = |name: &str| !name.contains(['{', '(', '=', ':', '<', '"']);
+    let cells = cells_under(body, |name, _| is_a_name(name) && is_a_secret(name));
+    let mut found: Vec<_> = cells.into_iter().map(|it| it.0).collect();
+    // In a page its first row has the names, unless one stands beside its value.
+    let (mut names, mut is_first, mut cell, mut open) = (Vec::new(), true, 0, None);
+    for tag in TAG.captures_iter(body) {
+        let (whole, kind) = (tag.get(0).expect("whole match"), &tag[1]);
+        if let Some((kind, from)) = open.take() {
+            let text = from..whole.start();
+            let is_one_kind = |of: &[(String, bool)]| of.iter().all(|it| it.0 == of[0].0);
+            if is_first {
+                names.push((kind, is_a_secret(&body[text])));
+            } else if names.get(cell).is_some_and(|it| it.1) && is_one_kind(&names) {
+                found.push(text);
+            }
+            cell += 1;
+        }
+        if whole.as_str().starts_with("</") {
+            continue;
+        }
+        match kind.to_ascii_lowercase().as_str() {
+            "able" => names.clear(),
+            "r" => (is_first, cell) = (names.is_empty(), 0),
+            kind => open = Some((kind.to_string(), whole.end())),
+        }
+    }
+    found
 }
 
 /// The secrets under their names in XML, and the keys of a VPN.
-pub(super) fn secret_fields(text: &str) -> Vec<Range<usize>> {
+fn secret_fields(text: &str) -> Vec<Range<usize>> {
     static KEYS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?:Private|Preshared)Key[ \t]*=[ \t]*([^\s\\"]+)"#).expect("valid keys")
     });
@@ -673,6 +684,28 @@ pub(super) fn secret_fields(text: &str) -> Vec<Range<usize>> {
     found
         .filter_map(|it| it.iter().skip(1).flatten().next().map(|it| it.range()))
         .collect()
+}
+
+/// Each value of a body under the name of a secret, for a report: in a field, a
+/// setting, an element or a cell. A name says more than a value, so in doubt it
+/// is more than the secrets.
+pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        let name = r"(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|(?-u:\b)psk|pw(?-u:\b)|api_?key|[_-]key|(?-i:[a-z]Key)|(?-u:\b)auth(?-u:\b))[\w.-]*";
+        let quoted = r#"\\"((?:[^"\\]|\\[^"])*)|"((?:[^"\\]|\\.)*)|'((?:[^'\\]|\\.)*)|`([^`]*)"#;
+        let of_a_line = r#"(?m:^)[ \t]*(?:export |- )?[\w.-]*"#;
+        Regex::new(&format!(
+            r#"(?i)(?:{name}|{others})(?:\\?["']?\]?\s{{0,4}}(?:=>|[:=]|&quot;:)\s{{0,4}}(?:{quoted}|(\d{{4,}}))|\s*</(?:t[dh]|dt)>\s*<(?:td|dd)[^<>]*>(?:\s*<[^<>]*>)*([^<]+))|{of_a_line}{name}[ \t]*[:=][ \t]*([^\s"'`{{\[(<$=][^\n]*)"#,
+            others = PASSWORDS.join("|"),
+        ))
+        .expect("valid names")
+    });
+    let values = VALUE.captures_iter(text);
+    let values = values.filter_map(|it| Some(it.iter().skip(1).flatten().next()?.range()));
+    let mut found: Vec<_> = values.collect();
+    found.extend(secret_fields(text));
+    found.extend(secret_cells(text));
+    found
 }
 
 /// Where a text has the secrets that a finding of this title is about.
@@ -717,18 +750,11 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
         PRIVATE_JWK => of(&PARTS, &[1]),
         IN_XML | VPN_KEY => secret_fields(text),
-        // Each of them that is not known to be harmless, `DB_PASS` too.
-        IN_A_SETTING => [
-            named_beside(text).map(|it| it.1).collect(),
-            hidden_values::beside_their_names(text),
-        ]
-        .concat(),
+        IN_A_SETTING => named_beside(text).map(|it| it.1).collect(),
         IN_A_FORM => of(&OF_A_FIELD, &[1, 2]),
         OF_A_COMMAND => {
             let commands = passwords_of_commands(text).into_iter();
-            let mut found: Vec<_> = commands.map(|it| it.1).collect();
-            found.extend(hidden_values::of_options(text));
-            found
+            commands.map(|it| it.1).collect()
         }
         IN_BASE64 => of(&KEY_IN_BASE64, &[1]),
         IN_A_MAP => of(&IN_CODE, &[2]),
