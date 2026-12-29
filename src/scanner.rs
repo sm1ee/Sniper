@@ -1049,6 +1049,10 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         }
         // Each sign-in makes another token; its detail names the claims.
         ("jwt", NO_EXPIRATION | leaks::SECRET_CLAIM) => finding.detail.clone(),
+        // One that was sent must not hide that the server gives it out.
+        ("jwt", ALG_NONE) if finding.severity == Severity::Low => {
+            format!("sent\n{}", finding.evidence)
+        }
         ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
             Some((_, digest)) => digest.to_string(),
             None => finding.evidence.clone(),
@@ -2246,9 +2250,22 @@ fn finding_location_keywords(finding: &ScannerFinding) -> Vec<&'static str> {
 // ── Rule 1: JWT Analysis ──
 
 fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
-    for (source, token) in jwt_tokens(Some(&record.request), record.response.as_ref()) {
-        analyze_jwt(record, findings, source, &token);
+    let tokens = jwt_tokens(Some(&record.request), record.response.as_ref());
+    // Of one that the server gives out as well, that copy says more.
+    let is_given = |token: &str| {
+        let mut tokens = tokens.iter();
+        tokens.any(|(source, it)| it == token && !is_sent(source))
+    };
+    for (source, token) in &tokens {
+        if !(is_sent(source) && is_given(token)) {
+            analyze_jwt(record, findings, source, token);
+        }
     }
+}
+
+/// Whether a token was found in the request.
+fn is_sent(source: &str) -> bool {
+    matches!(source, "Authorization header" | "Cookie")
 }
 
 /// The JWTs of a request and its response, with where each stands.
@@ -2429,7 +2446,7 @@ fn analyze_jwt(
 
     // Check alg:none. In a request it says little by itself: `unsigned` asks the rows
     // before it whether the server took the token.
-    let is_sent = matches!(source, "Authorization header" | "Cookie");
+    let is_sent = is_sent(source);
     if jwt_alg == "none" && !(is_sent && unsigned::is_refused(record)) {
         let (severity, says) = match is_sent {
             true => (

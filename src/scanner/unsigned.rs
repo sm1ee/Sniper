@@ -764,4 +764,22 @@ mod tests {
             assert_eq!(detail(&rows), says);
         }
     }
+
+    /// The copy of a token that the server gives out is worth more than the one that
+    /// was sent.
+    #[test]
+    fn a_token_that_the_server_gives_out_is_not_hidden_by_one_that_was_sent() {
+        let none = token("none", "");
+        let sent = || vec![("Cookie", format!("session_token={none}"))];
+        let given = format!(r#"{{"token":"{none}"}}"#);
+        const GET: &str = "GET /api/me";
+        // A session that is renewed with each answer.
+        let renewed = found(&[(GET, sent(), 200, &given)]);
+        assert_eq!(renewed, ["High JWT with alg:none"]);
+        let later = found(&[
+            (GET, sent(), 200, ORDERS),
+            ("GET /api/token", vec![], 200, &given),
+        ]);
+        assert_eq!(later, ["High JWT with alg:none", "Low JWT with alg:none"]);
+    }
 }
