@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, agentController: null, _historySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  const context = vm.createContext({ console, agentController: null, _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
@@ -42,6 +42,13 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
     context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
+  // Replay's response has the same list.
+  if (names.some(name => ["renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "renderReplayResponseView", "renderReplayViewTabs", "syncReplayResponsePreview", "replayChangesHost"].includes(name))) {
+    names = [...new Set([...names, ...["shownReplayResponseView", "shownResponseView", "responseRenders", "replaySources", "shownStart"].filter(name => !(name in globals))])];
+    context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
+  }
+  if (names.includes("shownReplayResponseView") || names.includes("historyHasSources")) names = [...new Set([...names, "responseHasSources"])];
+  if (names.includes("replaySources") || names.includes("historySources")) names = [...new Set([...names, "createResponseSources"])];
   // An answer that is still open is read again while its row is on screen.
   if (names.some(name => ["renderDetail", "canReuseSelectedHistoryRecord", "flushTransactionDeltas"].includes(name))) {
     names = [...new Set([...names, ...["answerIsOpen", "followOpenAnswer"].filter(name => !(name in globals))])];

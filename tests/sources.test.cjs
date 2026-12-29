@@ -288,6 +288,77 @@ test("another view takes the list away, and it comes back as it was", async (t) 
   assert.equal(f.chosen(), "orders.ts src/api");
 });
 
+test("Replay's response has the same list, only where the answer has a source map", () => {
+  const map = { id: "map", path: "/a.js.map", response: { headers: [], body_preview: '{"sourcesContent":["let a"]}' } };
+  const page = { id: "page", path: "/", response: { headers: [], body_preview: "<p>hello</p>" } };
+  const tab = { id: "t", responseRecord: map }, made = [], lists = [];
+  const files = {
+    show(record) { lists.push(record.id); return this.now; }, hide() { lists.push("hidden"); }, now: { text: "Loading the files…", name: "" },
+  };
+  class CodeView {
+    constructor(_container, options) { made.push(options.sourceName ?? "message"); }
+    setContent(text) { this.text = text; }
+    applySearch() { return {}; }
+    destroy() {}
+  }
+  const c = loadFunctions(["renderReplayResponseView", "shownResponseView", "responseRenders"], {
+    state: { replayMessageViews: { response: "sources" } }, els: { replayResponseCM: { closest: () => null } }, getActiveReplayTab: () => tab,
+    SniperCodeView: CodeView, _replayResponseCMView: null, _replayResponseCMMode: null, syncReplayResponsePreview() {},
+    SniperSources: { hasSources, createController: () => files },
+  });
+  c.renderReplayResponseView("the map");
+  assert.equal(c._replayResponseCMView.text, "Loading the files…");
+  files.now = { text: "let a", name: "src/a.ts" };
+  c.renderReplayResponseView("the map");
+  assert.equal(c._replayResponseCMView.text, "let a");
+  files.now = { text: "let b", name: "src/b.ts" };
+  c.renderReplayResponseView("the map");
+  assert.deepEqual(made, ["", "src/a.ts", "src/b.ts"], "each file has an editor of its own, with its colours");
+  tab.responseRecord = page;
+  c.renderReplayResponseView("the page");
+  assert.equal(c._replayResponseCMView.text, "the page");
+  tab.responseRecord = null;
+  c.renderReplayResponseView("Cancelled.");
+  assert.equal(c._replayResponseCMView.text, "Cancelled.");
+  assert.deepEqual(lists, ["map", "map", "map", "hidden", "hidden"]);
+  assert.deepEqual(made.slice(3), ["message"]);
+});
+
+test("Replay has the tab Sources for an answer with a source map, and Pretty for the next one", () => {
+  const tabs = ["pretty", "raw", "sources"].map((replayView) => {
+    const names = new Set();
+    return { dataset: { replayTarget: "response", replayView }, hidden: false, names, classList: { toggle: (name, on) => (on ? names.add(name) : names.delete(name)) } };
+  });
+  const tab = { responseRecord: { path: "/a.js.map", response: { body_preview: '{"sourcesContent":["let a"]}' } } };
+  const c = loadFunctions(["renderReplayViewTabs", "shownResponseView", "responseRenders"], {
+    state: { replayMessageViews: { request: "pretty", response: "sources" } }, document: { querySelectorAll: () => tabs }, getActiveReplayTab: () => tab, SniperSources: { hasSources },
+  });
+  const shown = () => { c.renderReplayViewTabs(); return tabs.filter((it) => !it.hidden).map((it) => it.dataset.replayView + (it.names.has("active") ? "*" : "")); };
+  assert.deepEqual(shown(), ["pretty", "raw", "sources*"]);
+  tab.responseRecord = { path: "/", response: { body_preview: "<p>hello</p>" } };
+  assert.deepEqual(shown(), ["pretty*", "raw"]);
+  tab.responseRecord = null;
+  assert.deepEqual(shown(), ["pretty*", "raw"]);
+});
+
+test("a list that is out of sight draws nothing, and two lists have no id in common", async (t) => {
+  const f = fixture(t, answer(shop)), other = fixture(t, answer(shop));
+  f.show("m");
+  other.show("m");
+  await settle();
+  assert.equal(f.drawn, 1);
+  f.hold = true;
+  f.click(1);
+  f.controller.hide();
+  f.waiting.shift()();
+  await settle();
+  assert.equal(f.drawn, 1, "another view, and its search, stay where they are");
+  assert.equal(f.show("m").name, "src/api/client.ts");
+  const ids = (from) => from.shell.all((node) => node.className === "source-file").map((row) => row.id);
+  assert.deepEqual(ids(f).filter((id) => ids(other).includes(id)), []);
+  assert.ok(ids(f).includes(f.part("source-list").attributes["aria-activedescendant"]));
+});
+
 test("the colours of a file go over its lines", () => {
   const colours = (name, lines) => {
     const { read } = fileLanguage(name, {});
@@ -329,9 +400,11 @@ test("a body that the editor cannot take whole shows its start", () => {
   assert.equal(file.text, "0123456789abcde", "Copy file copies all of it");
 });
 
-test("the page has the tab in HTTP's response, hidden, and the script before app.js", () => {
+test("the page has the tab in HTTP's response and in Replay's, hidden, and the script before app.js", () => {
   const html = read("web/index.html");
   const response = html.slice(html.indexOf('id="responseColumn"'), html.indexOf('id="responseViewCM"'));
-  assert.match(response, /data-view="sources"[^>]* hidden>Sources</);
+  const button = /data-view="sources"( title="[^"]*" hidden>Sources<)/.exec(response);
+  assert.ok(button);
+  assert.ok(html.includes(`data-replay-target="response" data-replay-view="sources"${button[1]}`), "in Replay, in the same words");
   assert.ok(html.indexOf('src="/sources.js"') > 0 && html.indexOf('src="/sources.js"') < html.indexOf('src="/app.js"'));
 });

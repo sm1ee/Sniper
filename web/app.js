@@ -2525,8 +2525,8 @@ function bindEvents() {
       paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
       target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
       // The text in the pane is a file of a source map, and not the response.
-      const file = _historySources?.file();
-      target.file = file && els.responseViewCM.contains(event.target) ? file : null;
+      const fileIn = (pane, file) => (file && pane.contains(event.target) ? file : null);
+      target.file = fileIn(els.responseViewCM, _historySources?.file()) || fileIn(els.replayResponseCM, _replaySources?.file());
       if (target.file) target.place = null;
       paneCtx.querySelector?.("#paneCopyFile")?.classList.toggle("hidden", !target.file);
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
@@ -18250,16 +18250,28 @@ function shownHistoryResponseView(record) {
 
 function historyHasSources(record) {
   if (state.showOriginal?.response && record?.original_response) return false;
+  return responseHasSources(record);
+}
+
+function responseHasSources(record) {
   return Boolean(globalThis.SniperSources?.hasSources(record?.response, record?.path));
 }
 
-let _historySources = null;
+let _historySources = null, _replaySources = null;
 function historySources() {
+  return _historySources ??= createResponseSources(els.responseViewCM, renderMessagePanes);
+}
+
+function replaySources() {
+  return _replaySources ??= createResponseSources(els.replayResponseCM, () => renderReplayViewContent("response"));
+}
+
+function createResponseSources(editor, changed) {
   // Of the row whose files are listed: a file of it can be asked for later, when
   // the window shows another session.
   let session;
-  return _historySources ??= SniperSources.createController({
-    shell: els.responseViewCM.closest(".editor-shell"),
+  return SniperSources.createController({
+    shell: editor.closest(".editor-shell, .editor-panel"),
     async load(id, file) {
       if (!file) session = currentSessionId();
       const query = new URLSearchParams({ session_id: session, ...(file && { file }) });
@@ -18267,8 +18279,14 @@ function historySources() {
       await requireOkResponse(answer, "Could not read the source map.");
       return answer.json();
     },
-    changed: renderMessagePanes,
+    changed,
   });
+}
+
+function shownReplayResponseView(record) {
+  const mode = state.replayMessageViews.response;
+  if (mode !== "sources") return shownResponseView(mode, record?.response);
+  return responseHasSources(record) ? mode : "pretty";
 }
 
 function shownResponseView(mode, response) {
@@ -20596,7 +20614,7 @@ function renderReplay(options = {}) {
   renderEarlierReplaySend(tab);
 
   const rawResponseText = buildRawResponse(tab.responseRecord);
-  const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
+  const respMode = shownReplayResponseView(tab.responseRecord);
   let responseText;
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
@@ -20927,7 +20945,12 @@ function renderReplayResponseView(text) {
   // Use CodeMirror if container exists
   if (els.replayResponseCM) {
     const mode = state.replayMessageViews.response;
-    const cmMode = mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
+    const record = getActiveReplayTab()?.responseRecord;
+    const source = shownReplayResponseView(record) === "sources" ? replaySources().show(record) : null;
+    if (source) text = shownStart(source.text);
+    else _replaySources?.hide();
+    // Each file has an editor of its own, which begins at the first line.
+    const cmMode = source ? `source ${source.name}` : mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
     // Recreate if mode changed
     if (_replayResponseCMView && _replayResponseCMMode !== cmMode) {
       _replayResponseCMView.destroy();
@@ -20938,6 +20961,7 @@ function renderReplayResponseView(text) {
       if (cmMode === "http") opts.httpHighlight = true;
       else if (cmMode === "hex") opts.hexHighlight = true;
       else if (cmMode === "diff") opts.diffHighlight = true;
+      else opts.sourceName = source.name;
       _replayResponseCMView = new SniperCodeView(els.replayResponseCM, opts);
       _replayResponseCMMode = cmMode;
     }
@@ -21023,7 +21047,7 @@ function accessHost() {
 function replayChangesHost() {
   const { field, set } = SniperReplayChanges.changesField(CM);
   const response = () => getActiveReplayTab()?.responseRecord?.response;
-  const isText = () => ["pretty", "raw"].includes(shownResponseView(state.replayMessageViews.response, response()));
+  const isText = () => ["pretty", "raw"].includes(shownReplayResponseView(getActiveReplayTab()?.responseRecord));
   return {
     box: document.getElementById("replayChanges"),
     button: document.getElementById("replayChangesButton"),
@@ -21063,7 +21087,7 @@ function syncReplayResponsePreview(placeholder) {
       editor: els.replayResponseCM?.closest(".editor-panel"),
       search: els.replayResponseSearchInput,
     },
-    shownResponseView(state.replayMessageViews.response, record?.response) === "render",
+    shownReplayResponseView(record) === "render",
     record
       ? { response: record.response || null, key: `${tab.id}:${record.id}`, url: recordPageUrl(record) }
       : { note: placeholder ?? "" },
@@ -21090,7 +21114,7 @@ function renderReplayResponseOnly(tab) {
   els.replayFollowRedirectButton.classList.toggle("hidden", !(isRedirect && hasLocation));
   renderEarlierReplaySend(tab);
   const rawResponseText = buildRawResponse(tab.responseRecord);
-  const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
+  const respMode = shownReplayResponseView(tab.responseRecord);
   let responseText;
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
@@ -21104,14 +21128,14 @@ function renderReplayResponseOnly(tab) {
 }
 
 function renderReplayViewTabs() {
-  const response = getActiveReplayTab()?.responseRecord?.response;
+  const record = getActiveReplayTab()?.responseRecord;
   document.querySelectorAll(".replay-view-tab").forEach((btn) => {
     const target = btn.dataset.replayTarget;
     const view = btn.dataset.replayView;
-    const shown = target === "response"
-      ? shownResponseView(state.replayMessageViews.response, response) : state.replayMessageViews[target];
+    const shown = target === "response" ? shownReplayResponseView(record) : state.replayMessageViews[target];
     btn.classList.toggle("active", shown === view);
-    if (view === "render") btn.hidden = !responseRenders(response);
+    if (view === "sources") btn.hidden = !responseHasSources(record);
+    if (view === "render") btn.hidden = !responseRenders(record?.response);
   });
   globalThis.SniperProtobufFields?.sync();
 }
@@ -21368,7 +21392,7 @@ function renderReplayViewContent(target) {
       renderReplayEmptyResponse(tab);
       return;
     }
-    const mode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
+    const mode = shownReplayResponseView(tab.responseRecord);
     const rawText = buildRawResponse(tab.responseRecord);
     let displayText;
     if (mode === "hex") {
@@ -35858,7 +35882,7 @@ function resolveActiveSearchInput(target) {
       || document.getElementById("replayRequestCM")?.contains(node)) {
       if (isVisibleInput(els.replayRequestSearchInput)) return els.replayRequestSearchInput;
     }
-    if (els.replayResponseView?.contains(node) || document.getElementById("replayResponseCM")?.contains(node)) {
+    if (els.replayResponseView?.contains(node) || document.getElementById("replayResponseCM")?.parentElement?.contains(node)) {
       if (isVisibleInput(els.replayResponseSearchInput)) return els.replayResponseSearchInput;
     }
     const findingsReqPane = document.getElementById("findingsReqSearchInput")?.closest(".findings-pane, .message-pane, .inspector-pane, .findings-detail-pane");

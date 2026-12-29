@@ -425,8 +425,8 @@ capture the traffic again to see the rest.
 ## Reading the original source
 
 A source map with the app's own code in it, or a script with such a map inside, has a
-**Sources** tab beside Pretty and Raw in HTTP. It lists the files of the app and shows the one
-you choose; libraries are behind a switch. `↑` and `↓` go through the list, and the search under
+**Sources** tab beside Pretty and Raw in HTTP and in Replay. It lists the files of the app and
+shows the one you choose; libraries are behind a switch. `↑` and `↓` go through the list, and the search under
 the pane looks in the file that is open. Of a body over 10 MB, Pretty, Raw and Hex show the first
 10 MB. From the CLI, `--sources` lists the files, and `--source` prints one:
 

@@ -9765,7 +9765,8 @@ button.utility-button.replay-tab-add {
 }
 
 /* The files of a source map, beside the one that the editor has. */
-.editor-shell.has-source-files {
+:is(.editor-shell, .editor-panel).has-source-files {
+  display: grid;
   grid-template: minmax(0, 1fr) / minmax(150px, 32%) minmax(0, 1fr);
 }
 

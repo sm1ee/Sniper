@@ -1,13 +1,14 @@
 // The original source in a captured source map: Sources, beside Pretty and Raw
-// in HTTP. The server reads the map (src/source_maps.rs). Here is the list of its
-// files; the one that is chosen stands in the pane's own editor, so that search
-// and copy work on it as they do on a response.
+// in HTTP and in Replay. The server reads the map (src/source_maps.rs). Here is
+// the list of its files; the one that is chosen stands in the pane's own editor,
+// so that search and copy work on it as they do on a response.
 (function (root) {
   "use strict";
   // A few files are found without looking for them.
   const FILTERED_FROM = 12;
 
   const known = new WeakMap();
+  let lists = 0;
 
   function hasTexts(text) {
     // The JSON of a map, which can have `)]}'` before it.
@@ -67,6 +68,7 @@
     head.append(filterBox, librariesBox);
     panel.append(head, partial, list);
 
+    const part = `sourceFile${lists += 1}-`;
     let id = "", files = [], found = [], chosen = null, reading = false;
     // What the editor has: the text of a file, or why there is none.
     let shown = { text: "", name: "" };
@@ -75,7 +77,7 @@
     function row(file, at) {
       const slash = file.name.lastIndexOf("/");
       const element = make("div", "source-file", {
-        role: "option", id: `sourceFile${at}`, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, title: file.source,
+        role: "option", id: part + at, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, title: file.source,
       });
       const name = make("span", ""), folder = make("span", "source-folder");
       name.textContent = file.name.slice(slash + 1);
@@ -99,7 +101,7 @@
       }
       const at = found.indexOf(chosen);
       if (at < first || at >= last) list.removeAttribute("aria-activedescendant");
-      else list.setAttribute("aria-activedescendant", `sourceFile${at}`);
+      else list.setAttribute("aria-activedescendant", part + at);
       const real = found.length ? rows.firstElementChild?.offsetHeight : 0;
       if (real && real !== rowHeight) { rowHeight = real; draw(); }
     }
@@ -129,6 +131,9 @@
       if (!reading) read();
     }
 
+    // The pane has another view while the list is out of sight.
+    const redraw = () => { if (panel.parentElement === shell) changed(); };
+
     // One at a time: a key that is held down goes past files that nobody reads.
     async function read() {
       const file = chosen;
@@ -139,7 +144,7 @@
       const late = setTimeout(() => {
         if (!chosen) return;
         shown = { text: "Loading the file…", name: "" };
-        changed();
+        redraw();
       }, 400);
       try {
         now = { text: (await load(id, file.name)).files[0].text, name: file.name };
@@ -153,7 +158,7 @@
         return;
       }
       shown = now;
-      changed();
+      redraw();
     }
 
     async function open(of) {
@@ -178,7 +183,7 @@
       draw();
       if (files.length) return choose(found[0]);
       shown = { text: map.says || "The source map has no source in it.", name: "" };
-      changed();
+      redraw();
     }
 
     filter.addEventListener("input", () => { find(); list.scrollTop = 0; draw(); });
