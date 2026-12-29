@@ -267,20 +267,16 @@ impl Going {
         let record = record.ok_or("A request of this finding is no longer in HTTP.")?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
-        // Its values tell it first, also those that were renewed since: it can
-        // have another name by now, and another account the old one. The name
-        // tells it once a value that names no account is newer.
-        let (sign_ins, headers) = (&state.sign_ins, &request.headers);
-        let carried = sign_ins.carried(headers, &place);
-        let own = carried.or_else(|| saved.and_then(|_| sign_ins.had(headers, &place)));
-        let named = saved.filter(|name| !sign_ins.is_of_another(name, headers, &place));
+        // Its values tell it, also those that were renewed since: it can have
+        // another name by now, and another account the old one.
+        let sign_in = match saved {
+            Some(name) => state.sign_ins.was(name, &request.headers, &place),
+            None => state.sign_ins.carried(&request.headers, &place),
+        };
         let mut now = None;
-        for name in own.into_iter().chain(named.cloned()) {
+        if let Some(name) = sign_in {
             let renewed = sign_ins::renew_as(state, &name, &place, &mut request.headers);
-            if renewed.await.is_ok() {
-                now = Some(name);
-                break;
-            }
+            now = renewed.await.is_ok().then_some(name);
         }
         Ok(Self {
             request,

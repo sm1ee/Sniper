@@ -1233,7 +1233,7 @@ struct AttackRun {
 /// The saved sign-in whose newest values the requests of an attack get: the one
 /// that the template has the values of, or had when its draft was given them
 /// under that name. What was typed over one is no sign-in's.
-async fn sign_in_of(
+pub(crate) async fn sign_in_of(
     state: &AppState,
     session: &SessionContext,
     template: &EditableRequest,

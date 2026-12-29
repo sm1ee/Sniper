@@ -82,9 +82,25 @@ struct Host {
     request: u64,
     captured_at: DateTime<Utc>,
     /// The values that these replaced, the oldest first. A draft can still have
-    /// one, and the server can still take it.
+    /// one, and the server can still take it. They are of the same account: it
+    /// was an Update, or a token beside them names it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     earlier: Vec<Pair>,
+    /// Those of which nothing says that. Somebody saved the name again, and it can
+    /// have been another account's. They are as secret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    others: Vec<Pair>,
+}
+
+/// What a saved sign-in knows of a request to its place.
+struct Known<'a> {
+    name: &'a str,
+    host: &'a Host,
+    now: BTreeSet<Pair>,
+    /// What says who sent the request.
+    own: &'a BTreeSet<Pair>,
+    /// The tokens of it that name the account and are not those of now.
+    named: BTreeSet<&'a Pair>,
 }
 
 type Saved = BTreeMap<Uuid, Vec<SignIn>>;
@@ -219,61 +235,74 @@ impl SignIns {
     /// The saved sign-in that a request to a place carries: the one with the
     /// most values, all of which the request has. None when two have as many.
     pub fn carried(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
-        self.whose(headers, place, false)
+        self.whose(headers, place, &[is_carried])
     }
 
-    /// The same, also by the values that it had before they were renewed. For
-    /// who sends the request as that account again and the card that says so,
-    /// not for a finding or what the person sends: that an old token still works
-    /// can be the point of it.
+    /// The same, also by a token that was renewed since, and for a request that
+    /// has a part of the values and nothing else. For who sends the request as
+    /// that account again and the card that says so, not for a finding or what
+    /// the person sends: that an old token still works can be the point of it.
     pub(crate) fn had(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
-        self.whose(headers, place, true)
+        self.whose(headers, place, &[is_carried, was_carried])
     }
 
-    fn whose(&self, headers: &[HeaderRecord], place: &str, or_had: bool) -> Option<String> {
-        let request = pairs(headers);
-        let has = |it: &Pair| request.iter().any(|(pair, _)| pair == it);
-        let saved = self.saved();
-        let of = |sign_in: &SignIn| {
-            let host = sign_in.hosts.iter().find(|host| host.host == place)?;
-            // A name that was saved again can be of another account by now.
-            let had = |now: &Pair| {
-                let is_it = |it: &&Pair| it.0 == now.0 && has(it) && account(it).is_some();
-                let mut earlier = host.earlier.iter().filter(is_it);
-                earlier.any(|it| account(it) == account(now))
-            };
-            let values = identity(&host.headers);
-            let all = values.iter().all(|it| has(it) || or_had && had(it));
-            all.then(|| (values.len(), sign_in.name.clone()))
-        };
-        let mut found: Vec<_> = saved.values().flatten().filter_map(of).collect();
-        found.sort();
-        let (most, name) = found.pop()?;
-        found
-            .last()
-            .is_none_or(|(it, _)| *it < most)
-            .then_some(name)
-    }
-
-    /// Whose request it is: the saved sign-in that it carries, or the one whose
-    /// account its tokens name. A request that was changed to try a token names
-    /// one too, so nothing may be renewed by this.
+    /// Whose request it is, for who is not asked for it: also the sign-in that
+    /// each value of the request is of, now or before an Update, or whose account
+    /// its tokens name. A request that was changed to try a token names one too,
+    /// so nothing may be renewed by this but a page that is only read.
     pub(crate) fn owner(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
-        self.carried(headers, place).or_else(|| {
-            let own = identity(headers);
-            let saved = self.saved();
-            let mut named = saved.values().flatten().filter(|sign_in| {
-                let mut hosts = sign_in.hosts.iter().filter(|host| host.host == place);
-                hosts.any(|host| {
-                    // A cookie from before an Update says nobody else beside a token
-                    // of the account that has the name now.
-                    let had = |it: &Pair| account(it).is_none() && host.earlier.contains(it);
-                    let own = own.iter().filter(|it| !had(it)).cloned().collect();
-                    names_the_account(&own, &identity(&host.headers))
-                })
-            });
-            let first = named.next()?;
-            named.next().is_none().then(|| first.name.clone())
+        self.whose(headers, place, &[is_carried, was_carried, is_all_its_own])
+    }
+
+    /// Whose a request is that a finding was made of, when `name` was the sign-in
+    /// that it had: also by a session of it that was replaced since, and by a
+    /// token of the account. The name tells it only for what was saved under it
+    /// without a token, as it can be another account's by now.
+    pub(crate) fn was(&self, name: &str, headers: &[HeaderRecord], place: &str) -> Option<String> {
+        let is_named = |host: &Host| {
+            let (own, now) = (identity(headers), identity(&host.headers));
+            let is_no_account = subjects(&own).is_empty() && subjects(&now).is_empty();
+            is_no_account && has_a_session_of(&host.others, &own, &now)
+        };
+        let by_values = self.whose(headers, place, &[is_carried, was_carried, had_its_session]);
+        by_values.or_else(|| {
+            let is_it = self.with_host(name, place, is_named) == Some(true);
+            is_it.then(|| name.to_string())
+        })
+    }
+
+    /// The one rule for whose a request to a place is, for the first of `ways`
+    /// that tells it: of the sign-ins that it fits, the one that knows the most of
+    /// the request's values, and none when two know as many. A request that has a
+    /// session is not of a visitor who sends the key of the same app: a sign-in
+    /// has to know a session that no other one does, or them all.
+    fn whose(
+        &self,
+        headers: &[HeaderRecord],
+        place: &str,
+        ways: &[fn(&Known) -> bool],
+    ) -> Option<String> {
+        let own = identity(headers);
+        let saved = self.saved();
+        let here = each(&saved).flat_map(|(_, it)| it.hosts.iter().map(move |host| (it, host)));
+        let here = here.filter(|(_, host)| host.host == place && !own.is_empty());
+        let here: Vec<_> = here
+            .map(|(it, host)| Known::of(&it.name, host, &own))
+            .collect();
+        let is_told = |it: &&Known| {
+            let mut sessions = own.iter().filter(|one| is_session(one));
+            let is_alone = |one| here.iter().filter(|it| it.knows(one)).count() == 1;
+            sessions.clone().all(|one| it.knows(one))
+                || sessions.any(|one| it.knows(one) && is_alone(one))
+        };
+        ways.iter().find_map(|way| {
+            let fitting = here.iter().filter(|it| way(it)).filter(is_told);
+            let count = |it: &Known| own.iter().filter(|one| it.knows(one)).count();
+            let mut found: Vec<_> = fitting.map(|it| (count(it), it.name)).collect();
+            found.sort();
+            let (most, name) = found.pop()?;
+            let is_one = found.last().is_none_or(|(it, _)| *it < most);
+            is_one.then(|| name.to_string())
         })
     }
 
@@ -291,25 +320,6 @@ impl SignIns {
             let host = it.hosts.iter().find(|host| host.id == id)?;
             Some((it.name.clone(), host.headers.clone()))
         })
-    }
-
-    /// Whether a request is of somebody else than the one that a name has at a
-    /// place: by who its tokens name, or by a value that the name never had. One
-    /// value is not enough to be the same: each client can send the key of an app.
-    pub(crate) fn is_of_another(&self, name: &str, headers: &[HeaderRecord], place: &str) -> bool {
-        let own = identity(headers);
-        let is_other = |host: &Host| {
-            let values = host.values();
-            let is_known = |now: &Pair| {
-                let is_it = |it: &Pair| {
-                    values.contains(it) || subject(it).is_some_and(|who| subject(now) == Some(who))
-                };
-                let these: Vec<_> = own.iter().filter(|it| it.0 == now.0).collect();
-                these.is_empty() || these.into_iter().any(is_it)
-            };
-            host.is_not_of(headers) || !identity(&host.headers).iter().all(is_known)
-        };
-        self.with_host(name, place, is_other).unwrap_or(false)
     }
 
     /// Saves what signs `record` in, for the place it was sent to.
@@ -348,7 +358,7 @@ impl SignIns {
             sign_in.saved_at = Utc::now();
             let at = sign_in.hosts.iter().position(|it| it.host == host.host);
             let old = at.map(|at| sign_in.hosts.remove(at));
-            sign_in.hosts.push(host.after(old.as_ref()));
+            sign_in.hosts.push(host.after(old.as_ref(), false));
             Ok(sign_ins)
         })
         .await?;
@@ -378,7 +388,8 @@ impl SignIns {
         let mut newer = Vec::new();
         for old in hosts {
             let is_it = |record: &TransactionRecord| {
-                old.is_renewed_by(record) && !old.is_not_of(&by_client(record).headers)
+                let new = identity(&by_client(record).headers);
+                old.is_renewed_by(record) && !old.is_not_of(&new)
             };
             let record = history.newest(is_it).await;
             // The newest one counts. An older one would sign in as somebody
@@ -453,7 +464,7 @@ impl SignIns {
                     |(was, _): &(Host, Host)| was.host == old.host && was.headers == old.headers;
                 if let Some(at) = newer.iter().position(is_it) {
                     let id = old.id;
-                    *old = newer.swap_remove(at).1.after(Some(old));
+                    *old = newer.swap_remove(at).1.after(Some(old), true);
                     old.id = id;
                 }
             }
@@ -507,7 +518,7 @@ impl SignIns {
                 for header in &host.headers {
                     mask(&header.name, &header.value, &keep);
                 }
-                for (name, value) in &host.earlier {
+                for (name, value) in host.earlier.iter().chain(&host.others) {
                     match name.strip_prefix(COOKIE) {
                         Some(name) => mask("cookie", &format!("{name}={value}"), &keep),
                         None => mask(name, value, &keep),
@@ -616,26 +627,35 @@ impl Host {
             request: record.sequence,
             captured_at: record.started_at,
             earlier: Vec::new(),
+            others: Vec::new(),
         })
     }
 
     /// In the place of `old`, whose values it knows.
-    fn after(mut self, old: Option<&Host>) -> Self {
-        let now = identity(&self.headers);
-        let earlier = old.into_iter().flat_map(|old| {
-            let last = identity(&old.headers).into_iter();
-            old.earlier.iter().cloned().chain(last)
-        });
-        self.earlier = earlier.filter(|it| !now.contains(it)).collect();
-        let more = self.earlier.len().saturating_sub(MOST_EARLIER);
-        self.earlier.drain(..more);
+    fn after(mut self, old: Option<&Host>, is_update: bool) -> Self {
+        let Some(old) = old else {
+            return self;
+        };
+        let (now, last) = (identity(&self.headers), identity(&old.headers));
+        let who = subjects(&now);
+        let is_same = who == subjects(&last) && (is_update || !who.is_empty());
+        let earlier = old.earlier.iter().cloned().chain(last);
+        let earlier = earlier.filter(|it| !now.contains(it));
+        self.others = old.others.clone();
+        match is_same {
+            true => self.earlier = earlier.collect(),
+            false => self.others.extend(earlier),
+        }
+        for values in [&mut self.earlier, &mut self.others] {
+            values.drain(..values.len().saturating_sub(MOST_EARLIER));
+        }
         self
     }
 
-    /// Its values, and those it had.
+    /// Its values, and those the name had.
     fn values(&self) -> BTreeSet<Pair> {
         let mut values = identity(&self.headers);
-        values.extend(self.earlier.iter().cloned());
+        values.extend(self.earlier.iter().chain(&self.others).cloned());
         values
     }
 
@@ -661,10 +681,10 @@ impl Host {
     /// Whether a token of other headers names somebody else than the one here of
     /// the same name does, or than all here where none has that name: an admin
     /// who acts as somebody sends a token of each.
-    fn is_not_of(&self, headers: &[HeaderRecord]) -> bool {
+    fn is_not_of(&self, own: &BTreeSet<Pair>) -> bool {
         let of = |it: &Pair| Some((it.0.clone(), subject(it)?));
         let saved: Vec<_> = identity(&self.headers).iter().filter_map(of).collect();
-        let own: Vec<_> = identity(headers).iter().filter_map(of).collect();
+        let own: Vec<_> = own.iter().filter_map(of).collect();
         own.iter().any(|(name, who)| {
             let any = !saved.iter().any(|(it, _)| it == name);
             let mut these = saved.iter().filter(|(it, _)| any || it == name);
@@ -724,6 +744,56 @@ impl Host {
         });
         named.all(has) && old.iter().any(has)
     }
+}
+
+impl<'a> Known<'a> {
+    fn of(name: &'a str, host: &'a Host, own: &'a BTreeSet<Pair>) -> Self {
+        let now = identity(&host.headers);
+        let is_named = |it: &&Pair| !now.contains(it) && names_one_of(it, &now);
+        let named = own.iter().filter(is_named).collect();
+        Self {
+            name,
+            host,
+            named,
+            now,
+            own,
+        }
+    }
+
+    fn knows(&self, it: &Pair) -> bool {
+        self.now.contains(it) || self.host.earlier.contains(it) || self.named.contains(it)
+    }
+
+    /// Whether it is a value of now, or a token that a newer one of the same
+    /// account replaced.
+    fn has_had(&self, it: &Pair) -> bool {
+        self.now.contains(it) || self.named.contains(it) && self.host.earlier.contains(it)
+    }
+}
+
+// The ways in which a sign-in fits a request, for `whose`.
+
+fn is_carried(it: &Known) -> bool {
+    it.now.is_subset(it.own)
+}
+
+fn was_carried(it: &Known) -> bool {
+    let is_there = |now: &Pair| it.own.iter().any(|one| one.0 == now.0 && it.has_had(one));
+    let is_a_part = it.own.iter().all(|one| it.has_had(one)) && it.own.iter().any(is_session);
+    it.now.iter().all(is_there) || is_a_part
+}
+
+fn is_all_its_own(it: &Known) -> bool {
+    // One of before says who it was by the token that was beside it.
+    let names_somebody = !subjects(&it.now).is_empty();
+    let had = |one: &Pair| names_somebody && it.host.earlier.contains(one);
+    let is_its_own = |one: &Pair| it.now.contains(one) || it.named.contains(one) || had(one);
+    it.own.iter().all(is_its_own)
+}
+
+fn had_its_session(it: &Known) -> bool {
+    let had = || has_a_session_of(&it.host.earlier, it.own, &it.now);
+    names_the_account(it.own, &it.now) || !it.host.is_not_of(it.own) && had()
 }
 
 /// Where a request is sent, as `scheme://host[:port]`: to its target, whatever
@@ -1306,14 +1376,35 @@ fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
 /// the saved one of its name. In doubt it is not: whoever is taken for the owner
 /// is not asked, and that would hide what they get of somebody else's.
 fn names_the_account(own: &BTreeSet<Pair>, saved: &BTreeSet<Pair>) -> bool {
-    let (tokens, rest): (Vec<_>, Vec<_>) = own.iter().partition(|it| account(it).is_some());
-    let is_saved = |token: &&Pair| {
-        let is_named = |it: &&Pair| it.0 == token.0;
-        let any = !saved.iter().any(|it| is_named(&it));
-        let mut these = saved.iter().filter(|it| any || is_named(it));
-        these.any(|it| account(it) == account(token))
+    let is_its_own = |it: &Pair| saved.contains(it) || names_one_of(it, saved);
+    own.iter().any(|it| account(it).is_some()) && own.iter().all(is_its_own)
+}
+
+/// Whether a token names the account that the saved one of its name does, or
+/// that any does where none has that name.
+fn names_one_of(token: &Pair, saved: &BTreeSet<Pair>) -> bool {
+    let Some(who) = account(token) else {
+        return false;
     };
-    !tokens.is_empty() && rest.iter().all(|it| saved.contains(it)) && tokens.iter().all(is_saved)
+    let is_named = |it: &&Pair| it.0 == token.0;
+    let any = !saved.iter().any(|it| is_named(&it));
+    let mut these = saved.iter().filter(|it| any || is_named(it));
+    these.any(|it| account(it).as_ref() == Some(&who))
+}
+
+/// Whether a request has a session of those from before. The key of an app or what
+/// else stays the same tells nothing, unless the sign-in has no session at all.
+fn has_a_session_of(before: &[Pair], own: &BTreeSet<Pair>, now: &BTreeSet<Pair>) -> bool {
+    let any = !now.iter().any(is_session);
+    let mut before = before.iter().filter(|it| any || is_session(it));
+    before.any(|it| own.contains(it))
+}
+
+/// Whether a credential is of one session, as a token or its cookie is. The key
+/// of an app and the cookie of a device are the same for each who signs in there.
+fn is_session((name, value): &Pair) -> bool {
+    let plain = name.strip_prefix(COOKIE).unwrap_or(name);
+    name == "authorization" || names_a_session(plain, value)
 }
 
 /// What a JSON Web Token says of its account: all that a new one for the same
@@ -1333,6 +1424,11 @@ fn account(pair: &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
 /// Whom a JSON Web Token names.
 fn subject(pair: &Pair) -> Option<serde_json::Value> {
     claims(pair)?.remove("sub")
+}
+
+fn subjects(pairs: &BTreeSet<Pair>) -> BTreeSet<String> {
+    let subjects = pairs.iter().filter_map(subject);
+    subjects.map(|it| it.to_string()).collect()
 }
 
 /// What a JSON Web Token says.

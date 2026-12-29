@@ -1203,6 +1203,45 @@ async fn a_name_that_went_to_another_account_is_not_taken_for_a_shared_cookie() 
     );
 }
 
+// A login can bring a cookie that the sign-in did not have, and the requests of
+// the finding have it with the value of then. A visitor who has the cookie of the
+// device alone is not who sent them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_that_got_one_cookie_more_is_still_the_one_of_a_finding() {
+    const DEVICE: &str = "device_id=3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
+    let with = |session: &str, refresh: &str| {
+        format!("{session}; {DEVICE}; refresh_token={refresh}d2b8e6053112233445566778")
+    };
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let visitor = fixture.capture("GET", 1001, DEVICE).await;
+    fixture.save_sign_in(visitor, "visitor").await;
+    let saved = format!("{ALICE}; {DEVICE}");
+    let saved = fixture.capture("GET", 1001, &saved).await;
+    fixture.save_sign_in(saved, "alice").await;
+    let old = with(ALICE, "1");
+    let attack = fixture.capture("GET", 1002, &old).await;
+    let control = fixture.capture("GET", 1001, &old).await;
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+
+    let newest = "session=a11ce2c9d4e5f60718293a4b5c6d7e8f";
+    for (session, refresh) in [(ALICE_AGAIN, "2"), (newest, "3")] {
+        *fixture.toy.alice.lock().unwrap() = session;
+        let now = with(session, refresh);
+        let newer = fixture.capture("GET", 1001, &now).await;
+        fixture.save_sign_in(newer, "alice").await;
+        fixture.shop_is(Shop::Open);
+        let told = fixture.retest(None, id, "").await.unwrap();
+        assert!(fixture.seen().iter().all(|(.., cookie)| *cookie == now));
+        assert_eq!(
+            (&told["says"], &told["sign_in"]),
+            (&json!("Still there"), &json!("alice"))
+        );
+    }
+}
+
 // The same once the account has newer values, which its browser gets by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_that_went_to_another_account_is_not_taken_for_an_older_token() {

@@ -801,7 +801,8 @@ async fn a_token_of_the_same_account_tells_whose_a_request_is() {
         owner(&[("Authorization", &bearer), ("Cookie", &cookie)]),
         None
     );
-    assert_eq!(owner(&[("Cookie", "sid=aaaa1111bbbb2222")]), None);
+    // A page with a part of what one account has, and of nobody else.
+    assert_eq!(owner(&[("Cookie", "sid=aaaa1111bbbb2222")]), name);
     // A token of the app beside a cookie of the person.
     let elsewhere = page("eeee5555ffff6666", &old);
     assert_eq!(owner(&[("Cookie", &elsewhere)]), None);
@@ -2096,4 +2097,401 @@ async fn an_account_gets_its_own_header_against_forgery() {
     let mut request = draft("https", "other.example.com", &asked);
     let refused = put_as(&app.state, &here, &mut request, Some("user B"), nowhere).await;
     assert!(refused.is_err() && request.headers == headers(&asked));
+}
+
+// ── Whose a request is ──
+
+/// Headers in short: `K` is the key of an app, `S1` a cookie of a session, `D1`
+/// one of a device, `r1` one of another path, `17@1` a token of account 17 from
+/// time 1, and `at=17@1` one in a cookie.
+fn in_short(text: &str) -> Vec<HeaderRecord> {
+    let of = |text: &str| {
+        let (sub, at) = text.split_once('@').unwrap();
+        token_of(sub, 1_760_000_000 + 300 * at.parse::<i64>().unwrap())
+    };
+    let long = |number: &str| format!("{number}f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let (mut found, mut cookies) = (Vec::new(), Vec::new());
+    for word in text.split_whitespace() {
+        match word.split_at(1) {
+            ("K", number) => found.push(("X-Api-Key", long(&format!("4{number}")))),
+            ("S", number) => cookies.push(format!("session={}", long(number))),
+            ("D", number) => cookies.push(format!("device={}", long(number))),
+            ("r", number) => cookies.push(format!("refresh_token={}", long(number))),
+            ("a", token) => cookies.push(format!("at={}", of(&token[2..]))),
+            _ => found.push(("Authorization", format!("Bearer {}", of(word)))),
+        }
+    }
+    if !cookies.is_empty() {
+        found.push(("Cookie", cookies.join("; ")));
+    }
+    let lines: Vec<_> = found.iter().map(|(name, it)| (*name, &**it)).collect();
+    headers(&lines)
+}
+
+/// Who a request is of for each that asks, once `steps` came after `before`, in
+/// which it was sent: the owner, as whom it goes out, a retest, the Fuzzer, a run
+/// that began before the steps, and whose header against forgery it has.
+async fn whose(before: &str, request: &str, steps: &str) -> String {
+    let (app, place) = (App::new(), "https://shop.example.com");
+    let session = app.session("a").await;
+    let began = Utc::now() - chrono::Duration::hours(1);
+    let mut second = 0;
+    let mut sent = |host: &str, what: &str| {
+        let url = format!("https://{host}.example.com/api/me");
+        let mut record = row(&url, &[], 200, &[]);
+        record.request.headers = in_short(what);
+        second += 1;
+        record.started_at = began + chrono::Duration::seconds(second);
+        record
+    };
+    let mut captured = sent("shop", request);
+    let forgery = headers(&[("X-Csrf-Token", "of-this-request")]);
+    captured.request.headers.extend(forgery.iter().cloned());
+    let captured = (captured.id, session.store.insert(captured).await).0;
+    let captured = session.store.get(captured).await.unwrap();
+    let own = captured.editable_request();
+
+    let sign_ins = &app.state.sign_ins;
+    let mut kept = (None, None, None);
+    let all = [before, "captured", steps].join(";");
+    for step in all.split(';').map(str::trim).filter(|it| !it.is_empty()) {
+        let (does, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let (name, what) = rest.split_once(' ').unwrap_or((rest, ""));
+        match does {
+            "save" => _ = app.save(&session, name, sent("shop", what)).await.unwrap(),
+            "elsewhere" => _ = app.save(&session, name, sent("api", what)).await.unwrap(),
+            "update" => {
+                session.store.insert(sent("shop", what)).await;
+                let updated = sign_ins.update(name, Some(place), &session.store);
+                updated.await.unwrap();
+            }
+            "rename" => _ = sign_ins.rename(name, what).await.unwrap(),
+            "remove" => sign_ins.remove(name).await.unwrap(),
+            _ => {
+                let had = sign_ins.had(&own.headers, place);
+                let who = had.as_ref().and_then(|name| sign_ins.id(name, place));
+                kept = (sign_ins.carried(&own.headers, place), had, who);
+            }
+        }
+    }
+
+    // What goes out says it: the newest values of a name in the request, or the
+    // request as it was.
+    let names = sign_ins.names_for(place);
+    let goes_as = |sent: &[HeaderRecord]| {
+        let as_name = |name: &&String| {
+            let mut own = own.headers.clone();
+            renew(&mut own, &sign_ins.headers(name, place).unwrap());
+            own == sent
+        };
+        (sent != own.headers).then(|| names.iter().find(as_name).cloned())
+    };
+    let who = |name: Option<String>, sent: Option<&[HeaderRecord]>| {
+        let told = name.unwrap_or_else(|| "-".to_string());
+        match sent.and_then(goes_as) {
+            Some(sent) if sent.as_ref() != Some(&told) => format!("{told}, sent as {sent:?}"),
+            _ => told,
+        }
+    };
+
+    let mut told = vec![
+        who(sign_ins.owner(&own.headers, place), None),
+        who(sign_ins.had(&own.headers, place), None),
+    ];
+    let check = json!({
+        "control_id": captured.id, "control": "", "shows": [], "was_there": true,
+        "sign_in": kept.0, "control_sign_in": kept.0,
+    });
+    let finding = json!({
+        "id": Uuid::new_v4(), "record_id": captured.id, "found_at": Utc::now(),
+        "severity": "info", "category": "", "title": "", "detail": "", "evidence": "",
+        "host": "shop.example.com", "path": "/api/me", "check": check,
+    });
+    let finding: crate::scanner::ScannerFinding = serde_json::from_value(finding).unwrap();
+    let id = finding.id;
+    session.scanner.replace_all(vec![finding]).await;
+    let plan = crate::recheck::Plan::of(&app.state, &session, id).await;
+    let attack = plan.unwrap().attack;
+    told.push(who(attack.sign_in, Some(&attack.request.headers)));
+
+    let mut workspace = session.workspace.snapshot().await;
+    workspace.fuzzer.sign_in = kept.1;
+    session.workspace.replace_snapshot(workspace).await;
+    let fuzzer = crate::fuzzer::sign_in_of(&app.state, &session, &own, None).await;
+    let named = |id: Uuid| {
+        names
+            .iter()
+            .find(|name| sign_ins.id(name, place) == Some(id))
+            .cloned()
+    };
+    told.push(who(fuzzer.and_then(|(id, _)| named(id)), None));
+
+    // Its name is not told, so only what goes out says as whom.
+    let run = renewed(&app.state, kept.2, place, &own).await;
+    told.push(match goes_as(&run.headers) {
+        Some(name) => name.unwrap_or("mixed".to_string()),
+        None => kept.2.and_then(named).unwrap_or("-".to_string()),
+    });
+
+    let mut its_own = Vec::new();
+    for name in &names {
+        let values = sign_ins.headers(name, place).unwrap();
+        let tokens = ["x-csrf-token".to_string()];
+        let found = newest_with(&app.state, &session, name, &values, place, &tokens).await;
+        its_own.extend(found.map(|_| name.clone()));
+    }
+    told.push(match its_own.is_empty() {
+        true => "-".to_string(),
+        false => its_own.join("+"),
+    });
+    told.join(" ")
+}
+
+// Each that asks whose a request is, by all that can become of a sign-in. A
+// request that goes out as somebody else and an owner who is not are the two that
+// must never be; "-" leaves it as it was captured.
+#[tokio::test]
+async fn whose_a_request_is_whoever_asks() {
+    let (ada, ada2, nobody, visitor) = (
+        "ada ada ada ada ada ada",
+        "ada2 ada2 ada2 ada2 ada2 ada2",
+        "- - - - - -",
+        "visitor visitor visitor visitor visitor visitor",
+    );
+    // What was saved when it was sent; the request; what came after. Then the
+    // owner, as whom it goes out, a retest, the Fuzzer, a run, and the header.
+    let table = [
+        // A token that names the account.
+        ("save ada K 17@1", "K 17@1", "", ada),
+        ("save ada K 17@1", "K 17@1", "update ada K 17@2", ada),
+        ("save ada K 17@1", "K 17@1", "save ada K 17@2", ada),
+        ("save ada K 17@2", "K 17@1", "", "ada - - - - ada"),
+        ("save ada K 17@2", "K 18@1", "", nobody),
+        ("save ada K 17@1", "K 17@1", "save ada K 18@2", nobody),
+        ("save ada K 17@1", "K 17@1", "rename ada ada2", ada2),
+        (
+            "save ada K 17@1",
+            "K 17@1",
+            "rename ada ada2; update ada2 K 17@2",
+            "ada2 ada2 ada2 - ada2 ada2",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@1",
+            "rename ada ada2; update ada2 K 17@2; save ada K 18@2",
+            "ada2 ada2 ada2 - ada2 ada2",
+        ),
+        ("save ada K 17@1", "K 17@1", "remove ada", nobody),
+        (
+            "save ada K 17@1",
+            "K 17@1",
+            "remove ada; save ada K 17@3",
+            "ada - ada - - ada",
+        ),
+        (
+            "save ada K 17@1; elsewhere ada K 17@1",
+            "K 17@1",
+            "update ada K 17@2; elsewhere ada K 17@2",
+            ada,
+        ),
+        // One more value, one less, and one of somebody else beside it.
+        ("save ada K 17@1", "K 17@1", "update ada K 17@2 r2", ada),
+        (
+            "save ada K 17@1",
+            "K 17@1 r1",
+            "update ada K 17@2 r2",
+            "- - ada - ada -",
+        ),
+        (
+            "save ada K 17@1 D1",
+            "K 17@1 D1",
+            "update ada K 17@2",
+            "ada ada ada ada ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@1 at=18@1",
+            "",
+            "ada ada ada ada ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@1 at=18@1",
+            "update ada K 17@2",
+            "ada ada ada ada ada -",
+        ),
+        (
+            "save ada K 17@1; save bob K at=18@1",
+            "K 17@1 at=18@1",
+            "",
+            nobody,
+        ),
+        // A cookie that names nobody.
+        ("save ada K S1", "K S1", "", ada),
+        ("save ada K S1", "K S3", "", nobody),
+        (
+            "save ada K S1",
+            "K S1",
+            "update ada K S2",
+            "- - ada - ada -",
+        ),
+        ("save ada K S1", "K S1", "save ada K S2", "- - ada - - -"),
+        (
+            "save ada K S1",
+            "K S1 r1",
+            "update ada K S2 r2",
+            "- - ada - ada -",
+        ),
+        (
+            "save ada K S1",
+            "K S1 r1",
+            "update ada K S2 r2; update ada K S3 r3",
+            "- - ada - ada -",
+        ),
+        (
+            "save ada K S1 r1",
+            "K S1 r1",
+            "save ada K S2",
+            "- - ada - - -",
+        ),
+        (
+            "save ada K S1",
+            "K S1",
+            "rename ada ada2; update ada2 K S2",
+            "- - ada2 - ada2 -",
+        ),
+        (
+            "save ada K S1",
+            "K S1",
+            "rename ada ada2; save ada2 K S2",
+            "- - - - - -",
+        ),
+        (
+            "save ada K S1",
+            "K S1",
+            "rename ada ada2; update ada2 K S2; save ada K S3",
+            "- - ada2 - ada2 -",
+        ),
+        ("save ada K S1", "K S1", "remove ada; save ada K S3", nobody),
+        (
+            "save ada K S1",
+            "K S1",
+            "remove ada; save ada K 18@1",
+            nobody,
+        ),
+        ("save ada K S1", "K S1", "save ada K 18@1", nobody),
+        (
+            "save ada K S1; elsewhere ada K S1",
+            "K S1",
+            "update ada K S2; elsewhere ada K S2",
+            "- - ada - ada -",
+        ),
+        ("save ada K1", "K1", "save ada K2", "- - ada - - -"),
+        // It was saved under a wrong name first.
+        (
+            "save bob K S1; save bob K S3; save ada K S1",
+            "K S1",
+            "update ada K S2",
+            "- - ada - ada -",
+        ),
+        (
+            "save bob K S1; save bob K S3; save ada K S1",
+            "K S1",
+            "update ada K S2; remove ada",
+            nobody,
+        ),
+        // Both, and a page that has a part of them.
+        (
+            "save ada S1 17@1",
+            "S1 17@1",
+            "update ada S2 17@2",
+            "ada - ada - ada -",
+        ),
+        (
+            "save ada S1 17@2",
+            "S1 17@1",
+            "save ada S2 17@3",
+            "ada - - - - -",
+        ),
+        ("save ada S1 17@1", "S3 17@1", "", nobody),
+        ("save ada S1 17@1", "S1", "", "ada ada - ada ada -"),
+        (
+            "save ada S1 17@1",
+            "S1",
+            "update ada S2 17@2",
+            "ada - - - ada -",
+        ),
+        ("save ada S1 17@1", "S1 D1", "", nobody),
+        (
+            "save ada D1 at=17@1 17@1",
+            "D1 at=17@1",
+            "update ada D1 at=17@2 17@2",
+            "ada ada - ada ada ada",
+        ),
+        ("save ada S1 17@1", "S1 18@2", "save ada S2 18@1", nobody),
+        // Two accounts in one browser, or behind the key of one app.
+        ("save ada D1 17@1", "D1", "", "ada - - - - -"),
+        ("save ada D1 S1 17@1; save bob D1 S2 18@1", "D1", "", nobody),
+        (
+            "save ada D1 S1 17@1; save bob D1 S2 18@1",
+            "D1 S1",
+            "",
+            "ada ada - ada ada -",
+        ),
+        (
+            "save ada D1 S1; save bob D1 S3",
+            "D1 S3",
+            "update ada D1 S2; remove bob",
+            nobody,
+        ),
+        (
+            "save ada D1 S1; save bob D1 S3",
+            "D1 S3",
+            "update ada D1 S2; remove bob; rename ada bob",
+            nobody,
+        ),
+        (
+            "save ada 90@1 S1; save visitor2 90@1",
+            "90@1 S3",
+            "",
+            nobody,
+        ),
+        (
+            "save ada 90@1 S1",
+            "90@1 S1",
+            "remove ada; save bob 90@1 S3",
+            nobody,
+        ),
+        (
+            "save ada 90@1 S1",
+            "90@1 S1",
+            "remove ada; save ada 90@1 S3",
+            nobody,
+        ),
+    ];
+    let alone = [
+        ("save ada K S1", "K", "", "ada - - - - -"),
+        ("save ada K S1; save visitor K", "K", "", visitor),
+    ];
+    // A visitor beside them who sends the key of the app alone.
+    let beside = table
+        .iter()
+        .filter(|(_, request, ..)| request.contains('K'));
+    let beside = beside.map(|(before, request, steps, expected)| {
+        let before = format!("{before}; save visitor K");
+        (before, *request, *steps, *expected)
+    });
+    let table = table.iter().chain(&alone);
+    let table =
+        table.map(|(before, request, steps, it)| (before.to_string(), *request, *steps, *it));
+    let mut wrong = Vec::new();
+    for (before, request, steps, expected) in table.chain(beside) {
+        let told = whose(&before, request, steps).await;
+        if told != expected {
+            wrong.push(format!(
+                "{before} | {request} | {steps}\n  is {told}\n  not {expected}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
