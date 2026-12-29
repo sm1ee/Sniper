@@ -4142,7 +4142,11 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     }
     // Composer's `conflict` map gives each package the versions it rules out:
     // `"derhansen/fe_change_pwd": "<2.0.5|>=3,<3.0.3"`.
-    if is_version_constraint(value) {
+    if is_version_constraint(value) || is_a_rule_for_a_value(value) {
+        return false;
+    }
+    // The label of a field that has to be filled in: `Adgangskode*`.
+    if value.ends_with('*') && !value.contains(|it: char| it.is_ascii_digit()) {
         return false;
     }
     // A script's word is an identifier or a message key, not a password.
@@ -4212,6 +4216,26 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
         collapsed.as_str(),
         "password required" | "confirm password" | "password confirmation"
     )
+}
+
+/// Whether a value is what a form checks a field by, or the package that does:
+/// `required|min:8|max:64`, `^(?=.*[A-Z]).{8,}$`, `zxcvbn@4.4.2`.
+fn is_a_rule_for_a_value(value: &str) -> bool {
+    static RULES: LazyLock<Regex> = LazyLock::new(|| {
+        let known = "(?:between|len|length|max|maxlength|min|minlength|regex|size)";
+        Regex::new(&format!(
+            r"^(?:(?:[a-z_]+\|)*{known}:[0-9,]+(?:\|[a-z_]+(?::[^|]*)?)*|@?[a-z][a-z0-9/_-]*@[~^]?[0-9]+(?:\.[0-9]+)+)$"
+        ))
+        .expect("valid rules")
+    });
+    let is_a_pattern = ["(?", "[A-Z", "[a-z", "[0-9", "[^", ".{", ".*", r"\d", r"\w"]
+        .iter()
+        .filter(|it| value.contains(**it))
+        .count()
+        > 1
+        || value.starts_with('^') && value.ends_with('$')
+        || value.ends_with(['}', '+', '*']) && value.starts_with(['[', '^']);
+    is_a_pattern || RULES.is_match(value)
 }
 
 /// Whether a value, in lowercase, is the name of the field in another language,
@@ -14037,7 +14061,7 @@ mod tests {
 
     #[test]
     fn password_quotes_keep_ui_shaped_values_and_one_finding() {
-        for value in ["#login-pw", "login_form_2", "required|min:8", "string(64)"] {
+        for value in ["#login-pw", "login_form_2", "string(64)"] {
             for context in ["labels", "credentials"] {
                 let body =
                     format!(r#"const {context}={{password:"{value}"}};password:"Ef56Gh78";"#);

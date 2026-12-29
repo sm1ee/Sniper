@@ -320,9 +320,9 @@ fn is_a_password(value: &str) -> bool {
         // Where a vault or an app has it, and a label.
         && !["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
         && !value.ends_with(':')
-        // `Adgangskode*`, `Passwort/PIN-Nr`.
+        // `Passwort/PIN-Nr`
         && (value.contains(|it: char| it.is_ascii_digit())
-            || !value.ends_with('*') && !PASSWORDS.iter().any(|it| value.to_lowercase().contains(it)))
+            || !PASSWORDS.iter().any(|it| value.to_lowercase().contains(it)))
 }
 
 /// Whether a value is what a server keeps in place of a password.
@@ -1549,6 +1549,20 @@ static IN_CODE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid assignment")
 });
 
+/// Whether the value of a token or a key is the name that it is kept or sent
+/// under, or something that anybody may know: a contract, a digest, the key
+/// for the browser, the letters that keys are made of.
+fn says_what_it_is(value: &str) -> bool {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| {
+        let part = "(?:[A-Za-z]+[0-9]{0,4}|[0-9]{1,4})";
+        Regex::new(&format!(
+            r"^(?:[@_]*{part}(?:[-_.:/+]+{part})+|0x[0-9A-Fa-f]{{40}}|sha(?:256|384|512)-.*|pk_.*)$"
+        ))
+        .expect("valid form")
+    });
+    FORM.is_match(value) || value.to_ascii_lowercase().contains("abcdefghij")
+}
+
 /// What the names in a source map tell, and the script without them does not.
 pub(super) fn in_a_source_map(
     record: &TransactionRecord,
@@ -1572,12 +1586,16 @@ pub(super) fn in_a_source_map(
             let before = text[..whole.start()].trim_end_matches(is_of_a_name);
             let upto_value = &text[before.len()..value.start() - 1];
             let name = &upto_value[..upto_value.find(|it| !is_of_a_name(it)).unwrap_or(0)];
-            let is_a_password = name.to_ascii_lowercase().contains("passw");
             let digits = value.as_str().bytes().filter(u8::is_ascii_digit).count();
-            let counts = if is_a_password {
-                password_value_looks_like_secret(value.as_str(), true, true)
+            let counts = if name.to_ascii_lowercase().contains("passw") {
+                names_a_password(name)
+                    && is_a_password(value.as_str())
+                    && !is_a_slug(value.as_str())
+                    && password_value_looks_like_secret(value.as_str(), true, true)
             } else {
-                digits >= 2 && generic_secret_value_looks_like_secret(value.as_str())
+                digits >= 2
+                    && generic_secret_value_looks_like_secret(value.as_str())
+                    && !says_what_it_is(value.as_str())
             };
             if !counts || OPEN.is_match(name) || value.as_str().contains("${") {
                 continue;
@@ -2503,6 +2521,49 @@ mod tests {
         ] {
             let found = listed(&map("webpack://shop/./src/api.ts", &code));
             assert!(found.is_empty(), "{code}: {found:?}");
+        }
+        // Rules, patterns, and the names of what is kept, sent or loaded.
+        for code in [
+            "const rules = { password: 'required|min:8|max:64' };",
+            "const rules = { password: 'string|min:8', newPassword: 'min:12' };",
+            "export const password = '^(?=.*[A-Z])(?=.*[0-9]).{8,}$';",
+            "export const passwd = '[A-Za-z0-9]{8,}';",
+            "const libs = { password: 'zxcvbn@4.4.2' };",
+            "const da = { password: 'Adgangskode*', confirmPassword: 'Gentag-kode-2' };",
+            "const ids = { password: 'login.form.field2', resetPassword: 'Nav/Reset-2' };",
+            "const ACCESS_TOKEN = 'shop.v2.accessToken.2024';",
+            "const KEYS = { apiKey: 'cart.items.v2.key10', refreshToken: 'auth/REFRESH_V2_10' };",
+            "const TOKEN = 'X-Shop-Auth-V2-2024';",
+            "const usdcToken = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48';",
+            "const token = 'application/vnd.shop.v2+json10';",
+            "const secret = 'user-session-secret-v2-10';",
+            "const signingKey = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';",
+            "const apiKey = 'pk_live_51HxQz7Kq2mN9pRtV3wY';",
+            "const accessKey = 'sha384-oqVuAfXRKap7fdgcCY5uykM6';",
+        ] {
+            let body = map("webpack://shop/./src/api.ts", code);
+            let found = listed(&body);
+            assert!(found.is_empty(), "{code}: {found:?}");
+            // The rule for passwords in every answer reads these too.
+            if code.contains(['|', '{', '@', '*']) && !code.contains("field2") {
+                assert_eq!(titles(JSON, &body, "-"), [""; 0], "{code}");
+            }
+        }
+        for code in [
+            "const apiKey = 'Zk3vQ9pLx7Rt2WmN8sYb';",
+            "const SECRET = '6f1d3b0a9c8e7f2d4b5a6c7d8e9f0a1b';",
+            "const signingKey = '0b6f3a0e-3f0e-4c3a-9d52-7f3b1c2d4e5f';",
+            "const privateKey = '0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318';",
+            "const c = { \"apiKey\": \"dsk_int_7f3a9c21d8e04b66a1c5\" };",
+            "const c = { clientSecret: 'shpss_7f3a9c21d8e04b66a1c5' };",
+            "const adminPassword = 'Birch-Canoe17';",
+            "const smtpPassword = 'xK9mQ2vL7pR4';",
+            "const DB_PASSWORD = 'birch|Canoe:17';",
+            "const passwd = 'Birch^Canoe$17';",
+            "const refreshToken = 'v2.9aF3kLm7Qx2Zp8Rt';",
+        ] {
+            let found = listed(&map("webpack://shop/./src/api.ts", code));
+            assert_eq!(found.len(), 1, "{code}");
         }
     }
 
