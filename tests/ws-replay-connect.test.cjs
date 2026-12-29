@@ -157,3 +157,22 @@ test("a message goes out when its tab is closed right after Send", async () => {
   assert.deepEqual(calls, ["bye", "disconnect"]);
   assert.deepEqual(state.replayTabs, []);
 });
+
+test("Disconnect ends with the server's close, and waits for one only so long", async () => {
+  const { loadFunctions } = require("./frontend-test-helpers.cjs");
+  for (const [frames, reads] of [[["", "close"], 2], [["", "", ""], 4]]) {
+    let now = 0, read = 0;
+    const tab = { wsLifecycleToken: 1, wsFrames: [{ kind: "close", direction: "client_to_server" }] };
+    const c = loadFunctions(["refreshWsReplayFramesUntilSettled"], {
+      isWsReplayTabAlive: () => true, WS_REPLAY_FINAL_POLL_INTERVAL_MS: 100, WS_REPLAY_FINAL_POLL_TIMEOUT_MS: 400,
+      Date: { now: () => now }, window: { setTimeout: (done, ms) => { now += ms; done(); } },
+      refreshWsReplayFramesOnce: async () => {
+        const kind = frames[read++];
+        if (kind) tab.wsFrames.push({ kind, direction: "server_to_client" });
+        return !!kind;
+      },
+    });
+    await c.refreshWsReplayFramesUntilSettled(tab, {});
+    assert.equal(read, reads);
+  }
+});

@@ -37344,6 +37344,8 @@ async function refreshWsReplayFramesUntilSettled(tab, options = {}) {
       sessionId: options.sessionId || null,
     });
     sawFrame = sawFrame || added;
+    // Nothing comes after the server's close.
+    if (tab.wsFrames?.some((frame) => frame.kind === "close" && frame.direction === "server_to_client")) return sawFrame;
     await new Promise((resolve) => window.setTimeout(resolve, WS_REPLAY_FINAL_POLL_INTERVAL_MS));
   } while (Date.now() - started < WS_REPLAY_FINAL_POLL_TIMEOUT_MS);
   return sawFrame;
