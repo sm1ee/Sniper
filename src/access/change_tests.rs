@@ -46,6 +46,34 @@ async fn shop(
         let member = json!({ "id": 7, "role": role, "views": at });
         return Json(json!({ "data": { "member": member } })).into_response();
     }
+    // The write makes a new key, and no name of a field tells what it is.
+    if method == Method::GET && path == "/orders/keys" {
+        let is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+        let (status, key) = match is_changed {
+            true => ("cancelled", "Wq8nB4yU6hJc1Mf5"),
+            false => ("open", "Zk3vQ9xT7bLm2Np8"),
+        };
+        let page = format!(
+            "<h1>{status}</h1>\n<tr><td>API key</td><td><code>{key}</code></td></tr>\n\
+            <label>Token</label><input name=\"api_token\" value=\"{}\">\n\
+            <p>Its number is {}</p>",
+            key.to_lowercase(),
+            if is_changed { "no2024abc77" } else { "none" },
+        );
+        return ([("content-type", "text/html")], page).into_response();
+    }
+    if method == Method::GET && path == "/orders/feed" {
+        let is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+        let key = if is_changed {
+            "Wq8nB4yU6hJc1Mf5"
+        } else {
+            "Zk3vQ9xT7bLm2Np8"
+        };
+        let feed = format!("https://example.com/feed?key={key}");
+        let status = if is_changed { "cancelled" } else { "open" };
+        let order = json!({ "id": 7, "status": status, "feed": feed });
+        return Json(order).into_response();
+    }
     if method != Method::GET {
         let is_admin = body.contains("ADMIN");
         shop.writes.push((path.clone(), body));
@@ -438,6 +466,21 @@ async fn a_value_that_signs_in_is_in_no_answer() {
     };
     assert_eq!(new("status"), "\"cancelled\"");
     assert_eq!((new("by"), new("login")), (json!(HIDDEN), json!(HIDDEN)));
+
+    // What the person typed is no secret, whatever it looks like.
+    for (path, typed) in [("/orders/keys", "no2024abc77"), ("/orders/feed", "")] {
+        app.walk(path, &[("cookie", ADA)]).await;
+        let sent = json!({ "status": "cancelled", "note": typed });
+        let mut asked = asks(&app, "PATCH", path, sent);
+        asked["as"] = "bob".into();
+        let answer = run(&app, asked).await.unwrap();
+        assert_eq!(answer["verdict"], "changed", "{answer}");
+        let all = answer.to_string();
+        assert!(all.contains("cancelled") && all.contains(typed), "{all}");
+        let is_key = |key: &&str| all.to_lowercase().contains(key);
+        let keys = ["zk3vq9xt7blm2np8", "wq8nb4yu6hjc1mf5"];
+        assert_eq!(keys.iter().find(|it| is_key(it)), None, "{all}");
+    }
 }
 
 #[tokio::test]

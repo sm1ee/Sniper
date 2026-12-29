@@ -268,6 +268,8 @@ async fn go(sends: Vec<AtOnceRequest>, looking: &mut Looking) -> (Option<SentAtO
         .iter()
         .flat_map(|it| values_sent(&it.request))
         .collect();
+    let wrote = sends.iter().flat_map(|it| forged::all_sent(&it.request));
+    let wrote = wrote.map(|it| it.1).collect::<Vec<_>>().join("\n");
     let by_agent = sender.agent.is_some();
     let sent = at_once::send(&sender.state, &sender.session, sends, by_agent).await;
     let went = sent.answers.iter().map(|kind| kind.transaction_ids.len());
@@ -280,6 +282,7 @@ async fn go(sends: Vec<AtOnceRequest>, looking: &mut Looking) -> (Option<SentAtO
         let (judged, moved) = seen(looks, &values);
         with_moved(judged, moved)
     };
+    looking.wrote = wrote;
     let seen = looking.after(&before, judge).await;
     (Some(sent), seen)
 }

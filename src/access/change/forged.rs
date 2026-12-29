@@ -212,7 +212,7 @@ fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 /// The values of the query and of the body, with their names.
-fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
+pub(super) fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
     static ARGUMENT: LazyLock<Regex> = LazyLock::new(|| {
         let argument = r#"(\w+)\s*:\s*(?:"((?:[^"\\]|\\.)*)"|([\w.-]+))"#;
         Regex::new(argument).expect("a valid pattern")
@@ -242,7 +242,7 @@ fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
 }
 
 /// A value as it reads, without the quotes that it has in JSON.
-fn plainly(value: &str) -> String {
+pub(super) fn plainly(value: &str) -> String {
     serde_json::from_str(value).unwrap_or_else(|_| value.to_string())
 }
 
@@ -262,7 +262,7 @@ fn is_the_persons(name: &str, value: &str) -> Option<bool> {
 /// Whether such a page can know a value or choose it. A token has any name, so a
 /// value has to look harmless: short, an address, a URL, or made of words and short
 /// numbers, as a date and a phone number are.
-fn may_know(name: &str, value: &str) -> bool {
+pub(super) fn may_know(name: &str, value: &str) -> bool {
     static HARMLESS: LazyLock<Regex> = LazyLock::new(|| {
         let part = r"(?:[A-Za-z][a-z]{0,19}|[A-Z]{1,20}|\d{1,7})";
         let time = r"\d{4}-\d\d-\d\dT[\d:.Z+-]+";

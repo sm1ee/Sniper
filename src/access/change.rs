@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Duration,
 };
 
@@ -20,6 +20,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -960,6 +961,8 @@ struct Looking {
     captured: TransactionRecord,
     /// What to say of its sign-in, where that is a newer one.
     renewed: Option<String>,
+    /// The values of the write, which are no secret to who typed them.
+    wrote: String,
     /// All that went out for the check.
     rows: Vec<Row>,
 }
@@ -995,6 +998,7 @@ impl Looking {
             asks,
             captured,
             renewed,
+            wrote: String::new(),
             rows: Vec::new(),
         })
     }
@@ -1060,6 +1064,7 @@ impl Looking {
             Err(why) => return Judged::unclear(format!("The last look failed: {why}")),
         };
         let old = last.response.as_ref().and_then(out_of_a_cache);
+        let shown = last.clone();
         let [first, second] = before.clone();
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || judge([&first, &second, &last]));
@@ -1074,7 +1079,7 @@ impl Looking {
                 ..Judged::unclear(why)
             };
         }
-        self.hide(&mut judged.changes).await;
+        self.hide(&mut judged.changes, [&before[1], &shown]).await;
         judged
     }
 
@@ -1096,15 +1101,50 @@ impl Looking {
 
     /// Takes out the values that sign somebody in: these changes go into an
     /// answer, and from there into a finding.
-    async fn hide(&self, changes: &mut [Seen]) {
+    async fn hide(&self, changes: &mut [Seen], looks: [&TransactionRecord; 2]) {
+        /// A part of a secret that is told from any other word.
+        const SHORTEST: usize = 6;
+        static WORD: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"[\w+-]{8,}").expect("a valid pattern"));
         let Sender { state, session, .. } = &self.sender;
+        // A change is told without the words around it, and those of the page say
+        // what is a secret.
+        let mut secrets = HashSet::new();
+        for look in looks.into_iter().filter(|_| !changes.is_empty()) {
+            let body = text(look.response.as_ref()).unwrap_or_default();
+            let shown = state.unseen_in(session, &body).await.blank(&body, 0);
+            for hidden in shown.split(|it| it != '\0') {
+                let at = hidden.as_ptr() as usize - shown.as_ptr() as usize;
+                secrets.insert(body[at..at + hidden.len()].to_string());
+            }
+        }
+        secrets.retain(|it| it.len() >= SHORTEST);
+        let is_secret = |value: &str| {
+            let is_part = |it: &String| it.contains(value) && value.len() >= SHORTEST;
+            secrets
+                .iter()
+                .any(|it| value.contains(&**it) || is_part(it))
+        };
+        // A key in a page or in a URL often has no name beside it.
+        let is_made = |word: &str| {
+            !forged::may_know("", word)
+                && word.contains(|it: char| it.is_ascii_alphabetic())
+                && !self.wrote.contains(word)
+        };
         for change in changes {
             let name = change.at.rsplit('.').next().unwrap_or_default();
+            let is_page = change.at.starts_with("line ");
             for value in [&mut change.old, &mut change.new].into_iter().flatten() {
                 let text = format!("\"{name}\":{value}");
                 let unseen = state.unseen_in(session, &text).await;
-                if unseen.blank(&text, 0).contains('\0') {
+                if unseen.blank(&text, 0).contains('\0') || is_secret(&forged::plainly(value)) {
                     *value = HIDDEN.to_string();
+                } else if is_page || value.contains("://") {
+                    let hidden = |it: &regex::Captures| match is_made(&it[0]) {
+                        true => HIDDEN.to_string(),
+                        false => it[0].to_string(),
+                    };
+                    *value = WORD.replace_all(value, hidden).into_owned();
                 }
             }
         }
@@ -1150,6 +1190,8 @@ impl CheckChange {
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
         let also = Arc::new(self.also.clone());
         let owner = forged.map(|it| Arc::new((looking.asks.request.headers.clone(), it)));
+        let wrote = forged::all_sent(&write).into_iter().map(|it| it.1);
+        looking.wrote = wrote.collect::<Vec<_>>().join("\n");
         let judge = move |looks: [&TransactionRecord; 3], first: Option<&Judged>| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
             let judged = match kept {
