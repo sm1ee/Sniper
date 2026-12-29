@@ -128,6 +128,24 @@ test("a query of GraphQL is offered by its name", async () => {
   assert.deepEqual(it.choices(it.look), ["#5 query Member · user A"]);
 });
 
+// The balance that a transfer changes is at another address than the transfer.
+test("where no address shows it the person chooses what does", async () => {
+  const no_look = "HTTP has no request that reads this. Open the page that does, then try again.";
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), looks: [], others: looks.slice(1), no_look }));
+  assert.deepEqual(it.choices(it.look), ["Choose…", "#8 /orders/7 · user A", "#7 /orders"]);
+  assert.equal(it.says().textContent, "Choose a request that shows the change.");
+  // None of them is right by itself.
+  assert.deepEqual([it.look.value, it.button("Send").disabled], ["", true]);
+  await it.submit();
+  assert.ok(it.asked.every(([, asked]) => asked.preview));
+  it.look.value = "r7";
+  it.look.listeners.change();
+  assert.equal(it.button("Send").disabled, false);
+  assert.equal(it.says().textContent, "At most 5 requests.");
+  await it.submit();
+  assert.equal(it.asked.at(-1)[1].look, "r7");
+});
+
 test("the write goes out once, and what it changed opens and becomes a finding", async () => {
   const it = await dialog(() => changed);
   await it.submit();

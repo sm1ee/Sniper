@@ -804,6 +804,7 @@ host, **Signed out**, or **As written** for a field you added yourself, such as
 same path, then of the path above. For a mutation of GraphQL it is a query of the same
 address, by its name. Those of the account in **Send as** are not listed:
 what it could see before says nothing of what is somebody else's. When there is none,
+as for a transfer whose effect is in `/me`, choose one of the host's other requests, or
 open the page that shows it.
 
 **Send** looks twice as the owner, sends the write once, and looks again. Where that

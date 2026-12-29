@@ -61,10 +61,11 @@
     let going = null, run = null, plan = null, isDone = false;
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
+    const offered = () => [...(plan?.looks || []), ...(plan?.others || [])];
 
     function lock() {
       as.disabled = look.disabled = !!going || isDone;
-      send.disabled = !!going || !plan?.looks.length;
+      send.disabled = !!going || !plan || !look.value;
     }
 
     // Send again stands away from Stop, as it writes once more.
@@ -76,7 +77,7 @@
 
     function draw({ line = "", warns = false, result } = {}) {
       lock();
-      lookField.hidden = !plan?.looks.length;
+      lookField.hidden = !offered().length;
       says.textContent = line;
       says.classList.toggle("recon-warning", warns);
       const told = result?.changes || [], sent = result?.sent || [], labels = rowLabels(sent);
@@ -143,17 +144,24 @@
         // What that account was shown itself is no look at somebody else's.
         if (other !== undefined) return preview();
       }
-      const before = look.value, looks = plan.looks.map((it) => it.request);
-      look.replaceChildren(...plan.looks.map((it) => option(it.request, lookLabel(it))));
-      if (looks.length) look.value = looks.includes(before) ? before : looks[0];
-      draw(plan.looks.length ? { line: `At most ${plan.planned} requests.` } : { line: plan.no_look, warns: true });
-      if (plan.looks.length) says.append(warning());
+      const before = look.value, all = offered();
+      // One that does not show the change would say that there was none.
+      look.replaceChildren(...(plan.looks.length ? [] : [option("", "Choose…")]), ...all.map((it) => option(it.request, lookLabel(it))));
+      look.value = all.some((it) => it.request === before) ? before : plan.looks[0]?.request ?? "";
+      ready();
+    }
+
+    function ready() {
+      if (!offered().length) return draw({ line: plan.no_look, warns: true });
+      draw({ line: look.value ? `At most ${plan.planned} requests.` : "Choose a request that shows the change." });
+      if (look.value) says.append(warning());
     }
 
     as.addEventListener("change", () => preview());
+    look.addEventListener("change", ready);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (going || !plan?.looks.length) return;
+      if (going || !plan || !look.value) return;
       const name = whom();
       const got = await ask({ look: look.value });
       if (!got) return;

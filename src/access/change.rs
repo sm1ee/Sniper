@@ -40,6 +40,7 @@ use crate::{
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord, CHANGE_NOTE},
     recheck::{asks_password, is_cut},
     response_changes::{compare, is_a_moment, text, Change, Stopped},
+    service_map_openapi::static_path,
     session::SessionContext,
     sign_ins::{
         self, is_against_forgery, looks_signed_out, may_sign_in, place_of, put_as, SignIns,
@@ -48,6 +49,8 @@ use crate::{
 };
 
 const MOST_LOOKS: usize = 10;
+/// Of those that no address tells, for the person to choose from.
+const MOST_OTHERS: usize = 50;
 /// The queries of GraphQL whose bodies are read to list each once.
 const MOST_QUERIES: usize = 200;
 /// Two looks, the write, and a look, and another where that shows no change.
@@ -116,6 +119,9 @@ pub(crate) struct Plan {
     has_others_token: bool,
     /// The one that was asked for, or all that fit.
     pub looks: Vec<Look>,
+    /// What else of the host reads anything, where none fits. Which of them
+    /// shows the change is for the person to say: another one would show none.
+    others: Vec<Look>,
     /// Why there is none. Only a preview goes on without.
     no_look: Option<String>,
 }
@@ -158,7 +164,7 @@ impl CheckChange {
         let has_others_token =
             !is_as_written && put_as(state, session, &mut write.request, name, &place).await?;
         let path = &write.request.path;
-        let looks_of = |sender| looks(session, &state.sign_ins, &place, path, sender);
+        let looks_of = |sender| looks(session, &state.sign_ins, &place, Some(path), sender);
         let looks = match &self.look {
             Some(look) => {
                 let id = named(session, look).await?;
@@ -184,11 +190,16 @@ impl CheckChange {
         if let Some(why) = no_look.clone().filter(|_| !self.preview) {
             return Err(why);
         }
+        let others = match no_look.as_deref() {
+            Some(NO_LOOK) => self::looks(session, &state.sign_ins, &place, None, name).await,
+            _ => Vec::new(),
+        };
         Ok(Plan {
             place,
             write,
             has_others_token,
             looks,
+            others,
             no_look,
         })
     }
@@ -220,27 +231,33 @@ impl Look {
 }
 
 /// The GETs of the path itself and the queries of its GraphQL, then the GETs of
-/// the path above it, the newest first. `sender` sends the write, so what it was
-/// shown before says nothing of what is somebody else's.
+/// the path above it, the newest first, or without a path all but files. `sender`
+/// sends the write, so what it was shown before says nothing of what is somebody
+/// else's.
 async fn looks(
     session: &SessionContext,
     sign_ins: &SignIns,
     place: &str,
-    path: &str,
+    path: Option<&str>,
     sender: Option<&str>,
 ) -> Vec<Look> {
     let without_query = |path: &str| {
         let path = path.split(['?', '#']).next().unwrap_or_default();
         path.trim_end_matches('/').to_string()
     };
-    let path = without_query(path);
-    let above = path.rsplit_once('/').map_or("", |(above, _)| above);
+    let most = path.map_or(MOST_OTHERS, |_| MOST_LOOKS);
+    let path = path.map(without_query);
     let read = |record: &TransactionRecord| {
         let at = without_query(&record.path);
-        if at != path && (at != above || record.graphql.is_some()) {
+        let Some(path) = &path else {
+            let look = Look::of(record, sign_ins, place).filter(|_| !static_path(&at));
+            return look.map(|look| (false, look));
+        };
+        let above = path.rsplit_once('/').map_or("", |(above, _)| above);
+        if at != *path && (at != above || record.graphql.is_some()) {
             return None;
         }
-        Look::of(record, sign_ins, place).map(|look| (at != path, look))
+        Look::of(record, sign_ins, place).map(|look| (at != *path, look))
     };
     let ids = session.store.ids().await;
     let ids: Vec<_> = ids.into_iter().rev().map(Some).collect();
@@ -271,7 +288,7 @@ async fn looks(
                 look.owner.clone(),
             ))
     });
-    found.take(MOST_LOOKS).collect()
+    found.take(most).collect()
 }
 
 // ── What it says ──
@@ -868,6 +885,7 @@ async fn checked(
             "accounts": state.sign_ins.names_for(&plan.place),
             "carries": owner,
             "looks": plan.looks,
+            "others": plan.others,
             "no_look": plan.no_look,
             "planned": SENDS,
         }));

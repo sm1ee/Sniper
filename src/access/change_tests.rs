@@ -530,6 +530,17 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     asked["preview"] = false.into();
     asked["request"]["path"] = "/nowhere/1".into();
     assert_eq!(run(&app, asked.clone()).await.unwrap_err(), NO_LOOK);
+    // Its address says nothing of what shows it, which the person knows.
+    app.walk("/app.css", &[("cookie", ADA)]).await;
+    asked["preview"] = true.into();
+    let answer = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(answer["looks"], json!([]));
+    assert_eq!(answer["no_look"], json!(NO_LOOK));
+    let others = answer["others"].as_array().unwrap().iter();
+    let others: Vec<_> = others.map(|it| it["path"].clone()).collect();
+    let paths = "/carts/7 /orders/other /orders /orders/any?full=1 /orders/any /";
+    assert_eq!(others, paths.split(' ').collect::<Vec<_>>());
+    asked["preview"] = false.into();
     for (field, value, why) in [
         ("look", json!("9999"), "History does not have request 9999."),
         (
