@@ -544,6 +544,12 @@ impl CheckToken {
         let address = percent_decode(&request.request.path);
         for token in &all {
             let place = token.place();
+            // It would sign in from there, and a finding names the address.
+            if address.contains(&token.text) {
+                return Err(format!(
+                    "The token in the {place} stands in the address too."
+                ));
+            }
             // What renews it is good for one use, and this sends it many times.
             let others = beside(&request.request, token).join(", ");
             if token.ends() < Utc::now().timestamp() as f64 && !others.is_empty() {

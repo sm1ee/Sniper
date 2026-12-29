@@ -1115,13 +1115,27 @@ async fn it_does_not_begin_where_it_can_only_do_harm() {
         json!({ "sub": "1042", "exp": 1700000000 }),
         KEY,
     );
-    let bearer = format!("Bearer {}", adas());
+    let own = adas();
+    let bearer = format!("Bearer {own}");
     let site = Site::with(|it| me(it.token())).await;
-    for (path, sent, why) in [(
-        "/api/me".to_string(),
-        vec![("cookie", format!("at={ended}; rt=3f9a8b7c6d5e4f3a2b1c"))],
-        "The token in the cookie at has ended, and cookie rt may renew it.",
-    )] {
+    let escaped = own.replace('.', "%2E");
+    for (path, sent, why) in [
+        (
+            "/api/me".to_string(),
+            vec![("cookie", format!("at={ended}; rt=3f9a8b7c6d5e4f3a2b1c"))],
+            "The token in the cookie at has ended, and cookie rt may renew it.",
+        ),
+        (
+            format!("/api/me?access_token={own}"),
+            vec![("authorization", bearer.clone())],
+            "The token in the authorization header stands in the address too.",
+        ),
+        (
+            format!("/api/me?access_token={escaped}"),
+            vec![("authorization", bearer.clone())],
+            "The token in the authorization header stands in the address too.",
+        ),
+    ] {
         let sent: Vec<_> = sent.iter().map(|(name, value)| (*name, &**value)).collect();
         let id = site.app.walk(&path, &sent).await;
         for preview in [true, false] {
