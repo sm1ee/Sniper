@@ -54,7 +54,7 @@ fn late<T: std::str::FromStr<Err = regex::Error>>(pattern: String) -> Late<T> {
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
 const MAX_ADDRESSES: usize = 200;
-/// Rule ids and category of the findings the agent of the Agent panel wrote.
+/// Rule ids and category of the findings that an agent wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
 pub const AGENT_CATEGORY: &str = "agent";
 /// Who wrote a finding of the person, in its rule and as its category. An older

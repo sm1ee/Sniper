@@ -199,7 +199,8 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 ```
 
 `text` is a text of the body, and `{"header":{"name":"Location","value":"…"}}` one of a
-header. It sends nothing.
+header. It sends nothing. Findings lists it under **You**, or under **Agent** where an
+agent drives `sniper-cli`.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,

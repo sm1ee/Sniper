@@ -5680,8 +5680,8 @@ struct AddFindingPayload {
     shows: Option<Vec<crate::recheck::Shows>>,
 }
 
-/// A finding the agent of the Agent panel wrote, or the person. The scanner
-/// makes the others.
+/// A finding that an agent wrote, in the Agent panel or by `sniper-cli`, or the
+/// person. The scanner makes the others.
 async fn add_finding(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5690,7 +5690,7 @@ async fn add_finding(
     let (by, category) = match agent_token(&headers) {
         Some(token) => match state.agents.run_of(token) {
             Some((session_id, kind)) if session_id == payload.session_id => {
-                (kind.id(), crate::scanner::AGENT_CATEGORY)
+                (kind.id().to_string(), crate::scanner::AGENT_CATEGORY)
             }
             Some(_) => {
                 return (StatusCode::FORBIDDEN, "The agent works in another session.")
@@ -5698,7 +5698,11 @@ async fn add_finding(
             }
             None => return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response(),
         },
-        None => (crate::scanner::YOU, crate::scanner::YOU),
+        None => match named_actor(&headers) {
+            // Claude is `claude` in the panel.
+            Some(name) => (name.to_lowercase(), crate::scanner::AGENT_CATEGORY),
+            None => (crate::scanner::YOU.to_string(), crate::scanner::YOU),
+        },
     };
     let title = payload.title.trim();
     if title.is_empty()

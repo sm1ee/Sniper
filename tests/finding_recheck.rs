@@ -265,10 +265,11 @@ impl Fixture {
         }
     }
 
-    /// What `sniper-cli findings` prints.
+    /// What `sniper-cli findings` prints to an agent that drives it.
     async fn cli(&self, args: &[&str]) -> Value {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
             .env("SNIPER_DATA_DIR", &self.dir)
+            .env("SNIPER_ACTOR", "Codex")
             .args(["--output", "compact", "--api", &self.api])
             .args(["findings", "--yes"])
             .args(args)
@@ -450,6 +451,30 @@ async fn a_finding_is_added_from_the_command_line_and_checked_again() {
     assert_eq!(
         (finding.record_id, finding.path.as_str()),
         (attack, "/orders/1002")
+    );
+    // As one that the agent beside the session writes.
+    let by = (finding.rule_id.as_str(), finding.category.as_str());
+    assert_eq!(by, ("agent:codex", "agent"));
+    let own = fixture.finding(attack, control, json!([{ "text": "\"owner\":\"bob\"" }]));
+    let (_, own) = fixture.call(None, "/api/findings", own).await;
+    let own: Uuid = serde_json::from_str::<Value>(&own).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let own = fixture
+        .state
+        .session()
+        .await
+        .scanner
+        .get(own)
+        .await
+        .unwrap();
+    let by = (own.rule_id.as_str(), own.category.as_str());
+    assert_eq!(
+        by,
+        ("agent:you", "you"),
+        "the button in the window names nobody"
     );
     assert_eq!(fixture.says(id).await, "Not checked");
     assert_eq!(fixture.seen().len(), sent, "to add one sends nothing");
