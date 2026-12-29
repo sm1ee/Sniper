@@ -2035,6 +2035,15 @@ struct Again {
 async fn what_a_retest_says_after_a_change() {
     const JS: &str = "text/javascript";
     const NOTHING: &str = "The answer is another one now, which says nothing of the finding.";
+    const SAME: &str = "The answer is the same signed out, which says nothing of the finding.";
+    fn cart(asked: &Asked, beside: &str) -> Response {
+        let items = match asked.is_in() && !asked.later {
+            true => r#""mug","lamp and a chair""#,
+            false => "",
+        };
+        let body = format!(r#"{{"items":[{items}]{beside}}}"#);
+        (allowed(asked.origin(), "true"), body).into_response()
+    }
     fn user(is_in: bool, nobody: &str) -> Response {
         let data = r#"{"id":1042,"email":"ada@example.com"}"#;
         let data = if is_in { data } else { nobody };
@@ -2061,14 +2070,14 @@ async fn what_a_retest_says_after_a_change() {
         row(
             "a script that says null to nobody",
             |it| user(it.is_in() && !it.later, "null"),
-            "signed_out",
-            "Signed out",
+            "",
+            SAME,
         ),
         row(
             "a script with empty fields for nobody",
             |it| user(it.is_in() && !it.later, r#"{"id":0,"email":""}"#),
-            "signed_out",
-            "Signed out",
+            "",
+            SAME,
         ),
         row(
             "a script that nobody gets",
@@ -2216,7 +2225,7 @@ async fn what_a_retest_says_after_a_change() {
             "a WebSocket that opens for everybody now",
             |it| socket(it, it.is_in() || it.later),
             "",
-            "The answer is the same signed out, which says nothing of the finding.",
+            SAME,
         ),
         row(
             "another site gets something else",
@@ -2281,13 +2290,29 @@ async fn what_a_retest_says_after_a_change() {
                 (allowed(it.origin(), "true"), body).into_response()
             },
             "",
-            "Signed out the answer is 200, which says nothing of the finding.",
+            SAME,
+        ),
+        // They are signed in, and have bought all of it.
+        row(
+            "a list that is empty now, as for nobody",
+            |it| cart(it, ""),
+            "",
+            SAME,
+        ),
+        row(
+            "a list that is empty now, with more beside it",
+            |it| {
+                let beside = r#","currency":"EUR","shipping":["parcel","letter","pick up at the shop"],"open":"from Monday to Saturday, nine to five""#;
+                cart(it, beside)
+            },
+            "",
+            SAME,
         ),
         row(
             "it is for all now",
             |it| user(it.is_in() || it.later, "null"),
             "",
-            "The answer is the same signed out, which says nothing of the finding.",
+            SAME,
         ),
     ];
     let rows = table.map(|it| async move {

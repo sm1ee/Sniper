@@ -26,7 +26,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    around::RULE,
+    around::{denies, RULE},
     credentials, ended_early, has_random_name,
     inputs::to_send_again,
     is_kept, random_name, session_load_error,
@@ -940,21 +940,25 @@ pub(crate) async fn read_again(
         return Err(nothing(why));
     }
     // Short answers to the letter, where `judge` has too little to tell.
-    let is_nobodys = |it: &Row| is_alike(it, nobody);
-    if !is_socket && is_nobodys(was) && own.into_iter().all(is_nobodys) {
-        return Ok(true);
-    }
-    let (is_kept, verdict, _) = is_kept_from(nobody, own).await;
+    let is_same = !is_socket && own.into_iter().all(|it| is_alike(it, nobody));
+    let (is_kept, verdict) = match is_same {
+        true => (false, Verdict::Same),
+        false => {
+            let (is_kept, verdict, _) = is_kept_from(nobody, own).await;
+            (is_kept, verdict)
+        }
+    };
     if !is_kept && verdict != Verdict::Same {
         let status = status(nobody);
         return Err(nothing(format!("Signed out the answer is {status}")));
     }
     if !is_kept {
-        // The person gets what nobody got before, or everybody gets the data.
-        let is_nobodys = was.status == nobody.status
-            && judged([nobody, nobody], was, true).await.0 == Verdict::Same;
+        // The session has ended only where the answer says so. A cart can be empty
+        // for somebody who is signed in.
+        let says_so = |it: &Row| text(it.response.as_ref()).is_some_and(|body| denies(&body));
+        let is_ended = own.into_iter().all(says_so);
         let why = "The answer is the same signed out".to_string();
-        return is_nobodys.then_some(true).ok_or_else(|| nothing(why));
+        return is_ended.then_some(true).ok_or_else(|| nothing(why));
     }
     let mut is_another = false;
     for (row, shows) in answers.iter_mut() {

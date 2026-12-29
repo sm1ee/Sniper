@@ -450,7 +450,7 @@ pub(super) fn denies(body: &str) -> bool {
     const SHORT: usize = 600;
     static DENIES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?i)\bdenied\b|forbidden|unauthori[sz]ed|not (?:be )?(?:authori[sz]ed|allowed|permitted|logged in|signed in)|\bno (?:access|permission)\b|insufficient|(?:have|without|lacks?|missing|requires?)[a-z' ]{0,20} (?:permission|privilege|access)|please (?:log|sign)|(?:log|sign)[- ]?in (?:first|to|required)|(?:login|authentication) (?:is )?required|"(?:code|status|status_?code)"\s*:\s*"?40[13]\b|권한이? ?(?:없|필요)|접근이? ?(?:거부|제한|불가)|로그인이? ?(?:필요|후|해)|権限が|ログインして|アクセス.{0,4}(?:拒否|できません)|无权|無權|没有权限|沒有權限|拒绝访问|拒絕存取|请.{0,2}登录|請.{0,2}登入|acceso denegado|acc[eè]s refus|zugriff verweigert"#,
+            r#"(?i)\bdenied\b|forbidden|unauthori[sz]ed|not (?:be )?(?:authori[sz]ed|allowed|permitted|logged in|signed in)|\bno (?:access|permission)\b|insufficient|(?:have|without|lacks?|missing|requires?)[a-z' ]{0,20} (?:permission|privilege|access)|please (?:log|sign)|(?:log|sign)[-_ ]?in[_ ](?:first|to|required)|(?:need|not)[-_ ]?(?:log|sign)(?:ged|ed)?[-_ ]?in\b|(?:login|authentication) (?:is )?required|"(?:code|status|status_?code)"\s*:\s*"?40[13]\b|권한이? ?(?:없|필요)|접근이? ?(?:거부|제한|불가)|로그인이? ?(?:필요|후|해)|権限が|ログインして|アクセス.{0,4}(?:拒否|できません)|无权|無權|没有权限|沒有權限|拒绝访问|拒絕存取|请.{0,2}登录|請.{0,2}登入|acceso denegado|acc[eè]s refus|zugriff verweigert"#,
         )
         .expect("a valid pattern")
     });
