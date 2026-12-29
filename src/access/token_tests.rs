@@ -336,6 +336,16 @@ async fn it_finds_a_token_that_nobody_signed() {
             NONE,
             format!("{HEADER}alg none"),
         ),
+        (
+            "beside a header that a library writes",
+            |it| match it.header("x-requested-with") {
+                "XMLHttpRequest" => me(it.if_signed_or(takes_none)),
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            },
+            [in_header.clone(), vec![("x-requested-with", "XMLHttpRequest".to_string())]].concat(),
+            NONE,
+            format!("{HEADER}alg none"),
+        ),
         // The key of the app is the same for all, and nothing goes without it.
         (
             "beside the key of the app",
@@ -1156,7 +1166,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
         "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
     let not_without = |others: &str| format!("The token does not sign in without {others}.");
     const RT: &str = "rt=rt-3f9a8b7c6d5e4f3a2b1c";
-    let table: [(&str, Shop, String, &str, String); 7] = [
+    let table: [(&str, Shop, String, &str, String); 9] = [
         (
             "the app wants its team",
             |it| match it.cookie("org") {
@@ -1181,6 +1191,30 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             format!("at={}; remember-me=c2VyaWVz:dG9rZW4x; tenant=acme", adas()),
             "not_found",
             none.to_string(),
+        ),
+        // By chance a random one has letters alone, and another one has words.
+        (
+            "letters alone",
+            |it| match it.cookie("org") {
+                "acme" => renews(it, "at"),
+                _ => refused(),
+            },
+            format!("at={}; rt=hlqsywmwqkmf; org=acme", adas()),
+            "not_found",
+            none.to_string(),
+        ),
+        (
+            "words, and the app wants them",
+            |it| match it.cookie("rt") {
+                "correct-horse" => renews(it, "at"),
+                _ => refused(),
+            },
+            format!(
+                "at={}; rt=correct-horse; org=acme; at_ends=2026-12-30T10:00:00.000Z",
+                adas()
+            ),
+            "unclear",
+            not_without("cookie rt"),
         ),
         // As the filter of a proxy has them: where one is missing, the rest is wrong.
         (
@@ -1572,6 +1606,11 @@ async fn it_does_not_begin_where_it_can_only_do_harm() {
             "/api/me".to_string(),
             vec![("cookie", format!("session=%7B%22access_token%22%3A%22{own}%22%2C%22refresh_token%22%3A%22rt-3f9a8b7c6d5e4f3a2b1c%22%7D"))],
             "The cookie session has something beside the token that may renew it.",
+        ),
+        (
+            "/api/me".to_string(),
+            vec![("cookie", format!("sb=%5B%22{own}%22%2C%22hlqsywmwqkmf%22%2Cnull%5D"))],
+            "The cookie sb has something beside the token that may renew it.",
         ),
         (
             format!("/api/me?access_token={own}"),

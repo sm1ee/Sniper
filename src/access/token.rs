@@ -55,7 +55,7 @@ use crate::{
     scanner::{origin_is_same_site, percent_decode, ScannerFinding, Severity},
     service_map_auth::signs_in,
     session::SessionContext,
-    sign_ins::{is_against_forgery, may_sign_in},
+    sign_ins::may_sign_in,
     state::AppState,
     templates::dsl::hmac_sha256,
 };
@@ -157,7 +157,7 @@ impl Token {
     }
 
     fn is_alone_in(&self, value: &str) -> bool {
-        value.contains(&self.text) && !has_a_secret(&value.replace(&self.text, " "))
+        value.contains(&self.text) && !may_renew(&value.replace(&self.text, " "))
     }
 
     /// Whether it is the key of an app, which is the same for all of its people.
@@ -466,38 +466,58 @@ fn with_those(
         true => !header.value.is_empty(),
         false => {
             let name = header.name.trim().to_ascii_lowercase();
-            is_of_a_browser(&name) || has(&name, header.value.trim())
+            is_of_all(&name) || has(&name, header.value.trim())
         }
     });
     request
 }
 
-fn is_of_a_browser(name: &str) -> bool {
-    OF_A_BROWSER.contains(&name) || OF_ITS_KIND.contains(&name) || name.starts_with("sec-")
+/// What libraries write by themselves, and signs nobody in.
+const OF_A_LIBRARY: [&str; 12] = [
+    "x-requested-with",
+    "x-inertia-version",
+    "x-client-info",
+    "x-apollo-operation-name",
+    "apollographql-client-name",
+    "apollographql-client-version",
+    "next-router-state-tree",
+    "x-request-id",
+    "x-correlation-id",
+    "traceparent",
+    "sentry-trace",
+    "baggage",
+];
+
+/// Whether a header is of those that go out each time.
+fn is_of_all(name: &str) -> bool {
+    let known = [&OF_A_BROWSER[..], &OF_ITS_KIND, &OF_A_LIBRARY];
+    known.iter().any(|it| it.contains(&name)) || name.starts_with("sec-")
 }
 
 fn is_a_key_of_the_app(name: &str) -> bool {
     plain(name).contains("apikey")
 }
 
-/// Whether a value has something that may sign in, or renew a token: a part that
-/// is no short word, no number and no date. In JSON a name is none.
-fn has_a_secret(value: &str) -> bool {
-    let mut value = percent_decode(value);
-    if let Ok(json @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(&value) {
-        let its = leaves(&json).into_iter().map(|(_, it)| it);
-        value = its.collect::<Vec<_>>().join(" ");
-    }
-    let is_of_it = |it: char| it.is_ascii_alphanumeric() || "+/_=.~-".contains(it);
-    let mut parts = value.split(|it| !is_of_it(it));
-    parts.any(|part| {
-        let mut signs = part.bytes();
-        let is_a_number = signs.all(|it| it.is_ascii_digit() || b"-.TZ+".contains(&it));
-        part.len() >= if is_a_number { 16 } else { 8 } && !hidden::says_nothing(part, false)
+/// Whether a value may sign in, or renew a token: each that has eight signs and is
+/// no number and no date. A random one can have letters alone, so nothing tells a
+/// word from a secret. In JSON it is asked of each value.
+fn may_renew(value: &str) -> bool {
+    let value = percent_decode(value);
+    let values = match serde_json::from_str(&value) {
+        Ok(json @ (Value::Object(_) | Value::Array(_))) => leaves(&json),
+        _ => vec![(String::new(), value)],
+    };
+    values.into_iter().any(|(_, value)| {
+        let signs = value.chars();
+        let signs = signs.filter(|it| !it.is_whitespace() && !"\"'".contains(*it));
+        let (digits, others): (Vec<_>, Vec<_>) = signs.partition(char::is_ascii_digit);
+        // The largest numbers have twenty of them.
+        let is_a_number = digits.len() <= 20 && others.iter().all(|it| "-+.:TZ".contains(*it));
+        digits.len() + others.len() >= 8 && !is_a_number
     })
 }
 
-/// What stands beside the tokens of a request, other than what a browser writes.
+/// What stands beside the tokens of a request, other than what goes out each time.
 #[derive(Clone, Debug)]
 struct Beside {
     /// `cookie sid`
@@ -522,7 +542,7 @@ impl Beside {
                 found.push(Self {
                     name: name.to_string(),
                     value: value.to_string(),
-                    may_sign_in: may_be && !is_against_forgery(name) && has_a_secret(value),
+                    may_sign_in: may_be && may_renew(value),
                 });
             }
             true
