@@ -69,13 +69,15 @@ fn since_the_last() -> (f64, f64) {
     (bodies(ASKED.swap(0, Relaxed)), bodies(most))
 }
 
-/// Until nothing works on the last answer.
+/// Until nothing works on the last answer. Its scan reads 8 MB in more than one
+/// step, and what comes after a short rest would count for the save.
 async fn settled() {
-    let mut before = (0, 0);
+    let (mut before, mut quiet) = ((0, 0), 0);
     for _ in 0..600 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let now = (ASKED.load(Relaxed), HELD.load(Relaxed));
-        if now == before {
+        quiet = if now == before { quiet + 1 } else { 0 };
+        if quiet == 10 {
             return;
         }
         before = now;
