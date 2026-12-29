@@ -294,9 +294,7 @@ impl Shown {
     }
 
     fn has(&self, (name, value): &Leaf) -> bool {
-        self.named(name)
-            .iter()
-            .any(|it| unquoted(it) == unquoted(value))
+        self.named(name).iter().any(|it| is_same(it, value))
     }
 }
 
@@ -312,7 +310,7 @@ fn shown_in(change: &Seen, (name, value): &Leaf) -> Vec<String> {
     if let Some(Ok(new)) = change.new.as_deref().map(serde_json::from_str) {
         values(&without_places(&change.at), &new, &mut inside);
     }
-    inside.retain(|(path, it)| is_named(path, name) && unquoted(it) == unquoted(value));
+    inside.retain(|(path, it)| is_named(path, name) && is_same(it, value));
     inside.into_iter().map(|(path, _)| path).collect()
 }
 
@@ -344,7 +342,7 @@ fn is_page_of(
 ) -> bool {
     let is_there = |object: &Object, (name, value): &Leaf| {
         let mut members = object.members.iter();
-        members.any(|it| plain(&it.0) == plain(name) && unquoted(it.1) == unquoted(value))
+        members.any(|it| plain(&it.0) == plain(name) && is_same(it.1, value))
     };
     if !matches!(&*write.method, "PUT" | "PATCH") || look.graphql.is_some() {
         return false;
@@ -406,7 +404,7 @@ fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf) -> bool {
     let (place, value) = (without_places(&change.at), unquoted(&sent.1));
     shown_in(change, sent).iter().any(|path| {
         let had: Vec<_> = before.0.iter().filter(|it| it.0 == *path).collect();
-        let is_new = !had.iter().any(|it| unquoted(&it.1) == value);
+        let is_new = !had.iter().any(|it| is_same(&it.1, value));
         if *path == place && !is_another {
             let is_first = is_new && before.named(&sent.0).is_empty();
             return change.old.is_some() || is_first || is_new && !had.is_empty();

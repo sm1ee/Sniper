@@ -842,11 +842,31 @@ fn a_time_that_is_sent_is_not_how_long_the_answer_took() {
 }
 
 #[test]
+fn a_number_is_the_same_however_it_is_written() {
+    for (one, other, same) in [
+        ("1000", "1000.0", true),
+        ("1000", "\"1000.00\"", true),
+        ("-0.50", "-0.5", true),
+        ("0", "0.00", true),
+        ("100", "1", false),
+        ("1.5", "1.05", false),
+        // A script reads both as one number, and they are two accounts.
+        ("9007199254740993", "9007199254740992.0", false),
+        ("\"v1.0\"", "\"v1\"", false),
+        ("\"1.0.0\"", "\"1.0\"", false),
+        ("true", "1", false),
+    ] {
+        assert_eq!(is_same(one, other), same, "{one} {other}");
+        assert_eq!(is_same(other, one), same, "{other} {one}");
+    }
+}
+
+#[test]
 fn a_value_that_stood_there_shows_no_write() {
     let look = answered(
         200,
         "application/json",
-        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"]}"#,
+        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"],"price":"10.00"}"#,
     );
     let mut form = sends(&Value::Null);
     form.headers.push(crate::model::HeaderRecord {
@@ -859,6 +879,7 @@ fn a_value_that_stood_there_shows_no_write() {
         (json!({ "status": "open" }), true),
         (json!({ "order": { "status": "open", "id": 7 } }), true),
         (json!({ "status": "open", "tags": ["old"] }), false),
+        (json!({ "price": 10 }), true),
         // By another name.
         (json!({ "state": "open" }), true),
         (json!({ "is_admin": true }), false),

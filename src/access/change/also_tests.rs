@@ -35,6 +35,8 @@ fn page(path: &str) -> Value {
         "/me/no-roles" => json!({ "id": 7, "name": "Ada", "roles": [] }),
         "/me/drifts" => json!({ "id": 7, "name": "Ada", "credit": 1 }),
         "/me/deep" => json!({ "data": { "user": ada } }),
+        "/me/float" => json!({ "id": 7, "name": "Ada", "balance": 100.0 }),
+        "/me/decimal" | "/me/same" => json!({ "id": 7, "name": "Ada", "balance": "100.00" }),
         "/members/8" => {
             json!([{ "id": 6, "name": "Root", "role": "admin" }, { "id": 8, "name": "Cy", "role": "member" }])
         }
@@ -118,6 +120,15 @@ async fn site(
         "/me/rewrites" => {
             take(&mut now, &["name"]);
             now["role"] = "Admin".into();
+        }
+        "/me/float" | "/me/decimal" | "/me/same" => {
+            let balance = &sent["balance"];
+            let text = balance.as_str().and_then(|it| it.parse().ok());
+            let number: f64 = balance.as_f64().or(text).unwrap();
+            now["balance"] = match &*path {
+                "/me/float" => number.into(),
+                _ => format!("{number:.2}").into(),
+            };
         }
         "/me/logs" => {
             take(&mut now["user"], &["name"]);
@@ -308,6 +319,25 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             NAME,
             role.clone(),
             r#"changed; role "member" > "admin"; name "Ada" > "Ada L""#,
+        ),
+        // The same number, as the server writes one.
+        (
+            "/me/float",
+            SAME,
+            json!({ "balance": 1000 }),
+            "changed; balance 100.0 > 1000.0",
+        ),
+        (
+            "/me/decimal",
+            SAME,
+            json!({ "balance": "1000" }),
+            r#"changed; balance "100.00" > "1000.00""#,
+        ),
+        (
+            "/me/same",
+            SAME,
+            json!({ "balance": 100 }),
+            "unclear: Every value sent stood there before. Type another value.",
         ),
         // Another one of the list is an admin already.
         (

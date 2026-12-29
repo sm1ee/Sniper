@@ -587,7 +587,7 @@ fn changes(
         }
         // The sides are the other way round here.
         let (old, new) = (&change.new, &change.old);
-        let is_sent = |new: &String| sent.iter().any(|(_, it)| unquoted(it) == unquoted(new));
+        let is_sent = |new: &String| sent.iter().any(|(_, it)| is_same(it, new));
         let is_a_time = |value: &Option<String>| value.as_deref().is_some_and(is_time);
         let changes_alone = change.noise || is_a_time(old) && is_a_time(new);
         if lists.is_some_and(|(own, this)| this.only_moved(change, &own.names())) {
@@ -719,6 +719,21 @@ fn unquoted(value: &str) -> &str {
     value.trim_matches('"')
 }
 
+/// Whether two values are one, as 1000, 1000.0 and "1000.00" are. By their
+/// digits: as floats two long ids would be one too.
+fn is_same(one: &str, other: &str) -> bool {
+    fn shortest(value: &str) -> &str {
+        let value = unquoted(value);
+        let is_digits = |it: &str| !it.is_empty() && it.bytes().all(|it| it.is_ascii_digit());
+        let parts = value.strip_prefix('-').unwrap_or(value).split_once('.');
+        match parts.is_some_and(|(whole, part)| is_digits(whole) && is_digits(part)) {
+            true => value.trim_end_matches('0').trim_end_matches('.'),
+            false => value,
+        }
+    }
+    shortest(one) == shortest(other)
+}
+
 /// Whether the look had every value that is sent, so that it cannot show the
 /// write: by the names of the fields where it has them.
 fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
@@ -732,7 +747,7 @@ fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
         let Some(body) = &body else {
             return page.contains(unquoted(value));
         };
-        let is_it = |leaf: &&Leaf| unquoted(&leaf.1) == unquoted(value);
+        let is_it = |leaf: &&Leaf| is_same(&leaf.1, value);
         let mut named = body
             .iter()
             .filter(|(it, _)| plain(it) == plain(name))
