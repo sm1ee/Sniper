@@ -363,7 +363,57 @@ async fn a_check_ends_with_the_first_refusal() {
 #[tokio::test]
 async fn no_wrong_one_goes_out_again_and_again() {
     let mut told = Vec::new();
-    let asks = of_an_account();
+    let mut asks = of_an_account();
+    let named = [
+        "motdepasse",
+        "mot_de_passe",
+        "passe",
+        "clave",
+        "claveAcceso",
+        "parola",
+        "kennwort",
+        "sifre",
+        "haslo",
+        "heslo",
+        "wachtwoord",
+        "katasandi",
+        "matkhau",
+        "패스워드",
+        "upw",
+        "txtpw",
+        "cardpw",
+        "curpw",
+        "pword",
+        "credential",
+        "accessCode",
+        "validationCode",
+        "vcode",
+        "checkCode",
+        "unlockCode",
+        "mpin",
+        "tpin",
+        "pinno",
+        "securityAnswer",
+        "privKey",
+        "ssh_key",
+        "recoveryPhrase",
+        "seedPhrase",
+        "mnemonic",
+        "licenseKey",
+    ];
+    for name in named {
+        // A word, so that its name alone tells.
+        let body = format!(r#"{{"email":"bob@example.com","{name}":"sunshine"}}"#);
+        asks.push(Asks {
+            what: name,
+            line: "POST /session",
+            kind: JSON,
+            body: body.leak(),
+            right: r#":"sunshine""#,
+            wrong: "",
+            refuses: || no(401),
+        });
+    }
     for asks in &asks {
         let shop = asks.shop(true).await;
         let id = asks.captured(&shop, true).await;
