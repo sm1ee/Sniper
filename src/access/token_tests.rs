@@ -427,13 +427,15 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
     let bearer = format!("Bearer {}", adas());
     let token = [("authorization", &*bearer)];
     let with_session = [token[0], ("cookie", SID)];
-    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 22] = [
+    let own = adas();
+    let twice = [token[0], ("x-trace", &*own)];
+    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 23] = [
         (
             "it checks the signature",
             |it| me(it.if_signed_or(|_| false)),
             &token,
             "not_found",
-            "None of 7 forged tokens is accepted: a broken signature gives 401.",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
         ),
         (
             "a public page",
@@ -493,6 +495,14 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             "unclear",
             "A broken signature gives the same, and a changed payload gives 401.",
         ),
+        // It copies all that it gets into the header that it reads.
+        (
+            "the token stands in another header too",
+            |it| me(read(it.header("x-trace")).filter(|it| it.is_signed)),
+            &twice,
+            "not_found",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+        ),
         (
             "it wants the session and any token",
             |it| match it.cookie("sid").is_empty() {
@@ -544,7 +554,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             },
             &token,
             "not_found",
-            "None of 7 forged tokens is accepted: a broken signature gives another answer.",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives another answer.",
         ),
         (
             "the token has ended",
@@ -661,6 +671,303 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A token of another app, or of another part of this one.
+fn other(claims: Value) -> String {
+    signed(json!({ "alg": "HS256" }), claims, b"the key of another app")
+}
+
+/// The key of an app that is a token itself, and says nothing of the person.
+fn anon() -> String {
+    other(json!({ "role": "anon", "exp": 5000000000u64 }))
+}
+
+/// The same, and it ends before the token of the person does.
+fn early_anon() -> String {
+    other(json!({ "role": "anon", "exp": 3000000000u64 }))
+}
+
+fn json_of(body: Value) -> Response {
+    let json = [("content-type", "application/json")];
+    (json, body.to_string()).into_response()
+}
+
+/// Runs each server of a table, and says which came to something else.
+async fn hold(method: &Method, table: &[(&str, Shop, Vec<(&'static str, String)>, &str, &str)]) {
+    let mut wrong = Vec::new();
+    for (name, shop, sent, came, says) in table {
+        let sent: Vec<_> = sent.iter().map(|(name, value)| (*name, &**value)).collect();
+        let answer = Site::with(*shop).await.tried(method, &sent).await;
+        if answer["came"] != *came || answer["says"] != *says {
+            wrong.push(format!("{name}: {}: {}", answer["came"], answer["says"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A request can have several, and what is said names those that were tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_tries_each_token_that_the_answer_needs() {
+    const BROKEN: &str = "Accepted with a broken signature: it gives the same as the signed token, no token gives 401.";
+    let bearer = ("authorization", format!("Bearer {}", adas()));
+    let cookie = |all: &[(&str, String)]| {
+        let pairs = all.iter().map(|(name, value)| format!("{name}={value}"));
+        ("cookie", pairs.collect::<Vec<_>>().join("; "))
+    };
+    let access = || {
+        signed(
+            json!({ "alg": "HS256" }),
+            json!({ "scope": "read", "exp": 4102444800u64 }),
+            KEY,
+        )
+    };
+    let ends = |exp: u64| other(json!({ "device": exp, "exp": exp }));
+    let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        (
+            "a gate wants the key of the app, and the app reads no signature",
+            |it| match it.header("apikey") == anon() {
+                true => me(it.token()),
+                false => refused(),
+            },
+            vec![("apikey", anon()), bearer.clone()],
+            "found",
+            BROKEN,
+        ),
+        (
+            "the key of the app ends before the token",
+            |it| match it.header("apikey") == early_anon() {
+                true => me(it.token()),
+                false => refused(),
+            },
+            vec![("apikey", early_anon()), bearer.clone()],
+            "found",
+            BROKEN,
+        ),
+        (
+            "a gate checks one, and the app reads another without its signature",
+            |it| match it.token().is_some_and(|it| it.is_signed) {
+                true => me(read(it.cookie("id_token"))),
+                false => refused(),
+            },
+            vec![("authorization", format!("Bearer {}", access())), cookie(&[("id_token", adas())])],
+            "unclear",
+            "Cookie id_token: A broken signature gives the same, but the token does not sign in without authorization.",
+        ),
+        (
+            "the same with the other one in a header",
+            |it| match it.token().is_some_and(|it| it.is_signed) {
+                true => me(read(it.header("x-id-token"))),
+                false => refused(),
+            },
+            vec![("authorization", format!("Bearer {}", access())), ("x-id-token", adas())],
+            "unclear",
+            "X-id-token header: A broken signature gives the same, but the token does not sign in without authorization.",
+        ),
+        (
+            "both are checked",
+            |it| match it.token().is_some_and(|it| it.is_signed) {
+                true => match read(it.cookie("id_token")).filter(|it| it.is_signed) {
+                    Some(it) => me(Some(it)),
+                    None => StatusCode::FORBIDDEN.into_response(),
+                },
+                false => refused(),
+            },
+            vec![("authorization", format!("Bearer {}", access())), cookie(&[("id_token", adas())])],
+            "not_found",
+            "None of 14 forged tokens in the authorization header and cookie id_token is accepted: a broken signature gives 401 or 403.",
+        ),
+        // Alone it may be what renews the other one, and nobody knows.
+        (
+            "either signs in, and nobody looks at the signature of the one that is not needed",
+            |it| match it.token().is_some_and(|it| it.is_signed) {
+                true => data(),
+                false => me(read(it.cookie("jid"))),
+            },
+            vec![
+                bearer.clone(),
+                cookie(&[("jid", signed(json!({ "alg": "HS256" }), json!({ "sub": "1042", "exp": 4200000000u64 }), KEY))]),
+            ],
+            "unclear",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie jid.",
+        ),
+        (
+            "more of them than are tried",
+            |it| me(read(it.cookie("at"))),
+            vec![cookie(&[("a", ends(4000000001)), ("b", ends(4000000002)), ("c", ends(4000000003)), ("at", adas())])],
+            "unclear",
+            "The answer is the same without the tokens, with cookie at. Not tried: cookie at.",
+        ),
+        (
+            "a public page",
+            |_| data(),
+            vec![bearer.clone(), cookie(&[("id_token", access())])],
+            "not_found",
+            "The answer is the same without the tokens.",
+        ),
+        (
+            "a public page, and more of them than are tried",
+            |_| data(),
+            vec![cookie(&[
+                ("a", ends(4000000001)),
+                ("b", ends(4000000002)),
+                ("c", ends(4000000003)),
+                ("at", adas()),
+            ])],
+            "not_found",
+            "The answer is the same without the tokens.",
+        ),
+    ];
+    hold(&Method::GET, &table).await;
+}
+
+/// What renews a token is good for one use, and the browser still has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_out_that_renews_the_token() {
+    // Whoever has no good `at` gets one for the other cookie.
+    let shop: Shop = |it| {
+        let own = read(it.cookie("at")).filter(|it| it.is_signed);
+        match own.is_some()
+            || ["rt", "jid", "refresh_token"]
+                .iter()
+                .any(|name| !it.cookie(name).is_empty())
+        {
+            true => data(),
+            false => refused(),
+        }
+    };
+    let long = |claims: Value| signed(json!({ "alg": "HS256" }), claims, KEY);
+    let none =
+        "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
+    for (name, value, came, says) in [
+        (
+            "rt",
+            "3f9a8b7c6d5e4f3a2b1c".to_string(),
+            "not_found",
+            none.to_string(),
+        ),
+        (
+            "refresh_token",
+            long(json!({ "sub": "1042", "exp": 4000000000u64 })),
+            "not_found",
+            none.to_string(),
+        ),
+        (
+            "jid",
+            long(json!({ "sub": "1042", "token_type": "refresh", "exp": 4000000000u64 })),
+            "not_found",
+            none.to_string(),
+        ),
+        (
+            "jid",
+            long(json!({ "sub": "1042", "exp": 4200000000u64 })),
+            "unclear",
+            format!("{none} Not tried: cookie jid."),
+        ),
+    ] {
+        for cookie in [
+            format!("at={}; {name}={value}", adas()),
+            format!("{name}={value}; at={}", adas()),
+        ] {
+            let site = Site::with(shop).await;
+            let answer = site.tried(&Method::GET, &[("cookie", &cookie)]).await;
+            for (row, _) in site.app.sent().await {
+                let sent = row.request.header_value("cookie").unwrap_or_default();
+                let is_renewed = sent.contains(&value) && !sent.contains(&adas());
+                assert!(!is_renewed, "{name}: #{}", row.sequence);
+            }
+            assert_eq!(
+                (&answer["came"], &answer["says"]),
+                (&json!(came), &json!(says))
+            );
+        }
+    }
+}
+
+/// The token signs in by itself, and the page it opens is in another language.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_opens_another_page_goes_out_alone() {
+    fn page(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        let own = read(it.cookie("at")).filter(|it| it.is_signed || taken(it));
+        if own.is_none() && it.cookie("rt").is_empty() {
+            return (StatusCode::FOUND, [("location", "/login")]).into_response();
+        }
+        let [hello, orders] = match it.cookie("locale") {
+            "ko" => ["안녕하세요", "주문 두 건이 있습니다"],
+            _ => ["Hello", "You have two orders"],
+        };
+        let body = format!("<h1>{hello} Ada</h1><p>{orders}</p><p>ada@example.com</p>");
+        axum::response::Html(body).into_response()
+    }
+    let cookie = format!("at={}; rt=3f9a8b7c6d5e4f3a2b1c; locale=ko", adas());
+    let table: [(Shop, &str, &str); 2] = [
+        (
+            |it| page(it, |_| false),
+            "not_found",
+            "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 302.",
+        ),
+        (
+            |it| page(it, takes_none),
+            "found",
+            "Accepted without a signature: alg none gives the same as the signed token, a broken one gives 302.",
+        ),
+    ];
+    for (shop, came, says) in table {
+        let site = Site::with(shop).await;
+        let answer = site.tried(&Method::GET, &[("cookie", &cookie)]).await;
+        assert_eq!(
+            (&answer["came"], &answer["says"]),
+            (&json!(came), &json!(says))
+        );
+        for (row, _) in site.app.sent().await {
+            let sent = row.request.header_value("cookie").unwrap_or_default();
+            assert!(
+                !sent.contains("rt=") || sent.contains(&adas()),
+                "#{}",
+                row.sequence
+            );
+        }
+    }
+}
+
+/// What there is no use to begin with is told before anything goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_does_not_begin_where_it_can_only_do_harm() {
+    let ended = signed(
+        json!({ "alg": "HS256" }),
+        json!({ "sub": "1042", "exp": 1700000000 }),
+        KEY,
+    );
+    let bearer = format!("Bearer {}", adas());
+    let site = Site::with(|it| me(it.token())).await;
+    for (path, sent, why) in [(
+        "/api/me".to_string(),
+        vec![("cookie", format!("at={ended}; rt=3f9a8b7c6d5e4f3a2b1c"))],
+        "The token in the cookie at has ended, and cookie rt may renew it.",
+    )] {
+        let sent: Vec<_> = sent.iter().map(|(name, value)| (*name, &**value)).collect();
+        let id = site.app.walk(&path, &sent).await;
+        for preview in [true, false] {
+            assert_eq!(site.asked(id, preview).await, Err(why.to_string()));
+        }
+    }
+    assert!(site.app.sent().await.is_empty());
+    // Nothing is beside this one, and not each server looks when it ends.
+    let id = site
+        .app
+        .walk("/api/me", &[("authorization", &format!("Bearer {ended}"))])
+        .await;
+    assert_eq!(site.asked(id, false).await.unwrap()["came"], "found");
+    // Another one in the address stays there, and is named.
+    let path = format!("/api/me?invite={}", other(json!({ "invite": 7 })));
+    let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
+    let id = site.app.walk(&path, &[("authorization", &bearer)]).await;
+    let answer = site.asked(id, false).await.unwrap();
+    let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: address.";
+    assert_eq!(
+        (&answer["came"], &answer["says"]),
+        (&json!("unclear"), &json!(says))
+    );
+}
+
 /// Puts what a server gives everybody in History.
 async fn give(site: &Site, host: &str, path: &str, body: &str) {
     let id = site.app.walk(path, &[]).await;
@@ -704,7 +1011,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
         format!("Accepted with the public key as its secret: HS256 with the public key of #{number} gives the same as the signed token, a broken one gives 401.")
     };
     let none = |count: usize| {
-        format!("None of {count} forged tokens is accepted: a broken signature gives 401.")
+        format!("None of {count} forged tokens in the authorization header is accepted: a broken signature gives 401.")
     };
     let bearer = format!("Bearer {}", rs256());
     for (name, shop, host, path, body, says) in [
@@ -800,6 +1107,26 @@ fn a_key_is_written_as_others_write_it() {
     assert_eq!(keys_in(&by_x5c, None), [whole]);
 }
 
+/// It is known by its name, or by the claim for what a token is, and by no other.
+#[test]
+fn a_refresh_token_is_none_of_those_that_sign_in() {
+    let table = [
+        ("at", json!({ "typ": "Bearer" }), true),
+        ("at", json!({ "authenticationType": "REFRESH_TOKEN" }), true),
+        ("at", json!({ "token_type": "refresh" }), false),
+        ("at", json!({ "typ": "Refresh" }), false),
+        ("my-refresh-token", json!({}), false),
+        ("refreshToken", json!({}), false),
+    ];
+    for (name, claims, signs_in) in table {
+        let header = HeaderRecord {
+            name: "cookie".to_string(),
+            value: format!("{name}={}", other(claims.clone())),
+        };
+        assert_eq!(has_one(&[header]), signs_in, "{name}: {claims}");
+    }
+}
+
 /// Nothing is sent for a secret of the list, and the scan has said what it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_secret_is_told_and_nothing_is_sent_for_it() {
@@ -813,7 +1140,7 @@ async fn a_known_secret_is_told_and_nothing_is_sent_for_it() {
         .walk("/api/me", &[("authorization", &bearer)])
         .await;
     let answer = site.asked(id, false).await.unwrap();
-    let says = "Signed with a known secret. None of 7 forged tokens is accepted: a broken signature gives 401.";
+    let says = "Signed with a known secret. None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.";
     assert_eq!(
         (&answer["says"], &answer["came"]),
         (&json!(says), &json!("found"))

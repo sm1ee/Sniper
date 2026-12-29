@@ -21,6 +21,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
+use chrono::Utc;
 use regex::Regex;
 use rsa::pkcs8::EncodePublicKey;
 use serde::Deserialize;
@@ -37,7 +38,7 @@ use super::{
         capital, finding, list, no_measure, status, Came, Ended, Found, Outcome, Row, Said,
     },
     random_name, session_load_error,
-    verdict::{judge, Verdict},
+    verdict::{judge, plain, Verdict},
     wait_for, Sender, Sent,
 };
 use crate::{
@@ -49,7 +50,7 @@ use crate::{
     model::{EditableRequest, HeaderRecord, TransactionRecord, TOKEN_NOTE},
     recheck::{FindingCheck, Shows},
     response_changes::text,
-    scanner::{origin_is_same_site, ScannerFinding, Severity},
+    scanner::{origin_is_same_site, percent_decode, ScannerFinding, Severity},
     service_map_auth::signs_in,
     session::SessionContext,
     sign_ins::{self, may_sign_in},
@@ -59,7 +60,7 @@ use crate::{
 
 /// The category of what it found, and the end of its rule.
 const TOKEN: &str = "token";
-/// A page with more of them has those of other apps.
+/// A page with more of them has those of other apps. The rest is named.
 const MOST_TOKENS: usize = 3;
 /// The key and its certificate, each with and without the last line break.
 const MOST_KEYS: usize = 4;
@@ -112,7 +113,8 @@ impl Token {
         })
     }
 
-    /// The tokens of a request in what signs in there, a header before a cookie.
+    /// The tokens of a request in what signs in there, a header before a cookie,
+    /// and the one that ends first before all: another one can be what renews it.
     fn all(headers: &[HeaderRecord]) -> Vec<Self> {
         let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(|it| is_cookie(it));
         let others = others.into_iter().map(|header| {
@@ -129,7 +131,8 @@ impl Token {
             for found in JWT.find_iter(value) {
                 // One with five parts is encrypted.
                 let goes_on = value[found.end()..].starts_with('.');
-                let Some(mut token) = Self::read(found.as_str()).filter(|_| !goes_on) else {
+                let is_one = |it: &Self| !goes_on && !it.renews(&place);
+                let Some(mut token) = Self::read(found.as_str()).filter(is_one) else {
                     continue;
                 };
                 match all.iter_mut().find(|it| it.text == token.text) {
@@ -141,8 +144,33 @@ impl Token {
                 }
             }
         }
-        all.truncate(MOST_TOKENS);
+        all.sort_by(|a, b| a.ends().total_cmp(&b.ends()));
         all
+    }
+
+    /// Whether it is a refresh token, by its name or by the claim that says what it
+    /// is. It signs in no GET, and is spent where it goes out alone.
+    fn renews(&self, place: &str) -> bool {
+        const KIND: [&str; 6] = ["typ", "type", "tokentype", "tokenuse", "use", "kind"];
+        let says = self.header.iter().chain(&self.claims);
+        let mut says = says.filter(|(name, _)| KIND.contains(&&*plain(name)));
+        let is_one = |it: &str| plain(it).contains("refresh");
+        is_one(place) || says.any(|(_, it)| it.as_str().is_some_and(is_one))
+    }
+
+    fn ends(&self) -> f64 {
+        let ends = self.claims.get("exp").and_then(Value::as_f64);
+        ends.unwrap_or(f64::INFINITY)
+    }
+
+    fn is_in(&self, request: &EditableRequest) -> bool {
+        let mut headers = request.headers.iter();
+        headers.any(|it| it.value.contains(&self.text))
+    }
+
+    /// Where it is, in a sentence.
+    fn place(&self) -> String {
+        self.places.join(" and ")
     }
 
     fn alg(&self) -> &str {
@@ -250,11 +278,11 @@ impl Way {
 fn ways(keys: Vec<(String, u64)>) -> Vec<Way> {
     let mut ways = vec![Way::NoSignature];
     ways.extend(["none", "None", "NONE", "nOnE"].map(Way::None));
-    ways.push(Way::Changed);
     ways.extend(
         keys.into_iter()
             .map(|(key, from)| Way::PublicKey(key, from)),
     );
+    ways.push(Way::Changed);
     ways
 }
 
@@ -414,7 +442,10 @@ fn with_those(request: &EditableRequest, has: impl Fn(&str, &str) -> bool) -> Ed
 }
 
 fn without(request: &EditableRequest, token: &Token) -> EditableRequest {
-    with_those(request, |_, value| !value.contains(&token.text))
+    let mut rest = with_those(request, |_, value| !value.contains(&token.text));
+    // An app can copy it into a header of any name.
+    rest.headers.retain(|it| !it.value.contains(&token.text));
+    rest
 }
 
 /// What else in it may sign in, by the names that `who` has. The key of an app is
@@ -469,8 +500,27 @@ pub(crate) struct Plan {
     number: u64,
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
-    /// Each with what is tried in it.
+    /// Each with what is tried in it, which is nothing for more than a few.
     tokens: Vec<(Token, Vec<Way>)>,
+    /// Where there are others, which are named and not tried.
+    rest: Vec<String>,
+}
+
+/// Where a request has a token that is in nothing that signs in by its name.
+fn elsewhere(request: &EditableRequest, address: &str) -> Vec<String> {
+    let has_one = |text: &str| {
+        JWT.find_iter(text)
+            .any(|it| Token::read(it.as_str()).is_some())
+    };
+    let named = |it: &&HeaderRecord| {
+        // It has the address of a page, and signs nobody in.
+        signs_in(&it.name, &it.value) || it.name.trim().eq_ignore_ascii_case("referer")
+    };
+    let headers = request.headers.iter().filter(|it| !named(it));
+    let headers = headers.filter(|it| has_one(&it.value));
+    let headers = headers.map(|it| format!("{} header", it.name.trim()));
+    let address = has_one(address).then(|| "address".to_string());
+    headers.chain(address).collect()
 }
 
 impl CheckToken {
@@ -486,14 +536,34 @@ impl CheckToken {
         if !is_read {
             return Err("This is for a GET or HEAD.".to_string());
         }
-        let mut tokens = Vec::new();
-        for token in Token::all(&request.request.headers) {
-            let keys = keys(session, &token, &place).await;
-            tokens.push((token, ways(keys)));
-        }
-        if tokens.is_empty() {
+        let all = Token::all(&request.request.headers);
+        if all.is_empty() {
             let why = "This request has no signed JWT in what signs it in.";
             return Err(why.to_string());
+        }
+        let address = percent_decode(&request.request.path);
+        for token in &all {
+            let place = token.place();
+            // What renews it is good for one use, and this sends it many times.
+            let others = beside(&request.request, token).join(", ");
+            if token.ends() < Utc::now().timestamp() as f64 && !others.is_empty() {
+                return Err(format!(
+                    "The token in the {place} has ended, and {others} may renew it."
+                ));
+            }
+        }
+        // Those that are tried go wherever they stand.
+        let others = all
+            .iter()
+            .fold(request.request.clone(), |it, token| without(&it, token));
+        let rest = elsewhere(&others, &address);
+        let mut tokens = Vec::new();
+        for (index, token) in all.into_iter().enumerate() {
+            let ways = match index < MOST_TOKENS {
+                true => ways(keys(session, &token, &place).await),
+                false => Vec::new(),
+            };
+            tokens.push((token, ways));
         }
         Ok(Plan {
             place,
@@ -501,6 +571,7 @@ impl CheckToken {
             number: captured.sequence,
             sign_in,
             tokens,
+            rest,
         })
     }
 }
@@ -513,16 +584,19 @@ impl Plan {
         serde_json::json!((self.request.source_transaction_id, &self.sign_in, sends))
     }
 
-    /// The most requests that go out: it as it is twice and last, up to three for
-    /// each token to tell what signs in, and each way once, with a broken
-    /// signature before and after them and one of them again.
+    /// The most requests that go out: it as it is twice, and for each token up to
+    /// four to tell whether it signs in, a broken signature, each way, one of them
+    /// again beside a broken one, and the token as it is.
     pub(crate) fn sends(&self) -> usize {
-        let finds = |(token, _): &(Token, _)| match beside(&self.request.request, token)[..] {
-            [] => 1,
-            _ => 3,
+        let of = |(token, ways): &(Token, Vec<Way>)| {
+            let finds = match beside(&self.request.request, token)[..] {
+                [] => 1,
+                _ => 4,
+            };
+            finds + 1 + ways.len() + 2 + 1
         };
-        let ways = self.tokens.iter().map(|it| it.1.len()).max();
-        3 + self.tokens.iter().map(finds).sum::<usize>() + ways.unwrap_or_default() + 3
+        let tried = self.tokens.iter().filter(|it| !it.1.is_empty());
+        2 + tried.map(of).sum::<usize>()
     }
 }
 
@@ -538,8 +612,9 @@ enum Given {
 }
 
 /// `judge` for what has the token changed. A server that fails on such a token
-/// refuses it too: the request as it is comes before and after.
-async fn given(own: &[Row; 2], other: &Row) -> Given {
+/// refuses it too: the request as it is comes before and after. Another answer is
+/// no refusal while it has a part of the person's own that `nobody` is given.
+async fn given(own: &[Row; 2], other: &Row, nobody: Option<&Row>) -> Given {
     const ANOTHER: &str = "another answer";
     let now = status(other);
     match other.status {
@@ -555,14 +630,27 @@ async fn given(own: &[Row; 2], other: &Row) -> Given {
             length.map(str::to_string)
         };
         let is_as_long = size(other) == size(&own[0]) || size(&own[0]) != size(&own[1]);
+        let is_nobodys = nobody.is_none_or(|it| !is_empty(other) || size(it) == size(other));
         return match (other.status == own[0].status, is_empty(other) && is_as_long) {
             (true, true) => Given::Same,
+            // A page that has the token in it is as long as that makes it.
+            (true, false) if !is_nobodys => Given::Unclear("It has another length".to_string()),
             (true, false) => Given::Refused(ANOTHER.to_string()),
             (false, _) => Given::Refused(now),
         };
     }
-    let ([first, again], row) = (own.clone(), Arc::clone(other));
-    let judged = tokio::task::spawn_blocking(move || judge(&first, &again, &row, true));
+    let ([first, again], row, nobody) = (own.clone(), Arc::clone(other), nobody.cloned());
+    let judged = tokio::task::spawn_blocking(move || {
+        let judged = judge(&first, &again, &row, true);
+        let has_a_part = |nobody: &Row| only_in(&row, [&first, &again], nobody).is_some();
+        match judged.0 == Verdict::Different && nobody.as_ref().is_some_and(has_a_part) {
+            true => (
+                Verdict::Unclear,
+                Some("Only a part is the same".to_string()),
+            ),
+            false => judged,
+        }
+    });
     match judged.await.unwrap_or((Verdict::Unclear, None)) {
         (Verdict::Same, _) => Given::Same,
         (Verdict::Refused | Verdict::Different, _) => Given::Refused(ANOTHER.to_string()),
@@ -581,18 +669,67 @@ fn not_told(what: &str, row: &Row, why: &str) -> Said {
     unclear(format!("{what} gives {}. {why}.", status(row)), row)
 }
 
-/// The token that signs the request in.
+/// Why nothing is said of a way that is `taken`: another one has to be taken too,
+/// and one that names nobody refused.
+fn doubt(taken: &Way, way: &Way, given: Given, row: &Row) -> Option<Said> {
+    let (same, name) = (capital(&taken.name()) + " gives the same", way.name());
+    let says = match (given, *way != Way::Nobodys) {
+        (Given::Same, true) | (Given::Refused(_), false) => return None,
+        (Given::Same, false) => format!("{same}, and so does {name}."),
+        (Given::Refused(how), true) => format!("{same}, and {name} gives {how}."),
+        (Given::Unclear(why), _) => {
+            format!("{same}, and {name} gives {}. {why}.", status(row))
+        }
+    };
+    Some(unclear(says, row))
+}
+
+/// A request of the person's, and two of its answers.
+struct Asked {
+    /// It loses what the answer does not need.
+    request: EditableRequest,
+    own: [Row; 2],
+}
+
+/// A token that signs in there.
 struct SignsIn {
     token: Token,
     ways: Vec<Way>,
-    /// The request, without what else may sign in where it does not need that.
-    request: EditableRequest,
-    /// Its answer with the token as it is.
-    signed: Uuid,
     /// The answer without the token, and what that is.
     nobody: (Row, String),
     /// What the request does not do without, besides the token.
     beside: Vec<String>,
+}
+
+/// The tokens of which no forged one was taken.
+#[derive(Default)]
+struct Refused {
+    places: Vec<String>,
+    count: usize,
+    /// What a broken signature gives.
+    how: Vec<String>,
+    shown_by: Option<Uuid>,
+}
+
+impl Refused {
+    fn add(&mut self, it: &SignsIn, how: String, broken: &Row) {
+        self.places.push(it.token.place());
+        self.count += it.ways.len() + 1;
+        self.how.extend((!self.how.contains(&how)).then_some(how));
+        self.shown_by = Some(broken.id);
+    }
+
+    fn said(&self) -> Said {
+        let (count, places) = (self.count, self.places.join(" and "));
+        let how = self.how.join(" or ");
+        let says = format!(
+            "None of {count} forged tokens in the {places} is accepted: a broken signature gives {how}."
+        );
+        Said {
+            shown_by: self.shown_by,
+            ..Said::new(Came::NotFound, says)
+        }
+    }
 }
 
 struct Run {
@@ -603,6 +740,7 @@ struct Run {
     signed: Option<Uuid>,
     /// What the scan lists of a secret that anybody knows.
     known: Option<Uuid>,
+    refused: Refused,
 }
 
 impl Run {
@@ -628,66 +766,96 @@ impl Run {
         }
     }
 
-    async fn send_with(&mut self, it: &SignsIn, way: &Way) -> Result<Row, Ended> {
-        let forged = way.forge(&it.token);
-        self.send(with_token(&it.request, &it.token, &forged)).await
+    /// Sends a token that nobody signed, and says what is given for it.
+    async fn send_with(
+        &mut self,
+        asked: &Asked,
+        it: &SignsIn,
+        way: &Way,
+    ) -> Result<(Row, Given), Ended> {
+        let sent = with_token(&asked.request, &it.token, &way.forge(&it.token));
+        let own = &asked.own;
+        let row = self.send(sent).await?;
+        // One that names nobody has to get another answer, whatever that has.
+        let nobody = (*way != Way::Nobodys).then_some(&it.nobody.0);
+        let given = given(own, &row, nobody).await;
+        Ok((row, given))
     }
 
-    /// Finds the token that the answer is not given without: each is left out in
-    /// its turn, and goes out alone where something beside it may sign in too.
-    async fn which_signs_in(&mut self, own: &[Row; 2]) -> Result<Result<SignsIn, Said>, Ended> {
-        const SAME: &str = "The answer is the same without the token";
-        const NOBODY: &str = "the request without the token";
-        let asks = self.plan.request.request.clone();
-        let mut left = None;
-        for (token, ways) in self.plan.tokens.clone() {
-            let row = self.send(without(&asks, &token)).await?;
-            let without_it = given(own, &row).await;
-            if let Given::Unclear(why) = &without_it {
-                left.get_or_insert(not_told(NOBODY, &row, why));
-                continue;
+    /// Whether the answer is not given without this token. The error says that it
+    /// is, or why nobody can tell. Where something beside it may sign in too, the
+    /// token goes out alone first: a refresh token is good for one use, and is
+    /// spent where it goes out without the token that it renews.
+    async fn signs_in(
+        &mut self,
+        asked: &mut Asked,
+        token: Token,
+        ways: Vec<Way>,
+    ) -> Result<Result<SignsIn, Said>, Ended> {
+        let mut others = beside(&asked.request, &token);
+        // One that ends before it is what it may renew.
+        let mut before = self
+            .plan
+            .tokens
+            .iter()
+            .take_while(|it| it.0.text != token.text);
+        let is_first = !before.any(|it| it.0.is_in(&asked.request));
+        if !others.is_empty() && is_first {
+            let is_its_own = |name: &str, value: &str| {
+                value.contains(&token.text) || !others.iter().any(|other| other == name)
+            };
+            let alone = with_those(&asked.request, is_its_own);
+            let row = self.send(alone.clone()).await?;
+            match given(&asked.own, &row, None).await {
+                Given::Same => {
+                    (asked.request, asked.own[1]) = (alone, row);
+                    others.clear();
+                }
+                // It can sign in by itself, and the rest has the language of the page.
+                _ if no_measure(&row).is_none() => {
+                    let nobody = self.send(without(&alone, &token)).await?;
+                    let is_theirs = given(&asked.own, &row, Some(&nobody)).await;
+                    if matches!(is_theirs, Given::Unclear(_)) {
+                        let own = [row, self.send(alone.clone()).await?];
+                        if let Given::Refused(how) = given(&own, &nobody, None).await {
+                            (asked.request, asked.own) = (alone, own);
+                            return Ok(Ok(SignsIn {
+                                token,
+                                ways,
+                                nobody: (nobody, how),
+                                beside: Vec::new(),
+                            }));
+                        }
+                    }
+                }
+                _ => {}
             }
-            let mut it = SignsIn {
-                beside: beside(&asks, &token),
-                nobody: (row, String::new()),
-                signed: own[1].id,
-                request: asks.clone(),
+        }
+        let rest = without(&asked.request, &token);
+        let row = self.send(rest.clone()).await?;
+        Ok(match given(&asked.own, &row, None).await {
+            Given::Refused(how) => Ok(SignsIn {
                 token,
                 ways,
-            };
-            if !it.beside.is_empty() {
-                let is_its_own = |name: &str, value: &str| {
-                    value.contains(&it.token.text) || !it.beside.iter().any(|other| other == name)
+                nobody: (row, how),
+                beside: others,
+            }),
+            Given::Unclear(why) => Err(not_told("the request without the token", &row, &why)),
+            Given::Same => {
+                let tokens = match self.plan.tokens.len() {
+                    1 => "token",
+                    _ => "tokens",
                 };
-                let alone = with_those(&asks, is_its_own);
-                let row = self.send(alone.clone()).await?;
-                if matches!(given(own, &row).await, Given::Same) {
-                    (it.request, it.signed, it.beside) = (alone, row.id, Vec::new());
-                }
+                let with = match others.join(", ") {
+                    others if others.is_empty() => String::new(),
+                    others => format!(", with {others}"),
+                };
+                let says = format!("The answer is the same without the {tokens}{with}.");
+                let said = Said::new(Came::NotFound, says).by(&row);
+                (asked.request, asked.own[1]) = (rest, row);
+                Err(said)
             }
-            if let Given::Refused(how) = without_it {
-                it.nobody.1 = how;
-                return Ok(Ok(it));
-            }
-            // Both of them may sign in, or none has to.
-            if it.request.headers != asks.headers {
-                let row = self.send(without(&it.request, &it.token)).await?;
-                match given(own, &row).await {
-                    Given::Refused(how) => {
-                        it.nobody = (row, how);
-                        return Ok(Ok(it));
-                    }
-                    Given::Unclear(why) => return Ok(Err(not_told(NOBODY, &row, &why))),
-                    Given::Same => {}
-                }
-            }
-            let says = match it.beside.join(", ") {
-                others if others.is_empty() => format!("{SAME}."),
-                others => format!("{SAME}, with {others}."),
-            };
-            left.get_or_insert(Said::new(Came::NotFound, says).by(&it.nobody.0));
-        }
-        Ok(Err(left.expect("a plan has a token")))
+        })
     }
 
     async fn look(&mut self) -> Result<Said, Ended> {
@@ -700,50 +868,102 @@ impl Run {
             own.push(row);
         }
         let own: [Row; 2] = own.try_into().expect("it was sent twice");
-        if let Given::Unclear(why) = given(&own, &own[1]).await {
+        if let Given::Unclear(why) = given(&own, &own[1], None).await {
             return Ok(unclear(format!("{why}."), &own[1]));
         }
-        let it = match self.which_signs_in(&own).await? {
-            Ok(it) => it,
-            Err(said) => return Ok(said),
-        };
-        self.signed = Some(it.signed);
-        let said = self.look_at(&own, &it).await?;
-        if said.came == Came::Unclear {
-            return Ok(said);
-        }
-        // An ended token and a server that is down take no other one either.
-        let last = self.send(it.request.clone()).await?;
-        let now = match given(&own, &last).await {
-            Given::Same if said.came == Came::Found => return Ok(said),
-            Given::Same => {
-                self.known = known_secret(&self.sender.session, &last, &it.token).await;
-                return Ok(match self.known {
-                    Some(_) => Said {
-                        came: Came::Found,
-                        says: format!("Signed with a known secret. {}", said.says),
-                        ..said
-                    },
-                    None => said,
-                });
+        let request = self.plan.request.request.clone();
+        let mut asked = Asked { request, own };
+        let (mut left, mut not_needed) = (None, None);
+        let is_one = self.plan.tokens.len() == 1;
+        for (token, ways) in self.plan.tokens.clone() {
+            let (place, is_there) = (token.place(), token.is_in(&asked.request));
+            if !is_there || ways.is_empty() {
+                // Whether one that is not needed signs in too, only it alone could
+                // tell, and it can be what renews the other one.
+                let may = is_there || self.signed.is_some();
+                self.plan.rest.extend(may.then_some(place));
+                continue;
             }
-            Given::Refused(how) => how,
-            Given::Unclear(_) => status(&last),
-        };
-        Ok(unclear(format!("The signed token gives {now} now."), &last))
+            let named = |mut said: Said| {
+                if !is_one {
+                    said.says = format!("{}: {}", capital(&place), said.says);
+                }
+                said
+            };
+            let it = match self.signs_in(&mut asked, token, ways).await? {
+                Ok(it) => it,
+                Err(said) if said.came == Came::NotFound => {
+                    not_needed = Some(said);
+                    continue;
+                }
+                Err(said) => {
+                    left.get_or_insert(named(said));
+                    continue;
+                }
+            };
+            self.signed = Some(asked.own[1].id);
+            let said = self.look_at(&asked, &it).await?;
+            let is_unclear = said.as_ref().is_some_and(|it| it.came == Came::Unclear);
+            if is_unclear && is_one {
+                return Ok(said.expect("it is unclear"));
+            }
+            // An ended token and a server that is down take no other one either.
+            let last = self.send(asked.request.clone()).await?;
+            let now = match given(&asked.own, &last, None).await {
+                Given::Same => None,
+                Given::Refused(how) => Some(how),
+                Given::Unclear(_) => Some(status(&last)),
+            };
+            match (said, now) {
+                (Some(said), Some(_)) if is_unclear => return Ok(named(said)),
+                (_, Some(now)) => {
+                    let says = format!("The signed token gives {now} now.");
+                    return Ok(unclear(says, &last));
+                }
+                (Some(said), None) if is_unclear => {
+                    left.get_or_insert(named(said));
+                }
+                (Some(said), None) => return Ok(said),
+                (None, None) => {
+                    self.known = known_secret(&self.sender.session, &last, &it.token).await;
+                    if self.known.is_some() {
+                        let said = self.refused.said();
+                        return Ok(Said {
+                            came: Came::Found,
+                            says: format!("Signed with a known secret. {}", said.says),
+                            ..said
+                        });
+                    }
+                }
+            }
+        }
+        let refused = (!self.refused.places.is_empty()).then(|| self.refused.said());
+        let said = left.or(refused).or(not_needed);
+        let mut said = said.expect("a plan has a token");
+        if !self.plan.rest.is_empty() {
+            said.came = Came::Unclear;
+            said.says += &format!(" Not tried: {}.", self.plan.rest.join(", "));
+        }
+        Ok(said)
     }
 
-    async fn look_at(&mut self, own: &[Row; 2], it: &SignsIn) -> Result<Said, Ended> {
-        let broken = self.send_with(it, &Way::Broken).await?;
-        let refused = match given(own, &broken).await {
+    /// What one of its forged tokens comes to, or nothing where each is refused.
+    async fn look_at(&mut self, asked: &Asked, it: &SignsIn) -> Result<Option<Said>, Ended> {
+        let (broken, given) = self.send_with(asked, it, &Way::Broken).await?;
+        let refused = match given {
             Given::Refused(how) => how,
-            Given::Same => return self.look_at_an_unread_one(own, it, broken).await,
-            Given::Unclear(why) => return Ok(not_told(&Way::Broken.name(), &broken, &why)),
+            Given::Same => {
+                return self
+                    .look_at_an_unread_one(asked, it, broken)
+                    .await
+                    .map(Some)
+            }
+            Given::Unclear(why) => return Ok(Some(not_told(&Way::Broken.name(), &broken, &why))),
         };
         let mut left = None;
         for way in &it.ways {
-            let row = self.send_with(it, way).await?;
-            match given(own, &row).await {
+            let (row, given) = self.send_with(asked, it, way).await?;
+            match given {
                 Given::Refused(_) => continue,
                 Given::Unclear(why) => {
                     left.get_or_insert(not_told(&way.name(), &row, &why));
@@ -753,23 +973,20 @@ impl Run {
             }
             // By chance one gets through, and a broken one does not.
             for (way, same) in [(way, true), (&Way::Broken, false)] {
-                let again = self.send_with(it, way).await?;
-                if matches!(given(own, &again).await, Given::Same) != same {
+                let (again, given) = self.send_with(asked, it, way).await?;
+                if matches!(given, Given::Same) != same {
                     let name = capital(&way.name());
                     let says = format!("{name} is taken one time and refused another.");
-                    return Ok(unclear(says, &again));
+                    return Ok(Some(unclear(says, &again)));
                 }
             }
             let refused = format!("a broken one gives {refused}");
-            return Ok(found(own, it, way, row, &broken, &refused));
+            return Ok(Some(found(&asked.own, it, way, row, &broken, &refused)));
         }
-        Ok(left.unwrap_or_else(|| {
-            let count = it.ways.len() + 1;
-            let says = format!(
-                "None of {count} forged tokens is accepted: a broken signature gives {refused}."
-            );
-            Said::new(Came::NotFound, says).by(&broken)
-        }))
+        if left.is_none() {
+            self.refused.add(it, refused, &broken);
+        }
+        Ok(left)
     }
 
     /// A broken signature is taken. A gate that only wants a token, before an app
@@ -777,28 +994,25 @@ impl Run {
     /// that keeps the tokens it has checked takes the old claims alone.
     async fn look_at_an_unread_one(
         &mut self,
-        own: &[Row; 2],
+        asked: &Asked,
         it: &SignsIn,
         broken: Row,
     ) -> Result<Said, Ended> {
-        const SAME: &str = "A broken signature gives the same";
-        for (way, is_right) in [
-            (Way::Changed, true),
-            (Way::Nobodys, false),
-            (Way::Broken, true),
-        ] {
-            let row = self.send_with(it, &way).await?;
-            let name = way.name();
-            let says = match (given(own, &row).await, is_right) {
-                (Given::Same, true) | (Given::Refused(_), false) => continue,
-                (Given::Same, false) => format!("{SAME}, and so does {name}."),
-                (Given::Refused(how), true) => format!("{SAME}, and {name} gives {how}."),
-                (Given::Unclear(why), _) => return Ok(not_told(&name, &row, &why)),
-            };
-            return Ok(unclear(says, &row));
+        for way in [Way::Changed, Way::Nobodys, Way::Broken] {
+            let (row, given) = self.send_with(asked, it, &way).await?;
+            if let Some(said) = doubt(&Way::Broken, &way, given, &row) {
+                return Ok(said);
+            }
         }
         let refused = format!("no token gives {}", it.nobody.1);
-        Ok(found(own, it, &Way::Broken, broken, &it.nobody.0, &refused))
+        Ok(found(
+            &asked.own,
+            it,
+            &Way::Broken,
+            broken,
+            &it.nobody.0,
+            &refused,
+        ))
     }
 
     /// Lists a finding, and gives its id.
@@ -995,6 +1209,7 @@ async fn checked(
             sent: 0,
             signed: None,
             known: None,
+            refused: Refused::default(),
         };
         let outcome = serde_json::json!(run.go().await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {

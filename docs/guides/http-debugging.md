@@ -1013,6 +1013,10 @@ too, the token goes out alone. The result is unclear when the token does not sig
 without that one, when a token that names nobody gives the same, and when the signed
 token is refused at the end. A 429 or 503 ends the check.
 
+Of several tokens, each that the answer needs is tried, three at most. The result says
+where they are, and is unclear when another one may sign in too. The check does not start
+when the token has ended and something beside it may renew it.
+
 When the token is signed with a known secret, such as a published example, the result
 says so, and nothing is sent for that. The finding names the header or the cookie and the
 claims, and never has the token. **Retest** sends the signed token too when the forged one
