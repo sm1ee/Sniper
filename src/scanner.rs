@@ -7448,7 +7448,8 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
 /// begins with other lines.
 fn has_settings(record: &TransactionRecord, body: &str) -> bool {
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?m)^\w*(?:KEY|PASSWORD|SECRET|URL)=["']?[^\s"'#]"#).expect("valid setting")
+        Regex::new(r#"(?m)^\w*(?:KEY|PASSWORD|SECRET|URL)=["']?([^\s"'#]+)"#)
+            .expect("valid setting")
     });
     let path = record.path.split(['?', '#']).next().unwrap_or("");
     let is_an_example = [".dist", ".example", ".sample", ".template"]
@@ -7462,7 +7463,12 @@ fn has_settings(record: &TransactionRecord, body: &str) -> bool {
             name.bytes()
                 .all(|it| it.is_ascii_alphanumeric() || matches!(it, b'_' | b'.' | b' '))
         });
-    !is_an_example && is_a_file && VALUE.is_match(body)
+    // One that SOPS has encrypted is for whoever has its key.
+    let has_a_value = || {
+        let mut values = VALUE.captures_iter(body);
+        values.any(|it| !it[1].starts_with("ENC[AES256_GCM,"))
+    };
+    !is_an_example && is_a_file && has_a_value()
 }
 
 /// Spring Boot Actuator's endpoints by how their answers begin, how much each
@@ -14495,6 +14501,17 @@ mod tests {
             ("/.env.example", "APP_KEY=\nDB_PASSWORD=secret\n", false),
             ("/shop/env.txt", "APP_KEY=\nDB_PASSWORD='x'\n", true),
             ("/shop/env", "# Shop\n\nAPP_KEY=x\n", true),
+            // SOPS encrypts each value, or those that it was told to.
+            (
+                "/secrets.enc.env",
+                "DB_PASSWORD=ENC[AES256_GCM,data:8f2k,iv:3bT7,tag:x9mZ,type:str]\nsops_version=3.9.0\n",
+                false,
+            ),
+            (
+                "/secrets.enc.env",
+                "DB_PASSWORD=ENC[AES256_GCM,data:8f2k,iv:3bT7,tag:x9mZ,type:str]\nAPP_KEY=x\n",
+                true,
+            ),
             // A page that tells how to fill one in.
             (
                 "/raw/README.md",

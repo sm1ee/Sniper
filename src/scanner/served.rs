@@ -941,16 +941,19 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
         bytes::Regex::new(r"(?i)\A\s*<(?:!doctype html|html|head|body|title|h1|div|p|script)\b")
             .expect("valid")
     });
-    // A login that is only shown as an example.
-    static COMMENT: LazyLock<bytes::Regex> =
-        LazyLock::new(|| bytes::Regex::new(r"(?s)<!--.*?-->").expect("valid"));
+    // A login that is only shown as an example, and what SOPS wrote in place of a
+    // variable or about itself.
+    static NO_LOGIN: LazyLock<bytes::Regex> = LazyLock::new(|| {
+        bytes::Regex::new(r"(?s)<!--.*?-->|(?m)^(?:\w+=ENC\[AES256_GCM,|sops_\w+=)[^\n]*(?:\n|\z)")
+            .expect("valid")
+    });
     if is_kept_for_others(record) {
         return None;
     }
     let (names, texts) = &*FILE_RULES;
     let head = LazyCell::new(|| {
         let head = head(response);
-        COMMENT.replace_all(&head, b"").into_owned()
+        NO_LOGIN.replace_all(&head, b"").into_owned()
     });
     // A request can name a thousand files, and a row says the same of them all.
     let mut tried = HashSet::new();
@@ -1653,6 +1656,10 @@ mod tests {
             "apiVersion: apps/v1\nkind: Deployment\nenv:\n- name: DB_PASSWORD\n  value: ";
         let service = "services:\n  db:\n    environment:\n      MYSQL_ROOT_PASSWORD: ";
         let with = |start: &str, value: &str| format!("{start}{value}\n");
+        let of_sops = |plain: &str| {
+            let value = "ENC[AES256_GCM,data:8f2k,iv:3bT7yN5cVg==,tag:x9mZ1Yt2,type:str]";
+            format!("DB_PASSWORD={value}\n#{value}\nPORT={value}\n{plain}sops_age__list_0__map_recipient=age1made\nsops_mac={value}\nsops_version=3.9.0\n")
+        };
         for (path, body, expected) in [
             ("/.git/HEAD", &*head, Some((REPOSITORY, High))),
             ("/.git/logs/HEAD", &logs, Some((REPOSITORY, High))),
@@ -1677,6 +1684,18 @@ mod tests {
             ),
             ("/.env.example", "PORT=3000\nDB_PASS=made-up-word\n", None),
             ("/.env", "PORT=3000\n", None),
+            // SOPS encrypts each value, or those that it was told to.
+            ("/.env", &of_sops(""), None),
+            (
+                "/.env",
+                &of_sops("PORT=3000\nHOST=db01\n"),
+                Some((env, Medium)),
+            ),
+            (
+                "/.env",
+                &of_sops("API_TOKEN=made-up-word\n"),
+                Some((env, High)),
+            ),
             ("/a?file=..%5Cweb.config", config, Some((web, High))),
             ("/a?q=web.config", config, None),
             (

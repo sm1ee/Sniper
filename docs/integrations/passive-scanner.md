@@ -176,7 +176,7 @@ The `info` rule lists what a server should run or keep:
   and a database, the settings of Redis, a mail server or a VPN, the keys of PuTTY and
   KeePass, a table with a column of passwords, the settings of a firewall, a router or a
   switch, and the history of a shell or of vim. A value that
-  stands in for one, such as `${DB_PASSWORD}`, is no login.
+  stands in for one, such as `${DB_PASSWORD}`, or that SOPS has encrypted is no login.
 - **The app itself**: a repository, a `.war`, `.class`, `.dll` or `.pyc` file, a
   database or a dump of one, an archive of the site, a log, and a copy that an editor
   left. A dump with no person and no login in it is a data set for a course.
