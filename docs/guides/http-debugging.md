@@ -695,7 +695,8 @@ from a request to another host to add that host. A name belongs to the session i
 was saved from, and every session can use it.
 
 In Replay, right-click the request in Pretty or Raw: **Sign in as** lists the names
-saved for its host, and **Signed out** takes the cookie and the sign-in headers off.
+saved for its host, and **Signed out** takes the cookie and the sign-in headers off. A
+WebSocket tab has them in the menu beside **Connect**, for its handshake.
 When `user B looks signed out` stands above a response, sign in again in that
 session's browser and press **Update**. Sniper puts a sign-in only on a request to a host it
 was saved for. The values are in the session's folder and go with the session.

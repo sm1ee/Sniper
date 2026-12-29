@@ -10237,6 +10237,14 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
 }
 
+/* As close to Connect as the one of an HTTP tab is to Send. */
+.ws-action-bar .replay-history-button {
+  min-height: var(--control-h);
+  margin-left: -6px;
+  border-radius: 6px;
+  font-size: var(--font-xs);
+}
+
 .ws-status-bar {
   display: flex;
   align-items: center;

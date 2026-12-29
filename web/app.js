@@ -1128,7 +1128,7 @@ for (const id of `
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
   contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
-  wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
+  wsPathInput wsConnectButton wsConnectMenuButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
   wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
   wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
@@ -37371,6 +37371,23 @@ function parseWsHandshakeHeaders(tab) {
   return merged;
 }
 
+async function showWsConnectMenu() {
+  const tab = getActiveReplayTab();
+  const rows = await SniperSignIns.controller.handshakeRows({
+    scheme: tab.wsScheme, host: wsReplayHostHeaderValue(tab), method: "GET", path: "/",
+    headers: parseWsHandshakeHeaders(tab), body: "", body_encoding: "utf8", preview_truncated: false,
+  }, (headers) => {
+    tab.wsHandshakeText = headers.map(({ name, value }) => `${name}: ${value}`).join("\n");
+    tab.wsHandshakeEdited = true;
+    scheduleWorkspaceStateSave();
+    if (getActiveReplayTab() !== tab) return;
+    els.wsHandshakeHeaders.value = tab.wsHandshakeText;
+    // Else nothing on the screen says that it was put on.
+    els.wsHandshakeHeaders.closest("details").open = true;
+  });
+  if (getActiveReplayTab() === tab) showChoiceMenu(els.wsConnectMenuButton, [{ label: "Sign in as", rows }]);
+}
+
 function wsReplayHostHeaderValue(tab) {
   if (!tab) return "";
   const scheme = tab.wsScheme || "wss";
@@ -38009,6 +38026,7 @@ function renderWsStatus() {
   els.wsConnectButton.textContent = targetLocked ? "Disconnect" : "Connect";
   els.wsConnectButton.classList.toggle("accent-action", !targetLocked);
   els.wsConnectButton.classList.toggle("secondary-action", targetLocked);
+  els.wsConnectMenuButton.disabled = targetLocked;
   els.wsSchemeSelect.disabled = targetLocked;
   els.wsHostInput.disabled = targetLocked;
   els.wsPortInput.disabled = targetLocked;
@@ -38366,6 +38384,7 @@ function bindWsReplayEvents() {
   if (!els.wsConnectButton) return;
 
   els.wsConnectButton.addEventListener("click", wsConnectClicked);
+  els.wsConnectMenuButton.addEventListener("click", () => showWsConnectMenu().catch(handleWorkspaceActionError));
   els.wsFrameDetailClose.addEventListener("click", () => {
     const tab = getActiveReplayTab();
     tab.wsSelectedFrameIndex = -1;

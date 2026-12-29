@@ -183,6 +183,16 @@
     }
     const nameOf = (tab) => nameFor(app.draft(tab));
 
+    // The rows of a menu for a handshake. A WebSocket tab has headers and no text
+    // of a request, so `change` gets those.
+    async function handshakeRows(request, change) {
+      const { names, carries } = await call("/api/sign-ins/for", { request });
+      const pick = (name) => () => tell(
+        call("/api/sign-ins/put", { request, name }).then((changed) => change(changed.request.headers)));
+      return [...names.map((name) => ({ label: name, on: name === carries, pick: pick(name) })),
+        { label: "Signed out", pick: pick(null) }];
+    }
+
     // Typing asks once, when it pauses. Another tab is named at once.
     function showName() {
       const mine = ++asked, tab = app.tab(), isSame = tab === named;
@@ -196,7 +206,7 @@
       }, isSame ? 300 : 0);
     }
 
-    return { drawMenu, nameFor, nameOf, save, signIn, sync };
+    return { drawMenu, handshakeRows, nameFor, nameOf, save, signIn, sync };
   }
 
   const api = { ago, createController };

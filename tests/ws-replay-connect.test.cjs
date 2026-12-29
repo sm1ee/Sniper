@@ -9,7 +9,7 @@ const element = () => {
   return { textContent: "", hidden: false, innerHTML: "", classList: { toggle: (name, on) => { on ? classes.add(name) : classes.delete(name); }, contains: (name) => classes.has(name) } };
 };
 function setup(tab) {
-  const names = ["wsStatusBar", "wsStatusIndicator", "wsStatusText", "wsConnectButton", "wsSendButton", "wsSchemeSelect", "wsHostInput",
+  const names = ["wsConnectMenuButton", "wsStatusBar", "wsStatusIndicator", "wsStatusText", "wsConnectButton", "wsSendButton", "wsSchemeSelect", "wsHostInput",
     "wsPortInput", "wsPathInput", "wsFrameDetail", "wsReplayFrameResizer", "wsFrameDetailPath", "wsFrameDetailTitle", "wsFrameDetailView"];
   const els = Object.fromEntries(names.map((name) => [name, element()]));
   const calls = [];
@@ -175,4 +175,48 @@ test("Disconnect ends with the server's close, and waits for one only so long", 
     await c.refreshWsReplayFramesUntilSettled(tab, {});
     assert.equal(read, reads);
   }
+});
+
+test("the handshake goes out as a saved sign-in", async () => {
+  const { createController } = require("../web/sign-ins.js");
+  const section = { open: false }, asked = [], menus = [], failures = [];
+  const tab = { type: "websocket", wsScheme: "wss", wsHost: "chat.example.com", wsPort: "443", wsHandshakeText: "",
+    wsHeaders: [{ name: "Host", value: "chat.example.com" }, { name: "Cookie", value: "sid=ada" }] };
+  let active = tab;
+  const els = { wsConnectMenuButton: element(), wsHandshakeHeaders: { value: "Host: chat.example.com\nCookie: sid=ada", closest: () => section } };
+  const signIns = createController({
+    document: { getElementById: () => ({ addEventListener() {} }) }, tell() {}, fail: (error) => failures.push(error.message),
+    async request(path, options) {
+      const body = JSON.parse(options.body);
+      asked.push([path, body.name, body.request.scheme, body.request.host, body.request.headers.map((it) => it.value).join()]);
+      const put = body.name ? [{ name: "Cookie", value: "sid=bob" }] : [];
+      const answer = path.endsWith("/put") ? { request: { headers: [body.request.headers[0], ...put] } } : { names: ["ada", "bob"], carries: "ada" };
+      return { ok: true, json: async () => answer };
+    },
+  });
+  const { showWsConnectMenu } = loadFunctions(["showWsConnectMenu", "parseWsHandshakeHeaders", "wsReplayHostHeaderValue", "normalizePortValue", "defaultWsPortForScheme",
+    "isDefaultPortForScheme", "joinAuthority", "headerNameEquals", "normalizedHeaders"], {
+    els, getActiveReplayTab: () => active, SniperSignIns: { controller: signIns }, scheduleWorkspaceStateSave() {},
+    showChoiceMenu: (anchor, [section]) => { assert.equal(anchor, els.wsConnectMenuButton); menus.push(section); },
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  await showWsConnectMenu();
+  assert.equal(menus[0].label, "Sign in as");
+  assert.deepEqual(menus[0].rows.map(({ label, on }) => [label, on]), [["ada", true], ["bob", false], ["Signed out", undefined]]);
+  menus[0].rows[1].pick();
+  await settle();
+  assert.deepEqual(asked.at(-1), ["/api/sign-ins/put", "bob", "wss", "chat.example.com", "chat.example.com,sid=ada"]);
+  assert.equal(els.wsHandshakeHeaders.value, "Host: chat.example.com\nCookie: sid=bob");
+  // Connect takes them from here, and what changed is in sight.
+  assert.deepEqual([tab.wsHandshakeText, tab.wsHandshakeEdited, section.open], [els.wsHandshakeHeaders.value, true, true]);
+
+  // The headers are those of the tab that the menu was opened for.
+  await showWsConnectMenu();
+  active = { type: "websocket" };
+  menus[1].rows[2].pick();
+  await settle();
+  assert.equal(tab.wsHandshakeText, "Host: chat.example.com");
+  assert.equal(els.wsHandshakeHeaders.value, "Host: chat.example.com\nCookie: sid=bob");
+  assert.deepEqual(failures, []);
 });
