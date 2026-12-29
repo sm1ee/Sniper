@@ -473,6 +473,16 @@ fn code_at(text: &str, sign: Range<usize>) -> String {
 /// finding of this title. A name of the file is no secret, so in doubt it is
 /// more than the secret.
 pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
+    let mut found = secrets_as_written(text, title);
+    // Out of `string.rot13`. Each letter stays as long as it was, so a place is
+    // the same in both. A text can have both tags, and is turned once.
+    if title.ends_with(" source code in response") && text.contains("<?cuc") {
+        found.extend(secrets_as_written(&rot13(text), title));
+    }
+    found
+}
+
+fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:\b|_)|secret|token|salt|credential|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|\b_?auth(?:orization)?\b").expect("valid")
     });
@@ -513,9 +523,6 @@ pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     let is_given = GIVEN.iter().any(|row| row.0 == title);
     if !is_code && !is_given && !title.ends_with(" exposed") {
         return vec![];
-    }
-    if is_code && text.contains("<?cuc") {
-        return secrets(&rot13(text), title);
     }
     let mut found = Vec::new();
     for name in NAME.find_iter(text) {
@@ -1408,6 +1415,37 @@ mod tests {
             store.replace_all(vec![before, of(Severity::High)]).await;
             let counts = (store.count().await, store.hidden_count().await);
             assert_eq!(counts, (0, 1), "{title}: after a rescan");
+        }
+    }
+
+    /// Each of the two is the other in ROT13, so whoever turns a text until it
+    /// has none never ends.
+    #[test]
+    fn a_text_with_both_tags_of_php_is_turned_once() {
+        let php = "PHP source code in response";
+        for code in [
+            "<?php $pass = 'made-up'; $cnff = 'znqr-hc';\n\n// <?cuc\n",
+            "<?cuc $cnff = 'znqr-hc'; $pass = 'made-up';\n\n<?php $a = 1;\n",
+        ] {
+            let mut left = code.as_bytes().to_vec();
+            for secret in secrets(code, php) {
+                left[secret].fill(b'.');
+            }
+            let left = String::from_utf8(left).unwrap();
+            assert!(
+                !left.contains("made-up") && !left.contains("znqr-hc"),
+                "{left}"
+            );
+
+            let json = serde_json::json!({ "text": code }).to_string();
+            let rot13 = "/a?f=php://filter/string.rot13/resource=a.php";
+            check_all(&[
+                ("/a", "text/html", code, php),
+                ("/a?f=a.php", "text/html", code, php),
+                (rot13, "text/html", code, php),
+                (rot13, "application/json", &json, php),
+                ("/a", "application/json", &json, ""),
+            ]);
         }
     }
 
