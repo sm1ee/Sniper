@@ -454,93 +454,121 @@ fn given(
     })
 }
 
+/// A line that a class of Java, Kotlin or Scala has.
+const A_CLASS: &str = r"^(?:package|import) \w+\.\w|^\s*(?:public |private |final |data |abstract |case )*(?:class|enum|interface|object) \w";
+
 /// Code of a server that has no tag, so its file is told by name too: the
 /// language, the end of the name, a line that no script for a browser and no
-/// example for beginners has, and whether it may stand in a page, as that of a
-/// template does. The line stands near the beginning.
-const BY_NAME: &[(&str, &str, &str, bool)] = &[
+/// example for beginners has, one that any program has, and whether it may
+/// stand in a page, as that of a template does. The line stands near the
+/// beginning. The second one counts where a value of the request led out of
+/// its folder: whatever came back then is a file of the server.
+const BY_NAME: &[(&str, &str, &str, &str, bool)] = &[
     (
         "Python",
         r"\.(?:py|wsgi)",
-        r"^(?:from|import) (?:flask|django|fastapi|starlette|tornado|bottle|pyramid|aiohttp|sanic|sqlalchemy|psycopg2?|pymysql|MySQLdb|mysql\.connector|pymongo|celery)\b|^(?:INSTALLED_APPS|DATABASES|SECRET_KEY|MIDDLEWARE)\s*=",
+        r"^(?:from|import) (?:flask|django|fastapi|starlette|tornado|bottle|pyramid|aiohttp|sanic|sqlalchemy|psycopg2?|pymysql|MySQLdb|mysql\.connector|pymongo|celery)\b|^(?:INSTALLED_APPS|DATABASES|SECRET_KEY|MIDDLEWARE)\s*=|^from (?:rest_framework|flask_\w+)\b|^@(?:app|api|router|bp|blueprint)\.(?:route|get|post|put|patch|delete)\(|^class \w+\((?:models\.Model|db\.Model|\w*(?:APIView|ViewSet|ModelSerializer|RequestHandler))\):",
+        r"^(?:from [\w.]+ import |import \w|def \w+\(|class \w)",
         false,
     ),
     (
         "Ruby",
         r"\.(?:rb|ru|rake)",
-        r#"^\s*require ['"](?:sinatra|rails|rack|pg|mysql2|sequel|active_record|redis)|^Rails\.application\.|^\s*class \w+ < (?:Application(?:Controller|Record|Job)|ActiveRecord::|ActionController::)"#,
+        r#"^\s*require ['"](?:sinatra|rails|rack|pg|mysql2|sequel|active_record|redis)|^Rails\.application\.|^\s*class \w+ < (?:Application(?:Controller|Record|Job)|ActiveRecord::|ActionController::|Sinatra::|Grape::API)|^ActiveRecord::Schema(?:\[[\d.]+\])?\.define\("#,
+        r#"^\s*(?:class|module|def) \w|^\s*(?:require|require_relative|gem|include) ['"A-Z]"#,
         false,
     ),
     (
         "Perl",
         r"\.(?:pl|pm|cgi)",
-        r"^use (?:CGI|DBI|Mojo\w*|Dancer2?|Catalyst|Plack)\b",
+        r"^use (?:CGI|DBI|Mojo\w*|Dancer2?|Catalyst|Plack)\b|^package \w+(?:::\w+)*;\s*\n(?:\s*(?:#[^\n]*)?\n)*use (?:base|parent|strict|warnings)\b",
+        r"^(?:package [\w:]+;|use [\w:]+|sub \w+|my [\$@%(])",
         false,
     ),
     (
         "Shell",
         r"\.(?:sh|cgi|bash)|/cgi-bin/[^/]+",
         r#"(?i)^\s*(?:echo|printf)\s.{0,4}Content-type:|^\s*(?:mysqldump|pg_dump|mongodump)\s"#,
+        r"\A#!|^\s*(?:export \w+=|if \[|set -[a-z])",
         false,
     ),
     (
         "Java",
         r"\.java",
-        r"^import (?:static )?(?:org\.(?:springframework|hibernate|apache\.struts2?|apache\.shiro)|javax\.(?:servlet|persistence|ejb|ws)|jakarta)\.",
+        r"^import (?:static )?(?:org\.(?:springframework|hibernate|apache\.struts2?|apache\.shiro)|javax\.(?:servlet|persistence|ejb|ws)|jakarta)\.|^@(?:RestController|Controller|RestControllerAdvice|ControllerAdvice|Service|Repository|Entity|Configuration|WebServlet|Stateless)\b",
+        A_CLASS,
         false,
     ),
     (
         "Kotlin",
         r"\.kts?",
-        r"^import (?:io\.ktor\.server|org\.springframework|jakarta|javax\.servlet)\.",
+        r"^import (?:io\.ktor\.server|org\.springframework|jakarta|javax\.servlet)\.|^@(?:RestController|Controller|RestControllerAdvice|ControllerAdvice|Service|Repository|Entity|Configuration|WebServlet|Stateless)\b",
+        A_CLASS,
         false,
     ),
     (
         "Scala",
         r"\.(?:scala|sc)",
         r"^import (?:play\.api|akka\.http|slick|org\.http4s|scalikejdbc)\b",
+        A_CLASS,
         false,
     ),
     (
         "C#",
         r"\.cs",
-        r"^\x{FEFF}?using (?:Microsoft\.(?:AspNetCore|EntityFrameworkCore|Data)|System\.(?:Web|Data))\b",
+        r"^\x{FEFF}?using (?:Microsoft\.(?:AspNetCore|EntityFrameworkCore|Data)|System\.(?:Web|Data))\b|^\s*\[(?:ApiController|Authorize|AllowAnonymous|Http(?:Delete|Get|Patch|Post|Put))\b",
+        r"^\x{FEFF}?(?:using|namespace) \w[\w.]*\s*[;{]?\s*$",
         false,
     ),
     (
         "Visual Basic",
         r"\.vb",
         r"^\x{FEFF}?Imports System\.(?:Web|Data)\b|^\s+Inherits System\.Web\.",
+        r"^\x{FEFF}?(?i:imports|namespace|public class|public module) \w",
         false,
     ),
     (
         "Go",
         r"\.go",
-        r#"^(?:import |\s+)(?:\w+ )?"(?:net/http|database/sql|gorm\.io/\w+|github\.com/(?:gin-gonic/gin|labstack/echo|gofiber/fiber|gorilla/mux|go-chi/chi)[\w/]*)""#,
+        r#"^(?:import |\s+)(?:\w+ )?"(?:net/http|database/sql|gorm\.io/\w+|github\.com/(?:gin-gonic/gin|labstack/echo|gofiber/fiber|gorilla/mux|go-chi/chi|go-sql-driver/mysql|golang-jwt/jwt|jackc/pgx|jmoiron/sqlx|lib/pq|redis/go-redis)[\w/]*)""#,
+        r"^package \w+\s*$",
         false,
     ),
     (
         "Node.js",
         r"\.(?:[cm]?js|ts)",
-        r#"^(?:(?:const|let|var) [\w${}, :]+ = require\(|import (?:[^'"\n]{1,300} from )?)['"](?:express(?:-session)?|koa|fastify|@nestjs/[\w-]+|@hapi/hapi|mysql2?(?:/promise)?|pg|mongoose|sequelize|typeorm|knex|@prisma/client|ioredis|child_process|node:child_process)['"]"#,
+        r#"^(?:(?:const|let|var) [\w${}, :]+ = require\(|import (?:[^'"\n]{1,300} from )?)['"](?:express(?:-session)?|koa|fastify|@nestjs/[\w-]+|@hapi/hapi|mysql2?(?:/promise)?|pg|mongoose|sequelize|typeorm|knex|@prisma/client|ioredis|bcrypt(?:js)?|dotenv(?:/config)?|h3|jsonwebtoken|mongodb|next/(?:headers|server)|nodemailer|passport|stripe|child_process|node:child_process)['"]"#,
+        r"^(?:const|let|var) [\w${}, :]+ = require\(|^module\.exports\b|\bprocess\.env\.[A-Z]",
         false,
     ),
     (
         "Lua",
         r"\.lua",
         r#"\bngx\.(?:say|exit|req|log|var)\b|\brequire[ (]+["']resty\."#,
+        r"^(?:local|function|return) \w",
         false,
     ),
     (
         "Elixir",
         r"\.exs?",
         r"^defmodule [\w.]+ do$|^config :\w+, ",
+        "",
         false,
     ),
     (
         "Rust",
         r"\.rs",
         r"^use (?:actix_web|axum|rocket|warp|tide|sqlx|diesel)\b",
+        r"^(?:use|pub|mod|fn|impl|struct) \w",
+        false,
+    ),
+    ("Clojure", r"\.clj", r"^\(ns [\w.-]+", "", false),
+    ("Erlang", r"\.[eh]rl", r"^-module\(\w+\)\.", "", false),
+    (
+        "Swift",
+        r"\.swift",
+        r"^import (?:Fluent|Hummingbird|Kitura|Vapor)\b",
+        "",
         false,
     ),
     // What is left of a script whose first bytes are gone.
@@ -548,30 +576,35 @@ const BY_NAME: &[(&str, &str, &str, bool)] = &[
         "PHP",
         r"\.(?:php\d?|phtml|inc)",
         r"\A\s*\$\w+\s*=(?s:.*?)\n\?>",
+        "",
         false,
     ),
     (
         "JSP",
         r"\.jspx?(?:\.[^/]+)?",
         r"<%=\s*\w+\.(?:get|is)[A-Z]\w*\(\)\s*%>",
+        "",
         true,
     ),
     (
         "Razor",
         r"\.(?:cshtml|vbhtml)",
         r"\A\x{FEFF}?\s*@(?:(?:page|model|using|inject|inherits)\b|\{)",
+        "",
         true,
     ),
     (
         "Blade",
         r"\.blade\.php",
         r"^\s*@(?:extends|section|foreach|if|include|csrf)\b",
+        "",
         true,
     ),
     (
         "Twig",
         r"\.(?:twig|j2|jinja2?)",
         r"\{%-?\s*(?:extends|block|include|import|for|if)\b",
+        "",
         true,
     ),
 ];
@@ -587,13 +620,21 @@ fn named_source(
     answer: &Answer,
     response: &MessageRecord,
 ) -> Option<ScannerFinding> {
-    static RULES: LazyLock<(RegexSet, Vec<Regex>)> = LazyLock::new(|| {
+    type Lines = Vec<Option<Regex>>;
+    static RULES: LazyLock<(RegexSet, [Lines; 2])> = LazyLock::new(|| {
         let names = BY_NAME.iter().map(|it| format!(r"(?:{})\z", it.1));
-        let lines = BY_NAME
-            .iter()
-            .map(|it| Regex::new(&format!("(?m){}", it.2)));
-        let lines = lines.collect::<Result<_, _>>().expect("valid");
-        (RegexSet::new(names).expect("valid"), lines)
+        let line = |form: &str| {
+            (!form.is_empty()).then(|| Regex::new(&format!("(?m){form}")).expect("valid"))
+        };
+        let of_an_app = BY_NAME.iter().map(|it| line(it.2)).collect();
+        let any = BY_NAME.iter().map(|it| line(it.3)).collect();
+        let names = RegexSet::new(names).expect("valid");
+        (names, [of_an_app, any])
+    });
+    // It leaves its folder, or begins at the root of the server.
+    static LEADS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\.\.[/\\]|^[a-z]:[/\\]|^(?:file:/*)?/(?:app|code|data|etc|home|opt|root|srv|usr|var|workspace|www)/")
+            .expect("valid")
     });
     static EXAMPLES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)/(?:docs?|guides?|tutorials?|learn|courses?|examples|samples|demos?|snippets|downloads?)/").expect("valid")
@@ -622,21 +663,29 @@ fn named_source(
             if !tried.insert((row, name.is_some())) {
                 return None;
             }
-            let (language, _, _, in_a_page) = BY_NAME[row];
+            let (language, .., in_a_page) = BY_NAME[row];
             if start.starts_with('<') && !in_a_page {
                 return None;
             }
-            let sign = &lines[row];
-            let in_a_string = name.as_ref().and_then(|_| {
-                let mut strings = strings.iter();
-                strings.find_map(|text| Some((code_at(text, sign.find(text)?.range()), 0)))
-            });
-            let (shown, line) = in_a_string.or_else(|| {
-                let mut signs = sign.find_iter(head);
-                let sign = signs.find(|it| !answer.is_quoted(it.range()))?;
-                let line = head[..sign.start()].matches('\n').count();
-                Some((code_at(head, sign.range()), line))
-            })?;
+            let out = name.is_some() && LEADS.is_match(&plain(file));
+            let find = |sign: &Regex| {
+                let in_a_string = name.as_ref().and_then(|_| {
+                    let mut strings = strings.iter();
+                    strings.find_map(|text| Some((code_at(text, sign.find(text)?.range()), 0)))
+                });
+                in_a_string.or_else(|| {
+                    let mut signs = sign.find_iter(head);
+                    let sign = signs.find(|it| !answer.is_quoted(it.range()))?;
+                    let line = head[..sign.start()].matches('\n').count();
+                    Some((code_at(head, sign.range()), line))
+                })
+            };
+            let [of_an_app, any] = &lines;
+            let any = any[row].as_ref().filter(|_| out);
+            let (shown, line) = of_an_app[row]
+                .as_ref()
+                .and_then(find)
+                .or_else(|| any.and_then(find))?;
             let asked = brought_by(name.as_deref(), file);
             Some(source(record, language, asked, &shown, line))
         })
@@ -1712,6 +1761,150 @@ mod tests {
             ("/a.html.twig", text, "{% extends 'base.html.twig' %}\n", "Twig source code in response"),
             ("/a.mustache", text, "{{#order}}{{/order}}\n", ""),
         ]);
+    }
+
+    #[test]
+    fn code_of_an_app_counts_by_its_library_and_any_where_a_value_left_the_folder() {
+        const TEXT: &str = "text/plain";
+        // What only an app on a server has, wherever the file is.
+        for (path, body, language) in [
+            (
+                "/schema.rb",
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "Ruby",
+            ),
+            ("/app.rb", "class Shop < Sinatra::Base\n", "Ruby"),
+            (
+                "/views.py",
+                "@router.post(\"/pay\")\nasync def pay():\n",
+                "Python",
+            ),
+            (
+                "/models.py",
+                "class Order(models.Model):\n    pass\n",
+                "Python",
+            ),
+            (
+                "/Shop/Cart.pm",
+                "package Shop::Cart;\n\n# Sums.\nuse strict;\n",
+                "Perl",
+            ),
+            (
+                "/Pay.java",
+                "package com.example;\n\n@RestController\npublic class Pay {\n",
+                "Java",
+            ),
+            (
+                "/Pay.kt",
+                "package com.example\n\n@Service\nclass Pay\n",
+                "Kotlin",
+            ),
+            (
+                "/Pay.cs",
+                "namespace Shop;\n\n[ApiController]\npublic class Pay\n",
+                "C#",
+            ),
+            (
+                "/pay.go",
+                "package pay\n\nimport (\n\t\"github.com/jackc/pgx/v5\"\n)\n",
+                "Go",
+            ),
+            ("/pay.ts", "import { hash } from 'bcrypt'\n", "Node.js"),
+            (
+                "/core.clj",
+                "(ns shop.core\n  (:require [ring.adapter.jetty]))\n",
+                "Clojure",
+            ),
+            ("/pay.erl", "-module(pay).\n", "Erlang"),
+            ("/main.swift", "import Vapor\n", "Swift"),
+        ] {
+            let found = listed(&record(path, TEXT, body.as_bytes()));
+            let title = format!("{language} source code in response");
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            assert_eq!(
+                (found[0].title.as_str(), &found[0].severity),
+                (title.as_str(), &Severity::Medium),
+                "{path}"
+            );
+            assert!(
+                listed(&record(&format!("/docs{path}"), TEXT, body.as_bytes())).is_empty(),
+                "{path}"
+            );
+        }
+        // What each program of the language begins with.
+        for (file, body, language) in [
+            ("token.py", "import hashlib\n\ndef token(user):\n", "Python"),
+            ("order.rb", "module Shop\n  class Order\n", "Ruby"),
+            ("sum.pl", "my $sum = 0;\n", "Perl"),
+            ("run.sh", "#!/bin/sh\ncurl example.com\n", "Shell"),
+            (
+                "Pay.java",
+                "package com.example.shop;\n\npublic class Pay {\n",
+                "Java",
+            ),
+            (
+                "Pay.kt",
+                "package com.example.shop\n\nclass Pay\n",
+                "Kotlin",
+            ),
+            (
+                "Pay.scala",
+                "package com.example.shop\n\nobject Pay\n",
+                "Scala",
+            ),
+            ("Pay.cs", "using System;\n\nnamespace Shop\n{\n", "C#"),
+            (
+                "Pay.vb",
+                "Imports System\n\nPublic Class Pay\n",
+                "Visual Basic",
+            ),
+            ("pay.go", "package pay\n\nfunc Sum() int {\n", "Go"),
+            (
+                "pay.js",
+                "const fs = require('fs')\n\nmodule.exports = {}\n",
+                "Node.js",
+            ),
+            ("pay.lua", "local pay = {}\n", "Lua"),
+            ("pay.rs", "pub fn sum() -> u32 {\n", "Rust"),
+        ] {
+            for path in [
+                format!("/export?file=../lib/{file}"),
+                format!("/export?file=%2Fsrv%2Fshop%2F{file}"),
+            ] {
+                let found = listed(&record(&path, TEXT, body.as_bytes()));
+                assert_eq!(found.len(), 1, "{path}: {found:?}");
+                assert_eq!(
+                    found[0].title,
+                    format!("{language} source code in response")
+                );
+                assert_eq!(found[0].severity, Severity::High, "{path}");
+            }
+            // A page of lessons, and a viewer that shows its own files.
+            for path in [
+                format!("/lessons/{file}"),
+                format!("/view?file={file}"),
+                format!("/view?file=lessons/{file}"),
+            ] {
+                assert!(
+                    listed(&record(&path, TEXT, body.as_bytes())).is_empty(),
+                    "{path}"
+                );
+            }
+            let words = format!("There is no file {file}.");
+            let path = format!("/export?file=../lib/{file}");
+            assert!(
+                listed(&record(&path, TEXT, words.as_bytes())).is_empty(),
+                "{path}"
+            );
+        }
+        // A script for the browser that a loader gives out.
+        let script = "import { a } from './a.js'\nvar b = 1;\nfunction c() {}\n";
+        assert!(listed(&record(
+            "/load?file=/srv/js/app.js",
+            "text/javascript",
+            script.as_bytes()
+        ))
+        .is_empty());
     }
 
     #[test]

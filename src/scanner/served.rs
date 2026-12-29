@@ -349,6 +349,14 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         "Folder WEB-INF exposed",
         "Tomcat never gives this folder out. This file names the classes of the app: ask for them below `WEB-INF/classes/`, and for its settings there.",
     ),
+    // By the document type or the namespace that it names.
+    (
+        r"[^/]*\.xml",
+        r#"\A\x{FEFF}?\s*(?:<\?xml[^>]*>\s*)?(?:<!DOCTYPE\s+[\w-]+\s+PUBLIC\s+"-//(?:mybatis\.org|ibatis\.apache\.org|Hibernate|Apache Software Foundation//DTD (?:Struts|Tiles)|SPRING|Sun Microsystems, Inc\.//DTD (?:Web Application|Enterprise|JavaServer Faces))|<(?:beans|ejb-jar|entity-mappings|faces-config|hibernate-(?:configuration|mapping)|jboss-web|persistence|web-app|weblogic-web-app)\s[^>]*xmlns)"#,
+        Severity::Medium,
+        "Settings of a Java app exposed",
+        "This file is a part of the app and names its classes, with its tables and queries or its addresses. The classes stand in the same folder, and turn back into source code.",
+    ),
     (
         r"nginx\.conf|(?:conf\.d|sites-enabled|sites-available)/[^/]+",
         r"(?m)^\s*(?:server|http|events|upstream|location\s[^\n;{]+)\s*\{",
@@ -1705,6 +1713,9 @@ mod tests {
         let login = "Login in a settings file exposed";
         let (settings, ssh) = ("Settings with a password exposed", "Folder .ssh exposed");
         let (hashes, log) = ("Password hash file exposed", "Log file exposed");
+        let java = "Settings of a Java app exposed";
+        let mapper =
+            "<!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"x\">\n<mapper/>";
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG1hZGUtdXAtd29yZA ann@shop";
         let line = |form: &str| {
             let lines = [("30.123", "INFO"), ("31.456", "WARN"), ("32.789", "ERROR")];
@@ -1744,6 +1755,14 @@ mod tests {
             ("/crontab", "This page explains the five fields.\n".into(), None),
             ("/sql/pay.sql", "CREATE OR REPLACE FUNCTION pay(id int) RETURNS void AS $$\n".into(), Some(("Database schema exposed", Low))),
             ("/sql/pay.sql", "SELECT 1;\n".into(), None),
+            // Told by what it says it is.
+            ("/files?name=../classes/OrderMapper.xml", format!("<?xml version=\"1.0\"?>\n{mapper}"), Some((java, Medium))),
+            ("/classes/Order.hbm.xml", "<!DOCTYPE hibernate-mapping PUBLIC \"-//Hibernate/Hibernate Mapping DTD 3.0//EN\" \"x\">\n<hibernate-mapping/>".into(), Some((java, Medium))),
+            ("/struts.xml", "<?xml version=\"1.0\"?>\n<!DOCTYPE struts PUBLIC\n \"-//Apache Software Foundation//DTD Struts Configuration 2.5//EN\" \"x\">\n<struts/>".into(), Some((java, Medium))),
+            ("/META-INF/persistence.xml", "<persistence xmlns=\"https://jakarta.ee/xml/ns/persistence\" version=\"3.0\">".into(), Some((java, Medium))),
+            ("/applicationContext.xml", "<?xml version=\"1.0\"?>\n<beans xmlns=\"http://www.springframework.org/schema/beans\">".into(), Some((java, Medium))),
+            ("/beans.xml", "<?xml version=\"1.0\"?>\n<beans><bean name=\"Arabica\"/></beans>".into(), None),
+            ("/persistence.xml", "<persistence>Never give up.</persistence>".into(), None),
             // A log in each form.
             ("/logs/u_ex261228.log", "#Software: Microsoft Internet Information Services 10.0\r\n#Version: 1.0\r\n#Fields: date time c-ip\r\n".into(), Some((log, Medium))),
             ("/logs/app.log", line("2026-12-28 10:15:AT  INFO 4821 --- [nio-8080-exec-1] c.e.shop.Order : paid"), Some((log, Medium))),
