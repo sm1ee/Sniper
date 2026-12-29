@@ -126,7 +126,7 @@ pub(crate) fn without(address: &str, secrets: &[Secret]) -> String {
     }
 }
 
-/// And a request, for a report of it.
+/// And a request with its answer, for a report of it.
 pub(crate) fn hide(record: &mut TransactionRecord, secrets: &[Secret]) {
     record.path = without(&record.path, secrets);
     let is_a_form = record.editable_request().has_form_body();
@@ -135,6 +135,13 @@ pub(crate) fn hide(record: &mut TransactionRecord, secrets: &[Secret]) {
         true => parts_without(body, '&', secrets),
         false => text_without(body, secrets),
     };
+    // A server quotes it in its error.
+    if let Some(response) = &mut record.response {
+        for header in &mut response.headers {
+            header.value = text_without(&header.value, secrets);
+        }
+        response.body_preview = text_without(&response.body_preview, secrets);
+    }
 }
 
 fn parts_without(text: &str, end: char, secrets: &[Secret]) -> String {
@@ -150,18 +157,50 @@ fn parts_without(text: &str, end: char, secrets: &[Secret]) -> String {
     shown.collect()
 }
 
+/// How a value is written: as it is, and in JSON, which can have `\u00fc` and `\/` in it.
+fn written(value: &str) -> Vec<String> {
+    let in_json = Value::from(value).to_string();
+    let in_json = &in_json[1..in_json.len() - 1];
+    let mut in_ascii = String::new();
+    for letter in in_json.chars() {
+        match letter.is_ascii() {
+            true => in_ascii.push(letter),
+            false => {
+                let units = letter.encode_utf16(&mut [0; 2]).to_vec();
+                in_ascii.extend(units.iter().map(|it| format!("\\u{it:04x}")));
+            }
+        }
+    }
+    let mut all = vec![value.to_string()];
+    for it in [in_json, &in_ascii] {
+        for it in [it.to_string(), it.replace('/', "\\/")] {
+            if !all.contains(&it) {
+                all.push(it);
+            }
+        }
+    }
+    all
+}
+
+/// Whether a text ends in a word. The last letter of `\n` and `\u0027` is of none.
+fn ends_in_a_word(text: &str) -> bool {
+    let is_one = text.ends_with(char::is_alphanumeric);
+    let mut last = text.char_indices().rev().take(6);
+    let escape = last.find(|(_, it)| *it == '\\');
+    let escape = escape.map(|(at, _)| text[at + 1..].as_bytes());
+    is_one && !matches!(escape, Some([b'n' | b'r' | b't'] | [b'u', _, _, _, _]))
+}
+
 /// A part of a word is none.
-fn text_without(text: &str, secrets: &[Secret]) -> String {
-    let is_a_part = |it: Option<char>| it.is_some_and(char::is_alphanumeric);
+pub(super) fn text_without(text: &str, secrets: &[Secret]) -> String {
     let mut text = text.to_string();
     for Secret { value, .. } in secrets.iter().filter(|it| !it.value.is_empty()) {
-        let in_json = Value::from(&**value).to_string();
-        for value in [value, &in_json[1..in_json.len() - 1]] {
+        for value in written(value) {
             let mut from = 0;
-            while let Some(at) = text[from..].find(value).map(|at| from + at) {
+            while let Some(at) = text[from..].find(&value).map(|at| from + at) {
                 let end = at + value.len();
-                let is_in_a_word = is_a_part(text[..at].chars().next_back())
-                    || is_a_part(text[end..].chars().next());
+                let is_in_a_word =
+                    ends_in_a_word(&text[..at]) || text[end..].starts_with(char::is_alphanumeric);
                 from = end;
                 if !is_in_a_word {
                     text.replace_range(at..end, HIDDEN);

@@ -727,30 +727,41 @@ async fn the_page_of_a_form_names_its_password() {
 #[tokio::test]
 async fn a_password_that_no_name_tells_stands_in_no_finding_and_no_report() {
     const FORM_IS: &str = "<form><input name=q><input type=password name=word></form>";
-    for (line, kind, body, kept) in [
+    for (line, kind, body, kept, error) in [
         (
             "GET /export?q=abc&word=P%40ss!word&n=x",
             "",
             "",
             "&word=[hidden]&n=x",
+            "right syntax to use near 'P@ss!word'' at line 1",
         ),
         (
             "POST /enter",
             FORM,
             "q=abc&word=P%40ss!word&n=x",
             "&word=[hidden]&n=x",
+            r#"{"error":"INSERT INTO users VALUES ('abc'','P@ss!word','x')"}"#,
         ),
         (
             "POST /enter",
             JSON,
             r#"{"q":"abc","word":"P@\"ss!word","n":"x"}"#,
             r#","word":"[hidden]","n":"x"#,
+            r#"{"sql":"word = \u0027P@\"ss!word\u0027"}"#,
+        ),
+        // As PHP writes it.
+        (
+            "POST /enter",
+            JSON,
+            r#"{"q":"abc","word":"gr\u00fc\/ss!word","n":"x"}"#,
+            r#","word":"[hidden]","n":"x"#,
+            r#"{"sql":"word = 'gr\u00fc\/ss!word'"}"#,
         ),
     ] {
-        let answer = |uri: axum::http::Uri, body: Bytes| async move {
+        let answer = move |uri: axum::http::Uri, body: Bytes| async move {
             let all = format!("{uri} {}", String::from_utf8_lossy(&body)).replace("%27", "'");
             match all.replace("''", "").contains('\'') {
-                true => status(500, "Oops"),
+                true => status(500, error),
                 false => welcome(),
             }
         };
@@ -787,6 +798,7 @@ async fn a_password_that_no_name_tells_stands_in_no_finding_and_no_report() {
             let report: String = serde_json::from_slice(&report.unwrap()).unwrap();
             let all = serde_json::to_string(finding).unwrap() + &report;
             assert!(!all.contains("ss!word"), "{line}: {all}");
+            assert!(finding.evidence.contains(HIDDEN), "{line}: {all}");
             assert!(report.contains(kept), "{line}: {report}");
             assert!(
                 report.contains("replaced with `[hidden]`"),

@@ -59,7 +59,7 @@ mod moves;
 mod operators;
 mod reaches;
 
-use accounts::{came_again, password_fields, refuses, Accounts};
+use accounts::{came_again, password_fields, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, measure, secrets_in, warns, Secret};
 pub(crate) use accounts::{hide, is_of_an_account, secrets_of, without};
 use moves::Moves;
@@ -2000,18 +2000,14 @@ impl Run {
         let echo = echo(&[sent, harmless]);
         let evidence = tokio::task::spawn_blocking(move || {
             let found = compare((&*one).into(), (&*two).into());
-            let new = match moves {
+            match moves {
                 Some(moves) => moves.first_new(&one, &two, &echo),
                 None => in_body(&found)
                     .filter(|it| !it.noise)
                     .find_map(|it| it.new.clone()),
-            };
-            new.unwrap_or_default()
-                .chars()
-                .take(MOST_EVIDENCE)
-                .collect::<String>()
+            }
         });
-        let evidence = evidence.await.unwrap_or_default();
+        let evidence = evidence.await.ok().flatten().unwrap_or_default();
         Judged::Reacts(Box::new(Found {
             finding: self.finding(title, severity, &says, why, &evidence, &answer),
             says,
@@ -2038,7 +2034,11 @@ impl Run {
             category: INPUTS.to_string(),
             title,
             detail: format!("{says}. It did so each time. {why}"),
-            evidence: evidence.to_string(),
+            // Before the cut, or half a password stays.
+            evidence: text_without(evidence, &self.plan.secrets)
+                .chars()
+                .take(MOST_EVIDENCE)
+                .collect(),
             scheme: shown_by.scheme.clone(),
             host: shown_by.host.clone(),
             // Without the sign, so that a second check finds it listed.
