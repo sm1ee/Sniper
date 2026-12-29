@@ -720,8 +720,9 @@ impl Conversation {
 
 /// The step that says that a turn was stopped.
 const STOPPED: &str = "Stopped";
-/// What a turn ends with that was running when Sniper ended or was killed.
-const CUT_OFF: &str = "Sniper ended before the agent was done.";
+/// What a turn ends with that was running when Sniper was quit or killed. A quit
+/// can fail, and then Sniper goes on without the turn.
+const CUT_OFF: &str = "The agent was stopped before it was done, because Sniper was ending.";
 const RUN_ENDED: &str = "This agent run has ended.";
 const ASK_AGAIN: &str = "The person has to allow this request now. Ask again.";
 const NOT_SHOWN: &str = "This is not the request that the card showed, so nothing is sent: ask \

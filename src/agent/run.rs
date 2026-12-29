@@ -3345,7 +3345,7 @@ mod tests {
             "nothing was kept"
         );
         let (goes_on, items) = it.now();
-        let cut = "Sniper ended before the agent was done.";
+        let cut = "The agent was stopped before it was done, because Sniper was ending.";
         assert!(!goes_on);
         assert_eq!(items[..2], [you("wait here"), agent("Working on it")]);
         assert_eq!(it.agents.files(it.session), [file.clone()]);
@@ -3385,7 +3385,7 @@ mod tests {
             .await;
         it.start_again().await;
         it.agents.open(it.session).await;
-        let cut = "Sniper ended before the agent was done.";
+        let cut = "The agent was stopped before it was done, because Sniper was ending.";
         let progress = it.progress(Some(name));
         assert_eq!(progress["status"], "failed", "{progress}");
         assert_eq!(progress["error"], cut);
