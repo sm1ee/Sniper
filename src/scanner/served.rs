@@ -10,11 +10,10 @@ use serde_json::Value;
 
 use super::{
     answer_as_json, is_binary_body, is_html_page_response, json_key_has_email_context,
-    make_finding, next_char_boundary, percent_decode, request_has_auth_cookie,
-    response_sets_auth_cookie,
-    returned_input::values,
-    should_ignore_structured_email,
-    source_code::{brought_by, is_a_search, is_public_code},
+    make_finding, next_char_boundary,
+    quoted::is_kept_for_others,
+    request_has_auth_cookie, response_sets_auth_cookie, should_ignore_structured_email,
+    source_code::{brought_by, file_name, files_asked},
     truncate_evidence, AnswerAsJson, ScannerFinding, Severity,
 };
 use crate::{
@@ -487,11 +486,7 @@ pub(super) fn head(response: &MessageRecord) -> Cow<'_, [u8]> {
 
 /// A file of `FILES`, by its address or by the name that the request asked
 /// for, as `/download?file=../web.config` does.
-fn left_behind(
-    record: &TransactionRecord,
-    response: &MessageRecord,
-    path: &str,
-) -> Option<ScannerFinding> {
+fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
     static A_PAGE: LazyLock<bytes::Regex> = LazyLock::new(|| {
         bytes::Regex::new(r"(?i)\A\s*<(?:!doctype html|html|head|body|title|h1|div|p|script)\b")
             .expect("valid")
@@ -500,16 +495,9 @@ fn left_behind(
     static COMMENT: LazyLock<bytes::Regex> =
         LazyLock::new(|| bytes::Regex::new(r"(?s)<!--.*?-->").expect("valid"));
     let (names, texts) = &*FILE_RULES;
-    let mut asked = vec![(None, path.to_string())];
-    for (name, value) in values(&record.path, &record.request) {
-        if value.len() < 1024 && !is_a_search(&name, &value) {
-            asked.push((Some(name), value));
-        }
-    }
-    let (row, name, file) = asked.into_iter().find_map(|(name, file)| {
-        let plain = percent_decode(&file).replace('\\', "/");
-        let rows = names.matches(&format!("/{}", plain.to_ascii_lowercase()));
-        if !rows.matched_any() || is_public_code(record) {
+    let (row, name, file) = files_asked(record).into_iter().find_map(|(name, file)| {
+        let rows = names.matches(&file_name(&file));
+        if !rows.matched_any() || is_kept_for_others(record) {
             return None;
         }
         let head = head(response);
@@ -522,7 +510,7 @@ fn left_behind(
     let (_, _, severity, title, detail) = &FILES[row];
     let detail = format!(
         "{detail}{}",
-        name.map(|it| brought_by(&it)).unwrap_or_default()
+        brought_by(name.as_deref(), &file).unwrap_or_default()
     );
     let severity = severity.clone();
     let evidence = truncate_evidence(&file, 120);
@@ -538,7 +526,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     let status = record.status.unwrap_or(0);
     let path = record.path.split(['?', '#']).next().unwrap_or("");
     if status == 200 {
-        if let Some(file) = left_behind(record, response, path) {
+        if let Some(file) = left_behind(record, response) {
             // Two rules know a dump and a log by what they have, and the map
             // knows some of these files.
             if !findings.iter().any(|it| it.title == file.title) {

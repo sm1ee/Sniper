@@ -22,13 +22,21 @@ use crate::model::{MessageRecord, TransactionRecord};
 const HOSTS: &[&str] = &[
     "bitbucket.org",
     "cdnjs.cloudflare.com",
+    "codeberg.org",
     "codepen.io",
     "codesandbox.io",
+    "crates.io",
+    "esm.sh",
     "gist.github.com",
+    "gitee.com",
     "github.com",
     "githubusercontent.com",
     "gitlab.com",
+    "googlesource.com",
+    "huggingface.co",
     "jsdelivr.net",
+    "kernel.org",
+    "maven.org",
     "npmjs.org",
     "packagist.org",
     "pastebin.com",
@@ -36,7 +44,10 @@ const HOSTS: &[&str] = &[
     "play.golang.org",
     "play.rust-lang.org",
     "pypi.org",
+    "pythonhosted.org",
+    "rubygems.org",
     "sentry.io",
+    "sourceforge.net",
     "stackblitz.com",
     "stackexchange.com",
     "stackoverflow.com",
@@ -49,14 +60,24 @@ const HOST_LABELS: &[&str] = &[
     "pastebin", "sentry",
 ];
 
-/// Paths under which GitLab, Gitea, cgit and gitweb give a file as it is, and
-/// Jenkins the log of a build.
+/// Paths under which GitLab, Gitea, cgit and gitweb, the API of a code host
+/// and a copy of a package registry give a file as it is, and Jenkins the log
+/// of a build.
 const PATHS: &[&str] = &[
     "/-/raw/",
     "/-/blob/",
     "/raw/branch/",
     "/raw/commit/",
     "/raw/tag/",
+    "/src/branch/",
+    "/src/commit/",
+    "/src/tag/",
+    "/api/v1/repos/",
+    "/api/v3/repos/",
+    "/repository/files/",
+    "/_apis/git/",
+    "/node_modules/",
+    "/maven2/",
     "/cgit/",
     "a=blob_plain",
     "/consoletext",
@@ -168,18 +189,10 @@ impl<'a> Answer<'a> {
         if record.status.unwrap_or(0) >= 400 {
             return false;
         }
-        let host = record
-            .host
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let path = record.path.to_ascii_lowercase();
-        HOSTS.iter().any(|name| {
-            host.strip_suffix(name)
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        }) || host.split('.').any(|label| HOST_LABELS.contains(&label))
-            || PATHS.iter().any(|part| path.contains(part))
+        is_kept_for_others(record)
+            || host_of(record)
+                .split('.')
+                .any(|label| HOST_LABELS.contains(&label))
             || (essence == "text/plain"
                 && [
                     "[Pipeline] ",
@@ -295,6 +308,28 @@ impl<'a> Answer<'a> {
                 });
         !call && (string.matches('`').count() % 2 == 1 || string.contains(r"\n\n"))
     }
+}
+
+/// Whether a host gives this file to whoever wants it: one of a code host or
+/// of a package, `/shop@1.2.0/index.php`.
+pub(super) fn is_kept_for_others(record: &TransactionRecord) -> bool {
+    let (host, path) = (host_of(record), record.path.to_ascii_lowercase());
+    let of_a_version = |part: &str| {
+        part.rsplit_once('@').is_some_and(|(_, version)| {
+            let version = version.trim_start_matches('v');
+            version.starts_with(|it: char| it.is_ascii_digit()) && version.contains('.')
+        })
+    };
+    HOSTS.iter().any(|name| {
+        host.strip_suffix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    }) || PATHS.iter().any(|part| path.contains(part))
+        || path.split(['?', '/']).any(of_a_version)
+}
+
+fn host_of(record: &TransactionRecord) -> String {
+    let host = record.host.split(':').next().unwrap_or("");
+    host.to_ascii_lowercase()
 }
 
 /// Whether one of the spans, which are in order, has this place.
@@ -644,8 +679,14 @@ mod tests {
                 "{host}"
             );
         }
-        let raw = "/ann/shop/-/raw/main/index.php";
-        assert_eq!(listed("example.com", 200, raw, "text/plain", PHP), [""; 0]);
+        for (path, found) in [
+            ("/ann/shop/-/raw/main/index.php", 0),
+            ("/npm/shop@1.2.0/index.php", 0),
+            ("/@ann/shop@v2/index.php", 1),
+        ] {
+            let listed = listed("example.com", 200, path, "text/plain", PHP);
+            assert_eq!(listed.len(), found, "{path}");
+        }
     }
 
     // The nearest answers that are the server's own.
