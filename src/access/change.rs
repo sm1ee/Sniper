@@ -148,12 +148,18 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// The page it looks at, and as whom. Not which request of it is the
-    /// newest: a page that loads itself again would never be let through.
+    /// The page it looks at, and as whom, and what the write leaves out. Not which
+    /// request of it is the newest: a page that loads itself again would never be
+    /// let through.
     pub(crate) fn reads(&self) -> Value {
         let look = self.looks.first();
         let look = look.map(|it| (&it.path, &it.operation, &it.owner));
-        serde_json::json!((&self.place, look))
+        serde_json::json!((&self.place, look, self.goes()))
+    }
+
+    /// What a write of another site goes without, as a sentence.
+    pub(crate) fn goes(&self) -> Option<&str> {
+        self.forged.as_ref()?.goes.as_deref()
     }
 }
 
@@ -1218,6 +1224,7 @@ async fn checked(
             "accounts": state.sign_ins.names_for(&plan.place),
             "carries": owner,
             "another_site": forged::type_of(&asked.request).is_ok(),
+            "goes": plan.goes(),
             "looks": plan.looks,
             "also_look": plan.also_look,
             "others": plan.others,

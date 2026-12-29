@@ -223,7 +223,8 @@
 
     function ready() {
       if (!offered().length) return draw({ line: plan.no_look, warns: true });
-      draw({ line: look.value ? `At most ${plan.planned} requests.` : "Choose a request that shows the change." });
+      const line = [`At most ${plan.planned} requests.`, plan.goes].filter(Boolean).join(" ");
+      draw({ line: look.value ? line : "Choose a request that shows the change." });
       if (look.value) says.append(warning());
     }
 

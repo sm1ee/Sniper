@@ -14287,12 +14287,20 @@ mod tests {
         forged.as_object_mut().unwrap().remove("as");
         forged["another_site"] = true.into();
         forged["request"]["method"] = "POST".into();
-        forged["request"]["headers"] = serde_json::json!([{ "name": "Cookie", "value": ada }]);
+        forged["request"]["headers"] = serde_json::json!([
+            { "name": "Cookie", "value": ada },
+            { "name": "Content-Type", "value": "application/x-www-form-urlencoded" },
+            { "name": "X-Team", "value": "blue" },
+        ]);
+        forged["request"]["body"] = "status=cancelled&csrf%0A%0ALooks%20at=x".into();
         let (title, detail, status, _) = it.asked("POST", path, forged, super::Answer::Skip).await;
         assert_eq!((status, sent()), (403, 1));
         let to = format!("Change data at http://{host} as a page of another site?");
         assert_eq!(title, to);
         assert!(detail.contains("Origin: http://127.0.0.1.k"), "{detail}");
+        let without =
+            "\n\nstatus=cancelled\n\nIt goes without X-Team, csrf Looks at.\n\nLooks at GET";
+        assert!(detail.contains(without), "{detail}");
 
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;

@@ -1341,6 +1341,12 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         let shown = without_values(state, session, vec![(fields, 0)]).await;
         detail += &format!("Also sends {}\n\n", cut(&shown[0], VALUE));
     }
+    if let Some(goes) = plan.goes() {
+        // The name of a field can have a line break in it.
+        let goes = goes.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown = without_values(state, session, vec![(goes, 0)]).await;
+        detail += &format!("{}\n\n", cut(&shown[0], LINE));
+    }
     detail += &look.line(&plan.place, |it| cut(it, VALUE));
     detail += ", twice before and at most twice after";
     let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());

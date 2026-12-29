@@ -563,6 +563,8 @@ async fn the_write_of_a_tab_goes_out_as_another_site() {
     let lists = [&as_site[..], &["--dry-run"]].concat();
     let lists = fixture.command(&lists).await.unwrap();
     assert_eq!(data(&lists)["looks"][0]["number"], 1, "{lists}");
+    let goes = "It goes without authorization.";
+    assert_eq!(data(&lists)["goes"], goes, "{lists}");
     assert_eq!(sent(), 0);
 
     let input = json!({ "tab_id": tab, "as_another_site": true }).to_string();

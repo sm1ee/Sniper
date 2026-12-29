@@ -40,6 +40,8 @@ const ONCE: &str = "The page showed it once";
 /// What is left to say of a write that went out as another site.
 #[derive(Clone)]
 pub(super) struct Forged {
+    /// What it goes without, for who is asked before.
+    pub goes: Option<String>,
     /// As what it went, what it did without, and what is not known of a cookie.
     pub went: String,
     without: Vec<String>,
@@ -158,7 +160,16 @@ pub(super) async fn forge(
 
     let mut went = Vec::new();
     went.extend((kind != was).then(|| format!("as {TEXT}")));
+    let held = |signs_in: bool| {
+        let held = all
+            .iter()
+            .filter(move |it| it.signs_in == signs_in && !goes(it));
+        held.map(|it| format!("the cookie {}", it.name))
+    };
+    without.extend(held(false));
     let without = distinct(without);
+    let before: Vec<_> = without.iter().cloned().chain(held(true)).collect();
+    let before = (!before.is_empty()).then(|| format!("It goes without {}.", before.join(", ")));
     went.extend((!without.is_empty()).then(|| format!("without {}", without.join(", "))));
     let mut went = match went.is_empty() {
         true => String::new(),
@@ -177,6 +188,7 @@ pub(super) async fn forge(
     }
     let mut going = signs_in.iter().filter(|it| goes(it));
     Ok(Forged {
+        goes: before,
         went: went.trim().to_string(),
         without,
         unsure,

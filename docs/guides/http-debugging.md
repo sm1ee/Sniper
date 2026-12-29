@@ -866,7 +866,8 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 ```
 
 `--dry-run` lists the requests to look at. Without `--look` it is the first of them. With
-`--also` it says where each field goes.
+`--also` it says where each field goes, and with `--as-another-site` what the write goes
+without.
 
 #### As another site
 

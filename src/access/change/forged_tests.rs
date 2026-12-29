@@ -1087,15 +1087,28 @@ async fn nothing_goes_out_that_a_browser_would_not_send() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_cookies_that_a_browser_sends_go_along() {
     let site = Site::with(|it| it.does(true), |it| it.shows()).await;
-    let set = "remember=5c4b3a29f8e7d6c5b4a3; Path=/; SameSite=Strict";
-    site.captured("/login", &[], &[("set-cookie", set)], "")
-        .await;
+    for set in [
+        "remember=5c4b3a29f8e7d6c5b4a3; Path=/; SameSite=Strict",
+        "team=blue; SameSite=Lax",
+    ] {
+        site.captured("/login", &[], &[("set-cookie", set)], "")
+            .await;
+    }
     site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
         .await;
-    let mut write = form(NAME);
-    write.headers[0].1 = "remember=5c4b3a29f8e7d6c5b4a3; sid=3f9a8b7c6d5e4f3a2b1c; lang=en";
+    // Who is asked before it goes out reads what it does without.
+    let goes = |answer: Value| answer["goes"].as_str().map(String::from);
+    let all = goes(site.asked(&form(NAME), true).await.unwrap());
+    assert_eq!(all, None);
+    let mut write = also(form("name=eve&_csrf=x"), "x-team", "blue");
+    write.headers[0].1 =
+        "remember=5c4b3a29f8e7d6c5b4a3; sid=3f9a8b7c6d5e4f3a2b1c; team=blue; lang=en";
+    let before = goes(site.asked(&write, true).await.unwrap());
+    let without = "It goes without x-team, _csrf, the cookie team, the cookie remember.";
+    assert_eq!(before.as_deref(), Some(without));
+    assert!(site.app.sent().await.is_empty());
     let answer = site.asked(&write, false).await.unwrap();
-    let went = "The cookie remember is SameSite=Strict, so a browser does not send it from another site. HTTP has no Set-Cookie of lang";
+    let went = "It went without x-team, _csrf, the cookie team. The cookie remember is SameSite=Strict, so a browser does not send it from another site. HTTP has no Set-Cookie of lang";
     assert_eq!(answer["verdict"], "changed", "{answer}");
     assert_eq!(answer["severity"], "high", "{answer}");
     let says = answer["went"].as_str().unwrap();
