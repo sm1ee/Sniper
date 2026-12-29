@@ -120,18 +120,21 @@ An error that names none of these counts by its form: what a database says, the 
 of a class, or the file that failed and its line (**Low**). A page that was served
 counts only when the request sent a sign that breaks a query or a template, such as
 `'` or `{{`, or when the error stands before, after or at the end of the page: an
-article quotes these errors too.
+article quotes these errors too. One in a comment of the page counts.
 
 An error that an answer keeps as data is none of the server's: the line of a log, an
 issue, a job, a test, the run of somebody's program, a row of a table, or a message of
-the app in a language. An object that says itself that something failed counts.
+the app in a language. An object that says itself that something failed counts, and so
+does what a tool of MCP says of its own failure.
 
 The pages that a server keeps for its developers are one finding for each host, such
 as the trace of ASP.NET, Telescope, Horizon, Hangfire, Sidekiq, Flower, Druid, HAProxy
-and the profile of a Go server. The index of Spring Boot Actuator with `health` and
+and the profile of a Go server. A console that runs commands, such as the script console
+of Jenkins or that of a Cisco device, is **High**, and a report of code coverage **Medium**.
+The index of Spring Boot Actuator with `health` and
 `info` alone is none.
 
-## Keys and personal data
+## Keys, passwords and personal data
 
 The `disclosure` rule knows the keys of more than fifty services by their form. An
 AWS key ID counts only with its secret beside it, and the temporary credentials
@@ -140,6 +143,14 @@ told by its date and its last digit; one is **Medium**, those of more people are
 **High**, and the finding does not repeat it. The numbers given out since October
 2020 have no such digit and are not found. The `jwt` rule names the claims of a
 token that hold a password, a key or a password hash.
+
+A password is found by its name, also where a settings API has the name in one field and
+the value in another, in a form that shows the one it was saved with, in a table whose
+column says so in one of a dozen languages, and behind the option of a command in the log
+of a build (`mysql -p…`, `curl -u …`, `sshpass -p …`). A place such as
+`os.environ["DB_PASSWORD"]` or the ARN of a secret is none. A code or a reset link that
+belongs in a message to the person is **High**, but not the token that the server gives to
+whoever sent the right code.
 
 ## Source code and files that a server gives out
 
@@ -158,10 +169,12 @@ The `info` rule lists what a server should run or keep:
 - **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, Docker
   Compose and Kubernetes files, Terraform state, the logins of npm, Docker, Git, AWS
   and a database, the settings of Redis, a mail server or a VPN, the keys of PuTTY and
-  KeePass, a table with a column of passwords, and the history of a shell. A value that
+  KeePass, a table with a column of passwords, the settings of a firewall, a router or a
+  switch, and the history of a shell or of vim. A value that
   stands in for one, such as `${DB_PASSWORD}`, is no login.
 - **The app itself**: a repository, a `.war`, `.class`, `.dll` or `.pyc` file, a
-  database or a dump of one, a log, and a copy that an editor left.
+  database or a dump of one, an archive of the site, a log, and a copy that an editor
+  left. A dump with no person and no login in it is a data set for a course.
 - **What the app is built from**: its packages and its deployment files, **Low**.
 
 A file that the request asked for is **High**, and the finding names the value that
@@ -177,7 +190,8 @@ it. The evidence and **Copy report** leave out the passwords and keys of such a 
 
 A file is known by its address and by how it begins, so a server that gives its
 home page for every address causes no finding. The `info` rule also names a source
-map that has the code of the app, a GraphQL server that suggests the names of
+map that has the code of the app, with a finding for each secret that this code names,
+a GraphQL server that suggests the names of
 fields, a Firebase database that answered without a sign-in, a bucket whose access
 list lets anyone write, and a host that leads to a service, such as Amazon S3 or
 GitHub Pages, where nobody has it any more.
@@ -192,6 +206,13 @@ The `auth` rule looks at answers to signed-in requests:
 - `Personal data behind a number that can be counted up` is **Info**: the answer
   has the same, and its address has a number, as `/users/42` does. Check access
   sends it with your other sign-ins.
+- `Personal data in a script that another site can load` is **Medium**: the answer
+  is a call of the function that the address names, as `?callback=show` does.
+
+The `cors` rule lists an answer that lets the Origin of the request read it with
+credentials, as **Low**. It is **Medium** where the answer has personal data and no
+page of that site sent the request, which `Referer` and `Sec-Fetch-Site` tell: you
+put the Origin in, and the server took it.
 
 It also reads the first request of an OAuth sign-in: one without `state`, PKCE
 or `nonce`, one that goes back over HTTP, and one that returns the token in the
