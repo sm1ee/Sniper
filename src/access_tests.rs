@@ -365,6 +365,50 @@ async fn a_check_goes_on_with_what_the_person_updated_and_with_nobody_else() {
     }
 }
 
+// The column has the name that was asked for, whoever has that name by now.
+#[tokio::test]
+async fn an_account_is_asked_as_who_it_was_when_the_check_began() {
+    let eve = "sid=5e6f7a8b9c0d1e2f3a4b";
+    for is_renamed in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(tokio::sync::OnceCell::<Arc<App>>::new());
+        let (cookies, waits) = (Arc::clone(&seen), Arc::clone(&shared));
+        let router = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+            let is_first = {
+                let mut cookies = cookies.lock().unwrap();
+                cookies.push(cookie.unwrap_or_default().to_string());
+                cookies.len() == 1
+            };
+            let waits = Arc::clone(&waits);
+            async move {
+                let app = waits.get().unwrap();
+                if is_first && is_renamed {
+                    app.state.sign_ins.rename("bob", "robert").await.unwrap();
+                }
+                if is_first {
+                    app.save("bob", eve).await;
+                }
+                Json(json!({ "id": 1001, "street": "1 Main Street" }))
+            }
+        });
+        let app = Arc::new(App::with(router).await);
+        assert!(shared.set(Arc::clone(&app)).is_ok());
+        app.save("ada", ADA).await;
+        app.save("bob", BOB).await;
+        let id = app.walk("/orders/1001", &[("cookie", ADA)]).await;
+        let check = app.check(json!({ "requests": [id], "as": ["bob"] })).await;
+        let bob = &check.rows[0].accounts["bob"];
+        let why = "bob was saved again or removed".to_string();
+        let expected = match is_renamed {
+            true => (vec![ADA, BOB, ADA], (Some(Verdict::Same), None)),
+            false => (vec![ADA, ADA], (Some(Verdict::Unclear), Some(why))),
+        };
+        assert_eq!(*seen.lock().unwrap(), expected.0);
+        assert_eq!((bob.verdict, bob.why.clone()), expected.1);
+    }
+}
+
 fn verdicts(check: &AccessCheck) -> Vec<(&str, Option<Verdict>, Option<Verdict>, bool)> {
     let rows = check.rows.iter().map(|row| {
         let of = |it: Option<&AccessAnswer>| it.and_then(|it| it.verdict);

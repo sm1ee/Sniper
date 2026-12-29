@@ -780,10 +780,18 @@ impl Run {
         let mut others = Vec::new();
         for who in whom {
             let (state, mut request) = (&self.state, request.clone());
-            let name = who.map(String::as_str);
             self.turn().await;
-            let (sent, token) = match put_as(state, &self.session, &mut request, name, place).await
-            {
+            // By the name that the account has now. Its values are read by that
+            // after a wait, so it has to be the same account's still.
+            let named = || Some(state.sign_ins.by_id(*endpoint.ids.get(who?)?)?.0);
+            let name = named();
+            let put = put_as(state, &self.session, &mut request, name.as_deref(), place).await;
+            let gone = who.filter(|_| name.is_none() || named() != name);
+            let put = match gone {
+                Some(who) => Err(format!("{who} was saved again or removed")),
+                None => put,
+            };
+            let (sent, token) = match put {
                 Ok(token) => (self.send(&request, record.id).await, token),
                 Err(why) => (Sent::nothing(why), false),
             };

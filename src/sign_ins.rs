@@ -313,7 +313,7 @@ impl SignIns {
     }
 
     /// The name and the values that it has now, unless it was saved again.
-    fn by_id(&self, id: Uuid) -> Option<(String, Vec<HeaderRecord>)> {
+    pub(crate) fn by_id(&self, id: Uuid) -> Option<(String, Vec<HeaderRecord>)> {
         let saved = self.saved();
         let mut sign_ins = saved.values().flatten();
         sign_ins.find_map(|it| {

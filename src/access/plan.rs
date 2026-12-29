@@ -101,6 +101,8 @@ pub(crate) struct Endpoint {
     pub who: Option<Uuid>,
     /// The others that are saved for its place.
     pub others: Vec<String>,
+    /// Those by `SignIns::id`: a name can be of another account while it runs.
+    pub ids: HashMap<String, Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -172,6 +174,8 @@ impl Plan {
             let names = names.or_insert_with(|| sign_ins.names_for(place)).iter();
             let names = names.filter(|name| Some(*name) != endpoint.owner.as_ref());
             endpoint.others = names.cloned().collect();
+            let id = |name: &String| Some((name.clone(), sign_ins.id(name, place)?));
+            endpoint.ids = endpoint.others.iter().filter_map(id).collect();
             plan.endpoints.push(endpoint);
         }
         plan.endpoints.sort_by_key(|it| (it.number, it.request));
@@ -378,6 +382,7 @@ impl Candidate {
                 owner: None,
                 who: None,
                 others: Vec::new(),
+                ids: HashMap::new(),
             },
         })
     }
