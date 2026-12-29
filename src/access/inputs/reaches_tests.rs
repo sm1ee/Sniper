@@ -864,7 +864,7 @@ async fn what_was_repaired_is_told_as_gone() {
     fn is_kept_out(q: &str) -> bool {
         REPAIRED.load(Ordering::SeqCst) && (q.contains("..") || q.contains("example"))
     }
-    let cases: [(&str, Page, &str); 6] = [
+    let cases: [(&str, Page, &str); 8] = [
         (
             "/file?q=invoice.pdf",
             |q, _| match is_kept_out(q) {
@@ -887,9 +887,27 @@ async fn what_was_repaired_is_told_as_gone() {
             },
             "Gone (302)",
         ),
-        // The session can have ended as well.
+        // The control has the same sign-in and is answered as it was.
         (
             "/go?q=/account",
+            |q, _| match is_kept_out(q) {
+                true => leads(&format!("/login?next={q}")),
+                false => leads(q),
+            },
+            "Gone (302)",
+        ),
+        // The session has ended for both.
+        (
+            "/go?q=/account",
+            |q, _| match REPAIRED.load(Ordering::SeqCst) {
+                true => leads(&format!("/login?next={q}")),
+                false => leads(q),
+            },
+            "Signed out",
+        ),
+        // Such a control says nothing of the session.
+        (
+            "/go?q=/login/start",
             |q, _| match is_kept_out(q) {
                 true => leads(&format!("/login?next={q}")),
                 false => leads(q),

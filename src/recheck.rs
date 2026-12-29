@@ -583,12 +583,12 @@ async fn check(
     // The one to look at is one that shows the bug.
     let shown = answers.iter().rfind(|(_, shows)| *shows).or(answers.last());
     let attack_id = shown.map_or(plan.attack.source, |(record, _)| record.id);
-    let looks_signed_out = |(record, _): &(Arc<TransactionRecord>, bool)| {
+    let looks_signed_out = |record: &TransactionRecord| {
         sign_ins::looks_signed_out(record) || asks_password(record) && !plan.attack.asks_password
     };
     // Nobody has to sign in again for a request that was signed in as nobody.
-    let mut signed_out =
-        answers.iter().any(looks_signed_out) && sign_ins::says_who(&plan.attack.request.headers);
+    let mut signed_out = answers.iter().any(|(record, _)| looks_signed_out(record))
+        && sign_ins::says_who(&plan.attack.request.headers);
     if let Some(is_ended) = is_read_again {
         signed_out = is_ended;
     } else if let Some(going) = plan.signed.as_ref().filter(|_| reproduced == 0) {
@@ -607,6 +607,13 @@ async fn check(
             .as_ref()
             .is_some_and(|was| is_like(was, answer))
     };
+    // Its control is the same request with another value, so while that one is
+    // answered still, a page to sign in on is where the repair leads.
+    let is_signed_in =
+        |it: &(TransactionRecord, bool)| answers_as_it_did(it) && !looks_signed_out(&it.0);
+    if known.leads_to.is_some() && control.as_ref().is_some_and(is_signed_in) {
+        signed_out = false;
+    }
     let is_told = signed_out || is_read_again.is_some();
     if reproduced == 0 && !is_told && !control.iter().all(answers_as_it_did) {
         let why = "The control no longer answers as it did, which says nothing of the finding.";
