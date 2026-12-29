@@ -7831,7 +7831,8 @@ fn scan_record_for_session(
         }
         let config = scanner.get_config().await;
         let mut findings = crate::scanner::scan_for_session(scan_session.id(), &record, &config);
-        if findings.iter().any(crate::scanner::is_proved_by_inputs) {
+        let is_of_inputs = |it| crate::scanner::is_proved_by_inputs(it, &record);
+        if findings.iter().any(is_of_inputs) {
             let retested = crate::access::inputs::Retested::of(&scan_session).await;
             retested.leave_out(&record, &mut findings);
         }

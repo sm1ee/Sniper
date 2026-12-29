@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::{
+    access::inputs::leads_to_made_up_site,
     model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE},
     recheck::{Checked, FindingCheck, Outcome},
     recon_sources::entity_decode,
@@ -67,14 +68,16 @@ pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
-/// What Check inputs proves with a control, and has a finding of its own for.
-pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding) -> bool {
-    const TITLES: [&str; 3] = [
-        "/etc/passwd in response",
-        "win.ini in response",
-        "Possible open redirect",
-    ];
-    finding.rule_id.is_empty() && TITLES.contains(&&*finding.title)
+/// What Check inputs proves with a control, and has a finding of its own for, or
+/// what an address that it made up looks like.
+pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding, record: &TransactionRecord) -> bool {
+    let is_its_own = match &*finding.title {
+        // `origin:port@host` reads as a password.
+        "/etc/passwd in response" | "win.ini in response" | "Credentials in URL" => true,
+        "Possible open redirect" => leads_to_made_up_site(record),
+        _ => false,
+    };
+    is_its_own && finding.rule_id.is_empty()
 }
 
 // ── Scanner config ──
@@ -1513,7 +1516,7 @@ pub fn scan_for_session(
 pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> Vec<ScannerFinding> {
     let mut findings = scan(record, config, true);
     if record.notes.iter().any(|it| it == INPUTS_NOTE) {
-        findings.retain(|it| !is_proved_by_inputs(it));
+        findings.retain(|it| !is_proved_by_inputs(it, record));
     }
     findings
 }
@@ -9736,22 +9739,76 @@ mod tests {
         let accounts = "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/bin/sh\n";
         let text = vec![("content-type", "text/plain")];
         let site = "https://k3f9a8b7c6d5e4f3.example.com/";
+        let to = |site| vec![("location", site)];
+        let signed = "/go?next=http://127.0.0.1:8080@k3f9a8b7c6d5e4f3.example.com/";
+        let page = vec![("content-type", "text/html")];
+        let script = "<script>location='https://k3f9a8b7c6d5e4f3.example.com/'</script>";
+        let redirect = "Possible open redirect";
+        // Whether the check has a finding of its own for it.
         let rows = [
-            ("/file?f=../../etc/passwd", text.clone(), accounts, 200),
             (
+                "/etc/passwd in response",
+                true,
+                "/file?f=../../etc/passwd",
+                text.clone(),
+                accounts,
+                200,
+            ),
+            (
+                "win.ini in response",
+                true,
                 "/file?f=../../Windows/win.ini",
                 text.clone(),
                 "; for 16-bit app support\r\n[fonts]\r\n",
                 200,
             ),
             (
+                redirect,
+                true,
                 "/go?next=https://k3f9a8b7c6d5e4f3.example.com/",
-                vec![("location", site)],
+                to(site),
                 "",
                 302,
             ),
-            // What it does not tell.
             (
+                redirect,
+                true,
+                "/go?next=http://127.0.0.1.k3f9a8b7c6d5e4f3.example.com/",
+                to("http://127.0.0.1.k3f9a8b7c6d5e4f3.example.com/"),
+                "",
+                302,
+            ),
+            // The host with the port of its own server reads as a password.
+            ("Credentials in URL", true, signed, vec![], "no", 400),
+            // The address of the OAST server, of which only the calls count.
+            (
+                redirect,
+                false,
+                "/out?url=https://k3f9a8b7c6d5e4f3.oast.example.net/",
+                to("https://k3f9a8b7c6d5e4f3.oast.example.net/"),
+                "",
+                302,
+            ),
+            (
+                redirect,
+                false,
+                "/out?url=https://c3f9a8b7c6d5e4f3.example.com/",
+                to("https://c3f9a8b7c6d5e4f3.example.com/"),
+                "",
+                302,
+            ),
+            // It reads no script.
+            (
+                redirect,
+                false,
+                "/go?next=https://k3f9a8b7c6d5e4f3.example.com/",
+                page,
+                script,
+                200,
+            ),
+            (
+                "Password hash file exposed",
+                false,
                 "/file?f=../../etc/shadow",
                 text,
                 "root:*:19000:0:99999:7:::\n",
@@ -9759,22 +9816,16 @@ mod tests {
             ),
         ];
         let titles = |row: usize, note: Option<&str>| {
-            let (path, headers, body, status) = rows[row].clone();
+            let (_, _, path, headers, body, status) = rows[row].clone();
             let mut record = make_record(vec![], headers, body, status);
             (record.host, record.path) = ("127.0.0.1".to_string(), path.to_string());
             record.notes = note.into_iter().map(str::to_string).collect();
             let found = scan_transaction(&record, &ScannerConfig::default());
             found.into_iter().map(|it| it.title).collect::<Vec<_>>()
         };
-        let told = [
-            "/etc/passwd in response",
-            "win.ini in response",
-            "Possible open redirect",
-            "Password hash file exposed",
-        ];
-        for (row, title) in told.into_iter().enumerate() {
+        for (row, (title, is_told, path, ..)) in rows.iter().enumerate() {
             let has = |note| titles(row, note).iter().any(|it| it == title);
-            assert_eq!(has(Some(INPUTS_NOTE)), row > 2, "{title}");
+            assert_eq!(has(Some(INPUTS_NOTE)), !is_told, "{title} {path}");
             // Of a person, of the agent, and of the others that send.
             for note in [
                 None,
@@ -9796,7 +9847,7 @@ mod tests {
             "severity": "low", "category": "auth", "target": "response_body", "pattern": "root:x:",
         }]))
         .unwrap();
-        let mut record = make_record(vec![], rows[0].1.clone(), accounts, 200);
+        let mut record = make_record(vec![], rows[0].3.clone(), accounts, 200);
         record.notes = vec![INPUTS_NOTE.to_string()];
         let found = scan_transaction(&record, &config);
         let named = found

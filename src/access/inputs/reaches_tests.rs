@@ -982,6 +982,9 @@ async fn a_file_and_a_redirect_are_told_once() {
         let (name, value) = url::form_urlencoded::parse(query).next().unwrap();
         match &*name {
             "next" => leads(&value),
+            // It takes what begins with its own address.
+            "own" if value != "/account" && !value.contains("://127.0.0.1") => status(400, "no"),
+            "own" => leads(&value),
             _ => open(&below(&value), false),
         }
     }))
@@ -995,7 +998,8 @@ async fn a_file_and_a_redirect_are_told_once() {
     tokio::spawn(async move { axum::serve(listener, api).await });
     let said = || async {
         let mut all = app.session.scanner.snapshot(None).await;
-        all.retain(|it| it.title.ends_with(" in response") || it.title.contains("redirect"));
+        let told = |it: &str| it.ends_with(" in response") || it.contains("redirect");
+        all.retain(|it| told(&it.title) || it.title == "Credentials in URL");
         all.into_iter().map(|it| it.record_id).collect::<Vec<_>>()
     };
     let stays = |its: Vec<Uuid>| async move {
@@ -1008,6 +1012,10 @@ async fn a_file_and_a_redirect_are_told_once() {
     for (path, its) in [
         ("/file?file=invoice.pdf", "/file?file=../../etc/passwd"),
         ("/go?next=/account", "/go?next=https://partner.example.com/"),
+        (
+            "/out?own=/account",
+            "/out?own=http://127.0.0.1:s3cret@partner.example.com/",
+        ),
     ] {
         let id = app.walk(path, &[("cookie", ADA)]).await;
         let id = answered_by(&app, id).await;

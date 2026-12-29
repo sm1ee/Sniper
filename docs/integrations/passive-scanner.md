@@ -193,7 +193,8 @@ it. **Copy report** has nothing of the body of such an answer.
 
 Where [Check inputs](../guides/http-debugging.md#checking-the-values-of-a-request) or a
 **Retest** of its finding brought `/etc/passwd`, `win.ini` or an open redirect, that
-finding stands alone.
+finding stands alone. A redirect to the OAST server is listed, as the check does not
+look for one. An address that the check made up is no **Credentials in URL**.
 
 ## Files, storage and hosts left behind
 

@@ -526,6 +526,15 @@ pub(crate) fn site_led_to(record: &TransactionRecord) -> Option<String> {
     leads_to(record)?.site().map(str::to_string)
 }
 
+/// Whether that is one that `redirect` made up. A host of the OAST server is none:
+/// the check looks for its calls alone.
+pub(crate) fn leads_to_made_up_site(record: &TransactionRecord) -> bool {
+    let site = site_led_to(record).unwrap_or_default();
+    let name = site.strip_suffix(".example.com").unwrap_or_default();
+    let name = name.rsplit('.').next().unwrap_or_default();
+    name.len() == 16 && has_random_name(name)
+}
+
 pub(super) fn address(record: &TransactionRecord) -> Option<Url> {
     Url::parse(&format!("{}{}", place_of(record).ok()?, record.path)).ok()
 }

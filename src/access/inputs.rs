@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    ended_early, is_conditional, named, number_of,
+    ended_early, has_random_name, is_conditional, named, number_of,
     params::without_sent,
     random_name, session_load_error,
     verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
@@ -65,8 +65,8 @@ pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warn
 pub(crate) use accounts::{hide, is_of_an_account, secrets_of, without};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
-pub(crate) use reaches::site_led_to;
 use reaches::Reach;
+pub(crate) use reaches::{leads_to_made_up_site, site_led_to};
 
 const MOST_VALUES: usize = 10;
 /// The most requests for the signs in one value, with the one of `IN_A_ROW`.
@@ -2126,8 +2126,9 @@ impl Retested {
     }
 
     pub(crate) fn leave_out(&self, record: &TransactionRecord, found: &mut Vec<ScannerFinding>) {
-        if found.iter().any(is_proved_by_inputs) && self.0.contains(&Self::asked(record)) {
-            found.retain(|it| !is_proved_by_inputs(it));
+        let is_its_own = |it: &ScannerFinding| is_proved_by_inputs(it, record);
+        if found.iter().any(is_its_own) && self.0.contains(&Self::asked(record)) {
+            found.retain(|it| !is_its_own(it));
         }
     }
 }
