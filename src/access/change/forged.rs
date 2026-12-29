@@ -304,7 +304,9 @@ fn needs(write: &EditableRequest) -> Vec<String> {
         let is_text = name != THE_BODY && name.contains(['"', '{', '}', ' ']);
         match is_random(&name) || is_text && !is_known {
             true => Some("the name of a field".to_string()),
-            false => (!is_known).then_some(name),
+            false if name == THE_BODY => (!is_known).then_some(name),
+            // One can be called `to`.
+            false => (!is_known).then(|| format!("\"{name}\"")),
         }
     });
     distinct(parts.chain(named))

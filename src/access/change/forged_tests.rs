@@ -512,7 +512,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             },
             shows,
             form(WITH_TOKEN),
-            "The write answers 200. Another site has to know _token.",
+            "The write answers 200. Another site has to know \"_token\".",
             took,
         ),
         // As cPanel has it.
@@ -532,7 +532,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
                 "application/json",
                 r#"{"query":"mutation Set($name: Name2026Input!) { set(name: $name) }","operationName":"Set","variables":{"name":"eve","pin":"4821","old_password":"fluffy"},"csrfToken":"9f8e7d6c5b4a"}"#,
             ),
-            "The write answers 200. Another site has to know old_password, pin, csrfToken.",
+            "The write answers 200. Another site has to know \"old_password\", \"pin\", \"csrfToken\".",
             took,
         ),
         (
@@ -543,7 +543,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
                 "application/json",
                 r#"{"query":"mutation { set(name: \"eve\", key: \"9f8e7d6c5b4a\") }","variables":{}}"#,
             ),
-            "The write answers 200. Another site has to know key.",
+            "The write answers 200. Another site has to know \"key\".",
             took,
         ),
         (
@@ -1341,13 +1341,15 @@ fn what_another_site_has_to_know() {
         body(
             r#"{"api_key":"ak_live_7Lm2Np8Rs5","link":"https://example.com/?v=dQw4w9WgXcQ","name":"Eve"}"#
         ),
-        ["api_key"]
+        ["\"api_key\""]
     );
     // It is cut off, and its text is no name of a field.
     assert_eq!(
         body(r#"{"password":"sunny day","link":"https://example.com/?v=dQw4w9WgXcQ"#),
         ["the name of a field"]
     );
+    // One word reads as a part of the sentence that it stands in.
+    assert_eq!(named("to", "ab12cd34"), ["\"to\""]);
     // Joomla has it as the name of a field.
     assert_eq!(named(hex, "1"), ["the name of a field"]);
     for (name, value) in [
@@ -1383,7 +1385,7 @@ fn what_another_site_has_to_know() {
         ("captcha", "xk4p9"),
         ("verifyCode", "x7k2"),
     ] {
-        assert_eq!(named(name, value), [name], "{value}");
+        assert_eq!(named(name, value), [format!("\"{name}\"")], "{value}");
     }
     for (name, value) in [
         ("csrf", "1"),

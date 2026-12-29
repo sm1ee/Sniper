@@ -900,7 +900,7 @@ There is no verdict, and no finding by itself. The result says:
 - what changed, and is there two seconds later too: `email: ada@example.com →
   eve@example.com`, or `Nothing changed in /account.` If that last look is stopped or
   fails, the change that the one before it showed stays, beside the reason;
-- what such a page has to know or cannot send: `Another site has to know _token. It went
+- what such a page has to know or cannot send: `Another site has to know "_token". It went
   without x-team.` It names each value that is no plain word, short number, address or date.
 
 A new value is shown where it is one that you sent. Of another one `(hidden)` stands there
