@@ -781,8 +781,19 @@ async fn it_tries_each_token_that_the_answer_needs() {
             "a key of the app that nobody reads",
             |it| me(it.if_signed_or(|_| false)),
             vec![("apikey", anon()), bearer.clone()],
-            "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+            "unclear",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: apikey header.",
+        ),
+        // Without the other one it takes this one, so the answer needs that in neither way.
+        (
+            "a gate checks one, and the app reads another without its signature where it is there",
+            |it| match it.token().filter(|it| it.is_signed) {
+                Some(own) => me(read(it.cookie("id_token")).or(Some(own))),
+                None => refused(),
+            },
+            vec![bearer.clone(), cookie(&[("id_token", signed(json!({ "alg": "HS256" }), claims(), b"of the identity provider"))])],
+            "unclear",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie id_token.",
         ),
         (
             "a gate checks one, and the app reads another without its signature",
@@ -835,8 +846,8 @@ async fn it_tries_each_token_that_the_answer_needs() {
                 false => me(read(it.cookie("id_token")).filter(|it| it.is_signed)),
             },
             vec![bearer.clone(), cookie(&[("id_token", access())])],
-            "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+            "unclear",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie id_token.",
         ),
         (
             "either signs in, the app wants its team, and nobody looks at the signature of the first",
@@ -1088,7 +1099,7 @@ async fn nothing_goes_out_that_renews_the_token() {
     let shop: Shop = |it| {
         let own = read(it.cookie("at")).filter(|it| it.is_signed);
         match own.is_some()
-            || ["rt", "jid", "refresh_token"]
+            || ["rt", "jid", "refresh_token", "remember_me", "invitation"]
                 .iter()
                 .any(|name| !it.cookie(name).is_empty())
         {
@@ -1109,14 +1120,14 @@ async fn nothing_goes_out_that_renews_the_token() {
         (
             "refresh_token",
             long(json!({ "sub": "1042", "exp": 4000000000u64 })),
-            "not_found",
-            none.to_string(),
+            "unclear",
+            format!("{none} Not tried: cookie refresh_token."),
         ),
         (
             "jid",
             long(json!({ "sub": "1042", "token_type": "refresh", "exp": 4000000000u64 })),
-            "not_found",
-            none.to_string(),
+            "unclear",
+            format!("{none} Not tried: cookie jid."),
         ),
         (
             "jid",

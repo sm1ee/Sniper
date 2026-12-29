@@ -102,7 +102,29 @@ fn cookie(pair: &str) -> (String, &str) {
     }
 }
 
+/// Each header of a request, and then each cookie: its place, as `who` has it, the
+/// name of the header and the value.
+fn places(headers: &[HeaderRecord]) -> Vec<(String, &str, &str)> {
+    let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(|it| is_cookie(it));
+    let others = others.into_iter().map(|it| {
+        let name = it.name.trim();
+        (format!("{name} header"), name, &*it.value)
+    });
+    let cookies = cookies.into_iter().flat_map(|header| {
+        let pairs = header.value.split(';').map(cookie);
+        pairs.map(|(place, value)| (place, header.name.trim(), value))
+    });
+    others.chain(cookies).collect()
+}
+
 impl Token {
+    /// The signed ones in a text. One with five parts is encrypted.
+    fn all_in(text: &str) -> impl Iterator<Item = Self> + '_ {
+        let found = JWT.find_iter(text);
+        let found = found.filter(|it| !text[it.end()..].starts_with('.'));
+        found.filter_map(|it| Self::read(it.as_str()))
+    }
+
     fn read(text: &str) -> Option<Self> {
         let mut parts = text.split('.').map(|it| URL_SAFE_NO_PAD.decode(it).ok());
         let mut part = || parts.next().flatten();
@@ -123,25 +145,12 @@ impl Token {
     /// Beside them the places of those that share a value with a secret: a forged
     /// one would go out with it, so such a value is not taken apart.
     fn all(headers: &[HeaderRecord]) -> (Vec<Self>, Vec<String>) {
-        let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(|it| is_cookie(it));
-        let others = others.into_iter().map(|header| {
-            let its = signs_in(&header.name, &header.value).then_some(&*header.value);
-            let place = format!("{} header", header.name.trim());
-            (place, its.unwrap_or_default())
-        });
-        let cookies = cookies
-            .iter()
-            .flat_map(|it| it.value.split(';'))
-            .map(cookie);
         let (mut all, mut shared) = (Vec::<Self>::new(), Vec::new());
-        for (place, value) in others.chain(cookies) {
-            for found in JWT.find_iter(value) {
-                // One with five parts is encrypted.
-                let goes_on = value[found.end()..].starts_with('.');
-                let is_one = |it: &Self| !goes_on && !it.renews(&place);
-                let Some(mut token) = Self::read(found.as_str()).filter(is_one) else {
-                    continue;
-                };
+        for (place, header, value) in places(headers) {
+            if !signs_in(header, value) {
+                continue;
+            }
+            for mut token in Self::all_in(value).filter(|it| !it.renews(&place)) {
                 if !token.is_alone_in(value) {
                     shared.push(place);
                     break;
@@ -168,19 +177,29 @@ impl Token {
         self.places.iter().all(|it| is_a_key_of_the_app(it))
     }
 
-    /// Whether it is a refresh token, by its name or by the claim that says what it
-    /// is. It signs in no GET, and is spent where it goes out alone.
+    /// Whether it is good for one use, or renews a session, by its name or by the
+    /// claim that says what it is. It is spent where it goes out alone.
     fn renews(&self, place: &str) -> bool {
         const KIND: [&str; 6] = ["typ", "type", "tokentype", "tokenuse", "use", "kind"];
         let says = self.header.iter().chain(&self.claims);
         let mut says = says.filter(|(name, _)| KIND.contains(&&*plain(name)));
-        let is_one = |it: &str| plain(it).contains("refresh");
+        let is_one = |it: &str| {
+            let words = ["refresh"];
+            words.iter().any(|word| plain(it).contains(word))
+        };
         is_one(place) || says.any(|(_, it)| it.as_str().is_some_and(is_one))
     }
 
     fn ends(&self) -> f64 {
         let ends = self.claims.get("exp").and_then(Value::as_f64);
         ends.unwrap_or(f64::INFINITY)
+    }
+
+    /// Whether it may be what renews another one: that ends before it, or neither
+    /// says when it does. Where both end at one moment none renews the other.
+    fn can_renew(&self, other: &Self) -> bool {
+        let is_later = self.ends() > other.ends() || self.ends().is_infinite();
+        is_later && ![self, other].iter().any(|it| it.is_of_the_app())
     }
 
     /// Where it is, in a sentence.
@@ -598,27 +617,19 @@ pub(crate) struct Plan {
     /// Each with what is tried in its place.
     tokens: Vec<(Token, Vec<Way>)>,
     beside: Vec<Beside>,
-    /// Where there are others, which are named and not tried.
-    rest: Vec<String>,
 }
 
 const ADDRESS: &str = "address";
 
-/// Where a request has a token that is in nothing that signs in by its name.
-fn elsewhere(request: &EditableRequest, address: &str) -> Vec<String> {
-    let has_one = |text: &str| {
-        JWT.find_iter(text)
-            .any(|it| Token::read(it.as_str()).is_some())
-    };
-    let named = |it: &&HeaderRecord| {
-        // It has the address of a page, and signs nobody in.
-        signs_in(&it.name, &it.value) || it.name.trim().eq_ignore_ascii_case("referer")
-    };
-    let headers = request.headers.iter().filter(|it| !named(it));
-    let headers = headers.filter(|it| has_one(&it.value));
-    let headers = headers.map(|it| format!("{} header", it.name.trim()));
-    let address = has_one(address).then(|| ADDRESS.to_string());
-    headers.chain(address).collect()
+/// Where a request has a signed token that is none of those `tried`.
+fn untried(request: &EditableRequest, tried: &[String]) -> Vec<String> {
+    let has_one = |text: &str| Token::all_in(text).any(|it| !tried.contains(&it.text));
+    // It has the address of a page, and signs nobody in.
+    let is_read = |header: &str| !header.eq_ignore_ascii_case("referer");
+    let places = places(&request.headers).into_iter();
+    let places = places.filter(|(_, header, value)| is_read(header) && has_one(value));
+    let address = has_one(&percent_decode(&request.path)).then(|| ADDRESS.to_string());
+    places.map(|it| it.0).chain(address).collect()
 }
 
 impl CheckToken {
@@ -651,12 +662,6 @@ impl CheckToken {
                 "The token in the {place} stands in the address too."
             ));
         }
-        // Those that are tried go wherever they stand.
-        let others = all
-            .iter()
-            .fold(request.request.clone(), |it, token| without(&it, token));
-        let mut rest = elsewhere(&others, &address);
-        rest.extend(shared);
         let has_ended = |it: &Token, at: DateTime<Utc>| it.ends() < at.timestamp() as f64;
         let (ended, good): (Vec<_>, Vec<_>) =
             all.into_iter().partition(|it| has_ended(it, Utc::now()));
@@ -676,13 +681,7 @@ impl CheckToken {
                 ));
             }
         }
-        let tried = match goes_on {
-            true => {
-                rest.extend(ended.into_iter().flat_map(|it| it.places));
-                good
-            }
-            false => ended,
-        };
+        let tried = if goes_on { good } else { ended };
         let beside = Beside::all(&request.request, &tried);
         let mut tokens = Vec::new();
         for token in tried {
@@ -696,7 +695,6 @@ impl CheckToken {
             sign_in,
             tokens,
             beside,
-            rest,
         })
     }
 }
@@ -966,6 +964,8 @@ struct Run {
     signed: Option<Uuid>,
     /// What the scan lists of a secret that anybody knows.
     known: Option<Uuid>,
+    /// The tokens that forged ones went out for.
+    tried: Vec<String>,
     refused: Refused,
 }
 
@@ -1135,34 +1135,26 @@ impl Run {
                 true => (Came::NotFound, with),
                 false => (Came::Unclear, format!(", with {with}")),
             };
-            // Only that one was there each time.
-            self.plan.rest.retain(|it| it == ADDRESS);
             let says = format!("The answer is the same without the {tokens}{with}.");
             return Ok(Said::new(came, says).by(&asked.own[1]));
         };
-        let (place, ends, nobody) = (
-            first.token.place(),
-            first.token.ends(),
-            first.nobody.clone(),
-        );
         if let Some(other) = needed.get(1).filter(|it| !it.token.is_of_the_app()) {
             let says = format!(
-                "The token in the {place} does not sign in without the one in the {}.",
+                "The token in the {} does not sign in without the one in the {}.",
+                first.token.place(),
                 other.token.place()
             );
             return Ok(unclear(says, &other.nobody.0));
         }
-        let places = others.iter().map(|it| it.0.place());
-        self.plan.rest.extend(places);
-        let tried = needed.len();
         for it in &needed {
             if let Some(said) = self.try_one(&asked, it).await? {
                 return Ok(said);
             }
         }
         // One that ends later may renew the first, and does not go out without it.
-        others.retain(|it| it.0.ends() <= ends || it.0.is_of_the_app());
-        for (token, ways) in others.into_iter().take(MOST_TOKENS.saturating_sub(tried)) {
+        others.retain(|it| !it.0.can_renew(&first.token));
+        let most = MOST_TOKENS.saturating_sub(needed.len());
+        for (token, ways) in others.into_iter().take(most) {
             let of_others = self.plan.tokens.iter().map(|it| &it.0);
             let of_others = of_others.filter(|it| it.text != token.text && !it.is_of_the_app());
             let alone = of_others.fold(small.clone(), |it, other| without(&it, other));
@@ -1170,22 +1162,18 @@ impl Run {
                 request: small.clone(),
                 own: asked.own.clone(),
             };
-            match self.is_enough(&mut own, alone).await? {
-                Err((_, Given::Unclear(_))) => continue,
-                Err(_) => {}
-                Ok(()) => {
-                    let it = SignsIn {
-                        token: token.clone(),
-                        ways,
-                        nobody: nobody.clone(),
-                    };
-                    if let Some(said) = self.try_one(&own, &it).await? {
-                        return Ok(said);
-                    }
-                }
+            if self.is_enough(&mut own, alone).await?.is_err() {
+                continue;
             }
-            let place = token.place();
-            self.plan.rest.retain(|it| *it != place);
+            let nobody = first.nobody.clone();
+            let it = SignsIn {
+                token,
+                ways,
+                nobody,
+            };
+            if let Some(said) = self.try_one(&own, &it).await? {
+                return Ok(said);
+            }
         }
         Ok(self.refused.said())
     }
@@ -1194,6 +1182,7 @@ impl Run {
     /// each is refused, and the signed one is taken still.
     async fn try_one(&mut self, asked: &Asked, it: &SignsIn) -> Result<Option<Said>, Ended> {
         self.signed = Some(asked.own[1].id);
+        self.tried.push(it.token.text.clone());
         let said = match self.look_at(asked, it).await? {
             Some(mut said) if said.came == Came::Unclear => {
                 if self.plan.tokens.len() > 1 {
@@ -1331,11 +1320,15 @@ impl Run {
 
     async fn go(mut self) -> Result<Outcome, String> {
         let mut said = Said::of(self.look().await, self.sent)?;
-        // Where nothing was tried, the reason for that says all.
-        let is_told = said.came == Came::Unclear && self.signed.is_none();
-        if said.came != Came::Found && !is_told && !self.plan.rest.is_empty() {
+        let mut rest = untried(&self.plan.request.request, &self.tried);
+        // Where nothing was tried, the reason for that says all, or the answer is the
+        // same without each but this one.
+        if self.tried.is_empty() {
+            rest.retain(|it| it == ADDRESS && said.came != Came::Unclear);
+        }
+        if said.came != Came::Found && !rest.is_empty() {
             said.came = Came::Unclear;
-            said.says += &format!(" Not tried: {}.", self.plan.rest.join(", "));
+            said.says += &format!(" Not tried: {}.", rest.join(", "));
         }
         let finding = match said.found {
             Some(found) => self.write(found).await,
@@ -1508,6 +1501,7 @@ async fn checked(
             sent: 0,
             signed: None,
             known: None,
+            tried: Vec::new(),
             refused: Refused::default(),
         };
         let outcome = serde_json::json!(run.go().await?);
