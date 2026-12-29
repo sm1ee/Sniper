@@ -464,6 +464,11 @@ fn given(
     });
     rows.into_iter().find_map(|(row, at)| {
         let (title, _, looks, asks, alone, means) = row;
+        // The first line in the error of a program, which is no page and short.
+        let in_an_error = !*alone && title.starts_with("/etc/passwd");
+        if in_an_error && (body.len() > 64 * 1024 || body.trim_start().starts_with('<')) {
+            return None;
+        }
         // A page about a command shows what it prints in a sample.
         let sample = !json && answer.is_in_a_sample(at);
         let mut asking = files.iter().filter(|(name, value)| {
@@ -489,10 +494,9 @@ fn given(
             return None;
         }
         // One line of a file in a sentence, and the heading of a document.
-        let is_told = !*alone && title.starts_with("/etc/") && body.trim_start().starts_with('<')
-            || *title == SYSTEM_FILE
-                && (!json && answer.is_in_a_line_of_code(at)
-                    || shown.as_str().starts_with("# ") && is_a_document(&text[shown.end()..]));
+        let is_told = *title == SYSTEM_FILE
+            && (!json && answer.is_in_a_line_of_code(at)
+                || shown.as_str().starts_with("# ") && is_a_document(&text[shown.end()..]));
         if is_told {
             return None;
         }

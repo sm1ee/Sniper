@@ -190,29 +190,62 @@ fn named_beside(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)
     })
 }
 
-/// A command with its password, as a log or the history of a shell has it.
-static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
-    // An option in quotes, and no other field of JSON.
-    let commands = [
-        "sshpass -p *",
-        r#"mysql(?:dump|admin|import)? (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,160}? )?-p"#,
-        r#"sqlplus +(?:-\w+ +)*[\w$#]+/"#,
-        r#"redis-cli (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,80}? )?-a +"#,
-        "PGPASSWORD=",
-        r#"curl (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,200}? )?(?:-u *|--user[ =])[\w.@-]+:"#,
-        r#"docker login (?:(?:[^\n"]|"[^\n",:][^\n"]*"){0,160}? )?-p[ =]?"#,
-        r#"net +use (?:[^\n"]|"[^\n",:][^\n"]*"){0,80}?/user:\S+ +"#,
-        r#"smbclient (?:[^\n"]|"[^\n",:][^\n"]*"){0,80}?-U *[\w.\\/-]+%"#,
-        r#"ldapsearch (?:[^\n"]|"[^\n",:][^\n"]*"){0,120}?-w +"#,
-        // Whatever the program is. The rule for passwords knows one behind `=`.
-        "--pass(?:word|wd|phrase)? +",
-    ];
-    let commands = commands.join("|");
-    Regex::new(&format!(
-        r#"(?:^|[^\w.-])(?:{commands})["']?([^\s"'\\@]{{6,80}})"#
-    ))
-    .expect("valid commands")
-});
+/// The commands with a password that a log or the history of a shell has: from
+/// where each stands to the password, and that.
+fn passwords_of_commands(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    static PROGRAM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^\w.-])(?:sshpass |mysql(?:dump|admin|import)? |sqlplus |redis-cli |PGPASSWORD=|curl |docker login |net +use |smbclient |ldapsearch |--pass(?:word|wd|phrase)? )")
+            .expect("valid programs")
+    });
+    // What each has before the password. The last is any program's, and the
+    // rule for passwords knows one behind `=`.
+    static OPTIONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+        [
+            ("sshpass", r"(?:^| )-p *"),
+            ("mysql", r"(?:^| )-p"),
+            ("sqlplus", r"^ *(?:-\w+ +)*[\w$#]+/"),
+            ("redis-cli", r"(?:^| )-a +"),
+            ("PGPASSWORD", "^"),
+            ("curl", r"(?:^| )(?:-u *|--user[ =])[\w.@-]+:"),
+            ("docker", r"(?:^| )-p[ =]?"),
+            ("net", r"/user:\S+ +"),
+            ("smbclient", r"(?:^| )-U *[\w.\\/-]+%"),
+            ("ldapsearch", r"(?:^| )-w +"),
+            ("--pass", "^ *"),
+        ]
+        .map(|(name, before)| {
+            let pattern = format!(r#"{before}["']?([^\s"'\\@]{{6,80}})"#);
+            (name, Regex::new(&pattern).expect("valid option"))
+        })
+        .into()
+    });
+    let mut found = Vec::new();
+    // How far the line of each program was read: a body can be full of one.
+    let mut read = [0; 11];
+    for program in PROGRAM.find_iter(text) {
+        let name = program
+            .as_str()
+            .trim_start_matches(|it: char| !it.is_ascii_alphanumeric() && it != '-');
+        let start = program.end() - name.len();
+        let which = OPTIONS.iter().position(|(it, _)| name.starts_with(it));
+        let Some(which) = which.filter(|which| start >= read[*which]) else {
+            continue;
+        };
+        let from = program.end();
+        let line = &text[from..next_char_boundary(text, (from + 300).min(text.len()))];
+        // The end of the line, and that of a field of JSON.
+        let ends = ["\n", "\\n", "\",", "\":", "\"}", "\"]"];
+        let end = ends.iter().filter_map(|it| line.find(it)).min();
+        let line = &line[..end.unwrap_or(line.len())];
+        read[which] = from + line.len();
+        for value in OPTIONS[which].1.captures_iter(line) {
+            let Some(value) = value.get(1) else { continue };
+            let value = from + value.start()..from + value.end();
+            found.push((start..value.start, value));
+        }
+    }
+    found
+}
 
 /// More than a few letters: a document shows how one begins.
 static KEY_IN_BASE64: LazyLock<Regex> = LazyLock::new(|| {
@@ -438,7 +471,10 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         IN_XML | VPN_KEY => secret_fields(text),
         IN_A_SETTING => named_beside(text).map(|it| it.1).collect(),
         IN_A_FORM => fields_of_a_form(text).map(|it| it.1).collect(),
-        OF_A_COMMAND => of(&COMMAND, &[1]),
+        OF_A_COMMAND => passwords_of_commands(text)
+            .into_iter()
+            .map(|it| it.1)
+            .collect(),
         IN_BASE64 => of(&KEY_IN_BASE64, &[1]),
         IN_A_MAP => of(&IN_CODE, &[2]),
         _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
@@ -789,21 +825,15 @@ fn is_a_place(value: &str) -> bool {
 
 /// Whether a word stands before a command, as in what a person writes: "Use
 /// mysql -p...". A log has a prompt there, the time or nothing.
-fn is_in_a_sentence(body: &str, command: &regex::Match<'_>) -> bool {
-    let command_at = command
-        .as_str()
-        .find(|it: char| it.is_ascii_alphanumeric() || it == '-');
-    let command_at = command.start() + command_at.unwrap_or(0);
-    if body[command_at..].starts_with('-') {
+fn is_in_a_sentence(body: &str, command: usize) -> bool {
+    if body[command..].starts_with('-') {
         return false;
     }
-    let before = body[..command_at].trim_end_matches(' ');
+    let before = body[..command].trim_end_matches(' ');
     let word = before.rsplit(|it: char| !it.is_alphabetic()).next();
     let word = word.unwrap_or("");
     // The `n` of an escaped line.
-    !before
-        .strip_suffix('n')
-        .is_some_and(|it| it.ends_with('\\'))
+    !(word == "n" && before.ends_with("\\n"))
         && word.contains(char::is_lowercase)
         && ![
             "do", "env", "exec", "export", "nohup", "run", "sudo", "then", "time",
@@ -822,15 +852,15 @@ fn password_of_a_command(
     }
     let mut left = MOST_SEARCHED;
     let json = body.trim_start().starts_with(['{', '[']);
-    let shown = COMMAND.captures_iter(body).take(200).find_map(|command| {
-        let (whole, value) = (command.get(0)?, command.get(1)?);
-        let counts = is_a_password(value.as_str())
-            && !is_a_place(value.as_str())
-            && !(json && is_in_a_sentence(body, &whole))
-            && !answer.is_quoted(value.range())
-            && !answer.is_in_a_fence(value.start())
-            && !request_names(record, value.as_str(), &mut left);
-        counts.then_some(whole.start()..value.start())
+    let commands = passwords_of_commands(body).into_iter().take(200);
+    let (shown, _) = commands.into_iter().find(|(shown, value)| {
+        let text = &body[value.clone()];
+        is_a_password(text)
+            && !is_a_place(text)
+            && !(json && is_in_a_sentence(body, shown.start))
+            && !answer.is_quoted(value.clone())
+            && !answer.is_in_a_fence(value.start)
+            && !request_names(record, text, &mut left)
     })?;
     Some(make_finding(
         record,
@@ -838,7 +868,7 @@ fn password_of_a_command(
         "disclosure",
         OF_A_COMMAND,
         "The answer has a command with a password as its option. Whoever reads it signs in where the command did.",
-        body[shown].trim_start_matches(|it: char| !it.is_ascii_alphanumeric()),
+        &body[shown],
     ))
 }
 
@@ -1155,7 +1185,7 @@ pub(super) fn in_a_source_map(
         if OPEN.is_match(&file.name) || file.name.contains(".stories.") {
             continue;
         }
-        for it in IN_CODE.captures_iter(text) {
+        for it in IN_CODE.captures_iter(text).take(1000) {
             let (Some(whole), Some(value)) = (it.get(0), it.get(2)) else {
                 continue;
             };
