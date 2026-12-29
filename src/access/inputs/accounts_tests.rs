@@ -1071,7 +1071,23 @@ fn the_captured_answer_again() {
             page_of("Orders, at 11:32:40 in 12 ms"),
             true,
         ),
+        (
+            page_of("Orders at 10:01:09"),
+            page_of("Orders at 10:01:07"),
+            true,
+        ),
         (page_of("Welcome"), page_of("Locked"), false),
+        // In a language of which no word is known.
+        (
+            page_of("로그인하지 못했습니다. 3회 남았습니다."),
+            page_of("로그인하지 못했습니다. 2회 남았습니다."),
+            false,
+        ),
+        (
+            page_of("Der er 10 forsøg tilbage."),
+            page_of("Der er 9 forsøg tilbage."),
+            false,
+        ),
         (page_of("3"), page_of("2"), false),
         (
             page_of("Wrong password (3/20)"),
