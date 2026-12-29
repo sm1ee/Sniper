@@ -2085,23 +2085,8 @@ function bindEvents() {
     event.stopPropagation();
     showSessionViewMenu(els.sessionSortButton);
   });
-  els.sessionSidebarCreateName.addEventListener("keydown", (event) => {
-    // Enter during IME composition picks a candidate; it does not create.
-    if (event.isComposing) return;
-    if (event.key === "Enter") createSidebarSession().catch(handleWorkspaceActionError);
-    else if (event.key === "Escape") closeSidebarSessionCreate();
-  });
-  els.sessionSidebarCreateName.addEventListener("blur", () => {
-    if (!sidebarSessionCreating && !els.sessionSidebarCreateName.value.trim()) closeSidebarSessionCreate();
-  });
-  els.sessionSidebarGroupName.addEventListener("keydown", (event) => {
-    if (event.isComposing) return;
-    if (event.key === "Enter") submitSidebarGroupName().catch(handleWorkspaceActionError);
-    else if (event.key === "Escape") closeSidebarGroupName();
-  });
-  els.sessionSidebarGroupName.addEventListener("blur", () => {
-    if (!els.sessionSidebarGroupName.value.trim()) closeSidebarGroupName();
-  });
+  bindSidebarNameField(els.sessionSidebarCreate, createSidebarSession, closeSidebarSessionCreate);
+  bindSidebarNameField(els.sessionSidebarGroup, submitSidebarGroupName, closeSidebarGroupName);
   els.sessionSidebarSearch.addEventListener("input", () => {
     renderSessionSidebar();
     if (els.sessionSidebarSearch.value.trim()) els.sessionSidebarList.scrollTop = 0;
@@ -12517,7 +12502,7 @@ function openSidebarGroupName(edit) {
 }
 
 function closeSidebarGroupName() {
-  const focused = document.activeElement === els.sessionSidebarGroupName;
+  const focused = els.sessionSidebarGroup.contains(document.activeElement);
   sidebarGroupEdit = null;
   els.sessionSidebarGroupName.value = "";
   els.sessionSidebarGroup.classList.add("hidden");
@@ -12654,6 +12639,23 @@ function toggleSessionSidebar() {
   scheduleUiSettingsSave();
 }
 
+function bindSidebarNameField(box, submit, close) {
+  const input = box.querySelector("input"), button = box.querySelector("button");
+  const save = () => submit().catch(handleWorkspaceActionError);
+  // The focus stays in the field, which closes when it is left empty.
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", save);
+  box.addEventListener("keydown", (event) => {
+    // Enter during IME composition picks a candidate; it does not create.
+    if (event.isComposing) return;
+    if (event.key === "Enter" && event.target !== button) save();
+    else if (event.key === "Escape") close();
+  });
+  box.addEventListener("focusout", (event) => {
+    if (!box.contains(event.relatedTarget) && !sidebarSessionCreating && !input.value.trim()) close();
+  });
+}
+
 // The name field at the top, in the place of the New session row. A group's
 // + names the group the session is made in; the row is handed its click, and
 // Default's + null: both name none.
@@ -12667,7 +12669,7 @@ function openSidebarSessionCreate(group) {
 }
 
 function closeSidebarSessionCreate() {
-  const focused = document.activeElement === els.sessionSidebarCreateName;
+  const focused = els.sessionSidebarCreate.contains(document.activeElement);
   // A create already sent reads the name after the drafts it saves first.
   if (!sidebarSessionCreating) els.sessionSidebarCreateName.value = "";
   sidebarCreateGroup = null;

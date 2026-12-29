@@ -17,6 +17,7 @@ function element() {
       add: name => classes.add(name),
       remove: name => classes.delete(name),
     },
+    contains: () => false,
     setAttribute(name, value) { attributes[name] = String(value); },
     getAttribute: name => attributes[name] ?? null,
     querySelector: () => null,
@@ -396,7 +397,8 @@ test("the row that a name field gives way to has the focus again", () => {
     ["closeSidebarGroupName", "sessionSidebarGroupName", "sessionSidebarGroup", "sessionSidebarNewGroupButton"],
   ]) {
     let focused = 0;
-    const els = { [field]: { value: "" }, [box]: element(), [button]: { ...element(), focus() { focused += 1; } } };
+    const save = {}, els = { [field]: { value: "" }, [button]: { ...element(), focus() { focused += 1; } } };
+    els[box] = { ...element(), contains: (node) => node === els[field] || node === save };
     const document = { activeElement: els[field] };
     const context = loadFunctions([close], { els, document, sidebarSessionCreating: false });
     context[close]();
@@ -405,7 +407,40 @@ test("the row that a name field gives way to has the focus again", () => {
     document.activeElement = {};
     context[close]();
     assert.equal(focused, 1, button);
+    document.activeElement = save;
+    context[close]();
+    assert.equal(focused, 2, "Save by the keys");
   }
+});
+
+// By the mouse alone there was no way to save it.
+test("the name of a new session or group is saved by its button, as by Enter", async () => {
+  const calls = [], on = {}, pressed = {};
+  const input = { value: "" };
+  const save = { addEventListener: (type, handler) => { pressed[type] = handler; } };
+  const box = { querySelector: (part) => ({ input, button: save })[part], contains: (node) => node === input || node === save,
+    addEventListener: (type, handler) => { on[type] = handler; } };
+  const c = loadFunctions(["bindSidebarNameField"], { sidebarSessionCreating: false, handleWorkspaceActionError: (error) => calls.push(error.message) });
+  let refused = false;
+  c.bindSidebarNameField(box, async () => { calls.push("save"); if (refused) throw new Error("refused"); }, () => calls.push("close"));
+  const did = async (what) => { calls.length = 0; what(); await null; await null; return calls.join(); };
+  const key = (name, target, more) => () => on.keydown({ key: name, target, ...more });
+  assert.equal(await did(() => pressed.click()), "save");
+  assert.equal(await did(key("Enter", input)), "save");
+  assert.equal(await did(key("Enter", save)), "", "its click saves");
+  assert.equal(await did(key("Enter", input, { isComposing: true })), "");
+  assert.equal(await did(key("Escape", input)), "close");
+  assert.equal(await did(key("Escape", save)), "close");
+  refused = true;
+  assert.equal(await did(() => pressed.click()), "save,refused");
+  // A field left empty closes, but not on the way to its button.
+  let kept = false;
+  pressed.mousedown({ preventDefault() { kept = true; } });
+  assert.equal(kept, true);
+  assert.equal(await did(() => on.focusout({ relatedTarget: save })), "");
+  assert.equal(await did(() => on.focusout({ relatedTarget: null })), "close");
+  input.value = "acme";
+  assert.equal(await did(() => on.focusout({ relatedTarget: null })), "");
 });
 
 for (const failing of [false, true]) test(`a new group's name ${failing ? "stays in its field when the server refuses it" : "moves the session and closes its field"}`, async () => {
@@ -1057,7 +1092,7 @@ const sectionHeaders = html => [...html.matchAll(
 
 test("the list has a fixed top where a session and a group are made, each a row with its name", () => {
   const sidebar = indexHtml.slice(indexHtml.indexOf('id="sessionSidebar"'), indexHtml.indexOf('<main class="workspace">'));
-  assert.match(sidebar, /<div class="session-sidebar-top">\s*<button class="session-sidebar-action" id="sessionSidebarNewButton" type="button">\s*<svg[^]*?<\/svg>\s*<span>New session<\/span>\s*<\/button>\s*<div class="session-sidebar-create hidden" id="sessionSidebarCreate">[^]*?<\/div>\s*<button class="session-sidebar-action" id="sessionSidebarNewGroupButton" type="button">\s*<svg[^]*?<\/svg>\s*<span>New group<\/span>\s*<\/button>\s*<div class="session-sidebar-create hidden" id="sessionSidebarGroup">[^]*?<\/div>\s*<\/div>/);
+  assert.match(sidebar, /<div class="session-sidebar-top">\s*<button class="session-sidebar-action" id="sessionSidebarNewButton" type="button">\s*<svg[^]*?<\/svg>\s*<span>New session<\/span>\s*<\/button>\s*<div class="settings-inline-control session-sidebar-create hidden" id="sessionSidebarCreate">\s*<input [^>]*>\s*<button class="secondary-action" type="button">Save<\/button>\s*<\/div>\s*<button class="session-sidebar-action" id="sessionSidebarNewGroupButton" type="button">\s*<svg[^]*?<\/svg>\s*<span>New group<\/span>\s*<\/button>\s*<div class="settings-inline-control session-sidebar-create hidden" id="sessionSidebarGroup">\s*<input [^>]*>\s*<button class="secondary-action" type="button">Save<\/button>\s*<\/div>\s*<\/div>/);
   // The top, then the list's two tools, then the list, which is what scrolls.
   const order = ['class="session-sidebar-top"', 'class="session-sidebar-header"', 'id="sessionSidebarList"'].map(mark => sidebar.indexOf(mark));
   assert.ok(order[0] !== -1 && order[0] < order[1] && order[1] < order[2], String(order));
