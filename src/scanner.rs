@@ -7713,6 +7713,17 @@ fn actuator_index_says_more(index: &str) -> bool {
         .any(|link| !matches!(&link[1], "self" | "health" | "info"))
 }
 
+/// Whether each value of `/env` is stars, as Spring Boot 3 gives them by default.
+fn each_value_is_masked(response: &MessageRecord) -> bool {
+    let mut values = response.body_preview.split("\"value\"").skip(1).peekable();
+    let is_stars = |it: &str| {
+        let value = it.trim_start().strip_prefix(':').map(str::trim_start);
+        let value = value.and_then(|it| it.strip_prefix('"')?.split('"').next());
+        value.is_some_and(|it| !it.is_empty() && it.bytes().all(|it| it == b'*'))
+    };
+    !response.preview_truncated && values.peek().is_some() && values.all(is_stars)
+}
+
 fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let Some(response) = &record.response else {
         return;
@@ -7753,6 +7764,13 @@ fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>
     {
         return;
     }
+    let (severity, shows) = match *name == "env" && each_value_is_masked(response) {
+        true => (
+            &Severity::Low,
+            &"the names of the server's properties and environment, with each value masked",
+        ),
+        false => (severity, shows),
+    };
     let title = format!("Spring Boot Actuator {name} exposed").replace("  ", " ");
     if findings.iter().any(|finding| finding.title == title) {
         return;
@@ -15060,6 +15078,22 @@ mod tests {
                 "env",
                 Severity::High,
                 r#"{"property":{"source":"systemEnvironment","value":"made-up"},"activeProfiles":["prod"]}"#,
+            ),
+            // As Spring Boot 3 gives it: each value is masked.
+            (
+                "env",
+                Severity::Low,
+                r#"{"activeProfiles":["prod"],"propertySources":[{"name":"systemEnvironment","properties":{"DB_PASSWORD":{"value":"******","origin":"System Environment Property \"DB_PASSWORD\""},"PORT":{ "value" : "******" }}}]}"#,
+            ),
+            (
+                "env",
+                Severity::High,
+                r#"{"activeProfiles":["prod"],"propertySources":[{"name":"systemEnvironment","properties":{"DB_PASSWORD":{"value":"******"},"PORT":{"value":8080}}}]}"#,
+            ),
+            (
+                "env",
+                Severity::High,
+                r#"{"activeProfiles":["prod"],"propertySources":[{"name":"systemEnvironment","properties":{"DB_PASSWORD":{"value":"******"},"DB_HOST":{"value":"db01"}}}]}"#,
             ),
             (
                 "configprops",
