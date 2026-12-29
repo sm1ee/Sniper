@@ -125,6 +125,23 @@ pub(super) async fn forge(
         request.headers.push(header.clone());
     }
 
+    // A payment would go a second time, and a change of one field take the rest away.
+    let holds_back = |name: &&String| {
+        let name = name.to_ascii_lowercase();
+        let has = |part: &str| name.contains(part);
+        matches!(&*name, "if-match" | "if-none-match" | "if-unmodified-since")
+            || ["idempotency", "http-method", "method-override"]
+                .into_iter()
+                .any(has)
+    };
+    let guards: Vec<_> = without.iter().filter(holds_back).cloned().collect();
+    if !guards.is_empty() {
+        return Err(format!(
+            "Another site cannot send {}. The server can do more without that, so nothing goes out.",
+            guards.join(", ")
+        ));
+    }
+
     request
         .headers
         .retain(|it| !it.name.eq_ignore_ascii_case("referer"));

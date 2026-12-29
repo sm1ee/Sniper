@@ -1229,6 +1229,10 @@ async fn nothing_goes_out_that_a_browser_would_not_send() {
     let mut by_header = also(form(NAME), "authorization", "Bearer 3f9a8b7c6d5e4f3a2b1c");
     by_header.headers.remove(0);
     let strict = "sid=3f9a8b7c6d5e4f3a2b1c; SameSite=Strict";
+    // The person's own request pays once, and changes one field.
+    let more = |what: &str| {
+        format!("Another site cannot send {what}. The server can do more without that, so nothing goes out.")
+    };
     let table = [
         (of("PUT"), NONE, first("a PUT")),
         (of("PATCH"), NONE, first("a PATCH")),
@@ -1240,6 +1244,18 @@ async fn nothing_goes_out_that_a_browser_would_not_send() {
             by_header,
             NONE,
             "This request signs in by its authorization header, which a browser does not send by itself.".to_string(),
+        ),
+        (also(form(NAME), "Idempotency-Key", "7f3c9a"), NONE, more("Idempotency-Key")),
+        (also(form(NAME), "If-Match", "\"7\""), NONE, more("If-Match")),
+        (
+            also(form(NAME), "If-Unmodified-Since", "Tue, 29 Dec 2026 10:00:00 GMT"),
+            NONE,
+            more("If-Unmodified-Since"),
+        ),
+        (
+            also(also(form(NAME), "X-HTTP-Method-Override", "PATCH"), "x-idempotency-key", "7"),
+            NONE,
+            more("X-HTTP-Method-Override, x-idempotency-key"),
         ),
     ];
     for (write, set, why) in table {
