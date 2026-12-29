@@ -513,13 +513,19 @@ fn tells(value: &str) -> bool {
     value.len() >= 3 && !matches!(value, "true" | "false" | "null")
 }
 
-/// Whether a text says that something was not done.
-fn says_no(text: &str) -> bool {
-    static NO: LazyLock<Regex> = LazyLock::new(|| {
-        let no = r"\b(?:not?|never|nothing|cannot|blocked|denied|refused|rejected|fail\w*|invalid|forbidden|error|attempt\w*|tried)\b";
-        Regex::new(no).expect("a valid pattern")
+/// Whether a text says that something was refused.
+fn says_refused(text: &str) -> bool {
+    static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+        let refused = r"\b(?:blocked|denied|refused|rejected|fail\w*|invalid|forbidden|error|attempt\w*|tried)\b";
+        Regex::new(refused).expect("a valid pattern")
     });
-    NO.is_match(text)
+    REFUSED.is_match(text)
+}
+
+/// Whether it says so, or that something was not done.
+fn says_no(text: &str) -> bool {
+    let no = ["no", "not", "never", "nothing", "cannot"];
+    says_refused(text) || no.iter().any(|it| has_word(text, it))
 }
 
 impl Has {
@@ -541,30 +547,39 @@ impl Has {
             all.iter().map(|it| (&*it.at, it)).collect()
         };
         let (own, was) = (places(&first), places(&second));
-        let is_new = |it: &&Whole| !was.contains_key(&*it.at) && !own.contains_key(&*it.at);
         // What stood at its place in both looks before, if it is another one now.
         let old = |it: &Whole| {
             let old = &was.get(&*it.at)?.value;
             (*old == own.get(&*it.at)?.value && *old != it.value).then_some(&**old)
         };
 
-        // What is new with it can say that it was refused.
+        // What is new beside it can say that it was refused, wherever a log has its
+        // newest.
+        let mut more: HashMap<(&str, &str), isize> = HashMap::new();
+        for (all, by) in [(&last, 1), (&second, -1)] {
+            for it in all {
+                *more.entry((&it.name, &it.value)).or_default() += by;
+            }
+        }
+        let is_more = |it: &&Whole| more[&(&*it.name, &*it.value)] > 0;
         let is_refused = |at: usize| {
             let (before, after) = last.split_at(at);
-            let beside = before.iter().rev().take_while(is_new);
-            let beside = beside.chain(after.iter().skip(1).take_while(is_new));
+            let beside = before.iter().rev().take_while(is_more);
+            let beside = beside.chain(after.iter().skip(1).take_while(is_more));
             let mut beside = beside.filter(|it| sent.iter().all(|(_, sent)| *sent != it.value));
-            is_new(&&last[at])
-                && beside.any(|it| {
+            let is_of_json = last[at].at.starts_with(['.', '[']);
+            is_of_json && says_refused(&last[at].at)
+                || beside.any(|it| {
                     let is_ok = matches!(&*it.name, "ok" | "success" | "allowed");
-                    says_no(&it.value) || is_ok && it.value == "false"
+                    says_refused(&it.value) || is_ok && it.value == "false"
                 })
         };
         // A whole value that is there once more. A form can have it while the page
         // shows the old one.
+        let is_field = |it: &Whole| it.at.starts_with("<input");
         let shows = |text: &str| {
             last.iter()
-                .any(|it| !it.at.starts_with("<input") && has_word(&it.value, text))
+                .any(|it| !is_field(it) && has_word(&it.value, text))
         };
         let is_put = |(name, value): &Leaf| {
             // A box that is ticked goes out as "on".
@@ -580,7 +595,7 @@ impl Has {
             };
             let many = |all: &[Whole]| all.iter().filter(is_it).count();
             let is_typed = |it: &Whole| {
-                let old = old(it).filter(|old| tells(old) && it.at.starts_with("<input"));
+                let old = old(it).filter(|old| tells(old) && is_field(it));
                 old.is_some_and(|old| shows(old) && !shows(value))
             };
             let stood = |it: &Whole| was.get(&*it.at).is_some_and(|old| old.value == it.value);
@@ -601,7 +616,8 @@ impl Has {
             let rest = told
                 .iter()
                 .fold(it.value.clone(), |rest, it| rest.replace(it, " "));
-            is_new(&it)
+            is_more(&it)
+                && !is_field(it)
                 && rest != it.value
                 && !rest.contains(char::is_alphanumeric)
                 && !is_refused(at)

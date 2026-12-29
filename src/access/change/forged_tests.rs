@@ -1090,6 +1090,33 @@ async fn a_finding_has_the_whole_value_that_was_sent() {
             r#"{"tried":[{"email":"eve@example.com","ok":false}]}"#,
             QUOTED,
         ),
+        // The newest of a log stands first, and it had a refusal before.
+        (
+            302,
+            "",
+            form(EMAIL),
+            r#"{"log":[{"email":"bob@example.com","ok":false},{"email":"cy@example.com","ok":true}]}"#,
+            r#"{"log":[{"email":"eve@example.com","ok":false},{"email":"bob@example.com","ok":false},{"email":"cy@example.com","ok":true}]}"#,
+            QUOTED,
+        ),
+        (
+            302,
+            "",
+            form(EMAIL),
+            "<h2>Log</h2><div>email</div><div>bob@example.com</div><div>blocked</div>",
+            "<h2>Log</h2><div>email</div><div>eve@example.com</div><div>blocked</div><div>email</div><div>bob@example.com</div><div>blocked</div>",
+            QUOTED,
+        ),
+        (302, "", form(EMAIL), r#"{"blocked":null}"#, r#"{"blocked":{"email":"eve@example.com"}}"#, QUOTED),
+        // A new address is not verified yet.
+        (
+            302,
+            "",
+            form(EMAIL),
+            "<td>ada@example.com</td><td>Verified</td>",
+            "<td>eve@example.com</td><td>Not verified</td>",
+            CHANGED,
+        ),
         (200, "", form("comment=All+done%2C+thank+you"), r#"{"job":"pending"}"#, r#"{"job":"done"}"#, NOT_ITS),
         // A form has what was typed, and the page still says the old one.
         (
