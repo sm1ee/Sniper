@@ -50,6 +50,9 @@ const HEADERS: usize = 1_600;
 /// Where a request has a long address of its own.
 const LEAST_ROOM: usize = 1_000;
 const LONGEST_NAME: usize = 40;
+/// What a shorter name counts as: a server can take so many names and no more, and
+/// `fit` finds that with names of this length.
+const SHORTEST_NAME: usize = 9;
 /// Of the names that the session has.
 const MOST_OF_THE_SESSION: usize = 300;
 /// The endpoints whose newest bodies are read for them.
@@ -72,8 +75,6 @@ const ROUNDS: usize = 5;
 /// How often the request as it is goes out before it is the names that a page
 /// changes with.
 const HOLDS: usize = 8;
-/// Where a page repeats all it was sent, more values at a time say nothing.
-const MOST_BACK: usize = 4;
 
 /// Words of names that make some old apps do it, whatever the value is.
 const ACTS: [&str; 48] = [
@@ -127,50 +128,60 @@ const ACTS: [&str; 48] = [
     "wipe",
 ];
 
-/// A value that was sent, in no other form than this, and with the name that it
-/// had: in an address, in a field of a form, or in JSON that repeats what came,
-/// which can stand in an attribute or in a text of a script.
-const VALUE: &str = "7-k[0-9a-f]{15}";
-const NAME: &str = "[0-9a-z_.-]{1,60}";
+/// A value that was sent, and the name that it had: in an address, in a field of a
+/// form, or in JSON that repeats what came, which can stand in an attribute or in a
+/// text of a script.
+const VALUE: &str = r"7(?:-|%(?:25)*2d|\\+u002d|&#(?:0*45|x0*2d);)k[0-9a-f]{15}";
+const NAME: &str = r"(?:[0-9a-z_.-]|\\+u002d){1,60}";
+const IS: &str = r"(?:=|%(?:25)*3d|\\+u003d|&(?:#0*61|#x0*3d|equals);)";
 /// What an address begins its names with, and what stands before each other one.
 const STARTS: &str = r"(?:\?|%(?:25)*3f)";
 const AND: &str = r"(?:&(?:amp|#0*38|#x0*26);|&|%(?:25)*26|\\+u0026)(?:amp;)*";
-static VALUES: LazyLock<Regex> = LazyLock::new(|| Regex::new(VALUE).expect("valid"));
-/// Those before a name that the request itself has, where a page sorts them.
-static SORTED: LazyLock<Regex> = LazyLock::new(|| {
-    let first = format!("(?i)({STARTS})(?:{}{AND})+", pair());
-    Regex::new(&first).expect("valid")
+
+fn pattern(text: String) -> Regex {
+    Regex::new(&format!("(?i){text}")).expect("valid")
+}
+static VALUES: LazyLock<Regex> = LazyLock::new(|| pattern(VALUE.to_string()));
+/// The names and values that stand in a row in an address, up to where the page cuts
+/// it, or with the first sign, and the sign and the name that come behind them.
+static IN_A_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    let pair = format!("{NAME}{IS}{VALUE}");
+    let part = format!("(?:{IS}(?:7(?:-(?:k[0-9a-f]{{0,14}})?)?)?)?");
+    let cut = r"(?:…|\.\.\.|&hellip;|&#8230;)";
+    pattern(format!(
+        "(?:({STARTS})|{AND}){pair}(?:{AND}{pair})*\
+         (?:(?:{AND}(?:{NAME}{part})?)?{cut}|({AND})({NAME}{part})?)?\
+         |(?:{STARTS}|{AND})(?:a|aa[0-9a-f]{{0,7}}{part})?{cut}"
+    ))
 });
-static REPEATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&repeated()).expect("valid"));
-/// The same but for a field of a form, which can stand there for one name alone.
-static ADDRESSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&addressed()).expect("valid"));
-static IN_A_FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(&field()).expect("valid"));
-static SENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("{}|{VALUE}", repeated())).expect("valid"));
-
-fn pair() -> String {
-    let is = r"(?:=|%(?:25)*3d|\\+u003d|&(?:#0*61|#x0*3d|equals);)";
-    format!("{NAME}{is}{VALUE}")
-}
-
-fn addressed() -> String {
+/// All others.
+static SENT: LazyLock<Regex> = LazyLock::new(|| {
     let quote = r#"(?:\\*"|&quot;|&#0*34;|&#x0*22;)"#;
-    let field = format!(r"{quote}{NAME}{quote}\s*:\s*{quote}{VALUE}{quote}");
-    let pair = pair();
-    format!(r"(?i:(?:{STARTS}|{AND}){pair}|,\s*{field}|{field}\s*,?)")
-}
+    let member = format!(r"{quote}{NAME}{quote}\s*:\s*{quote}{VALUE}{quote}");
+    let field = format!(r"\s*<input\b[^<>]*{VALUE}[^<>]*>");
+    pattern(format!(r",\s*{member}|{member}\s*,?|{field}|{VALUE}"))
+});
 
-fn field() -> String {
-    format!(r"(?i:\s*<input\b[^<>]*{VALUE}[^<>]*>)")
-}
-
-fn repeated() -> String {
-    format!("{}|{}", addressed(), field())
-}
-
-/// A text without what was sent: `sent` is `REPEATED`, `ADDRESSED` or `SENT`.
+/// A text without what was sent, such as `SENT`.
 pub(super) fn without_sent(text: &str, sent: &Regex) -> String {
-    let text = SORTED.replace_all(text, "$1");
+    let without = |it: &Captures| {
+        let Some(and) = it.get(2) else {
+            return String::new();
+        };
+        let name = it.get(3).map_or("", |it| it.as_str());
+        let goes_on = |it: char| it.is_alphanumeric() || "%=&[+/\\".contains(it);
+        match &text[it.get(3).unwrap_or(and).end()..] {
+            // `&quot;`: the address ends here.
+            rest if rest.starts_with(';') => format!("{}{name}", and.as_str()),
+            // A name of the request itself, where a page sorts them.
+            rest if rest.starts_with(goes_on) => {
+                format!("{}{name}", it.get(1).unwrap_or(and).as_str())
+            }
+            // The page cut the name.
+            _ => String::new(),
+        }
+    };
+    let text = IN_A_ROW.replace_all(text, without);
     sent.replace_all(&text, "").into_owned()
 }
 
@@ -425,37 +436,49 @@ impl Plan {
         3 + groups(&self.names, self.room()).len()
     }
 
-    /// The request with these names, each with its value.
-    fn with(&self, names: &[(String, String)]) -> AtOnceRequest {
+    /// The request with these names, and each with its value. Two that no app has
+    /// stand around them: a page that shows what it was sent shows one of the two
+    /// as well, also when it cuts the end, shows the end alone, or sorts them.
+    fn with(&self, names: &[String]) -> (AtOnceRequest, Vec<(String, String)>) {
+        // A request for one name is as long as that for another, or a page that cuts
+        // its address does so for one of them alone.
+        let more = match names {
+            [one] => LONGEST_NAME.saturating_sub(one.len()),
+            _ => 0,
+        };
+        let around = [("a", 0), ("z", more)];
+        let around = around.map(|(it, more)| [made_up(&it.repeat(SHORTEST_NAME + more))]);
+        let [first, last] = &around;
+        let pairs = [&first[..], names, last].concat().into_iter();
+        let pairs: Vec<_> = pairs.map(|name| (name, value())).collect();
         let mut asks = self.request.clone();
         let request = &mut asks.request;
-        let path = &mut request.path;
         let mut add = |pairs: &[(String, String)]| {
+            let path = &mut request.path;
             let end = path.find('#').unwrap_or(path.len());
             let pairs: Vec<_> = pairs.iter().map(|(a, b)| format!("{a}={b}")).collect();
             let sign = if path[..end].contains('?') { "&" } else { "?" };
             path.insert_str(end, &format!("{sign}{}", pairs.join("&")));
         };
-        // No cache gives the answer to a guess to anybody else. Many leave a name
-        // such as `utm_source` out of what they go by, so one alone is not enough.
-        add(&[(random_name(), value())]);
         match self.part {
-            Part::Query => add(names),
+            Part::Query => add(&pairs),
             Part::Headers => {
+                // No cache gives the answer to a guess to anybody else.
+                add(&[(random_name(), value())]);
                 let header = |(name, value): &(String, String)| HeaderRecord {
                     name: name.clone(),
                     value: value.clone(),
                 };
-                request.headers.extend(names.iter().map(header));
+                request.headers.extend(pairs.iter().map(header));
             }
         }
-        asks
+        (asks, pairs)
     }
 }
 
 /// What a name costs in a request, with its value and the signs around it.
 fn cost(name: &str) -> usize {
-    name.len() + 22
+    name.len().max(SHORTEST_NAME) + 22
 }
 
 fn groups(names: &[String], room: usize) -> Vec<Vec<String>> {
@@ -535,27 +558,30 @@ struct Outcome {
     values: Vec<Guessed>,
 }
 
-/// The values that stand in an answer, and where. It `repeats` what is sent in
-/// these ways, so that a value there says nothing.
-fn values_in(record: &TransactionRecord, repeats: Option<&Regex>) -> HashMap<String, String> {
-    let mut found = HashMap::new();
-    let Some(response) = &record.response else {
+/// The names whose value stands in an answer more often than those of the two around
+/// them, and where: a page that repeats its address, or all that it was sent, has
+/// each of them as often.
+fn come_back(record: &TransactionRecord, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let (Some(response), [first, names @ .., last]) = (&record.response, pairs) else {
         return found;
     };
-    let mut look = |text: &str, place: &str| {
-        let bare = repeats.map(|it| without_sent(text, it));
-        for value in VALUES.find_iter(bare.as_deref().unwrap_or(text)) {
-            let place = || place.to_string();
-            found
-                .entry(value.as_str().to_string())
-                .or_insert_with(place);
+    let body = text(Some(response)).unwrap_or_default();
+    let headers = response.headers.iter().map(|it| (&*it.name, &*it.value));
+    for (place, text) in std::iter::once(("the page", &*body)).chain(headers) {
+        // By its random end, however the rest of it is written.
+        let end = |value: &str| value[value.len() - 15..].to_ascii_lowercase();
+        let mut times: HashMap<String, usize> = HashMap::new();
+        for value in VALUES.find_iter(text) {
+            *times.entry(end(value.as_str())).or_default() += 1;
         }
-    };
-    if let Some(body) = text(Some(response)) {
-        look(&body, "the page");
-    }
-    for header in &response.headers {
-        look(&header.value, &header.name);
+        let times = |(_, value): &(String, String)| times.get(&end(value)).copied();
+        let anyway = times(first).max(times(last));
+        for pair in names.iter().filter(|it| times(it) > anyway) {
+            if !found.iter().any(|(name, _)| *name == pair.0) {
+                found.push((pair.0.clone(), place.to_string()));
+            }
+        }
     }
     found
 }
@@ -691,10 +717,6 @@ struct Run {
     /// What the names that reacted last did to the body, empty where it holds
     /// still. None when it was the status.
     stirred: Option<News>,
-    /// How the page has each name that it was sent, known or not.
-    repeats: Option<&'static Regex>,
-    /// Whether it has them in yet other ways, so that it lists all it is sent.
-    lists: bool,
     /// Whether names did something that none of them does alone.
     together: bool,
     /// The bytes that the names of one request have.
@@ -732,8 +754,6 @@ impl Run {
             base,
             still,
             stirred: None,
-            repeats: None,
-            lists: false,
             together: false,
             found: Vec::new(),
             unclear: Vec::new(),
@@ -882,8 +902,7 @@ impl Run {
     /// Sends these names, each with a value of its own. None when it got no
     /// answer that counts.
     async fn ask(&mut self, names: &[String]) -> Result<Option<Given>, Ended> {
-        let pairs: Vec<_> = names.iter().map(|name| (name.clone(), value())).collect();
-        let asks = self.plan.with(&pairs);
+        let (asks, pairs) = self.plan.with(names);
         let Some(answer) = self.asker.send(&asks).await? else {
             return Ok(None);
         };
@@ -893,29 +912,10 @@ impl Run {
             self.asker.doubt = Some(RULE.to_string());
             return Ok(None);
         }
-        // An error can repeat the address where the page does not.
-        let is_the_page = answer.status == self.base.status;
-        let repeats = self.repeats.filter(|_| is_the_page);
-        let repeats = repeats.or_else(|| (!is_the_page).then(|| &*REPEATED));
         let record = Arc::clone(&answer);
-        let lists = self.lists || !is_the_page;
         // A long body takes a while to read.
-        let look = move || {
-            let mut found = values_in(&record, repeats);
-            if !lists {
-                return found;
-            }
-            if found.len() > MOST_BACK {
-                found = values_in(&record, Some(&REPEATED));
-            }
-            if found.len() > MOST_BACK {
-                found.clear();
-            }
-            found
-        };
-        let mut found = tokio::task::spawn_blocking(look).await.unwrap_or_default();
-        let back = |(name, value)| Some((name, found.remove::<String>(&value)?));
-        let back = pairs.into_iter().filter_map(back).collect();
+        let back = tokio::task::spawn_blocking(move || come_back(&record, &pairs));
+        let back = back.await.unwrap_or_default();
         Ok(Some((answer, back)))
     }
 
@@ -930,9 +930,9 @@ impl Run {
     /// has: some refuse a long address, and some each name that they do not know.
     async fn fit(&mut self) -> Result<(), Ended> {
         let many = |room: usize| -> Vec<String> {
-            let one = made_up("a_name_more");
-            let count = (room / cost(&one)).max(1);
-            (0..count).map(|_| made_up(&one)).collect()
+            let count = (room / cost("")).max(1);
+            let one = |_| made_up(&"a".repeat(SHORTEST_NAME));
+            (0..count).map(one).collect()
         };
         if self.refuses(&many(self.room)).await?.is_none() {
             return Ok(());
@@ -940,18 +940,14 @@ impl Run {
         // One alone tells whether it is their number.
         if let Some(why) = self.refuses(&many(0)).await? {
             // Or whether there is any: a page can show that it has a query.
-            self.asker.request = self.plan.with(&[(random_name(), value())]);
+            self.asker.request = self.plan.with(&many(0)).0;
             let (base, still) = first(&mut self.asker, false).await?;
             if base.status != self.base.status {
                 return Err(why);
             }
             self.compare_with(base, still).await;
             // Three, as one more would not show that it is their number after all.
-            if self
-                .refuses(&many(3 * cost("a_name_more")))
-                .await?
-                .is_some()
-            {
+            if self.refuses(&many(3 * cost(""))).await?.is_some() {
                 // Or the page did so by itself, each time that it was asked.
                 let asks = self.asker.request.clone();
                 for _ in 0..HOLDS {
@@ -999,15 +995,6 @@ impl Run {
             // It would give the answer to a guess to others.
             let why = "a cache gives one answer whatever names the address has";
             return Err(why.to_string());
-        }
-        if !values_in(&answer, None).is_empty() {
-            let body = text(answer.response.as_ref()).unwrap_or_default();
-            // The address itself can stand in one.
-            let in_fields = IN_A_FIELD.is_match(&without_sent(&body, &ADDRESSED));
-            let more = self.repeats.is_none() || in_fields;
-            let how: &'static Regex = if in_fields { &REPEATED } else { &ADDRESSED };
-            self.repeats = if more { Some(how) } else { self.repeats };
-            self.lists |= !values_in(&answer, self.repeats).is_empty();
         }
         Ok(match self.is_plain(&answer).await {
             Some(true) => {
@@ -1101,11 +1088,6 @@ impl Run {
                 Some((_, back)) => Some(back),
                 None => None,
             };
-            // Too many to ask for each, so they are found by halves.
-            if back.as_ref().is_some_and(|it| it.len() > MOST_BACK) {
-                self.stirred = None;
-                return Ok(true);
-            }
             let Some(back) = back else {
                 self.unanswered.0 += names.len();
                 self.unanswered.1 = self.asker.unclear();

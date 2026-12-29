@@ -621,7 +621,8 @@ impl Asker {
         #[cfg(test)]
         if let Some(answer) = &self.stands_in {
             self.sent += 1;
-            return Ok(Some(Arc::new(answer(asks, self.sent))));
+            let record = answer(asks, self.sent);
+            return self.counts(asks, record);
         }
         let mut newest = asks.clone();
         let state = &self.sender.state;
@@ -641,6 +642,15 @@ impl Asker {
             return Ok(None);
         };
         self.silent = 0;
+        self.counts(asks, record)
+    }
+
+    /// The answer where it tells anything: what went out has to be what was asked.
+    fn counts(
+        &mut self,
+        asks: &AtOnceRequest,
+        record: TransactionRecord,
+    ) -> Result<Option<Answer>, Ended> {
         if let Some(status @ (429 | 503)) = record.status {
             return Err(format!("the server answers {status}"));
         }

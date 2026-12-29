@@ -929,9 +929,14 @@ that does nothing. The dialog then says one of two things:
 
 A line opens the request in HTTP history. **Findings** has one Info finding for the
 endpoint with all the names, and a later run replaces it. When nothing is found, nothing
-is written. Where a page changes by itself, as with an ad or a list in random order, what
-changes and all numbers are left out, and the result says so. If less than half of the page
-holds still, only its status is compared. Where a server refuses each name that it does not know, nothing can be found.
+is written.
+
+Where a page changes by itself, as with an ad or a list in random order, what changes and
+all numbers are left out, and the result says so. If less than half of the page holds
+still, only its status is compared. Where a server refuses each name that it does not
+know, nothing can be found. A page that repeats its address, or shows all that it was
+sent, is no obstacle: a value counts as coming back only when it stands there more often
+than that of a made-up name in the same request.
 
 A request for **Headers** has a random name in its address, so no cache keeps the answer
 for others. A 429 or 503 ends the run, and so do three requests in a row without an

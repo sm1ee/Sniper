@@ -10,6 +10,9 @@ use super::{
 };
 use crate::{model::MessageRecord, runtime::RuntimeSettingsUpdate};
 
+#[path = "params_models.rs"]
+mod models;
+
 /// What a server is asked: the value of a name in the address or of a header,
 /// the address, and which request in a row it is.
 struct Asked<'a> {
@@ -237,14 +240,32 @@ fn what_a_page_repeats_of_a_request_says_nothing() {
             format!("/s?a={a}&amp;b={b}&amp;ids%5B%5D=\""),
             "/s?ids%5B%5D=\"",
         ),
-        (format!("%3Fa%3D{a}%26b%3D{b}%26q%3D"), "%3Fq%3D"),
+        (format!("%3Fa%3D{a}%26q%3D%26z%3D{b}"), "%3Fq%3D"),
+        // Django writes it so in a script.
+        (
+            format!("/s?q=1&debug={a}&lang={b}")
+                .replace('&', r"\u0026")
+                .replace('=', r"\u003D")
+                .replace('-', r"\u002D"),
+            r"/s?q\u003D1",
+        ),
+        (format!("/s?debug={a}&lang={b}").to_uppercase(), "/S"),
+        // Cut in the name or the value of another one, in the first, or behind one.
+        (format!("/s?debug={a}&lang={}…", &b[..9]), "/s"),
+        (format!("/s?q=1&amp;debug={a}&amp;la..."), "/s?q=1"),
+        (format!("/s?q=1&amp;debug={a}&amp;"), "/s?q=1"),
+        (format!("/s?q=1&debug={a}&hellip;</i>"), "/s?q=1</i>"),
+        (format!("/s?q=1&aa3f9ac07={}…", &b[..9]), "/s?q=1"),
+        ("/s?q=1&aa3f9…".to_string(), "/s?q=1"),
+        // What ends the address stays.
+        (format!("/s?q=1&debug={a}&quot;"), "/s?q=1&quot;"),
+        (format!("/s?debug={a}&lang={b}&quot;"), "/s&quot;"),
+        ("/s?q=1&aardvark=1".to_string(), "/s?q=1&aardvark=1"),
+        (format!("/s?q=1&debug={a}&last=1"), "/s?q=1&last=1"),
+        (format!("<b>{a}</b>"), "<b></b>"),
     ] {
-        assert_eq!(without_sent(&text, &REPEATED), left, "{text}");
         assert_eq!(without_sent(&text, &SENT), left, "{text}");
     }
-    let bare = format!("<b>{a}</b>");
-    assert_eq!(without_sent(&bare, &REPEATED), bare);
-    assert_eq!(without_sent(&bare, &SENT), "<b></b>");
 }
 
 #[test]
@@ -580,7 +601,7 @@ async fn a_page_that_cuts_its_address_shows_none() {
     .await;
     let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
     assert!(found.is_empty(), "{told} {found:?}");
-    assert_eq!(told, "Stopped: each unknown name changes the answer.");
+    assert_eq!(told, "Nothing found.");
 }
 
 #[tokio::test]
@@ -807,22 +828,45 @@ fn moving_page(asked: &Asked, does: bool, moving: &str) -> String {
     )
 }
 
+/// What a page that needs no server answers.
+struct Reply {
+    status: u16,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl From<String> for Reply {
+    fn from(body: String) -> Self {
+        let kind = match body.starts_with('{') {
+            true => "application/json",
+            false => "text/html",
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", kind.parse().unwrap());
+        Self {
+            status: 200,
+            headers,
+            body,
+        }
+    }
+}
+
 /// A run over a page that needs no server.
-async fn run_without_a_server(
+async fn run_without_a_server<R: Into<Reply>>(
     app: &App,
     captured: Uuid,
     part: Part,
-    page: impl Fn(Asked) -> String + Send + Sync + 'static,
+    page: impl Fn(Asked) -> R + Send + Sync + 'static,
 ) -> Outcome {
     run_until(app, captured, part, page, usize::MAX).await
 }
 
 /// The same, and it ends after so many requests.
-async fn run_until(
+async fn run_until<R: Into<Reply>>(
     app: &App,
     captured: Uuid,
     part: Part,
-    page: impl Fn(Asked) -> String + Send + Sync + 'static,
+    page: impl Fn(Asked) -> R + Send + Sync + 'static,
     end: usize,
 ) -> Outcome {
     let asked = GuessParameters {
@@ -850,18 +894,14 @@ async fn run_until(
             headers.insert(name, header.value.parse().unwrap());
         }
         let uri = &asks.request.path.parse().unwrap();
-        let body = page(Asked {
-            uri,
-            headers: &headers,
-            at,
-        });
+        let headers = &headers;
+        let reply = page(Asked { uri, headers, at }).into();
         let mut record = row.clone();
         record.path = asks.request.path.clone();
         record.request.headers = asks.request.headers.clone();
-        let mut kind = HeaderMap::new();
-        kind.insert("content-type", "text/html".parse().unwrap());
-        let answer = MessageRecord::from_headers_and_body(&kind, body.as_bytes(), usize::MAX);
-        record.response = Some(answer);
+        let body = reply.body.as_bytes();
+        let answer = MessageRecord::from_headers_and_body(&reply.headers, body, usize::MAX);
+        (record.status, record.response) = (Some(reply.status), Some(answer));
         record
     }));
     Run::go(asker, plan).await.unwrap()
@@ -1065,7 +1105,7 @@ async fn each_guess_goes_to_an_address_that_nobody_else_asks_for() {
         assert_eq!(guesses, record.path != "/me", "{}", record.path);
         if guesses {
             let first = record.path.split(['?', '&']).nth(1).unwrap();
-            assert!(first.starts_with('k') && first.len() == 35, "{first}");
+            assert!(VALUES.is_match(first), "{first}");
             others.insert(first.to_string());
         }
     }
