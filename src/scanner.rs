@@ -4586,16 +4586,22 @@ fn normalize_secret_candidate(value: &str) -> String {
 }
 
 fn secret_candidate_is_masked(value: &str) -> bool {
-    // Razor writes the dots of a mask as `&#x2022;`.
-    let value = entity_decode(value);
+    // Razor writes the dots of a mask as `&#x2022;`, and PHP in JSON as `\u2022`.
+    let mut value = entity_decode(value);
+    if value.contains("\\u") {
+        value = serde_json::from_str(&format!("\"{value}\"")).unwrap_or(value);
+    }
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed.len() >= 4
         && trimmed
             .chars()
             .all(|ch| matches!(ch, '*' | 'x' | 'X' | '•' | '●' | '·' | '-' | '_' | '.'))
-        // `Gr****77`
+        // `Gr****77`, and what CircleCI shows: `xxxx7Kd9`.
         || ["***", "•••"].iter().any(|it| trimmed.contains(it))
+        || trimmed
+            .strip_prefix("xxxx")
+            .is_some_and(|it| it.chars().count() <= 4)
 }
 
 /// Whether a value is a password as a vault or a framework has encrypted it, or
@@ -4605,6 +4611,14 @@ fn is_an_encrypted_value(value: &str) -> bool {
     ["ENC(", "ENC[", "EJ[", "AQICAH", "CfDJ8", "ssm:"]
         .iter()
         .any(|it| value.starts_with(it))
+        // AWX, and Splunk.
+        || value == "$encrypted$"
+        || value.starts_with("$7$")
+        // Bitwarden: `2.<iv>|<data>|<mac>`.
+        || value.strip_prefix("2.").is_some_and(|it| {
+            it.split('|').count() == 3
+                && it.bytes().all(|it| it.is_ascii_alphanumeric() || b"+/=|".contains(&it))
+        })
         // Sealed Secrets, and the KMS of Google.
         || value.len() > 60 && ["AgA", "AgB", "CiQ"].iter().any(|it| value.starts_with(it))
         // WebLogic, Jenkins and Spring: `{AES}...`.
@@ -9293,8 +9307,19 @@ mod tests {
 
     #[test]
     fn sensitive_scanner_ignores_masked_password_values() {
-        for dot in ["*", "\u{25cf}", "&#x2022;", "&#8226;", "&bull;"] {
-            let body = format!(r#"{{ "password": "{}" }}"#, dot.repeat(8));
+        let of_dots = [
+            "*", "\u{25cf}", "&#x2022;", "&#8226;", "&bull;",
+            // As PHP and Python write them in JSON.
+            r"\u2022", r"\u25cf", r"\u25CF", r"\u002a",
+        ];
+        let of_dots = of_dots.map(|it| it.repeat(8));
+        // CircleCI shows the last four letters.
+        for dot in of_dots
+            .iter()
+            .map(String::as_str)
+            .chain(["xxxx7Kd9", "xxxxQ2!z"])
+        {
+            let body = format!(r#"{{ "password": "{dot}" }}"#);
             let record = make_record(vec![], vec![], &body, 200);
             let findings = scan_transaction(&record, &ScannerConfig::default());
 

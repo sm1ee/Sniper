@@ -2478,6 +2478,22 @@ mod tests {
         }
     }
 
+    /// A person's app encrypts it, and the server never has the password.
+    const OF_BITWARDEN: &str = "2.T8sN1kX2mP4vR7tY0a==|dbQ8sN1kX2mP4vR7tY0w==|wyQ8sN1kX2mP4vR7tY0wZ3bC5dE6fG7hI8jK9lM0+/0=";
+
+    #[test]
+    fn a_password_that_a_product_gives_encrypted_is_none() {
+        for value in [
+            "$encrypted$",
+            "$7$cGFzcw0QmZr1Qh3k0bq7x9mZ1Yt2==",
+            OF_BITWARDEN,
+        ] {
+            let body = json!({ "login": { "username": "ann", "password": value } }).to_string();
+            let found = listed(("GET", "/a", ""), JSON, &body);
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
+    }
+
     #[test]
     fn a_password_beside_its_name_or_behind_a_command_counts() {
         const TEXT: &str = "text/plain";
@@ -2546,6 +2562,14 @@ mod tests {
             ("DB_PASSWORD", "CfDJ8NrAkSldwD9CpLRyOtm6FiJB1Jr"),
             ("DB_PASSWORD", "EJ[1:Fl8ZdmxZ2k:9b2Z:7x]"),
             ("DB_PASSWORD", "ssm:/shop/prod/db1"),
+            // AWX, Splunk, CircleCI and Bitwarden.
+            ("DB_PASSWORD", "$encrypted$"),
+            (
+                "DB_PASSWORD",
+                "$7$cGFzcw0QmZr1Qh3k0bq7x9mZ1Yt2rW5cVn8uJ4eLp6oKi0aDf==",
+            ),
+            ("DB_PASSWORD", "xxxx7Kd9"),
+            ("DB_PASSWORD", OF_BITWARDEN),
             (
                 "DB_PASSWORD",
                 "@Microsoft.KeyVault(SecretUri=https://kv1.example.com/secrets/db1/)",
@@ -2594,6 +2618,9 @@ mod tests {
             ("Default password", "Birch-Canoe17"),
             ("wifi_password", "birch-canoe-17"),
             ("SMTP_PASSWORD", "@dm1nCanoe"),
+            // One that looks like what another tool makes of one.
+            ("SMTP_PASSWORD", "xxxxCanoe17"),
+            ("SMTP_PASSWORD", "2.Birch|Canoe17"),
         ] {
             let body = json!([{ "name": name, "value": value }]).to_string();
             let found = listed(("GET", "/a", ""), JSON, &body);
