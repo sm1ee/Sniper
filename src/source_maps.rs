@@ -116,7 +116,8 @@ pub(crate) fn named_by(script: &Url, response: &MessageRecord) -> Named {
 }
 
 /// What the last `//# sourceMappingURL=` of a script names. A bundler also has
-/// one in a text of its own, where the line goes on after it.
+/// one in a text of its own, where the line goes on after it. `hasTexts` in
+/// web/sources.js has the same rule for the tab that shows the files.
 fn comment(script: &str) -> Option<&str> {
     const NAME: &str = "sourceMappingURL=";
     let mut places = script.rmatch_indices(NAME).take(20);

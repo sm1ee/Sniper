@@ -20,8 +20,18 @@
       }
       return false;
     }
-    const at = text.lastIndexOf("sourceMappingURL=data:");
-    return at !== -1 && /\/\/[#@] ?$/.test(text.slice(Math.max(0, at - 4), at));
+    // What `comment` in src/source_maps.rs takes for the comment, and no other:
+    // the server reads the map that this one names.
+    const comment = "sourceMappingURL=";
+    for (let at = text.length, places = 20; at > 0 && places; places -= 1) {
+      at = text.lastIndexOf(comment, at - 1);
+      if (at === -1) break;
+      const end = text.indexOf("\n", at);
+      const name = text.slice(at + comment.length, end === -1 ? text.length : end).trim();
+      const before = text.slice(Math.max(0, at - 20), at);
+      if (name && !/[ \t"'`]/.test(name) && /\/\/[#@][ \t]*$/.test(before)) return name.startsWith("data:");
+    }
+    return false;
   }
 
   // Whether a response is a source map with sources, or a script with one inside.
