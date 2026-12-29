@@ -4966,6 +4966,7 @@ fn append_transactions(
         let mut writer = save_writer(&mut file);
         writer.write_all(b"\n")?;
         let mut source = fs::File::open(path)?;
+        let mut line = Vec::new();
         for (record, old_line) in entries {
             let record = record.borrow();
             if locators.contains_key(&record.id) {
@@ -4983,7 +4984,8 @@ fn append_transactions(
                 }
                 None => None,
             };
-            let mut line = serde_json::to_vec(annotated.as_ref().unwrap_or(record))
+            line.clear();
+            serde_json::to_writer(&mut line, annotated.as_ref().unwrap_or(record))
                 .context("failed to serialize transaction record")?;
             let locator = BodyLocator {
                 offset: bytes,
@@ -5249,7 +5251,7 @@ fn prepare_transactions_file_streaming(
                             .context("failed to serialize transaction record")?;
                     }
                 } else {
-                    line = serde_json::to_vec(record)
+                    serde_json::to_writer(&mut line, record)
                         .context("failed to serialize transaction record")?;
                 }
                 let locator = BodyLocator {

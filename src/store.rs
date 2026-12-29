@@ -574,7 +574,7 @@ pub(crate) enum NullableStringPatch {
 }
 
 #[derive(Serialize)]
-struct TransactionJournalInsert<'a> {
+struct TransactionJournalRow<'a> {
     #[serde(rename = "type")]
     entry_type: &'static str,
     record: &'a TransactionRecord,
@@ -664,17 +664,20 @@ struct StoreInner {
 /// loaded from `transactions.meta.ndjson` has none of them; one replayed from the
 /// journal has all of it.
 fn transaction_carries_bodies(record: &TransactionRecord) -> bool {
-    if !record.request.body_preview.is_empty() {
-        return true;
-    }
+    held_body_len(record) > 0
+}
+
+fn held_body_len(record: &TransactionRecord) -> usize {
     [
+        Some(&record.request),
         record.response.as_ref(),
         record.original_request.as_ref(),
         record.original_response.as_ref(),
     ]
     .into_iter()
     .flatten()
-    .any(|message| !message.body_preview.is_empty())
+    .map(|message| message.body_preview.len())
+    .sum()
 }
 
 pub(crate) fn strip_transaction_bodies(record: &mut TransactionRecord) {
@@ -4644,9 +4647,7 @@ impl TransactionStore {
         updated_record.graphql = crate::graphql::of_record(&updated_record);
         let mut journaled = false;
         if let Some(tx) = &self.journal_tx {
-            if let Some(line) = encode_transaction_journal_line(&TransactionJournalEntry::Update {
-                record: updated_record.clone(),
-            }) {
+            if let Some(line) = encode_transaction_row_journal_line("update", &updated_record) {
                 let late = Some(Arc::clone(&self.late_syncs));
                 if let Err(error) = append_transaction_journal(tx, line, late).await {
                     if require_journal_append {
@@ -5785,16 +5786,27 @@ pub(crate) fn transaction_journal_checkpoint_path(journal_path: &Path) -> PathBu
 }
 
 fn encode_transaction_insert_journal_line(record: &TransactionRecord) -> Option<Vec<u8>> {
-    let entry = TransactionJournalInsert {
-        entry_type: "insert",
-        record,
-    };
-    encode_transaction_journal_line(&entry)
+    encode_transaction_row_journal_line("insert", record)
+}
+
+fn encode_transaction_row_journal_line(
+    entry_type: &'static str,
+    record: &TransactionRecord,
+) -> Option<Vec<u8>> {
+    // Room for the quotes and line ends that JSON escapes too: a line that
+    // doubles as it grows asks for four times its bytes.
+    let room = held_body_len(record) / 4 * 5 + 2048;
+    let entry = TransactionJournalRow { entry_type, record };
+    encode_journal_line(&entry, Vec::with_capacity(room))
 }
 
 fn encode_transaction_journal_line(entry: &impl Serialize) -> Option<Vec<u8>> {
-    match serde_json::to_vec(entry) {
-        Ok(mut line) => {
+    encode_journal_line(entry, Vec::new())
+}
+
+fn encode_journal_line(entry: &impl Serialize, mut line: Vec<u8>) -> Option<Vec<u8>> {
+    match serde_json::to_writer(&mut line, entry) {
+        Ok(()) => {
             line.push(b'\n');
             Some(line)
         }

@@ -8832,7 +8832,9 @@ async fn stream_upstream_response_body(
             }
         }
         let mut upstream = futures_util::stream::iter(here).chain(upstream);
-        let mut preview = Vec::new();
+        // Grown as it comes, a body asks for four times its bytes.
+        let told = length.map_or(0, |length| length.min(context.max_preview as u64));
+        let mut preview = Vec::with_capacity(told as usize);
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;

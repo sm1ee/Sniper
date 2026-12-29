@@ -139,12 +139,12 @@ async fn a_large_answer_is_not_copied_again_and_again() {
     settled().await;
     let (asked, held) = since_the_last();
     println!("captured: {asked:.2} bodies asked for, {held:.2} held at once");
-    assert!(held < 7.5, "{held:.2}");
+    assert!(asked < 6.0 && held < 6.5, "{asked:.2} and {held:.2}");
 
     state.session().await.persist().await.unwrap();
     settled().await;
     let (asked, held) = since_the_last();
     println!("saved: {asked:.2} bodies asked for, {held:.2} held at once");
-    assert!(held < 8.5, "{held:.2}");
+    assert!(asked < 8.0 && held < 7.0, "{asked:.2} and {held:.2}");
     let _ = std::fs::remove_dir_all(&data_dir);
 }
