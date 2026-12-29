@@ -1021,7 +1021,7 @@ host has to be in Scope.
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
 out: a few wrong ones can lock an account. Of a request that signs in, only the name of
-the user is tried. For each value **Check** sends, one after the other:
+the user is tried, and nothing goes out when the captured one was refused. For each value **Check** sends, one after the other:
 
 | What goes out | What it finds |
 | --- | --- |

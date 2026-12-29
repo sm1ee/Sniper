@@ -1247,6 +1247,53 @@ async fn no_check_locks_an_account() {
     }
 }
 
+// The same wrong password again and again is what locks an account.
+#[tokio::test]
+async fn a_sign_in_that_was_refused_is_not_sent_again() {
+    let app = serve(|q, _| results(q)).await;
+    let form = "application/x-www-form-urlencoded";
+    for (path, body, status, location, goes_out) in [
+        ("/login", "user=bob&pass=wrong", 401, "", false),
+        (
+            "/login",
+            "user=bob&pass=wrong",
+            302,
+            "/login?error=1",
+            false,
+        ),
+        (
+            "/oauth/token",
+            "username=bob&password=wrong",
+            400,
+            "",
+            false,
+        ),
+        ("/cert/check", "certNo=000000&phone=010", 422, "", false),
+        ("/login", "user=bob&pass=s3", 302, "/home", true),
+        ("/login", "user=bob&pass=s3", 302, "/login/otp", true),
+        ("/verify", "otpToken=000000&phone=010", 400, "", false),
+        ("/search", "q=shoe&csrf_token=ab12cd34ef56", 403, "", true),
+    ] {
+        let id = post(&app, "POST", form, body).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.path) = (Uuid::new_v4(), path.to_string());
+        record.status = Some(status);
+        let headers = &mut record.response.as_mut().unwrap().headers;
+        let (name, value) = ("Location".to_string(), location.to_string());
+        headers.extend((!location.is_empty()).then_some(HeaderRecord { name, value }));
+        let id = record.id;
+        app.session.store.insert(record).await;
+        let before = app.sent().await.len();
+        let answer = run(&app, id, json!({ "can_change": true })).await;
+        let case = format!("{path} {status} {location}: {answer:?}");
+        assert_eq!(answer.is_ok(), goes_out, "{case}");
+        if let Err(why) = answer {
+            assert!(why.contains("can lock an account"), "{case}");
+            assert_eq!(app.sent().await.len(), before, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn what_can_change_data_needs_a_yes() {
     let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;

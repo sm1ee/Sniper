@@ -267,6 +267,28 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> (Vec<Input>, Vec<Strin
     (found, left_out.iter().map(|it| shown(&it.name)).collect())
 }
 
+/// Whether a server took no password or code: by its status, or by sending the browser
+/// back to the page that it came from.
+// shortcut: not a refusal that comes as 200, which only its words tell. Read those when
+// somebody locks an account by one.
+fn was_refused(record: &TransactionRecord) -> bool {
+    let headers = record.response.iter().flat_map(|it| &it.headers);
+    let mut to = headers.filter(|it| it.name.eq_ignore_ascii_case("location"));
+    match record.status.unwrap_or_default() {
+        400 | 401 | 403 | 422 | 423 | 429 => true,
+        300..=399 => to.next().is_some_and(|to| {
+            let from = place_of(record)
+                .ok()
+                .and_then(|it| url::Url::parse(&it).ok());
+            let from = from.and_then(|it| it.join(&record.path).ok());
+            let to = from.as_ref().and_then(|it| it.join(to.value.trim()).ok());
+            from.zip(to)
+                .is_some_and(|(from, to)| from.path() == to.path())
+        }),
+        _ => false,
+    }
+}
+
 /// Whether it signs in or is against forgery: a wrong password sixteen times
 /// locks an account.
 pub(super) fn is_secret(name: &str, value: &str) -> bool {
@@ -491,6 +513,21 @@ impl CheckInputs {
             to_send_again(session, state, &self.request).await?;
         let is_graphql = captured.graphql.is_some();
         let (mut inputs, secrets) = inputs(&request.request, is_graphql);
+        // A token of a session or against forgery locks nothing.
+        let of_account = |it: &&String| {
+            let words = words(it);
+            let is_code = |it: &String| it != "token" && CODES.contains(&&**it);
+            let is_a_token = words.iter().any(|it| it == "token") && !words.iter().any(is_code);
+            is_a_password(it) || is_a_code_or_key(it) && !is_a_token
+        };
+        if let Some(name) = secrets.iter().find(of_account) {
+            if was_refused(&captured) {
+                return Err(format!(
+                    "This request was refused when it was captured. Each request of the check \
+                     would send its {name} again, and a wrong one can lock an account."
+                ));
+            }
+        }
         if inputs.is_empty() {
             let are = match secrets.len() {
                 0 => return Err("This request has no value to check.".to_string()),
