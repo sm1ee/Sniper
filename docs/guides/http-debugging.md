@@ -1024,16 +1024,20 @@ the token.
 
 It is a High finding when such a token gives the same as the signed one, twice, and a
 broken one, or none, does not. The result is unclear when a token that names nobody gives
-the same, and when the signed token is refused at the end. A 429 or 503 ends the check.
+the same, when the answer has only what the token says, and when the signed token is
+refused at the end. A 429 or 503 ends the check.
 
 A cookie or a header beside the token that may sign in too, or renew it, goes out in the
-request as it is and never beside a forged token. When the token does not sign in without
-it, or without another token, the result is unclear and no forged token goes out.
+request as it is and never beside a forged token. That is each value of eight signs or
+more that is no number and no date, but for the headers of browsers and usual libraries,
+the key of an app and the cookies of analytics and firewalls. When the token does not
+sign in without it, or without another token, the result is unclear and no forged token
+goes out.
 
 Of several tokens, the check tries the one that the answer needs, and then each other one
-that gets the answer by itself, three at most. One that ends after the first may renew it
-and is not tried, and neither is one that had ended before the answer came. The result
-names each that was not, and is unclear then.
+that gets the answer by itself, three at most. One that ends later may renew the others:
+none goes out without it where the answer needs it, and it is not tried by itself. The
+result names each token of the request that got no forged one, and is unclear then.
 
 The check does not start when a token has ended since and something beside it may renew it,
 when both are in one cookie, or when the token stands in the address too.
