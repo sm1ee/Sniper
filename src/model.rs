@@ -2226,6 +2226,40 @@ mod tests {
             }
         }
 
+        // The body comes from the server: a loop without an end would hold the proxy.
+        #[test]
+        fn a_damaged_answer_always_comes_to_an_end() {
+            let raw = b"some text, some text and some more text";
+            let zstd = zstd::stream::encode_all(&raw[..], 3).unwrap();
+            // A frame that holds nothing for the reader.
+            let skipped = [&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0][..], &zstd].concat();
+            let mut brotli = Vec::new();
+            let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 5, 18);
+            std::io::Write::write_all(&mut writer, raw).unwrap();
+            drop(writer);
+            let mut zlib = Vec::new();
+            let level = flate2::Compression::default();
+            let mut writer = flate2::write::ZlibEncoder::new(&mut zlib, level);
+            std::io::Write::write_all(&mut writer, raw).unwrap();
+            drop(writer);
+            for (encoding, body) in [
+                ("gzip", members(&[raw, raw])),
+                ("zstd", [&zstd[..], &zstd].concat()),
+                ("zstd", skipped),
+                ("br", brotli),
+                ("deflate", zlib),
+            ] {
+                for at in 0..body.len() {
+                    let _ = open_single_encoding(encoding, &body[..at], 4096);
+                    for value in [0, 1, 0x7f, 0x80, 0xff] {
+                        let mut damaged = body.clone();
+                        damaged[at] = value;
+                        let _ = open_single_encoding(encoding, &damaged, 4096);
+                    }
+                }
+            }
+        }
+
         #[test]
         fn ordinary_empty_and_invalid_first_member_controls_are_unchanged() {
             for raw in [b"ordinary".as_slice(), b"".as_slice()] {
