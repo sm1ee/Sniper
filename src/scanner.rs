@@ -6045,7 +6045,12 @@ fn is_directory_listing(body: &str) -> bool {
     .any(|row| contains_ascii_ci(body, row))
         && HEADING.is_match(body)
         || WHOLE.is_match(body)
+        // Of Express.
+        || body.contains(SERVE_INDEX) && body.contains("<ul id=\"files\"")
 }
+
+/// How the listing of Express begins.
+const SERVE_INDEX: &str = "<title>listing directory /";
 
 fn check_info_disclosure(
     record: &TransactionRecord,
@@ -6077,6 +6082,7 @@ fn check_info_disclosure(
                 "directory listing for",
                 // IIS names neither.
                 "</h1><hr>",
+                SERVE_INDEX,
                 "<wsdl:definitions",
                 "<definitions",
             ])
@@ -6086,7 +6092,7 @@ fn check_info_disclosure(
     let mut may_wsdl = false;
     if INFO_MARKERS.is_match(body) {
         for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 3 {
+            if m.pattern().as_usize() < 4 {
                 may_dir_listing = true;
             } else {
                 may_wsdl = true;
@@ -6104,6 +6110,17 @@ fn check_info_disclosure(
             "info",
             "Directory listing enabled",
             "Server is exposing directory contents. This reveals file structure and may expose sensitive files.",
+            truncate_evidence(evidence_prefix(body, 120), 120),
+        ));
+    }
+
+    if body.starts_with("pool: ") && body.contains("\nprocess manager: ") {
+        findings.push(make_finding(
+            record,
+            Severity::Medium,
+            "info",
+            "PHP-FPM status exposed",
+            "The page counts the requests that PHP runs. With `?full` it lists each one, with its address, its parameters, its user and the path of the script.",
             truncate_evidence(evidence_prefix(body, 120), 120),
         ));
     }
@@ -17728,6 +17745,32 @@ mod tests {
         ] {
             let listed = found(&[json_answer(body)], title);
             assert!(listed[0].evidence.starts_with(evidence), "{:?}", listed[0]);
+        }
+    }
+
+    #[test]
+    fn a_listing_of_express_and_a_status_of_php_fpm_are_listed() {
+        let listing =
+            "<title>listing directory /files/</title><ul id=\"files\" class=\"view-tiles\"><li>";
+        let pool = "pool:                 www\nprocess manager:      dynamic\nstart since:          5289\n";
+        for (body, title) in [
+            (listing, "Directory listing enabled"),
+            (pool, "PHP-FPM status exposed"),
+        ] {
+            let record = at("example.com", "/x", json_answer(body));
+            assert_eq!(found(&[record], title).len(), 1, "{title}");
+        }
+        for body in [
+            "<title>listing directory services</title><ul id=\"files\">",
+            "<p>The page begins with pool: www\nprocess manager: dynamic",
+        ] {
+            let record = at("example.com", "/x", json_answer(body));
+            for title in ["Directory listing enabled", "PHP-FPM status exposed"] {
+                assert!(
+                    found(std::slice::from_ref(&record), title).is_empty(),
+                    "{body}"
+                );
+            }
         }
     }
 }
