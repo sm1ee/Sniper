@@ -17,7 +17,7 @@ use rustls::{
 use sniper::{
     config::AppConfig,
     fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
-    model::{EditableRequest, HeaderRecord, TransactionRecord},
+    model::{EditableRequest, EditableResponse, HeaderRecord, TransactionRecord},
     proxy::{send_replay_request, serve_proxy},
     runtime::RuntimeSettingsUpdate,
     state::AppState,
@@ -889,13 +889,14 @@ async fn an_edit_on_a_connection_that_is_signed_in_is_said_to_leave_a_transfer_e
     );
 }
 
-// A response that Intercept changed is kept beside what the server sent, for
-// the scan to judge the server by. What the server sent has headers and a body
-// and no status, so the record keeps that too when the edit changes it.
-#[tokio::test]
-async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() {
-    let origin = origin().await;
-    let (state, proxy) = start_proxy("wire-edited-status").await;
+/// What a client got of the answer of `origin` to `path`, after `edit` in Intercept.
+async fn edited_in_intercept(
+    state: &AppState,
+    proxy: SocketAddr,
+    origin: SocketAddr,
+    path: &str,
+    edit: impl FnOnce(&mut EditableResponse),
+) -> Vec<u8> {
     let session = state.session().await;
     session
         .runtime
@@ -906,13 +907,11 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         })
         .await
         .unwrap();
-    let authority = origin.addr;
-    let client = tokio::spawn(through_proxy(
-        proxy,
-        format!(
-            "GET http://{authority}/edited HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
-        ),
-    ));
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let request = format!(
+        "GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
     let mut held = Vec::new();
     for _ in 0..3_000 {
         held = session.intercepts.list().await;
@@ -937,26 +936,62 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let answer = answers.first().expect("the answer is held");
-    let mut response = session
-        .response_intercepts
-        .get(answer.id)
-        .await
-        .unwrap()
-        .response;
-    assert_eq!(response.status, 200);
-    response.status = 404;
-    session
-        .response_intercepts
-        .forward(answer.id, response, true)
-        .await
-        .unwrap();
-    let received = client.await.unwrap();
-    assert!(received.starts_with("HTTP/1.1 404"), "{received}");
+    let answers = &session.response_intercepts;
+    let mut response = answers.get(answer.id).await.unwrap().response;
+    edit(&mut response);
+    answers.forward(answer.id, response, true).await.unwrap();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut got)).await;
+    got
+}
+
+// A response that Intercept changed is kept beside what the server sent, for
+// the scan to judge the server by. What the server sent has headers and a body
+// and no status, so the record keeps that too when the edit changes it.
+#[tokio::test]
+async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-edited-status").await;
+    let received = edited_in_intercept(&state, proxy, origin.addr, "/edited", |response| {
+        assert_eq!(response.status, 200);
+        response.status = 404;
+    })
+    .await;
+    assert!(
+        received.starts_with(b"HTTP/1.1 404"),
+        "{}",
+        String::from_utf8_lossy(&received)
+    );
     let record = record_for(&state, "/edited").await;
     assert_eq!(
         (record.status, record.original_status),
         (Some(404), Some(200))
     );
+}
+
+// An edit of one header sent the others on as the editor shows them, with
+// U+FFFD in place of each byte that is not UTF-8. An edited request keeps them.
+#[tokio::test]
+async fn an_edited_response_keeps_the_bytes_that_are_not_utf_8() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await;
+        let answer = b"HTTP/1.1 200 OK\r\nX-Name: caf\xe9\r\nX-Name: caf\xe8\r\nX-Other: \xe9\r\nContent-Length: 2\r\n\r\nhi";
+        stream.write_all(answer).await.unwrap();
+    });
+    let (state, proxy) = start_proxy("wire-edited-bytes").await;
+    let received = edited_in_intercept(&state, proxy, origin, "/bytes", |response| {
+        let other = response.headers.iter_mut().find(|it| it.name == "x-other");
+        other.unwrap().value = "\u{e9}".into();
+    })
+    .await;
+    let has = |line: &[u8]| received.windows(line.len()).any(|part| part == line);
+    let shown = String::from_utf8_lossy(&received);
+    assert!(has(b"X-Name: caf\xe9\r\nX-Name: caf\xe8\r\n"), "{shown}");
+    // What was typed goes out as that.
+    assert!(has("X-Other: \u{e9}\r\n".as_bytes()), "{shown}");
 }
 
 // The request went out and the server answered. Intercept holds the answer,

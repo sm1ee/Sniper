@@ -6515,7 +6515,8 @@ async fn pass_on_whole_answer(
                         // compressed body verbatim, just like PassThrough.
                         response.for_client(response_method)
                     } else {
-                        let headers = verbatim_header_map_from_records(&edited.headers);
+                        let mut headers = verbatim_header_map_from_records(&edited.headers);
+                        keep_bytes_that_came(&mut headers, &response.headers);
                         let body = Bytes::from(edited.body_bytes());
                         let status = StatusCode::from_u16(edited.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -10365,6 +10366,20 @@ fn verbatim_header_map_from_records(headers: &[HeaderRecord]) -> HeaderMap {
         }
     }
     map
+}
+
+/// No `HeaderRecord` says a byte that is not UTF-8. A value that is still the
+/// one that `came` goes on as that, as in an edited request (`as_written::head`).
+fn keep_bytes_that_came(headers: &mut HeaderMap, came: &HeaderMap) {
+    let mut came: Vec<_> = came.iter().collect();
+    for (name, value) in headers.iter_mut() {
+        let is_it = |(its, raw): &(&HeaderName, &HeaderValue)| {
+            *its == name && String::from_utf8_lossy(raw.as_bytes()).as_bytes() == value.as_bytes()
+        };
+        if let Some(at) = came.iter().position(is_it) {
+            value.clone_from(came.remove(at).1);
+        }
+    }
 }
 
 /// Consolidates split HTTP/2 `cookie` header fields per RFC 9113 §8.2.3 when
