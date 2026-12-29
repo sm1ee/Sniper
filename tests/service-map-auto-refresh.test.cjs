@@ -121,7 +121,7 @@ test('clean cached snapshots preserve DOM, selection, scroll and filters while c
   assert.equal(f.state.snapshot, before); assert.equal(f.els.canvas.styleWrites, draws); assert.equal(f.els.canvas.replacements, replacements);
   assert.equal(f.state.query, 'app'); assert.equal(f.state.endpointMethod, 'GET'); assert.equal(f.state.endpointPath, 'items');
   assert.equal(f.els.viewport.scrollLeft, 45); assert.equal(f.els.viewport.scrollTop, 67); assert.equal(f.els.catalog.scrollTop, 123);
-  assert.match(f.els.status.textContent, /Incomplete: origin_limit/);
+  assert.match(f.els.status.textContent, /Incomplete: origin limit/);
   // Public projection completeness neither stops nor forces enrichment reads.
   await f.advance(5000); assert.equal(fresh(f.maps().at(-1)), null);
   await f.finish(snapshot('enriched', 5, { complete: true, enriched: true }));

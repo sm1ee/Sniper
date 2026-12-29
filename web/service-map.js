@@ -1582,6 +1582,17 @@
     ambiguous_origin_header: "ambiguous Origin headers", ambiguous_referer_header: "ambiguous Referer headers",
     header_scan_limit: "response-header read limit reached", header_value_limit: "oversized response headers left redirects unproven",
     ambiguous_location_headers: "ambiguous redirect headers", unsupported_location: "unsupported redirect target" });
+  const PRODUCTS_LEFT_OUT = "some products left out", LEFT_OUT = Object.freeze({ endpoints_limit: "some paths left out", origins_limit: "some sites left out",
+    path_limit: "paths that are too long left out", statuses_limit: "some statuses left out", content_types_limit: "some content types left out",
+    redirects_limit: "some redirects left out", header_links_limit: "some links left out", clients_limit: "some clients left out", client_origins_limit: "some sites of a client left out",
+    auth_methods_limit: "some ways to sign in left out", unnamed_signals_per_row_limit: "some unknown headers left out", unnamed_signals_per_origin_limit: "some unknown headers left out",
+    technology_token_scan_limit: "some product headers read in part", technology_clues_limit: PRODUCTS_LEFT_OUT, technology_observations_limit: PRODUCTS_LEFT_OUT,
+    technology_observations_per_origin_limit: PRODUCTS_LEFT_OUT, technology_observations_map_limit: PRODUCTS_LEFT_OUT, front_technologies_limit: PRODUCTS_LEFT_OUT, server_technologies_limit: PRODUCTS_LEFT_OUT });
+  const leftOut = ({ stopped_by, limits }) => [...new Set(array(stopped_by).map((reason) => {
+    const words = LEFT_OUT[reason] || FLOW_STOPS[reason] || String(reason).replaceAll("_", " ");
+    return reason === "endpoints_limit" && limits?.endpoints_per_origin
+      ? `${words} (at most ${count(limits.endpoints_per_origin).toLocaleString()} a site, ${count(limits.endpoints).toLocaleString()} in all)` : words;
+  }))].join(", ");
   const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const hostOf = (origin) => { try { return new URL(origin).host; } catch { return String(origin); } };
   const flowStepLabel = (step) => `${step.method} ${step.path}${step.count > 1 ? ` ×${step.count}` : ""}${step.status == null ? "" : ` ${step.status}`}`;
@@ -3748,7 +3759,7 @@
       if (state.loading && !snapshot) status = "Reading captured requests…";
       if (snapshot) {
         status = `${count(snapshot.considered_rows).toLocaleString()} of ${count(snapshot.retained_rows).toLocaleString()} requests read`;
-        if (snapshot.complete !== true) status += ` · Incomplete: ${array(snapshot.stopped_by).join(", ") || "projection bounds reached"}`;
+        if (snapshot.complete !== true) status += ` · Incomplete: ${leftOut(snapshot) || "a limit was reached"}`;
         for (const [rows, why] of [[snapshot.filtered_rows, "hidden by the filter"], [snapshot.excluded_rows, "excluded"], [snapshot.omitted_rows, "omitted"]]) {
           if (count(rows)) status += ` · ${count(rows).toLocaleString()} ${why}`;
         }
@@ -3758,7 +3769,6 @@
           const day = from.slice(0, from.lastIndexOf(" ") + 1);
           status += ` · ${from} to ${to.startsWith(day) ? to.slice(day.length) : to}`;
         }
-        if (array(snapshot.stopped_by).includes("technology_token_scan_limit")) status += " · Header technology scan partial: token candidate limit reached";
         if (state.snapshot.legacyCatalog) status += ` · ${LEGACY_CATALOG_NOTICE}`;
         if (state.scopeOnly) status += " · In scope only";
         if (state.stale) status += state.refreshPaused ? " · Stale snapshot: counts have not been revalidated" : " · HTTP changed: counts are from the previous snapshot";
