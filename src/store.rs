@@ -6208,10 +6208,35 @@ fn matches_filters<'a>(
 
     let Some(value) = query else { return true };
     let quick = &cached.quick_haystack;
-    let is_seen = |unseen: &Unseen| unseen.row(quick, &summary.path).contains(value);
-    (quick.contains(value) && filters.unseen.as_ref().is_none_or(is_seen))
+    let is_seen = |unseen: &Unseen| quick_finds(&unseen.row(quick, &summary.path), value);
+    (quick_finds(quick, value) && filters.unseen.as_ref().is_none_or(is_seen))
         || (filters.search_headers && lowercase_headers_contain(row, value))
         || filters.body_hits.contains(&summary.sequence)
+}
+
+/// Whether the text of a row (`quick_haystack`) has what is searched, which can
+/// also be a URL or the first line of a request.
+fn quick_finds(text: &str, value: &str) -> bool {
+    if text.contains(value) {
+        return true;
+    }
+    let (method, address) = value.split_once(' ').unwrap_or(("", value));
+    let address = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| address.strip_prefix(scheme))
+        .unwrap_or(address);
+    let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+    // The ID and the number, then the method, the host and the path.
+    let mut words = text.splitn(5, ' ').skip(2);
+    let (Some(its_method), Some(its_host), Some(rest)) = (words.next(), words.next(), words.next())
+    else {
+        return false;
+    };
+    (method.is_empty() || method == its_method)
+        && match path {
+            "" => !host.is_empty() && its_host.contains(host),
+            _ => its_host.ends_with(host) && rest.starts_with(path),
+        }
 }
 
 fn compare_filtered_record(
@@ -6792,6 +6817,37 @@ pub(crate) mod tests {
         assert_eq!(found("example.com /api/orders").await, 2);
         assert_eq!(found("example.com:443").await, 1);
         assert_eq!(found("example.com:8443 /api/orders").await, 1);
+    }
+
+    // A URL from "Copy URL", or the first line of a request, found nothing: the
+    // row's text has a space between the host and the path.
+    #[tokio::test]
+    async fn the_quick_search_finds_a_request_by_its_url_or_its_first_line() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        for host in ["shop.example.com", "example.com:8443"] {
+            store.insert(record_with_bodies(host, "", "")).await;
+        }
+        for (query, count) in [
+            ("https://shop.example.com/api/orders", 1),
+            ("http://shop.example.com/API/", 1),
+            ("https://shop.example.com", 1),
+            ("example.com:8443/api", 1),
+            ("example.com/api/orders", 1),
+            ("POST /api/orders", 2),
+            ("post example.com:8443/api", 1),
+            ("POST https://shop.example.com/", 1),
+            ("api/orders", 2),
+            ("GET /api/orders", 0),
+            ("POST /orders", 0),
+            ("https://other.example.com/api/orders", 0),
+            ("https://", 0),
+        ] {
+            let filters = ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            };
+            assert_eq!(store.list(&filters).await.len(), count, "{query}");
+        }
     }
 
     #[test]
