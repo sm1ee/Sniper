@@ -660,12 +660,15 @@ impl Still {
     }
 
     /// Takes the pieces of an answer without a name that an app can have. False
-    /// when less than half of them hold still.
+    /// when it is another page, or less than half of it holds still.
     fn learn(&mut self, pieces: Pieces) -> bool {
-        self.steady.retain(|it| pieces.contains(it));
-        let is_enough = self.steady.len() * 2 >= pieces.len();
+        let steady: Pieces = self.steady.intersection(&pieces).cloned().collect();
+        if steady.len() * 2 < pieces.len().max(self.steady.len()) {
+            return false;
+        }
+        self.steady = steady;
         self.known.extend(pieces);
-        is_enough
+        true
     }
 
     fn is_news(&self, (came, piece): &(bool, String)) -> bool {
@@ -683,12 +686,17 @@ impl Still {
         news
     }
 
-    /// What two answers to the same names share. The rest changes by itself.
+    /// What two answers to the same names share. The rest changes by itself, but for
+    /// a whole page that came in the place of this one.
     fn both(&mut self, one: &News, other: &News) -> News {
-        for (came, piece) in one.symmetric_difference(other) {
-            match came {
-                true => _ = self.known.insert(piece.clone()),
-                false => _ = self.steady.remove(piece),
+        let odd: Vec<_> = one.symmetric_difference(other).cloned().collect();
+        let gone = odd.iter().filter(|(came, _)| !came).count();
+        if gone * 2 <= self.steady.len() {
+            for (came, piece) in odd {
+                match came {
+                    true => _ = self.known.insert(piece),
+                    false => _ = self.steady.remove(&piece),
+                }
             }
         }
         one.intersection(other).cloned().collect()
@@ -816,15 +824,23 @@ impl Run {
     /// Asks for the page anew, as it is another one by now, or changes by itself.
     /// What was found by the old one has to show again.
     async fn renew(&mut self) -> Result<(), Ended> {
-        let (base, still) = first(&mut self.asker, true).await?;
-        if base.status != self.base.status {
-            self.asker.by_status = None;
-            // What stands in front lets nothing through any more, so no
-            // name would do anything from here on.
-            let status = base.status.unwrap_or_default();
-            return Err(format!("the request as it is answers {status} now"));
+        let by_status = self.asker.by_status;
+        // What stands in front can let nothing through any more, or answer 200 with a
+        // page of its own. By that no name would do anything from here on.
+        let renewed = match first(&mut self.asker, true).await {
+            Ok((base, _)) if base.status != self.base.status => {
+                let status = base.status.unwrap_or_default();
+                Err(format!("the request as it is answers {status} now"))
+            }
+            Ok((base, Some(_))) if !self.is_like(&base).await => {
+                Err("the request as it is gets another page now".to_string())
+            }
+            renewed => renewed,
+        };
+        if renewed.is_err() {
+            self.asker.by_status = by_status;
         }
-        (self.base, self.still) = (base, still);
+        (self.base, self.still) = renewed?;
         let found = std::mem::take(&mut self.found).into_iter();
         let (again, sure): (Vec<_>, _) =
             found.partition(|it| it.1 == Does::Changes(self.base.status));
@@ -843,14 +859,21 @@ impl Run {
         ended
     }
 
-    /// Takes the answer to made-up names for what the page does by itself.
-    async fn learn(&mut self, answer: &Answer) {
-        let Some(mut still) = self.still.take() else {
-            return;
-        };
-        let pieces = pieces_of(answer).await;
-        let is_enough = pieces.is_some_and(|it| still.learn(it));
-        self.still = is_enough.then_some(still);
+    /// Whether an answer has at least half of the page.
+    async fn is_like(&self, answer: &Answer) -> bool {
+        match (pieces_of(&self.base).await, pieces_of(answer).await) {
+            (Some(was), Some(now)) => was.intersection(&now).count() * 2 >= was.len(),
+            _ => true,
+        }
+    }
+
+    /// Takes the answer to made-up names for what the page does by itself. False when
+    /// it is another page by now.
+    async fn learn(&mut self, answer: &Answer) -> bool {
+        match (&mut self.still, pieces_of(answer).await) {
+            (Some(still), Some(pieces)) => still.learn(pieces),
+            (still, _) => still.is_none(),
+        }
     }
 
     async fn news(&self, answer: &Answer) -> News {
@@ -989,11 +1012,11 @@ impl Run {
         }
         Ok(match self.is_plain(&answer).await {
             Some(true) => {
-                self.learn(&answer).await;
+                let holds = self.learn(&answer).await;
                 // A page that lists the names has the known ones too.
                 let body = text(answer.response.as_ref()).unwrap_or_default();
                 let body = without_sent(&body, &SENT);
-                if names.iter().any(|it| body.contains(&**it)) {
+                if !holds || names.iter().any(|it| body.contains(&**it)) {
                     self.still = None;
                 }
                 None
@@ -1189,7 +1212,9 @@ impl Run {
                 Some(Does::Changes(_)) if !is_its_own => return Ok(Alone::Moved),
                 Some(Does::ComesBack(_)) => does = None,
                 None if moves && does.is_none() => {
-                    self.learn(&others.0).await;
+                    if !self.learn(&others.0).await {
+                        return Ok(Alone::Moved);
+                    }
                     let news = self.news(&its.0).await;
                     let Some(still) = &mut self.still else {
                         return Ok(Alone::Nothing);

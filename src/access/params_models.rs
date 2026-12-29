@@ -8,7 +8,9 @@ use super::*;
 
 const RUNS: usize = 20;
 /// Of these, how many have to say the first sentence of a page.
-const USUAL: usize = 5;
+const USUAL: usize = 12;
+/// The same for a page that is another one for ten requests: a run can see that or not.
+const USUAL_OF_TEN: usize = 5;
 
 /// What one request of a run asks a page for.
 struct Look<'a> {
@@ -137,6 +139,8 @@ const EACH: &str = "Stopped: each unknown name changes the answer.";
 const CUT: &str = "Stopped after * of * names: all that was counted went out.*";
 const FAILS: &str = "Stopped*: the request as it is answers 502.*";
 const MOVES_ALL: &str = "Stopped*: the page changes by itself.*";
+const BY_STATUS: &str = "*Only the status was compared: the page changes by itself.";
+const UNLIKE: &str = "Stopped*: the request as it is gets another page now.*";
 const REFUSED: &str = "Stopped*: the request as it is answers 403 now.*";
 const REFUSED_FIRST: &str = "Stopped: the page changes by itself.";
 const ENOUGH: &str = "Stopped*: the server answers 429.*";
@@ -588,11 +592,55 @@ const MODELS: &[Model] = &[
         },
     ),
     query(
+        "another page for good",
+        (1, 1),
+        90,
+        &[UNLIKE, ONE, ONE_MOVED, BY_STATUS],
+        |it| match blocked(it, true) {
+            true => with_status(200, ROBOT),
+            false => shop(it, "").into(),
+        },
+    ),
+    query(
+        "another page for ten requests",
+        (1, 1),
+        90,
+        &[ONE, ONE_MOVED, UNLIKE, BY_STATUS],
+        |it| match blocked(it, false) {
+            true => with_status(200, ROBOT),
+            false => shop(it, "").into(),
+        },
+    ),
+    query(
+        "another JSON for good",
+        (1, 1),
+        90,
+        &[UNLIKE, ONE, ONE_MOVED, BY_STATUS],
+        |it| {
+            let known: Vec<_> = it.known().into_iter().map(|it| it.0).collect();
+            let page = json!({ "items": ["Red", "Blue"], "page": 1, "more": known });
+            match blocked(it, true) {
+                true => json!({ "error": "Too many requests" }).to_string().into(),
+                false => page.to_string().into(),
+            }
+        },
+    ),
+    query(
         "a 403 for good",
         (1, 1),
         90,
         &[REFUSED, ONE, ONE_MOVED, REFUSED_FIRST],
         |it| match blocked(it, true) {
+            true => with_status(403, ROBOT),
+            false => shop(it, "").into(),
+        },
+    ),
+    query(
+        "a 403 for ten requests",
+        (1, 1),
+        90,
+        &[ONE, ONE_MOVED, REFUSED, REFUSED_FIRST],
+        |it| match blocked(it, false) {
             true => with_status(403, ROBOT),
             false => shop(it, "").into(),
         },
@@ -609,6 +657,19 @@ const MODELS: &[Model] = &[
                 reply
             }
             false => shop(it, "").into(),
+        },
+    ),
+    query(
+        "another page for good, and a counter",
+        (1, 1),
+        90,
+        &[UNLIKE, ONE_MOVED, BY_STATUS],
+        |it| match blocked(it, true) {
+            true => with_status(200, ROBOT),
+            false => {
+                let count = 990 + it.asked.at * 3;
+                shop(it, &format!("<p>{count} people look at this</p>")).into()
+            }
         },
     ),
 ];
@@ -661,7 +722,9 @@ async fn run(app: Arc<App>, id: Uuid, model: &'static Model, run: usize) -> (usi
     };
     let is_fine = ran.values.iter().all(is_right)
         && ran.sent <= model.most
-        && model.says.iter().any(|it| is_said(it, &ran.says));
+        && model.says.iter().any(|it| is_said(it, &ran.says))
+        // Bodies were compared up to there.
+        && !is_said("Stopped* now.*Only the status*", &ran.says);
     let is_usual = is_said(model.says[0], &ran.says);
     let wrong = match is_fine {
         true => String::new(),
@@ -698,7 +761,11 @@ async fn each_page_has_the_result_that_it_must_have() {
             model.what,
             sent.iter().sum::<usize>() / RUNS
         );
-        if usual < USUAL {
+        let least = match model.what.ends_with("for ten requests") {
+            true => USUAL_OF_TEN,
+            false => USUAL,
+        };
+        if usual < least {
             wrong.push(format!(
                 "{}: only {usual} say {}",
                 model.what, model.says[0]
