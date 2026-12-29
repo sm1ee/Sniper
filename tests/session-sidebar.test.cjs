@@ -464,7 +464,10 @@ for (const failing of [false, true]) test(`a new group's name ${failing ? "stays
   assert.equal(els.sessionSidebarNewGroupButton.classList.contains("hidden"), true, "the field takes the place of its row");
   assert.equal(closed, 1, "the new-session field gives way: the two look alike");
   els.sessionSidebarGroupName.value = "  acme  ";
-  const outcome = await context.submitSidebarGroupName().then(() => "moved", error => error.message);
+  // Save pressed twice said that the group was not found.
+  const pressed = context.submitSidebarGroupName(), again = context.submitSidebarGroupName();
+  const outcome = await pressed.then(() => "moved", error => error.message);
+  await again;
   assert.deepEqual(moved, [["s1", "acme"]]);
   assert.equal(outcome, failing ? "refused" : "moved");
   // A group a person named is the list's to keep, once a session is in it.

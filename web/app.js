@@ -12560,11 +12560,19 @@ async function submitSidebarGroupName() {
   // Default is the list's name for no group: a second one is not made.
   const name = typed.toLowerCase() === "default" ? null : typed;
   const edit = sidebarGroupEdit;
-  if (typed && edit?.session) {
-    await moveSessionToGroup(edit.session, name);
-    if (name) keepSessionGroup(name);
-  } else if (typed && edit?.group && name !== edit.group) await renameSessionGroup(edit.group, name);
-  else if (name && edit?.create) keepSessionGroup(name);
+  // Pressed twice: the name is on its way.
+  if (!edit) return;
+  sidebarGroupEdit = null;
+  try {
+    if (typed && edit.session) {
+      await moveSessionToGroup(edit.session, name);
+      if (name) keepSessionGroup(name);
+    } else if (typed && edit.group && name !== edit.group) await renameSessionGroup(edit.group, name);
+    else if (name && edit.create) keepSessionGroup(name);
+  } catch (error) {
+    sidebarGroupEdit = edit;
+    throw error;
+  }
   closeSidebarGroupName();
 }
 
