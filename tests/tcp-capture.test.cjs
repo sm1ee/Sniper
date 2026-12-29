@@ -767,3 +767,44 @@ test("history and detail say a connection came through the HTTP proxy, a passthr
   assert.match(f.get("tcpStreamMeta").textContent, /CONNECT tunnel from the HTTP proxy/);
 });
 
+
+// WebKit drops the focus of what is turned off or hidden, and the pane is hidden
+// for a moment while the new connection is read.
+for (const at of ["at once", "with the next frame"]) test(`Send of a TCP Replay leads by keys to the stream it made, or stays where it was: dropped ${at}`, async () => {
+  const f = fixture({ intercept: true }), { document } = f, send = f.get("tcpReplaySend"), body = {};
+  const list = f.get("tcpReplayMessages"), editor = () => list.children[0]?.children[0];
+  list.replaceChildren = (...rows) => { list.children = rows; };
+  const drops = (node, name, held) => {
+    let value = false;
+    Object.defineProperty(node, name, { get: () => value, set(next) { value = next; if (value && held().includes(document.activeElement)) document.activeElement = body; } });
+  };
+  document.body = body;
+  drops(send, "disabled", () => [send]);
+  f.get("tcpReplaySurface").contains = (node) => [send, editor()].includes(node);
+  if (at === "at once") drops(f.get("tcpReplaySurface"), "hidden", () => [send, editor()]);
+  const answer = async (path, data, ok) => { f.requests.filter(({ path: asked }) => asked.startsWith(path)).at(-1).resolve(data, ok); await tick(); };
+  const record = (id) => ({ id, target: "127.0.0.1:9000", status: "closed", durable: true, chunks: [{ sequence: 0, direction: "client_to_server", offset: 0, data_base64: "aGk=" }] });
+  let shown = 0;
+  const made = async (id, before) => {
+    await answer("/api/tcp/replay", record(id));
+    await answer("/api/tcp/status", status); await answer("/api/tcp/connections?", [record(id), record(before)]); await answer("/api/tcp/connections/" + before, record(before));
+    for (const row of f.get("tcpHistoryRows").children) row.scrollIntoView = () => { shown += row.dataset.tcpId === id; };
+    await answer("/api/tcp/connections/" + id, record(id));
+  };
+  f.controller.select("c1"); await answer("/api/tcp/connections/c1", record("c1"));
+  f.get("tcpReplayTab").listeners.click();
+
+  send.focus(); send.listeners.click();
+  await answer("/api/tcp/replay", "no", 502);
+  assert.equal(document.activeElement, send, "a send that failed can be sent again");
+
+  send.listeners.click(); await made("r1", "c1");
+  assert.equal(document.activeElement, f.get("tcpStreamTab"));
+  assert.equal(shown, 1, "the new connection's row is in view");
+
+  f.get("tcpReplayTab").listeners.click();
+  send.focus(); send.listeners.click();
+  const typed = editor(); typed.focus(); typed.value = "68 6f"; typed.listeners.input();
+  await made("r2", "r1");
+  assert.equal(document.activeElement, typed, "who types on is not interrupted");
+});

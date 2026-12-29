@@ -241,7 +241,12 @@
     // listener change went through: it can have opened the session's port.
     receiving = () => true, changed = () => {} }) {
     const replayController = createReplayController({ document, sessionId, writePath, request, onSent: async (record, typing) => {
-      await refresh(); await select(record.id); if (!typing) interceptController?.showStream();
+      const focused = document.activeElement, inPane = el("tcpReplaySurface").contains?.(focused);
+      await refresh(); await select(record.id); revealRow(record.id);
+      if (!typing) interceptController?.showStream();
+      // The pane is hidden while the connection is read, and WebKit drops the
+      // focus in it, now or with the next frame.
+      if (inPane && [focused, document.body].includes(document.activeElement)) (typing ? focused : el("tcpStreamTab")).focus({ preventScroll: true });
     } });
     const interceptController = intercept ? createInterceptController({ document, sessionId, readPath, writePath, request, formatSize,
       onChanged: () => refresh(), onReplay: () => replayController.load(detail) }) : null;
@@ -540,6 +545,9 @@
         }
       } catch (error) { if (owns()) text("tcpHistoryError", error.message); }
     }
+    function revealRow(id) {
+      Array.from(el("tcpHistoryRows").children).find(row => row.dataset.tcpId === id)?.scrollIntoView?.({ block: "nearest" });
+    }
     async function select(id) {
       selectedId = id; selection++; detail = null; renderList(); renderDetail();
       const stamp = snapshot();
@@ -776,7 +784,7 @@
       event.preventDefault();
       const id = shown[next].id;
       void select(id);
-      Array.from(el("tcpHistoryRows").children).find(row => row.dataset.tcpId === id)?.scrollIntoView?.({ block: "nearest" });
+      revealRow(id);
     });
     el("tcpDirection").addEventListener("change", renderDetail);
     el("tcpSplit").addEventListener("change", () => { el("tcpSplitDelimiter").hidden = el("tcpSplit").value !== "delimiter"; renderDetail(); });
@@ -1348,7 +1356,12 @@
       const form = () => JSON.stringify([messages, ...["tcpReplayHost", "tcpReplayPort"].map(id => el(id).value), el("tcpReplayTls").checked]);
       const submitted = form();
       // The rows stay: one may be typed in when the answer comes.
-      const setBusy = value => { busy = value; el("tcpReplaySend").disabled = busy; };
+      const button = el("tcpReplaySend"), focused = document.activeElement === button;
+      const setBusy = value => {
+        busy = value; button.disabled = busy;
+        // WebKit takes the focus from a button that is turned off.
+        if (!busy && focused && document.activeElement === document.body) button.focus({ preventScroll: true });
+      };
       setBusy(true); showError("");
       try {
         const response = await request(writePath("/api/tcp/replay", stamp.session), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
