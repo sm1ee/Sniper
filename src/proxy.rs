@@ -1374,11 +1374,15 @@ impl AskedName {
     fn of_plain_request(tunnel: &Authority, request: &Request<Incoming>) -> Option<Self> {
         let address = tunnel.host().trim_matches(['[', ']']);
         address.parse::<IpAddr>().ok()?;
-        let asked = match request.uri().authority() {
-            Some(authority) => authority.clone(),
-            None => request.headers().get(HOST)?.to_str().ok()?.parse().ok()?,
-        };
-        Self::in_tunnel_to(address, asked.host())
+        Self::in_tunnel_to(address, site_named_by(request)?.host())
+    }
+}
+
+/// The site that a request in a tunnel is for: `:authority`, or `Host` alone.
+fn site_named_by(request: &Request<Incoming>) -> Option<Authority> {
+    match request.uri().authority() {
+        Some(authority) => Some(authority.clone()),
+        None => request.headers().get(HOST)?.to_str().ok()?.parse().ok(),
     }
 }
 
@@ -6007,12 +6011,11 @@ where
     let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     let service = service_fn(move |mut request: Request<Incoming>| {
         request_came.store(true, Ordering::Relaxed);
-        let asked = match request.uri().authority() {
+        let over_h2 = request.version() == Version::HTTP_2;
+        let asked = match over_h2.then(|| site_named_by(&request)).flatten() {
             // The name that the server goes by, whatever TLS was asked for.
-            Some(name) if request.version() == Version::HTTP_2 => {
-                AskedName::in_tunnel_to(authority_in_tunnel.host(), name.host())
-            }
-            _ => asked.clone().or_else(|| {
+            Some(name) => AskedName::in_tunnel_to(authority_in_tunnel.host(), name.host()),
+            None => asked.clone().or_else(|| {
                 (scheme == "http")
                     .then(|| AskedName::of_plain_request(&authority_in_tunnel, &request))
                     .flatten()

@@ -821,6 +821,35 @@ async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
     }
 }
 
+// HTTP/2 lets a client say its site in `Host` alone. The site of the tunnel went
+// out as `:authority` beside that, and a server goes by `:authority`.
+#[tokio::test]
+async fn a_call_without_an_authority_goes_to_the_site_of_its_host() {
+    let origin = origin(false, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-host-alone").await;
+    let mut stream = tunnel(proxy, origin).await;
+    let asks = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/echo.Echo/Missing"),
+        ("host", "shop.example.com"),
+        ("content-type", "application/grpc"),
+    ];
+    let mut call = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    call.extend(frame(SETTINGS, 0, 0, &[]));
+    call.extend(head(END_STREAM, 1, &asks));
+    stream.write_all(&call).await.unwrap();
+    let answered = |record: &TransactionRecord| record.response.is_some();
+    let record = record_that(&state, "/echo.Echo/Missing", answered).await;
+    let answer = record.response.unwrap().headers;
+    let read = |name: &str| Some(&*answer.iter().find(|it| it.name == name)?.value);
+    let named = format!("shop.example.com:{}", origin.port());
+    assert_eq!(read("x-authority"), Some(&*named));
+    assert_eq!(read("x-host"), None);
+    let says = format!("Sent as :authority {named}.");
+    assert!(record.notes.contains(&says), "{:?}", record.notes);
+}
+
 /// An upstream proxy that leads every tunnel to `origin`, answers any other
 /// request itself, and tells what it was asked for.
 async fn chain_to(origin: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<String>) {
