@@ -22,7 +22,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use rsa::pkcs8::EncodePublicKey;
 use serde::Deserialize;
@@ -634,9 +634,16 @@ impl CheckToken {
             .fold(request.request.clone(), |it, token| without(&it, token));
         let mut rest = elsewhere(&others, &address);
         rest.extend(shared);
-        let now = Utc::now().timestamp() as f64;
-        for token in all.iter().filter(|it| it.ends() < now) {
-            // What renews it is good for one use, and this sends it many times.
+        let has_ended = |it: &Token, at: DateTime<Utc>| it.ends() < at.timestamp() as f64;
+        let (ended, good): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|it| has_ended(it, Utc::now()));
+        // What renews a token is good for one use. Nothing renewed one that had ended
+        // before the answer came, and no server reads that one.
+        let mut answer = captured.response.iter().flat_map(|it| &it.headers);
+        let is_renewed = answer.any(|it| it.name.eq_ignore_ascii_case("set-cookie"));
+        let is_of_before = |it: &Token| !is_renewed && has_ended(it, captured.started_at);
+        let goes_on = !good.is_empty() && ended.iter().all(is_of_before);
+        if let Some(token) = ended.first().filter(|_| !goes_on) {
             let mut others = Beside::all(&request.request, std::slice::from_ref(token));
             others.retain(|it| it.may_sign_in);
             if !others.is_empty() {
@@ -646,9 +653,16 @@ impl CheckToken {
                 ));
             }
         }
-        let beside = Beside::all(&request.request, &all);
+        let tried = match goes_on {
+            true => {
+                rest.extend(ended.into_iter().flat_map(|it| it.places));
+                good
+            }
+            false => ended,
+        };
+        let beside = Beside::all(&request.request, &tried);
         let mut tokens = Vec::new();
-        for token in all {
+        for token in tried {
             let ways = ways(keys(session, &token, &place).await);
             tokens.push((token, ways));
         }
@@ -1285,7 +1299,9 @@ impl Run {
 
     async fn go(mut self) -> Result<Outcome, String> {
         let mut said = Said::of(self.look().await, self.sent)?;
-        if said.came != Came::Found && !self.plan.rest.is_empty() {
+        // Where nothing was tried, the reason for that says all.
+        let is_told = said.came == Came::Unclear && self.signed.is_none();
+        if said.came != Came::Found && !is_told && !self.plan.rest.is_empty() {
             said.came = Came::Unclear;
             said.says += &format!(" Not tried: {}.", self.plan.rest.join(", "));
         }

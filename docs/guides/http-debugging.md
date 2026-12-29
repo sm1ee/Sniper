@@ -1031,10 +1031,11 @@ it, or without another token, the result is unclear and no forged token goes out
 
 Of several tokens, the check tries the one that the answer needs, and then each other one
 that gets the answer by itself, three at most. One that ends after the first may renew it
-and is not tried. The result names each that was not, and is unclear then.
+and is not tried, and neither is one that had ended before the answer came. The result
+names each that was not, and is unclear then.
 
-The check does not start when a token has ended and something beside it may renew it, when
-both are in one cookie, or when the token stands in the address too.
+The check does not start when a token has ended since and something beside it may renew it,
+when both are in one cookie, or when the token stands in the address too.
 
 When the token is signed with a known secret, such as a published example, the result
 says so, and nothing is sent for that. The finding names the header or the cookie and the

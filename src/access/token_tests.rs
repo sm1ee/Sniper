@@ -1588,6 +1588,59 @@ async fn it_does_not_begin_where_it_can_only_do_harm() {
     );
 }
 
+/// A token that had ended when the answer came was not asked for. One that has
+/// ended since is what another one there may renew.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_token_keeps_no_other_one_from_being_tried() {
+    let ended = |claims: Value| signed(json!({ "alg": "HS256" }), claims, KEY);
+    let old = ended(json!({ "app": "legacy", "exp": 1700000000 }));
+    let bearer = format!("Bearer {}", adas());
+    let cookies = format!("legacy_jwt={old}; {SID}");
+    let sent = [("authorization", &*bearer), ("cookie", &*cookies)];
+    let site = Site::with(|it| me(it.token())).await;
+    let answer = site.tried(&Method::GET, &sent).await;
+    assert_eq!(answer["came"], "found", "{answer}");
+    let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
+    let answer = site.tried(&Method::GET, &sent).await;
+    let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie legacy_jwt.";
+    assert_eq!(
+        (&answer["came"], &answer["says"]),
+        (&json!("unclear"), &json!(says))
+    );
+
+    let site = Site::with(|_| refused()).await;
+    let answer = site.tried(&Method::GET, &sent).await;
+    assert_eq!(answer["says"], "Looks signed out.");
+
+    let before = site.app.sent().await.len();
+    let id = site.app.walk("/api/me", &sent).await;
+    let why =
+        "The token in the cookie legacy_jwt has ended, and cookie sid, authorization may renew it.";
+    let captured = site.app.session.store.get(id).await.unwrap();
+    let mut since = captured.clone();
+    (since.id, since.started_at) = (
+        Uuid::new_v4(),
+        chrono::DateTime::from_timestamp(1690000000, 0).unwrap(),
+    );
+    let mut renewed = captured;
+    renewed.id = Uuid::new_v4();
+    renewed
+        .response
+        .as_mut()
+        .unwrap()
+        .headers
+        .push(HeaderRecord {
+            name: "Set-Cookie".to_string(),
+            value: "sid=9c8b7a6d5e4f3a2b1c0d".to_string(),
+        });
+    for record in [since, renewed] {
+        let id = record.id;
+        site.app.session.store.insert(record).await;
+        assert_eq!(site.asked(id, false).await, Err(why.to_string()));
+    }
+    assert_eq!(site.app.sent().await.len(), before);
+}
+
 /// A value that has more than its token in it stays whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_that_shares_its_cookie_is_not_tried() {
