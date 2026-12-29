@@ -3654,6 +3654,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 "{label} found in response body. This may expose sensitive information to clients."
             );
             if label == "Password" {
+                let (mut refused, mut left) = (None, MOST_SEARCHED);
                 for span in password_response_matches(body, script, re, &connections) {
                     let text = &body[span.clone()];
                     // `"password":` of a user, and no setting in a string.
@@ -3666,6 +3667,14 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     let value = text.split_once([':', '=']).map_or(text, |it| it.1);
                     let value = value.trim_matches([' ', '\t', '"', '\'', '\\']);
                     let value = value.split('\\').next().unwrap_or(value);
+                    let sent = refused.get_or_insert_with(|| refused_with_a_password(record));
+                    if let Some(sent) = sent {
+                        left = left.saturating_sub(sent.len());
+                        // `password=…&next=/` of an address that comes back.
+                        if left > 0 && !sent.contains(value.split('&').next().unwrap_or(value)) {
+                            continue;
+                        }
+                    }
                     // An assistant streams what it writes, and a sample has a
                     // word that nobody uses. A note of a person can have one.
                     if !is_a_field && answer.is_a_stream_of_an_assistant()
@@ -4331,6 +4340,29 @@ fn password_candidate_looks_like_secret(captures: &regex::Captures<'_>, script: 
         value.split('&').next().unwrap_or(value)
     };
     password_value_looks_like_secret(value, quoted, script)
+}
+
+/// What a request sent, as it is and decoded, if a password was in it and the
+/// server refused it. `"password":"too_short"` of such an answer says what is
+/// wrong with it, but for a value that was sent.
+fn refused_with_a_password(record: &TransactionRecord) -> Option<String> {
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        // In a query, a form of either kind, JSON and XML.
+        Regex::new(r#"(?i)(?:password|passwd|pwd)[\w.%\]-]*["']?\s*[=:>\r\n]"#)
+            .expect("valid name of a field")
+    });
+    if !matches!(record.status, Some(400..=499)) {
+        return None;
+    }
+    let query = record.path.split_once('?').map_or("", |it| it.1);
+    let mut sent = format!("{query}\n{}", record.request.body_preview);
+    if !FIELD.is_match(&sent) {
+        return None;
+    }
+    for (_, value) in returned_input::values(&record.path, &record.request) {
+        sent = sent + "\n" + &value;
+    }
+    Some(sent)
 }
 
 /// `A,strength:E` and `null;const`: the scripts that stand in a page.
@@ -14442,6 +14474,69 @@ mod tests {
             assert_eq!(titles("text/yaml", &body).len(), 1, "{body}");
             let body = serde_json::json!({ "file": body }).to_string();
             assert_eq!(titles("application/json", &body).len(), 1, "{body}");
+        }
+    }
+
+    // `"password":"too_short"` was a high finding at the first weak password that
+    // somebody tried.
+    #[test]
+    fn what_is_wrong_with_the_password_that_was_sent_is_none() {
+        const JSON: &str = "application/json";
+        const FORM: &str = "application/x-www-form-urlencoded";
+        const PARTS: &str = "multipart/form-data; boundary=x";
+        let part =
+            "--x\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nabc\r\n--x--\r\n";
+        let (short, own) = (r#"{"email":"a","password":"abc"}"#, "Tr0ub4dor9Horse");
+        for (status, kind, sent, value, is_one) in [
+            (422, JSON, short, "too_short", false),
+            (400, JSON, short, "NotBlank", false),
+            (409, JSON, short, "compromised", false),
+            (400, FORM, "email=a&password=abc", "min-8-chars", false),
+            (422, FORM, "user%5Bpassword%5D=abc", "minlength", false),
+            (422, PARTS, part, "string.min", false),
+            (
+                400,
+                "text/xml",
+                "<a><password>abc</password></a>",
+                "min-8-chars",
+                false,
+            ),
+            // The one that was sent comes back, as it is or decoded.
+            (422, JSON, r#"{"password":"Tr0ub4dor9Horse"}"#, own, true),
+            (
+                422,
+                FORM,
+                "password=Tr0ub4dor%219Horse",
+                "Tr0ub4dor!9Horse",
+                true,
+            ),
+            (
+                422,
+                JSON,
+                r#"{"password":"Tr0ub4dor\"9"}"#,
+                r#"Tr0ub4dor\"9"#,
+                true,
+            ),
+            // Nothing was refused, or no password was sent.
+            (200, JSON, short, "too_short", true),
+            (500, JSON, short, own, true),
+            (404, JSON, r#"{"email":"a"}"#, own, true),
+            (404, "", "", own, true),
+            (400, FORM, "grant_type=password&code=1", own, true),
+            (
+                404,
+                FORM,
+                "password=Tr0ub4dor9Horse&a=1",
+                "Tr0ub4dor9Horse&amp;a=1",
+                true,
+            ),
+        ] {
+            let body = format!(r#"{{"message":"no","errors":{{"password":"{value}"}}}}"#);
+            let headers = vec![("content-type", kind)];
+            let mut record = make_record(headers, vec![("content-type", JSON)], &body, status);
+            record.request.body_preview = sent.into();
+            let found = findings_for_rule(&record, "disclosure");
+            assert_eq!(found.len(), usize::from(is_one), "{status} {sent}: {body}");
         }
     }
 
