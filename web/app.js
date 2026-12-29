@@ -3237,6 +3237,7 @@ function bindEvents() {
     // One pressed in the Agent panel or in the session list is not for the tool.
     if (
       !event.defaultPrevented &&
+      !event.repeat &&
       (event.metaKey || event.ctrlKey) &&
       !event.altKey &&
       event.key === "Enter" &&
@@ -39574,6 +39575,13 @@ function onRowMenuKey(event) {
   row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
 }
 document.addEventListener("keydown", onRowMenuKey);
+
+// Enter that is held down presses a button once: Forward has the focus again for
+// the next message, and would send what nobody has read.
+function onHeldEnter(event) {
+  if (event.repeat && event.key === "Enter" && event.target.closest?.("button")) event.preventDefault();
+}
+document.addEventListener("keydown", onHeldEnter, true);
 
 // ↑/↓ walk the menu that is open; the list behind it took them before. The
 // menus a button opens have keys of their own.

@@ -154,3 +154,17 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
   }
   assert.deepEqual(press({ historyTableBody: list("http", { chosen: false }) }), [[], false]);
 });
+
+// Forward keeps the focus for the message after it.
+test("Enter that is held down presses a button once", () => {
+  const { onHeldEnter } = loadFunctions(["onHeldEnter"], {});
+  const taken = (event) => {
+    let is = false;
+    onHeldEnter({ key: "Enter", repeat: true, target: { closest: (query) => query === "button" }, preventDefault() { is = true; }, ...event });
+    return is;
+  };
+  assert.equal(taken(), true);
+  assert.equal(taken({ repeat: false }), false);
+  assert.equal(taken({ key: "ArrowDown" }), false);
+  assert.equal(taken({ target: { closest: () => null } }), false);
+});
