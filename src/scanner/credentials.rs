@@ -2467,6 +2467,9 @@ mod tests {
             (JSON, r#"{"id":7,"author":"ann","body":"Try this:\n```\nsshpass -p Birch_Stove88 ssh a\n```"}"#, ""),
             (HTML, "<p>Run it:</p><pre>sshpass -p Birch_Stove88 ssh ann@example.com</pre>", ""),
         ]);
+        // Sealed Secrets of Kubernetes, and the KMS of Google.
+        let [sealed, of_google] =
+            ["AgBy3i4O", "CiQAk7Qx"].map(|it| it.to_string() + &"J8sK2mPq7Vx".repeat(6));
         // A flag, a link, a template, a rule, a label, the name of a picture.
         for (name, value) in [
             ("reset_password", "d-f43daeeaef504760851f727007e0b5d0"),
@@ -2488,6 +2491,12 @@ mod tests {
             ("DB_PASSWORD_LABEL_PASSWORD", "Kennwort-DB*"),
             // What Jasypt, WebLogic, KMS, .NET and ejson encrypted, and a place.
             ("DB_PASSWORD", "ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)"),
+            (
+                "DB_PASSWORD",
+                "ENC[AES256_GCM,data:8f2kQ0zXw1aa,iv:3bT7yN5cVg==,tag:x9mZ1Yt2,type:str]",
+            ),
+            ("DB_PASSWORD", &sealed),
+            ("DB_PASSWORD", &of_google),
             ("DB_PASSWORD", "{AES256}8f2kQ0zXw1aa3bT7yN5cVg=="),
             (
                 "DB_PASSWORD",

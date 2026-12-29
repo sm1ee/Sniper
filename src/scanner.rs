@@ -4577,10 +4577,12 @@ fn secret_candidate_is_masked(value: &str) -> bool {
 /// Whether a value is a password as a vault or a framework has encrypted it, or
 /// names the place where it is.
 fn is_an_encrypted_value(value: &str) -> bool {
-    // Jasypt, ejson, the KMS of AWS, .NET, and a parameter of AWS.
-    ["ENC(", "EJ[", "AQICAH", "CfDJ8", "ssm:"]
+    // Jasypt, SOPS, ejson, the KMS of AWS, .NET, and a parameter of AWS.
+    ["ENC(", "ENC[", "EJ[", "AQICAH", "CfDJ8", "ssm:"]
         .iter()
         .any(|it| value.starts_with(it))
+        // Sealed Secrets, and the KMS of Google.
+        || value.len() > 60 && ["AgA", "AgB", "CiQ"].iter().any(|it| value.starts_with(it))
         // WebLogic, Jenkins and Spring: `{AES}...`.
         || value
             .strip_prefix('{')
