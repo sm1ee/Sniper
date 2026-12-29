@@ -324,7 +324,8 @@ pub(super) fn finding(
 
 /// Whether a text only quotes the error: in a string of JSON behind a new
 /// paragraph or in code, as in an answer of a forum or of an assistant, or a
-/// part of what MySQL says, which always names its manual.
+/// part of what MySQL says, which always names its manual. A driver can put the
+/// query before its error, with each name of it in backticks.
 fn is_quoted(body: &str, error: &aho_corasick::Match) -> bool {
     let (before, after) = (&body[..error.start()], &body[error.end()..]);
     if body[error.range()] == *SQL_ERRORS[0] && !after.starts_with("; check the manual") {
@@ -338,9 +339,12 @@ fn is_quoted(body: &str, error: &aho_corasick::Match) -> bool {
         .rmatch_indices('"')
         .find(|(at, _)| !before[from..from + at].ends_with('\\'))
         .map_or(&before[from..], |(at, _)| &before[from + at..]);
-    ["`", "<pre", "<code", r"\u003cpre", r"\u003ccode", r"\n\n"]
-        .iter()
-        .any(|sign| string.contains(sign))
+    // Prisma puts its own call and two new lines before each.
+    !string.contains("Invalid `prisma.")
+        && (string.matches('`').count() % 2 == 1
+            || ["<pre", "<code", r"\u003cpre", r"\u003ccode", r"\n\n"]
+                .iter()
+                .any(|sign| string.contains(sign)))
 }
 
 /// The name of the first value in the request that has a sign with which a
@@ -627,6 +631,22 @@ mod tests {
             (
                 JSON,
                 json!({ "html": format!("<div class=error>{mysql}</div>") }).to_string(),
+                true,
+            ),
+            // knex puts the query before it, and Prisma its own call and a code
+            // that opens there.
+            (
+                JSON,
+                json!({ "message": format!("select * from `items` where `shop` = 7 order by price) - {mysql}") })
+                    .to_string(),
+                true,
+            ),
+            (
+                JSON,
+                json!({ "errors": [{ "message": format!(
+                    "\nInvalid `prisma.$queryRawUnsafe()` invocation:\n\n\nRaw query failed. Code: `42601`. Message: `ERROR: {quoted}`"
+                ) }] })
+                .to_string(),
                 true,
             ),
             ("text/plain", format!("query failed: {mysql}"), true),
