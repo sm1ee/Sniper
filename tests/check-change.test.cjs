@@ -263,6 +263,19 @@ test("a ticked field is looked for on the own page of who sends it, unless anoth
   assert.equal(it.look.value, "r7");
 });
 
+test("a look that was chosen by itself stays while it is listed", async () => {
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields }));
+  assert.equal(it.look.value, "r8");
+  // The newest is a page of user B, and this goes out as user A.
+  it.as.value = "written";
+  await it.as.listeners.change();
+  assert.equal(it.look.value, "r8");
+  assert.equal(it.asked.at(-1)[1].look, "r8", "the fields are of that look");
+  it.as.value = "as:user A";
+  await it.as.listeners.change();
+  assert.equal(it.look.value, "r9");
+});
+
 test("a field without a value starts empty, and takes whatever is typed", async () => {
   const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields: [{ name: "role" }] }));
   const [label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
