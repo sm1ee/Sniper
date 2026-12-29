@@ -1736,7 +1736,19 @@ async fn a_websocket_that_another_site_can_open() {
             false => socket(asked, false),
         }
     }
-    let table: [(&str, Shop, &str, &str, &str, &str); 29] = [
+    /// The second message comes once the server has looked up the origin.
+    fn goes_on(asked: &Asked, text: &str) -> Response {
+        let later = Some((100, said(text).frames));
+        match asked.is_in() {
+            true => Speaks {
+                later,
+                ..said(HELLO)
+            }
+            .on(asked),
+            false => socket(asked, false),
+        }
+    }
+    let table: [(&str, Shop, &str, &str, &str, &str); 33] = [
         ("any", |it| socket(it, it.is_in()), "/live", NONE, "high", ANY),
         (
             "it greets, and hangs up on another origin a moment later",
@@ -1835,7 +1847,42 @@ async fn a_websocket_that_another_site_can_open() {
             "high",
             ANY,
         ),
+        (
+            "it greets, and then gives the data",
+            |it| goes_on(it, r#"{"orders":[1042,1043]}"#),
+            "/live",
+            NONE,
+            "high",
+            ANY,
+        ),
+        (
+            "it greets, and then a clock goes on",
+            |it| goes_on(it, &format!(r#"{{"tick":{}}}"#, 7001 + it.count)),
+            "/live",
+            NONE,
+            "high",
+            ANY,
+        ),
         // The ways to be wrong.
+        (
+            "it greets, and then refuses another origin",
+            |it| goes_on(it, if is_own(it) { r#"{"orders":[1042]}"# } else { r#"{"error":"origin"}"# }),
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there: its later messages are not the person's.",
+        ),
+        (
+            "it greets, and says no more to another origin",
+            |it| match is_own(it) || !it.is_in() {
+                true => goes_on(it, r#"{"orders":[1042]}"#),
+                false => said(HELLO).on(it),
+            },
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there: its later messages are not the person's.",
+        ),
         (
             "a first message of 5 MB for everybody",
             |it| begun(HELLO, 5 << 20).on(it),

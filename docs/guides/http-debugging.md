@@ -984,7 +984,8 @@ found when it opens for another site, and signed out it does not. Only the hands
 out, and no frame. Sniper listens for a second behind it, because many servers look at
 the cookie and the origin only once it is open, and hang up then. One that does the same
 signed out is unclear: it is public, or it signs in by its address, its first message, or
-the cookie later on.
+the cookie later on. So is one that says something else, or nothing more, to the other
+site behind its first message: many servers refuse there.
 
 A browser has to send the cookies that the answer needs, too. Sniper reads that from
 their `Set-Cookie` in HTTP history: with `SameSite=Lax`, `Strict` or none, or

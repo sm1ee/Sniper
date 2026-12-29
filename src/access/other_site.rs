@@ -36,8 +36,11 @@ use super::{
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
-    model::{EditableRequest, HeaderRecord, TransactionRecord, CHANGE_NOTE, OTHER_SITE_NOTE},
-    proxy::{is_websocket_upgrade_editable, HUNG_UP},
+    model::{
+        EditableRequest, HeaderRecord, MessageRecord, TransactionRecord, CHANGE_NOTE,
+        OTHER_SITE_NOTE,
+    },
+    proxy::{is_websocket_upgrade_editable, HUNG_UP, NEXT_MESSAGE},
     recheck::{self, is_cut, FindingCheck, Shows},
     response_changes::{compare, is_random, text, Change},
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
@@ -817,10 +820,57 @@ fn is_turned_away(row: &Row) -> bool {
     }
 }
 
+/// Cuts the row of a WebSocket to its first message, and gives the whole ones behind it.
+fn cut_to_first(row: &mut Row) -> Vec<String> {
+    let said = row.response.as_ref().map(|it| it.text_or_bytes());
+    let said = said.unwrap_or_default().into_owned();
+    let mut all: Vec<_> = said.split(NEXT_MESSAGE).map(str::to_string).collect();
+    if all.len() > 1 && is_cut(row) {
+        all.pop();
+    }
+    let later = all.split_off(1);
+    if said.len() > all[0].len() {
+        if let Some(response) = &mut Arc::make_mut(row).response {
+            let first = MessageRecord::from_headers_and_body(
+                &HeaderMap::new(),
+                all[0].as_bytes(),
+                all[0].len(),
+            );
+            let headers = std::mem::take(&mut response.headers);
+            *response = MessageRecord { headers, ..first };
+        }
+    }
+    later
+}
+
 /// `judge`, for bodies that take a while to read, and for WebSockets: whether it
-/// opens and stays open, and the first message where the server sends one.
+/// opens and stays open, and the first message where the server sends one. Behind that a
+/// server can still refuse, so a later one that only the person gets leaves it unclear.
 async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<String>) {
     let ([mut first, mut again], mut other) = (own.map(Arc::clone), Arc::clone(other));
+    if first.status != Some(101) {
+        return judged_by_first(first, again, other, nobody).await;
+    }
+    let [own, same, its] = [&mut first, &mut again, &mut other].map(cut_to_first);
+    let judged = judged_by_first(first, again, other, nobody).await;
+    let is_none = its.is_empty() && !own.is_empty() && !same.is_empty();
+    let mut all = own.iter().zip(&same).zip(&its);
+    let is_another = is_none || all.any(|((own, same), its)| own == same && own != its);
+    match judged.0 == Verdict::Same && is_another {
+        true => (
+            Verdict::Unclear,
+            Some("its later messages are not the person's".to_string()),
+        ),
+        false => judged,
+    }
+}
+
+async fn judged_by_first(
+    mut first: Row,
+    mut again: Row,
+    mut other: Row,
+    nobody: bool,
+) -> (Verdict, Option<String>) {
     if first.status == Some(101) {
         let verdict = match (is_open(&first), is_open(&other)) {
             (true, true) => None,

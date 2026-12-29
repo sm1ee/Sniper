@@ -11091,9 +11091,11 @@ pub(crate) fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
 /// How long a server gets to speak behind its 101. Many look at the cookie and
 /// at the origin only there, some after a first message, and hang up on who may not.
 const LISTENS_FOR: Duration = Duration::from_secs(1);
-/// The most that is kept of its first message. All handshakes keep as much, or the
-/// beginnings of one message would be different texts.
+/// The most that is kept of its messages. All handshakes keep as much, or the beginnings
+/// of one message would be different texts.
 const MOST_HEARD: usize = 1 << 20;
+/// Stands between two of them. JSON has no such sign in a text.
+pub(crate) const NEXT_MESSAGE: &str = "\n\u{1e}";
 /// How the note of a row begins whose WebSocket the server hung up on. The code
 /// and the reason of a close frame stand behind it.
 pub(crate) const HUNG_UP: &str = "The server closed the WebSocket at once";
@@ -11101,10 +11103,13 @@ pub(crate) const HUNG_UP: &str = "The server closed the WebSocket at once";
 /// What a server says by itself behind its 101.
 #[derive(Default)]
 struct Spoken {
-    /// Its first message, whether that has ended, and whether some of it was not kept.
-    message: Vec<u8>,
+    /// Its messages, whether the first has ended, and whether some of that was not kept.
+    kept: Vec<u8>,
     is_over: bool,
     is_cut: bool,
+    /// Where the last whole one ends, and whether there was room for all so far.
+    whole: usize,
+    is_full: bool,
     hung_up: Option<String>,
     /// What is still to come of a frame of data, and whether it ends a message.
     left: usize,
@@ -11112,6 +11117,20 @@ struct Spoken {
 }
 
 impl Spoken {
+    fn keep(&mut self, came: &[u8]) {
+        let room = MOST_HEARD - self.kept.len();
+        self.kept.extend_from_slice(&came[..came.len().min(room)]);
+        self.is_full |= came.len() > room;
+    }
+
+    /// The first message, as much of it as there is, and the whole ones behind it.
+    fn messages(&self) -> &[u8] {
+        match self.is_over && !self.is_cut {
+            true => &self.kept[..self.whole],
+            false => &self.kept,
+        }
+    }
+
     /// Takes the frames that have come out of `read`.
     fn hear(&mut self, read: &mut Vec<u8>) {
         use tokio_tungstenite::tungstenite::protocol::frame::{
@@ -11120,17 +11139,20 @@ impl Spoken {
         };
         while self.hung_up.is_none() {
             let came = read.len().min(self.left);
-            if !self.is_over {
-                let kept = came.min(MOST_HEARD - self.message.len());
-                self.message.extend_from_slice(&read[..kept]);
-                self.is_cut |= kept < came;
-            }
+            self.keep(&read[..came]);
             read.drain(..came);
             self.left -= came;
             if self.left > 0 {
                 return;
             }
-            self.is_over |= self.is_last;
+            if self.is_last {
+                if !self.is_over {
+                    (self.is_over, self.is_cut) = (true, self.is_full);
+                }
+                if !self.is_full {
+                    self.whole = self.kept.len();
+                }
+            }
             let mut rest = std::io::Cursor::new(&*read);
             let Ok(Some((head, length))) = FrameHeader::parse(&mut rest) else {
                 return;
@@ -11139,6 +11161,9 @@ impl Spoken {
             let length = usize::try_from(length).unwrap_or(usize::MAX);
             if let OpCode::Data(_) = head.opcode {
                 read.drain(..from);
+                if self.is_last {
+                    self.keep(NEXT_MESSAGE.as_bytes());
+                }
                 (self.left, self.is_last) = (length, head.is_final);
                 continue;
             }
@@ -11245,13 +11270,19 @@ pub(crate) async fn send_handshake(
             let heard = listen(it).await;
             // The row has the time of the answer.
             meta.started += from.elapsed();
-            if !heard.message.is_empty() {
-                notes.push("The body is the first message of the server.".to_string());
+            let said = Bytes::copy_from_slice(heard.messages());
+            if !said.is_empty() {
+                let next = NEXT_MESSAGE.as_bytes();
+                let more = said.windows(next.len()).filter(|it| *it == next).count();
+                notes.push(match more {
+                    0 => "The body is the first message of the server.".to_string(),
+                    _ => format!("The body is the first {} messages of the server.", more + 1),
+                });
             }
             notes.extend(heard.hung_up.map(|why| format!("{HUNG_UP}{why}.")));
-            let is_whole = heard.is_over && !heard.is_cut || heard.message.is_empty();
+            let is_whole = heard.is_over && !heard.is_cut || said.is_empty();
             let status = StatusCode::SWITCHING_PROTOCOLS;
-            (status, headers, heard.message.into(), is_whole)
+            (status, headers, said, is_whole)
         }
         Err(UpstreamWebSocketConnectError::Http {
             status,
@@ -18749,13 +18780,22 @@ mod tests {
             }
             said
         }
-        // The frames, the first message, whether it is whole, and the close.
-        let table: [(&[u8], &str, bool, Option<&str>); 10] = [
+        // The frames, the messages, whether the first is whole, and the close.
+        let table: [(&[u8], &str, bool, Option<&str>); 13] = [
             (b"", "", false, None),
             (b"\x81\x05hello", "hello", true, None),
             (b"\x81\x05hel", "hel", false, None),
             (b"\x81", "", false, None),
-            (b"\x81\x02hi\x81\x02ho", "hi", true, None),
+            (b"\x81\x02hi\x81\x02ho", "hi\n\x1eho", true, None),
+            // One that the second cut is none.
+            (b"\x81\x02hi\x81\x02ho\x81\x02h", "hi\n\x1eho", true, None),
+            (b"\x81\x02hi\x01\x02ho", "hi", true, None),
+            (
+                b"\x81\x02hi\x89\x00\x01\x01h\x89\x00\x80\x01o\x88\x00",
+                "hi\n\x1eho",
+                true,
+                Some(""),
+            ),
             // In two parts, with a ping between them.
             (b"\x01\x02he\x89\x01x\x80\x03llo", "hello", true, None),
             (b"\x88\x06\x11\x31wait", "", false, Some(": 4401 wait")),
@@ -18773,7 +18813,7 @@ mod tests {
             // At once, and byte by byte.
             for size in [read.len().max(1), 1] {
                 let said = heard(read, size);
-                assert_eq!(said.message, message.as_bytes(), "{read:x?}");
+                assert_eq!(said.messages(), message.as_bytes(), "{read:x?}");
                 assert_eq!(said.is_over && !said.is_cut, is_whole, "{read:x?}");
                 assert_eq!(said.hung_up.as_deref(), hung_up, "{read:x?}");
             }
@@ -18785,9 +18825,16 @@ mod tests {
         let read = [&b"\x81\x7f"[..], &length, &long, b"\x88\x02\x11\x33"].concat();
         for size in [70_001, 1_000_003, read.len()] {
             let said = heard(&read, size);
-            assert_eq!(said.message.len(), MOST_HEARD, "{size}");
+            assert_eq!(said.messages().len(), MOST_HEARD, "{size}");
             assert!(said.is_over && said.is_cut, "{size}");
             assert_eq!(said.hung_up.as_deref(), Some(": 4403"), "{size}");
+            // Behind a short one it is left out, and so is all that follows.
+            let said = heard(&[b"\x81\x02hi", &*read, b"\x81\x02ho"].concat(), size);
+            assert_eq!(
+                (said.messages(), said.is_cut),
+                (&b"hi"[..], false),
+                "{size}"
+            );
         }
     }
 
