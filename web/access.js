@@ -31,15 +31,13 @@
 
   // For one request, `asked` is how many choose to send it. `cache` is the most
   // that go out through a cache too.
-  function countsLine({ chosen, endpoints }, asked = 0, cache = 0) {
-    if (chosen === 1 && endpoints) {
-      if (cache) return `Sends at most ${count(2 + asked + cache, "request")}. ${LEAVES}`;
-      return asked ? `Sends ${count(2 + asked, "request")}` : "1 request";
-    }
+  function countsLine({ chosen, endpoints, left_out: leftOut }, asked = 0, cache = 0) {
     const requests = count(chosen, "request");
-    if (!endpoints) return `${requests}, none to check`;
-    const line = `${requests}, ${endpoints.toLocaleString()} after duplicates, GET, HEAD and GraphQL queries`;
-    return cache ? `${line}. At most ${cache.toLocaleString()} more through a cache. ${LEAVES}` : line;
+    if (!endpoints) return `${requests}, none to check: ${chosen === 1 ? leftOutLine(leftOut).replace(/^1 /, "") : leftOutLine(leftOut)}.`;
+    if (!asked) return "Choose one above.";
+    if (chosen === 1) return cache ? `At most ${count(2 + asked + cache, "request")}. ${LEAVES}` : `${count(2 + asked, "request")}.`;
+    const line = `${endpoints.toLocaleString()} of ${requests}: GET, HEAD and GraphQL queries, no duplicates.`;
+    return cache ? `${line} At most ${cache.toLocaleString()} more through a cache. ${LEAVES}` : line;
   }
 
   const nameOfColumn = (column) => COLUMNS[column] || column.slice(3);
@@ -163,6 +161,7 @@
         mine.counts = counts;
         const on = new Map(boxes().map((box) => [box.value, box.checked]));
         els.Whom.replaceChildren(
+          element("span", "recon-help", "Send as"),
           ...counts.accounts.map((name) => box(`as:${name}`, name, on.get(`as:${name}`) || false)),
           box(NOBODY, "Signed out", on.get(NOBODY) ?? true),
           ...(counts.cache_requests ? [box(CACHE, "Through a cache", on.get(CACHE) || false)] : []),
@@ -176,20 +175,23 @@
     // For the request with this id, or for all that HTTP history shows.
     async function ask(id) {
       const mine = asked = { session: app.sessionId(), id, all: [], requests: [], counts: null, busy: false, focus: document.activeElement };
-      els.Which.replaceChildren();
+      const row = app.row(id), cancel = els.Form.querySelector("[data-close]");
+      const what = row ? `${row.method} ${nameOf({ ...row, path: row.path.split("?")[0] })}` : "This request";
+      els.Which.replaceChildren(element("p", "recon-help", what));
       els.Whom.replaceChildren();
       drawForm();
       els.Modal.classList.remove("hidden");
-      els.Form.querySelector("[data-close]").focus();
+      cancel.focus();
       try {
         const { ids, more } = await app.shownRequests();
         if (asked !== mine) return;
         mine.all = ids;
         if (ids.length > 1) {
           const label = `${more ? "The first" : "All"} ${ids.length.toLocaleString()} shown in HTTP`;
-          els.Which.replaceChildren(box("one", "This request", true, "radio"), box("all", label, false, "radio"));
+          els.Which.replaceChildren(box("one", what, true, "radio"), box("all", label, false, "radio"));
         }
         await choose("one");
+        if (asked === mine && !els.Start.disabled && document.activeElement === cancel) els.Start.focus();
       } catch (error) {
         if (asked === mine) drawForm(error.message);
       }

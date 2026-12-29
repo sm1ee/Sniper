@@ -20621,6 +20621,7 @@ function accessHost() {
       renderToolPanels();
     },
     menu: (event, id, answered) => openContextMenu(event.clientX, event.clientY, id, answered),
+    row: getHistoryItem,
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
     toast: showToast,
     record: loadTransactionRecordById,

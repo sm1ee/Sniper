@@ -11623,7 +11623,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .access-none { color: var(--text-dim); }
 .access-open { box-shadow: inset 0 0 0 1px var(--point-border); }
 .access-host { display: block; color: var(--text-dim); font-size: var(--font-xs); }
-.access-choices { display: grid; gap: 8px; }
+.access-choices { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .access-choices:empty { display: none; }
 .access-form { width: min(460px, 100%); }
 .access-form .modal-body { display: grid; gap: 14px; }

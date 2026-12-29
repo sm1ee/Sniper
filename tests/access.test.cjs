@@ -73,6 +73,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   const nodes = new Map(), sent = [], drawn = [], menus = [], painted = [], toasts = [];
   const get = (id) => nodes.get(id) || nodes.set(id, Object.assign(new Node(), { id })).get(id);
   const document = Object.assign(new Node("document"), { getElementById: get, createElement: (tag) => new Node(tag) });
+  Object.defineProperty(document, "activeElement", { get: () => Node.focused });
   for (const view of ["standing", "all"]) {
     const tab = new Node("button");
     tab.dataset.accessView = view;
@@ -104,6 +105,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     async shownRequests() { return { ids: shown, more: false }; },
     showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
     menu: (event, id, answered) => menus.push([id, answered]),
+    row: (id) => (id === "q2" ? { method: "GET", path: "/orders/2?page=1" } : null),
     restoreFocus: () => {},
     toast: (...said) => toasts.push(said),
     record: async (id) => ({ id, status: 200, response: {} }),
@@ -118,8 +120,10 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
 }
 
 test("the lines say how many requests there are and why the rest is left out", () => {
-  assert.equal(countsLine({ chosen: 143, endpoints: 61 }), "143 requests, 61 after duplicates, GET, HEAD and GraphQL queries");
-  assert.equal(countsLine({ chosen: 1, endpoints: 0 }), "1 request, none to check");
+  assert.equal(countsLine({ chosen: 143, endpoints: 61 }, 1), "61 of 143 requests: GET, HEAD and GraphQL queries, no duplicates.");
+  assert.equal(countsLine({ chosen: 1, endpoints: 1 }, 1), "3 requests.");
+  assert.equal(countsLine({ chosen: 1, endpoints: 0, left_out: { method: 1 } }), "1 request, none to check: not GET or HEAD.");
+  assert.equal(countsLine({ chosen: 52, endpoints: 0, left_out: { method: 2, static_file: 50 } }), "52 requests, none to check: 50 static files, 2 not GET or HEAD.");
   assert.equal(leftOutLine({ static_file: 12, duplicate: 40, out_of_scope: 1 }), "40 duplicates, 12 static files, 1 outside Scope");
   assert.equal(leftOutLine({ static_file: 1 }), "1 static file");
   // The same words as the server's.
@@ -132,10 +136,10 @@ test("the lines say how many requests there are and why the rest is left out", (
 
 test("the lines say how many requests a cache takes, and what they leave there", () => {
   const leaves = "A hit leaves a copy of your page in the cache under a random name. Use a test account.";
-  assert.equal(countsLine({ chosen: 1, endpoints: 1 }, 2, 17), `Sends at most 21 requests. ${leaves}`);
+  assert.equal(countsLine({ chosen: 1, endpoints: 1 }, 2, 17), `At most 21 requests. ${leaves}`);
   assert.equal(
     countsLine({ chosen: 143, endpoints: 61 }, 1, 1037),
-    `143 requests, 61 after duplicates, GET, HEAD and GraphQL queries. At most 1,037 more through a cache. ${leaves}`,
+    `61 of 143 requests: GET, HEAD and GraphQL queries, no duplicates. At most 1,037 more through a cache. ${leaves}`,
   );
 });
 
@@ -183,22 +187,26 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   const labels = (id) => f.get(id).querySelectorAll("input").map((box) => [box.value, box.checked]);
   assert.equal(f.get("accessModal").classList.contains("hidden"), false);
   assert.deepEqual(labels("accessWhich"), [["one", true], ["all", false]]);
+  // It names the request, as the windows beside it do, and says what the boxes are.
+  assert.deepEqual(f.get("accessWhich").children.map((line) => line.textContent), ["GET /orders/2", "All 2 shown in HTTP"]);
+  assert.equal(f.get("accessWhom").children[0].textContent, "Send as");
+  assert.equal(Node.focused, f.get("accessStart"));
   assert.deepEqual(labels("accessWhom"), [["as:bob", false], ["signed_out", true]]);
   // Twice as it was captured, and once signed out.
-  assert.equal(f.get("accessCounts").textContent, "Sends 3 requests");
+  assert.equal(f.get("accessCounts").textContent, "3 requests.");
   assert.deepEqual(f.sent, [{ session_id: "s1", requests: ["q2"], preview: true }]);
 
   const [bob, nobody] = f.get("accessWhom").querySelectorAll("input");
   nobody.checked = false;
   nobody.send("change");
   assert.equal(f.get("accessStart").disabled, true);
-  assert.equal(f.get("accessCounts").textContent, "1 request");
+  assert.equal(f.get("accessCounts").textContent, "Choose one above.");
   bob.checked = true;
   bob.send("change");
   const [one, all] = f.get("accessWhich").querySelectorAll("input");
   all.send("change");
   await settle();
-  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET, HEAD and GraphQL queries");
+  assert.equal(f.get("accessCounts").textContent, "1 of 2 requests: GET, HEAD and GraphQL queries, no duplicates.");
   one.send("change");
   await settle();
   assert.deepEqual(f.sent.at(-1).requests, ["q2"]);
@@ -223,7 +231,7 @@ test("a cache is asked signed out, and only where the server saw one", async () 
   press(nobody, false);
   press(cache, true);
   assert.equal(nobody.checked, true);
-  assert.match(f.get("accessCounts").textContent, /^Sends at most 18 requests\. A hit leaves a copy /);
+  assert.match(f.get("accessCounts").textContent, /^At most 18 requests\. A hit leaves a copy /);
   press(nobody, false);
   assert.equal(cache.checked, false);
   assert.equal(f.get("accessStart").disabled, true);
@@ -254,9 +262,10 @@ test("a check has a column for what a cache gives away", async () => {
 test("a request with nothing to check cannot be sent", async () => {
   const f = fixture({ preview: { endpoints: 0, accounts: [], left_out: { method: 1 } }, shown: ["q2"] });
   await f.controller.ask("q2");
-  assert.equal(f.get("accessWhich").children.length, 0);
-  assert.equal(f.get("accessCounts").textContent, "1 request, none to check");
-  assert.equal(f.get("accessCounts").title, "1 not GET or HEAD");
+  // The only one that is shown is no choice.
+  assert.deepEqual(f.get("accessWhich").children.map((line) => [line.tag, line.textContent]), [["p", "GET /orders/2"]]);
+  assert.equal(f.get("accessCounts").textContent, "1 request, none to check: not GET or HEAD.");
+  assert.equal(Node.focused, f.get("accessForm").children[0]);
   assert.equal(f.get("accessStart").disabled, true);
   f.get("accessForm").children[0].send("click");
   assert.equal(f.get("accessModal").classList.contains("hidden"), true);
@@ -416,7 +425,7 @@ test("after the dialog the arrow keys move in the table, and no button has the f
   const given = [], els = { trafficRegion: {} };
   const { accessHost } = loadFunctions(["accessHost"], {
     CM: {}, SniperReplayChanges: { changesField: () => ({}) }, document: {}, els, restoreModalFocus: (...where) => given.push(where),
-    currentSessionId() {}, tableArrowStep() {}, formatTimestamp() {}, loadTransactionRecordById() {}, compareResponses() {}, showToast() {},
+    currentSessionId() {}, tableArrowStep() {}, formatTimestamp() {}, getHistoryItem() {}, loadTransactionRecordById() {}, compareResponses() {}, showToast() {},
   });
   accessHost().restoreFocus("the item of the menu");
   assert.deepEqual(given, [["the item of the menu", els.trafficRegion]]);
