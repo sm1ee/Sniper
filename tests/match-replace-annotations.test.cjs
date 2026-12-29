@@ -16,7 +16,7 @@ function fixture(rules = [rule()], pending = false) {
     matchReplaceSaveToken: 0, matchReplaceEditorSessionId: 'session-a' };
   const classes = () => ({ toggle() {} });
   const field = () => ({ value: '', checked: false, disabled: false, listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; } });
-  const els = Object.fromEntries(['Scope', 'Target', 'Search', 'Replace', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor',
+  const els = Object.fromEntries(['Scope', 'Target', 'Search', 'Replace', 'ReplaceLabel', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor',
     'Annotation', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Address'].map(name => [`matchReplace${name}`, field()]));
   const toggles = new Map();
   const toggle = id => { if (!toggles.has(id)) toggles.set(id, { ...field(), dataset: { ruleToggle: id } }); return toggles.get(id); };

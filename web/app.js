@@ -1048,7 +1048,7 @@ for (const id of `
   replayBackButton replayForwardButton replayShowResponseButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
-  matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
+  matchReplaceSearch matchReplaceReplace matchReplaceReplaceLabel matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
   matchReplaceAddress matchReplaceHost matchReplacePath
   saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
@@ -23526,8 +23526,11 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
 // a search term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
+  const addsHeader = selected && matchReplaceRuleAddsHeader(selected);
+  els.matchReplaceReplaceLabel.textContent = addsHeader ? "Header" : "Replace";
+  els.matchReplaceReplace.placeholder = addsHeader ? "X-Test: 1" : "bar.example.com";
   const ready = selected?.search
-    || (selected && matchReplaceRuleAddsHeader(selected) && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
+    || (addsHeader && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
   const dirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
   els.saveMatchReplaceRuleButton.hidden = !dirty;
   els.saveMatchReplaceRuleButton.disabled = !ready || !dirty;

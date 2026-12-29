@@ -28,7 +28,7 @@ function fixture(saved = []) {
     matchReplaceEditorHeader: { classList: classes() }, matchReplaceForm: { classList: classes() },
     matchReplaceEditorPath: {}, matchReplaceEditorTitle: {},
     matchReplaceScope: field("request"), matchReplaceTarget: field("any"), matchReplaceSearch: field(),
-    matchReplaceReplace: field(), matchReplaceReplaceEnabled: { ...field(), checked: true },
+    matchReplaceReplace: field(), matchReplaceReplaceLabel: {}, matchReplaceReplaceEnabled: { ...field(), checked: true },
     matchReplaceAnnotationNote: field(), matchReplaceAnnotationColor: field(), matchReplaceAnnotation: { open: false },
     matchReplaceRegex: field(), matchReplaceCaseSensitive: field(),
     matchReplaceHost: field(), matchReplacePath: field(), matchReplaceAddress: { open: false },
@@ -138,6 +138,19 @@ test("New header takes the header alone, and Save waits for a name and a value",
   const { target, search, replace, regex, enabled } = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)[0];
   assert.deepEqual({ target, search, replace, regex, enabled },
     { target: "header_name", search: "", replace: "X-Test: 1", regex: false, enabled: true });
+});
+
+test("the field for a new header is called so and shows how one is written", () => {
+  // It was called "Replace", with a host as its example, and Save stayed off
+  // for a value alone without a word.
+  const f = fixture();
+  f.c.createNewMatchReplaceRule();
+  const shown = () => [f.els.matchReplaceReplaceLabel.textContent, f.els.matchReplaceReplace.placeholder];
+  assert.deepEqual(shown(), ["Replace", "bar.example.com"]);
+  f.edit("matchReplaceTarget", "new_header");
+  assert.deepEqual(shown(), ["Header", "X-Test: 1"]);
+  f.edit("matchReplaceTarget", "body");
+  assert.deepEqual(shown(), ["Replace", "bar.example.com"]);
 });
 
 test("a saved rule that adds a header reads as one", () => {
