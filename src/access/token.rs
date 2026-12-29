@@ -22,7 +22,7 @@ use base64::{
     Engine as _,
 };
 use chrono::Utc;
-use regex::{Captures, Regex};
+use regex::Regex;
 use rsa::pkcs8::EncodePublicKey;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -629,11 +629,13 @@ enum Given {
     Unclear(String),
 }
 
-/// `judge` for what has the token changed. A server that fails on such a token
-/// refuses it too: the request as it is comes before and after. Another answer is
-/// no refusal while it has a part of the person's own that `nobody` is given.
-async fn given(own: &[Row; 2], other: &Row, nobody: Option<&Row>) -> Given {
+/// Whether an answer is the person's `own`, all of it. A server that fails on a
+/// token refuses it too: the request as it is comes before and after. Another
+/// answer is no refusal while it has a whole value of the person's that none of
+/// those has that are `refused`, if there are any to tell by.
+async fn given(own: &[Row; 2], other: &Row, refused: &[Row]) -> Given {
     const ANOTHER: &str = "another answer";
+    const PART: &str = "Only a part is the same";
     let now = status(other);
     match other.status {
         Some(200..=299) => {}
@@ -648,25 +650,44 @@ async fn given(own: &[Row; 2], other: &Row, nobody: Option<&Row>) -> Given {
             length.map(str::to_string)
         };
         let is_as_long = size(other) == size(&own[0]) || size(&own[0]) != size(&own[1]);
-        let is_nobodys = nobody.is_none_or(|it| !is_empty(other) || size(it) == size(other));
-        return match (other.status == own[0].status, is_empty(other) && is_as_long) {
-            (true, true) => Given::Same,
-            // A page that has the token in it is as long as that makes it.
-            (true, false) if !is_nobodys => Given::Unclear("It has another length".to_string()),
-            (true, false) => Given::Refused(ANOTHER.to_string()),
-            (false, _) => Given::Refused(now),
+        if other.status != own[0].status {
+            return Given::Refused(now);
+        }
+        if is_empty(other) && is_as_long {
+            return Given::Same;
+        }
+        // A page that has the token in it is as long as that makes it.
+        let asks = |it: &Row| {
+            let values = it.request.headers.iter().map(|it| it.value.len());
+            values.sum::<usize>()
+        };
+        let is_known = asks(other) == asks(&own[1])
+            || refused.is_empty()
+            || refused.iter().any(|it| size(it) == size(other));
+        return match is_known || !is_empty(other) {
+            true => Given::Refused(ANOTHER.to_string()),
+            false => Given::Unclear("It has another length".to_string()),
         };
     }
-    let ([first, again], row, nobody) = (own.clone(), Arc::clone(other), nobody.cloned());
+    let ([first, again], row, refused) = (own.clone(), Arc::clone(other), refused.to_vec());
     let judged = tokio::task::spawn_blocking(move || {
         let judged = judge(&first, &again, &row, true);
-        let has_a_part = |nobody: &Row| only_in(&row, [&first, &again], nobody).is_some();
-        match judged.0 == Verdict::Different && nobody.as_ref().is_some_and(has_a_part) {
-            true => (
-                Verdict::Unclear,
-                Some("Only a part is the same".to_string()),
-            ),
-            false => judged,
+        let is_told = match judged.0 {
+            Verdict::Same => !lacks_a_value([&first, &again], &row),
+            Verdict::Different => {
+                let of_both: HashSet<_> = values(&first)
+                    .intersection(&values(&again))
+                    .cloned()
+                    .collect();
+                let theirs: HashSet<_> = refused.iter().flat_map(|it| values(it)).collect();
+                let mut its = values(&row).into_iter();
+                refused.is_empty() || !its.any(|it| of_both.contains(&it) && !theirs.contains(&it))
+            }
+            _ => true,
+        };
+        match is_told {
+            true => judged,
+            false => (Verdict::Unclear, Some(PART.to_string())),
         }
     });
     match judged.await.unwrap_or((Verdict::Unclear, None)) {
@@ -678,9 +699,58 @@ async fn given(own: &[Row; 2], other: &Row, nobody: Option<&Row>) -> Given {
     }
 }
 
-/// The answer with the person's own token where it has the one that was `sent`, or
-/// a part of that: a page can give back what it was asked with, and escaped.
-fn with_own(row: &Row, sent: &str, token: &Token) -> Row {
+/// Each value in JSON that says something, with the names it stands under.
+fn leaves(json: &Value) -> Vec<(String, String)> {
+    fn add(json: &Value, at: &str, all: &mut Vec<(String, String)>) {
+        match json {
+            Value::Null => {}
+            Value::String(text) if text.trim().is_empty() => {}
+            Value::Array(items) => items.iter().for_each(|it| add(it, &format!("{at}[]"), all)),
+            Value::Object(fields) => {
+                let fields = fields.iter();
+                fields.for_each(|(name, it)| add(it, &format!("{at}.{name}"), all));
+            }
+            value => all.push((at.to_string(), value.to_string())),
+        }
+    }
+    let mut all = Vec::new();
+    add(json, "", &mut all);
+    all
+}
+
+/// The whole values of an answer: those of JSON, the texts between two tags, or
+/// the lines.
+fn values(row: &TransactionRecord) -> HashSet<(String, String)> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new("<[^>]*>").expect("a valid pattern"));
+    let body = text(row.response.as_ref()).unwrap_or_default();
+    if let Ok(json) = serde_json::from_str(&body) {
+        return leaves(&json).into_iter().collect();
+    }
+    let parts: Vec<_> = match body.trim_start().starts_with('<') {
+        true => TAG.split(&body).collect(),
+        false => body.lines().collect(),
+    };
+    let parts = parts.into_iter().map(str::trim);
+    let parts = parts.filter(|it| it.contains(char::is_alphanumeric));
+    parts.map(|it| (String::new(), it.to_string())).collect()
+}
+
+/// Whether an answer has nothing where both of the person's `own` have a value,
+/// also one that changes by itself.
+fn lacks_a_value(own: [&Row; 2], row: &TransactionRecord) -> bool {
+    let places = |row: &TransactionRecord| -> HashSet<String> {
+        values(row).into_iter().map(|(at, _)| at).collect()
+    };
+    let ([first, again], its) = (own.map(|it| places(it)), places(row));
+    first
+        .iter()
+        .any(|it| again.contains(it) && !its.contains(it))
+}
+
+/// The answers without the person's own token and the one that was `sent`, or a
+/// part of these: a page can give back what it was asked with, and escaped. It is
+/// nothing of the person's.
+fn without_sent(rows: [Row; 3], sent: &str, own: &str) -> [Row; 3] {
     // A shorter part is found in other words.
     const SHORTEST: usize = 16;
     let as_written = |text: &str| {
@@ -693,27 +763,22 @@ fn with_own(row: &Row, sent: &str, token: &Token) -> Row {
         };
         text.chars().map(sign).collect::<String>()
     };
-    let parts = sent.split('.').enumerate();
-    let parts = parts.map(|(index, part)| (part, token.part(index)));
-    let parts = parts.filter(|(part, _)| part.len() >= SHORTEST);
     // The own one comes first: one without its signature is the start of it.
-    let whole = [(&*token.text, &*token.text), (sent, &*token.text)];
-    let all: Vec<_> = whole.into_iter().chain(parts).collect();
-    let shapes = all.iter().map(|it| format!("({})", as_written(it.0)));
+    let parts = own.split('.').chain(sent.split('.'));
+    let parts = parts.filter(|it| it.len() >= SHORTEST);
+    let shapes = [own, sent].into_iter().chain(parts).map(as_written);
     let shape = Regex::new(&shapes.collect::<Vec<_>>().join("|"));
-    let (Ok(shape), Some(body)) = (shape, text(row.response.as_ref())) else {
-        return Arc::clone(row);
-    };
-    let body = shape.replace_all(&body, |found: &Captures| {
-        let which = (0..all.len()).find(|it| found.get(it + 1).is_some());
-        all[which.expect("one of them was found")].1
-    });
-    let mut own = (**row).clone();
-    if let Some(response) = &mut own.response {
-        response.body_preview = body.into_owned();
-        response.body_encoding = BodyEncoding::Utf8;
-    }
-    Arc::new(own)
+    rows.map(|row| {
+        let (Ok(shape), Some(body)) = (&shape, text(row.response.as_ref())) else {
+            return row;
+        };
+        let mut rest = (*row).clone();
+        if let Some(response) = &mut rest.response {
+            response.body_preview = shape.replace_all(&body, "").into_owned();
+            response.body_encoding = BodyEncoding::Utf8;
+        }
+        Arc::new(rest)
+    })
 }
 
 fn unclear(says: String, row: &Row) -> Said {
@@ -828,21 +893,19 @@ impl Run {
         asked: &Asked,
         it: &SignsIn,
         way: &Way,
+        refused: &[Row],
     ) -> Result<(Row, Given), Ended> {
         let (forged, own) = (way.forge(&it.token), &asked.own);
         let sent = with_token(&asked.request, &it.token, &forged);
         let row = self.send(sent).await?;
-        let rows = [Arc::clone(&own[0]), Arc::clone(&own[1]), Arc::clone(&row)];
-        let (token, sent) = (it.token.clone(), forged.clone());
-        let rows = tokio::task::spawn_blocking(move || {
-            let sent = [&token.text, &token.text, &sent];
-            let [first, again, row] = [0, 1, 2].map(|at| with_own(&rows[at], sent[at], &token));
-            ([first, again], row)
-        });
-        let (own, with_own) = rows.await.map_err(|error| error.to_string())?;
+        let rows = [&own[0], &own[1], &row].map(Arc::clone);
+        let (sent, signed) = (forged.clone(), it.token.text.clone());
+        let rows = tokio::task::spawn_blocking(move || without_sent(rows, &sent, &signed));
+        let [first, again, answer] = rows.await.map_err(|error| error.to_string())?;
+        let own = [first, again];
         // One that names nobody has to get another answer, whatever that has.
-        let nobody = (*way != Way::Nobodys).then_some(&it.nobody.0);
-        let given = given(&own, &with_own, nobody).await;
+        let refused = if *way == Way::Nobodys { &[] } else { refused };
+        let given = given(&own, &answer, refused).await;
         // An answer that says what is in the token shows that the claim was read.
         let forged = Token::read(&forged).filter(|_| *way == Way::Changed);
         let shows_the_claim = forged.is_some_and(|forged| {
@@ -851,7 +914,13 @@ impl Run {
             names.any(|name| !it.token.claims.contains_key(name) && body.contains(&**name))
         });
         let given = match given {
-            Given::Unclear(_) if shows_the_claim && row.status == own[0].status => Given::Same,
+            Given::Unclear(_)
+                if shows_the_claim
+                    && row.status == own[0].status
+                    && !lacks_a_value([&own[0], &own[1]], &answer) =>
+            {
+                Given::Same
+            }
             given => given,
         };
         Ok((row, given))
@@ -881,7 +950,7 @@ impl Run {
             };
             let alone = with_those(&asked.request, is_its_own);
             let row = self.send(alone.clone()).await?;
-            match given(&asked.own, &row, None).await {
+            match given(&asked.own, &row, &[]).await {
                 Given::Same => {
                     (asked.request, asked.own[1]) = (alone, row);
                     others.clear();
@@ -889,10 +958,10 @@ impl Run {
                 // It can sign in by itself, and the rest has the language of the page.
                 _ if no_measure(&row).is_none() => {
                     let nobody = self.send(without(&alone, &token)).await?;
-                    let is_theirs = given(&asked.own, &row, Some(&nobody)).await;
+                    let is_theirs = given(&asked.own, &row, std::slice::from_ref(&nobody)).await;
                     if matches!(is_theirs, Given::Unclear(_)) {
                         let own = [row, self.send(alone.clone()).await?];
-                        if let Given::Refused(how) = given(&own, &nobody, None).await {
+                        if let Given::Refused(how) = given(&own, &nobody, &[]).await {
                             (asked.request, asked.own) = (alone, own);
                             return Ok(Ok(SignsIn {
                                 token,
@@ -908,7 +977,7 @@ impl Run {
         }
         let rest = without(&asked.request, &token);
         let row = self.send(rest.clone()).await?;
-        Ok(match given(&asked.own, &row, None).await {
+        Ok(match given(&asked.own, &row, &[]).await {
             Given::Refused(how) => Ok(SignsIn {
                 token,
                 ways,
@@ -943,7 +1012,7 @@ impl Run {
             own.push(row);
         }
         let own: [Row; 2] = own.try_into().expect("it was sent twice");
-        if let Given::Unclear(why) = given(&own, &own[1], None).await {
+        if let Given::Unclear(why) = given(&own, &own[1], &[]).await {
             return Ok(unclear(format!("{why}."), &own[1]));
         }
         let request = self.plan.request.request.clone();
@@ -984,7 +1053,7 @@ impl Run {
             }
             // An ended token and a server that is down take no other one either.
             let last = self.send(asked.request.clone()).await?;
-            let now = match given(&asked.own, &last, None).await {
+            let now = match given(&asked.own, &last, &[]).await {
                 Given::Same => None,
                 Given::Refused(how) => Some(how),
                 Given::Unclear(_) => Some(status(&last)),
@@ -1024,7 +1093,8 @@ impl Run {
 
     /// What one of its forged tokens comes to, or nothing where each is refused.
     async fn look_at(&mut self, asked: &Asked, it: &SignsIn) -> Result<Option<Said>, Ended> {
-        let (broken, given) = self.send_with(asked, it, &Way::Broken).await?;
+        let mut nobody = vec![Arc::clone(&it.nobody.0)];
+        let (broken, given) = self.send_with(asked, it, &Way::Broken, &nobody).await?;
         let refused = match given {
             Given::Refused(how) => how,
             Given::Same => {
@@ -1035,9 +1105,10 @@ impl Run {
             }
             Given::Unclear(why) => return Ok(Some(not_told(&Way::Broken.name(), &broken, &why))),
         };
+        nobody.push(Arc::clone(&broken));
         let mut left = None;
         for way in &it.ways {
-            let (row, given) = self.send_with(asked, it, way).await?;
+            let (row, given) = self.send_with(asked, it, way, &nobody).await?;
             match given {
                 Given::Refused(_) => continue,
                 Given::Unclear(why) => {
@@ -1048,7 +1119,7 @@ impl Run {
             }
             // By chance one gets through, and a broken one does not.
             for (way, same) in [(way, true), (&Way::Broken, false)] {
-                let (again, given) = self.send_with(asked, it, way).await?;
+                let (again, given) = self.send_with(asked, it, way, &nobody[..1]).await?;
                 if matches!(given, Given::Same) != same {
                     let name = capital(&way.name());
                     let says = format!("{name} is taken one time and refused another.");
@@ -1057,7 +1128,7 @@ impl Run {
             }
             // A server can know the person by the signature, whatever stands before it.
             if *way == Way::Changed {
-                let (row, given) = self.send_with(asked, it, &Way::Nobodys).await?;
+                let (row, given) = self.send_with(asked, it, &Way::Nobodys, &nobody).await?;
                 if let Some(said) = doubt(way, &Way::Nobodys, given, &row) {
                     return Ok(Some(said));
                 }
@@ -1081,7 +1152,8 @@ impl Run {
         broken: Row,
     ) -> Result<Said, Ended> {
         for way in [Way::Changed, Way::Nobodys, Way::Broken] {
-            let (row, given) = self.send_with(asked, it, &way).await?;
+            let nobody = std::slice::from_ref(&it.nobody.0);
+            let (row, given) = self.send_with(asked, it, &way, nobody).await?;
             if let Some(said) = doubt(&Way::Broken, &way, given, &row) {
                 return Ok(said);
             }

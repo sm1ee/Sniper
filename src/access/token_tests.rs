@@ -880,6 +880,8 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
         ("in a link", |it| page(it, takes_none, |it| it.replace('.', "%2E")), sent(), "found", NONE),
         // As the escapejs of Django and the encoders of others write it.
         ("in a script", |it| page(it, takes_none, |it| it.replace('.', "\\u002E").replace('-', "\\u002D")), sent(), "found", NONE),
+        // Its first part is that of the token.
+        ("beside another one", |it| page(it, takes_none, |it| format!("{it}, {}", signed(json!({ "alg": "HS256", "typ": "JWT" }), json!({ "id": "A-1" }), KEY))), sent(), "found", NONE),
         ("in HTML", |it| page(it, takes_none, |it| it.replace('.', "&#46;").replace('_', "&#x5f;")), sent(), "found", NONE),
         ("it is checked", |it| page(it, |_| false, str::to_string), sent(), "not_found", "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401."),
         // Everybody with a token gets this, and their own token back.
@@ -1068,12 +1070,138 @@ async fn nothing_goes_out_that_renews_the_token() {
     }
 }
 
+/// A refusal can come as 200, and say more to a bad token than to none. Only a
+/// whole value of the person's own is a part of their answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_with_status_200_is_one() {
+    fn envelope(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        json_of(match (it.if_signed_or(taken), it.token()) {
+            (Some(_), _) => {
+                json!({ "code": 0, "msg": "ok", "data": { "id": 1042, "email": "ada@example.com", "note": "Please sign the invoice again" } })
+            }
+            (None, Some(_)) => {
+                json!({ "code": 40102, "msg": "Invalid token, please sign in again", "data": null })
+            }
+            _ => json!({ "code": 40101, "msg": "Token missing", "data": null }),
+        })
+    }
+    fn page(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        let body = match (it.if_signed_or(taken), it.token()) {
+            (Some(_), _) => "<h1>Your orders</h1><p>Ada Archer</p><p>A-1</p><footer>Your session ends at noon</footer>",
+            (None, Some(_)) => "<h1>Sign in</h1><p>Your session has ended. Sign in again.</p>",
+            _ => "<h1>Sign in</h1><p>Welcome</p>",
+        };
+        axum::response::Html(format!(
+            "<nav><a href=/>Home</a><a href=/orders>Orders</a></nav>{body}"
+        ))
+        .into_response()
+    }
+    fn is_in(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        let is_in = it.if_signed_or(taken).is_some();
+        match it.token() {
+            Some(_) => {
+                json_of(json!({ "authenticated": is_in, "user": is_in.then_some("Ada Archer") }))
+            }
+            None => refused(),
+        }
+    }
+    // It quotes the token that it refuses.
+    fn quotes(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        json_of(match (it.if_signed_or(taken), it.token()) {
+            (Some(it), _) => json!({ "user": { "id": 1042, "plan": "team" }, "token": it.text }),
+            (None, Some(it)) => json!({ "error": "bad token", "token": it.text }),
+            _ => json!({ "error": "no token" }),
+        })
+    }
+    let sent = || vec![("authorization", format!("Bearer {}", adas()))];
+    const NONE: &str = "Accepted without a signature: alg none gives the same as the signed token, a broken one gives another answer.";
+    const CHECKED: &str = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives another answer.";
+    let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        (
+            "an envelope",
+            |it| envelope(it, takes_none),
+            sent(),
+            "found",
+            NONE,
+        ),
+        (
+            "an envelope, checked",
+            |it| envelope(it, |_| false),
+            sent(),
+            "not_found",
+            CHECKED,
+        ),
+        ("a page", |it| page(it, takes_none), sent(), "found", NONE),
+        (
+            "a page, checked",
+            |it| page(it, |_| false),
+            sent(),
+            "not_found",
+            CHECKED,
+        ),
+        (
+            "whether somebody is in",
+            |it| is_in(it, takes_none),
+            sent(),
+            "found",
+            NONE,
+        ),
+        (
+            "whether somebody is in, checked",
+            |it| is_in(it, |_| false),
+            sent(),
+            "not_found",
+            CHECKED,
+        ),
+    ];
+    hold(&Method::GET, &table).await;
+    // To a HEAD there is only how long each is.
+    hold(&Method::HEAD, &table).await;
+    let quoted: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        (
+            "it quotes the token",
+            |it| quotes(it, takes_none),
+            sent(),
+            "found",
+            NONE,
+        ),
+        (
+            "it quotes the token, checked",
+            |it| quotes(it, |_| false),
+            sent(),
+            "not_found",
+            CHECKED,
+        ),
+    ];
+    hold(&Method::GET, &quoted).await;
+}
+
 /// The answer to the token alone has to be the person's own in whole, and so has
 /// that to a forged one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_of_the_answer_is_another_answer() {
     let bearer = || vec![("authorization", format!("Bearer {}", adas()))];
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        // What shows the refusal is a field that changes by itself.
+        (
+            "it says when it has checked the token",
+            |it| match it.token() {
+                Some(token) => {
+                    let at = token.is_signed.then(|| {
+                        format!(
+                            "2026-12-30T10:00:{:02}.{:03}Z",
+                            it.count % 60,
+                            it.count * 37 % 1000
+                        )
+                    });
+                    json_of(json!({ "claims": token.claims, "verified_at": at }))
+                }
+                None => refused(),
+            },
+            bearer(),
+            "unclear",
+            "A broken signature gives 200. Only a part is the same.",
+        ),
         // The session is kept by the signature, and a token has to look like one.
         (
             "it knows the signature, and wants a name",
