@@ -354,11 +354,13 @@ fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFindin
     let mut found = std::collections::HashSet::new();
     for hash in HASH.captures_iter(body) {
         let name = &hash[1];
-        // Listed as a password.
+        // Listed as a password, but for `hashedPassword`: that rule wants the
+        // word by itself.
         let lower = name.to_ascii_lowercase();
         if ["password", "passwd", "pwd"]
             .iter()
-            .any(|it| lower.ends_with(it))
+            .filter_map(|it| lower.strip_suffix(it))
+            .any(|before| before.is_empty() || before.ends_with(['_', '-']))
         {
             continue;
         }
@@ -783,6 +785,8 @@ mod tests {
             format!(r#"{{"id":7,"pw":"{argon}"}}"#),
             format!(r#"{{"id":7,"credential":"{django}"}}"#),
             r#"{"id":7,"password_hash":"4ee0d253b0f72f094fb4350e480ba179"}"#.to_string(),
+            format!(r#"{{"id":7,"hashedPassword":"{bcrypt}"}}"#),
+            format!(r#"{{"id":7,"userPassword":"{argon}"}}"#),
             r#"{"id":7,"passwordDigest":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#.to_string(),
         ] {
             assert_eq!(titles(JSON, &body, "m1xJq8mZs7"), [PASSWORD_HASH], "{body}");
@@ -801,6 +805,8 @@ mod tests {
             found[0].detail
         );
         // Listed as a password already.
+        let hashed = format!(r#"{{"hashed_password":"{bcrypt}"}}"#);
+        assert_eq!(listed(("GET", "/a", ""), JSON, &hashed).len(), 1);
         let body = format!(r#"{{"password":"{bcrypt}"}}"#);
         assert_eq!(titles(JSON, &body, "-"), ["Password detected in response"]);
         for (kind, body) in [
