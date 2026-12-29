@@ -229,6 +229,10 @@ fn passwords_of_commands(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
         })
         .into()
     });
+    static ASKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[^\w-])(?:psql|pg_\w+|createdb|dropdb|createuser|dropuser|vacuumdb|reindexdb|mysql\w*|mariadb[\w-]*) [^|;&]*$")
+            .expect("valid programs")
+    });
     let mut found = Vec::new();
     // How far the line of each program was read: a body can be full of one.
     let mut read = [0; 11];
@@ -242,6 +246,15 @@ fn passwords_of_commands(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
             continue;
         };
         let from = program.end();
+        // These ask for it: the next word is the name of the database.
+        if name.starts_with("--password ") {
+            let before = previous_char_boundary(text, start.saturating_sub(300));
+            let before = text[before..start].rsplit('\n').next();
+            let before = before.and_then(|it| it.rsplit("\\n").next());
+            if before.is_some_and(|it| ASKS.is_match(it)) {
+                continue;
+            }
+        }
         let line = &text[from..next_char_boundary(text, (from + 300).min(text.len()))];
         // The end of the line, and that of a field of JSON.
         let ends = ["\n", "\\n", "\",", "\":", "\"}", "\"]"];
@@ -1157,7 +1170,9 @@ fn password_beside_its_name(
 
 /// Where a password is, in place of one: a variable, a reference or a file.
 fn is_a_place(value: &str) -> bool {
-    value.starts_with(['$', '%', '<', '*', '{', '(', '[', '-', '@'])
+    value.starts_with(['$', '%', '<', '*', '{', '(', '[', '-'])
+        // `@pw.txt`, `@Microsoft.KeyVault(...)`
+        || value.starts_with('@') && value.contains(['.', '/', '('])
         || ["env:", "fd:", "file:"]
             .iter()
             .any(|it| value.starts_with(it))
@@ -1193,11 +1208,17 @@ fn is_an_example(body: &str, command: usize) -> bool {
         .strip_suffix(' ')
         .and_then(|it| it.rsplit(' ').next());
     if !before.trim_start().is_empty() {
+        // A step of a build is a line that begins with `Run` too.
+        let end = body[command..]
+            .find('\n')
+            .map_or(body.len(), |at| command + at);
+        let is_a_sentence = body[..end].trim_end().ends_with(['.', ':']);
         return word.is_some_and(|it| {
-            [
-                "Run", "Try", "Type", "Use", "or", "run", "try", "type", "use", "using", "with",
-            ]
-            .contains(&it)
+            it == "Run" && is_a_sentence
+                || [
+                    "Try", "Type", "Use", "or", "run", "try", "type", "use", "using", "with",
+                ]
+                .contains(&it)
         }) && !before.contains(['$', '+', '#', '-']);
     }
     let is_apart = body[above.len()..line].matches('\n').count() > 1;
@@ -1260,7 +1281,9 @@ fn is_of_a_program(field: &str) -> bool {
         "logs",
         "message",
         "msg",
+        "out",
         "output",
+        "processes",
         "run",
         "script",
         "shell",
@@ -1274,9 +1297,27 @@ fn is_of_a_program(field: &str) -> bool {
         || ["consoletext", "logtext"].contains(&words.concat().as_str())
 }
 
-/// Whether an address says that all of it is there to be learned from.
+/// Whether the line of a command has a prompt or the time before it, as a log
+/// has: `content` and `text` are also what a person wrote.
+fn is_at_a_prompt(body: &str, command: usize) -> bool {
+    static PROMPT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|[^\w.])[+$] |\d\d:\d\d").expect("valid prompt"));
+    let before = &body[previous_char_boundary(body, command.saturating_sub(300))..command];
+    let from = ["\n", "\\n", ":\"", ": \""]
+        .iter()
+        .filter_map(|it| Some(before.rfind(it)? + it.len()))
+        .max();
+    PROMPT.is_match(&before[from.unwrap_or(0)..])
+}
+
+/// Whether an address says that all of it is there to be learned from. A job
+/// that builds a wiki has a log like any other.
 fn is_of_a_manual(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    let of_a_log = ["/job/", "/builds/", "/logs", "consoletext"];
+    if of_a_log.iter().any(|it| path.contains(it)) {
+        return false;
+    }
     path.split(|it: char| !it.is_ascii_alphanumeric())
         .any(|it| {
             [
@@ -1320,7 +1361,12 @@ fn password_of_a_command(
     if json {
         let places: Vec<usize> = commands.iter().map(|it| it.0.start).collect();
         let mut fields = fields_with(body, &places).into_iter();
-        commands.retain(|_| fields.next().is_some_and(is_of_a_program));
+        commands.retain(|(shown, _)| {
+            fields.next().is_some_and(|field| {
+                is_of_a_program(field)
+                    || ["content", "text"].contains(&field) && is_at_a_prompt(body, shown.start)
+            })
+        });
     }
     let (shown, _) = commands.into_iter().find(|(shown, value)| {
         let text = &body[value.clone()];
@@ -2284,6 +2330,8 @@ mod tests {
                 body.replace(WORD, "${DB_PASSWORD}"),
                 body.replace(WORD, "{COQLCE6DU6GtcS5P=}"),
                 body.replace(WORD, "**********"),
+                body.replace(WORD, "ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)"),
+                body.replace(WORD, "{AES}8f2kQ0zXw1aa3bT7yN5cVg=="),
                 body.replace(WORD, "Kennwort"),
                 body.replace(WORD, "Your new password"),
                 body.replace(WORD, ""),
@@ -2347,6 +2395,7 @@ mod tests {
             "password\nmade-up-7Q\n",
             // What stands for one, and a column that says something of it.
             "id,email,password\n1,ann@example.com,(hidden)\n",
+            "id,email,password\n1,ann@example.com,Bi****17\n",
             "id,email,password\n1,ann@example.com,vault:v1:bWFkZS11cA==\n",
             "id,email,password\n1,ann@example.com,12/29/2026\n",
             "id,email,password\n1,ann@example.com,1735430400\n",
@@ -2472,6 +2521,22 @@ mod tests {
             ("form.password", "Salasana*"),
             ("wifi_password", "Wi-Fi-heslo"),
             ("DB_PASSWORD_LABEL_PASSWORD", "Kennwort-DB*"),
+            // What Jasypt, WebLogic, KMS, .NET and ejson encrypted, and a place.
+            ("DB_PASSWORD", "ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)"),
+            ("DB_PASSWORD", "{AES256}8f2kQ0zXw1aa3bT7yN5cVg=="),
+            (
+                "DB_PASSWORD",
+                "AQICAHhS3k0bq7x9mZ1Yt2rW5cVn8uJ4eLp6oKi0aDfGhQ==",
+            ),
+            ("DB_PASSWORD", "CfDJ8NrAkSldwD9CpLRyOtm6FiJB1Jr"),
+            ("DB_PASSWORD", "EJ[1:Fl8ZdmxZ2k:9b2Z:7x]"),
+            ("DB_PASSWORD", "ssm:/shop/prod/db1"),
+            (
+                "DB_PASSWORD",
+                "@Microsoft.KeyVault(SecretUri=https://kv1.example.com/secrets/db1/)",
+            ),
+            ("DB_PASSWORD", "Bi****17"),
+            ("DB_PASSWORD", "•••••••• (set 2025)"),
             ("Password", "auth_type_2"),
             ("password", "state.form.f2"),
             ("max_retries_password", "Tries-5x"),
@@ -2513,6 +2578,7 @@ mod tests {
             ("WiFi Password", "Birch-Canoe17"),
             ("Default password", "Birch-Canoe17"),
             ("wifi_password", "birch-canoe-17"),
+            ("SMTP_PASSWORD", "@dm1nCanoe"),
         ] {
             let body = json!([{ "name": name, "value": value }]).to_string();
             let found = listed(("GET", "/a", ""), JSON, &body);
@@ -2545,6 +2611,12 @@ mod tests {
             ("/install.txt", TEXT, "INSTALLATION\n\n1. Create the database:\n\n   mysql -u root -pMyN3wP4ss! -e \"CREATE DATABASE shop\"\n"),
             ("/a/install.adoc", TEXT, "= Installation\n\n[source,bash]\n----\nmysql -u root -pMyN3wP4ss! shop\n----\n"),
             ("/notes.txt", TEXT, "Run mysql -u root -pMyN3wP4ss! shop to open it.\n"),
+            // Without a prompt, a text is what somebody wrote.
+            ("/api/messages", JSON, r#"[{"id":1,"text":"mysql -u root -pMyN3wP4ss! shop"}]"#),
+            // PostgreSQL and MySQL ask for it, and take the word as the database.
+            ("/job/9/log", TEXT, "08:01 + psql -h db01 -U shop --password shop_prod1\n+ createdb -U postgres --password orders_2026\n"),
+            ("/job/9/log", TEXT, "+ mysql -h db01 -u root --password shop_prod1 < seed.sql\n+ pg_dump -h db01 --password shop_prod1\n"),
+            ("/job/9/log", TEXT, "+ docker login -u ci -p Bi****88 example.com\n"),
         ] {
             let found = listed(("GET", path, ""), kind, body);
             assert!(found.is_empty(), "{path} {body}: {found:?}");
@@ -2565,6 +2637,16 @@ mod tests {
             ("/api/workflow", JSON, r#"{"steps":[{"name":"push","run":"docker login -u ci -p Birch-Kestrel88 example.com"}]}"#),
             ("/api/logs", JSON, r#"[{"level":"info","message":"+ ldapsearch -x -D cn=a -w Birch-Kestrel88 -b dc=x"}]"#),
             ("/.bash_history", TEXT, "ls\n./deploy.sh --password Birch-Kestrel88\n"),
+            ("/job/9/log", TEXT, "+ psql -f a.sql; ./deploy.sh --password Birch-Kestrel88\n"),
+            // The logs of Drone, Buildkite, Airflow, Jenkins, Docker and GitHub.
+            ("/api/repos/ann/shop/builds/1/logs/1/2", JSON, r#"[{"pos":0,"out":"+ docker login -u ci -p Birch-Kestrel88 example.com\n"}]"#),
+            ("/v2/jobs/2/log", JSON, r#"{"content":"~~~ Running commands\r\n$ docker login -u ci -p Birch-Kestrel88 example.com\r\n"}"#),
+            ("/api/v1/dags/a/logs/1", JSON, r#"{"content":"[2026-12-29, 08:00:00 UTC] INFO - Running command: ['bash', '-c', 'mysqldump -u root -pBirch-Kestrel88 shop']\n"}"#),
+            ("/job/shop/42/wfapi/log", JSON, r#"{"nodeId":"6","text":"+ docker login -u ci -p Birch-Kestrel88 example.com\nLogin Succeeded\n"}"#),
+            ("/containers/abc/top", JSON, r#"{"Titles":["PID","CMD"],"Processes":[["1364","mysqldump -u root -pBirch-Kestrel88 shop"]]}"#),
+            ("/job/docs/42/consoleText", TEXT, "08:01 + docker login -u ci -p Birch-Kestrel88 example.com\n"),
+            ("/job/deploy-wiki/42/consoleText", TEXT, "+ docker login -u ci -p Birch-Kestrel88 example.com\n"),
+            ("/logs/2.txt", TEXT, "Run docker login -u ci -p Birch-Kestrel88 example.com\nLogin Succeeded\n"),
         ] {
             let found = listed(("GET", path, ""), kind, body);
             assert!(found.iter().any(|it| it.title == OF_A_COMMAND), "{path} {body}");

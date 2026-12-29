@@ -4203,7 +4203,10 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
         return false;
     }
 
-    if secret_candidate_is_masked(value) || secret_candidate_is_placeholder(value) {
+    if secret_candidate_is_masked(value)
+        || secret_candidate_is_placeholder(value)
+        || is_an_encrypted_value(value)
+    {
         return false;
     }
 
@@ -4473,6 +4476,25 @@ fn secret_candidate_is_masked(value: &str) -> bool {
         && trimmed
             .chars()
             .all(|ch| matches!(ch, '*' | 'x' | 'X' | '•' | '-' | '_' | '.'))
+        // `Gr****77`
+        || ["***", "•••"].iter().any(|it| trimmed.contains(it))
+}
+
+/// Whether a value is a password as a vault or a framework has encrypted it, or
+/// names the place where it is.
+fn is_an_encrypted_value(value: &str) -> bool {
+    // Jasypt, ejson, the KMS of AWS, .NET, and a parameter of AWS.
+    ["ENC(", "EJ[", "AQICAH", "CfDJ8", "ssm:"]
+        .iter()
+        .any(|it| value.starts_with(it))
+        // WebLogic, Jenkins and Spring: `{AES}...`.
+        || value
+            .strip_prefix('{')
+            .and_then(|it| it.split_once('}'))
+            .is_some_and(|(kind, rest)| {
+                let is_a_kind = |it: char| it.is_ascii_alphanumeric() || it == '-';
+                !kind.is_empty() && !rest.is_empty() && kind.chars().all(is_a_kind)
+            })
 }
 
 fn secret_candidate_is_placeholder(value: &str) -> bool {
