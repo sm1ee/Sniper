@@ -901,7 +901,14 @@ fn without_sent(rows: [Row; 3], sent: &str, own: &str) -> [Row; 3] {
 
 /// The person's answers to `before`, with what `now` lacks of it as if it changed by
 /// itself: an answer can give back an id that was sent, or make one where none was.
-fn without_left_out(own: &[Row; 2], before: &EditableRequest, now: &EditableRequest) -> [Row; 2] {
+/// Beside them whether the `other` answer has the rest: what was sent can be the name
+/// of a field too, and all in it be missing. `None` where nothing was left out.
+fn without_left_out(
+    own: &[Row; 2],
+    before: &EditableRequest,
+    now: &EditableRequest,
+    other: &Row,
+) -> Option<([Row; 2], bool)> {
     let values = |request: &EditableRequest| -> HashSet<String> {
         let places = places(&request.headers).into_iter();
         let values = places.flat_map(|(_, _, value)| value.split_whitespace());
@@ -909,12 +916,11 @@ fn without_left_out(own: &[Row; 2], before: &EditableRequest, now: &EditableRequ
         values.map(str::to_string).collect()
     };
     let gone = &values(before) - &values(now);
-    match shape_of(gone.iter().map(String::as_str)) {
-        Some(shape) => {
-            [(&own[0], ""), (&own[1], &random_name())].map(|(row, put)| with_put(row, &shape, put))
-        }
-        None => own.clone(),
-    }
+    let shape = shape_of(gone.iter().map(String::as_str))?;
+    let [first, again] = [&own[0], &own[1]].map(|it| with_put(it, &shape, ""));
+    let has_the_rest = !lacks_a_value([&first, &again], other);
+    let again = with_put(&own[1], &shape, &random_name());
+    Some(([first, again], has_the_rest))
 }
 
 fn unclear(says: String, row: &Row) -> Said {
@@ -1053,10 +1059,20 @@ impl Run {
         request: EditableRequest,
     ) -> Result<Result<(), (Row, Given)>, Ended> {
         let row = self.send(request.clone()).await?;
-        let (own, before, now) = (asked.own.clone(), asked.request.clone(), request.clone());
-        let own = tokio::task::spawn_blocking(move || without_left_out(&own, &before, &now));
-        let own = own.await.map_err(|error| error.to_string())?;
-        Ok(match given(&own, &row, &[]).await {
+        let mut came = given(&asked.own, &row, &[]).await;
+        if !matches!(came, Given::Same) {
+            let (own, before, now) = (asked.own.clone(), asked.request.clone(), request.clone());
+            let other = Arc::clone(&row);
+            let own =
+                tokio::task::spawn_blocking(move || without_left_out(&own, &before, &now, &other));
+            if let Some((own, has_the_rest)) = own.await.map_err(|error| error.to_string())? {
+                match given(&own, &row, &[]).await {
+                    Given::Same if !has_the_rest => {}
+                    without => came = without,
+                }
+            }
+        }
+        Ok(match came {
             Given::Same => {
                 (asked.request, asked.own[1]) = (request, row);
                 Ok(())

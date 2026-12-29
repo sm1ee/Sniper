@@ -1077,6 +1077,56 @@ async fn a_value_that_comes_back_is_not_needed() {
             "not_found",
             "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
         ),
+        // The value is the name of a field, whoever asks.
+        (
+            "the name of what is asked for",
+            |it| match it.if_signed_or(takes_none) {
+                Some(_) => json_of(json!({ "data": { "currentUser": { "id": 1042, "plan": "team" } } })),
+                None => refused(),
+            },
+            vec![bearer.clone(), ("x-operation", "currentUser".to_string())],
+            "found",
+            NONE,
+        ),
+        (
+            "the name of a field in each row",
+            |it| match it.if_signed_or(takes_none) {
+                Some(_) => json_of((1..60).map(|day| json!({ "id": day, "created_at": day * 86400 })).collect()),
+                None => refused(),
+            },
+            vec![bearer.clone(), ("cookie", "sort=created_at".to_string())],
+            "found",
+            NONE,
+        ),
+        // Without it, or without the token, comes what everybody gets.
+        (
+            "the name of the part that is the person's",
+            |it| {
+                let mut all = json!({ "version": "2.1.0", "region": "eu-west", "currency": "GBP" });
+                if it.header("x-portal") == "customer" && it.if_signed_or(takes_none).is_some() {
+                    all["customer"] = serde_json::from_str(DATA).unwrap();
+                }
+                json_of(all)
+            },
+            vec![bearer.clone(), ("x-portal", "customer".to_string())],
+            "unclear",
+            "The answer is another one without x-portal.",
+        ),
+        // It says what came, and signs nobody in.
+        (
+            "the headers that came",
+            |it| {
+                let came = Some(it.header("authorization")).filter(|it| !it.is_empty());
+                let mut all = json!({ "host": "example.com", "accept": "*/*" });
+                if let Some(came) = came {
+                    all["authorization"] = came.into();
+                }
+                json_of(json!({ "headers": all }))
+            },
+            vec![bearer.clone()],
+            "unclear",
+            "The request without the token gives 200. Only a part is the same.",
+        ),
         // It does something else with it.
         (
             "what is in the cart",
