@@ -2,7 +2,8 @@
 // writes down. What the server keeps of them is tested in src/api.rs.
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const vm = require("node:vm");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const element = () => ({
   textContent: "", classes: new Set(["hidden"]),
@@ -28,7 +29,7 @@ function fixture(findings) {
     "loadFindings", "fetchFindingsCount", "commitFindingsBadgeCount", "updateFindingsBadge", "isSevereFinding", "groupFindings",
     "findingsOfRow", "hideFindings", "showHiddenFindings", "renderFindings", "getFilteredFindings", "sessionQueryPath", "sessionWritePath",
     "expectedActiveSessionIdForWrite", "requireOkResponse", "handleFindingActionError", "jsonArray",
-    "chosenFindings", "chooseFinding", "showChosenFindingsMenu",
+    "chosenFindings", "chooseFinding", "markChosenFindings", "showChosenFindingsMenu",
   ], {
     els, state, URLSearchParams, console: { error() {} },
     findingsData: [], findingsBadgeCount: 0, findingsBadgeSevere: false, findingsLoadPromise: null, findingsLoadSessionId: null,
@@ -107,6 +108,49 @@ test("Shift takes every row up to this one, Cmd adds or leaves out one, and any 
   assert.deepEqual([...f.c.chosenFindings()], ["a"]);
   f.c.selectedFindingId = "z";
   assert.deepEqual(choose("c", { shiftKey }), ["c", "c"], "no row to start from");
+});
+
+// Delete hid five, Undo brought them back, and the third Delete hid them again.
+test("a choice of several that is over does not come back with one of its rows", async () => {
+  const f = fixture(["a", "b", "c", "d"].map((id) => finding(id)));
+  await f.c.loadFindings();
+  f.els.findingsBody.querySelectorAll = () => [];
+  f.c.chooseFinding("a");
+  f.c.chooseFinding("b", { shiftKey: true });
+  f.c.markChosenFindings();
+  assert.equal(f.c.chosenFindings().join(), "a,b");
+  f.c.selectedFindingId = "c";
+  f.c.markChosenFindings();
+  f.c.selectedFindingId = "a";
+  assert.equal(f.c.chosenFindings().join(), "a");
+});
+
+// It went on down the list, one request and one toast for each row.
+test("Delete that is held down hides once", () => {
+  const listener = appSource.match(/addEventListener\("keydown", (\(e\) => \{\n    \/\/ Only handle when findings tab[^]*?\n  \})\);/)[1];
+  const hid = [];
+  const press = vm.runInNewContext(`(${listener})`, {
+    state: { activeTool: "proxy", activeProxyTab: "findings" }, selectedFindingId: "a", getActiveModalAction: () => null, isEditableTarget: () => false,
+    chosenFindings: () => ["a", "b"], findingsOfRow: (id) => [id], hideFindings: (ids) => hid.push(ids.join()),
+  });
+  for (const repeat of [false, true, true]) {
+    let kept = 0;
+    press({ key: "Delete", repeat, preventDefault() { kept += 1; } });
+    assert.equal(kept, 1, "nor does the page take it");
+  }
+  assert.deepEqual(hid, ["a,b"]);
+});
+
+test("one more of the same leaves a closed row that is chosen as it is", async () => {
+  const at = (id, title, minute) => ({ ...finding(id, title), found_at: `2026-12-24T07:${minute}:00Z` });
+  const f = fixture([at("a", "Trace", 10), at("b", "Header", 10), at("c", "Cookie", 10)]);
+  await f.c.loadFindings();
+  f.c.chooseFinding("a");
+  f.c.chooseFinding("b", { shiftKey: true });
+  f.shown = [...f.shown, at("d", "Trace", 20), at("e", "Header", 20), at("f", "Cookie", 20)];
+  await f.c.loadFindings();
+  assert.equal(f.rows(), "a,b,f");
+  assert.equal(f.c.chosenFindings().flatMap(f.c.findingsOfRow).join(), "a,d,b,e");
 });
 
 test("the menu of several hides them all in one step, or copies one report of them", async () => {

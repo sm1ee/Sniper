@@ -14221,9 +14221,12 @@ function groupFindings(findings) {
     const order = rank(finding) - rank(group.first) || Date.parse(group.first.found_at) - Date.parse(finding.found_at);
     if (order < 0) group.first = finding;
   }
-  // One that comes in must not take the finding that is read out of a closed row.
-  const read = byId.get(selectedFindingId);
-  if (read && !open.has(read.key)) read.first = read.findings.find((finding) => finding.id === selectedFindingId);
+  // One that comes in must not take the finding that is read, or one that is
+  // chosen with it, out of a closed row.
+  for (const id of [...(state._findingsChosen || []), selectedFindingId]) {
+    const group = byId.get(id);
+    if (group && !open.has(group.key)) group.first = group.findings.find((finding) => finding.id === id);
+  }
   return findings.flatMap((finding) => {
     const { key, first, findings: all } = byId.get(finding.id);
     if (first !== finding) return [];
@@ -14336,6 +14339,7 @@ async function openFinding(id) {
     for (const filter of [els.findingsFilterSeverity, els.findingsFilterCategory, els.findingsFilterSearch]) if (filter) filter.value = "";
   }
   selectedFindingId = id;
+  state._findingsChosen = [];
   renderFindings();
   if (selectedFindingId !== id) return;
   updateFindingsSelection(id);
@@ -15735,6 +15739,8 @@ function updateFindingsSelection(newId) {
 }
 
 function markChosenFindings() {
+  // It is over once another finding is read, and would come back with a row of it.
+  if (!state._findingsChosen?.includes(selectedFindingId)) state._findingsChosen = [];
   const chosen = new Set(chosenFindings());
   for (const row of els.findingsBody.querySelectorAll("tr[data-finding-id]")) {
     row.classList.toggle("selected", chosen.has(row.dataset.findingId));
@@ -16322,6 +16328,8 @@ function bindFindingsEvents() {
     if (e.key === "Delete" || e.key === "Backspace") {
       if (!selectedFindingId || state._hiddenFindings) return;
       e.preventDefault();
+      // Held down it would go on to rows that nobody chose.
+      if (e.repeat) return;
       hideFindings(chosenFindings().flatMap(findingsOfRow));
     }
     if (upOrDown) { e.preventDefault(); findingsArrowNav(upOrDown, e.shiftKey); }
