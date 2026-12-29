@@ -214,7 +214,9 @@ fn parts(request: &EditableRequest) -> Vec<String> {
         .iter()
         .find_map(|it| path.strip_suffix(it))
         .unwrap_or(&path);
-    let parts = path.split('/').filter(|it| !it.is_empty() && !is_an_id(it));
+    // `/users/zap/12-34` ends in `zap`.
+    let is_a_word = |it: &&str| it.contains(char::is_alphabetic) && !is_an_id(it);
+    let parts = path.split('/').filter(is_a_word);
     parts.map(str::to_string).collect()
 }
 

@@ -353,6 +353,7 @@ async fn no_operator_goes_out_where_it_can_change_more_than_one_row() {
         // A word that no list has.
         ("GET", "/users/zap?id=u3", JSON, ""),
         ("GET", "/zapUsers?id=u3", JSON, ""),
+        ("GET", "/users/zap/12-34?id=u3", JSON, ""),
         ("GET", "/users:zap?id=u3", JSON, ""),
         ("GET", "/zap.php?id=u3", JSON, ""),
         ("POST", "/users/search/zap", JSON, id),
