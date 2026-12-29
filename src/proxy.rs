@@ -1280,8 +1280,7 @@ fn build_client_to(
         return Ok(client);
     }
     let mut builder = client_builder(upstream_insecure, proxy)?
-        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
-        .http2_max_header_list_size(HTTP2_MAX_HEADERS);
+        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
     builder = match over {
         RelayedOver::Http1 => builder.http1_only(),
         RelayedOver::ServersChoice => builder,
@@ -1466,6 +1465,7 @@ fn traffic_client_builder() -> reqwest::ClientBuilder {
         .http1_allow_obsolete_multiline_headers_in_responses(true)
         .http1_allow_spaces_after_header_name_in_responses(true)
         .http1_max_headers(1_000)
+        .http2_max_header_list_size(HTTP2_MAX_HEADERS)
 }
 
 fn client_builder(

@@ -1066,6 +1066,19 @@ async fn a_call_with_much_metadata_passes() {
     assert_eq!(answer.trailers().unwrap().get("x-large"), Some(&large));
     let record = record_for(&state, "/echo.Echo/Unary").await;
     assert_eq!(record.response_trailers.len(), 3);
+
+    // And from Replay.
+    let request = EditableRequest::from_message_record(
+        &record.scheme,
+        &record.host,
+        &record.method,
+        &record.path,
+        &record.request,
+    );
+    let sent = send_replay_request(state, request, None, Some(record.id), None);
+    let replayed = soon("the answer", sent).await.unwrap();
+    assert_eq!(replayed.status, Some(200), "{:?}", replayed.notes);
+    assert_eq!(replayed.response_trailers, record.response_trailers);
 }
 
 #[tokio::test]
