@@ -1582,6 +1582,14 @@ function bindEvents() {
   els.searchInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       clearTimeout(_searchDebounce);
+      // Nothing was found for this text: the bodies are what is left to search.
+      const bodies = els.historyTableBody.querySelector("[data-search-bodies]");
+      if (bodies && els.searchInput.value.trim() === state.query && !event.isComposing && event.keyCode !== 229
+        && !state.historyPaging.loading && isCurrentHistoryQuerySignature(state.historyPaging.querySignature)) {
+        event.preventDefault();
+        withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
+        return;
+      }
       state.query = els.searchInput.value.trim();
       scheduleUiSettingsSave();
       clearHttpHistorySelectionPreview();

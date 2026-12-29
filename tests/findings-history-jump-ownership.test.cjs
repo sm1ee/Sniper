@@ -32,7 +32,7 @@ function fixture() {
     historyDirty: false };
   const els = { findingsDetailJump: element(), findingsBody: element(), historyMeta: element(), historyTableBody: element(), searchInput: element() };
   els.historyMeta.textContent = 'Newer history';
-  els.findingsBody.querySelector = () => null;
+  els.findingsBody.querySelector = els.historyTableBody.querySelector = () => null;
   els.findingsDetailJump.dataset.recordId = record.id;
   for (const name of ['proxyShell', 'colorTagFilter', 'filterBar', 'trafficRegion', 'historyWorkbenchResizer',
     'lowerWorkbench', 'interceptPanel', 'websocketPanel', 'matchReplacePanel', 'findingsPanel', 'proxySettingsPanel']) els[name] = element();
