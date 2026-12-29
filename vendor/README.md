@@ -114,6 +114,12 @@ shows them. A connection that ALPN made HTTP/2 is not wrapped.
 `ClientBuilder::http1_max_headers(max)` passes hyper's own setting on, which
 reqwest does not: hyper takes 100 headers.
 
+### The request after an HTTP/1.0 answer
+
+hyper writes HTTP/1.0 on a connection whose last answer was that, adds
+`connection: keep-alive`, and leaves out a body that is in chunks. So a connection
+is not used again after an HTTP/1.0 answer.
+
 ### The case of header names
 
 `RequestBuilder::header_case_of(extensions)` takes the extensions of a request

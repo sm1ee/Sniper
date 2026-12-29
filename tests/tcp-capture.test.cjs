@@ -26,7 +26,7 @@ function fixture(options = {}) {
   const nodes = new Map(), requests = [], focusCalls = [], documentListeners = {};
   function node() {
     return { value:"", children:[], dataset:{}, listeners:{}, textContent:"", disabled:false,
-      classList:{toggle(){}}, setAttribute(){}, addEventListener(e,fn){this.listeners[e]=fn},
+      classList:{toggle(name,on){this[name]=on}}, setAttribute(){}, addEventListener(e,fn){this.listeners[e]=fn},
       append(...n){this.children.push(...n)}, replaceChildren(){this.children=[]},querySelectorAll(){return []},
       focus(options){focusCalls.push(options); document.activeElement = this}};
   }
@@ -86,6 +86,11 @@ test("partial history and storage errors remain visible",async()=>{
   const row=f.get("tcpHistoryRows").children[0];
   assert.equal(row.children[2].textContent,"<script>");
   assert.equal(row.children[4].textContent,"Closed · partial · not saved");
+});
+test("a connection that was open when Sniper was killed says so, not that it closed or is unsaved",async()=>{
+  const f=fixture(), pending=f.controller.refresh();
+  f.requests[0].resolve(status);f.requests[1].resolve([{id:"x",target:"127.0.0.1",peer:"127.0.0.1",status:"interrupted",client_bytes:200,server_bytes:0,capture_truncated:true,durable:false}]);await pending;
+  assert.equal(f.get("tcpHistoryRows").children[0].children[4].textContent,"Interrupted · partial · Sniper ended");
 });
 test("a listener's switch turns it off for this session, and a late answer is ignored",async()=>{
   const f=fixture(), pending=f.controller.refresh();
@@ -213,7 +218,8 @@ test("empty filtered history does not suggest configuring another listener", asy
   assert.match(f.get("tcpHistoryStatus").textContent,/History full \(256\/256\)/);
   f.get("tcpLiveOnly").listeners.click();
   await pollStatus(f,status);
-  assert.equal(f.get("tcpHistoryRows").children[0].children[0].textContent,"No TCP connections");
+  assert.equal(f.get("tcpHistoryRows").children[0].children[0].textContent,"No TCP connections yet");
+  assert.equal(f.get("tcpStreamBytes").classList["nothing-listed"],true);
   assert.equal(f.get("tcpLiveOnly").hidden,true);
 });
 test("history counts above the cap remain blocked rather than appearing recovered", async () => {
@@ -501,8 +507,18 @@ test("a row click edits a listener; Save keeps it on or off; Remove deletes it",
   assert.match(f.requests[5].path, /^\/api\/tcp\/listeners\/l1\?/);
   assert.equal(f.requests[5].options.method, "DELETE");
 });
+// Its fields came at the end of the page and Save below the window.
+test("the form of a listener opens with its Save in view", async () => {
+  const f = fixture(), views = [];
+  await pollStatus(f, status);
+  f.get("tcpSaveListener").scrollIntoView = options => views.push(options.block);
+  f.get("tcpAddListener").listeners.click();
+  assert.deepEqual(views, ["nearest"]);
+});
 test("the toolbar names one listener, counts several, or says off", async () => {
   const f = fixture();
+  await pollStatus(f, {...status, listeners:[]});
+  assert.equal(f.get("tcpOpenSettings").textContent, "Add listener", "there is none that could be off");
   await pollStatus(f, runningStatus);
   assert.equal(f.get("tcpOpenSettings").textContent, "127.0.0.1:9000 → 127.0.0.1:9100");
   await pollStatus(f, {...status, enabled:true, listeners:[listener("l1", 9000), listener("l2", 9001)]});
@@ -751,3 +767,44 @@ test("history and detail say a connection came through the HTTP proxy, a passthr
   assert.match(f.get("tcpStreamMeta").textContent, /CONNECT tunnel from the HTTP proxy/);
 });
 
+
+// WebKit drops the focus of what is turned off or hidden, and the pane is hidden
+// for a moment while the new connection is read.
+for (const at of ["at once", "with the next frame"]) test(`Send of a TCP Replay leads by keys to the stream it made, or stays where it was: dropped ${at}`, async () => {
+  const f = fixture({ intercept: true }), { document } = f, send = f.get("tcpReplaySend"), body = {};
+  const list = f.get("tcpReplayMessages"), editor = () => list.children[0]?.children[0];
+  list.replaceChildren = (...rows) => { list.children = rows; };
+  const drops = (node, name, held) => {
+    let value = false;
+    Object.defineProperty(node, name, { get: () => value, set(next) { value = next; if (value && held().includes(document.activeElement)) document.activeElement = body; } });
+  };
+  document.body = body;
+  drops(send, "disabled", () => [send]);
+  f.get("tcpReplaySurface").contains = (node) => [send, editor()].includes(node);
+  if (at === "at once") drops(f.get("tcpReplaySurface"), "hidden", () => [send, editor()]);
+  const answer = async (path, data, ok) => { f.requests.filter(({ path: asked }) => asked.startsWith(path)).at(-1).resolve(data, ok); await tick(); };
+  const record = (id) => ({ id, target: "127.0.0.1:9000", status: "closed", durable: true, chunks: [{ sequence: 0, direction: "client_to_server", offset: 0, data_base64: "aGk=" }] });
+  let shown = 0;
+  const made = async (id, before) => {
+    await answer("/api/tcp/replay", record(id));
+    await answer("/api/tcp/status", status); await answer("/api/tcp/connections?", [record(id), record(before)]); await answer("/api/tcp/connections/" + before, record(before));
+    for (const row of f.get("tcpHistoryRows").children) row.scrollIntoView = () => { shown += row.dataset.tcpId === id; };
+    await answer("/api/tcp/connections/" + id, record(id));
+  };
+  f.controller.select("c1"); await answer("/api/tcp/connections/c1", record("c1"));
+  f.get("tcpReplayTab").listeners.click();
+
+  send.focus(); send.listeners.click();
+  await answer("/api/tcp/replay", "no", 502);
+  assert.equal(document.activeElement, send, "a send that failed can be sent again");
+
+  send.listeners.click(); await made("r1", "c1");
+  assert.equal(document.activeElement, f.get("tcpStreamTab"));
+  assert.equal(shown, 1, "the new connection's row is in view");
+
+  f.get("tcpReplayTab").listeners.click();
+  send.focus(); send.listeners.click();
+  const typed = editor(); typed.focus(); typed.value = "68 6f"; typed.listeners.input();
+  await made("r2", "r1");
+  assert.equal(document.activeElement, typed, "who types on is not interrupted");
+});

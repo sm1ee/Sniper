@@ -19,6 +19,7 @@ use crate::{
         around::TryAround,
         change::{CheckChange, NO_LOOK},
         inputs::CheckInputs,
+        params::{GuessParameters, Part},
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
@@ -258,7 +259,8 @@ impl Act {
     pub fn sent_as(&mut self, sign_ins: &SignIns) {
         let whom = |to: &Destination| {
             let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
-            sign_ins.carried(&to.says.headers, &place)
+            // Its browser can get a newer token while the person reads the card.
+            sign_ins.had(&to.says.headers, &place)
         };
         let mut names = self.signed_in.clone();
         names.extend(self.sends.iter().filter_map(whom));
@@ -1364,8 +1366,9 @@ async fn check_inputs(
         format!("Checked the inputs of {}", short(&request, 200)),
     )
     .detail(format!(
-        "{request}\n{}\nAt most {}, one after the other",
+        "{request}\n{}\n{}At most {}, one after the other",
         plan.names().join(", "),
+        plan.addresses().map_or(String::new(), |it| it + "\n"),
         count_of(plan.sends(), "request")
     ))
     .on("history")
@@ -1377,11 +1380,47 @@ async fn check_inputs(
     Ok(act)
 }
 
-/// One card for all the scripts that the app names and did not load.
+/// One card for all the requests that carry the names of a guess.
+async fn guess_parameters(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: GuessParameters = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Guess parameters at {}?", plan.place),
+        "Send",
+        format!("Guessed the parameters of {}", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\n{} in {}\nAt most {}, one after the other",
+        count_of(plan.names(), "name"),
+        match plan.part {
+            Part::Query => "the query",
+            Part::Headers => "headers",
+        },
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
+/// One card for all the scripts that the app names and did not load, and for the
+/// source maps.
 async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     let list = crate::not_called::read_aside(session.clone()).await;
     let list = list.map_err(|_| "The captured scripts could not be read.")?;
-    let scripts = crate::not_called::first_to_get(list.scripts);
+    let scripts = crate::not_called::first_to_get(list);
     if scripts.is_empty() {
         return Err("No script is named that HTTP does not have.".to_string());
     }
@@ -1408,9 +1447,19 @@ async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
         [host, ..] if origins.len() == 1 => host.request.host.clone(),
         _ => count_of(origins.len(), "host"),
     };
-    let what = format!("{} from {hosts}", count_of(scripts.len(), "script"));
+    let maps = scripts.iter().filter(|it| it.is_map()).count();
+    let of_each = [(scripts.len() - maps, "script"), (maps, "source map")];
+    let of_each = of_each.into_iter().filter(|(count, _)| *count > 0);
+    let of_each: Vec<_> = of_each.map(|(count, what)| count_of(count, what)).collect();
+    let what = format!("{} from {hosts}", of_each.join(" and "));
     let mut detail =
         "Signed in as the captured requests were, but not at another origin".to_string();
+    let kind = ["scripts", "source maps"][usize::from(maps == scripts.len())];
+    let guessed = scripts.iter().filter(|it| it.guessed).count();
+    if guessed > 0 {
+        let guessed = count_of(guessed, "source map");
+        detail += &format!("\n{guessed} may not be there: nothing names them");
+    }
     if origins.len() > 1 {
         let origins: Vec<_> = origins.iter().map(String::as_str).collect();
         detail += &format!("\n{}", origins.join("\n"));
@@ -1438,7 +1487,7 @@ async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     let mut act = Act::asks(
         format!("Get {what}?"),
         "Get",
-        format!("Fetched scripts from {hosts}"),
+        format!("Fetched {kind} from {hosts}"),
     )
     .detail(detail)
     .on("map")
@@ -2530,6 +2579,7 @@ pub async fn read_act(
         ("POST", ["access", "change"]) => change(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
         ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
+        ("POST", ["access", "params"]) => guess_parameters(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")
         }

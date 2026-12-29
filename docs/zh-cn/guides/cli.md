@@ -15,6 +15,7 @@ macOS 应用包和 Windows 安装包均自带 `sniper-cli`，通过 Homebrew 安
 sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
+sniper-cli --output compact capture http get --id <id> --source src/api/orders.ts
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
@@ -103,17 +104,21 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+`replay list` 输出整个 Replay 工作区，包括每个标签页的请求和响应。`replay list --summary` 则为每个标签页只输出一条简短记录：ID、标签名、分组、由谁打开、方法、URL、最近一次的状态码和发送次数。
+
 窗口和其他命令也会保存工作区及其 Replay 标签页。遇到这种情况时，`replay send` 和 `fuzzer run` 会重试；只有它们自己的标签页或草稿被改动时，才会以 `WORKSPACE_CONFLICT` 失败，此时没有发送任何内容。如果请求或攻击已经发出，但工作区无法保存，错误码为 `PARTIAL_APPLY`，响应位于 `error.details.record`（使用 `--async` 时为 `error.details.attack`）。不要因此再次发送。
 
 ## Findings 与事件日志
 
-除 `findings retest`、`check-inputs`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+除 `findings retest`、`check-inputs`、`guess-parameters`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
 
 `findings report` 以 Markdown 输出发现项，内容与 [Findings](http-debugging.md#findings-in-the-history) 中的 **Copy report** 相同。用于登录的值会替换为 `[hidden]`，发现的密钥和密码也一样。
 
 `findings retest` 再次发送发现项中的请求，并输出结果：`result` 为 `still_there`、`not_reproduced`、`gone`、`control_same` 或 `signed_out`，`says` 用文字说明同一结果。它适用于 Agent 写入且带有[对照请求](../../integrations/agent-panel.md#checking-a-finding)的发现项。如果请求可能修改数据（如 POST），需要传入 `--once`，并且只发送一次。
 
-`findings check-inputs --request <id or number>` 对应[请求菜单](http-debugging.md#checking-the-values-of-a-request)中的 **Check inputs…**。`says` 是总体结果；`values` 中每一项都有 `came`：`reacts`（附带写入的 `finding`）、`nothing` 或 `unclear`。如果请求可能修改数据（如 POST），需要传入 `--can-change`。
+`findings check-inputs --request <id or number>` 对应[请求菜单](http-debugging.md#checking-the-values-of-a-request)中的 **Check inputs…**。`says` 是总体结果；`values` 中每一项都有 `came`：`reacts`（附带写入的 `finding`）、`nothing` 或 `unclear`。如果请求可能修改数据（如 POST），需要传入 `--can-change`。开启 OAST 时，可能是地址的值还会换成 OAST 服务器上的地址发送。`addresses` 写明这些值和所用的服务器，使用 `--dry-run` 时也是如此；如果没有发送地址，则说明原因。
+
+`findings guess-parameters --request <id or number>` 对应[同一菜单](http-debugging.md#guessing-parameters)中的 **Guess parameters…**，适用于 GET 和 HEAD。`--in headers` 改为猜测请求头。`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。`finding` 是列出这些名称的发现项。
 
 `findings hide` 把发现项从列表和计数中去掉，重新扫描也不会让它再次出现。`findings list --hidden` 列出已隐藏的发现项，`findings unhide` 恢复其中一条。
 

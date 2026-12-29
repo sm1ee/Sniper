@@ -6,7 +6,11 @@
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
   const VERDICTS = { changed: "Changed", unchanged: "Unchanged", refused: "Refused", unclear: "Unclear" };
 
-  const resultLine = ({ verdict, why }) => [VERDICTS[verdict], why].filter(Boolean).join(": ");
+  // `renewed` is a sentence of its own: the GET went out with newer values.
+  function resultLine({ verdict, why, renewed }) {
+    const line = [VERDICTS[verdict], why].filter(Boolean).join(": ");
+    return renewed ? `${line.replace(/\.$/, "")}. ${renewed}` : line;
+  }
 
   function changeLine({ at, old, new: now }) {
     const what = at || "body";
@@ -39,7 +43,7 @@
   // the dialog says of it.
   function open(app, { send: asked, summary }) {
     const session = app.sessionId();
-    const { backdrop, form, body, footer, element, button } = root.SniperAtOnce.frame(app.document, "Check change");
+    const { backdrop, form, body, footer, element, button, warning } = root.SniperAtOnce.frame(app.document, "Check change");
     const field = (label) => {
       const wrap = element("label", "settings-field"), list = element("select");
       wrap.append(element("span", "", label), list);
@@ -50,17 +54,24 @@
     const says = element("p", "recon-help"), changes = element("ul", "check-change-list"), rows = element("div", "at-once-answers");
     says.setAttribute("role", "status");
     body.append(element("p", "recon-help at-once-what", summary), asField, lookField, says, changes, rows);
-    const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => close());
+    const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, plan = null, isDone = false;
+    let going = null, run = null, plan = null, isDone = false;
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
 
     function lock() {
       as.disabled = look.disabled = !!going || isDone;
       send.disabled = !!going || !plan?.looks.length;
+    }
+
+    // Send again stands away from Stop, as it writes once more.
+    function offer(isAgain) {
+      send.className = isAgain ? "secondary-action run-again" : "primary-action";
+      send.textContent = isAgain ? "Send again" : "Send";
+      footer.replaceChildren(...(isAgain ? [send, cancel] : [cancel, send]));
     }
 
     function draw({ line = "", warns = false, result } = {}) {
@@ -94,14 +105,19 @@
     async function ask(more) {
       going?.abort();
       const mine = going = new AbortController();
+      const path = "/api/access/change", body = { session_id: session, ...asked, ...whom(), ...more };
       if (more.preview) lock();
-      else draw({ line: "Sending…" });
+      else {
+        cancel.textContent = "Stop";
+        offer(false);
+        draw();
+      }
       let answer = null, error = null, status = 0;
       try {
-        const response = await app.request("/api/access/change", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: session, ...asked, ...whom(), ...more }), signal: mine.signal,
-        });
+        if (!more.preview) run = root.SniperAtOnce.ask(app, { path, body, signal: mine.signal, says, planned: plan.planned });
+        const response = await (run?.answer ?? app.request(path, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: mine.signal,
+        }));
         status = response.status;
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send it. Try again.");
         answer = await response.json();
@@ -109,7 +125,7 @@
         error = failed;
       }
       if (mine.signal.aborted) return null;
-      going = null;
+      going = run = null;
       return { answer, error, status };
     }
 
@@ -130,7 +146,8 @@
       const before = look.value, looks = plan.looks.map((it) => it.request);
       look.replaceChildren(...plan.looks.map((it) => option(it.request, lookLabel(it))));
       if (looks.length) look.value = looks.includes(before) ? before : looks[0];
-      draw(plan.looks.length ? { line: `At most ${plan.planned} requests. This can change data.` } : { line: plan.no_look, warns: true });
+      draw(plan.looks.length ? { line: `At most ${plan.planned} requests.` } : { line: plan.no_look, warns: true });
+      if (plan.looks.length) says.append(warning());
     }
 
     as.addEventListener("change", () => preview());
@@ -142,12 +159,10 @@
       if (!got) return;
       cancel.textContent = "Close";
       const { answer: result, error, status } = got;
-      // The write goes out once. A second press would send it again.
+      // The write went out once, and goes again only by a button that says so.
       isDone = status !== 400 && result?.verdict !== "not_sent";
-      if (isDone) {
-        footer.replaceChildren(cancel);
-        cancel.focus();
-      }
+      offer(isDone);
+      if (isDone) cancel.focus();
       if (error) return draw({ line: error.message, warns: true });
       draw({ line: resultLine(result), warns: result.verdict === "not_sent", result });
       if (result.verdict !== "changed") return;

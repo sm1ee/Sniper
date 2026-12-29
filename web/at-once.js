@@ -44,7 +44,49 @@
     header.append(element("h2", "", title));
     form.append(header, body, footer);
     backdrop.append(form);
-    return { backdrop, form, body, footer, element, button };
+    // Follows the number of requests in the windows whose requests can write.
+    const warning = () => element("span", "recon-warning", " This can change data.");
+    return { backdrop, form, body, footer, element, button, warning };
+  }
+
+  // Posts a check that the server answers at its end (`wait_for` in
+  // src/access.rs). Until then the line `says` tells how far it is, by an id that
+  // is of this run alone, and `stop` has it answer with what it found by then.
+  function ask(app, { path, body, signal, says, planned }) {
+    const id = app.newId();
+    let timer = null, isOver = false, method = "GET";
+    says.classList.toggle("recon-warning", false);
+    says.textContent = `0 of at most ${planned} requests`;
+    // Or a screen reader reads out each number.
+    says.setAttribute("aria-busy", "true");
+    async function look() {
+      const asked = method;
+      try {
+        const response = await app.request(`/api/access/runs/${id}`, { method: asked, signal });
+        const { sent, waits } = response.ok ? await response.json() : {};
+        if (response.ok && !isOver && method === "GET") says.textContent = waits ? "Waiting for callbacks" : `${sent} of at most ${planned} requests`;
+      } catch { /* The check itself says what is wrong. */ }
+      follow();
+    }
+    function follow() {
+      clearTimeout(timer);
+      if (!isOver) timer = setTimeout(look, 500);
+    }
+    const answer = app.request(path, {
+      method: "POST", headers: { "content-type": "application/json", "x-sniper-run": id }, body: JSON.stringify(body), signal,
+    }).finally(() => {
+      isOver = true;
+      clearTimeout(timer);
+      says.setAttribute("aria-busy", "false");
+    });
+    follow();
+    // Said again until the answer comes: the server may not know the run yet.
+    const stop = () => {
+      method = "POST";
+      says.textContent = "Stopping…";
+      look();
+    };
+    return { answer, stop };
   }
 
   // `requests` is what goes out, as /api/replay/at-once takes it, and
@@ -94,7 +136,8 @@
         times.focus();
         return;
       }
-      const mine = sending = new AbortController();
+      const mine = sending = new AbortController(), from = app.document.activeElement;
+      cancel.textContent = "Stop";
       draw({ line: "Sending…" });
       let shown;
       try {
@@ -112,13 +155,15 @@
       sending = null;
       draw(shown);
       cancel.textContent = "Close";
+      // Off while it went, the number or Send lost the focus.
+      from?.focus();
     });
     draw();
     (requests.length === 1 ? times : send).focus();
     if (requests.length === 1) times.select();
   }
 
-  const api = { MOST, answerLabel, frame, open, resultLine };
+  const api = { MOST, answerLabel, ask, frame, open, resultLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAtOnce = api;
 })(typeof window !== "undefined" ? window : globalThis);

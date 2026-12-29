@@ -90,15 +90,25 @@ impl Agents {
     }
 
     /// Writes what was said since the last time. A conversation the agent
-    /// works in is written once it is done.
+    /// works in is written once it is done, or by `save_so_far`.
     pub async fn save(&self) {
+        self.save_those(|_, it| !it.working).await
+    }
+
+    /// Writes one conversation while the agent works in it. A turn can take
+    /// hours, and Sniper can be killed in it.
+    pub(super) async fn save_so_far(&self, session: Uuid) {
+        self.save_those(|its, _| *its == session).await
+    }
+
+    async fn save_those(&self, are: impl Fn(&Uuid, &Conversation) -> bool) {
         let Some(folder) = &self.folder else { return };
         // One at a time, so that an older state is not written over a newer.
         let _saving = self.saving.lock().await;
         let mut due = Vec::new();
         for (session, it) in self.sessions().iter_mut() {
             let changed_at = it.changed_at();
-            if it.working || changed_at <= it.saved {
+            if changed_at <= it.saved || !are(session, it) {
                 continue;
             }
             it.saved = changed_at;

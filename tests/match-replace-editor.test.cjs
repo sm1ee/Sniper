@@ -28,7 +28,7 @@ function fixture(saved = []) {
     matchReplaceEditorHeader: { classList: classes() }, matchReplaceForm: { classList: classes() },
     matchReplaceEditorPath: {}, matchReplaceEditorTitle: {},
     matchReplaceScope: field("request"), matchReplaceTarget: field("any"), matchReplaceSearch: field(),
-    matchReplaceReplace: field(), matchReplaceReplaceEnabled: { ...field(), checked: true },
+    matchReplaceReplace: field(), matchReplaceReplaceLabel: {}, matchReplaceReplaceEnabled: { ...field(), checked: true },
     matchReplaceAnnotationNote: field(), matchReplaceAnnotationColor: field(), matchReplaceAnnotation: { open: false },
     matchReplaceRegex: field(), matchReplaceCaseSensitive: field(),
     matchReplaceHost: field(), matchReplacePath: field(), matchReplaceAddress: { open: false },
@@ -138,6 +138,19 @@ test("New header takes the header alone, and Save waits for a name and a value",
   const { target, search, replace, regex, enabled } = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules)[0];
   assert.deepEqual({ target, search, replace, regex, enabled },
     { target: "header_name", search: "", replace: "X-Test: 1", regex: false, enabled: true });
+});
+
+test("the field for a new header is called so and shows how one is written", () => {
+  // It was called "Replace", with a host as its example, and Save stayed off
+  // for a value alone without a word.
+  const f = fixture();
+  f.c.createNewMatchReplaceRule();
+  const shown = () => [f.els.matchReplaceReplaceLabel.textContent, f.els.matchReplaceReplace.placeholder];
+  assert.deepEqual(shown(), ["Replace", "bar.example.com"]);
+  f.edit("matchReplaceTarget", "new_header");
+  assert.deepEqual(shown(), ["Header", "X-Test: 1"]);
+  f.edit("matchReplaceTarget", "body");
+  assert.deepEqual(shown(), ["Replace", "bar.example.com"]);
 });
 
 test("a saved rule that adds a header reads as one", () => {
@@ -407,13 +420,10 @@ test("Replace categorical columns scale with text while long-content columns sha
   assert.deepEqual(columns, ["match-replace-col-on", "match-replace-col-place", "auto", "auto"]);
   assert.doesNotMatch(table, /<th style=/);
   assert.deepEqual([...table.matchAll(/<th(?: title="[^"]+")?>([^<]+)<\/th>/g)].map(match => match[1]), ["On", "Applies to", "Find", "Replace with"]);
-  assert.match(css, /#matchReplacePanel \.match-replace-rules-table \{\s*min-width: calc\(128px \+ 44ch\);\s*\}/);
+  assert.match(css, /#matchReplacePanel \.match-replace-rules-table \{\s*min-width: 0;\s*\}/);
   for (const [name, width] of [["on", "56px"], ["place", "calc(23ch + 24px)"]]) {
     assert.ok(css.includes(`#matchReplacePanel .match-replace-col-${name} { width: ${width}; }`));
   }
-  // Two automatic columns each retain at least 10ch + 24px at the table minimum.
-  assert.equal(56 + 3 * 24, 128);
-  assert.ok(21 + 2 * 10 <= 42);
   assert.match(appSource, /<td class="text-truncate" title="\$\{escapeHtml\(rule\.search/);
   assert.match(appSource, /<td class="text-truncate" title="\$\{escapeHtml\(matchReplaceRuleActions/);
 });

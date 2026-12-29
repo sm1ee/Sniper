@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write},
@@ -56,6 +57,9 @@ const WORKSPACE_FILE: &str = "workspace.json";
 /// document (89.9% on a real 1.35 GB session) and are durable through their own
 /// journals, so the small components get a file that can be rewritten cheaply.
 const STATE_FILE: &str = "state.json";
+/// The Fuzzer's attacks with their results, which are megabytes. They are
+/// written when one changed, not with each setting and each line of the Logger.
+const FUZZER_FILE: &str = "fuzzer.json";
 /// Captured transactions, one compact JSON record per line. Newline-delimited so
 /// the 100,000 records of a real session can be parsed across cores: 2,408 ms to
 /// parse them inside snapshot.json, 331 ms as this file on 10 threads.
@@ -158,6 +162,8 @@ pub struct SessionActivity {
     pub running: Vec<&'static str>,
     /// Requests, responses and TCP reads Intercept holds for a decision.
     pub held: usize,
+    /// How many of these are TCP reads, which wait in the TCP tab.
+    pub held_tcp: usize,
     /// Questions of the session's agent that wait for the person.
     pub agent_waits: usize,
     /// The proxy port the session keeps for itself until it is deleted.
@@ -543,12 +549,18 @@ struct StoredSessionSnapshot {
     transactions: Vec<TransactionRecord>,
     #[serde(default)]
     transaction_event_sequence: u64,
+    /// Left out when empty, as in `state.json`: `write_snapshot` puts these and
+    /// the attacks before the rest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     websockets: Vec<WebSocketSessionRecord>,
     event_log: Vec<EventLogEntry>,
     #[serde(default, deserialize_with = "deserialize_restored_match_replace_rules")]
     match_replace_rules: Vec<MatchReplaceRule>,
-    #[serde(alias = "intruder_attacks")]
+    #[serde(alias = "intruder_attacks", skip_serializing_if = "Vec::is_empty")]
     fuzzer_attacks: Vec<FuzzerAttackRecord>,
+    /// See `FuzzerStore::revision`. `fuzzer.json` alone has it.
+    #[serde(skip)]
+    fuzzer_revision: u64,
     #[serde(default)]
     scanner_findings: Vec<ScannerFinding>,
     /// See `ScannerStore::cleared_through`.
@@ -691,6 +703,15 @@ enum WebSocketJournalCommand {
     Clear {
         ack: mpsc::Sender<io::Result<()>>,
     },
+}
+
+impl WebSocketJournalCommand {
+    fn refuse(self, error: io::Error) {
+        match self {
+            Self::Append { ack, .. } => drop(ack.send(Err(error))),
+            Self::Clear { ack } => drop(ack.send(Err(error))),
+        }
+    }
 }
 
 // Normalize raw saved contradictions before any snapshot serialization can
@@ -839,6 +860,8 @@ pub struct SessionContext {
     /// The journal did not take a frame, an open or a close. As `unsaved` of
     /// the store, for the WebSocket sessions.
     websockets_unsaved: AtomicBool,
+    /// What the last full save wrote at the start of `snapshot.json`.
+    snapshot_start: Arc<std::sync::Mutex<Option<SnapshotStart>>>,
     /// Why a full save could not make up for that either, while it cannot.
     unsaved_reason: std::sync::Mutex<Option<String>>,
     /// Used since the last look at it; see `drop_if_unread` and
@@ -1000,6 +1023,7 @@ impl SessionContext {
             match_replace: Arc::new(MatchReplaceStore::from_rules(snapshot.match_replace_rules)),
             fuzzer: Arc::new(FuzzerStore::from_attacks(
                 max_entries,
+                snapshot.fuzzer_revision,
                 snapshot.fuzzer_attacks,
             )),
             scanner: {
@@ -1052,6 +1076,7 @@ impl SessionContext {
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
             websockets_unsaved: AtomicBool::new(false),
+            snapshot_start: Default::default(),
             unsaved_reason: Default::default(),
             was_read: AtomicBool::new(false),
             #[cfg(test)]
@@ -1147,6 +1172,15 @@ impl SessionContext {
             .metadata
             .write()
             .expect("session metadata lock poisoned") = metadata;
+    }
+
+    pub(crate) fn refresh_metadata(&self, refresh: impl FnOnce(&mut SessionMetadata)) {
+        refresh(
+            &mut self
+                .metadata
+                .write()
+                .expect("session metadata lock poisoned"),
+        );
     }
 
     pub(crate) fn apply_renamed_metadata(&self, renamed: &SessionMetadata) {
@@ -1362,6 +1396,8 @@ impl SessionContext {
     }
 
     pub async fn persist(&self) -> Result<SessionMetadata> {
+        // Ahead of the wait, or rows that come during it ask for a second save.
+        let _full_save = Arc::clone(&self.full_save);
         let _mutation_guard = self.mutation_lock.lock().await;
         self.persist_mutation_locked().await
     }
@@ -1432,15 +1468,38 @@ impl SessionContext {
         self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await
     }
 
-    /// Saves what came since a full save, for whoever cannot wait for another.
-    /// The journals have the traffic. Fails if they lack some of it.
-    pub(crate) async fn persist_since_full_save(&self) -> Result<()> {
-        let _mutation_guard = self.mutation_lock.lock().await;
+    /// Fails if the next load needs more than the files and the journals have.
+    async fn journals_have_all(&self) -> Result<()> {
         self.settle_journals().await?;
         anyhow::ensure!(
             !self.has_unsaved_capture().await,
             "captured traffic is not in the journals"
         );
+        anyhow::ensure!(
+            !self.journals_stop_the_next_load().await,
+            "a session with repeated record IDs loads only with empty journals"
+        );
+        Ok(())
+    }
+
+    /// Replayed by ID, a journal would change the wrong one of two rows, so the
+    /// load of a session that has an ID twice refuses one that is not empty.
+    pub(crate) async fn journals_stop_the_next_load(&self) -> bool {
+        self.journal_replay_bytes() > 0 && self.store.has_repeated_ids().await
+    }
+
+    /// Whether the journals lack traffic, or deleted traffic is still in the
+    /// files. It waits for a save that runs, which may leave nothing to do.
+    pub(crate) async fn needs_full_save(&self) -> bool {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.store.rewrites_at_next_save() || self.journals_have_all().await.is_err()
+    }
+
+    /// Saves what came since a full save, for whoever cannot wait for another.
+    /// The journals have the traffic. Fails if they lack some of it.
+    pub(crate) async fn persist_since_full_save(&self) -> Result<()> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.journals_have_all().await?;
         self.persist_state_only().await
     }
 
@@ -1472,8 +1531,10 @@ impl SessionContext {
     /// Like a frame and a close, recorded in memory even when it fails. What the
     /// journal did not take is saved by the next full save, which the caller
     /// asks for.
-    pub async fn open_websocket_capture(&self, record: WebSocketSessionRecord) -> Result<()> {
+    pub async fn open_websocket_capture(&self, mut record: WebSocketSessionRecord) -> Result<()> {
         let _persist_guard = self.persist_lock.lock().await;
+        // A load would number one without by its place among those that are left.
+        self.websockets.number(&mut record);
         let journaled = self
             .append_websocket_journal_entries(&[WebSocketJournalEntry::Open {
                 record: record.clone(),
@@ -1812,7 +1873,9 @@ impl SessionContext {
         &self,
         workspace: WorkspaceStateSnapshot,
     ) -> StoredSessionSnapshot {
+        let fuzzer_revision = self.fuzzer.revision();
         StoredSessionSnapshot {
+            fuzzer_revision,
             runtime: self.runtime.snapshot().await,
             transactions: Vec::new(),
             transaction_event_sequence: 0,
@@ -1846,8 +1909,9 @@ impl SessionContext {
         }
     }
 
-    /// The jobs running in this session, and how much Intercept holds in it.
-    pub async fn activity(&self) -> (Vec<&'static str>, usize) {
+    /// The jobs running in this session, how much Intercept holds in it, and how
+    /// much of that is TCP.
+    pub async fn activity(&self) -> (Vec<&'static str>, usize, usize) {
         let running = [
             ("fuzzer", self.fuzzer.is_running()),
             ("scan", self.template_scans.is_running()),
@@ -1857,10 +1921,9 @@ impl SessionContext {
         .into_iter()
         .filter_map(|(kind, running)| running.then_some(kind))
         .collect();
-        let held = self.intercepts.held().await
-            + self.response_intercepts.held().await
-            + self.tcp_capture.policy().paused_count;
-        (running, held)
+        let tcp = self.tcp_capture.policy().paused_count;
+        let held = self.intercepts.held().await + self.response_intercepts.held().await + tcp;
+        (running, held, tcp)
     }
 
     /// This session's overview from its live state. Only the parts it names are
@@ -2007,7 +2070,7 @@ impl SessionContext {
             .with_context(|| "workspace snapshot is invalid")?;
         // Live HTTP history and journal replay are uncapped. Limiting only the
         // snapshot silently loses older records when the session next reloads.
-        let transactions = self
+        let mut transactions = self
             .store
             .snapshot_for_persistence(None)
             .await
@@ -2025,11 +2088,12 @@ impl SessionContext {
                 let _ = resume.await;
             }
         }
+        let websocket_revision = self.websockets.revision();
         let websockets = self
             .websockets
             .snapshot_to_save(Some(self.max_entries))
             .await;
-        let state = self.build_state_snapshot(workspace).await;
+        let mut state = self.build_state_snapshot(workspace).await;
         // The two big sections are the only ones that need the full document
         // rewritten; everything else is a few MB and gets its own file. Cloning
         // `state` here copies only those small sections — the big ones are still
@@ -2049,7 +2113,7 @@ impl SessionContext {
         metadata.event_count = snapshot.event_log.len();
         metadata.fuzzer_count = snapshot.fuzzer_attacks.len();
         metadata.rule_count = snapshot.match_replace_rules.len();
-        let records = transactions.iter().map(|(record, _)| record);
+        let records = transactions.iter().map(|(record, _)| &**record);
         metadata.overview = SessionOverview::new(
             TrafficOverview::from_records(records, &snapshot.runtime),
             &snapshot,
@@ -2058,6 +2122,7 @@ impl SessionContext {
         metadata.counted_journals = None;
 
         let snapshot_file = snapshot_path(&self.storage_dir);
+        let snapshot_start = Arc::clone(&self.snapshot_start);
         let transactions_file = transactions_path(&self.storage_dir);
         let storage_dir = self.storage_dir.clone();
         let store = Arc::clone(&self.store);
@@ -2077,7 +2142,8 @@ impl SessionContext {
             let mut prepared = prepare_transactions_save(
                 &transactions_file,
                 &transactions,
-                transactions.lines_are_rows(),
+                transactions.annotated_since(),
+                transactions.rows_are_gone,
             )?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::Prepared);
@@ -2085,6 +2151,7 @@ impl SessionContext {
                 invalidate_transactions_meta(&storage_dir)?;
             }
             let locators = prepared.locators.clone();
+            transactions.let_go_of_rows();
             store.publish_persistence_snapshot(&transactions, locators, || {
                 #[cfg(test)]
                 wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::BeforeRename);
@@ -2095,7 +2162,15 @@ impl SessionContext {
             // No fallible finalization runs between replacement and publishing
             // its locators. Even a later failure must leave readers on this file.
             prepared.finalize(&transactions_file)?;
-            write_json(&snapshot_file, &snapshot)?;
+            // Before the copy in snapshot.json: a load takes an attack from
+            // this file where both have it.
+            write_fuzzer_attacks(&storage_dir, &mut state)?;
+            write_snapshot(
+                &snapshot_file,
+                &mut snapshot,
+                websocket_revision,
+                &snapshot_start,
+            )?;
             write_state(&storage_dir, state)?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::BeforeCleanup);
@@ -2216,18 +2291,42 @@ fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
 /// Replay's answers are megabytes, and every held request wrote them again.
 /// While that file is missing or older, the copy may be the newest there is.
 fn write_state(storage_dir: &Path, mut state: StoredSessionSnapshot) -> Result<()> {
-    if saved_workspace_revision(storage_dir).is_some_and(|saved| saved >= state.workspace.revision)
+    if saved_revision(&workspace_path(storage_dir))
+        .is_some_and(|saved| saved >= state.workspace.revision)
     {
         state.workspace = WorkspaceStateSnapshot::default();
     }
+    write_fuzzer_attacks(storage_dir, &mut state)?;
     write_json(&state_path(storage_dir), &state)
 }
 
-/// The revision is the first thing in `workspace.json`. Any other start is no
-/// file of ours to rely on.
-fn saved_workspace_revision(storage_dir: &Path) -> Option<u64> {
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredFuzzerAttacks {
+    revision: u64,
+    attacks: Vec<FuzzerAttackRecord>,
+}
+
+/// Takes the Fuzzer's attacks out of what goes to `state.json`, once
+/// `fuzzer.json` has them as they are.
+fn write_fuzzer_attacks(storage_dir: &Path, state: &mut StoredSessionSnapshot) -> Result<()> {
+    let path = fuzzer_path(storage_dir);
+    let fuzzer = StoredFuzzerAttacks {
+        revision: state.fuzzer_revision,
+        attacks: std::mem::take(&mut state.fuzzer_attacks),
+    };
+    // Most sessions have no attack, and get no file.
+    if saved_revision(&path).map_or(fuzzer.attacks.is_empty(), |saved| saved == fuzzer.revision) {
+        return Ok(());
+    }
+    write_json(&path, &fuzzer)
+}
+
+/// The revision is the first thing in `workspace.json` and `fuzzer.json`. Any
+/// other start is no file of ours to rely on.
+fn saved_revision(path: &Path) -> Option<u64> {
     let mut head = [0; 64];
-    let mut file = fs::File::open(workspace_path(storage_dir)).ok()?;
+    let mut file = fs::File::open(path).ok()?;
     let read = file.read(&mut head).ok()?;
     let head = std::str::from_utf8(&head[..read]).ok()?;
     let head = head.strip_prefix('{')?.trim_start();
@@ -2241,6 +2340,7 @@ fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnaps
     let mut state_only = snapshot.clone();
     state_only.websockets.clear();
     state_only.transaction_event_sequence = 0;
+    write_fuzzer_attacks(storage_dir, &mut state_only)?;
     write_json(&state_path(storage_dir), &state_only)
 }
 
@@ -3249,8 +3349,12 @@ impl SessionRegistry {
             // the journal, rather than serializing empty bodies over the file.
             let same_lines =
                 !snapshot.transaction_lines_differ && damaged_history.is_none() && !repeated_ids;
+            // The replay read the bodies of annotated rows back.
+            let annotated = HashMap::new();
             snapshot.transaction_locators = write_transactions_file_streaming(
-                &path, &entries, same_lines,
+                &path,
+                &entries,
+                same_lines.then_some(&annotated),
             )
             .map_err(|error| {
                 if !io_cause(&error).is_some_and(is_disk_full) {
@@ -3879,12 +3983,14 @@ fn remove_interrupted_saves(root_dir: &Path) {
                 "snapshot"
                     | "state"
                     | "workspace"
+                    | "fuzzer"
                     | "agent"
                     | "sign-ins"
                     | "transactions"
                     | "transactions.meta"
                     | "transactions.meta.next"
                     | ".transactions.journal.checkpoint"
+                    | "tcp-history"
             )
         });
         let history = entry.path().join("tcp-history");
@@ -4200,6 +4306,10 @@ fn workspace_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join(WORKSPACE_FILE)
 }
 
+fn fuzzer_path(storage_dir: &Path) -> PathBuf {
+    storage_dir.join(FUZZER_FILE)
+}
+
 fn state_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join(STATE_FILE)
 }
@@ -4215,15 +4325,15 @@ pub(crate) fn write_transactions_file_for_test(
 #[cfg(test)]
 pub(crate) fn rewrite_transactions_file_for_test(
     storage_dir: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    write_transactions_file_streaming(&transactions_path(storage_dir), entries, false)
+    write_transactions_file_streaming(&transactions_path(storage_dir), entries, None)
 }
 
 #[cfg(test)]
 pub(crate) fn write_transactions_file_for_test_returning_locators(
     storage_dir: &Path,
-    records: &[TransactionRecord],
+    records: &[impl Borrow<TransactionRecord>],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     write_transactions_file(&transactions_path(storage_dir), records)
 }
@@ -4301,7 +4411,7 @@ fn write_transactions_meta_of<'a>(
         let mut file = create_private_file(&tmp_path)
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         {
-            let mut writer = BufWriter::new(&mut file);
+            let mut writer = save_writer(&mut file);
             serde_json::to_writer(
                 &mut writer,
                 &TransactionsMetaHeader {
@@ -4784,26 +4894,31 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
     sync_directory(storage_dir, "transaction metadata invalidation directory")
 }
 
-/// If `lines_are_rows`, the file lacks no more than the rows without a locator. It
-/// stays as it is if there are none, as for most quits and new sessions, and gets
-/// them at its end otherwise. A row that was finished since the last save leaves
-/// its earlier line behind: with too many of those the file is written anew.
+/// With `annotated`, the file lacks no more than the rows in it and those without a
+/// locator. It stays as it is if there are none, as for most quits and new
+/// sessions, and gets them at its end otherwise. A row that was finished or
+/// annotated since the last save leaves its earlier line behind, and with
+/// `rows_are_gone` the lines without a row are blanked: with too many of those the
+/// file is written anew.
 fn prepare_transactions_save(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
-    lines_are_rows: bool,
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
+    annotated: Option<&HashMap<Uuid, u64>>,
+    rows_are_gone: bool,
 ) -> Result<PreparedTransactionsFile> {
     let len = path.parent().and_then(unchanged_transactions_file_len);
-    if let Some(len) = len.filter(|_| lines_are_rows) {
+    if let Some((len, annotated)) = len.zip(annotated) {
         let located = || {
             entries
                 .iter()
+                .map(|(row, at)| (row.borrow(), at))
+                .filter(|(row, _)| !annotated.contains_key(&row.id))
                 .filter_map(|(row, at)| Some((row.id, (*at)?)))
         };
         let in_use: u64 = located().map(|(_, at)| u64::from(at.len) + 1).sum();
         if in_use * 4 >= len * 3 {
             let locators: HashMap<_, _> = located().collect();
-            if locators.len() == entries.len() {
+            if locators.len() == entries.len() && !rows_are_gone {
                 return Ok(PreparedTransactionsFile {
                     temp: None,
                     locators,
@@ -4811,7 +4926,7 @@ fn prepare_transactions_save(
                     bytes: len,
                 });
             }
-            match append_transactions(path, entries, len, locators) {
+            match append_transactions(path, entries, len, locators, rows_are_gone) {
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => warn!(
                     ?error,
@@ -4823,31 +4938,58 @@ fn prepare_transactions_save(
     prepare_transactions_file_streaming(path, entries)
 }
 
-/// Adds the rows without a locator to a copy of the file, and writes the metadata
-/// for it under its second name.
+/// Adds the rows that `locators` lacks to a copy of the file, and writes the
+/// metadata for it under its second name. Deleted traffic does not get into the
+/// copy with `rows_are_gone`: to write the whole file for each row that an agent
+/// deletes took hundreds of megabytes.
 fn append_transactions(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
     len: u64,
     mut locators: HashMap<Uuid, BodyLocator>,
+    rows_are_gone: bool,
 ) -> Result<PreparedTransactionsFile> {
     #[cfg(test)]
     refuse_on_a_full_disk(path)?;
     let storage_dir = path
         .parent()
         .context("the transactions file has no directory")?;
+    let only_deleted = locators.len() == entries.len();
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let temp = TempJsonFile::new(tmp_path.clone());
     // On APFS and some others the copy shares its blocks with the file.
     fs::copy(path, &tmp_path).context("failed to copy the transactions file")?;
+    if rows_are_gone {
+        blank_other_lines(&tmp_path, len, locators.values().copied().collect())
+            .context("failed to take deleted rows out of the transactions file")?;
+    }
     let mut file = open_private_append_file(&tmp_path)?;
     let mut bytes = len + 1;
     {
-        let mut writer = BufWriter::new(&mut file);
+        let mut writer = save_writer(&mut file);
         writer.write_all(b"\n")?;
-        for (record, _) in entries.iter().filter(|(_, locator)| locator.is_none()) {
-            let mut line =
-                serde_json::to_vec(record).context("failed to serialize transaction record")?;
+        let mut source = fs::File::open(path)?;
+        let mut line = Vec::new();
+        for (record, old_line) in entries {
+            let record = record.borrow();
+            if locators.contains_key(&record.id) {
+                continue;
+            }
+            // An annotated row has its bodies in its old line alone.
+            let annotated = match old_line {
+                Some(at) => {
+                    let mut row =
+                        read_transaction_from_file(&mut source, path, *at, &mut Vec::new())
+                            .filter(|row| row.id == record.id)
+                            .context("the line of an annotated row could not be read")?;
+                    take_annotations(&mut row, record);
+                    Some(row)
+                }
+                None => None,
+            };
+            line.clear();
+            serde_json::to_writer(&mut line, annotated.as_ref().unwrap_or(record))
+                .context("failed to serialize transaction record")?;
             let locator = BodyLocator {
                 offset: bytes,
                 len: u32::try_from(line.len()).context("transaction line exceeds locator size")?,
@@ -4866,20 +5008,131 @@ fn append_transactions(
     if copied != bytes {
         bail!("the copy of the transactions file has another length");
     }
-    write_transactions_meta_of(
-        &tmp_path,
-        bytes,
-        storage_dir.join(TRANSACTIONS_NEXT_META_FILE),
-        entries
-            .iter()
-            .map(|(record, _)| (record, locators[&record.id])),
-    )?;
+    let next_meta = storage_dir.join(TRANSACTIONS_NEXT_META_FILE);
+    let header = TransactionsMetaHeader {
+        source_len: bytes,
+        records: entries.len(),
+        source_written: last_written(&tmp_path),
+    };
+    let copied = only_deleted
+        && copy_transactions_meta(storage_dir, len, &header, &next_meta, &locators)
+            .inspect_err(|error| warn!(?error, "writing the transaction metadata anew"))
+            .is_ok();
+    if !copied {
+        write_transactions_meta_of(
+            &tmp_path,
+            bytes,
+            next_meta,
+            entries
+                .iter()
+                .map(|(record, _)| record.borrow())
+                .map(|record| (record, locators[&record.id])),
+        )?;
+    }
     Ok(PreparedTransactionsFile {
         temp: Some(temp),
         locators,
         metadata: None,
         bytes,
     })
+}
+
+/// Writes to `path` the metadata for a transactions file that only lost lines: a
+/// copy of what there is for the file of `source_len` bytes, blanked as that file
+/// is. It is a hundred megabytes for 100,000 rows.
+fn copy_transactions_meta(
+    storage_dir: &Path,
+    source_len: u64,
+    header: &TransactionsMetaHeader,
+    path: &Path,
+    locators: &HashMap<Uuid, BodyLocator>,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Line {
+        #[serde(rename = "o")]
+        offset: u64,
+    }
+    let source_written = last_written(&transactions_path(storage_dir));
+    let current = transactions_meta_paths(storage_dir)
+        .into_iter()
+        .find(|path| {
+            read_transactions_meta_header(path).is_some_and(|it| {
+                it.source_len == source_len && it.source_written == source_written
+            })
+        })
+        .context("no metadata fits the transactions file")?;
+    let offsets: HashSet<u64> = locators.values().map(|line| line.offset).collect();
+    let mut reader = BufReader::with_capacity(1 << 20, fs::File::open(&current)?);
+    let mut line = Vec::new();
+    let mut len = reader.read_until(b'\n', &mut line)? as u64;
+    let mut kept = vec![BodyLocator {
+        offset: 0,
+        len: u32::try_from(len)?.saturating_sub(1),
+    }];
+    let mut first = serde_json::to_vec(header)?;
+    // Spaces after it are no part of the JSON.
+    anyhow::ensure!(first.len() < line.len(), "a longer first line has no room");
+    first.resize(line.len() - 1, b' ');
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        let row = trim_ascii_whitespace(&line);
+        if !row.is_empty() && offsets.contains(&serde_json::from_slice::<Line>(row)?.offset) {
+            kept.push(BodyLocator {
+                offset: len,
+                len: u32::try_from(read)? - 1,
+            });
+        }
+        len += read as u64;
+    }
+    anyhow::ensure!(kept.len() == header.records + 1, "a row has no metadata");
+    replace_file_finalizing(
+        path,
+        |tmp_path| {
+            anyhow::ensure!(fs::copy(&current, tmp_path)? == len, "it was changed");
+            blank_other_lines(tmp_path, len, kept)?;
+            let mut file = fs::OpenOptions::new().write(true).open(tmp_path)?;
+            file.write_all(&first)?;
+            Ok(file)
+        },
+        finalize_json,
+    )
+    .map_err(|failure| failure.error)
+}
+
+/// Puts spaces for all but the lines at `kept`, which stay where they are. A load
+/// passes over a blank line. What is blank already is not written again.
+fn blank_other_lines(path: &Path, len: u64, mut kept: Vec<BodyLocator>) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    kept.sort_unstable_by_key(|line| line.offset);
+    kept.push(BodyLocator {
+        offset: len,
+        len: 0,
+    });
+    let mut buffer = vec![0; 64 * 1024];
+    let mut at = 0;
+    for line in kept {
+        while at < line.offset {
+            let size = (line.offset - at).min(buffer.len() as u64);
+            let part = &mut buffer[..size as usize];
+            file.seek(io::SeekFrom::Start(at))?;
+            file.read_exact(part)?;
+            if !trim_ascii_whitespace(part).is_empty() {
+                for byte in part.iter_mut().filter(|byte| **byte != b'\n') {
+                    *byte = b' ';
+                }
+                file.seek(io::SeekFrom::Start(at))?;
+                file.write_all(part)?;
+            }
+            at += size;
+        }
+        // With the end of the line.
+        at = line.offset + u64::from(line.len) + 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4893,7 +5146,7 @@ fn refuse_on_a_full_disk(path: &Path) -> io::Result<()> {
 
 fn prepare_transactions_file_streaming(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
 ) -> Result<PreparedTransactionsFile> {
     if let Some(parent) = path.parent() {
         // A live session directory is created by the registry, never by a stale
@@ -4923,9 +5176,10 @@ fn prepare_transactions_file_streaming(
         let mut file = create_private_file(&tmp_path)
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         {
-            let mut writer = BufWriter::new(&mut file);
+            let mut writer = save_writer(&mut file);
             let mut line = Vec::new();
             for (record, locator) in entries {
+                let record: &TransactionRecord = record.borrow();
                 line.clear();
                 if let Some(locator) = locator {
                     let reader = reader
@@ -5000,7 +5254,7 @@ fn prepare_transactions_file_streaming(
                             .context("failed to serialize transaction record")?;
                     }
                 } else {
-                    line = serde_json::to_vec(record)
+                    serde_json::to_writer(&mut line, record)
                         .context("failed to serialize transaction record")?;
                 }
                 let locator = BodyLocator {
@@ -5041,10 +5295,10 @@ fn prepare_transactions_file_streaming(
 
 fn write_transactions_file_streaming(
     path: &Path,
-    entries: &[(TransactionRecord, Option<BodyLocator>)],
-    lines_are_rows: bool,
+    entries: &[(impl Borrow<TransactionRecord>, Option<BodyLocator>)],
+    annotated: Option<&HashMap<Uuid, u64>>,
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let mut prepared = prepare_transactions_save(path, entries, lines_are_rows)?;
+    let mut prepared = prepare_transactions_save(path, entries, annotated, false)?;
     if prepared.temp.is_none() {
         return Ok(prepared.locators);
     }
@@ -5072,7 +5326,7 @@ fn write_transactions_file_streaming(
 #[cfg(test)]
 fn write_transactions_file(
     path: &Path,
-    records: &[TransactionRecord],
+    records: &[impl Borrow<TransactionRecord>],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
     if let Some(parent) = path.parent() {
         create_private_dir_all(parent)
@@ -5086,8 +5340,9 @@ fn write_transactions_file(
         let mut file = create_private_file(&tmp_path)
             .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         {
-            let mut writer = BufWriter::new(&mut file);
+            let mut writer = save_writer(&mut file);
             for record in records {
+                let record = record.borrow();
                 let line =
                     serde_json::to_vec(record).context("failed to serialize transaction record")?;
                 locators.insert(
@@ -5222,6 +5477,34 @@ fn recover_workspace(
         }
     }
     Ok(WorkspaceStateSnapshot::default())
+}
+
+/// Puts the attacks of `fuzzer.json` in `snapshot`, and those that only another
+/// file has: `state.json`, where a version before 0.5.2 saved what it ran, and
+/// `snapshot.json` (`embedded`), for when `fuzzer.json` is damaged. Nothing but
+/// the limit deletes an attack, so none of them comes back by mistake.
+fn recover_fuzzer_attacks(
+    storage_dir: &Path,
+    mode: SessionSnapshotLoadMode,
+    snapshot: &mut StoredSessionSnapshot,
+    embedded: Vec<FuzzerAttackRecord>,
+) -> Result<()> {
+    let StoredFuzzerAttacks {
+        mut revision,
+        mut attacks,
+    } = read_session_json(&fuzzer_path(storage_dir), "fuzzer", mode)?.unwrap_or_default();
+    let saved = attacks.len();
+    let mut known: HashSet<Uuid> = attacks.iter().map(|attack| attack.id).collect();
+    let others = std::mem::take(&mut snapshot.fuzzer_attacks);
+    attacks.extend((others.into_iter().chain(embedded)).filter(|attack| known.insert(attack.id)));
+    if attacks.len() > saved {
+        // The file has not got these, so the next save writes it.
+        revision = revision.saturating_add(1);
+        attacks.sort_by_key(|attack| std::cmp::Reverse(attack.started_at));
+    }
+    snapshot.fuzzer_attacks = attacks;
+    snapshot.fuzzer_revision = revision;
+    Ok(())
 }
 
 fn transaction_journal_path(storage_dir: &Path) -> PathBuf {
@@ -5434,6 +5717,7 @@ fn load_session_snapshot_with_mode(
     // the base means a component added later is read from the file that actually
     // writes it, rather than being silently dropped.
     let embedded_workspace = std::mem::take(&mut snapshot.workspace);
+    let embedded_attacks = std::mem::take(&mut snapshot.fuzzer_attacks);
     let mut state_workspace = None;
     if let Some(mut state) = read_state_file(storage_dir, mode)? {
         state_workspace = Some(std::mem::take(&mut state.workspace));
@@ -5448,6 +5732,7 @@ fn load_session_snapshot_with_mode(
     }
     snapshot.damaged_history = damaged_history;
     snapshot.workspace = recover_workspace(storage_dir, mode, embedded_workspace, state_workspace)?;
+    recover_fuzzer_attacks(storage_dir, mode, &mut snapshot, embedded_attacks)?;
     // Captured traffic is not discarded any more, so replay keeps every record it
     // finds. Memory is bounded by dropping bodies in the store, not by dropping
     // records here.
@@ -5837,44 +6122,38 @@ fn start_websocket_journal_writer(
     journal_path: PathBuf,
 ) -> Option<mpsc::Sender<WebSocketJournalCommand>> {
     let (tx, rx) = mpsc::channel::<WebSocketJournalCommand>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
     let spawn_result = thread::Builder::new()
         .name("sniper-websocket-journal".to_string())
         .spawn(move || {
             if let Some(parent) = journal_path.parent() {
                 if let Err(error) = create_private_dir_all(parent) {
                     warn!(?error, path = %parent.display(), "failed to create websocket journal directory");
-                    let _ = ready_tx.send(Err(error));
-                    return;
                 }
             }
 
-            let file = match open_private_append_file(&journal_path) {
-                Ok(file) => file,
-                Err(error) => {
-                    warn!(?error, path = %journal_path.display(), "failed to open websocket journal");
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-            #[cfg(not(windows))]
-            let mut file = file;
+            // Each command tries again where this fails, as for the transactions.
+            let mut kept = open_private_append_file(&journal_path)
+                .inspect_err(|error| warn!(?error, path = %journal_path.display(), "failed to open websocket journal"))
+                .ok();
             // An idle open child file prevents renaming its session directory
             // on Windows. Close before acknowledging every queued write too.
-            #[cfg(windows)]
-            drop(file);
-            let _ = ready_tx.send(Ok(()));
+            if cfg!(windows) {
+                kept = None;
+            }
+            let _ = ready_tx.send(());
 
             // Set while the file ends in half a line that could not be cut off.
             let mut whole_len = None;
             while let Ok(command) = rx.recv() {
-                #[cfg(windows)]
-                let mut file = match open_private_append_file(&journal_path) {
+                let file = kept
+                    .take()
+                    .map_or_else(|| open_private_append_file(&journal_path), Ok);
+                let mut file = match file {
                     Ok(file) => file,
                     Err(error) => {
-                        // The command goes with its acknowledgement, which
-                        // tells who sent it that nothing was written.
-                        warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
+                        warn!(?error, path = %journal_path.display(), "failed to open websocket journal");
+                        command.refuse(error);
                         continue;
                     }
                 };
@@ -5907,13 +6186,16 @@ fn start_websocket_journal_writer(
                         let _ = ack.send(result);
                     }
                 }
+                #[cfg(not(windows))]
+                {
+                    kept = Some(file);
+                }
             }
         });
 
     match spawn_result {
         Ok(_) => match ready_rx.recv() {
-            Ok(Ok(())) => Some(tx),
-            Ok(Err(_)) => None,
+            Ok(()) => Some(tx),
             Err(error) => {
                 warn!(
                     ?error,
@@ -5984,11 +6266,13 @@ fn replay_websocket_journal(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(WebSocketJournalReplayResult::default());
         }
-        Err(error) if journal_path.exists() => {
+        // Windows opens no directory. Any other error can pass, such as that of
+        // too many open files: a journal set aside for it is traffic lost.
+        Err(error) if journal_path.is_dir() => {
             warn!(
                 ?error,
                 path = %journal_path.display(),
-                "discarding unreadable websocket journal"
+                "discarding directory websocket journal"
             );
             if repair_files {
                 move_unreadable_websocket_journal_aside(&journal_path);
@@ -6264,11 +6548,13 @@ fn replay_transaction_journal_file(
     let file = match fs::File::open(journal_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(error) if journal_path.exists() => {
+        // Windows opens no directory. Any other error can pass, such as that of
+        // too many open files: a journal set aside for it is traffic lost.
+        Err(error) if journal_path.is_dir() => {
             warn!(
                 ?error,
                 path = %journal_path.display(),
-                "discarding unreadable transaction journal"
+                "discarding directory transaction journal"
             );
             if repair_files {
                 move_unreadable_transaction_journal_aside(journal_path);
@@ -6733,6 +7019,120 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_json_with_commit_status(path, value).map_err(|failure| failure.error)
 }
 
+/// The WebSocket records and the Fuzzer's attacks stand before the rest in a
+/// `snapshot.json`, up to `end`.
+struct SnapshotStart {
+    websocket_revision: u64,
+    fuzzer_revision: u64,
+    end: u64,
+    /// The file as it was then: its length, and when it was written.
+    file: (u64, Option<u64>),
+}
+
+/// Writes `snapshot.json` with what is large in it first. While that is as in the
+/// last save, a copy of the file, which shares its blocks where the disk can do
+/// that, only gets a new end: hundreds of megabytes of frames were written again
+/// by each full save. Any version reads the file, whatever the order in it.
+fn write_snapshot(
+    path: &Path,
+    snapshot: &mut StoredSessionSnapshot,
+    websocket_revision: u64,
+    last: &std::sync::Mutex<Option<SnapshotStart>>,
+) -> Result<()> {
+    let websockets = std::mem::take(&mut snapshot.websockets);
+    let attacks = std::mem::take(&mut snapshot.fuzzer_attacks);
+    let rest = serde_json::to_vec_pretty(snapshot).context("failed to serialize JSON file")?;
+    let written = |path: &Path| Some((fs::metadata(path).ok()?.len(), last_written(path)));
+    // Taken: after a failure the next save writes it all.
+    let start = last.lock().unwrap().take().filter(|start| {
+        start.websocket_revision == websocket_revision
+            && start.fuzzer_revision == snapshot.fuzzer_revision
+            && written(path) == Some(start.file)
+    });
+    let mut end = 0;
+    replace_file_finalizing(
+        path,
+        |tmp_path| {
+            let copied = start.as_ref().and_then(|start| {
+                let copied = copy_start(path, tmp_path, start);
+                copied
+                    .inspect_err(|error| warn!(?error, "failed to copy a session snapshot"))
+                    .ok()
+            });
+            let mut file = match copied {
+                Some(file) => file,
+                None => {
+                    let mut file = create_private_file(tmp_path)?;
+                    let mut writer = save_writer(&mut file);
+                    writer.write_all(b"{\n  \"websockets\": ")?;
+                    serde_json::to_writer(&mut writer, &websockets)?;
+                    writer.write_all(b",\n  \"fuzzer_attacks\": ")?;
+                    serde_json::to_writer(&mut writer, &attacks)?;
+                    writer.flush()?;
+                    drop(writer);
+                    file
+                }
+            };
+            end = file.stream_position()?;
+            // Without its opening brace.
+            file.write_all(b",")?;
+            file.write_all(&rest[1..])?;
+            Ok(file)
+        },
+        finalize_json,
+    )
+    .map_err(|failure| failure.error)?;
+    *last.lock().unwrap() = written(path).map(|file| SnapshotStart {
+        websocket_revision,
+        fuzzer_revision: snapshot.fuzzer_revision,
+        end,
+        file,
+    });
+    Ok(())
+}
+
+fn copy_start(path: &Path, tmp_path: &Path, start: &SnapshotStart) -> io::Result<fs::File> {
+    let copied = fs::copy(path, tmp_path)?;
+    if copied != start.file.0 {
+        return Err(io::Error::other("the copy has another length"));
+    }
+    let mut file = fs::OpenOptions::new().write(true).open(tmp_path)?;
+    file.set_len(start.end)?;
+    file.seek(io::SeekFrom::End(0))?;
+    Ok(file)
+}
+
+/// How much of a save goes to the disk at once. While another program syncs
+/// files a write can take 10 ms whatever its size. In pieces of 8 KB a save of
+/// 50,000 rows, and a start that makes one, took half a minute then.
+const SAVED_AT_ONCE: usize = 1024 * 1024;
+
+pub(crate) fn save_writer(file: &mut fs::File) -> BufWriter<impl Write + '_> {
+    #[cfg(test)]
+    let file = CountedWrites(file);
+    BufWriter::with_capacity(SAVED_AT_ONCE, file)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAVE_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+struct CountedWrites<'a>(&'a mut fs::File);
+
+#[cfg(test)]
+impl Write for CountedWrites<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        SAVE_WRITES.set(SAVE_WRITES.get() + 1);
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 struct JsonWriteFailure {
     error: anyhow::Error,
     committed: bool,
@@ -6742,23 +7142,43 @@ fn write_json_with_commit_status(
     path: &Path,
     value: &impl Serialize,
 ) -> std::result::Result<(), JsonWriteFailure> {
-    write_json_finalizing(path, value, |path| {
-        tighten_private_file(path).with_context(|| {
-            format!(
-                "failed to set private permissions on session JSON {}",
-                path.display()
-            )
-        })?;
-        if let Some(parent) = path.parent() {
-            sync_directory(parent, "session JSON directory")?;
-        }
-        Ok(())
-    })
+    write_json_finalizing(path, value, finalize_json)
+}
+
+fn finalize_json(path: &Path) -> Result<()> {
+    tighten_private_file(path).with_context(|| {
+        format!(
+            "failed to set private permissions on session JSON {}",
+            path.display()
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        sync_directory(parent, "session JSON directory")?;
+    }
+    Ok(())
 }
 
 fn write_json_finalizing(
     path: &Path,
     value: &impl Serialize,
+    finalize: impl FnOnce(&Path) -> Result<()>,
+) -> std::result::Result<(), JsonWriteFailure> {
+    let write = |tmp_path: &Path| {
+        let mut file = create_private_file(tmp_path)?;
+        let mut writer = save_writer(&mut file);
+        serde_json::to_writer_pretty(&mut writer, value)
+            .context("failed to serialize JSON file")?;
+        writer.flush()?;
+        drop(writer);
+        Ok(file)
+    };
+    replace_file_finalizing(path, write, finalize)
+}
+
+/// Puts what `write` leaves at the path that it is given in place of `path`.
+fn replace_file_finalizing(
+    path: &Path,
+    write: impl FnOnce(&Path) -> Result<fs::File>,
     finalize: impl FnOnce(&Path) -> Result<()>,
 ) -> std::result::Result<(), JsonWriteFailure> {
     let mut committed = false;
@@ -6771,16 +7191,8 @@ fn write_json_finalizing(
         let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
         let mut tmp_guard = TempJsonFile::new(tmp_path.clone());
         {
-            let mut file = create_private_file(&tmp_path)
+            let file = write(&tmp_path)
                 .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-            {
-                let mut writer = BufWriter::new(&mut file);
-                serde_json::to_writer_pretty(&mut writer, value)
-                    .context("failed to serialize JSON file")?;
-                writer
-                    .flush()
-                    .with_context(|| format!("failed to flush {}", tmp_path.display()))?;
-            }
             file.sync_all()
                 .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
         }
@@ -6865,6 +7277,7 @@ mod tests {
 
     use super::SessionRegistry;
     use crate::{
+        fuzzer::FuzzerAttackRecord,
         match_replace::{MatchReplaceRule, MatchReplaceScope, MatchReplaceTarget},
         model::{
             BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, TransactionRecord,
@@ -7923,6 +8336,148 @@ mod tests {
         }
     }
 
+    fn attack(second: u32, results: usize) -> FuzzerAttackRecord {
+        let results: Vec<_> = (0..results)
+            .map(|index| serde_json::json!({ "index": index, "payload": format!("p{index}") }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(second.into()),
+            "started_at": format!("2026-01-01T00:00:{second:02}Z"),
+            "completed_at": "2026-01-01T00:01:00Z",
+            "status": "completed",
+            "template": {
+                "scheme": "https", "host": "example.com", "method": "GET", "path": "/$payload$"
+            },
+            "results": results
+        }))
+        .unwrap()
+    }
+
+    fn attacks_of(attacks: &[FuzzerAttackRecord]) -> Vec<(u128, usize)> {
+        let of = |attack: &FuzzerAttackRecord| (attack.id.as_u128(), attack.results.len());
+        attacks.iter().map(of).collect()
+    }
+
+    // Each setting and each line of the Logger wrote the results of every
+    // attack again: 30 MB in a session that had fuzzed a lot.
+    #[tokio::test]
+    async fn a_small_change_does_not_write_the_fuzzers_results_again() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let dir = session.storage_dir().to_path_buf();
+        session.persist_state_only().await.unwrap();
+        assert!(!super::fuzzer_path(&dir).exists(), "no attack, no file");
+        session.fuzzer.insert(attack(1, 2_000)).await;
+        session.persist_state_only().await.unwrap();
+        let state_bytes = || std::fs::metadata(super::state_path(&dir)).unwrap().len();
+        assert!(state_bytes() < 20_000, "{} bytes", state_bytes());
+
+        // A write would put another file in place of this one.
+        let mark = |path: &std::path::Path| {
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text.push_str(" \n ");
+            std::fs::write(path, &text).unwrap();
+            text
+        };
+        let fuzzer = super::fuzzer_path(&dir);
+        let marked = mark(&fuzzer);
+        session
+            .event_log
+            .push(crate::event_log::EventLevel::Info, "test", "a line", "")
+            .await;
+        session.persist_state_only().await.unwrap();
+        session.persist_state_mutation_locked().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&fuzzer).unwrap(), marked);
+        assert!(state_bytes() < 20_000);
+
+        // What changed is written, and a load has it all.
+        session.fuzzer.insert(attack(2, 3)).await;
+        session.persist_state_only().await.unwrap();
+        assert_ne!(std::fs::read_to_string(&fuzzer).unwrap(), marked);
+        let expected = [(2, 3), (1, 2_000)];
+        for loaded in [
+            super::load_session_snapshot_read_only(&dir, 32, 32).unwrap(),
+            super::load_session_snapshot(&dir, 32, 32).unwrap(),
+        ] {
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected);
+        }
+        drop((session, registry));
+
+        // After a restart it is still not written without a change.
+        let (registry, session) = SessionRegistry::load_or_create(&root, 32, 32).unwrap();
+        let marked = mark(&fuzzer);
+        session.persist_state_only().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&fuzzer).unwrap(), marked);
+        assert_eq!(attacks_of(&session.fuzzer.snapshot(None).await), expected);
+        drop((session, registry));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Whatever file an attack is in alone, a load has it: an older version
+    /// writes its own to `state.json`, and a save can end between two files.
+    #[test]
+    fn no_attack_of_the_fuzzer_is_lost_between_the_files() {
+        let file = |revision: u64, attacks: &[FuzzerAttackRecord]| serde_json::json!({ "revision": revision, "attacks": attacks });
+        let state =
+            |attacks: &[FuzzerAttackRecord]| serde_json::json!({ "fuzzer_attacks": attacks });
+        let cut = Some(serde_json::Value::Null);
+        for (name, fuzzer, in_state, in_snapshot, expected, revision) in [
+            // As 0.5.1 left it, and before the first save by this version.
+            (
+                "no file",
+                None,
+                vec![attack(1, 9)],
+                vec![attack(1, 5)],
+                vec![(1, 9)],
+                1,
+            ),
+            // Ended after fuzzer.json, before state.json.
+            (
+                "both have it",
+                Some(file(4, &[attack(1, 9)])),
+                vec![attack(1, 5)],
+                vec![attack(1, 5)],
+                vec![(1, 9)],
+                4,
+            ),
+            // An older version ran attack 2 and saved the session.
+            (
+                "an older version ran one",
+                Some(file(4, &[attack(3, 9), attack(1, 9)])),
+                vec![attack(2, 7)],
+                vec![attack(2, 7)],
+                vec![(3, 9), (2, 7), (1, 9)],
+                5,
+            ),
+            ("damaged", cut, vec![], vec![attack(1, 5)], vec![(1, 5)], 1),
+        ] {
+            let dir = std::env::temp_dir().join(format!("sniper-fuzzer-file-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            super::write_json(&super::snapshot_path(&dir), &state(&in_snapshot)).unwrap();
+            if let Some(fuzzer) = fuzzer {
+                super::write_json(&super::fuzzer_path(&dir), &fuzzer).unwrap();
+                if fuzzer.is_null() {
+                    std::fs::write(super::fuzzer_path(&dir), b"{ \"revision\": 1, \"att").unwrap();
+                }
+            }
+            super::write_json(&super::state_path(&dir), &state(&in_state)).unwrap();
+            let before = quarantine_fixture_tree(&dir);
+            let loaded = super::load_session_snapshot_read_only(&dir, 32, 32).unwrap();
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected, "{name}");
+            assert_eq!(quarantine_fixture_tree(&dir), before, "{name}");
+            let loaded = super::load_session_snapshot(&dir, 32, 32).unwrap();
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected, "{name}");
+            assert_eq!(loaded.fuzzer_revision, revision, "{name}");
+            // The next save has them in the one file, wherever they were.
+            super::write_state(&dir, loaded).unwrap();
+            let saved: super::StoredFuzzerAttacks =
+                serde_json::from_slice(&std::fs::read(super::fuzzer_path(&dir)).unwrap()).unwrap();
+            assert_eq!(attacks_of(&saved.attacks), expected, "{name}");
+            let loaded = super::load_session_snapshot(&dir, 32, 32).unwrap();
+            assert_eq!(attacks_of(&loaded.fuzzer_attacks), expected, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn workspace_recovery_does_not_let_invalid_state_hide_other_copies() {
         let dir = std::env::temp_dir().join(format!("sniper-workspace-state-{}", Uuid::new_v4()));
@@ -7961,7 +8516,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn workspace_recovery_does_not_treat_io_errors_as_missing_files() {
-        for name in [super::STATE_FILE, super::WORKSPACE_FILE] {
+        for name in [super::STATE_FILE, super::WORKSPACE_FILE, super::FUZZER_FILE] {
             let dir = std::env::temp_dir().join(format!("sniper-workspace-io-{}", Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             // Make metadata/read fail reliably even under an elevated test account.
@@ -9870,12 +10425,14 @@ mod tests {
                 "snapshot",
                 "state",
                 "workspace",
+                "fuzzer",
                 "agent",
                 "sign-ins",
                 "transactions",
                 "transactions.meta",
                 "transactions.meta.next",
                 ".transactions.journal.checkpoint",
+                "tcp-history",
             ] {
                 left.push(dir.join(format!("{name}.tmp-{id}")));
             }
@@ -11622,6 +12179,174 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // Of 25,000 connections the newest 20,000 are kept, and after a load the last
+    // was number 20,000, which another has.
+    #[tokio::test]
+    async fn websockets_keep_their_numbers_after_a_load_from_the_journal() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-ws-numbers-{}", uuid::Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 2, 2).unwrap();
+        for _ in 0..3 {
+            let record = WebSocketSessionRecord {
+                id: Uuid::new_v4(),
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: Some(Utc::now()),
+                duration_ms: None,
+                scheme: "wss".to_string(),
+                host: "example.com".to_string(),
+                path: "/socket".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+                response: None,
+                frames: Vec::new(),
+                notes: Vec::new(),
+            };
+            active.open_websocket_capture(record).await.unwrap();
+        }
+        active.settle_journals().await.unwrap();
+        let numbers = |rows: Vec<WebSocketSessionRecord>| {
+            rows.iter().map(|row| row.sequence).collect::<Vec<_>>()
+        };
+        let before = numbers(active.websockets.snapshot(None).await);
+        assert_eq!(before, [3, 2]);
+        let loaded = registry.load_context(active.id()).unwrap();
+        assert_eq!(numbers(loaded.websockets.snapshot(None).await), before);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Each full save wrote every WebSocket frame again, hundreds of megabytes,
+    // also when none had come since the last.
+    #[tokio::test]
+    async fn a_full_save_writes_the_frames_only_when_one_came() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let (id, path) = (session.id(), super::snapshot_path(session.storage_dir()));
+        let socket = Uuid::new_v4();
+        let record: WebSocketSessionRecord = serde_json::from_value(serde_json::json!({
+            "id": socket, "started_at": "2026-01-01T00:00:00Z", "scheme": "wss",
+            "host": "example.com", "path": "/socket", "request": { "headers": [] }
+        }))
+        .unwrap();
+        session.open_websocket_capture(record).await.unwrap();
+        let send = async |body: &str| {
+            let frame = WebSocketFrameRecord {
+                index: 0,
+                captured_at: Utc::now(),
+                direction: WebSocketFrameDirection::ServerToClient,
+                kind: WebSocketFrameKind::Text,
+                body_preview: body.into(),
+                body_encoding: BodyEncoding::Utf8,
+                body_size: body.len(),
+                preview_truncated: false,
+            };
+            let appended = session
+                .append_websocket_capture_frames(socket, vec![frame])
+                .await;
+            assert!(appended.unwrap());
+        };
+        send("the frame AAAA").await;
+        session.fuzzer.insert(attack(1, 3)).await;
+        // Puts other bytes in the file, which a save must have written since if
+        // they are gone. The time of writing would tell on them.
+        let swap = |from: &str, to: &str| {
+            let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{from}");
+            std::fs::write(&path, text.replace(from, to)).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path);
+            file.unwrap().set_modified(written).unwrap();
+        };
+        let has = |text: &str| std::fs::read_to_string(&path).unwrap().contains(text);
+        session.persist().await.unwrap();
+        swap("AAAA", "BBBB");
+        for title in ["a long title of a line that comes first", "short"] {
+            let level = crate::event_log::EventLevel::Info;
+            session.event_log.push(level, "test", title, "").await;
+            session.persist().await.unwrap();
+            assert!(has("BBBB") && has(title), "the frames were written again");
+            let saved: super::StoredSessionSnapshot =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.websockets[0].frames.len(), 1);
+            assert_eq!(attacks_of(&saved.fuzzer_attacks), [(1, 3)]);
+        }
+
+        // Whatever is new or not as it was left is written whole.
+        send("the frame CCCC").await;
+        session.persist().await.unwrap();
+        assert!(has("AAAA") && has("CCCC") && !has("BBBB"));
+        swap("AAAA", "BBBB");
+        session.fuzzer.insert(attack(2, 1)).await;
+        session.persist().await.unwrap();
+        assert!(has("AAAA") && has(&Uuid::from_u128(2).to_string()));
+        std::fs::write(&path, b"{}").unwrap();
+        session.persist().await.unwrap();
+        assert!(has("AAAA") && has("CCCC"));
+        std::fs::remove_file(&path).unwrap();
+        session.persist().await.unwrap();
+
+        let loaded = registry.load_context(id).unwrap();
+        let loaded = loaded.websockets.get(socket).await.unwrap();
+        let bodies: Vec<_> = loaded
+            .frames
+            .iter()
+            .map(|frame| &frame.body_preview[..])
+            .collect();
+        assert_eq!(bodies, ["the frame AAAA", "the frame CCCC"]);
+        drop((session, registry));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Each row that came during the wait asked for a save of its own, and got the
+    // whole file written a second time right behind the first.
+    #[tokio::test]
+    async fn a_full_save_is_under_way_while_it_waits_for_its_turn() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-save-turn-{}", uuid::Uuid::new_v4()));
+        let (_registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let busy = active.mutation_guard().await;
+        let save = active.persist();
+        tokio::pin!(save);
+        let soon = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(soon, &mut save).await.is_err());
+        assert!(active.full_save_under_way());
+        drop(busy);
+        save.await.unwrap();
+        assert!(!active.full_save_under_way());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Too many open files stopped the load of a journal, for one. What it had was
+    // gone from the history, though it was all there a moment later.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_journal_that_cannot_be_read_now_is_not_set_aside() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-journal-now-{}", uuid::Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let row = overview_record("GET", "journaled.example.com", "/", 0);
+        active.store.insert(row).await;
+        active.settle_journals().await.unwrap();
+        let dir = active.storage_dir().to_path_buf();
+        // A load passes by a journal of no length, as a socket is, unless a
+        // checkpoint is beside it.
+        std::fs::write(dir.join("transactions.journal.checkpoint"), "").unwrap();
+        for name in ["transactions.journal", "websockets.journal"] {
+            let (journal, away) = (dir.join(name), dir.join("away"));
+            std::fs::rename(&journal, &away).unwrap();
+            // Whoever runs the test may read any file, but nobody opens a socket.
+            let socket = std::env::temp_dir().join(format!("s{:x}", std::process::id()));
+            drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+            std::fs::rename(&socket, &journal).unwrap();
+            let refused = registry.load_context(active.id()).err().unwrap();
+            assert!(format!("{refused:#}").contains(name), "{refused:#}");
+            std::fs::remove_file(&journal).unwrap();
+            std::fs::rename(&away, &journal).unwrap();
+        }
+        let loaded = registry.load_context(active.id()).unwrap();
+        assert_eq!(loaded.store.len().await, 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[test]
     fn transaction_journal_replay_moves_directory_aside() {
         let storage_dir = std::env::temp_dir().join(format!(
@@ -12234,10 +12959,10 @@ mod tests {
         let all: Vec<_> = findings.iter().map(|finding| finding.id).collect();
         assert_eq!(recover(all.len()), all);
 
-        // Issues of another host come first, and the cap takes from the end what
+        // Issues of another site come first, and the cap takes from the end what
         // the scanner can find again.
         let mut pages = pages;
-        pages.push(html_page("api.example.com"));
+        pages.push(html_page("example.org"));
         let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
         let cut = super::recover_missing_scanner_findings(
             findings.clone(),
@@ -12250,7 +12975,7 @@ mod tests {
         assert_eq!(cut.len(), issues.len() + 2);
         assert!(cut[..issues.len()]
             .iter()
-            .all(|finding| finding.host == "api.example.com"));
+            .all(|finding| finding.host == "example.org"));
         assert_eq!(
             [cut[issues.len()].id, cut[issues.len() + 1].id],
             [agent.id, active.id]
@@ -13629,6 +14354,7 @@ mod tests {
             "delete",
             "replace",
             "purge",
+            "renumber",
             "no metadata",
         ] {
             let (data_dir, registry, session, ids) = six_saved_rows().await;
@@ -13669,7 +14395,8 @@ mod tests {
                     rows.push(session.store.get(ids[4]).await.unwrap());
                     session.store.replace_all(rows).await;
                 }
-                "purge" => session.store.rewrite_at_next_save(),
+                "purge" => session.store.purge_at_next_save(),
+                "renumber" => session.store.rewrite_at_next_save(),
                 "no metadata" => std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap(),
                 _ => unreachable!(),
             }
@@ -13681,6 +14408,167 @@ mod tests {
             assert_opens_with(&registry, id, &rows, change).await;
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    #[test]
+    fn a_save_goes_to_the_disk_in_large_pieces() {
+        let dir = std::env::temp_dir().join(format!("sniper-pieces-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = super::transactions_path(&dir);
+        let row = |sequence: u64| {
+            let mut row = deletion_test_record(sequence);
+            row.notes = vec!["n".repeat(1_000)];
+            row
+        };
+        let mut rows: Vec<_> = (0..3_000).map(|sequence| (row(sequence), None)).collect();
+        let written = |what: &str, bytes: u64| {
+            let writes = super::SAVE_WRITES.take();
+            assert!(bytes > 3_000_000, "{what}: {bytes} bytes");
+            // A piece can be cut short by a row, and the last is what is left.
+            assert!(
+                writes <= bytes / (1024 * 1024) + 3,
+                "{what}: {writes} writes for {bytes} bytes"
+            );
+        };
+        let len = |path: &std::path::Path| std::fs::metadata(path).unwrap().len();
+
+        let mut new = super::prepare_transactions_file_streaming(&path, &rows).unwrap();
+        written("a new file", new.bytes);
+        let located: Vec<_> = (rows.iter())
+            .map(|(row, _)| (row.clone(), new.locators[&row.id]))
+            .collect();
+        new.rename_into_place(&path).unwrap();
+        super::write_transactions_meta(&dir, new.bytes, &located).unwrap();
+        written("the metadata", len(&super::transactions_meta_path(&dir)));
+
+        rows = located
+            .into_iter()
+            .map(|(row, at)| (row, Some(at)))
+            .collect();
+        rows.extend((3_000..6_000).map(|sequence| (row(sequence), None)));
+        let none = std::collections::HashMap::new();
+        let more = super::prepare_transactions_save(&path, &rows, Some(&none), false).unwrap();
+        assert!(more.metadata.is_none(), "the file was written anew");
+        let next_meta = len(&dir.join(super::TRANSACTIONS_NEXT_META_FILE));
+        written("added rows", more.bytes - new.bytes + next_meta);
+
+        let value = vec!["v".repeat(1_000); 4_000];
+        super::write_json(&dir.join("value.json"), &value).unwrap();
+        written("a JSON file", len(&dir.join("value.json")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Each delete wrote the whole history again, so an agent that deleted 100
+    // rows one by one from 500 MB of it wrote 50 GB.
+    #[tokio::test]
+    async fn a_delete_takes_its_rows_out_and_leaves_the_others_where_they_are() {
+        let (data_dir, registry, session, _) = six_saved_rows().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        // One that a later save finished has an earlier line in the file.
+        let mut open = deletion_test_record(7);
+        let (open_id, response) = (open.id, open.response.take());
+        open.notes = vec![super::STREAMING_NOTE.into()];
+        session.store.insert(open).await;
+        for sequence in 8..=40 {
+            session.store.insert(deletion_test_record(sequence)).await;
+        }
+        session.persist().await.unwrap();
+        let finish = session.store.update_record(open_id, |row| {
+            row.response = response;
+            row.notes.clear();
+        });
+        finish.await.unwrap();
+        session.persist().await.unwrap();
+        let file = || std::fs::read(super::transactions_path(&dir)).unwrap();
+        let has =
+            |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|at| at == text.as_bytes());
+        let bodies = |sequence: u64| {
+            ["request", "original request", "original response"]
+                .map(|side| format!("fixture {side} body {sequence}\""))
+        };
+        assert!(bodies(7).iter().all(|body| has(&file(), body)));
+
+        for (round, deleted) in [7, 40, 1, 20].into_iter().enumerate() {
+            let before = file();
+            let row = session.store.snapshot(None).await;
+            let row = row
+                .iter()
+                .find(|row| row.path == format!("/{deleted}"))
+                .unwrap();
+            // One more came since the last save, and one has a note.
+            let added = deletion_test_record(100 + round as u64);
+            let (added_id, noted) = (added.id, round == 2);
+            session.store.insert(added).await;
+            if noted {
+                let note = Some(Some("a note".to_string()));
+                let noted = session.store.update_annotations(added_id, None, note);
+                noted.await.unwrap();
+            }
+            session.store.delete_ids(&[row.id]).await.unwrap();
+            session.store.purge_at_next_save();
+            let rows = whole_rows(&session).await;
+            session.persist().await.unwrap();
+            assert!(!session.store.rewrites_at_next_save());
+
+            let after = file();
+            assert!(after.len() > before.len(), "{deleted}: written anew");
+            let moved = |line: &&[u8]| {
+                let at = line.as_ptr() as usize - before.as_ptr() as usize;
+                after[at..at + line.len()] != **line
+                    && !after[at..at + line.len()].iter().all(|byte| *byte == b' ')
+            };
+            assert_eq!(before.split(|byte| *byte == b'\n').filter(moved).count(), 0);
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                if entry.path().is_file() {
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    let left = bodies(deleted).iter().any(|body| has(&bytes, body));
+                    let left = left || has(&bytes, &row.id.to_string());
+                    assert!(!left, "{deleted} is in {:?}", entry.file_name());
+                }
+            }
+            assert_eq!(whole_rows(&session).await, rows);
+            let read = super::read_transactions_file(&dir).unwrap();
+            assert_eq!(read.len(), rows.len());
+        }
+
+        // Where nothing but deletes came, the metadata is a copy as well.
+        let meta = || std::fs::read(super::transactions_meta_path(&dir)).unwrap();
+        for deleted in [35, 9] {
+            let before = meta().len();
+            let rows = session.store.snapshot(None).await;
+            let row = rows.iter().find(|row| row.path == format!("/{deleted}"));
+            let row_id = row.unwrap().id;
+            session.store.delete_ids(&[row_id]).await.unwrap();
+            session.persist().await.unwrap();
+            assert_eq!(meta().len(), before, "the metadata was written anew");
+            assert!(!has(&meta(), &row_id.to_string()));
+            let listed = |rows: Vec<(TransactionRecord, super::BodyLocator)>| {
+                rows.into_iter()
+                    .map(|(mut row, at)| {
+                        crate::store::strip_transaction_bodies(&mut row);
+                        (serde_json::to_string(&row).unwrap(), at)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                listed(super::read_transactions_meta(&dir).unwrap()),
+                listed(super::read_transactions_file(&dir).unwrap())
+            );
+        }
+
+        // With more than a quarter of it blank, the file is written anew.
+        let before = file().len();
+        let ids: Vec<_> = (session.store.snapshot(None).await.iter().take(12))
+            .map(|row| row.id)
+            .collect();
+        session.store.delete_ids(&ids).await.unwrap();
+        session.persist().await.unwrap();
+        assert!(file().len() < before * 3 / 4);
+        assert!(!file().windows(2).any(|at| at == b"  "));
+        let rows = whole_rows(&session).await;
+        drop(session);
+        assert_opens_with(&registry, id, &rows, "deleted").await;
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     /// Six saved rows and one more whose response was open at that save, and what
@@ -13740,13 +14628,63 @@ mod tests {
         }
     }
 
+    // One note on a saved row had the next save write all of the file again.
+    #[tokio::test]
+    async fn a_save_adds_an_annotated_row_at_the_end_of_the_history_file() {
+        let (data_dir, registry, session, ids) = six_saved_rows().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        let note = |note: &str| {
+            let note = Some(Some(note.to_string()));
+            session.store.update_annotations(ids[2], None, note)
+        };
+        let saved = history_files(&dir)[0].1.clone();
+        note("before").await.unwrap();
+        let (ready, resume) = session.pause_next_snapshot(super::SnapshotTestPhase::Prepared);
+        let save = tokio::spawn({
+            let session = session.clone();
+            async move { session.persist().await }
+        });
+        ready.await.unwrap();
+        // That save has the first note, and the next one is to have this.
+        note("during").await.unwrap();
+        resume.send(()).unwrap();
+        save.await.unwrap().unwrap();
+        let file = history_files(&dir)[0].1.clone();
+        assert!(file.starts_with(&saved));
+        let added = String::from_utf8(file[saved.len()..].to_vec()).unwrap();
+        assert_eq!(added.trim().lines().count(), 1);
+        assert!(added.contains("before"), "{added}");
+
+        let rows = whole_rows(&session).await;
+        session.persist().await.unwrap();
+        assert_eq!(whole_rows(&session).await, rows);
+        // Nothing is left to do for one after that.
+        let written = history_files(&dir);
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == written);
+        drop(session);
+        assert_opens_with(&registry, id, &rows, "annotated").await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // The metadata was removed before the file was replaced and written after it.
     // A file with a row twice and no metadata kept Sniper from starting.
     #[tokio::test]
     async fn a_crash_while_a_save_or_a_load_adds_rows_loses_none() {
-        for (by_a_load, only_added) in [(false, true), (true, true), (false, false), (true, false)]
+        for (by_a_load, change) in [false, true]
+            .into_iter()
+            .flat_map(|by_a_load| ["add", "annotate", "delete"].map(|change| (by_a_load, change)))
         {
-            let (data_dir, registry, session) = rows_since_a_save().await;
+            let only_added = change != "delete";
+            let (data_dir, registry, session) = if change == "annotate" {
+                let (data_dir, registry, session, ids) = six_saved_rows().await;
+                let note = Some(Some("a note".to_string()));
+                let noted = session.store.update_annotations(ids[2], None, note);
+                noted.await.unwrap();
+                (data_dir, registry, session)
+            } else {
+                rows_since_a_save().await
+            };
             let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
             if !only_added {
                 let ids: Vec<_> = session.store.snapshot(None).await;
@@ -14157,6 +15095,8 @@ mod tests {
                 .update_annotations_durable(rows[0].id, None, note);
             noted.await.unwrap().unwrap();
             session.store.delete_ids(&[ids[0]]).await.unwrap();
+            // The first six at the end of the file, where the cut is.
+            session.store.rewrite_at_next_save();
             let (entered, resume) =
                 session.pause_next_snapshot(super::SnapshotTestPhase::BeforeCleanup);
             let save = tokio::spawn({
@@ -15614,6 +16554,45 @@ mod tests {
             .await;
         session.persist_state_only().await.unwrap();
         (root, registry, session)
+    }
+
+    // A save had a copy of each body that it was to write, beside the row's.
+    #[tokio::test]
+    async fn a_save_shares_its_rows_and_has_no_later_change_of_them() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let (noted, updated) = (deletion_test_record(1), deletion_test_record(2));
+        let ids = [updated.id, noted.id];
+        let bodies = [&updated, &noted].map(|row| row.request.body_preview.as_ptr());
+        session.store.insert(noted).await;
+        session.store.insert(updated).await;
+        let save = session.store.snapshot_for_persistence(None).await.unwrap();
+        let shared: Vec<_> = (save.iter())
+            .map(|(row, _)| row.request.body_preview.as_ptr())
+            .collect();
+        assert_eq!(shared, bodies);
+
+        let note = Some(Some("late".to_string()));
+        let store = &session.store;
+        store.update_annotations(ids[1], None, note).await.unwrap();
+        let update = |row: &mut TransactionRecord| row.request.body_preview = "late".into();
+        store.update_record(ids[0], update).await.unwrap();
+        assert_eq!(save[1].0.user_note, None);
+        assert_eq!(save[0].0.request.body_preview, "fixture request body 2");
+        drop(save);
+
+        session.persist().await.unwrap();
+        drop(session);
+        drop(registry);
+        let (registry, loaded) = SessionRegistry::load_or_create(&root, 32, 32).unwrap();
+        let rows = [ids[0], ids[1]].map(|id| loaded.store.get(id));
+        let rows = futures_util::future::join_all(rows).await;
+        let [updated, noted] = [&rows[0], &rows[1]].map(|row| row.as_ref().unwrap());
+        assert_eq!(updated.request.body_preview, "late");
+        assert_eq!(noted.request.body_preview, "fixture request body 1");
+        assert_eq!(noted.user_note.as_deref(), Some("late"));
+        drop(loaded);
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -4,10 +4,10 @@ use axum::http::{Method, Uri};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA, BOB},
+    super::tests::{token, App, Stops, ADA, BOB},
     *,
 };
-use crate::model::MessageRecord;
+use crate::model::{MessageRecord, CHANGE_NOTE};
 
 const ADAS_TOKEN: &str = "3f9a8b7c-of-ada";
 const BOBS_TOKEN: &str = "9c8b7a6d-of-bob";
@@ -19,7 +19,7 @@ struct Shop {
     asked: usize,
     changed: HashMap<String, usize>,
     writes: Vec<(String, String)>,
-    /// `/orders/later` was looked at since it was written.
+    /// `/orders/later` or `/orders/queue` was looked at since it was written.
     is_seen: bool,
 }
 
@@ -36,13 +36,17 @@ async fn shop(
     let (path, at) = (uri.path().to_string(), shop.asked);
     let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
     let done = || Json(json!({ "ok": true })).into_response();
+    let queued = || (StatusCode::ACCEPTED, Json(json!({ "queued": true }))).into_response();
     if method != Method::GET {
         shop.writes.push((path.clone(), body));
+        shop.is_seen = false;
         let of = path.trim_end_matches("/cancel").to_string();
         let token = headers.get("x-csrf-token").and_then(|it| it.to_str().ok());
         let (does, answer) = match &*of {
             "/orders/asks" => (false, refused(StatusCode::FORBIDDEN)),
             "/orders/says" => (false, done()),
+            "/orders/queue" => (true, queued()),
+            "/orders/never" => (false, queued()),
             "/orders/lies" => (true, refused(StatusCode::NOT_FOUND)),
             "/orders/token" if token != Some(BOBS_TOKEN) => (false, refused(StatusCode::FORBIDDEN)),
             // Hyper closes the connection, and no answer comes.
@@ -53,7 +57,7 @@ async fn shop(
         return answer;
     }
     let mut is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
-    if is_changed && path == "/orders/later" {
+    if is_changed && matches!(&*path, "/orders/later" | "/orders/queue") {
         is_changed = std::mem::replace(&mut shop.is_seen, true);
     }
     let order = |status: &str| {
@@ -112,9 +116,13 @@ fn asks(app: &App, method: &str, path: &str, body: Value) -> Value {
 }
 
 async fn run(app: &App, asked: Value) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), asked).await
+}
+
+async fn run_as(app: &App, headers: &HeaderMap, asked: Value) -> Result<Value, String> {
     let asked = serde_json::from_value(asked).unwrap();
     let state = Arc::clone(&app.state);
-    match checked(state, &None, &HeaderMap::new(), asked).await {
+    match checked(state, &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let body = axum::body::to_bytes(response.into_body(), 4096).await;
@@ -128,8 +136,10 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
     let (app, shop) = app().await;
     let status = |old: &str, new: &str| json!([{ "at": "status", "old": old, "new": new }]);
     let ends = "The last look failed: the owner's GET answers 401";
-    let ended = "Not sent: the owner's GET answers 401.";
+    let ended =
+        "Not sent: the owner's GET answers 401. Sign in again as ada, then update that sign-in.";
     let stood = "Every value sent stood there before. Type another value.";
+    let accepted = "The write answers 202: the server may do it later";
     let cancels = status("\"open\"", "\"cancelled\"");
     for (method, name, value, verdict, why, changes) in [
         (
@@ -168,6 +178,22 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             None,
             cancels.clone(),
         ),
+        (
+            "PUT",
+            "queue",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
+        (
+            "PUT",
+            "never",
+            "cancelled",
+            "unclear",
+            Some(accepted),
+            json!([]),
+        ),
         ("PUT", "says", "open", "unclear", Some(stood), json!([])),
         ("PATCH", "asks", "open", "unclear", Some(stood), json!([])),
         (
@@ -204,10 +230,13 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
         let rows = app.sent().await;
         let all = match (verdict, name) {
             ("not_sent", _) => 1,
-            ("unchanged", _) | (_, "later") => 5,
+            ("unchanged", _) | (_, "later" | "queue" | "never") => 5,
             _ => 4,
         };
         assert_eq!(rows.len() - sent, all, "{path}: {answer}");
+        for (row, _) in &rows {
+            assert!(row.notes.iter().any(|it| it == CHANGE_NOTE), "{path}");
+        }
         let writes = shop.lock().unwrap().writes.len() - writes;
         assert_eq!(writes, usize::from(all > 1), "{path}");
         // The write went as bob, and the looks as the owner.
@@ -219,6 +248,97 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             assert_eq!(row["number"], sent.0.sequence);
         }
     }
+}
+
+// Whether the write went out is what the person must know, so no row stands
+// there for a request that did not go.
+#[tokio::test]
+async fn a_stop_says_whether_the_write_went_out() {
+    let after = |sent: usize| format!("Stopped after {sent} requests");
+    for (at, verdict, why, does) in [
+        (
+            1,
+            "not_sent",
+            "Not sent: it was stopped.".to_string(),
+            vec!["look"],
+        ),
+        (
+            2,
+            "not_sent",
+            "Not sent: it was stopped.".to_string(),
+            vec!["look"; 2],
+        ),
+        (3, "unclear", after(3), vec!["look", "look", "write"]),
+        // It looked, and waits for a moment to look again.
+        (
+            4,
+            "unclear",
+            after(4),
+            vec!["look", "look", "write", "look"],
+        ),
+    ] {
+        let its = Stops::at(at, |method, _, _| match *method {
+            Method::GET => Json(json!({ "id": 7, "status": "open" })).into_response(),
+            _ => Json(json!({ "ok": true })).into_response(),
+        })
+        .await;
+        let app = &its.app;
+        app.save("ada", ADA).await;
+        app.save("bob", BOB).await;
+        app.walk("/orders/7", &[("cookie", ADA)]).await;
+        let sent = json!({ "status": "cancelled" });
+        let mut asked = asks(app, "PATCH", "/orders/7", sent);
+        asked["as"] = "bob".into();
+        let answer = run_as(app, &its.headers, asked).await.unwrap();
+        assert_eq!(
+            (&answer["verdict"], &answer["why"]),
+            (&json!(verdict), &json!(why))
+        );
+        let rows = answer["sent"].as_array().unwrap().iter();
+        let rows: Vec<_> = rows.map(|row| row["does"].as_str().unwrap()).collect();
+        assert_eq!(rows, does, "{answer}");
+        its.went().await;
+    }
+}
+
+// Nothing in a session cookie tells whose it is, but the token beside it does.
+#[tokio::test]
+async fn a_look_from_before_the_owner_signed_in_again_goes_out_as_them_now() {
+    let with = |sid: &str, at: u32| format!("sid={sid}f9a8b7c6d5e4f3a2b1c; {}", token(at));
+    let (first, then, now) = (with("3", 1), with("3", 301), with("4", 601));
+    let newest = now.clone();
+    let shop = move |method: Method, headers: HeaderMap| async move {
+        let is_ada = headers.get("cookie").is_some_and(|it| *it == *newest);
+        match (method, is_ada) {
+            (Method::GET, true) => Json(json!({ "id": 7, "status": "open" })).into_response(),
+            (Method::GET, false) => StatusCode::UNAUTHORIZED.into_response(),
+            _ => StatusCode::FORBIDDEN.into_response(),
+        }
+    };
+    let app = App::with(axum::Router::new().fallback(shop)).await;
+    app.save("ada", &first).await;
+    app.save("bob", BOB).await;
+    app.walk("/orders/7", &[("cookie", &then)]).await;
+    app.save("ada", &now).await;
+    let mut asked = asks(&app, "DELETE", "/orders/7", Value::Null);
+    asked["as"] = "bob".into();
+    let answer = run(&app, asked.clone()).await.unwrap();
+    let statuses = answer["sent"].as_array().unwrap().iter();
+    let statuses: Vec<_> = statuses.map(|row| row["status"].clone()).collect();
+    assert_eq!(statuses, [200, 200, 403, 200], "{answer}");
+    let renewed = "The GET went out with the sign-in that ada has now.";
+    assert_eq!(answer["renewed"], renewed);
+
+    // Of a cookie alone nobody knows it, so it stays as it was.
+    app.walk("/carts/7", &[("cookie", "sid=5f9a8b7c6d5e4f3a2b1c")])
+        .await;
+    asked["request"]["path"] = "/carts/7".into();
+    let answer = run(&app, asked).await.unwrap();
+    let why = "Not sent: the owner's GET answers 401. Update the sign-in of its owner, then open the page again as them.";
+    assert_eq!(
+        (&answer["why"], &answer["renewed"]),
+        (&json!(why), &Value::Null)
+    );
 }
 
 // A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.

@@ -145,10 +145,13 @@ test('adoption restores editing before unrelated later history read fails', asyn
 // A message sent, and what is typed, belong to the session the window names.
 test('the agent changes with the session on screen, before the reads of that session end', async () => {
   const f = fixture(), agents = [];
-  f.context.agentController = { show: id => agents.push(id), tabsChanged() {}, isWorking: () => false };
+  f.context.agentController = { show: id => agents.push(id), point: () => agents.push('points'), tabsChanged() {}, isWorking: () => false };
+  f.context.loadTransactions = async () => { await tick(); agents.push('rows'); };
   const { pending } = await f.begin();
   assert.deepEqual(agents, ['session-b']);
   f.succeed(0, f.snapshot()); await pending;
+  // The request on screen is known only now, and nobody has clicked since.
+  assert.deepEqual(agents, ['session-b', 'rows', 'points']);
 });
 
 // A filter the server refuses fails this read on every switch.
@@ -156,7 +159,7 @@ test('a failed history read still connects the new session: its stream, its agen
   const f = fixture(), streams = [], agents = [], read = [];
   f.context.EventSource = class { constructor(url) { streams.push(url); } addEventListener() {} close() {} };
   Object.assign(f.context, { eventSource: null, targetServiceMapEventStreamReady: null,
-    agentController: { show: id => agents.push(id), tabsChanged() {}, isWorking: () => false } });
+    agentController: { show: id => agents.push(id), point() {}, tabsChanged() {}, isWorking: () => false } });
   vm.runInContext(source('connectEvents'), f.context);
   f.context.loadTransactions = async () => { throw new Error('history failed'); };
   for (const name of ['loadIntercepts', 'loadInterceptRules', 'loadWebsockets', 'loadTargetSiteMap']) {

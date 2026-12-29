@@ -7,10 +7,10 @@ use axum::{http::Uri, response::Html};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA, BOB},
+    super::tests::{renewing, token, App, Stops, ADA, BOB},
     *,
 };
-use crate::{model::ACCESS_NOTE, runtime::RuntimeSettingsUpdate};
+use crate::{model::AROUND_NOTE, runtime::RuntimeSettingsUpdate};
 
 fn written(path: &str) -> Vec<String> {
     WAYS.iter().filter_map(|way| way.path(path)).collect()
@@ -118,11 +118,20 @@ async fn refused(app: &App, path: &str, status: u16, headers: &[(&'static str, &
 }
 
 async fn run(app: &App, request: Uuid, preview: bool) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), request, preview).await
+}
+
+async fn run_as(
+    app: &App,
+    headers: &HeaderMap,
+    request: Uuid,
+    preview: bool,
+) -> Result<Value, String> {
     let asked = json!({
         "session_id": app.session.id(), "request": request.to_string(), "preview": preview,
     });
     let asked = serde_json::from_value(asked).unwrap();
-    match checked(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+    match checked(Arc::clone(&app.state), &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let status = response.status().as_u16();
@@ -180,7 +189,7 @@ async fn a_front_that_compares_letters_is_gone_around() {
     for (record, with) in &sent {
         assert_eq!((&*record.method, with), ("GET", &as_bob));
         assert_eq!(record.host, app.shop.to_string());
-        assert!(record.is_a_guess() && record.notes.iter().any(|it| it == ACCESS_NOTE));
+        assert!(record.is_a_guess() && record.notes.iter().any(|it| it == AROUND_NOTE));
         let hosts = record.request.headers.iter();
         let hosts = hosts.filter(|it| it.name.to_lowercase().contains("host"));
         assert!(hosts.count() == 0, "{:?}", record.request.headers);
@@ -241,6 +250,17 @@ async fn what_another_sign_in_is_given_there_is_named() {
         (&json!("same_as"), &json!(number))
     );
     assert_eq!(first["way"], "X-Rewrite-URL: /admin/users");
+}
+
+#[tokio::test]
+async fn a_token_that_was_renewed_meanwhile_is_taken() {
+    let (app, seen) = renewing(4, |_| forbidden()).await;
+    let request = refused(&app, PATH, 403, &[("cookie", &token(1))]).await;
+    run(&app, request, false).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let (before, since) = seen.split_at(4);
+    assert!(before.iter().all(|it| *it == token(1)));
+    assert!(since.len() > 10 && since.iter().all(|it| *it == token(301)));
 }
 
 #[tokio::test]
@@ -383,6 +403,20 @@ async fn what_is_no_way_around() {
         let most = usize::from(what == "a server that wants no more");
         assert_eq!(through(&answer).len(), most, "{what}: {answer}");
     }
+}
+
+#[tokio::test]
+async fn a_stop_tells_what_got_through_by_then() {
+    let its = Stops::at(10, |_, uri, _| match is_seen(uri.path()) {
+        true => forbidden(),
+        false => app_at(uri.path()),
+    })
+    .await;
+    let id = refused(&its.app, PATH, 403, &[("cookie", BOB)]).await;
+    let answer = run_as(&its.app, &its.headers, id, false).await.unwrap();
+    assert_eq!(answer["says"], "Stopped after 10 requests. 1 got through.");
+    assert_eq!((&answer["sent"], through(&answer).len()), (&json!(10), 1));
+    its.went().await;
 }
 
 // Sniper's own row of a request that got no answer says 502, and each of the 23

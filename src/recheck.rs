@@ -28,9 +28,9 @@ use crate::{
     },
     model::{EditableRequest, TransactionRecord},
     proxy::{self, SentFrom},
-    scanner::{ScannerFinding, MAX_SCANNER_FIELD_BYTES},
+    scanner::{ScannerFinding, INPUTS, MAX_SCANNER_FIELD_BYTES},
     session::SessionContext,
-    sign_ins::{self, SignIns},
+    sign_ins,
     state::AppState,
 };
 
@@ -258,7 +258,7 @@ pub(crate) struct Going {
 
 impl Going {
     async fn of(
-        sign_ins: &SignIns,
+        state: &AppState,
         session: &SessionContext,
         id: Uuid,
         saved: Option<&String>,
@@ -267,22 +267,23 @@ impl Going {
         let record = record.ok_or("A request of this finding is no longer in HTTP.")?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
-        // Its values tell it first: it can have another name since, and another
-        // account the old one. The name tells it once its values are newer.
-        let carried = sign_ins.carried(&request.headers, &place);
-        let now = carried.into_iter().chain(saved.cloned()).find_map(|name| {
-            let values = sign_ins.headers(&name, &place).ok()?;
-            Some((name, values))
-        });
-        if let Some((_, values)) = &now {
-            sign_ins::renew(&mut request.headers, values);
+        // Its values tell it, also those that were renewed since: it can have
+        // another name by now, and another account the old one.
+        let sign_in = match saved {
+            Some(name) => state.sign_ins.was(name, &request.headers, &place),
+            None => state.sign_ins.carried(&request.headers, &place),
+        };
+        let mut now = None;
+        if let Some(name) = sign_in {
+            let renewed = sign_ins::renew_as(state, &name, &place, &mut request.headers);
+            now = renewed.await.is_ok().then_some(name);
         }
         Ok(Self {
             request,
             source: id,
             asks_password: asks_password(&record),
             http_version: version_to_send_again(record.http_version.as_deref()),
-            sign_in: now.map(|(name, _)| name),
+            sign_in: now,
         })
     }
 }
@@ -308,8 +309,13 @@ impl Plan {
         let finding = session.scanner.get(finding).await;
         let finding = finding.ok_or("There is no such finding.")?;
         let check = finding.check.as_ref();
-        let check = check.ok_or("This finding has no control request to check it with.")?;
-        let going = |id, saved| Going::of(&state.sign_ins, session, id, saved);
+        // Such as a call of the server, which no answer shows.
+        let why = match finding.category == INPUTS {
+            true => "Retest cannot check this finding. Use Check inputs on its request again.",
+            false => "This finding has no control request to check it with.",
+        };
+        let check = check.ok_or(why)?;
+        let going = |id, saved| Going::of(state, session, id, saved);
         let attack = going(finding.record_id, check.sign_in.as_ref()).await?;
         let method = Method::from_bytes(attack.request.method.as_bytes());
         let (times, control) = match method.is_ok_and(|method| method.is_safe()) {
@@ -540,6 +546,8 @@ async fn retested(
     query: Retest,
 ) -> Result<Checked, Response> {
     let refuse = |why: String| (StatusCode::CONFLICT, why).into_response();
+    // Before anything goes out. `sniper-cli` tells the two by the status.
+    let not_sent = |why: String| (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
     let session = resolve_session_for_optional_id(state, query.session_id).await?;
     let session_owner = begin_session_proxy_operation(state, &session, None, None).await?;
     // It can have ended while the session was waited for. Without its run a call
@@ -547,16 +555,16 @@ async fn retested(
     let agent = match agent_token(headers) {
         Some(token) => {
             let run = state.agents.run_of(token);
-            let (_, kind) = run.ok_or_else(|| refuse("This agent run has ended.".into()))?;
+            let (_, kind) = run.ok_or_else(|| not_sent("This agent run has ended.".into()))?;
             Some((token.to_string(), kind.name()))
         }
         None => None,
     };
-    let plan = Plan::of(state, &session, id).await.map_err(refuse)?;
-    is_as_allowed(allowed, || plan.reads()).map_err(refuse)?;
+    let plan = Plan::of(state, &session, id).await.map_err(not_sent)?;
+    is_as_allowed(allowed, || plan.reads()).map_err(not_sent)?;
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
-        return Err(refuse(why));
+        return Err(not_sent(why));
     }
     // It outlives its caller, as a run of a sequence does: a request that the
     // server has got would otherwise be written down nowhere, and be sent again.

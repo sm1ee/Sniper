@@ -695,9 +695,19 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
+/// The same for what Check inputs, Guess parameters, Try ways around and Check
+/// change sent.
+pub const INPUTS_NOTE: &str = "Sent by Check inputs.";
+pub const PARAMS_NOTE: &str = "Sent by Guess parameters.";
+pub const AROUND_NOTE: &str = "Sent by Try ways around.";
+pub const CHANGE_NOTE: &str = "Sent by Check change.";
+
 /// The note a row carries of a script that Sniper got because another one names
 /// it.
 pub const SCRIPT_NOTE: &str = "Sent by Get scripts.";
+
+/// The same for a source map. No page asks for one, and some are a guess.
+pub const SOURCE_MAP_NOTE: &str = "Sent by Get scripts for a source map.";
 
 /// The note a row carries that came in from a file. Sniper did not send it.
 pub const IMPORTED_NOTE: &str = "Imported";
@@ -715,7 +725,7 @@ pub const DECRYPTED_TCP_NOTE: &str =
     "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
 
 impl TransactionRecord {
-    /// Whether a Fuzzer attack, a scan or Check access sent it: its path is a
+    /// Whether a Fuzzer attack, a scan or one of the checks sent it: its path is a
     /// guess, or one of another row, and no sign that the site has it.
     pub(crate) fn is_a_guess(&self) -> bool {
         self.notes.iter().any(|note| {
@@ -724,6 +734,11 @@ impl TransactionRecord {
                 TEMPLATE_SCAN_NOTE,
                 LEGACY_TEMPLATE_SCAN_NOTE,
                 ACCESS_NOTE,
+                INPUTS_NOTE,
+                PARAMS_NOTE,
+                AROUND_NOTE,
+                CHANGE_NOTE,
+                SOURCE_MAP_NOTE,
             ]
             .contains(&note.as_str())
         })
@@ -771,7 +786,12 @@ impl TransactionRecord {
                 FUZZER_NOTE,
                 SEQUENCE_NOTE,
                 ACCESS_NOTE,
+                INPUTS_NOTE,
+                PARAMS_NOTE,
+                AROUND_NOTE,
+                CHANGE_NOTE,
                 SCRIPT_NOTE,
+                SOURCE_MAP_NOTE,
                 AGENT_NOTE,
             ]
             .contains(&note.as_str())
@@ -948,6 +968,11 @@ impl TransactionRecord {
 
     fn header_search_text(&self) -> String {
         let mut text = String::new();
+        self.add_header_search_text(&mut text);
+        text
+    }
+
+    pub(crate) fn add_header_search_text(&self, text: &mut String) {
         for header in self.request.headers.iter().chain(
             self.response
                 .iter()
@@ -960,7 +985,6 @@ impl TransactionRecord {
             text.push_str(": ");
             text.push_str(&header.value);
         }
-        text
     }
 
     pub fn editable_request(&self) -> EditableRequest {
@@ -1254,7 +1278,7 @@ pub(crate) fn decode_content_encoding(headers: &HeaderMap, body: &[u8]) -> Optio
     decode_content_encoding_limited(headers, body, MAX_DECODED_CONTENT_BYTES)
 }
 
-fn decode_content_encoding_limited(
+pub(crate) fn decode_content_encoding_limited(
     headers: &HeaderMap,
     body: &[u8],
     max_decoded_bytes: usize,

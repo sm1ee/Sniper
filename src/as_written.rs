@@ -201,6 +201,9 @@ pub(crate) fn is_read_one_way(request: &EditableRequest) -> Result<(), String> {
     if named(&request.headers, "transfer-encoding").is_some() {
         return Err("take Transfer-Encoding out and write the body without chunks".to_string());
     }
+    if request.path.contains(' ') {
+        return Err("write the space in the address as %20".to_string());
+    }
     crate::api::validate_editable_request(request)?;
     if !request.body_bytes().is_empty() && named(&request.headers, "content-length").is_none() {
         return Err("write a Content-Length for the body".to_string());

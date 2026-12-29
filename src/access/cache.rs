@@ -74,7 +74,7 @@ fn first_part(path: &str) -> &str {
 
 /// Whether an answer says that a cache stands before the app, and whether it came
 /// out of it.
-fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
+pub(super) fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
     let (mut is_there, mut is_kept) = (false, false);
     for header in &answer.headers {
         let value = header.value.to_ascii_lowercase();
@@ -260,6 +260,7 @@ impl Run {
     ) -> AccessAnswer {
         let mut asks = request.clone();
         asks.path = address.to_string();
+        self.turn().await;
         let Sent { mut answer, record } = self.send(&asks, source).await;
         if record.as_ref().is_some_and(|it| it.path != asks.path) {
             (answer.verdict, answer.why) = (Some(Verdict::Unclear), Some(RULE.to_string()));

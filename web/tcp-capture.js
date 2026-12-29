@@ -241,7 +241,12 @@
     // listener change went through: it can have opened the session's port.
     receiving = () => true, changed = () => {} }) {
     const replayController = createReplayController({ document, sessionId, writePath, request, onSent: async (record, typing) => {
-      await refresh(); await select(record.id); if (!typing) interceptController?.showStream();
+      const focused = document.activeElement, inPane = el("tcpReplaySurface").contains?.(focused);
+      await refresh(); await select(record.id); revealRow(record.id);
+      if (!typing) interceptController?.showStream();
+      // The pane is hidden while the connection is read, and WebKit drops the
+      // focus in it, now or with the next frame.
+      if (inPane && [focused, document.body].includes(document.activeElement)) (typing ? focused : el("tcpStreamTab")).focus({ preventScroll: true });
     } });
     const interceptController = intercept ? createInterceptController({ document, sessionId, readPath, writePath, request, formatSize,
       onChanged: () => refresh(), onReplay: () => replayController.load(detail) }) : null;
@@ -286,7 +291,7 @@
         : blocked || (!running.length && !receiving() && all.some(listener => listener.enabled) ? "Not receiving" : ""));
       el("tcpAddListener").disabled = unavailable || all.length >= MAX_LISTENERS;
       text("tcpOpenSettings", running.length === 1 ? listenerRoute(running[0])
-        : running.length ? running.length + " listeners" : "Listener off");
+        : running.length ? running.length + " listeners" : all.length ? "Listener off" : "Add listener");
       const warning = status?.persistence_error ? "TCP history is not saved. Restore storage, then stop and retry saving."
         : storageError ? "TCP history storage is unavailable."
         : full ? "History is full. New connections are relayed but not recorded; clear history to record them." : "";
@@ -379,6 +384,7 @@
       syncRemote();
       renderStatus();
       el("tcpTargetHost").focus?.();
+      el("tcpSaveListener").scrollIntoView?.({ block: "nearest" });
     }
     function closeForm() { editing = null; actionError = null; renderStatus(); }
     function syncProtocol() {
@@ -397,7 +403,7 @@
         statusLabel(record),
         record.pending_count ? record.pending_count + " paused" : "",
         record.capture_truncated || record.intercept_truncated ? "partial" : "",
-        !LIVE.has(record.status) && !record.durable ? "not saved" : ""
+        record.status === "interrupted" ? "Sniper ended" : !LIVE.has(record.status) && !record.durable ? "not saved" : ""
       ].filter(Boolean).join(" · ");
     }
     const SORT_VALUES = {
@@ -440,10 +446,11 @@
         });
         body.append(row);
       }
+      el("tcpStreamBytes").classList.toggle("nothing-listed", !shown.length);
       if (!shown.length) {
         const row = document.createElement("tr"), cell = document.createElement("td");
         cell.colSpan = 9; cell.className = "tcp-empty";
-        cell.textContent = search ? "No connection contains it" : records.length ? "No live connections" : "No TCP connections";
+        cell.textContent = search ? "No connection contains it" : records.length ? "No live connections" : "No TCP connections yet";
         row.append(cell); body.append(row);
       }
     }
@@ -463,7 +470,7 @@
         formatSize(record.client_bytes) + " sent", formatSize(record.server_bytes) + " received",
         record.capture_truncated ? "Partial capture" : "",
         partsNote,
-        !LIVE.has(record.status) && !record.durable ? "Not saved" : "",
+        record.status === "interrupted" ? "Sniper ended" : !LIVE.has(record.status) && !record.durable ? "Not saved" : "",
         record.source === "connect" ? "CONNECT tunnel from the HTTP proxy"
           : record.source === "passthrough" ? "Passthrough host, not decrypted"
           : record.source === "replay" ? "Replayed TCP conversation" : "",
@@ -537,6 +544,9 @@
           detail = result; if (changed) renderDetail();
         }
       } catch (error) { if (owns()) text("tcpHistoryError", error.message); }
+    }
+    function revealRow(id) {
+      Array.from(el("tcpHistoryRows").children).find(row => row.dataset.tcpId === id)?.scrollIntoView?.({ block: "nearest" });
     }
     async function select(id) {
       selectedId = id; selection++; detail = null; renderList(); renderDetail();
@@ -774,7 +784,7 @@
       event.preventDefault();
       const id = shown[next].id;
       void select(id);
-      Array.from(el("tcpHistoryRows").children).find(row => row.dataset.tcpId === id)?.scrollIntoView?.({ block: "nearest" });
+      revealRow(id);
     });
     el("tcpDirection").addEventListener("change", renderDetail);
     el("tcpSplit").addEventListener("change", () => { el("tcpSplitDelimiter").hidden = el("tcpSplit").value !== "delimiter"; renderDetail(); });
@@ -839,6 +849,13 @@
     }
     if (!out.length) throw new Error("Enter some bytes." + emptyHint);
     return Uint8Array.from(out);
+  }
+  // A text area drops the CR of each pasted break, so it goes in written out.
+  function pasteWithCr(document, event, mode) {
+    const text = event.clipboardData?.getData("text/plain");
+    if (mode !== "text" || !text?.includes("\r")) return;
+    event.preventDefault();
+    document.execCommand("insertText", false, text.replaceAll("\r", "\\r"));
   }
   function rawHex(base64) { return Array.from(atob(base64), c => c.charCodeAt(0).toString(16).padStart(2, "0")).join(" "); }
   function createInterceptController({ document, sessionId, readPath, writePath, request, formatSize = byteSize, onChanged = () => {}, onReplay = () => {} }) {
@@ -1104,7 +1121,7 @@
         row.append(summary); row.append(bytes); host.append(row);
       }
       updateExpansion();
-      if (connection?.intercept_truncated) { const note = document.createElement("p"); note.className = "tcp-event-note"; note.textContent = "Some intercepted bytes are missing."; host.append(note); }
+      if (connection?.intercept_truncated && connection.intercept_event_count !== 0) { const note = document.createElement("p"); note.className = "tcp-event-note"; note.textContent = "Some intercepted bytes are missing."; host.append(note); }
       focusTarget?.focus({preventScroll: true});
       if (sameOwner) { host.scrollTop = scrollTop; host.scrollLeft = scrollLeft; }
     }
@@ -1246,6 +1263,7 @@
     el("tcpDropAll").addEventListener("click", () => mutate("drop-all"));
     el("tcpPendingPicker").addEventListener("change", () => { selected = el("tcpPendingPicker").value; autoSelect = false; showError(""); render(); });
     el("tcpPendingHex").addEventListener("input", saveDraft);
+    el("tcpPendingHex").addEventListener("paste", event => pasteWithCr(document, event, pendingMode));
     el("tcpPendingReset").addEventListener("click", () => { const item = chosen(); if (item && !busy && fresh) { drafts.delete(draftKey(connection.id, item.pending_id)); showError(""); render(); } });
     for (const [id, action] of [["tcpForward", "forward"], ["tcpDrop", "drop"], ["tcpCloseConnection", "close"]]) el(id).addEventListener("click", () => mutate(action));
     for (const [id, next] of [["tcpStreamTab", "stream"], ["tcpPendingTab", "pending"]]) el(id).addEventListener("click", () => { tab = next; reopenReplay = false; render(); });
@@ -1280,6 +1298,7 @@
         editor.value = value; editor.spellcheck = false;
         editor.setAttribute("aria-label", "Message " + (index + 1) + " as " + mode);
         editor.addEventListener("input", () => { messages[index] = editor.value; dirty = true; });
+        editor.addEventListener("paste", event => pasteWithCr(document, event, mode));
         remove.type = "button"; remove.className = "secondary-action"; remove.textContent = "Remove";
         remove.dataset.replayRemove = String(index); remove.disabled = messages.length < 2;
         block.append(editor, remove);
@@ -1337,7 +1356,12 @@
       const form = () => JSON.stringify([messages, ...["tcpReplayHost", "tcpReplayPort"].map(id => el(id).value), el("tcpReplayTls").checked]);
       const submitted = form();
       // The rows stay: one may be typed in when the answer comes.
-      const setBusy = value => { busy = value; el("tcpReplaySend").disabled = busy; };
+      const button = el("tcpReplaySend"), focused = document.activeElement === button;
+      const setBusy = value => {
+        busy = value; button.disabled = busy;
+        // WebKit takes the focus from a button that is turned off.
+        if (!busy && focused && document.activeElement === document.body) button.focus({ preventScroll: true });
+      };
       setBusy(true); showError("");
       try {
         const response = await request(writePath("/api/tcp/replay", stamp.session), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

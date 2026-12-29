@@ -53,11 +53,12 @@ flowchart LR
 - `src/scanner.rs`：パッシブ脆弱性スキャナー。
 - `src/intercept.rs`、`src/match_replace.rs`：リクエストInterceptキューとReplaceルール。
 - `src/fuzzer.rs`、`src/websocket.rs`：ペイロードFuzzerエンジンとWebSocketキャプチャ。`src/fuzzer/odd.rs` は、ほかと違う応答が返った結果を見つけます。
-- `src/import.rs`、`src/import/`：ユーザーがセッションに取り込むファイル。HARファイルやBurpのSave itemsのリクエストは、キャプチャしたものとしてストアに入ります。API定義のエンドポイントは、まだ呼ばれていないものの一覧に入ります。
+- `src/import.rs`、`src/import/`：ユーザーがセッションに取り込むファイル。HARファイルやBurpのSave itemsのリクエストは、キャプチャしたものとしてストアに入ります。API定義やGraphQLスキーマのエンドポイントは、まだ呼ばれていないものの一覧に入ります。
 - `src/access.rs`、`src/access/`、`web/access.js`：Check access。`plan.rs` がエンドポイントごとにリクエストを1件選び、`access.rs` が各アカウントとして送信し、`verdict.rs` が `response_changes.rs` を使ってレスポンスを判定します。`cache.rs` は、キャッシュが保存しそうなランダムなアドレスへ所有者として送り、次にサインアウト状態で、同じアドレスと所有者が一度も使っていないアドレスへ送ります。
 - `src/access/change.rs`、`web/check-change.js`：ReplayのCheck change。所有者として2回確認し、別のアカウントとして1回書き込み、もう一度確認します。書き込みが反映されたかは、書き込みへの応答ではなく、所有者に返る内容で判定します。
 - `src/access/around.rs`、`web/around.js`：Try ways around。拒否されたGETのパスの書き方を変えて送り、存在しないパスも同じ書き方で送ります。両者で返る内容が違う場合だけ、迂回できたと見なします。
-- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。リクエストの各値に記号を1つ付けたものと2つ付けたものを送ります。この2つで応答が変わるのは、記号をただのテキストとして扱っていない場合だけです。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。リクエストの各値に記号を1つ付けたものと2つ付けたものを送ります。この2つで応答が変わるのは、記号をただのテキストとして扱っていない場合だけです。OASTがオンなら、アドレスになりうる値をOASTサーバーのアドレスに置き換えたものも送り、サーバーがそこへ接続したかをコールバックで確かめます。
+- `src/access/params.rs`：Guess parameters。Check inputsのダイアログを使います。1件のリクエストに多くの名前を入れて送り、応答が変わったグループを、名前が1つ残るまで半分に分けていきます。架空の名前とも比べ、どんな名前でも同じ結果になるわけではないことを確かめます。
 - `src/at_once.rs`、`web/at-once.js`：ReplayのSend at once。各リクエストはReplayと同じ経路で送ります。同梱のreqwestに加えたフックが、ほかのリクエストがそろうまで末尾を止めておきます。
 - `src/report.rs`：検出結果のMarkdown出力。Findingsのメニュー、`sniper-cli`、エージェントが使います。
 - `src/response_changes.rs`、`web/replay-changes.js`：2つのレスポンスの違い。ReplayのChangesボタン、`sniper-cli`、エージェントが同じ関数を使います。ウィンドウ側は、表示中のテキストで変更箇所の位置を探すだけです。

@@ -38,3 +38,20 @@ test("a tab past the right edge is brought just into view", () => {
 test("no tab, no move", () => {
   assert.doesNotThrow(() => revealReplayTab(null));
 });
+
+// The slide took the scroll for a move of every tab and played it back over
+// thousands of pixels. The row was that much wider meanwhile, so its end faded
+// as if more tabs lay there, and nothing asked again.
+test("the tabs slide from where they were before the row is scrolled to the open one", () => {
+  const steps = [];
+  const { renderReplayTabs } = loadFunctions(["renderReplayTabs", "getReplayTabVisualOrder"], {
+    state: { replayTabs: [{ id: "a" }], activeReplayTabId: "a", replayRenamingTabId: null, replayFoldedGroups: [], replaySelectedTabIds: [] },
+    els: { replayTabStrip: { set innerHTML(_value) {}, querySelectorAll: () => [], classList: { toggle() {} } } },
+    replayTabAutoLabel: (tab) => tab.id, replayTabLabel: (tab) => tab.id, replayTabTooltipLabel: (tab, label) => label,
+    escapeHtml: String, document: { activeElement: null },
+    trackMoves: () => () => steps.push("slide"), scrollActiveReplayTabIntoView: () => steps.push("scroll"),
+  });
+  renderReplayTabs();
+  renderReplayTabs({ keepScroll: true });
+  assert.deepEqual(steps, ["slide", "scroll", "slide"]);
+});

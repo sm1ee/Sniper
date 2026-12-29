@@ -285,20 +285,23 @@ test("a name that another tab has updated already is only put on", async () => {
 });
 
 test("a sign-in that was renamed is updated under its name", async () => {
-  const names = { "user C": saved("user C") };
-  const known = (body) => names[body.name] || new Error(`There is no sign-in with the name ${body.name}.`);
-  const f = fixture({
-    "/api/transactions/r1/sign-in": { name: "user B", host: SHOP, signs_in: true, signed_out: true },
-    "/api/sign-ins/for": { host: SHOP, names: ["user C"], carries: "user C" },
-    "/api/sign-ins": Object.values(names),
-    "/api/sign-ins/update": known,
-    "/api/sign-ins/put": (body) => (names[body.name] ? { request: {}, text: "new" } : known(body)),
-  });
-  await f.receive("r1");
-  f.get("replaySignInUpdate").press();
-  await settle();
-  assert.equal(f.line(), "From #12, 2 min ago");
-  assert.equal(f.tab.requestText, "new");
+  // Its values can be newer already. Another account can have the old name.
+  for (const own of [{ carries: "user C" }, { had: "user C" }]) {
+    const names = { "user B": saved("user B"), "user C": saved("user C") };
+    const known = (body) => names[body.name] || new Error(`There is no sign-in with the name ${body.name}.`);
+    const f = fixture({
+      "/api/transactions/r1/sign-in": { name: "user B", host: SHOP, signs_in: true, signed_out: true },
+      "/api/sign-ins/for": { host: SHOP, names: ["user B", "user C"], ...own },
+      "/api/sign-ins": Object.values(names),
+      "/api/sign-ins/update": known,
+      "/api/sign-ins/put": (body) => (names[body.name] ? { request: {}, text: `as ${body.name}` } : known(body)),
+    });
+    await f.receive("r1");
+    f.get("replaySignInUpdate").press();
+    await settle();
+    assert.equal(f.line(), "From #12, 2 min ago");
+    assert.equal(f.tab.requestText, "as user C");
+  }
 });
 
 test("an answer that is no sign of that, or whose request is gone, has no line", async () => {
@@ -337,9 +340,9 @@ test("the page has what the script draws in", () => {
 });
 
 test("the head of the request names the sign-in that it carries, and nothing for none", async () => {
-  let carries = "user A";
+  let carries = "user A", had;
   const f = fixture({
-    "/api/sign-ins/for": () => ({ host: SHOP, names: [], carries }),
+    "/api/sign-ins/for": () => ({ host: SHOP, names: [], carries, had }),
     "/api/sign-ins": [saved("user A")],
     "/api/sign-ins/rename": (body) => { carries = body.to; return {}; },
   });
@@ -351,6 +354,12 @@ test("the head of the request names the sign-in that it carries, and nothing for
   for (let letter = 0; letter < 5; letter += 1) f.controller.sync();
   await nameSays(f, "");
   assert.equal(f.calls.length, before + 1);
+
+  // Its values were renewed since, and it is still the same account.
+  had = "user A";
+  f.controller.sync();
+  await nameSays(f, "user A");
+  had = undefined;
 
   // Another tab does not keep the name of the one before.
   carries = "user A";

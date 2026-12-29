@@ -8,7 +8,7 @@
   const MAX_REFERENCE_CARDS = 100;
   const MAX_REFERENCE_SOURCES = 30;
   const API_PAGE_SIZE = 50;
-  const GRAPH_GEOMETRY = Object.freeze({ cardWidth: 220, cardHeight: 84, columnPitch: 300, rowPitch: 104, padding: 24, loopInset: 8, lineHeight: 1.5 });
+  const GRAPH_GEOMETRY = Object.freeze({ cardWidth: 236, cardHeight: 84, columnPitch: 316, rowPitch: 104, padding: 24, loopInset: 8, lineHeight: 1.5 });
   const ZOOM_LIMITS = Object.freeze({ min: 0.1, max: 2, step: 0.1 });
   const BODY_REFERENCE_LIMITS = Object.freeze({ scan_bytes: 262144, serialized_row_bytes: 2097152, origins: 100, candidates: 4096, candidate_bytes: 4096, offsets_per_origin: 5 });
   const BODY_REFERENCE_REASONS = {
@@ -1938,7 +1938,7 @@
     }
   }
   const referenceOrigin = (id) => ({ origin: id, captured: false, in_scope: false, endpoints: [], technology_clues: [], technology_observations: [], technology_observations_present: false, redirects: [], header_links: [], references: [], referencesOmitted: 0 });
-  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, document: doc = root.document }) {
+  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, newId = () => "", document: doc = root.document }) {
     // Request kinds whose links are not drawn. The app keeps them in UI
     // settings; without it they live for this controller only.
     let localHiddenLinkKinds = [...DEFAULT_HIDDEN_LINK_KINDS];
@@ -2978,6 +2978,7 @@
     }
     // What nobody called is read when the person looks at it: the server goes
     // through every captured script for it.
+    const withUrl = (list) => array(list).filter((it) => typeof it?.url === "string");
     async function loadNotCalled() {
       notCalledAbort?.abort();
       if (notCalledTimer !== null) root.clearTimeout?.(notCalledTimer);
@@ -2996,7 +2997,7 @@
         const getting = Number.isSafeInteger(result.getting) ? result.getting : null;
         if (getting !== null && !gettingScripts) state.scriptsSaid = "";
         notCalledRead = { at: Date.now(), took: Date.now() - began, left: getting };
-        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), scripts: array(result.scripts).filter((script) => typeof script?.url === "string"), getting, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
+        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), scripts: withUrl(result.scripts), maps: withUrl(result.maps), getting, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
       } catch {
         if (!current()) return;
         state.notCalledError = "The captured scripts could not be read.";
@@ -3028,14 +3029,22 @@
       renderCatalog();
       followScripts();
     }
-    // It goes on for as long as somebody waits for its answer, so Stop is to
-    // wait no longer.
+    // It then answers with what came. One that Sniper does not know goes on for
+    // as long as somebody waits for its answer.
+    async function stopScripts() {
+      const run = gettingScripts;
+      if (!run) return;
+      run.isStopping = true;
+      renderCatalog();
+      const response = await request(`/api/access/runs/${run.id}`, { method: "POST" }).catch(() => null);
+      if (!response?.ok) run.abort();
+    }
     async function getScripts() {
       const sessionId = getSessionId();
       if (gettingScripts || !sessionId) return;
-      const run = gettingScripts = new AbortController();
+      const run = gettingScripts = Object.assign(new AbortController(), { id: newId() });
       state.scriptsSaid = "";
-      const going = request("/api/target/service-map/get-scripts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }), signal: run.signal });
+      const going = request("/api/target/service-map/get-scripts", { method: "POST", headers: { "Content-Type": "application/json", "x-sniper-run": run.id }, body: JSON.stringify({ session_id: sessionId }), signal: run.signal });
       if (state.notCalled) state.notCalled.getting = null;
       renderCatalog();
       loadNotCalled();
@@ -4481,16 +4490,23 @@
         <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${origin.endpoints.length ? endpointFiltersMarkup("serviceMapDetail", origin.endpoints.length) : ""}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}${origin.endpoints.length ? `<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No endpoints match</p>'}</div>` : ""}${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p></div>`}</div>`);
     }
     function scriptsMarkup() {
-      const { scripts = [], getting = null } = state.notCalled || {};
+      const { scripts = [], maps = [], getting = null } = state.notCalled || {};
       const line = (said, button = "") => `<div class="service-map-scripts">${said.map(([text, title = ""]) => `<span${title && ` title="${escape(title)}"`}>${escape(text)}</span>`).join("")}${button}</div>`;
       const button = (name, label) => `<button class="secondary-action" type="button" data-service-${name}-scripts data-service-focus="scripts">${label}</button>`;
-      if (gettingScripts || getting !== null) return line([[getting ? `Getting scripts, ${getting.toLocaleString()} left` : "Getting scripts…"]], gettingScripts ? button("stop", "Stop") : "");
+      // The maps go last.
+      const kind = maps.length && !scripts.length ? "source maps" : "scripts";
+      if (gettingScripts?.isStopping) return line([["Stopping…"]], button("stop", "Stop"));
+      if (gettingScripts || getting !== null) return line([[getting ? `Getting ${kind}, ${getting.toLocaleString()} left` : `Getting ${kind}…`]], gettingScripts ? button("stop", "Stop") : "");
       const said = state.scriptsSaid ? [[state.scriptsSaid]] : [];
-      if (!scripts.length) return said.length ? line(said) : "";
-      const hosts = [...new Set(scripts.map(({ url }) => { try { return new URL(url).host; } catch { return url; } }))];
-      const one = scripts.length === 1;
-      said.push([`The app names ${amount(scripts.length, "script")} that ${one ? "was" : "were"} not loaded, at ${hosts.length === 1 ? hosts[0] : amount(hosts.length, "host")}.`, hosts.length > 1 ? hosts.join(", ") : ""]);
-      return line(said, button("get", one ? "Get it" : "Get them"));
+      const all = [...scripts, ...maps];
+      if (!all.length) return said.length ? line(said) : "";
+      const hosts = [...new Set(all.map(({ url }) => { try { return new URL(url).host; } catch { return url; } }))];
+      const at = hosts.length === 1 ? hosts[0] : amount(hosts.length, "host"), title = hosts.length > 1 ? hosts.join(", ") : "";
+      const guessed = maps.filter((map) => map.guessed).length, named = maps.length - guessed;
+      const names = [[scripts.length, "script"], [named, "source map"]].filter(([count]) => count).map(([count, what]) => amount(count, what));
+      if (names.length) said.push([`The app names ${names.join(" and ")} that ${scripts.length + named === 1 ? "was" : "were"} not loaded, at ${at}.`, title]);
+      if (guessed) said.push([`${amount(guessed, named ? "more source map" : "source map")} may be ${names.length ? "there" : `at ${at}`}.`, names.length ? "" : title]);
+      return line(said, button("get", all.length === 1 ? "Get it" : "Get them"));
     }
     function notCalledMarkup() {
       const has = (text, part) => text.toLowerCase().includes(part.trim().toLowerCase());
@@ -4504,7 +4520,9 @@
         // What is in braces of an operation is no value of a path.
         const path = pathMarkup(row.path).replace(/\{[^{}]*\}/g, '<span class="service-map-path-id">$&</span>') + escape(name.slice(row.path.length));
         const source = String(row.named_in_url || "");
-        const file = source.split(/[?#]/)[0].split("/").pop() || "/";
+        const [address] = source.split(/[?#]/);
+        // What GraphQL itself says of its operations is its schema.
+        const file = row.operation && address === row.origin + row.path.split("?")[0] ? "Schema" : address.split("/").pop() || "/";
         return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" title="Open in Replay" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count"><span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
       const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : allHidden ? "No endpoints match"
@@ -4629,7 +4647,7 @@
         if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
       else if (data.serviceGetScripts !== undefined) getScripts();
-      else if (data.serviceStopScripts !== undefined) gettingScripts?.abort();
+      else if (data.serviceStopScripts !== undefined) stopScripts();
       else if (data.serviceDefinition) takeDefinitionAway(data.serviceDefinition);
       else if (data.serviceEndpoint !== undefined) {
         if (state.view === "apis") {

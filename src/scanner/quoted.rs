@@ -1,0 +1,797 @@
+//! Whether an answer says a text of itself or only shows what somebody else
+//! wrote. A forum, an assistant, a search in logs, a host of code and the
+//! description of an API are full of traces and of source code, and nothing
+//! failed there. What tells them is where a text stands, never its words.
+
+use std::{
+    cell::{Cell, OnceCell},
+    ops::Range,
+    sync::LazyLock,
+};
+
+use aho_corasick::AhoCorasick;
+
+use super::{
+    element_spans, is_api_description, is_html_page_response, javascript_or_css_response,
+    next_char_boundary, percent_decode, previous_char_boundary, response_mime_essence,
+    MOST_SEARCHED,
+};
+use crate::model::{MessageRecord, TransactionRecord};
+
+/// Hosts whose business is other people's code, questions and logs.
+const HOSTS: &[&str] = &[
+    "bitbucket.org",
+    "cdnjs.cloudflare.com",
+    "codeberg.org",
+    "codepen.io",
+    "codesandbox.io",
+    "crates.io",
+    "esm.sh",
+    "gist.github.com",
+    "gitee.com",
+    "github.com",
+    "githubusercontent.com",
+    "gitlab.com",
+    "googlesource.com",
+    "huggingface.co",
+    "jsdelivr.net",
+    "kernel.org",
+    "maven.org",
+    "npmjs.org",
+    "packagist.org",
+    "pastebin.com",
+    // These run the code that a visitor wrote.
+    "play.golang.org",
+    "play.rust-lang.org",
+    "pypi.org",
+    "pythonhosted.org",
+    "rubygems.org",
+    "sentry.io",
+    "sourceforge.net",
+    "stackblitz.com",
+    "stackexchange.com",
+    "stackoverflow.com",
+    "unpkg.com",
+];
+
+/// What such a host is called where a company runs its own.
+const HOST_LABELS: &[&str] = &[
+    "cgit", "gist", "git", "gitea", "gitlab", "gogs", "grafana", "jenkins", "kibana", "paste",
+    "pastebin", "sentry",
+];
+
+/// Paths under which GitLab, Gitea, cgit and gitweb, the API of a code host
+/// and a copy of a package registry give a file as it is, and Jenkins the log
+/// of a build.
+const PATHS: &[&str] = &[
+    "/-/raw/",
+    "/-/blob/",
+    "/raw/branch/",
+    "/raw/commit/",
+    "/raw/tag/",
+    "/src/branch/",
+    "/src/commit/",
+    "/src/tag/",
+    "/api/v1/repos/",
+    "/api/v3/repos/",
+    "/repository/files/",
+    "/_apis/git/",
+    "/node_modules/",
+    "/maven2/",
+    "/cgit/",
+    "a=blob_plain",
+    "/consoletext",
+];
+
+/// Fields of JSON under which everything is somebody's text or an example:
+/// Discourse, a package registry, a search in Elasticsearch or Splunk, and
+/// OpenAPI.
+const OF_OTHERS: &[&str] = &[
+    "_raw",
+    "_source",
+    "body_markdown",
+    "bodytext",
+    "cooked",
+    "example",
+    "examples",
+    "hits",
+    "readme",
+];
+
+/// Fields with a text that a person wrote, unless the object is an answer or
+/// an error itself, as `{"code":500,"description":…}` is.
+const PROSE: &[&str] = &["body", "body_html", "description", "summary", "title"];
+
+/// The same, where the object names who wrote it.
+const PROSE_OF_A_WRITER: &[&str] = &["comment", "content", "message", "note", "text"];
+const WRITERS: &[&str] = &[
+    "author",
+    "created_by",
+    "creator",
+    "role",
+    "sender",
+    "user",
+    "username",
+];
+
+/// Fields of an object that is an answer or an error.
+const OF_AN_ANSWER: &[&str] = &[
+    "code",
+    "error",
+    "errors",
+    "exception",
+    "headers",
+    "stack",
+    "stacktrace",
+    "status",
+    "status_code",
+    "statuscode",
+    "trace",
+];
+
+/// An answer, and what is known of where a text in it stands. Each part is
+/// worked out once, and only when something was found.
+pub(super) struct Answer<'a> {
+    record: &'a TransactionRecord,
+    response: &'a MessageRecord,
+    quoted: OnceCell<Vec<Range<usize>>>,
+    samples: OnceCell<Vec<Range<usize>>>,
+    sent: OnceCell<String>,
+    left: Cell<usize>,
+}
+
+impl<'a> Answer<'a> {
+    pub(super) fn new(record: &'a TransactionRecord, response: &'a MessageRecord) -> Self {
+        Self {
+            record,
+            response,
+            quoted: OnceCell::new(),
+            samples: OnceCell::new(),
+            sent: OnceCell::new(),
+            left: Cell::new(MOST_SEARCHED),
+        }
+    }
+
+    /// Whether all of it is what others wrote: code for the browser, a stream
+    /// of an assistant, a feed, a document, a patch, the description of an
+    /// API, the log of a build, or a file of a host that keeps them.
+    pub(super) fn is_of_others(&self) -> bool {
+        let (record, body) = (self.record, self.response.body_preview.as_str());
+        let essence = response_mime_essence(self.response);
+        // A model that writes about a trace sends it a word at a time.
+        let stream = ["event-stream", "ndjson", "jsonl", "json-seq", "jsonlines"]
+            .iter()
+            .any(|kind| essence.ends_with(kind));
+        if stream || javascript_or_css_response(record, self.response) || self.is_a_document() {
+            return true;
+        }
+        let begins = &body[..next_char_boundary(body, body.len().min(4096))];
+        let head = &begins[..next_char_boundary(begins, begins.len().min(600))];
+        let head = head.trim_start_matches('\u{feff}').trim_start();
+        let page = is_html_page_response(self.response);
+        if ["%PDF-", "data: {", "event: "]
+            .iter()
+            .any(|sign| head.starts_with(sign))
+            || head.contains("<rss")
+            || head.contains("<feed")
+            || head.contains("schema.getpostman.com/")
+            || is_api_description(body)
+            // A patch, as Git and `diff -u` write it.
+            || (!page
+                && begins.contains("\n@@ -")
+                && ["diff ", "--- ", "Index: ", "From "]
+                    .iter()
+                    .any(|sign| head.starts_with(sign)))
+        {
+            return true;
+        }
+        // The page of an error is the host's own.
+        if record.status.unwrap_or(0) >= 400 {
+            return false;
+        }
+        is_kept_for_others(record)
+            || host_of(record)
+                .split('.')
+                .any(|label| HOST_LABELS.contains(&label))
+            || (essence == "text/plain"
+                && [
+                    "[Pipeline] ",
+                    "##[group]",
+                    "section_start:",
+                    "Running with gitlab-runner",
+                ]
+                .iter()
+                .any(|sign| begins.contains(sign)))
+    }
+
+    /// Documentation quotes code: a plugin's README or changelog shows how to
+    /// call it.
+    fn is_a_document(&self) -> bool {
+        let path = self.record.path.split(['?', '#']).next().unwrap_or("");
+        let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        // A name that begins as a document's is one with a document's
+        // extension or with none: `upgrade.php.bak` is the backup of a script.
+        let named = matches!(
+            file.rsplit_once('.').map(|(_, extension)| extension),
+            None | Some("txt" | "html" | "htm")
+        );
+        response_mime_essence(self.response).contains("markdown")
+            || [".md", ".markdown", ".rst", ".rst.txt", ".md.txt"]
+                .iter()
+                .any(|extension| file.ends_with(extension))
+            || (named
+                && [
+                    "readme",
+                    "changelog",
+                    "change_log",
+                    "change-log",
+                    "changes",
+                    "upgrade",
+                    "license",
+                    "llms",
+                ]
+                .iter()
+                .any(|name| file.starts_with(name)))
+    }
+
+    /// Whether this part is what somebody else wrote: in a fence of Markdown,
+    /// in a field of JSON for a person's text or for an example, in a script
+    /// or a text field of a page, or what the request itself sent.
+    pub(super) fn is_quoted(&self, part: Range<usize>) -> bool {
+        let body = &self.response.body_preview;
+        let quoted = self.quoted.get_or_init(|| {
+            if body.trim_start().starts_with(['{', '[']) {
+                return in_json(body);
+            }
+            let mut spans = element_spans(body, &["textarea", "script"]);
+            if !is_html_page_response(self.response) {
+                spans.extend(in_fences(body));
+            }
+            joined(spans)
+        });
+        holds(quoted, part.start) || self.was_sent(&body[part])
+    }
+
+    /// Whether a page shows this place as a sample of code. The trace of an
+    /// error page stands in one too, so that one asks nothing of it.
+    pub(super) fn is_in_a_sample(&self, at: usize) -> bool {
+        let body = &self.response.body_preview;
+        let samples = self
+            .samples
+            .get_or_init(|| element_spans(body, &["pre", "code"]));
+        holds(samples, at)
+    }
+
+    /// Whether the request has this text, as sent or decoded: a page that
+    /// shows it again shows the client's.
+    pub(super) fn was_sent(&self, text: &str) -> bool {
+        let sent = self.sent.get_or_init(|| {
+            let body = self.record.request.body_bytes();
+            let mut sent = format!("{}\n{}", self.record.path, String::from_utf8_lossy(&body));
+            let decoded = percent_decode(&sent.replace('+', " "));
+            sent.push('\n');
+            sent.push_str(&decoded);
+            sent
+        });
+        let left = self.left.get().saturating_sub(sent.len());
+        self.left.set(left);
+        // JSON writes a line end and a quote of it with a backslash.
+        let plain = text
+            .contains('\\')
+            .then(|| serde_json::from_str::<String>(&format!("\"{text}\"")).ok())
+            .flatten();
+        left == 0 || sent.contains(text) || plain.is_some_and(|plain| sent.contains(&plain))
+    }
+
+    /// Whether words of a person stand before this place in the same string of
+    /// JSON: a sentence and a new paragraph, or a backtick that is still open.
+    /// What a driver says begins with the query or the call.
+    pub(super) fn is_behind_words(&self, at: usize) -> bool {
+        let body = &self.response.body_preview;
+        let before = &body[..at];
+        if !before.trim_start().starts_with(['{', '[']) {
+            return false;
+        }
+        let from = previous_char_boundary(before, at.saturating_sub(2000));
+        let string = before[from..]
+            .rmatch_indices('"')
+            .find(|(at, _)| !before[from..from + at].ends_with('\\'))
+            .map_or(&before[from..], |(at, _)| &before[from + at + 1..]);
+        let begins = string.trim_start_matches([' ', '\\', 'n', 'r']);
+        let call = string
+            .split_once("Invalid `prisma.")
+            .is_some_and(|(before, _)| !before.trim().contains(' '))
+            || ["select", "insert", "update", "delete", "with", "call"]
+                .iter()
+                .any(|verb| {
+                    begins
+                        .split_once(' ')
+                        .is_some_and(|(word, _)| word == *verb || word == verb.to_ascii_uppercase())
+                });
+        !call && (string.matches('`').count() % 2 == 1 || string.contains(r"\n\n"))
+    }
+}
+
+/// Whether a host gives this file to whoever wants it: one of a code host or
+/// of a package, `/shop@1.2.0/index.php`. A path that leaves its folder is
+/// after another file.
+pub(super) fn is_kept_for_others(record: &TransactionRecord) -> bool {
+    let (host, path) = (host_of(record), record.path.to_ascii_lowercase());
+    let of_a_version = |part: &str| {
+        part.rsplit_once('@').is_some_and(|(_, version)| {
+            let version = version.trim_start_matches('v');
+            version.starts_with(|it: char| it.is_ascii_digit()) && version.contains('.')
+        })
+    };
+    HOSTS.iter().any(|name| {
+        host.strip_suffix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    }) || !percent_decode(&path).contains("..")
+        && (PATHS.iter().any(|part| path.contains(part))
+            || path.split(['?', '/']).any(of_a_version))
+}
+
+fn host_of(record: &TransactionRecord) -> String {
+    let host = record.host.split(':').next().unwrap_or("");
+    host.to_ascii_lowercase()
+}
+
+/// Whether one of the spans, which are in order, has this place.
+fn holds(spans: &[Range<usize>], at: usize) -> bool {
+    let next = spans.partition_point(|span| span.end <= at);
+    spans.get(next).is_some_and(|span| span.start <= at)
+}
+
+/// The spans in their order, each two that overlap as one.
+fn joined(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match joined.last_mut() {
+            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+            _ => joined.push(span),
+        }
+    }
+    joined
+}
+
+/// The fences of a text in Markdown, each to its end or to the end of the text.
+fn in_fences(body: &str) -> Vec<Range<usize>> {
+    let mut marks = body.match_indices("```").map(|(at, _)| at).filter(|at| {
+        let line = body[..*at].trim_end_matches([' ', '\t', '>']);
+        line.is_empty() || line.ends_with('\n')
+    });
+    let mut spans = Vec::new();
+    while let Some(open) = marks.next() {
+        spans.push(open..marks.next().unwrap_or(body.len()));
+    }
+    spans
+}
+
+/// An object or a list of JSON that is being read.
+struct Level {
+    list: bool,
+    /// Everything in it is of others.
+    others: bool,
+    /// It is an answer or an error itself.
+    answer: bool,
+    written: bool,
+    /// The field under which it stands, and the one that was read last.
+    under: Range<usize>,
+    key: Range<usize>,
+    /// Texts that a person wrote if it is no answer, and if it names a writer.
+    prose: Vec<(Range<usize>, bool)>,
+}
+
+/// The strings of JSON that others wrote, and the samples in the rest. It is no
+/// check of the JSON: a body that was cut off is read up to there.
+fn in_json(body: &str) -> Vec<Range<usize>> {
+    let bytes = body.as_bytes();
+    let is = |key: &Range<usize>, names: &[&str]| {
+        let key = &body[key.clone()];
+        key.len() <= 16 && names.iter().any(|name| key.eq_ignore_ascii_case(name))
+    };
+    let mut spans = Vec::new();
+    let mut levels: Vec<Level> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            open @ (b'{' | b'[') => {
+                // As deep as `serde_json` reads.
+                if levels.len() == 128 {
+                    break;
+                }
+                let list = open == b'[';
+                let level = levels.last();
+                let under = level.map_or(0..0, |level| level.key.clone());
+                levels.push(Level {
+                    list,
+                    others: level.is_some_and(|level| {
+                        level.others
+                            || is(&under, OF_OTHERS)
+                            // The lines of Loki, and the columns of Grafana.
+                            || (list && level.list && is(&level.under, &["values"]))
+                    }),
+                    answer: is(&under, &["error", "errors", "exception"])
+                        || level.is_some_and(|level| level.list && level.answer),
+                    written: false,
+                    under,
+                    key: 0..0,
+                    prose: Vec::new(),
+                });
+            }
+            b'}' | b']' => {
+                if let Some(level) = levels.pop().filter(|level| !level.answer) {
+                    let texts = level.prose.into_iter();
+                    spans.extend(texts.filter(|it| level.written || !it.1).map(|it| it.0));
+                }
+            }
+            b'"' => {
+                let from = at + 1;
+                let mut to = from;
+                while to < bytes.len() && bytes[to] != b'"' {
+                    to += 1 + usize::from(bytes[to] == b'\\');
+                }
+                let to = to.min(bytes.len());
+                let string = from..to;
+                at = to;
+                let rest = bytes.get(to + 1..).unwrap_or_default();
+                let mut next = rest.iter().filter(|byte| !byte.is_ascii_whitespace());
+                let Some(level) = levels.last_mut() else {
+                    at += 1;
+                    continue;
+                };
+                if !level.list && next.next() == Some(&b':') {
+                    // `"error":null` is no error, and `"status":"open"` no
+                    // status of an answer.
+                    let value = next.next().copied().unwrap_or(b' ');
+                    let says = !matches!(value, b'n' | b'f')
+                        && (value.is_ascii_digit() || !is(&string, &["status"]));
+                    level.answer |= (says && is(&string, OF_AN_ANSWER))
+                        || (value == b'f' && is(&string, &["success", "ok"]));
+                    level.written |= says && is(&string, WRITERS);
+                    level.key = string;
+                } else if level.others || is(&level.key, OF_OTHERS) {
+                    spans.push(string);
+                } else {
+                    in_samples(body, string.clone(), &mut spans);
+                    if is(&level.key, PROSE) {
+                        level.prose.push((string, false));
+                    } else if is(&level.key, PROSE_OF_A_WRITER) {
+                        level.prose.push((string, true));
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    joined(spans)
+}
+
+/// The samples of code in one string of JSON, as Markdown, Jira, a forum and
+/// HTML mark them.
+fn in_samples(body: &str, string: Range<usize>, spans: &mut Vec<Range<usize>>) {
+    /// What opens each, and what closes it.
+    const MARKS: &[(&str, &str)] = &[
+        ("```", "```"),
+        ("{noformat}", "{noformat}"),
+        ("{code", "{code"),
+        ("[code", "[/code"),
+        ("[quote", "[/quote"),
+        ("<pre", "</pre"),
+        ("<code", "</code"),
+        ("\\u003cpre", "\\u003c/pre"),
+        ("\\u003ccode", "\\u003c/code"),
+    ];
+    static ALL: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(MARKS.iter().flat_map(|(open, close)| [open, close]))
+            .expect("valid marks of samples")
+    });
+    if string.len() < 8 {
+        return;
+    }
+    let mut open: Option<(usize, usize)> = None;
+    for mark in ALL.find_iter(&body.as_bytes()[string.clone()]) {
+        // One that opens and closes alike is found as the first of its two.
+        let (kind, closes) = (mark.pattern().as_usize() / 2, mark.pattern().as_usize() % 2);
+        let alike = MARKS[kind].0 == MARKS[kind].1;
+        match open {
+            Some((it, from)) if it == kind && (alike || closes == 1) => {
+                spans.push(from..string.start + mark.end());
+                open = None;
+            }
+            None if closes == 0 => open = Some((kind, string.start + mark.start())),
+            _ => {}
+        }
+    }
+    if let Some((_, from)) = open {
+        spans.push(from..string.end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{scan_transaction, ScannerConfig};
+    use serde_json::json;
+
+    const JAVA: &str = "java.lang.NullPointerException: x\n\tat com.example.Shop.pay(Shop.java:15)\n\tat com.example.Shop.main(Shop.java:36)\n";
+    const PYTHON: &str =
+        "Traceback (most recent call last):\n  File \"/srv/shop/orders.py\", line 12, in show\nKeyError: 7\n";
+    const NODE: &str = "TypeError: x\n    at show (/srv/shop/orders.js:12:32)\n    at next (/srv/shop/node_modules/router.js:14:13)\n";
+    const PHP: &str = "<?php\n$id = $_GET['id'];\necho find($id);\n";
+    const MYSQL: &str = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version";
+
+    /// The errors, the traces and the source code that an answer is listed with.
+    fn listed(host: &str, status: u16, path: &str, kind: &str, body: &str) -> Vec<String> {
+        let answer = json!({
+            "headers": [{ "name": "Content-Type", "value": kind }],
+            "body_preview": body, "content_type": kind,
+        });
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            host.into(),
+            path.into(),
+            Some(status),
+            1,
+            serde_json::from_value(json!({})).unwrap(),
+            Some(serde_json::from_value(answer).unwrap()),
+            vec![],
+            None,
+            None,
+        );
+        scan_transaction(&record, &ScannerConfig::default())
+            .into_iter()
+            .filter(|it| it.category == "error" || it.title.contains("source code"))
+            .map(|it| it.title)
+            .collect()
+    }
+
+    #[test]
+    fn what_a_person_an_assistant_or_a_log_shows_is_not_the_servers() {
+        let fence = |text: &str| format!("My shop fails:\n\n```\n{text}```\nWhat can I do?");
+        for (path, kind, body) in [
+            // An assistant, a chat and a forum: a fence, a field for a text
+            // of a person, and one whose object names who wrote it.
+            ("/api/chat", "text/plain", fence(PYTHON)),
+            ("/api/chat", "text/plain", fence(PHP)),
+            ("/api/chat", "application/json", json!({ "reply": fence(NODE) }).to_string()),
+            ("/api/chat", "application/x-ndjson", json!({ "reply": NODE }).to_string()),
+            ("/api/chat", "text/event-stream", format!("data: {PHP}")),
+            ("/api/chat", "text/plain", format!("event: a\ndata: {PHP}")),
+            ("/t/1.json", "application/json", json!({ "cooked": JAVA }).to_string()),
+            ("/v1/topics", "application/json", json!({ "id": 7, "title": MYSQL }).to_string()),
+            ("/v1/issues", "application/json", json!([{ "id": 7, "body": PYTHON }]).to_string()),
+            (
+                "/v1/messages",
+                "application/json",
+                json!({ "id": 7, "author": "ann", "text": NODE }).to_string(),
+            ),
+            (
+                "/rest/issue/7",
+                "application/json",
+                json!({ "log": format!("Last night:\r\n{{noformat}}\r\n{JAVA}{{noformat}}\r\n") })
+                    .to_string(),
+            ),
+            (
+                "/v1/issues",
+                "application/json",
+                json!({ "html": format!("<p>So:</p><pre><code>{NODE}</code></pre>") }).to_string(),
+            ),
+            // A search in logs, and the log of a build.
+            (
+                "/logs/_search",
+                "application/json",
+                json!({ "hits": { "hits": [{ "_source": { "error": { "stack": JAVA } } }] } })
+                    .to_string(),
+            ),
+            (
+                "/loki/api/v1/query",
+                "application/json",
+                json!({ "result": [{ "values": [["1", JAVA]] }] }).to_string(),
+            ),
+            ("/job/7/log", "text/plain", format!("[Pipeline] sh\n{NODE}")),
+            // Documents, a patch, a feed and the description of an API.
+            ("/errors.rst.txt", "text/plain", PYTHON.to_string()),
+            ("/llms-full.txt", "text/plain", PHP.to_string()),
+            ("/7.diff", "text/plain", format!("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n {PHP}")),
+            ("/feed", "application/atom+xml", format!("<feed><content><![CDATA[{PHP}]]></content></feed>")),
+            ("/a.pdf", "application/pdf", format!("%PDF-1.4\n({PHP}) Tj")),
+            (
+                "/v3/api-docs",
+                "application/json",
+                json!({ "openapi": "3.0.1", "paths": { "/a": { "trace": JAVA } } }).to_string(),
+            ),
+            (
+                "/shop.json",
+                "application/json",
+                json!({ "info": { "schema": "https://schema.getpostman.com/json/v2.1.0" }, "response": [{ "code": 500, "body": JAVA }] })
+                    .to_string(),
+            ),
+            // A page that shows code, and one that does not mask it.
+            ("/posts/php", "text/html", format!("<p>Save this:</p><pre><code>{PHP}</code></pre>")),
+            // The list of a scanner that looks for them.
+            (
+                "/sqli.yaml",
+                "text/yaml",
+                "words:\n - \"You have an error in your SQL syntax\"\n - \"syntax error at or near \\\"\"".into(),
+            ),
+            // An interpreter that a manual shows.
+            (
+                "/tutorial.txt",
+                "text/plain",
+                PYTHON.replace("/srv/shop/orders.py", "<stdin>"),
+            ),
+        ] {
+            assert_eq!(listed("example.com", 200, path, kind, &body), [""; 0], "{path} {body}");
+        }
+    }
+
+    #[test]
+    fn what_the_request_sent_is_not_the_servers() {
+        let sent = "/echo?note=Traceback%20(most%20recent%20call%20last)%3A%0A%20%20File%20%22/srv/shop/orders.py%22%2C%20line%2012%2C%20in%20show";
+        let body = json!({ "note": PYTHON }).to_string();
+        for status in [200, 500] {
+            let found = listed("example.com", status, sent, "application/json", &body);
+            assert_eq!(found, [""; 0], "{status}");
+            let found = listed("example.com", status, "/echo", "application/json", &body);
+            assert_eq!(found.len(), 1, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_keeps_code_and_questions_shows_those_of_others() {
+        // A company's own, and each that is known by its name.
+        let own = [
+            "gitlab.example.com",
+            "paste.example.com:8443",
+            "GIT.example.com",
+        ];
+        let known: Vec<String> = HOSTS.iter().map(|host| format!("raw.{host}")).collect();
+        for host in own
+            .into_iter()
+            .chain(HOSTS.iter().copied())
+            .chain(known.iter().map(String::as_str))
+        {
+            for body in [PHP, PYTHON] {
+                assert_eq!(
+                    listed(host, 200, "/ann/shop/a", "text/plain", body),
+                    [""; 0],
+                    "{host}"
+                );
+            }
+            // The page of an error is its own.
+            assert_eq!(
+                listed(host, 500, "/ann/shop/a", "text/plain", PYTHON).len(),
+                1,
+                "{host}"
+            );
+        }
+        for host in [
+            "example.com",
+            "digit.example.com",
+            "notgithub.com.example.com",
+        ] {
+            assert_eq!(
+                listed(host, 200, "/ann/shop/a", "text/plain", PHP).len(),
+                1,
+                "{host}"
+            );
+        }
+        for (path, found) in [
+            ("/ann/shop/-/raw/main/index.php", 0),
+            ("/npm/shop@1.2.0/index.php", 0),
+            ("/@ann/shop@v2/index.php", 1),
+        ] {
+            let listed = listed("example.com", 200, path, "text/plain", PHP);
+            assert_eq!(listed.len(), found, "{path}");
+        }
+    }
+
+    // The nearest answers that are the server's own.
+    #[test]
+    fn what_the_server_says_of_itself_is_listed() {
+        for (path, kind, body) in [
+            ("/a", "text/plain", PYTHON.to_string()),
+            ("/config.php.bak", "text/plain", PHP.to_string()),
+            (
+                "/a",
+                "application/json",
+                json!({ "ok": false, "trace": JAVA }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "error": { "description": JAVA } }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "errors": [{ "title": MYSQL }] }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "code": 500, "description": JAVA }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "title": NODE, "status": 500 }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "success": false, "body": NODE }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "statusCode": 502, "body": NODE }).to_string(),
+            ),
+            (
+                "/a",
+                "application/json",
+                json!({ "message": NODE, "user": null }).to_string(),
+            ),
+            // A sample that ended before it, and a sentence with a fence.
+            (
+                "/a",
+                "application/json",
+                json!({ "log": format!("<pre>ok</pre> {JAVA}") }).to_string(),
+            ),
+            ("/a", "text/plain", format!("a ``` b\n{PYTHON}")),
+            // The query or the call that a driver puts before what it says.
+            (
+                "/a",
+                "application/json",
+                json!({ "message": format!("select * from `a`\n\nwhere `b - {MYSQL}") })
+                    .to_string(),
+            ),
+        ] {
+            let found = listed("example.com", 200, path, kind, &body);
+            assert_eq!(found.len(), 1, "{path} {body}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_place_is_told_in_a_body_that_is_cut_off_or_has_other_letters() {
+        for before in ["", "가나다", "😀", "\u{3000}", "\u{a0}"] {
+            let whole =
+                json!({ before: { "cooked": format!("{before}```{before}{JAVA}{before}") } })
+                    .to_string();
+            let record: TransactionRecord = TransactionRecord::http(
+                chrono::Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                format!("/{before}"),
+                Some(200),
+                1,
+                serde_json::from_value(json!({})).unwrap(),
+                None,
+                vec![],
+                None,
+                None,
+            );
+            for (at, _) in whole.char_indices() {
+                for body in [&whole[..at], &whole[at..]] {
+                    let answer = json!({ "headers": [], "body_preview": body });
+                    let response = serde_json::from_value(answer).unwrap();
+                    let answer = Answer::new(&record, &response);
+                    answer.is_of_others();
+                    for (at, letter) in body.char_indices() {
+                        answer.is_quoted(at..at + letter.len_utf8());
+                        answer.is_in_a_sample(at);
+                        answer.is_behind_words(at);
+                    }
+                }
+            }
+        }
+    }
+}

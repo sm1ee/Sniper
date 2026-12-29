@@ -133,8 +133,8 @@ forma independiente a la cabecera `Host:` del texto de la petición.
 `findings list`, `findings get --id <uuid>`, `findings count` y `event-log list`
 solo leen y no requieren `--yes`. Las listas devuelven las 100 entradas más
 recientes por defecto, y `--session-id` lee otra sesión sin cambiar a ella.
-`findings retest` y `findings check-inputs` envían peticiones y requieren
-`--yes`. Ver el
+`findings retest`, `findings check-inputs` y `findings guess-parameters` envían
+peticiones y requieren `--yes`. Ver el
 [contrato de la CLI](../guides/cli.md#reads-writes-and-the-manifest).
 
 ## Qué requiere tu aprobación

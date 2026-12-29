@@ -30,8 +30,8 @@ function fixture() {
   });
   const http = tabs.filter(tab => "target" in tab.dataset);
   const saved = tabs.filter(tab => "fuzzerDetailTarget" in tab.dataset);
-  // Pretty, Raw and Hex on both sides, plus Render on the response.
-  assert.equal(http.length, 7);
+  // Pretty, Raw and Hex on both sides, plus Sources and Render on the response.
+  assert.equal(http.length, 8);
   assert.equal(saved.length, 7);
   const state = {
     activeTool: "fuzzer", selectedId: "synthetic-http", selectedRecord: null,

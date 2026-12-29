@@ -2488,7 +2488,7 @@ impl Run {
                     if Instant::now() >= next_poll
                         && self.state.session().await.id() != self.session.id()
                     {
-                        crate::oast::poll_session_interactsh(&self.session, &client).await;
+                        crate::oast::poll_session(&self.session, &client).await;
                         let interval = self.session.oast.get_config().await.polling_interval_secs;
                         next_poll = Instant::now() + Duration::from_secs(interval.max(1));
                     }

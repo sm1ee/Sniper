@@ -226,7 +226,7 @@ for (const creating of [false, true]) {
   test(`closing the new session field ${creating ? "keeps the name a create already sent" : "discards what was typed"}`, () => {
     const els = { sessionSidebarCreate: element(), sessionSidebarNewButton: element(), sessionSidebarCreateName: { value: "orders-api" } };
     els.sessionSidebarNewButton.classList.add("hidden");
-    const context = loadFunctions(["closeSidebarSessionCreate"], { els, sidebarSessionCreating: creating });
+    const context = loadFunctions(["closeSidebarSessionCreate"], { els, document: {}, sidebarSessionCreating: creating });
     context.closeSidebarSessionCreate();
     // createSession reads the name only after the drafts it saves first.
     assert.equal(els.sessionSidebarCreateName.value, creating ? "orders-api" : "");
@@ -388,6 +388,26 @@ test("moving a session asks the server, shows its group open, and reads the list
   assert.deepEqual(reads, [{ preserveWorkspaceOwner: true }, { preserveWorkspaceOwner: true }]);
 });
 
+test("the row that a name field gives way to has the focus again", () => {
+  // Enter and Escape hid the field they were pressed in, and the next Tab began
+  // at the top of the window.
+  for (const [close, field, box, button] of [
+    ["closeSidebarSessionCreate", "sessionSidebarCreateName", "sessionSidebarCreate", "sessionSidebarNewButton"],
+    ["closeSidebarGroupName", "sessionSidebarGroupName", "sessionSidebarGroup", "sessionSidebarNewGroupButton"],
+  ]) {
+    let focused = 0;
+    const els = { [field]: { value: "" }, [box]: element(), [button]: { ...element(), focus() { focused += 1; } } };
+    const document = { activeElement: els[field] };
+    const context = loadFunctions([close], { els, document, sidebarSessionCreating: false });
+    context[close]();
+    assert.equal(focused, 1, button);
+    // Left for something else: the focus is there already.
+    document.activeElement = {};
+    context[close]();
+    assert.equal(focused, 1, button);
+  }
+});
+
 for (const failing of [false, true]) test(`a new group's name ${failing ? "stays in its field when the server refuses it" : "moves the session and closes its field"}`, async () => {
   const moved = [];
   let closed = 0, shown = 0;
@@ -395,6 +415,7 @@ for (const failing of [false, true]) test(`a new group's name ${failing ? "stays
   const els = { sessionSidebarGroup: element(), sessionSidebarNewGroupButton: element(),
     sessionSidebarGroupName: { value: "", focus() {}, select() {} } };
   const context = loadFunctions(["openSidebarGroupName", "closeSidebarGroupName", "submitSidebarGroupName", "keepSessionGroup"], {
+    document: {},
     els, state, sidebarGroupEdit: null,
     renderSessionSidebar() {}, scheduleUiSettingsSave() {},
     toggleSessionSidebar: () => { shown += 1; state.sessionSidebarHidden = !state.sessionSidebarHidden; },
@@ -905,6 +926,7 @@ test("a group made by name is the list's to keep, and nothing is asked of the se
   const els = { sessionSidebarGroup: element(), sessionSidebarNewGroupButton: element(),
     sessionSidebarGroupName: { value: "", focus() {}, select() {} } };
   const context = loadFunctions(["openSidebarGroupName", "closeSidebarGroupName", "submitSidebarGroupName", "keepSessionGroup"], {
+    document: {},
     els, state, sidebarGroupEdit: null, closeSidebarSessionCreate() {},
     renderSessionSidebar: () => calls.push("render"), scheduleUiSettingsSave: () => calls.push("save"),
     moveSessionToGroup: async () => { assert.fail("no session is moved"); },
@@ -946,6 +968,7 @@ function createFixture() {
     sessionSidebarCreateName: { value: "", placeholder: "", focused: 0, focus() { this.focused += 1; } } };
   els.sessionSidebarCreate.classList.add("hidden");
   const context = loadFunctions(["openSidebarSessionCreate", "closeSidebarSessionCreate", "createSidebarSession", "unfoldSessionGroup"], {
+    document: {},
     state, els, sidebarSessionCreating: false, sidebarCreateGroup: null,
     closeSidebarGroupName() {}, scheduleUiSettingsSave: () => { saves += 1; },
     createSession: async (input, group) => { created.push([input === els.sessionSidebarCreateName, group]); input.value = ""; },
@@ -1128,6 +1151,7 @@ test("Default as a group's name means no group", async () => {
   const els = { sessionSidebarGroup: element(), sessionSidebarNewGroupButton: element(),
     sessionSidebarGroupName: { value: "", focus() {}, select() {} } };
   const context = loadFunctions(["openSidebarGroupName", "closeSidebarGroupName", "submitSidebarGroupName", "keepSessionGroup"], {
+    document: {},
     els, state, sidebarGroupEdit: null, closeSidebarSessionCreate() {},
     renderSessionSidebar() {}, scheduleUiSettingsSave() {},
     moveSessionToGroup: async (id, group) => { calls.push(["move", id, group]); },

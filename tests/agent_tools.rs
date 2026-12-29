@@ -912,6 +912,19 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     let hidden = json!({ "contains": SESSION });
     let hidden = tools.call("history_search", hidden).await.unwrap();
     assert_eq!(hidden, "No request has it.\n");
+    // By what stands for it, which two requests have, no answer says that there
+    // is none, and none whether there is a number like it.
+    for shown in [
+        format!("{HIDDEN} 1]"),
+        format!("session={HIDDEN} 1]"),
+        format!("{HIDDEN} 99]"),
+    ] {
+        for field in ["contains", "query"] {
+            let asked = tools.call("history_search", json!({ field: shown })).await;
+            let refused = asked.unwrap_err();
+            assert!(refused.contains("cannot be searched for"), "{refused}");
+        }
+    }
     let first = json!({ "contains": "session", "limit": 1 });
     let first = tools.call("history_search", first).await.unwrap();
     assert!(
@@ -2699,6 +2712,47 @@ async fn an_address_finds_its_requests_however_it_is_written() {
     }
 }
 
+// Each map reads bodies for a second at most and says how many are left. The
+// agent took the first one, and could not tell that products were missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_map_is_read_until_its_bodies_are_in_it() {
+    let mut fixture = Fixture::start().await;
+    fixture.row("https", "example.com", "/orders").await;
+    // The last goes first, and a map that is refused has none.
+    let left = Arc::new(Mutex::new(vec![Some(40_u32), Some(900)]));
+    let waiting = left.clone();
+    let slow = axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let is_map = request.uri().path() == "/api/target/service-map";
+            let left = is_map.then(|| waiting.lock().unwrap().pop()).flatten();
+            async move {
+                let mut response = next.run(request).await;
+                if left == Some(None) {
+                    *response.status_mut() = axum::http::StatusCode::TOO_MANY_REQUESTS;
+                } else if let Some(Some(left)) = left {
+                    let name = "x-sniper-service-map-waiting";
+                    response.headers_mut().insert(name, left.into());
+                }
+                response
+            }
+        },
+    );
+    let app = sniper::api::router(fixture.state.clone()).layer(slow);
+    let (api, server) = serve(app).await;
+    fixture.api = format!("http://{api}");
+    let (tools, _messages) = fixture.agent();
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    assert!(left.lock().unwrap().is_empty());
+    assert!(map.contains("/orders"), "{map}");
+    assert!(!map.contains("not read yet"), "{map}");
+
+    *left.lock().unwrap() = vec![None, Some(40), Some(900)];
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    assert!(map.contains("/orders"), "{map}");
+    assert!(map.contains("Bodies that are not read yet: 40."), "{map}");
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_says_what_its_limits_left_out() {
     let fixture = Fixture::start().await;
@@ -2750,6 +2804,98 @@ fn word(number: u32) -> String {
     format!("part{}", (0..3).filter_map(letter).collect::<String>())
 }
 
+// The value that signs in is hidden in a source as in every other text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_the_original_source_out_of_a_source_map() {
+    let fixture = Fixture::start().await;
+    let message = |name: &'static str, value: &str, body: &str| {
+        let headers = [(http::HeaderName::from_static(name), value.parse().unwrap())];
+        MessageRecord::from_headers_and_body(
+            &HeaderMap::from_iter(headers),
+            body.as_bytes(),
+            1 << 20,
+        )
+    };
+    let long = format!("// {}\nconst last = 1;", "x".repeat(12_000));
+    let mut sources = vec![
+        "webpack://shop/./src/api.ts?4c1f",
+        "webpack://shop/./src/long.ts",
+    ];
+    let mut texts = vec![format!("// for staging\nconst key = '{TOKEN}';"), long];
+    let packages: Vec<_> = (0..500)
+        .map(|at| format!("webpack://shop/./node_modules/react/{at}.js"))
+        .collect();
+    sources.extend(packages.iter().map(String::as_str));
+    texts.resize(sources.len(), "a()".to_string());
+    let map = json!({ "version": 3, "mappings": "AAAA;BBBB", "sources": sources, "sourcesContent": texts });
+    let captured = |path: &str, kind: &str, body: &str| {
+        TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            path.into(),
+            Some(200),
+            1,
+            message("authorization", &format!("Bearer {TOKEN}"), ""),
+            Some(message("content-type", kind, body)),
+            vec![],
+            None,
+            None,
+        )
+    };
+    let session = fixture.state.session().await;
+    let map = captured("/app.js.map", "application/json", &map.to_string());
+    session.store.insert(map).await;
+    let page = captured("/", "text/html", "<p>Hello</p>");
+    session.store.insert(page).await;
+
+    let (tools, _messages) = fixture.agent();
+    let read = |args: Value| tools.call("request_read", args);
+    let has = "files of the app: 2, of libraries: 500";
+    let whole = read(json!({ "request": 1 })).await.unwrap();
+    assert!(whole.contains(has) && !whole.contains("BBBB"), "{whole}");
+    let body = json!({ "request": 1, "response_body_from": 0 });
+    assert!(read(body).await.unwrap().contains("BBBB"));
+
+    let own = read(json!({ "request": 1, "source": "" })).await.unwrap();
+    assert!(own.contains(has), "{own}");
+    assert!(
+        own.contains("\nsrc/api.ts (") && own.contains("\nsrc/long.ts ("),
+        "{own}"
+    );
+    assert!(!own.contains("react"), "{own}");
+    let packages = read(json!({ "request": 1, "source": "React/" }))
+        .await
+        .unwrap();
+    assert!(packages.contains("400 of 500 are here"), "{packages}");
+    assert_eq!(packages.matches("node_modules/react/").count(), 400);
+    let none = read(json!({ "request": 1, "source": "vue" }))
+        .await
+        .unwrap();
+    assert!(none.contains("No file has “vue” in its name."), "{none}");
+
+    let source = read(json!({ "request": 1, "source": "src/api.ts" }))
+        .await
+        .unwrap();
+    assert!(source.contains("// for staging\nconst key = '"), "{source}");
+    assert!(
+        source.contains(HIDDEN) && !source.contains(TOKEN),
+        "{source}"
+    );
+    let long = json!({ "request": 1, "source": "src/long.ts" });
+    let long = read(long).await.unwrap();
+    assert!(
+        long.contains("`response_body_from`: 12000 goes on."),
+        "{long}"
+    );
+    let rest = json!({ "request": 1, "source": "src/long.ts", "response_body_from": 12_000 });
+    assert!(read(rest).await.unwrap().ends_with("const last = 1;"));
+
+    let page = read(json!({ "request": 2, "source": "" })).await;
+    assert!(page.unwrap_err().contains("no source map"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
     let fixture = Fixture::start().await;
@@ -2799,19 +2945,24 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
         scripts.contains("action target.service_map.scripts.get"),
         "{scripts}"
     );
+    assert!(
+        scripts.contains("can also get: 1, 1 of them a guess."),
+        "{scripts}"
+    );
     let get = json!({ "operation": "target.service_map.scripts.get", "input": {} });
     let (card, got) = fixture.asked(&tools, "action", get, Answer::Skip).await;
     let What::Allow { title, .. } = card else {
         panic!("{card:?}");
     };
-    assert_eq!(title, "Get 1 script from shop.example.com?");
+    let both = "Get 1 script and 1 source map from shop.example.com?";
+    assert_eq!(title, both);
     assert!(got.is_err(), "{got:?}");
     let read = |origin: &str| tools.call("service_map", json!({ "origin": origin }));
     let shop = read("https://shop.example.com").await.unwrap();
     assert!(shop.contains(named) && shop.contains(not_loaded), "{shop}");
     let other = read("https://example.org").await.unwrap();
     assert!(
-        !other.contains(named) && !other.contains("did not load"),
+        !other.contains(named) && !other.contains("scripts.get"),
         "{other}"
     );
 
@@ -3966,6 +4117,48 @@ async fn a_body_that_can_hold_a_second_request_asks_however_it_goes() {
     assert_eq!(session.intercepts.held().await, 1);
 }
 
+/// A search for two words, and a password that the agent wants to try: the
+/// refusal says what to change, and that way goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_says_how_it_goes() {
+    let fixture = Fixture::start().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let open = |tab: Value| tools.call("replay_open", tab);
+    let url = |path: &str| format!("http://{}/orders/{path}", fixture.shop);
+
+    open(json!({ "url": url("1?q=red shoes") })).await.unwrap();
+    let send = |tab: u64| tools.call("replay_send", json!({ "tab": tab }));
+    let refused = send(1).await.unwrap_err();
+    assert!(
+        refused.contains("is not sent as it is: write the space in the address as %20."),
+        "{refused}"
+    );
+    open(json!({ "url": url("1?q=red%20shoes") }))
+        .await
+        .unwrap();
+    send(2).await.unwrap();
+
+    let login = |body: &str| json!({ "url": url("1"), "method": "POST", "body": body });
+    open(login("user=alice&password=AAAA")).await.unwrap();
+    open(login("user=alice&password=")).await.unwrap();
+    let run = |tab: u64, position: &str| {
+        let run = json!({ "tab": tab, "positions": [position], "payloads": ["letmein"] });
+        tools.call("fuzzer_run", run)
+    };
+    let how = "open a tab in which it is empty, and give `password=§§`";
+    for position in [
+        "password=§AAAA§".to_string(),
+        "password=§BBBB§".to_string(),
+        format!("password=§{HIDDEN} 01]§"),
+    ] {
+        let refused = run(3, &position).await.unwrap_err();
+        assert!(refused.contains(how), "{refused}");
+    }
+    let ran = run(4, "password=§§").await.unwrap();
+    assert!(ran.contains("letmein → "), "{ran}");
+}
+
 /// The person was asked, and what they let through was refused at the send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_refused_at_the_send_brings_up_no_card() {
@@ -5051,6 +5244,33 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
             "scope.set",
             json!({ "session_id": Uuid::new_v4() }),
             "does not take `session_id`",
+        ),
+        // It says how to go on, in the names that this tool has.
+        ("scope.get", json!({ "session_id": "x" }), "takes no fields"),
+        (
+            "capture.auto_replace.set",
+            json!({ "content": "[]" }),
+            "give `content` beside `input`, not in it",
+        ),
+        (
+            "capture.intercept.forward",
+            json!({ "id": Uuid::new_v4(), "content": "GET / HTTP/1.1" }),
+            "give `content` beside `input`, not in it",
+        ),
+        (
+            "access.check",
+            json!({}),
+            "choose requests by `requests` or by a filter such as `host`, one of the two",
+        ),
+        (
+            "access.check",
+            json!({ "requests": ["1"] }),
+            "name an account with `as`, or give `signed_out`",
+        ),
+        (
+            "capture.http.annotate",
+            json!({ "id": Uuid::new_v4() }),
+            "give at least one of `color`, `clear_color`, `note` and `clear_note`",
         ),
         ("capture.auto_replace.set", json!({}), "needs `content`"),
         ("sequence.run", json!({ "id": Uuid::new_v4() }), "sequence"),
@@ -6976,4 +7196,74 @@ async fn a_long_page_comes_in_parts() {
     assert_eq!(lines, expected.collect::<Vec<_>>());
     // It was read once: the marks are of one page.
     assert_eq!(browser.asked("Accessibility.getFullAXTree").len(), 1);
+}
+
+// The window saves each letter that is typed anywhere in Replay, so a name that
+// `sniper-cli` gave a tab was refused while the person worked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tab_gets_its_name_and_group_while_the_window_saves() {
+    let mut fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    for label in ["One", "Two"] {
+        let open = json!({ "label": label, "url": format!("http://{}/orders/1", fixture.shop) });
+        tools.call("replay_open", open).await.unwrap();
+    }
+    let saves = Arc::new(Mutex::new(Vec::<fn(&mut Value)>::new()));
+    let (window, session) = (saves.clone(), fixture.session);
+    let busy = axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let writes = request.method() == "POST";
+            let change = writes.then(|| window.lock().unwrap().pop()).flatten();
+            async move {
+                if let Some(change) = change {
+                    let host = request.headers()["host"].to_str().unwrap();
+                    save_as_the_window(&format!("http://{host}"), session, change).await;
+                }
+                next.run(request).await
+            }
+        },
+    );
+    let app = sniper::api::router(fixture.state.clone()).layer(busy);
+    let (api, server) = serve(app).await;
+    fixture.api = format!("http://{api}");
+    let workspace = fixture.get("/api/workspace-state").await;
+    let id = workspace["replay"]["tabs"][0]["id"].as_str().unwrap();
+    let update = |field: &'static str, value: &'static str| {
+        Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .args(["replay", "update", "--yes", "--tab-id", id, field, value])
+            .env("SNIPER_DATA_DIR", &fixture.dir)
+            .env("SNIPER_API_ADDR", &fixture.api)
+            .env_remove("SNIPER_AGENT_TOKEN")
+            .output()
+    };
+    let type_beside_it: fn(&mut Value) = |workspace| {
+        workspace["replay"]["tabs"][1]["request_text"] = json!("GET /typed HTTP/1.1\n\n");
+    };
+    for (field, value) in [("--label", "Found"), ("--group", "Orders")] {
+        *saves.lock().unwrap() = vec![type_beside_it];
+        let updated = update(field, value).await.unwrap();
+        assert!(updated.status.success(), "{updated:?}");
+        assert!(saves.lock().unwrap().is_empty());
+    }
+    let workspace = fixture.get("/api/workspace-state").await;
+    let tabs = &workspace["replay"]["tabs"];
+    assert_eq!(
+        (&tabs[0]["custom_label"], &tabs[0]["group"]),
+        (&json!("Found"), &json!("Orders"))
+    );
+    assert_eq!(tabs[1]["request_text"], "GET /typed HTTP/1.1\n\n");
+
+    // A change of the tab itself stays, and is not written over.
+    *saves.lock().unwrap() = vec![|workspace| {
+        workspace["replay"]["tabs"][0]["request_text"] = json!("GET /mine HTTP/1.1\n\n");
+    }];
+    let refused = update("--group", "Other").await.unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let workspace = fixture.get("/api/workspace-state").await;
+    let tab = &workspace["replay"]["tabs"][0];
+    assert_eq!(
+        (&tab["request_text"], &tab["group"]),
+        (&json!("GET /mine HTTP/1.1\n\n"), &json!("Orders"))
+    );
+    server.abort();
 }

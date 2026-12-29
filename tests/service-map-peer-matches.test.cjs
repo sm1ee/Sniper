@@ -229,7 +229,7 @@ test('new explicit matched-source inspection can replace an older group without 
   f.controller.clearBodyReferenceOverlay(); assert.equal(f.state.anchorOrigin, null); assert.equal(f.state.selectedOrigin, null);
 });
 test('20px display grows compact cards and preserves graph-only zoom, bounded geometry, and 24px Scope strip', async () => {
-  const geometry = map.graphGeometry(20); assert.equal(geometry.cardWidth, 220); assert.ok(geometry.cardHeight > 104);
+  const geometry = map.graphGeometry(20); assert.equal(geometry.cardWidth, 236); assert.ok(geometry.cardHeight > 104);
   const origins = Array.from({ length: 100 }, (_, i) => ({ origin: `https://n${i}.example.com` }));
   const layout = map.peerGraphLayout(origins, origins[0].origin, geometry); assert.equal(layout.nodes.length, 24); assert.equal(layout.edges.length, 23);
   for (const item of layout.nodes) { assert.ok(item.x >= 0 && item.y >= 0); assert.ok(item.x + geometry.cardWidth <= layout.width); assert.ok(item.y + geometry.cardHeight <= layout.height); }

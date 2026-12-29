@@ -317,7 +317,7 @@ async fn a_send_whose_tab_was_closed_meanwhile_is_not_to_be_repeated() {
     let (code, error) = fixture
         .outcome(&["replay", "send", "--tab-id", "sent", "--yes"])
         .await;
-    let says = "the request was sent, but its tab does not show it: replay tab not found: sent";
+    let says = "the request was sent, but its tab does not show it: replay tab not found in this session: sent; --session-id picks another one";
     assert_eq!(
         (code, &error["code"]),
         (5, &json!("PARTIAL_APPLY")),

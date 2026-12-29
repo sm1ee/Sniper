@@ -59,6 +59,7 @@ test('every map toolbar control uses the standard compact toolbar sizing, and Re
   assert.match(html, /<button class="secondary-action service-map-reload hidden" id="serviceMapRefresh"[^>]*>Reload<\/button>/);
   assert.match(html, /<button class="scope-pill" id="serviceMapScopeOnly" type="button" aria-pressed="false"[^>]*>In scope<\/button>/);
   assert.ok(html.indexOf('id="serviceMapSearch"') < html.indexOf('id="serviceMapScopeOnly"') && html.indexOf('id="serviceMapScopeOnly"') < html.indexOf('id="serviceMapFilterButton"'), 'search, scope and filter sit together, as in HTTP history');
+  assert.match(html, /id="serviceMapSearch" type="search" placeholder="Search hosts"/, 'the paths have a field of their own, under it in APIs');
   const [, selectors, compact] = css.match(/\.service-map-toolbar :is\(([^)]+)\) \{([^}]+)\}/) || [];
   const standard = css.match(/\.toolbar-actions \.secondary-action \{([^}]+)\}/)?.[1];
   assert.ok(compact); assert.ok(standard);
@@ -2207,15 +2208,15 @@ test('compact cards and arrow attachments share geometry at every scale', async 
   const f = fixture(), a = origin(originA), b = origin(originB);
   a.redirects = [redirect(originB)]; await f.load(snapshot([a, b]));
   const geometry = map.GRAPH_GEOMETRY;
-  assert.equal(geometry.cardWidth, 220); assert.equal(geometry.cardHeight, 84);
-  assert.equal(geometry.rowPitch, 104); assert.equal(geometry.columnPitch, 300);
+  assert.equal(geometry.cardWidth, 236); assert.equal(geometry.cardHeight, 84);
+  assert.equal(geometry.rowPitch, 104); assert.equal(geometry.columnPitch, 316);
   const layout = map.graphLayout(f.state.snapshot.origins, f.state.order);
   assertCanvasContainsGeometry(layout);
   const points = layout.edges[0].path.match(/-?\d+(?:\.\d+)?/g).map(Number);
   const from = layout.nodes.find(node => node.origin === originA), to = layout.nodes.find(node => node.origin === originB);
   assert.equal(points[0], from.x + geometry.cardWidth); assert.equal(points[1], from.y + geometry.cardHeight / 2);
   assert.equal(points[6], to.x); assert.equal(points[7], to.y + geometry.cardHeight / 2);
-  assert.match(f.els.canvas.innerHTML, /--service-map-card-width:220px;--service-map-card-height:84px/);
+  assert.match(f.els.canvas.innerHTML, /--service-map-card-width:236px;--service-map-card-height:84px/);
   for (const scale of [0.1, 0.5, 1, 2]) {
     f.controller.setZoom(scale);
     assert.equal(f.els.canvas.style.values['--service-map-scaled-width'], `${layout.width * scale}px`);
@@ -2336,7 +2337,7 @@ test('map keyboard shortcuts are local and accessible toolbar controls use nativ
 test('display text geometry keeps compact defaults and grows card, pitch, and arrows together at 20px', () => {
   const base = map.graphGeometry(12), large = map.graphGeometry(20);
   assert.equal(base.cardHeight, 84); assert.equal(base.rowPitch, 104);
-  assert.equal(large.cardWidth, 220); assert.equal(large.cardHeight, 119); assert.equal(large.rowPitch, 139);
+  assert.equal(large.cardWidth, 236); assert.equal(large.cardHeight, 119); assert.equal(large.rowPitch, 139);
   for (const size of [8, 12, 14, 16, 18, 20]) {
     const geometry = map.graphGeometry(size), title = Math.max(10, size - 1), small = Math.max(9, size - 2);
     assert.ok(geometry.cardHeight >= (title + small * 2) * geometry.lineHeight + 36);
@@ -3416,14 +3417,16 @@ test('an operation that nobody called opens in Replay with its body', async () =
   f.controller.setVisible(true, 'apis');
   f.els.notCalled.dispatch('click');
   const row = { origin: originA, method: 'POST', path: '/graphql', operation: 'query {order, me}', request: { path: '/graphql', body: '{"query":"…"}' }, named_in_url: originA, like: 'newest' };
-  f.requests.at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [row] }));
+  const listed = { ...row, path: '/graphql?a=1', operation: 'mutation pay', named_in_url: `${originA}/graphql?a=1` };
+  f.requests.at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [row, listed] }));
   await flush();
   assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · query \{order, me\}</, 'not marked as a value of the path');
+  assert.equal(f.els.catalog.innerHTML.match(/>Schema<\/small>/g).length, 1, 'the one that GraphQL itself named');
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: '0' } }) } });
   assert.equal(JSON.stringify(sent[0][2]), JSON.stringify({ method: 'POST', path: '/graphql', origin: originA, request: row.request }));
 });
 
-test('the scripts that the app did not load are fetched by one button, and Stop gives them up', async (t) => {
+test('the scripts that the app did not load are fetched by one button, and Stop keeps what came', async (t) => {
   // What is left is asked for every two seconds; the timer and the clock run
   // when the test says.
   const timers = new Map();
@@ -3433,7 +3436,8 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   context.setTimeout = (run, wait) => { id += 1; if (wait === 2000) timers.set(id, run); return id; };
   context.clearTimeout = (id) => timers.delete(id);
   t.after(() => { delete context.setTimeout; delete context.clearTimeout; context.Date = itsDate; });
-  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  let ids = 0;
+  const f = fixture({ newId: () => `run-${ids += 1}` }, { callControls: node(), called: node(), notCalled: node() });
   await f.load();
   f.controller.setVisible(true, 'apis');
   f.controller.showNotCalled();
@@ -3499,21 +3503,39 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come');
   assert.equal(timers.size, 0, 'and is left alone after it');
 
-  // Stop is the end of the request, and what was left is offered again.
+  // Stop asks for what came by then, and what was left is offered again.
   f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
   await list([`${originB}/js/2.js`]);
   assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it', 'what was said is not said for ever');
   click({ serviceGetScripts: '' });
   click({ serviceStopScripts: '' });
-  assert.equal(runs()[1].options.signal.aborted, true);
-  runs()[1].reject(new Error('aborted'));
+  const stop = f.requests.at(-1);
+  assert.deepEqual([stop.url, stop.options.method], [`/api/access/runs/${runs()[1].options.headers['x-sniper-run']}`, 'POST']);
+  assert.equal(words(), 'Stopping… Stop');
+  stop.resolve(response({ sent: 1, waits: false }));
+  await flush();
+  assert.equal(runs()[1].options.signal.aborted, false);
+  runs()[1].resolve(response({ says: '1 script read, 2 endpoints more. Stopped after 1 request' }));
+  await flush();
+  await list([`${originB}/js/2.js`]);
+  assert.match(words(), /^1 script read, 2 endpoints more\. Stopped after 1 request The app names 1 script .* Get it$/);
+
+  // One that Sniper does not know ends when nobody waits for it.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originB}/js/2.js`]);
+  click({ serviceGetScripts: '' });
+  click({ serviceStopScripts: '' });
+  f.requests.at(-1).resolve({ ok: false, status: 404 });
+  await flush();
+  assert.equal(runs()[2].options.signal.aborted, true);
+  runs()[2].reject(new Error('aborted'));
   await flush();
   await list([`${originB}/js/2.js`]);
   assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it');
 
   // Somebody else's run has no Stop here, and a refusal is said as it is.
   click({ serviceGetScripts: '' });
-  runs()[2].resolve({ ok: false, status: 409, text: async () => 'The scripts are being fetched already.' });
+  runs()[3].resolve({ ok: false, status: 409, text: async () => 'The scripts are being fetched already.' });
   await flush();
   await list([`${originB}/js/2.js`], { getting: 1 });
   assert.equal(words(), 'Getting scripts, 1 left');
@@ -3524,6 +3546,37 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   // Another session: its scripts are its own.
   f.setSession('session-two'); f.controller.reset();
   assert.equal(line(), '');
+});
+
+test('the source maps that nobody loaded are fetched with the same button', async (t) => {
+  context.setTimeout = () => 1;
+  context.clearTimeout = () => {};
+  t.after(() => { delete context.setTimeout; delete context.clearTimeout; });
+  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.controller.showNotCalled();
+  const show = async (scripts, maps, more = {}) => {
+    f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+    const list = f.requests.filter((it) => it.url.includes('/not-called?')).at(-1);
+    list.resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], scripts, maps, ...more }));
+    await flush();
+    const line = f.els.catalog.innerHTML.match(/<div class="service-map-scripts"[^]*?<\/div>/)?.[0] || '';
+    return line.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  };
+  const at = (origin, name, more = {}) => ({ url: `${origin}/js/${name}`, named_in: 'source', ...more });
+  const script = at(originA, '1.js'), map = at(originA, '1.js.map'), guess = at(originA, '2.js.map', { guessed: true });
+  for (const [scripts, maps, words] of [
+    [[script], [map], 'The app names 1 script and 1 source map that were not loaded, at app.example.com. Get them'],
+    [[], [map], 'The app names 1 source map that was not loaded, at app.example.com. Get it'],
+    [[], [guess], '1 source map may be at app.example.com. Get it'],
+    [[], [guess, at(originB, '3.js.map', { guessed: true })], '2 source maps may be at 2 hosts. Get them'],
+    [[script], [guess], 'The app names 1 script that was not loaded, at app.example.com. 1 source map may be there. Get them'],
+    [[script, script], [map, guess, guess], 'The app names 2 scripts and 1 source map that were not loaded, at app.example.com. 2 more source maps may be there. Get them'],
+  ]) assert.equal(await show(scripts, maps), words);
+  // The scripts go first.
+  assert.equal(await show([script], [map], { getting: 2 }), 'Getting scripts, 2 left');
+  assert.equal(await show([], [map], { getting: 1 }), 'Getting source maps, 1 left');
 });
 
 test('an answer for the session before is not shown', async () => {

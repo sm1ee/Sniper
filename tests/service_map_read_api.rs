@@ -2230,8 +2230,11 @@ async fn service_map_openapi_describes_an_origins_api_without_its_values() {
         merged
     );
 
-    let inactive = get(Uuid::new_v4(), origin).await.unwrap();
+    let other = state.create_inactive_session(None).await.unwrap().id;
+    let inactive = get(other, origin).await.unwrap();
     assert_eq!(inactive.status(), reqwest::StatusCode::CONFLICT);
+    let unknown = get(Uuid::new_v4(), origin).await.unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
     let bad = get(session_id, "https://api.example.com/").await.unwrap();
     assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
 

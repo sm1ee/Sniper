@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { createController, drawable, fitImage, prose } = require("../web/agent.js");
-const { codeLanguage } = require("../web/agent-code.js");
+const { codeLanguage, fileLanguage } = require("../web/agent-code.js");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
@@ -343,8 +343,8 @@ test("a token never loses or doubles a letter", () => {
   const parts = ["'", '"', "`", "\\", "#", "$", "/*", "*/", '"""', "--", "//", "a", "for", "1", " ", ":", "-x", "@", "{", "}", "+", "\n"];
   let next = 7;
   const any = () => parts[(next = (next * 48271) % 2147483647) % parts.length];
-  for (const word of ["bash", "yaml", "sql", "py", "ruby", "php", "go", "rust", "java", "c", "diff"]) {
-    const { read } = codeLanguage(word, {});
+  for (const word of ["bash", "yaml", "sql", "py", "ruby", "php", "go", "rust", "java", "c", "diff", "a.ts"]) {
+    const { read } = word === "a.ts" ? fileLanguage(word) : codeLanguage(word, {});
     for (let round = 0; round < 200; round += 1) {
       let open;
       for (const line of Array.from({ length: 30 }, any).join("").split("\n")) {
@@ -997,6 +997,10 @@ test("the request on screen goes with a message until it is taken off", async ()
   f.app.document.fire("keyup");
   await settle();
   assert.equal(f.get("agentAboutLabel").textContent, "#12 GET /a");
+  // A session that has loaded has one with no click.
+  f.app.pointedAt = { key: "r3", label: "#3 GET /b", request: 3 };
+  f.controller.point();
+  assert.equal(f.get("agentAboutLabel").textContent, "#3 GET /b");
 });
 
 test("the button is a stop while it works, and what is typed stays with its session", async () => {

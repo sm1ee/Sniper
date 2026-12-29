@@ -36,6 +36,21 @@ test("an operation is named by its own line, not by a field that is called query
   assert.equal(shown(post(JSON.stringify({ query: "\n\n  query\n  Me { me }" })))[0][0], "query Me");
 });
 
+// It opens in Replay with the headers of the request that it was asked from.
+test("the question for the schema goes where the request went", () => {
+  for (const [path, expected] of [
+    ["/graphql", "/graphql"],
+    ["/v1/graphql?query=%7Bme%7D&variables=%7B%7D", "/v1/graphql"],
+    ["/graphql?version=3&operationName=Me&to=a?b", "/graphql?version=3&to=a?b"],
+  ]) {
+    const asked = graphql.askForSchema(path);
+    assert.deepEqual([asked.method, asked.path, asked.request.path], ["POST", expected, expected]);
+    assert.deepEqual(shown(post(asked.request.body)).map(([title]) => title), ["query IntrospectionQuery"]);
+    const { query } = JSON.parse(asked.request.body);
+    assert.equal(query.split("{").length, query.split("}").length);
+  }
+});
+
 // Each redraw of Replay asks for the name, also with the view closed.
 test("a query with many blank lines is read in no time", () => {
   for (const blank of ["\n", "    \n", ",\n"]) {

@@ -265,3 +265,15 @@ test('URL default-port conflict stays associated with Port after IP validation c
   assert.equal(f.a.targetHost, '2001:db8::1');
   f.assertNoDispatch();
 });
+
+test('an emptied Port shows the port that is used', async () => {
+  const f = setup();
+  for (const [scheme, port] of [['http', '80'], ['https', '443']]) {
+    f.els.replaySchemeSelect.value = scheme;
+    await f.input('replayPortInput', '8443');
+    await f.input('replayPortInput', '');
+    assert.equal(f.els.replayPortInput.value, '');
+    assert.equal(f.a.targetPort, port);
+    assert.equal(f.els.replayPortInput.placeholder, port);
+  }
+});

@@ -209,6 +209,46 @@ async fn what_the_server_refuses_is_not_said_to_be_applied_in_part() {
     }
 }
 
+/// A script waits again after this one, and stops after any other failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_that_runs_out_of_time_is_told_from_a_failure() {
+    let fixture = Fixture::start().await;
+    for (queue, what) in [("intercept", "request"), ("response-intercept", "response")] {
+        let wait = ["capture", queue, "wait", "--timeout", "1"];
+        let (exit, answer) = fixture.command(&wait).await;
+        let error = &answer["error"];
+        assert_eq!((exit, &error["code"]), (1, &json!("TIMEOUT")), "{answer}");
+        assert_eq!(error["retryable"], true);
+        let says = format!("no {what} was intercepted within 1s");
+        assert_eq!(error["message"], says);
+    }
+}
+
+/// `--session-id` was forgotten, and what it names is there, in another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tab_of_another_session_is_said_to_be_missing_in_this_one() {
+    let fixture = Fixture::start().await;
+    let create = ["session", "create", "--name", "beside", "--no-activate"];
+    let (_, beside) = fixture.command(&[&create[..], &["--yes"]].concat()).await;
+    let beside = beside["id"].as_str().unwrap();
+    let open = ["replay", "open", "--session-id", beside, "--yes"];
+    let (exit, tab) = fixture.command(&open).await;
+    assert_eq!(exit, 0, "{tab}");
+    let tab = tab["id"].as_str().unwrap();
+    for act in [
+        &["replay", "send"][..],
+        &["replay", "update", "--group", "a"],
+    ] {
+        let act = [act, &["--tab-id", tab, "--yes"]].concat();
+        let (exit, answer) = fixture.command(&act).await;
+        let error = &answer["error"];
+        assert_eq!((exit, &error["code"]), (2, &json!("INVALID_INPUT")));
+        let says =
+            format!("replay tab not found in this session: {tab}; --session-id picks another one");
+        assert_eq!(error["message"], says);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attack_whose_end_cannot_be_read_is_said_to_be_started() {
     let fixture = Fixture::behind(|api| {
@@ -530,6 +570,17 @@ async fn a_file_for_each_position_is_sent_line_by_line() {
         sent.contains("/ann/pw1") && sent.contains("/ben/pw2"),
         "{sent}"
     );
+    // A list more than there are positions was left out without a word.
+    let more = [&set[..], &["--file", files[0].as_str()]].concat();
+    assert_eq!(fixture.command(&more).await.0, 0);
+    let (exit, refused) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_ne!(exit, 0, "{refused}");
+    let why = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        why.contains("3 payload lists for 2 marked positions"),
+        "{why}"
+    );
+    assert_eq!(fixture.command(&set).await.0, 0);
     // Another way to attack has the first list.
     let ram = ["fuzzer", "run", "--attack-type", "battering-ram", "--yes"];
     let (_, record) = fixture.command(&ram).await;

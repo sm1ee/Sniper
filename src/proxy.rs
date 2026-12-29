@@ -632,9 +632,9 @@ async fn serve_listener(
 
         let connection_id = Uuid::new_v4();
         let (abort, registration) = AbortHandle::new_pair();
-        remember_proxy_connection(connection_id, owner, abort);
+        let connection = remember_proxy_connection(connection_id, owner, abort);
         tokio::spawn(async move {
-            let _connection = ForgetsConnection(connection_id);
+            let _connection = connection;
             let (log_state, log_session) = (state.clone(), bound.clone());
             let client = Arc::new(ClientConnection {
                 // A dual-stack `[::]` listener sees IPv4 clients as `::ffff:a.b.c.d`.
@@ -753,9 +753,11 @@ pub enum SentFrom {
     Sequence {
         by_agent: bool,
     },
-    /// Check access, and whether the agent beside the session started it.
+    /// Check access or another check, by the note of its rows, and whether the
+    /// agent beside the session started it.
     Access {
         by_agent: bool,
+        note: &'static str,
     },
     /// Requests that go out at the same moment, and whether the agent beside
     /// the session asked for them.
@@ -765,6 +767,8 @@ pub enum SentFrom {
     /// The scripts that a captured one names. A captured text chose where they
     /// go, so they keep to the limits of the agent whoever asked for them.
     Script,
+    /// The source map of one.
+    SourceMap,
     /// The agent beside the session, by its name.
     Agent(&'static str),
     /// The same, once the person has let it through on a card that shows all of
@@ -779,9 +783,9 @@ impl SentFrom {
             Self::Replay => false,
             Self::Fuzzer { by_agent }
             | Self::Sequence { by_agent }
-            | Self::Access { by_agent }
+            | Self::Access { by_agent, .. }
             | Self::AtOnce { by_agent } => by_agent,
-            Self::Script | Self::Agent(_) | Self::AgentAllowed(_) => true,
+            Self::Script | Self::SourceMap | Self::Agent(_) | Self::AgentAllowed(_) => true,
         }
     }
 
@@ -1005,8 +1009,9 @@ pub(crate) async fn send_replay_at_once(
             SentFrom::Replay | SentFrom::AtOnce { .. } => crate::model::REPLAY_NOTE,
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
             SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
-            SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
+            SentFrom::Access { note, .. } => note,
             SentFrom::Script => crate::model::SCRIPT_NOTE,
+            SentFrom::SourceMap => crate::model::SOURCE_MAP_NOTE,
             SentFrom::Agent(_) | SentFrom::AgentAllowed(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
@@ -1019,6 +1024,11 @@ pub(crate) async fn send_replay_at_once(
             ));
         }
     }
+    // The task it runs in is the API's, and outlives the last save. Cut before
+    // that, it leaves a row.
+    let (abort, registration) = AbortHandle::new_pair();
+    let send_id = Uuid::new_v4();
+    let _listed = remember_proxy_connection(send_id, ConnectionOwner::OwnSend, abort);
     let exchange = execute_http_exchange(
         state.clone(),
         session.clone(),
@@ -1040,10 +1050,22 @@ pub(crate) async fn send_replay_at_once(
         None,
         None,
         as_written,
-    )
-    .await;
+    );
+    let exchange = Abortable::new(exchange, registration)
+        .await
+        .map_err(|_| ReplaySendError::without_record(anyhow!(SEND_STOPPED_BEFORE_ANSWER_NOTE)))?;
 
     let mut record = exchange.record.clone();
+    // The beginning of a map is of no use: webpack puts the sources at its end.
+    if let (SentFrom::SourceMap, Ok(response)) = (sent_from, &exchange.response) {
+        if (record.response.as_ref()).is_some_and(|it| it.preview_truncated) {
+            record.response = Some(MessageRecord::from_headers_and_body(
+                &response.headers,
+                &response.body,
+                MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES,
+            ));
+        }
+    }
     if let Some(sent_to) = sent_to {
         record.host = sent_to;
     }
@@ -1084,7 +1106,8 @@ pub(crate) async fn send_replay_at_once(
         SentFrom::Fuzzer { .. }
         | SentFrom::Access { .. }
         | SentFrom::AtOnce { .. }
-        | SentFrom::Script => None,
+        | SentFrom::Script
+        | SentFrom::SourceMap => None,
     };
     // The row first: a send that is stopped here has one.
     store_sent_record(&state, &session, &mut record).await;
@@ -1257,8 +1280,7 @@ fn build_client_to(
         return Ok(client);
     }
     let mut builder = client_builder(upstream_insecure, proxy)?
-        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
-        .http2_max_header_list_size(HTTP2_MAX_HEADERS);
+        .http2_initial_connection_window_size(HTTP2_CONNECTION_WINDOW);
     builder = match over {
         RelayedOver::Http1 => builder.http1_only(),
         RelayedOver::ServersChoice => builder,
@@ -1352,11 +1374,15 @@ impl AskedName {
     fn of_plain_request(tunnel: &Authority, request: &Request<Incoming>) -> Option<Self> {
         let address = tunnel.host().trim_matches(['[', ']']);
         address.parse::<IpAddr>().ok()?;
-        let asked = match request.uri().authority() {
-            Some(authority) => authority.clone(),
-            None => request.headers().get(HOST)?.to_str().ok()?.parse().ok()?,
-        };
-        Self::in_tunnel_to(address, asked.host())
+        Self::in_tunnel_to(address, site_named_by(request)?.host())
+    }
+}
+
+/// The site that a request in a tunnel is for: `:authority`, or `Host` alone.
+fn site_named_by(request: &Request<Incoming>) -> Option<Authority> {
+    match request.uri().authority() {
+        Some(authority) => Some(authority.clone()),
+        None => request.headers().get(HOST)?.to_str().ok()?.parse().ok(),
     }
 }
 
@@ -1443,6 +1469,7 @@ fn traffic_client_builder() -> reqwest::ClientBuilder {
         .http1_allow_obsolete_multiline_headers_in_responses(true)
         .http1_allow_spaces_after_header_name_in_responses(true)
         .http1_max_headers(1_000)
+        .http2_max_header_list_size(HTTP2_MAX_HEADERS)
 }
 
 fn client_builder(
@@ -2006,7 +2033,18 @@ pub(crate) async fn fetch_render_resource(
         .build()
         .context("failed to build render resource client")?;
     let mut current_url = url::Url::parse(url).context("invalid render resource URL")?;
-    proxy.check_destination(current_url.host_str().unwrap_or_default())?;
+    // No row tells this call from one of the server under test, and Check inputs
+    // would take it for that.
+    let oast = session.oast.payload_domain().await.ok();
+    let check_destination = |url: &url::Url| -> Result<()> {
+        let host = url.host_str().unwrap_or_default();
+        let is_at = |oast: &String| host == oast || host.ends_with(&format!(".{oast}"));
+        if oast.as_ref().is_some_and(is_at) {
+            bail!("Render does not call the OAST server");
+        }
+        Ok(proxy.check_destination(host)?)
+    };
+    check_destination(&current_url)?;
     let mut response = client
         .get(current_url.as_str())
         .send()
@@ -2046,7 +2084,7 @@ pub(crate) async fn fetch_render_resource(
         if loops_back {
             break;
         }
-        proxy.check_destination(next_url.host_str().unwrap_or_default())?;
+        check_destination(&next_url)?;
         current_url = next_url;
         response = client
             .get(current_url.as_str())
@@ -2059,7 +2097,7 @@ pub(crate) async fn fetch_render_resource(
     }
     let content_type = render_resource_content_type(response.headers())
         .context("not an image, stylesheet or font")?;
-    let (body, ended) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES).await;
+    let (body, ended) = read_response_body_limited(response, RENDER_RESOURCE_MAX_BYTES, true).await;
     ended.map(|_| RenderResource { content_type, body })
 }
 
@@ -2145,6 +2183,15 @@ fn met_a_closing_connection(error: &reqwest::Error, method: &Method, body: &[u8]
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || !body.is_empty() {
         return false;
     }
+    // A server that began to answer has taken the request.
+    if error.answer_began().is_some() {
+        return false;
+    }
+    // A TLS connection that ends without a close_notify. In the handshake it is
+    // no end of a connection that was in use.
+    if !error.is_connect() && is_unexpected_eof(error) {
+        return true;
+    }
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         let closed = cause
@@ -2190,9 +2237,12 @@ fn error_chain(error: &reqwest::Error) -> String {
 }
 
 /// What the alert means with which a server ended TLS for want of a client
-/// certificate: its own name is all that the error has.
-fn client_certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
+/// certificate: its own name is all that the error has. And why its own
+/// certificate was refused, which the second try, over the platform's TLS,
+/// does not say on macOS.
+fn certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
     use rustls::AlertDescription::{BadCertificate, CertificateRequired, HandshakeFailure};
+    use rustls::CertificateError::*;
     let mut source = Some(error);
     while let Some(cause) = source {
         match cause.downcast_ref::<rustls::Error>() {
@@ -2201,6 +2251,21 @@ fn client_certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'stati
             }
             Some(rustls::Error::AlertReceived(HandshakeFailure)) => {
                 return ". The server may want a client certificate, and Sniper has none. Under TLS passthrough the client can show its own.";
+            }
+            Some(rustls::Error::InvalidCertificate(why)) => {
+                return match why {
+                    Expired | ExpiredContext { .. } => ". The server's certificate has expired.",
+                    NotValidYet | NotValidYetContext { .. } => {
+                        ". The server's certificate is not valid yet."
+                    }
+                    NotValidForName | NotValidForNameContext { .. } => {
+                        ". The server's certificate is for another name."
+                    }
+                    UnknownIssuer => {
+                        ". No authority that Sniper knows signed the server's certificate."
+                    }
+                    _ => "",
+                };
             }
             _ => {}
         }
@@ -2305,7 +2370,7 @@ async fn log_unanswered(
             .map_or("", |authority| authority.as_str())
     );
     let url = crate::model::url_as_written(&server, path);
-    let hint = match client_certificate_hint(&error) {
+    let hint = match certificate_hint(&error) {
         "" if error.is_connect() => first_hint,
         hint => hint,
     };
@@ -2681,14 +2746,12 @@ async fn run_abortable_intercept_wait<F: Future>(
 ) -> std::result::Result<F::Output, futures_util::future::Aborted> {
     let task_id = Uuid::new_v4();
     let (abort, registration) = AbortHandle::new_pair();
-    remember_session_task(session_id, task_id, PROXY_WORK_HTTP_REQUEST, abort);
     // Only the queue wait is cancellable, never transaction journaling. The
-    // caller must return without forwarding or recording on cancellation.
+    // caller must not forward on cancellation, and leaves the row to the guard
+    // that kept what was held.
     // Its service can also disappear on disconnect, so unregister on Drop.
-    let _registration_guard = SessionTaskRegistration {
-        session_id,
-        task_id,
-    };
+    let _registration_guard =
+        remember_session_task(session_id, task_id, PROXY_WORK_HTTP_REQUEST, abort);
     Abortable::new(future, registration).await
 }
 
@@ -3362,6 +3425,8 @@ struct HeardBody {
     promised: Option<usize>,
     /// The client left in the middle of it.
     broke_off: bool,
+    /// All of it was given on.
+    whole: bool,
 }
 
 impl LiveBody {
@@ -3375,6 +3440,7 @@ impl LiveBody {
             size: read.len(),
             promised: rest_size.map(|rest| read.len() + rest as usize),
             broke_off: false,
+            whole: false,
         }));
         let over_limit = !read.is_empty();
         let body = ReadOn {
@@ -3424,6 +3490,8 @@ impl hyper::body::Body for ReadOn {
     ) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, axum::BoxError>>> {
         if !self.read.is_empty() {
             let read = std::mem::take(&mut self.read);
+            let ended = self.rest.is_end_stream();
+            (self.heard.lock().unwrap_or_else(|it| it.into_inner())).whole = ended;
             return std::task::Poll::Ready(Some(Ok(Frame::data(read))));
         }
         let frame = std::task::ready!(std::pin::Pin::new(&mut self.rest).poll_frame(context));
@@ -3435,6 +3503,7 @@ impl hyper::body::Body for ReadOn {
             }
             frame => frame.map(|frame| frame.map_err(Into::into)),
         };
+        let ended = self.rest.is_end_stream();
         let mut heard = self.heard.lock().unwrap_or_else(|error| error.into_inner());
         match &frame {
             Some(Ok(frame)) => {
@@ -3446,6 +3515,7 @@ impl hyper::body::Body for ReadOn {
             Some(Err(_)) => heard.broke_off = true,
             None => {}
         }
+        heard.whole = frame.is_none() || ended && !heard.broke_off;
         drop(heard);
         std::task::Poll::Ready(frame)
     }
@@ -5941,12 +6011,11 @@ where
     let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     let service = service_fn(move |mut request: Request<Incoming>| {
         request_came.store(true, Ordering::Relaxed);
-        let asked = match request.uri().authority() {
+        let over_h2 = request.version() == Version::HTTP_2;
+        let asked = match over_h2.then(|| site_named_by(&request)).flatten() {
             // The name that the server goes by, whatever TLS was asked for.
-            Some(name) if request.version() == Version::HTTP_2 => {
-                AskedName::in_tunnel_to(authority_in_tunnel.host(), name.host())
-            }
-            _ => asked.clone().or_else(|| {
+            Some(name) => AskedName::in_tunnel_to(authority_in_tunnel.host(), name.host()),
+            None => asked.clone().or_else(|| {
                 (scheme == "http")
                     .then(|| AskedName::of_plain_request(&authority_in_tunnel, &request))
                     .flatten()
@@ -6449,7 +6518,8 @@ async fn pass_on_whole_answer(
                         // compressed body verbatim, just like PassThrough.
                         response.for_client(response_method)
                     } else {
-                        let headers = verbatim_header_map_from_records(&edited.headers);
+                        let mut headers = verbatim_header_map_from_records(&edited.headers);
+                        keep_bytes_that_came(&mut headers, &response.headers);
                         let body = Bytes::from(edited.body_bytes());
                         let status = StatusCode::from_u16(edited.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -7175,10 +7245,12 @@ async fn maybe_intercept_request(
         },
         other => other,
     });
-    // The wait came back, so its caller decides what is recorded.
-    kept.request = None;
-    if_cut(|cut| cut.note = Some(CLIENT_LEFT_AT_ONCE_NOTE));
-    if resolution.is_err() {
+    if resolution.is_ok() {
+        // The wait came back, so its caller decides what is recorded.
+        kept.request = None;
+        if_cut(|cut| cut.note = Some(CLIENT_LEFT_AT_ONCE_NOTE));
+    } else {
+        kept.note = HELD_REQUEST_SWITCHED_NOTE;
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
         session.intercepts.discard_cancelled().await;
@@ -7308,6 +7380,7 @@ async fn maybe_intercept_response(
         state: state.clone(),
         session: session.clone(),
         record: Some(record.clone()),
+        note: CLIENT_LEFT_HELD_ANSWER_NOTE,
     };
     let resolution = run_abortable_intercept_wait(
         session.id(),
@@ -7327,9 +7400,11 @@ async fn maybe_intercept_response(
             }),
     )
     .await;
-    // The wait came back, so its caller decides what is recorded.
-    kept.record = None;
-    if resolution.is_err() {
+    if resolution.is_ok() {
+        // The wait came back, so its caller decides what is recorded.
+        kept.record = None;
+    } else {
+        kept.note = HELD_ANSWER_SWITCHED_NOTE;
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
         session.response_intercepts.discard_cancelled().await;
@@ -7355,12 +7430,14 @@ const CLIENT_LEFT_HELD_ANSWER_NOTE: &str =
 /// server had answered, and with no row the operator could not find in
 /// History what they had just seen held.
 ///
-/// A wait that a forced switch cuts does come back, to a caller that leaves
-/// the exchange out as that switch says it will.
+/// A wait that a forced switch cuts does come back, and nobody decided about
+/// the answer: the exchange is stored here then too.
 struct KeepsHeldAnswerRecord {
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     record: Option<TransactionRecord>,
+    /// Says on the row what cut the wait short.
+    note: &'static str,
 }
 
 impl Drop for KeepsHeldAnswerRecord {
@@ -7372,7 +7449,7 @@ impl Drop for KeepsHeldAnswerRecord {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        record.notes.push(CLIENT_LEFT_HELD_ANSWER_NOTE.to_string());
+        record.notes.push(self.note.to_string());
         let (state, session) = (self.state.clone(), self.session.clone());
         spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
             store_record_and_scan(&state, &session, record).await;
@@ -7388,6 +7465,12 @@ const INTERCEPT_DID_NOT_HOLD_NOTE: &str =
 
 const HELD_REQUEST_CUT_NOTE: &str =
     "Not sent: the connection ended while Intercept held this request.";
+
+const HELD_REQUEST_SWITCHED_NOTE: &str =
+    "Not sent: the session stopped receiving while Intercept held this request.";
+
+const HELD_ANSWER_SWITCHED_NOTE: &str =
+    "The session stopped receiving while Intercept held this response; it was not passed on.";
 
 const CLIENT_LEFT_IN_UPLOAD_NOTE: &str =
     "Not sent: the client's connection ended before its request was complete.";
@@ -7419,7 +7502,7 @@ impl UnansweredRequest {
     /// With the body as far as it has gone out.
     fn with_heard(mut self, max_preview: usize) -> Self {
         if let Some((headers, heard)) = &self.live {
-            self.request = capture_heard(headers, heard, max_preview);
+            self.request = capture_heard(&self.request, headers, heard, max_preview);
             if let Some(original) = &mut self.original_request {
                 has_body_of(&mut original.message, &self.request);
             }
@@ -7437,7 +7520,8 @@ impl UnansweredRequest {
 ///
 /// If the wait never comes back, this stores the request alone, with no
 /// status and a note. A forced switch that cuts the tunnel a request came
-/// through ends the wait the same way.
+/// through ends the wait the same way, and one that Intercept holds is stored
+/// when the switch cuts that wait.
 struct KeepsUnansweredRequest {
     state: Arc<AppState>,
     session: Arc<SessionContext>,
@@ -7713,16 +7797,18 @@ pub(crate) async fn store_record_and_scan_unconditionally(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
-    let insert_outcome =
-        insert_transaction_quiet(session, record.clone(), "captured transaction").await;
-    scan_record_for_session(state, session, record);
+    let id = record.id;
+    let insert_outcome = insert_transaction_quiet(session, record, "captured transaction").await;
+    if let Some(record) = session.store.shared(id).await {
+        scan_record_for_session(state, session, record);
+    }
     persist_transaction_insert_outcome(state, session, insert_outcome).await;
 }
 
 fn scan_record_for_session(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
-    record: TransactionRecord,
+    record: Arc<TransactionRecord>,
 ) {
     let scanner = session.scanner.clone();
     let scan_generation = scanner.clear_generation();
@@ -7775,7 +7861,7 @@ fn scan_record_for_session(
 /// pool, and a record that finds no free permit skips it for Rescan.
 async fn known_vulnerability_findings(
     vulndata: &crate::vulndata::VulnData,
-    record: &TransactionRecord,
+    record: &Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     let Some(index) = vulndata.index() else {
         return Vec::new();
@@ -7786,7 +7872,7 @@ async fn known_vulnerability_findings(
     let Some(permit) = vulndata.try_permit() else {
         return Vec::new();
     };
-    let record = record.clone();
+    let record = Arc::clone(record);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         crate::vulndata::findings::for_record(&index, &record)
@@ -7799,7 +7885,7 @@ async fn known_vulnerability_findings(
 /// same rules: on the blocking pool, and only where a permit is free.
 async fn known_jwt_secret_findings(
     scanner: &Arc<crate::scanner::ScannerStore>,
-    record: &TransactionRecord,
+    record: &Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     if !crate::scanner::jwt_secrets::may_have_a_token(record) {
         return Vec::new();
@@ -7807,7 +7893,7 @@ async fn known_jwt_secret_findings(
     let Some(permit) = crate::scanner::jwt_secrets::try_permit() else {
         return Vec::new();
     };
-    let (scanner, record) = (Arc::clone(scanner), record.clone());
+    let (scanner, record) = (Arc::clone(scanner), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         scanner.jwt_secrets.findings(&record)
@@ -7820,14 +7906,14 @@ async fn known_jwt_secret_findings(
 /// blocking pool too: earlier pages of the endpoint are read for them.
 async fn returned_input_findings(
     session: &Arc<SessionContext>,
-    record: &TransactionRecord,
+    record: &Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     use crate::scanner::returned_input::{findings, may_come_back, permit};
     if !may_come_back(record) {
         return Vec::new();
     }
     let permit = permit().await;
-    let (session, record) = (Arc::clone(session), record.clone());
+    let (session, record) = (Arc::clone(session), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         findings(&session.store, &record, |finding| {
@@ -7845,7 +7931,7 @@ async fn returned_input_findings(
 async fn passive_template_findings(
     templates: &crate::templates::library::TemplateLibrary,
     session: &SessionContext,
-    record: TransactionRecord,
+    record: Arc<TransactionRecord>,
 ) -> Vec<crate::scanner::ScannerFinding> {
     let Some(set) = templates.passive_set() else {
         return Vec::new();
@@ -8147,6 +8233,38 @@ fn lacks_its_status(response: &reqwest::Response) -> bool {
 
 const NO_STATUS: &str = "the server ended the call without its status";
 
+/// Whether a body that is over without its end was cancelled. A gRPC error of
+/// headers alone is whole without one, and a server that has answered can stop
+/// a request that has not all left in the same way.
+///
+/// shortcut: beside such a request only the length tells that bytes are missing;
+/// have hyper keep the reason of a reset if one without a length is met.
+fn can_be_cancelled(version: Version, headers: &HeaderMap, has_left: bool) -> bool {
+    version == Version::HTTP_2 && !headers.contains_key("grpc-status") && has_left
+}
+
+/// Whether nothing of a request waits in h2, which forgets the end of an answer
+/// when a reset comes behind it and something does. It sends 16 KB at a time.
+fn has_left(size: usize, live: Option<&Heard>) -> bool {
+    let left = |size| size <= 16 * 1024;
+    live.map_or(left(size), |heard| {
+        let heard = heard.lock().unwrap_or_else(|it| it.into_inner());
+        heard.whole && left(heard.size)
+    })
+}
+
+/// Why a body that ended is not whole. HTTP/2 alone comes to this, for the same
+/// reason: HTTP/1.1 fails by itself.
+fn ended_early(length: Option<u64>, came: usize, is_cancelled: bool) -> Option<String> {
+    match length {
+        Some(length) if (came as u64) < length && (came > 0 || is_cancelled) => Some(format!(
+            "the server ended it after {came} of {length} bytes"
+        )),
+        None if is_cancelled => Some(format!("the server cancelled it after {came} bytes")),
+        _ => None,
+    }
+}
+
 fn is_grpc(headers: &HeaderMap) -> bool {
     let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
     kind.is_some_and(match_replace::is_grpc)
@@ -8417,7 +8535,7 @@ async fn execute_streaming_http_exchange(
                 });
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
-                first_hint = client_certificate_hint(error);
+                first_hint = certificate_hint(error);
                 send_result = retried;
             }
         }
@@ -8428,7 +8546,9 @@ async fn execute_streaming_http_exchange(
     let read = match &mut send_result {
         Ok(response) if waits_for_the_whole_body(response, holds, &response_rules) => {
             let wait = (holds && response.content_length().is_none()).then_some(HOLD_READ_WAIT);
-            Some(read_ahead(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES, wait).await)
+            let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
+            let has_left = || has_left(request_body.len(), heard.as_ref());
+            Some(read_ahead(response, limit, wait, has_left).await)
         }
         _ => None,
     };
@@ -8719,6 +8839,7 @@ async fn stream_upstream_response_body(
     // behind them hides their end, so the next frame is asked for too.
     let has_status = response.headers().contains_key("grpc-status");
     let lacks_its_status = lacks_its_status(&response);
+    let version = response.version();
     let may_be_here = length.is_none_or(|length| length <= SHORT_ANSWER_BYTES)
         && !is_event_stream(response.headers());
     let mut rest = reqwest::Body::from(response);
@@ -8744,7 +8865,7 @@ async fn stream_upstream_response_body(
     let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let mut upstream = futures_util::stream::iter(ahead)
-            .chain(BodyStream::new(rest))
+            .chain(BodyStream::new(&mut rest))
             .fuse();
         // A short answer is here with its head, and gets one row. One for the
         // head and an update for the body wrote and read each of them twice.
@@ -8761,7 +8882,8 @@ async fn stream_upstream_response_body(
             }
         }
         let mut upstream = futures_util::stream::iter(here).chain(upstream);
-        let mut preview = Vec::new();
+        let told = length.map_or(0, |length| length.min(context.max_preview as u64)) as usize;
+        let mut preview = Vec::with_capacity(told.min(64 * 1024));
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
@@ -8805,6 +8927,13 @@ async fn stream_upstream_response_body(
                         Some(Ok(frame)) => {
                             if let Some(bytes) = frame.data_ref() {
                                 body_size = body_size.saturating_add(bytes.len());
+                                // By doubling, a body asks for four times its bytes;
+                                // at once, a server gets the memory for a length alone.
+                                let needed = preview.len() + bytes.len();
+                                if needed > preview.capacity() && needed <= told {
+                                    let room = (8 * preview.capacity()).clamp(needed, told);
+                                    preview.reserve_exact(room - preview.len());
+                                }
                                 append_body_preview(&mut preview, bytes, context.max_preview);
                             } else if let Some(trailers) = frame.trailers_ref() {
                                 context.response_trailers.extend(trailers.clone());
@@ -8839,15 +8968,26 @@ async fn stream_upstream_response_body(
                             let _ = tx.send(Err(std::io::Error::other(error))).await;
                             break;
                         }
-                        None if lacks_its_status
-                            && !context.response_trailers.contains_key("grpc-status") =>
-                        {
-                            let message = format!("{CUT_OFF_NOTE} {NO_STATUS}");
+                        None => {
+                            let no_status = lacks_its_status
+                                && !context.response_trailers.contains_key("grpc-status");
+                            let why = no_status.then(|| NO_STATUS.to_string());
+                            drop(upstream);
+                            let live = context.live_request.as_ref().map(|(_, heard)| heard);
+                            let size = context.request_capture.body_size;
+                            let has_left = length.is_some() || has_left(size, live);
+                            let is_cancelled = !rest.is_end_stream()
+                                && can_be_cancelled(version, &context.response_headers, has_left);
+                            let early = || ended_early(length, body_size, is_cancelled);
+                            let Some(why) = why.or_else(early) else {
+                                complete = true;
+                                break;
+                            };
+                            let message = format!("{CUT_OFF_NOTE} {why}");
                             notes.push(message.clone());
                             let _ = tx.send(Err(std::io::Error::other(message))).await;
                             break;
                         }
-                        None => { complete = true; break; },
                     }
                 }
             }
@@ -8932,6 +9072,7 @@ fn append_body_preview(preview: &mut Vec<u8>, chunk: &[u8], max_preview: usize) 
 async fn read_response_body_limited(
     mut response: reqwest::Response,
     limit: usize,
+    has_left: bool,
 ) -> (Bytes, Result<HeaderMap>) {
     let wait = SCAN_WAIT.try_with(Arc::clone).ok();
     let left = wait.as_ref().map(|wait| {
@@ -8939,7 +9080,7 @@ async fn read_response_body_limited(
         wait.until
             .saturating_duration_since(tokio::time::Instant::now())
     });
-    let (mut body, ended) = read_ahead(&mut response, limit, left).await;
+    let (mut body, ended) = read_ahead(&mut response, limit, left, || has_left).await;
     let ended = match (ended, wait) {
         (Ok(Some(trailers)), _) => Ok(trailers),
         (Err(error), _) => Err(error),
@@ -8962,9 +9103,11 @@ async fn read_ahead(
     response: &mut reqwest::Response,
     limit: usize,
     wait: Option<Duration>,
+    has_left: impl Fn() -> bool,
 ) -> (Bytes, Result<Option<HeaderMap>>) {
     let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let lacks_its_status = lacks_its_status(response);
+    let length = response.content_length();
     let started = tokio::time::Instant::now();
     let mut body = BytesMut::new();
     let mut trailers = HeaderMap::new();
@@ -8990,7 +9133,15 @@ async fn read_ahead(
             Ok(None) if lacks_its_status && !trailers.contains_key("grpc-status") => {
                 break Err(anyhow!(NO_STATUS))
             }
-            Ok(None) => break Ok(Some(trailers)),
+            Ok(None) => {
+                let has_left = length.is_some() || has_left();
+                let is_cancelled = !response.is_end_stream()
+                    && can_be_cancelled(response.version(), response.headers(), has_left);
+                match ended_early(length, body.len(), is_cancelled) {
+                    Some(why) => break Err(anyhow!(why)),
+                    None => break Ok(Some(trailers)),
+                }
+            }
             Err(error) if close_delimited && is_unexpected_eof(&error) => break Ok(Some(trailers)),
             Err(error) => break Err(anyhow!(error_chain(&error))),
         }
@@ -9061,12 +9212,22 @@ fn has_body_of(original: &mut MessageRecord, sent: &MessageRecord) {
     };
 }
 
-fn capture_heard(headers: &HeaderMap, heard: &Heard, max_preview: usize) -> MessageRecord {
+/// `was` is the request as it was before its body: its headers have the names
+/// that the client wrote.
+fn capture_heard(
+    was: &MessageRecord,
+    headers: &HeaderMap,
+    heard: &Heard,
+    max_preview: usize,
+) -> MessageRecord {
     let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
     // An answer can come before the last of the upload.
     let promised = heard.promised.filter(|_| !heard.broke_off);
     let size = promised.unwrap_or(heard.size);
-    capture_streamed(headers, &heard.first, size, max_preview)
+    MessageRecord {
+        headers: was.headers.clone(),
+        ..capture_streamed(headers, &heard.first, size, max_preview)
+    }
 }
 
 impl StreamedRecordContext {
@@ -9135,18 +9296,19 @@ impl StreamedRecordContext {
             )
             .await
             {
-                let mut scan_record = record;
-                scan_record.id = record_id;
                 // A streamed response finishes a record stored when it began,
                 // so it tells the auto scan here, as store_record_and_scan does.
                 crate::templates::scan::observe(
                     &self.state,
                     &self.session,
-                    &scan_record.scheme,
-                    &scan_record.host,
+                    &record.scheme,
+                    &record.host,
                 )
                 .await;
-                scan_record_for_session(&self.state, &self.session, scan_record);
+                drop(record);
+                if let Some(record) = self.session.store.shared(record_id).await {
+                    scan_record_for_session(&self.state, &self.session, record);
+                }
             }
             // No row to finish: it was cleared or deleted while the response
             // ran, and stays so.
@@ -9166,7 +9328,9 @@ impl StreamedRecordContext {
         let capture =
             |headers: &HeaderMap| capture_streamed(headers, &preview, body_size, self.max_preview);
         let request_capture = match &self.live_request {
-            Some((headers, heard)) => capture_heard(headers, heard, self.max_preview),
+            Some((headers, heard)) => {
+                capture_heard(&self.request_capture, headers, heard, self.max_preview)
+            }
             None => self.request_capture.clone(),
         };
         let mut original_request = self.original_request_capture.clone();
@@ -9570,7 +9734,7 @@ async fn execute_http_exchange_with_rules(
                             .to_string(),
                     );
                 }
-                first_hint = client_certificate_hint(error);
+                first_hint = certificate_hint(error);
                 send_result = retried;
             }
         }
@@ -9684,8 +9848,9 @@ async fn finish_buffered_http_exchange(
             let (response_bytes, ended) = match read {
                 Some(read) => read,
                 None => {
-                    read_response_body_limited(response, MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES)
-                        .await
+                    let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
+                    let has_left = has_left(meta.request_capture.body_size, None);
+                    read_response_body_limited(response, limit, has_left).await
                 }
             };
             let (trailers, cut) = match ended {
@@ -10216,6 +10381,20 @@ fn verbatim_header_map_from_records(headers: &[HeaderRecord]) -> HeaderMap {
         }
     }
     map
+}
+
+/// No `HeaderRecord` says a byte that is not UTF-8. A value that is still the
+/// one that `came` goes on as that, as in an edited request (`as_written::head`).
+fn keep_bytes_that_came(headers: &mut HeaderMap, came: &HeaderMap) {
+    let mut came: Vec<_> = came.iter().collect();
+    for (name, value) in headers.iter_mut() {
+        let is_it = |(its, raw): &(&HeaderName, &HeaderValue)| {
+            *its == name && String::from_utf8_lossy(raw.as_bytes()).as_bytes() == value.as_bytes()
+        };
+        if let Some(at) = came.iter().position(is_it) {
+            value.clone_from(came.remove(at).1);
+        }
+    }
 }
 
 /// Consolidates split HTTP/2 `cookie` header fields per RFC 9113 §8.2.3 when
@@ -10794,7 +10973,7 @@ impl UpstreamWebSocketConnectError {
                 format!("{error:#}. The server answered {line:?}")
             }
             Self::Unreadable(error, _) | Self::Other(error) => {
-                format!("{error:#}{}", client_certificate_hint(error.as_ref()))
+                format!("{error:#}{}", certificate_hint(error.as_ref()))
             }
         }
     }
@@ -11180,26 +11359,42 @@ enum ConnectionOwner {
     MainListener,
     /// Accepted by this session's own port.
     SessionPort(Uuid),
-    /// A long-running task of this session: a tunnel, a relay, post-capture work.
+    /// A long-running task of this session: a tunnel or a relay.
     SessionTask(Uuid),
+    /// Stores or scans an exchange that is over. A drain waits for it and does not
+    /// cut it: the client has the answer, and its row would be in no session.
+    Storing(Uuid),
+    /// What Sniper itself sends. No listener carries it, so only a shutdown cuts it.
+    OwnSend,
 }
 
 static ACTIVE_PROXY_CONNECTIONS: LazyLock<Mutex<HashMap<Uuid, (ConnectionOwner, AbortHandle)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-/// The runtime, and so the test, that each of those connections runs in. The
-/// list is the process's, and a drain in one test cut the work of all others.
+/// The runtime, and so the test, that each of those connections and each session
+/// with work runs in. The lists are the process's: a drain in one test cut the
+/// work of all others, and waited for it.
 #[cfg(test)]
-static CONNECTION_RUNTIMES: LazyLock<Mutex<HashMap<Uuid, tokio::runtime::Id>>> =
+static WORK_RUNTIMES: LazyLock<Mutex<HashMap<Uuid, Option<tokio::runtime::Id>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn runtime_of_this_test() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().map(|it| it.id()).ok()
+}
+
+#[cfg(test)]
+fn is_of_this_test(work: &Uuid) -> bool {
+    WORK_RUNTIMES.lock().unwrap().get(work) == Some(&runtime_of_this_test())
+}
 /// Per session, how much work is in flight broken down by what is holding it.
 /// The breakdown exists so a refused session switch can say what to close, and so
 /// a forced switch knows whether stopping streamed responses can help.
 static ACTIVE_PROXY_SESSION_OWNERS: LazyLock<Mutex<HashMap<Uuid, BTreeMap<&'static str, usize>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Abort handles for long-running per-session proxy tasks, so a forced session
-/// switch can stop exactly that session's work.
+/// switch can stop exactly that session's work, and when each began.
 static ACTIVE_SESSION_TASKS: LazyLock<
-    Mutex<HashMap<Uuid, HashMap<Uuid, (&'static str, AbortHandle)>>>,
+    Mutex<HashMap<Uuid, HashMap<Uuid, (&'static str, Instant, AbortHandle)>>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A response still being streamed to the client. Stoppable by a forced switch.
@@ -11699,7 +11894,7 @@ fn forget_streamed_response_pump(pump_id: Uuid) {
     pumps.remove(&pump_id);
 }
 
-fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
+pub(crate) fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
     let pumps = {
         let mut active = ACTIVE_STREAMED_RESPONSE_PUMPS
             .lock()
@@ -11720,16 +11915,24 @@ fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
     count
 }
 
-fn remember_proxy_connection(connection_id: Uuid, owner: ConnectionOwner, abort: AbortHandle) {
+/// Puts a connection on the list, which it is on for as long as what this gives.
+/// Its task has that before it begins, as one that never begins ends too.
+#[must_use]
+fn remember_proxy_connection(
+    connection_id: Uuid,
+    owner: ConnectionOwner,
+    abort: AbortHandle,
+) -> ForgetsConnection {
     #[cfg(test)]
-    CONNECTION_RUNTIMES
+    WORK_RUNTIMES
         .lock()
         .unwrap()
-        .insert(connection_id, tokio::runtime::Handle::current().id());
+        .insert(connection_id, runtime_of_this_test());
     let mut connections = ACTIVE_PROXY_CONNECTIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     connections.insert(connection_id, (owner, abort));
+    ForgetsConnection(connection_id)
 }
 
 fn connections_where(matches: impl Fn(ConnectionOwner) -> bool) -> Vec<AbortHandle> {
@@ -11738,11 +11941,7 @@ fn connections_where(matches: impl Fn(ConnectionOwner) -> bool) -> Vec<AbortHand
         .unwrap_or_else(|error| error.into_inner());
     let wanted = connections.iter().filter(|(_, (owner, _))| matches(*owner));
     #[cfg(test)]
-    let wanted = {
-        let runtimes = CONNECTION_RUNTIMES.lock().unwrap();
-        let here = tokio::runtime::Handle::try_current().map(|it| it.id()).ok();
-        wanted.filter(move |(id, _)| runtimes.get(id).copied() == here)
-    };
+    let wanted = wanted.filter(|(id, _)| is_of_this_test(id));
     wanted.map(|(_, (_, abort))| abort.clone()).collect()
 }
 
@@ -11766,6 +11965,11 @@ pub(crate) fn remember_active_proxy_session_owner(
     session_id: Uuid,
     reason: &'static str,
 ) -> ActiveProxySessionGuard {
+    #[cfg(test)]
+    WORK_RUNTIMES
+        .lock()
+        .unwrap()
+        .insert(session_id, runtime_of_this_test());
     let mut owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -11828,18 +12032,15 @@ pub fn session_has_active_proxy_work(session_id: Uuid) -> bool {
 }
 
 fn active_proxy_work_is_empty() -> bool {
-    let connections_empty = {
-        let connections = ACTIVE_PROXY_CONNECTIONS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        connections.is_empty()
-    };
-    if !connections_empty {
+    if !connections_where(|_| true).is_empty() {
         return false;
     }
     let owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    #[cfg(test)]
+    return !owners.keys().any(is_of_this_test);
+    #[cfg(not(test))]
     owners.is_empty()
 }
 
@@ -11850,20 +12051,16 @@ where
     let connection_id = Uuid::new_v4();
     let (abort, registration) = AbortHandle::new_pair();
     let session_owner = remember_active_proxy_session_owner(session_id, reason);
-    remember_proxy_connection(
-        connection_id,
-        ConnectionOwner::SessionTask(session_id),
-        abort.clone(),
-    );
-    remember_session_task(session_id, connection_id, reason, abort);
+    let owner = match reason {
+        PROXY_WORK_CAPTURE_TASK => ConnectionOwner::Storing(session_id),
+        _ => ConnectionOwner::SessionTask(session_id),
+    };
+    let connection = remember_proxy_connection(connection_id, owner, abort.clone());
+    let task = remember_session_task(session_id, connection_id, reason, abort);
     let client = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     tokio::spawn(async move {
         let _session_owner = session_owner;
-        let _connection = ForgetsConnection(connection_id);
-        let _task = SessionTaskRegistration {
-            session_id,
-            task_id: connection_id,
-        };
+        let (_connection, _task) = (connection, task);
         let work = Abortable::new(future, registration);
         let _ = match client {
             Some(client) => CLIENT_CONNECTION.scope(client, work).await,
@@ -11884,18 +12081,23 @@ impl Drop for ForgetsConnection {
     }
 }
 
+#[must_use]
 fn remember_session_task(
     session_id: Uuid,
     task_id: Uuid,
     reason: &'static str,
     abort: AbortHandle,
-) {
+) -> SessionTaskRegistration {
     ACTIVE_SESSION_TASKS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .entry(session_id)
         .or_default()
-        .insert(task_id, (reason, abort));
+        .insert(task_id, (reason, Instant::now(), abort));
+    SessionTaskRegistration {
+        session_id,
+        task_id,
+    }
 }
 
 fn forget_session_task(session_id: Uuid, task_id: Uuid) {
@@ -11910,13 +12112,43 @@ fn forget_session_task(session_id: Uuid, task_id: Uuid) {
     }
 }
 
-/// Aborts a session's long-running proxy tasks — HTTPS tunnels, WebSocket relays,
-/// post-capture work. Only for a forced session switch: a browser keeps tunnels
-/// open for minutes, so they never drain on their own. Whatever they were
-/// carrying is cut. A request that waits for its answer keeps a row with no
-/// answer (`KeepsUnansweredRequest`).
-pub fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
-    abort_session_tasks_where(session_id, |_| true)
+/// Aborts a session's long-running proxy tasks — HTTPS tunnels and WebSocket
+/// relays. Only for a forced session switch: a browser keeps tunnels open for
+/// minutes, so they never drain on their own. Whatever they were carrying is cut.
+/// A request that waits for its answer keeps a row with no answer
+/// (`KeepsUnansweredRequest`). Not what stores an exchange that is over: cut
+/// between the journal and the list in memory, its row was in neither session.
+pub fn abort_session_carriers(session_id: Uuid) -> usize {
+    abort_session_tasks_where(session_id, |reason, _| reason != PROXY_WORK_CAPTURE_TASK)
+}
+
+/// Aborts the tasks that store or scan an exchange and are at it for `limit`.
+pub(crate) fn abort_session_capture_tasks(session_id: Uuid, limit: Duration) -> usize {
+    abort_session_tasks_where(session_id, |reason, began| {
+        reason == PROXY_WORK_CAPTURE_TASK && began.elapsed() >= limit
+    })
+}
+
+#[cfg(test)]
+fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
+    abort_session_tasks_where(session_id, |_, _| true)
+}
+
+/// Whether all that a session is busy with ends only when it is cut: tunnels
+/// and relays, and no request, answer or task beside them.
+pub(crate) fn session_only_has_carriers(session_id: Uuid) -> bool {
+    !session_has_work_where(session_id, |reason| {
+        ![
+            PROXY_WORK_TUNNEL,
+            PROXY_WORK_PASSTHROUGH_TUNNEL,
+            PROXY_WORK_WEBSOCKET,
+        ]
+        .contains(&reason)
+    })
+}
+
+pub(crate) fn session_has_streamed_responses(session_id: Uuid) -> bool {
+    session_has_work_where(session_id, |reason| reason == PROXY_WORK_STREAMED_RESPONSE)
 }
 
 /// Aborts only a session's idle transport: the HTTPS tunnels a browser holds open
@@ -11946,10 +12178,13 @@ pub fn session_only_has_idle_tunnels(session_id: Uuid) -> bool {
 }
 
 pub fn abort_session_idle_tunnels(session_id: Uuid) -> usize {
-    abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_TUNNEL)
+    abort_session_tasks_where(session_id, |reason, _| reason == PROXY_WORK_TUNNEL)
 }
 
-fn abort_session_tasks_where(session_id: Uuid, matches: impl Fn(&'static str) -> bool) -> usize {
+fn abort_session_tasks_where(
+    session_id: Uuid,
+    matches: impl Fn(&'static str, Instant) -> bool,
+) -> usize {
     let aborts = {
         let mut tasks = ACTIVE_SESSION_TASKS
             .lock()
@@ -11959,12 +12194,12 @@ fn abort_session_tasks_where(session_id: Uuid, matches: impl Fn(&'static str) ->
         };
         let ids = session_tasks
             .iter()
-            .filter_map(|(task_id, (reason, _))| matches(reason).then_some(*task_id))
+            .filter_map(|(task_id, (reason, began, _))| matches(reason, *began).then_some(*task_id))
             .collect::<Vec<_>>();
         let aborts = ids
             .into_iter()
             .filter_map(|task_id| session_tasks.remove(&task_id))
-            .map(|(_, abort)| abort)
+            .map(|(_, _, abort)| abort)
             .collect::<Vec<_>>();
         if session_tasks.is_empty() {
             tasks.remove(&session_id);
@@ -11990,7 +12225,7 @@ pub async fn drain_proxy_connections(timeout: Duration) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    for connection in connections_where(|_| true) {
+    for connection in connections_where(|owner| !matches!(owner, ConnectionOwner::Storing(_))) {
         connection.abort();
     }
 
@@ -12017,6 +12252,29 @@ pub(crate) async fn close_session_websocket_relays(
     note: &'static str,
 ) -> Result<()> {
     close_live_websocket_relays_where(state, note, |id| id == session_id).await
+}
+
+/// The same for a switch, which saves the session itself right after. A save
+/// here can be that of all the traffic, and takes seconds on a busy disk.
+pub(crate) async fn close_session_websocket_relays_unsaved(session_id: Uuid, note: &'static str) {
+    let relays = {
+        let relays = LIVE_WEBSOCKET_RELAYS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        relays
+            .iter()
+            .filter(|(_, relay)| relay.session.id() == session_id)
+            .map(|(relay_id, relay)| (*relay_id, relay.clone()))
+            .collect::<Vec<_>>()
+    };
+    for (relay_id, relay) in relays {
+        relay.abort.abort();
+        if let Some(recorder) = &relay.recorder {
+            relay.close_persist_pending.store(true, Ordering::Release);
+            recorder.close(note.to_string()).await;
+        }
+        forget_live_websocket_relay(relay_id);
+    }
 }
 
 async fn close_live_websocket_relays_where(
@@ -12066,7 +12324,14 @@ async fn close_live_websocket_relays_where(
         if let Some(generation) = pending_generation {
             take_persist_dirty_if_generation(session_id, generation);
         }
-        if let Err(error) = state.persist_session_context(&session).await {
+        // The closes are in the journal. A save that was asked for before is
+        // made here, as it is no longer pending.
+        let saved = if pending_generation.is_some() {
+            state.persist_session_context(&session).await.map(drop)
+        } else {
+            state.persist_what_journals_lack(&session).await
+        };
+        if let Err(error) = saved {
             if let Some(generation) = pending_generation {
                 mark_persist_dirty_generation(session_id, generation);
             }
@@ -12287,7 +12552,10 @@ fn pending_persist_session_count_where(state: &AppState, matches: &impl Fn(Uuid)
 /// finish, and then for what it cut to unwind.
 const SESSION_PORT_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-fn session_has_work_where(session_id: Uuid, matches: impl Fn(&'static str) -> bool) -> bool {
+pub(crate) fn session_has_work_where(
+    session_id: Uuid,
+    matches: impl Fn(&'static str) -> bool,
+) -> bool {
     let owners = ACTIVE_PROXY_SESSION_OWNERS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -12328,12 +12596,12 @@ pub(crate) async fn end_session_port_work(
     // With one feed for each session, every tunnel, held request and
     // streamed response of the session came through this port.
     abort_session_port_connections(session_id);
-    abort_session_tasks_where(session_id, |reason| {
+    abort_session_tasks_where(session_id, |reason, _| {
         reason == PROXY_WORK_TUNNEL || reason == PROXY_WORK_PASSTHROUGH_TUNNEL
     });
-    // After the tunnels: a wait cut first comes back to a caller that leaves
-    // the held request out, as a forced switch wants.
-    abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_HTTP_REQUEST);
+    // After the tunnels: the row of a held request that came through one says
+    // that its connection ended.
+    abort_session_tasks_where(session_id, |reason, _| reason == PROXY_WORK_HTTP_REQUEST);
     signal_streamed_response_pumps(session_id);
     let relays = close_session_websocket_relays(
         state,
@@ -13984,7 +14252,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let (body, cut) = super::read_response_body_limited(response, 1 << 20).await;
+        let (body, cut) = super::read_response_body_limited(response, 1 << 20, true).await;
         let error = cut.expect_err("the body has no end");
         assert!(body.starts_with(b"aa"), "what came is kept");
         let elapsed = started.elapsed();
@@ -14147,7 +14415,7 @@ mod tests {
             let raw = format!("HTTP/1.1 200 OK\r\n{framing}\r\n\r\nabcd").leak();
             let response = response_from_raw(raw.as_bytes()).await;
 
-            let (body, cut) = read_response_body_limited(response, 3).await;
+            let (body, cut) = read_response_body_limited(response, 3, true).await;
 
             assert_eq!(body.as_ref(), b"abc", "{framing}");
             assert!(cut.unwrap_err().to_string().contains("exceeds 3 bytes"));
@@ -14164,12 +14432,12 @@ mod tests {
         sender.send(Ok(Bytes::from("tick 1\n"))).unwrap();
         let wait = Some(Duration::from_millis(100));
 
-        let read = read_ahead(&mut response, 1 << 20, wait).await;
+        let read = read_ahead(&mut response, 1 << 20, wait, || true).await;
 
         assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 1\n"), None));
         sender.send(Ok(Bytes::from("tick 2\n"))).unwrap();
         drop(sender);
-        let read = read_ahead(&mut response, 1 << 20, wait).await;
+        let read = read_ahead(&mut response, 1 << 20, wait, || true).await;
         let whole = Some(HeaderMap::new());
         assert_eq!((read.0, read.1.unwrap()), (Bytes::from("tick 2\n"), whole));
     }
@@ -15444,23 +15712,9 @@ mod tests {
         let session = state.session().await;
         let websocket_id = Uuid::new_v4();
         session
-            .websockets
-            .open(WebSocketSessionRecord {
-                id: websocket_id,
-                sequence: 0,
-                started_at: Utc::now(),
-                closed_at: None,
-                duration_ms: None,
-                scheme: "wss".to_string(),
-                host: "example.test".to_string(),
-                path: "/ws".to_string(),
-                status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-                request: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
-                response: None,
-                frames: Vec::new(),
-                notes: Vec::new(),
-            })
-            .await;
+            .open_websocket_capture(websocket_record(websocket_id))
+            .await
+            .unwrap();
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
@@ -15630,23 +15884,9 @@ mod tests {
         let session = state.session().await;
         let websocket_id = Uuid::new_v4();
         session
-            .websockets
-            .open(WebSocketSessionRecord {
-                id: websocket_id,
-                sequence: 0,
-                started_at: Utc::now(),
-                closed_at: None,
-                duration_ms: None,
-                scheme: "wss".to_string(),
-                host: "example.test".to_string(),
-                path: "/ws".to_string(),
-                status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
-                request: MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 1024),
-                response: None,
-                frames: Vec::new(),
-                notes: Vec::new(),
-            })
-            .await;
+            .open_websocket_capture(websocket_record(websocket_id))
+            .await
+            .unwrap();
         let (abort, _registration) = AbortHandle::new_pair();
         remember_live_websocket_relay(
             websocket_id,
@@ -16276,6 +16516,8 @@ mod tests {
         assert!(held.await.unwrap().is_err());
         assert_eq!(state.active_session_summary().await.id, original.id());
         assert!(original.intercepts.list().await.is_empty());
+        // Its row is stored in a moment, and nothing else is left.
+        wait_for_session_proxy_work_to_finish(original.id(), Duration::from_secs(30)).await;
         assert!(!session_has_active_proxy_work(original.id()));
         assert_eq!(abort_session_tracked_tasks(original.id()), 0);
         assert_eq!(
@@ -16284,6 +16526,59 @@ mod tests {
         );
         drop(original);
         drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Whoever read or edited it had nothing left of it, and HTTP no row.
+    #[tokio::test]
+    async fn what_a_forced_switch_takes_out_of_intercept_leaves_a_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-held-row-forced-switch");
+        let session = state.session().await;
+        let settings = serde_json::json!({
+            "intercept_enabled": true, "intercept_scope_only": false
+        });
+        let settings = serde_json::from_value(settings).unwrap();
+        session.runtime.update(settings).await.unwrap();
+        for (what, status, note) in [
+            ("request", None, HELD_REQUEST_SWITCHED_NOTE),
+            ("response", Some(200), HELD_ANSWER_SWITCHED_NOTE),
+        ] {
+            let held = tokio::spawn({
+                let (state, session) = (state.clone(), session.clone());
+                async move {
+                    if what == "request" {
+                        let peer = "127.0.0.1:1".parse().unwrap();
+                        let (request, now) = (editable_request(what), (Utc::now(), Instant::now()));
+                        maybe_intercept_request(&state, session, peer, request, false, now, None)
+                            .await
+                            .is_err()
+                    } else {
+                        let record = captured_transaction(what);
+                        let (headers, body) = (HeaderMap::new(), Bytes::from_static(b"ok"));
+                        let ok = StatusCode::OK;
+                        maybe_intercept_response(&state, session, &record, ok, &headers, &body)
+                            .await
+                            .is_err()
+                    }
+                }
+            });
+            while session.intercepts.held().await + session.response_intercepts.held().await == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(abort_session_carriers(session.id()), 1);
+            assert!(held.await.unwrap(), "the {what} was let go");
+            drain_proxy_connections(Duration::from_secs(30)).await;
+            let rows = session.store.snapshot(None).await;
+            let kept: Vec<_> = rows.iter().filter(|row| row.host == what).collect();
+            let [row] = kept[..] else {
+                panic!("{} rows of the held {what}", kept.len());
+            };
+            assert_eq!(
+                (row.status, &row.notes[..]),
+                (status, &[note.to_string()][..])
+            );
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -16382,8 +16677,9 @@ mod tests {
                     });
                 }
             };
-            // Time for a line that should not come. One that should is waited for.
-            let told = async |lines: usize| {
+            // Time for a line that should not come. One that should is waited for, by
+            // its words: the log keeps few lines here, and lets the older ones go.
+            let told = async |newest: &str| {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
@@ -16393,7 +16689,8 @@ mod tests {
                         .filter(|event| event.title == "Intercept queue full")
                         .map(|event| event.message)
                         .collect();
-                    if told.len() >= lines || Instant::now() >= deadline {
+                    let has_come = told.first().is_some_and(|it| it.starts_with(newest));
+                    if newest.is_empty() || has_come || Instant::now() >= deadline {
                         break told;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -16401,19 +16698,16 @@ mod tests {
             };
 
             hold(MAX_INTERCEPT_QUEUE_ENTRIES);
-            assert_eq!(told(0).await, Vec::<String>::new(), "nothing went yet");
+            assert_eq!(told("").await, Vec::<String>::new(), "nothing went yet");
 
             hold(3);
-            let first = told(1).await;
+            let first = told(&format!("3 held {what}s ")).await;
             assert_eq!(first.len(), 1, "{first:?}");
-            assert!(
-                first[0].starts_with(&format!("3 held {what}s ")),
-                "{first:?}"
-            );
+            assert!(first[0].starts_with("3 held"), "{first:?}");
 
             // It is still full, which was said.
             hold(2);
-            assert_eq!(told(1).await, first);
+            assert_eq!(told("").await, first);
 
             // With room again the rest is said, and a queue that fills up
             // after that is a new line.
@@ -16422,18 +16716,14 @@ mod tests {
             } else {
                 session.response_intercepts.drop_all().await;
             }
-            let second = told(2).await;
+            let more = format!("2 held {what}s ");
+            let second = told(&more).await;
             assert_eq!(second.len(), 2, "{second:?}");
-            assert!(
-                second[0].starts_with(&format!("2 held {what}s ")),
-                "{second:?}"
-            );
+            assert!(second[0].starts_with(&more), "{second:?}");
             hold(MAX_INTERCEPT_QUEUE_ENTRIES + 1);
-            let third = told(3).await;
-            assert!(
-                third[0].starts_with(&format!("1 held {what} ")),
-                "{third:?}"
-            );
+            let more = format!("1 held {what} ");
+            let third = told(&more).await;
+            assert!(third[0].starts_with(&more), "{third:?}");
 
             session.intercepts.drop_all().await;
             session.response_intercepts.drop_all().await;
@@ -16476,7 +16766,7 @@ mod tests {
     async fn a_tracked_task_that_panics_leaves_no_connection_behind() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let session_id = Uuid::new_v4();
-        let left = || connections_where(|owner| owner == ConnectionOwner::SessionTask(session_id));
+        let left = || connections_where(|owner| owner == ConnectionOwner::Storing(session_id));
         spawn_tracked_proxy_task(session_id, PROXY_WORK_CAPTURE_TASK, async move {
             panic!("a task of this test panics");
         });
@@ -16491,6 +16781,26 @@ mod tests {
             0,
             "its abort handle is still kept"
         );
+    }
+
+    // A runtime that ends drops the tasks that it has not begun. Each left its
+    // connection on the list of the process, and every drain in another test then
+    // took its whole minute.
+    #[test]
+    fn a_task_that_never_began_leaves_no_connection_behind() {
+        let session_id = Uuid::new_v4();
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.enable_all().build().unwrap();
+        runtime.block_on(async {
+            spawn_tracked_proxy_task(session_id, PROXY_WORK_CAPTURE_TASK, async {});
+        });
+        drop(runtime);
+
+        let connections = ACTIVE_PROXY_CONNECTIONS.lock().unwrap();
+        let mut owners = connections.values().map(|(owner, _)| *owner);
+        assert!(!owners.any(|owner| owner == ConnectionOwner::Storing(session_id)));
+        drop(connections);
+        assert_eq!(abort_session_tracked_tasks(session_id), 0);
     }
 
     #[tokio::test]
@@ -16894,6 +17204,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_session_port_saves_what_the_port_logged() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-port-close-log");
+        let agent = state.create_inactive_session(None).await.unwrap().id;
+        state.open_session_port(agent).await.unwrap();
+        let session = state.session_port_context(agent).unwrap();
+        session
+            .event_log
+            .push(EventLevel::Warn, "proxy", "Upstream request failed", "why")
+            .await;
+
+        state.close_session_port(agent).await.unwrap();
+
+        let saved = state.sessions.load_context_read_only(agent).unwrap();
+        let log = saved.event_log.list(None).await;
+        assert!(log.iter().any(|entry| entry.message == "why"), "{log:?}");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn closing_a_session_port_leaves_work_the_api_started() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-proxy-port-close-api-work");
@@ -16990,6 +17320,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // The page opened its WebSocket again while the switch waited for the first
+    // one to go.
+    #[tokio::test]
+    async fn a_forced_switch_leaves_no_relay_that_opened_while_it_cut_others() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-forced-switch-reopened");
+        let first = state.session().await;
+        let second = state
+            .create_inactive_session(Some("second".into()))
+            .await
+            .unwrap()
+            .id;
+        let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+        spawn_tracked_proxy_task(first.id(), PROXY_WORK_TUNNEL, async move {
+            let _cut = cut;
+            std::future::pending::<()>().await;
+        });
+        let reopened = tokio::spawn({
+            let (state, first) = (state.clone(), first.clone());
+            async move {
+                let _ = is_cut.await;
+                live_relay(&state, &first).await
+            }
+        });
+        // It holds the switch until the relay is there.
+        let (relay, is_open) = tokio::sync::oneshot::channel();
+        spawn_tracked_proxy_task(first.id(), PROXY_WORK_CAPTURE_TASK, async move {
+            relay.send(reopened.await.unwrap()).unwrap();
+        });
+
+        state
+            .activate_session_with_options(second, true)
+            .await
+            .unwrap();
+
+        let websocket_id = is_open.await.unwrap();
+        assert!(!session_has_live_websocket_relays(first.id()));
+        let relay = first.websockets.get(websocket_id).await.unwrap();
+        assert!(relay.closed_at.is_some());
+        state.delete_session(first.id()).await.unwrap();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // `force` cuts what holds the session the main listener leaves. The
     // session it moves to has only work the API started there, a Fuzzer
     // attack for one, and cutting that would lose it for nothing.
@@ -17018,6 +17391,116 @@ mod tests {
         assert!(Arc::ptr_eq(&state.session().await, &context));
         assert_eq!(abort_session_tracked_tasks(target), 1);
         wait_for_session_proxy_work_to_finish(target, Duration::from_secs(30)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Cut between the journal and the list in memory, the row of a request that
+    // its client had the answer to was in neither session.
+    #[tokio::test]
+    async fn a_forced_switch_lets_the_row_of_an_answered_request_be_stored() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-forced-switch-stores");
+        let original = state.session().await.id();
+        let target = state
+            .create_inactive_session(Some("target".into()))
+            .await
+            .unwrap()
+            .id;
+        let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+        spawn_tracked_proxy_task(original, PROXY_WORK_TUNNEL, async move {
+            let _cut = cut;
+            std::future::pending::<()>().await;
+        });
+        let (stored, is_stored) = tokio::sync::oneshot::channel();
+        spawn_tracked_proxy_task(original, PROXY_WORK_CAPTURE_TASK, async move {
+            let _ = is_cut.await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stored.send(()).unwrap();
+        });
+
+        state
+            .activate_session_with_options(target, true)
+            .await
+            .unwrap();
+
+        is_stored.await.expect("what stores the row was cut");
+        assert_eq!(state.session().await.id(), target);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A forced switch that ran out of time cut every such task, the one that had
+    // just begun to store an answered request too.
+    #[tokio::test]
+    async fn only_a_capture_task_that_took_too_long_is_cut() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let session = Uuid::new_v4();
+        for reason in [PROXY_WORK_CAPTURE_TASK, PROXY_WORK_TUNNEL] {
+            spawn_tracked_proxy_task(session, reason, std::future::pending::<()>());
+        }
+        let cut = |limit| abort_session_capture_tasks(session, limit);
+
+        assert_eq!(cut(Duration::from_secs(600)), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(cut(Duration::from_millis(10)), 1);
+        assert_eq!(abort_session_tracked_tasks(session), 1, "the tunnel");
+    }
+
+    // Another port for the proxy and a shutdown cut whatever was left after a
+    // moment, the task that stored an answered request too.
+    #[tokio::test]
+    async fn a_drain_lets_the_row_of_an_answered_request_be_stored() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let short = Duration::from_millis(100);
+        for is_shutdown in [false, true] {
+            let session = Uuid::new_v4();
+            let (cut, is_cut) = tokio::sync::oneshot::channel::<()>();
+            spawn_tracked_proxy_task(session, PROXY_WORK_TUNNEL, async move {
+                let _cut = cut;
+                std::future::pending::<()>().await;
+            });
+            let (stored, is_stored) = tokio::sync::oneshot::channel();
+            spawn_tracked_proxy_task(session, PROXY_WORK_CAPTURE_TASK, async move {
+                let _ = is_cut.await;
+                tokio::time::sleep(short / 2).await;
+                let _ = stored.send(());
+            });
+            if is_shutdown {
+                drain_proxy_connections(short).await;
+            } else {
+                drain_main_listener(session, short).await;
+            }
+            is_stored.await.expect("what stores the row was cut");
+        }
+    }
+
+    // A page with a WebSocket had each forced switch, and each close of a session
+    // port, write the whole session again.
+    #[tokio::test]
+    async fn closing_a_websocket_writes_no_captured_traffic_again() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-close-light");
+        let session = state.session().await;
+        state.persist_active_session().await.unwrap();
+        let file = session.storage_dir().join("snapshot.json");
+        let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = written();
+        let id = Uuid::new_v4();
+        session
+            .open_websocket_capture(websocket_record(id))
+            .await
+            .unwrap();
+        let (abort, _registration) = AbortHandle::new_pair();
+        let recorder = WebSocketRecorder::start(&state, &session, id, Instant::now());
+        remember_live_websocket_relay(id, Some(recorder), &session, abort);
+
+        close_session_websocket_relays(&state, session.id(), "test cut the relay.")
+            .await
+            .unwrap();
+
+        assert_eq!(written(), before);
+        assert!(!session_has_live_websocket_relays(session.id()));
+        let reloaded = state.sessions.load_context_read_only(session.id()).unwrap();
+        let record = reloaded.websockets.get(id).await.unwrap();
+        assert!(record.closed_at.is_some());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -18040,6 +18523,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!((row.status, row.host.as_str()), (None, place.as_str()));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Nothing else ends it before the last save: it runs in the API's own task.
+    #[tokio::test]
+    async fn a_send_that_a_shutdown_cuts_leaves_a_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (state, data_dir) = test_proxy_state("send-cut-by-shutdown");
+        let mut request = editable_request(&listener.local_addr().unwrap().to_string());
+        request.scheme = "http".to_string();
+        let sending = state.clone();
+        let send = tokio::spawn(async move {
+            super::send_replay_request(sending, request, None, None, None).await
+        });
+        // The server has the request and never answers.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let taken = tokio::io::AsyncReadExt::read(&mut socket, &mut [0u8; 4096]).await;
+        assert!(taken.unwrap() > 0);
+
+        drain_proxy_connections(Duration::from_secs(1)).await;
+
+        let rows = state.session().await.store.snapshot(None).await;
+        let kept: Vec<_> = rows
+            .iter()
+            .map(|row| (row.status, &row.notes[..]))
+            .collect();
+        let [(None, [.., note])] = kept[..] else {
+            panic!("not the one row: {kept:?}");
+        };
+        assert_eq!(note, SEND_STOPPED_BEFORE_ANSWER_NOTE);
+        assert!(send.await.unwrap().is_err());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

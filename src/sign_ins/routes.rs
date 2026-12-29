@@ -13,7 +13,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{looks_signed_out, of, place, place_of, put, put_in_text, Answer};
+use super::{looks_signed_out, newest, of, place, place_of, put, put_in_text, Answer};
 use crate::{
     api::{resolve_read_session_for_optional_id, there_is_no},
     model::{EditableRequest, RequestTargetOverride, TransactionRecord},
@@ -131,15 +131,24 @@ struct Fitting {
     names: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     carries: Option<String>,
+    /// The one that it has older values of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    had: Option<String>,
 }
 
 /// The sign-ins that can go where a request goes, and the one it carries.
 async fn for_request(State(state): State<Arc<AppState>>, Json(it): Json<Draft>) -> Response {
     let sign_ins = &state.sign_ins;
-    answer(place(&it.request, it.target.as_ref()).map(|host| Fitting {
-        names: sign_ins.names_for(&host),
-        carries: sign_ins.carried(&it.request.headers, &host),
-        host,
+    let headers = &it.request.headers;
+    answer(place(&it.request, it.target.as_ref()).map(|host| {
+        let carries = sign_ins.carried(headers, &host);
+        let had = sign_ins.had(headers, &host);
+        Fitting {
+            names: sign_ins.names_for(&host),
+            had: had.filter(|_| carries.is_none()),
+            carries,
+            host,
+        }
     }))
 }
 
@@ -152,10 +161,10 @@ struct Changed {
 
 async fn put_on(State(state): State<Arc<AppState>>, Json(it): Json<Draft>) -> Response {
     let mut request = it.request;
-    let headers = match &it.name {
-        Some(name) => place(&request, it.target.as_ref())
-            .and_then(|place| state.sign_ins.headers(name, &place)),
-        None => Ok(Vec::new()),
+    let headers = match (&it.name, place(&request, it.target.as_ref())) {
+        (Some(name), Ok(place)) => newest(&state, name, &place).await,
+        (Some(_), Err(why)) => Err(why),
+        (None, _) => Ok(Vec::new()),
     };
     answer(headers.map(|headers| {
         put(&mut request.headers, &headers);
@@ -193,7 +202,7 @@ async fn of_record(
         return there_is_no("request", id);
     };
     let (host, headers) = (place_of(&record).ok(), &record.request.headers);
-    let carried = |place: &String| state.sign_ins.carried(headers, place);
+    let carried = |place: &String| state.sign_ins.had(headers, place);
     Json(Carried {
         name: host.as_ref().and_then(carried),
         host,

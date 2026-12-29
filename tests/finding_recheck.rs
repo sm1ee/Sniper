@@ -706,6 +706,12 @@ async fn a_request_that_can_change_something_goes_once_and_only_for_the_person()
     let message = error["message"].as_str().unwrap();
     assert!(message.ends_with("once more. Add --once to send it once."));
     assert_eq!(error["hint"], Value::Null, "{error}");
+    let error = fixture.retest_by_cli(Uuid::new_v4()).await;
+    assert_eq!(
+        error["message"].as_str().unwrap().split(": ").last(),
+        Some("There is no such finding.")
+    );
+    assert_eq!(error["hint"], Value::Null, "{error}");
     assert_eq!(fixture.seen().len(), 0);
 
     let told = fixture.retest(None, id, "&once=true").await.unwrap();
@@ -1056,7 +1062,7 @@ async fn the_control_tells_a_repair_from_a_server_that_fails() {
             Err(why) => why,
         };
         assert_eq!(told, says, "{cookie} {captured:?} {now:?}");
-        // The same status as a refusal, but the requests went out.
+        // Not the status of a refusal: the requests went out.
         if says.starts_with("The server answered") {
             let error = fixture.retest_by_cli(id).await;
             assert_eq!(error["details"]["status"], 409, "{error}");
@@ -1169,4 +1175,122 @@ async fn a_name_that_went_to_another_account_is_not_taken() {
     let told = fixture.retest(None, id, "").await.unwrap();
     assert_eq!(told["sign_in"], "alice2");
     assert!(fixture.seen().iter().all(|(.., cookie)| cookie == ALICE));
+}
+
+// A key that every client sends says nothing of who it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_went_to_another_account_is_not_taken_for_a_shared_cookie() {
+    let shared = |who: &str| format!("{who}; device_id=3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let (alice, newer, bob) = (shared(ALICE), shared("session=alice-2"), shared(BOB));
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    *fixture.toy.alice.lock().unwrap() = "session=";
+    let attack = fixture.capture("GET", 1002, &alice).await;
+    let control = fixture.capture("GET", 1001, &alice).await;
+    fixture.save_sign_in(control, "alice").await;
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let id = fixture
+        .add(&token, fixture.finding(attack, control, shows))
+        .await
+        .unwrap();
+    let rename = json!({ "from": "alice", "to": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/rename", rename).await;
+    assert_eq!(status, 200, "{text}");
+    let newer = fixture.capture("GET", 1001, &newer).await;
+    fixture.save_sign_in(newer, "alice2").await;
+    let bobs = fixture.capture("GET", 1002, &bob).await;
+    fixture.save_sign_in(bobs, "alice").await;
+    fixture.shop_is(Shop::Open);
+    fixture.retest(None, id, "").await.unwrap();
+    let sent = fixture.seen();
+    assert!(
+        sent.iter().all(|(.., cookie)| *cookie == alice),
+        "it went out as bob"
+    );
+}
+
+// A login can bring a cookie that the sign-in did not have, and the requests of
+// the finding have it with the value of then. A visitor who has the cookie of the
+// device alone is not who sent them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_that_got_one_cookie_more_is_still_the_one_of_a_finding() {
+    const DEVICE: &str = "device_id=3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
+    let with = |session: &str, refresh: &str| {
+        format!("{session}; {DEVICE}; refresh_token={refresh}d2b8e6053112233445566778")
+    };
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let visitor = fixture.capture("GET", 1001, DEVICE).await;
+    fixture.save_sign_in(visitor, "visitor").await;
+    let saved = format!("{ALICE}; {DEVICE}");
+    let saved = fixture.capture("GET", 1001, &saved).await;
+    fixture.save_sign_in(saved, "alice").await;
+    let old = with(ALICE, "1");
+    let attack = fixture.capture("GET", 1002, &old).await;
+    let control = fixture.capture("GET", 1001, &old).await;
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+
+    let newest = "session=a11ce2c9d4e5f60718293a4b5c6d7e8f";
+    for (session, refresh) in [(ALICE_AGAIN, "2"), (newest, "3")] {
+        *fixture.toy.alice.lock().unwrap() = session;
+        let now = with(session, refresh);
+        let newer = fixture.capture("GET", 1001, &now).await;
+        fixture.save_sign_in(newer, "alice").await;
+        fixture.shop_is(Shop::Open);
+        let told = fixture.retest(None, id, "").await.unwrap();
+        assert!(fixture.seen().iter().all(|(.., cookie)| *cookie == now));
+        assert_eq!(
+            (&told["says"], &told["sign_in"]),
+            (&json!("Still there"), &json!("alice"))
+        );
+    }
+}
+
+// The same once the account has newer values, which its browser gets by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_went_to_another_account_is_not_taken_for_an_older_token() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let token = |sub: &str, at: u64| {
+        let claims = json!({ "sub": sub, "iat": at, "exp": at + 300 }).to_string();
+        let head = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let claims = URL_SAFE_NO_PAD.encode(claims);
+        format!("session={head}.{claims}.{claims}")
+    };
+    let (old, new) = (token("alice", 1_760_000_900), token("alice", 1_760_001_200));
+    let theirs = token("bob", 1_760_001_200);
+    let fixture = Fixture::start().await;
+    let agent = fixture.agent();
+    // The shop takes the old one and the new one.
+    *fixture.toy.alice.lock().unwrap() = "session=";
+    let attack = fixture.capture("GET", 1002, &old).await;
+    let control = fixture.capture("GET", 1001, &old).await;
+    fixture.save_sign_in(control, "alice").await;
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&agent, finding).await.unwrap();
+
+    let newer = fixture.capture("GET", 1001, &new).await;
+    fixture.save_sign_in(newer, "alice").await;
+    let rename = json!({ "from": "alice", "to": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/rename", rename).await;
+    assert_eq!(status, 200, "{text}");
+    let bobs = fixture.capture("GET", 1002, &theirs).await;
+    fixture.save_sign_in(bobs, "alice").await;
+
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    let sent = || fixture.seen().into_iter().map(|(.., cookie)| cookie);
+    assert!(sent().all(|cookie| cookie == new), "it went out as bob");
+    assert_eq!(told["sign_in"], "alice2");
+
+    // Alice's sign-in is gone, and the name is still no reason to be Bob.
+    let remove = json!({ "name": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/remove", remove).await;
+    assert_eq!(status, 200, "{text}");
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert!(sent().all(|cookie| cookie == old), "it went out as bob");
+    assert_eq!(told["sign_in"], Value::Null);
 }

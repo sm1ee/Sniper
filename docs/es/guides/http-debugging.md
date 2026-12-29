@@ -426,7 +426,8 @@ colección de Postman, en JSON o YAML. Sus endpoints aparecen en **Map ▸ APIs 
 Not called**
 ([Service Map](../../integrations/service-map.md#api-lists-and-parameters), en
 inglés). Si el archivo no dice en qué host está la API, Sniper pide la dirección
-base (`--base` en la CLI).
+base (`--base` en la CLI). También acepta un esquema GraphQL, el JSON con que un
+servidor responde a una introspección, y pide la dirección de su GraphQL.
 
 ## Leer una transacción
 
@@ -448,6 +449,27 @@ conserva los bytes codificados en lugar de un resultado parcial. `body_size`
 mantiene el tamaño en red; un cuerpo decodificado añade `decoded_body_size` y
 `content_decoded`. Las capturas de versiones anteriores a la 0.3.3 conservan
 sus vistas previas; vuelve a capturar el tráfico para ver el resto.
+
+## Leer el código fuente original
+
+Un source map que contiene el código de la aplicación, o un script que lleva uno
+así dentro, tiene en HTTP una pestaña **Sources** junto a Pretty y Raw. Lista
+los archivos de la aplicación y muestra el que elijas; las bibliotecas aparecen
+al activar un interruptor. `↑` y `↓` recorren la lista, y la búsqueda situada
+bajo el panel busca en el archivo abierto. Si un cuerpo pasa de 10 MB, Pretty,
+Raw y Hex muestran los primeros 10 MB. Desde la CLI, `--sources` lista los
+archivos y `--source` imprime uno:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --sources
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --source src/api/orders.ts
+```
+
+Un navegador solo pide un source map mientras tiene abiertas las herramientas de
+desarrollo. **Map ▸ APIs ▸ Not called ▸ Get them**, o
+`scope service-map get-scripts`, obtiene los de los scripts capturados.
 
 ## Comparar dos respuestas
 
@@ -476,8 +498,8 @@ y acceso a red desactivados.
 **Settings ▸ Display ▸ Load images, styles and fonts in Render** permite obtener
 las imágenes, hojas de estilo y fuentes que referencia la página a través de
 Sniper y de la cadena de proxy. Esas peticiones van al destino y a cualquier
-otro host que mencione la página, y el historial HTTP no las registra. Los
-scripts nunca se ejecutan.
+otro host que mencione la página, pero no a tu servidor OAST, y el historial
+HTTP no las registra. Los scripts nunca se ejecutan.
 
 <a id="findings-in-the-history"></a>
 ## Hallazgos en el historial
@@ -492,6 +514,24 @@ importar en cuántas rutas se encontró: `×42` indica cuántas. Pulsa el númer
 `→` con la fila seleccionada, para desplegarlas debajo, y `←` para plegarlas. La
 fila muestra el hallazgo más grave y, entre los igual de graves, el más
 reciente. Lo que añade el agente o añades tú nunca se agrupa.
+
+[El escáner pasivo](../../integrations/passive-scanner.md) (en inglés) explica
+qué se lista, como código fuente, archivos de configuración con una contraseña o
+archivos del sistema que entregó un servidor.
+
+**Error messages** es lo que dice un servidor cuando falla. La severidad depende
+de lo que se puede hacer con ello:
+
+| Severidad | Qué había en la respuesta |
+| --- | --- |
+| High | Una consola que ejecuta código (Werkzeug, Rails, Struts en modo de desarrollo), o una página con las peticiones de otros visitantes (`trace.axd`, ELMAH, el profiler de Symfony) |
+| Medium | La página de un framework con el código fuente alrededor del error, una barra de herramientas para desarrolladores, un servidor de desarrollo (Vite, webpack, Next.js), un stack trace, o un error de una base de datos o de un motor de plantillas |
+| Low | Un mensaje de error con una ruta del servidor |
+
+Un error que dice que no se pudo abrir un archivo nombrado en la petición es
+Medium, y el hallazgo indica el parámetro. Un artículo, una incidencia o un
+asistente que solo muestra un texto así no recibe ningún hallazgo, y tampoco una
+página que devuelve lo que envió la petición.
 
 **Hide**, o `Delete`, saca de la lista, del recuento y de las marcas en HTTP un
 hallazgo que aquí no significa nada; en una fila plegada, todos los que
@@ -701,6 +741,12 @@ una respuesta, inicia sesión otra vez en el navegador de esa sesión y pulsa
 que se guardó. Los valores están en la carpeta de la sesión y se borran con
 ella.
 
+Un inicio de sesión con un token que nombra su cuenta (un JWT) sigue por sí solo
+al navegador de esa sesión: cuando el navegador recibe un token nuevo, lo lleva
+la siguiente petición en la que Sniper pone ese inicio de sesión, también a
+mitad de un ataque del Fuzzer o de una comprobación. Cualquier otro inicio de
+sesión, y un valor que hayas reescrito tú, queda como está hasta que lo cambies.
+
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
 sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
@@ -762,14 +808,16 @@ escaneo de plantillas o de una comprobación de Sniper que no recibieron un 2xx,
 ni los nombres aleatorios de **Through a cache**, salvo que compruebes una de
 esas peticiones por separado.
 
-Al dueño no se le pregunta dos veces: Sniper reconoce una cuenta guardada por
-sus valores, o por un token (JWT) que nombra la misma cuenta, como el anterior a
-una renovación. Una fila sin nombre junto a **Owner** puede ser de una cuenta
-que también marcaste, así que mira de quién son los datos. Cuando el dueño
-parece tener la sesión cerrada, no recibe un 2xx o recibe un error de GraphQL,
-la fila lo indica y no se pregunta a nadie más. Cada sesión conserva sus últimas
-20 comprobaciones, o menos si suman más de 5000 endpoints. Las peticiones están
-en el historial HTTP.
+Al dueño no se le pregunta dos veces. Sniper reconoce una cuenta guardada por
+sus valores, por una parte de ellos que no tiene ninguna otra cuenta guardada,
+como la cookie de una página sin `Authorization`, o por un token (JWT) que
+nombra la misma cuenta, como el anterior a una renovación. Los valores que tenía
+antes de un **Update** también valen si a su lado había un token así. Una fila
+sin nombre junto a **Owner** puede ser de una cuenta que también marcaste, así
+que mira de quién son los datos. Cuando el dueño parece tener la sesión cerrada,
+no recibe un 2xx o recibe un error de GraphQL, la fila lo indica y no se
+pregunta a nadie más. Cada sesión conserva sus últimas 20 comprobaciones, o
+menos si suman más de 5000 endpoints. Las peticiones están en el historial HTTP.
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
@@ -835,7 +883,8 @@ leer. Si esa lectura no muestra ningún cambio, otra dos segundos después tiene
 que coincidir antes de que el resultado sea **Unchanged**. La escritura nunca
 sale por segunda vez, tampoco cuando no llega respuesta. Si la primera lectura
 no es un 2xx completo, o parece hecha con la sesión cerrada, la escritura no
-sale.
+sale. Un GET capturado antes de que su dueño volviera a iniciar sesión sale con
+el inicio de sesión que hay guardado ahora, y el resultado lo indica.
 
 | Veredicto | Qué significa |
 | --- | --- |
@@ -920,6 +969,7 @@ otra:
 | `x/../1002` en lugar de un ID | El valor se pone en la dirección de otra petición |
 | Una suma en `{{ }}`, `${ }`, `#{ }` y `<%= %>` | Un motor de plantillas la calcula |
 | `<`, `"` y `'` | Vuelven en la página sin escapar |
+| Una dirección de tu servidor OAST, con OAST activado | El servidor abre la dirección o resuelve su host |
 
 Un valor que reacciona se prueba otra vez con otros signos, y tiene que
 reaccionar igual cada vez. Para lo que vuelve sin escapar basta una respuesta.
@@ -930,18 +980,85 @@ funciona, y una comprobación posterior que vuelve a encontrar el fallo pone
 **Still there** en lugar de lo que dijo Retest. **Stop** termina la comprobación
 sin anotar nada.
 
+Una dirección sale en lugar de un valor que es una URL o un nombre de host, o
+cuyo nombre lo sugiere, como `url`, `imageUrl` o `webhook`. Es una petición por
+valor, o dos si el nombre lo sugiere y el valor no es una URL, y una más para
+toda la comprobación: lleva una dirección donde ninguna aplicación la lee, para
+que no cuente un filtro que abre cada dirección que ve. Después, la comprobación
+pregunta al servidor OAST por callbacks durante 10 segundos. Un callback HTTP es
+un hallazgo High; un callback DNS sin más, uno Low, porque un proxy o una
+comprobación de correo también resuelven hosts. Una redirección a la dirección
+no cuenta, ni tampoco una llamada que pasó por Sniper desde este equipo, como la
+de un navegador que muestra la página. Un callback que llega más tarde está en
+**Capture ▸ OAST**, con la petición que lo causó. **Retest** no puede comprobar
+un hallazgo así: elige **Check inputs…** otra vez. Con OAST desactivado, el
+diálogo indica qué valores no se probaron.
+
 `2 values unclear` significa que no se anota nada, por ejemplo porque la página
 cambia por sí sola. Un 403 o 406 ante un signo cuenta como un filtro, no como la
 aplicación. Un 429 o 503 termina la comprobación, igual que tres peticiones
 seguidas sin respuesta.
 
 En un POST, PUT, PATCH o DELETE, cada petición puede cambiar datos, hasta 163
-veces. El diálogo lo advierte antes de que pulses **Check**.
+veces, o 184 con direcciones. El diálogo lo advierte antes de que pulses
+**Check**.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run
 sniper-cli findings check-inputs --request 12 --yes
 sniper-cli findings check-inputs --request 14 --can-change --yes
+```
+
+<a id="guessing-parameters"></a>
+### Adivinar parámetros
+
+Un endpoint puede aceptar parámetros que no muestra ninguna página, script ni
+respuesta, como `debug` o `include_deleted`. Para buscarlos, haz clic derecho en
+un GET o HEAD del historial HTTP y elige **Guess parameters…**. Elige **Query**
+o **Headers**: el diálogo indica cuántos nombres salen y en cuántas peticiones.
+El host tiene que estar en Scope.
+
+Con **Query** salen primero los nombres de esta sesión: los parámetros que
+aceptan otros endpoints del sitio y los campos de sus respuestas JSON. Después
+van unos 1450 que las aplicaciones suelen tener. **Headers** tiene unos 100 que
+leen servidores y frameworks, como `X-Forwarded-Host`. Quedan fuera los nombres
+que inician sesión y los que indican qué hacer, como `delete`.
+
+Cada petición lleva muchos nombres, cada uno con un valor aleatorio como
+`7-k3f0a9c41b7d2e85`. Si la respuesta es otra, Sniper divide el grupo por la
+mitad hasta que queda un nombre. Ese nombre tiene que hacer lo mismo cinco
+veces, junto a uno inventado que no hace nada. Entonces el diálogo dice una de
+estas dos cosas:
+
+- `include_deleted changes the answer`
+- `lang comes back in the page`: su valor aparece en la página, así que mira
+  cómo se escapa
+
+Cada línea abre la petición en el historial HTTP. **Findings** tiene un
+hallazgo Info para el endpoint, con todos los nombres, y otro para sus cabeceras.
+Una ejecución posterior lo reemplaza. Si no se encuentra nada, no se anota nada. Los nombres que solo
+hacen algo juntos no se indican: el resultado dice que puede haberlos.
+
+Si una página cambia por sí sola, como la que lleva un anuncio o una lista en
+orden aleatorio, no se tienen en cuenta ni lo que cambia ni los números, y el
+resultado lo indica. Si se mantiene igual menos de la mitad de la página, solo
+se compara su estado. Si un servidor rechaza todo nombre que no conoce, no se
+puede encontrar nada. Una página que repite su dirección, o que muestra todo lo
+que recibió, no es un obstáculo: un valor solo cuenta como devuelto si aparece
+en ella más veces que el de un nombre inventado en la misma petición.
+
+Una petición de **Headers** lleva un nombre aleatorio en la dirección, así que
+ninguna caché guarda la respuesta para otros. Un 429 o 503 termina la ejecución,
+igual que tres peticiones seguidas sin respuesta, salvo las que averiguan qué
+longitud de dirección acepta el servidor. También termina cuando la petición sin
+cambios recibe una página distinta de la de antes, como la de un filtro situado
+delante: el resultado indica cuántos nombres se habían probado hasta entonces.
+**Stop** también la termina.
+
+```bash
+sniper-cli findings guess-parameters --request 12 --dry-run
+sniper-cli findings guess-parameters --request 12 --yes
+sniper-cli findings guess-parameters --request 12 --in headers --yes
 ```
 
 ### Encontrar la petición que causó un callback
@@ -976,7 +1093,7 @@ ejecuta `session rename --id <id> --name <name> --yes`.
 
 El directorio de datos contiene `certificates/`, `sessions/`,
 `runtime-state.json`, `startup-settings.json` y `ui-settings.json`. Cada
-directorio de sesión contiene `snapshot.json`, `state.json`, `workspace.json`,
+directorio de sesión contiene `snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`,
 `transactions.ndjson`, `transactions.meta.ndjson` y dos archivos `.journal`.
 Sniper lee los cuerpos desde `transactions.ndjson` por desplazamiento en bytes,
 así que no edites estos archivos mientras Sniper esté en ejecución.

@@ -7,7 +7,7 @@ const functions = [
   "splitRawHttpMessage", "parseEditableRawRequest", "parseReplayHttpVersionToken", "headerValue", "editableRequestBodyLength", "decodedBase64Length", "validateRawHttpBodyFraming",
   "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit",
   "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget",
-  "adoptExternalWorkspace", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
+  "adoptExternalWorkspace", "replayTabStripLabel", "replayTabLabel", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
   "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "fuzzerWorkspaceChanged",
   "fuzzerWorkspaceAttackRecordId",
   "adoptExternalReplayLabel", "adoptExternalReplayRequest", "replayTabRequestShape", "replayTabResultShape",
@@ -100,6 +100,7 @@ function fixture() {
     const target = context.getRepeaterTargetConfig(tab);
     els.replayHostInput.value = target.host; els.replayPortInput.value = target.port; els.replaySchemeSelect.value = target.scheme;
     versionSelect.value = context.normalizeReplayHttpVersionMode(tab.httpVersionMode);
+    context.renderedHttpReplayDraftOwner = { tab, sessionId: state.activeSession.id, generation: context.workspaceStateGeneration };
   }
   context.renderReplay = options => { renders.push({ kind: "full", options }); context.ensureRepeaterTab(); syncDom(); };
   context.renderReplayTabs = () => renders.push({ kind: "strip" });

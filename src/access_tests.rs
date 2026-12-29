@@ -8,11 +8,7 @@ use axum::{http::Uri, response::IntoResponse};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::{
-    config::AppConfig,
-    model::{MessageRecord, ACCESS_NOTE},
-    runtime::RuntimeSettingsUpdate,
-};
+use crate::{config::AppConfig, model::MessageRecord, runtime::RuntimeSettingsUpdate};
 
 // No key that a scanner of this repository could take for a real one.
 pub(super) const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
@@ -238,12 +234,230 @@ impl App {
         let mut sent = Vec::new();
         for row in self.session.store.list(&Default::default()).await {
             let record = self.session.store.get(row.id).await.unwrap();
-            if record.notes.iter().any(|note| note == ACCESS_NOTE) {
+            if record.is_a_guess() {
                 let with = credentials(&record.request.headers);
                 sent.push((record, with));
             }
         }
         sent
+    }
+}
+
+type StopsAt = fn(&Method, &Uri, usize) -> axum::response::Response;
+
+/// A run that a window follows and stops while the shop has the request with
+/// the number `at`.
+pub(super) struct Stops {
+    pub(super) app: App,
+    /// Those of the window.
+    pub(super) headers: HeaderMap,
+    at: usize,
+    was: Arc<Mutex<Option<Value>>>,
+}
+
+impl Stops {
+    pub(super) async fn at(at: usize, shop: StopsAt) -> Self {
+        let (id, was) = (Uuid::new_v4(), Arc::<Mutex<Option<Value>>>::default());
+        let state = Arc::new(std::sync::OnceLock::<Arc<AppState>>::new());
+        let (its, count) = (Arc::clone(&state), Arc::new(AtomicUsize::new(0)));
+        let then = Arc::clone(&was);
+        let router = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let now = count.fetch_add(1, Ordering::SeqCst) + 1;
+            let (its, then) = (Arc::clone(&its), Arc::clone(&then));
+            async move {
+                if now == at {
+                    let state = State(Arc::clone(its.get().unwrap()));
+                    let run = follow(state, Method::POST, Path(id)).await;
+                    *then.lock().unwrap() = Some(run.unwrap().0);
+                }
+                shop(&method, &uri, now)
+            }
+        });
+        let app = App::with(router).await;
+        state.set(Arc::clone(&app.state)).ok().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RUN_HEADER, id.to_string().parse().unwrap());
+        Self {
+            app,
+            headers,
+            at,
+            was,
+        }
+    }
+
+    /// Nothing went after the request that was out, the window was told how
+    /// many went before it, and of a run that is over nothing is left.
+    pub(super) async fn went(&self) {
+        let was = self.was.lock().unwrap().clone();
+        assert_eq!(was, Some(json!({ "sent": self.at - 1, "waits": false })));
+        assert_eq!(self.app.sent().await.len(), self.at);
+        assert!(self.app.state.runs.lock().unwrap().is_empty());
+    }
+}
+
+/// The cookie of an account whose token is a new one each few minutes.
+pub(super) fn token(at: u32) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let claims = json!({ "sub": "17", "iat": at, "exp": at + 300 });
+    let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+    format!("at=eyJhbGciOiJIUzI1NiJ9.{claims}.{claims}")
+}
+
+/// A shop where ada has the token of 1, and her browser that of 301 once a check
+/// has sent `after` requests. Also the cookies that came.
+pub(super) async fn renewing(
+    after: usize,
+    shop: fn(&str) -> axum::response::Response,
+) -> (App, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let browser = Arc::new(std::sync::OnceLock::<(
+        Arc<SessionContext>,
+        TransactionRecord,
+    )>::new());
+    let (cookies, waits) = (Arc::clone(&seen), Arc::clone(&browser));
+    let router = axum::Router::new().fallback(move |headers: HeaderMap, uri: Uri| {
+        let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+        let sent = {
+            let mut seen = cookies.lock().unwrap();
+            seen.push(cookie.unwrap_or_default().to_string());
+            seen.len()
+        };
+        let waits = Arc::clone(&waits);
+        async move {
+            if sent == after {
+                let (session, record) = waits.get().unwrap();
+                session.store.insert(record.clone()).await;
+            }
+            shop(uri.path())
+        }
+    });
+    let app = App::with(router).await;
+    app.save("ada", &token(1)).await;
+    let mut other = App::with(axum::Router::new()).await;
+    other.shop = app.shop;
+    let newer = other.walk("/", &[("cookie", &token(301))]).await;
+    let newer = other.session.store.get(newer).await.unwrap();
+    let _ = browser.set((Arc::clone(&app.session), newer));
+    (app, seen)
+}
+
+#[tokio::test]
+async fn the_owner_is_asked_with_the_token_that_the_browser_has_by_now() {
+    let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();
+    let (app, seen) = renewing(1, order).await;
+    let id = app.walk("/orders/1001", &[("cookie", &token(1))]).await;
+    app.check(json!({ "requests": [id], "signed_out": true }))
+        .await;
+    assert_eq!(*seen.lock().unwrap(), [token(1), String::new(), token(301)]);
+}
+
+// Several endpoints are asked at the same time, and wait for each other.
+#[tokio::test]
+async fn a_request_that_waits_its_turn_gets_the_token_of_then() {
+    let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();
+    let (app, seen) = renewing(1, order).await;
+    let mut ids = Vec::new();
+    for path in ["/orders/1001", "/invoices/1001"] {
+        ids.push(app.walk(path, &[("cookie", &token(1))]).await);
+    }
+    let delay = json!({ "min_ms": 300, "max_ms": 300 });
+    app.check(json!({ "requests": ids, "signed_out": true, "delay": delay }))
+        .await;
+    let mut seen = seen.lock().unwrap().clone();
+    seen.retain(|it| !it.is_empty());
+    let new = token(301);
+    assert_eq!(seen, [token(1), new.clone(), new.clone(), new]);
+}
+
+// Nothing in a session cookie tells whose it is, so only the person can say so.
+#[tokio::test]
+async fn a_check_goes_on_with_what_the_person_updated_and_with_nobody_else() {
+    let (old, new) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6f5e4d3c2b1a0f");
+    for is_update in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(tokio::sync::OnceCell::<Arc<App>>::new());
+        let done = Arc::new(tokio::sync::OnceCell::new());
+        let (cookies, waits) = (Arc::clone(&seen), Arc::clone(&shared));
+        let router = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+            let cookie = cookie.unwrap_or_default().to_string();
+            cookies.lock().unwrap().push(cookie);
+            let (waits, done) = (Arc::clone(&waits), Arc::clone(&done));
+            async move {
+                // The first ones wait for it, so what comes later is after it.
+                let app = waits.get().unwrap();
+                done.get_or_init(|| async {
+                    if is_update {
+                        app.walk("/", &[("cookie", new)]).await;
+                        let (sign_ins, store) = (&app.state.sign_ins, &app.session.store);
+                        sign_ins.update("ada", None, store).await.unwrap();
+                    } else {
+                        app.save("ada", new).await;
+                    }
+                })
+                .await;
+                Json(json!({ "id": 1001, "street": "1 Main Street" }))
+            }
+        });
+        let app = Arc::new(App::with(router).await);
+        assert!(shared.set(Arc::clone(&app)).is_ok());
+        app.save("ada", old).await;
+        let mut ids = Vec::new();
+        for at in 0..6 {
+            let path = format!("/orders/{at}/{}", ["a", "b", "c", "d", "e", "f"][at]);
+            ids.push(app.walk(&path, &[("cookie", old)]).await);
+        }
+        app.check(json!({ "requests": ids, "signed_out": true }))
+            .await;
+        let mut seen = seen.lock().unwrap().split_off(AT_ONCE);
+        seen.retain(|it| !it.is_empty());
+        let expected = if is_update { new } else { old };
+        assert!(seen.len() >= 6, "{seen:?}");
+        assert!(seen.iter().all(|it| it == expected), "{is_update} {seen:?}");
+    }
+}
+
+// The column has the name that was asked for, whoever has that name by now.
+#[tokio::test]
+async fn an_account_is_asked_as_who_it_was_when_the_check_began() {
+    let eve = "sid=5e6f7a8b9c0d1e2f3a4b";
+    for is_renamed in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(tokio::sync::OnceCell::<Arc<App>>::new());
+        let (cookies, waits) = (Arc::clone(&seen), Arc::clone(&shared));
+        let router = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+            let is_first = {
+                let mut cookies = cookies.lock().unwrap();
+                cookies.push(cookie.unwrap_or_default().to_string());
+                cookies.len() == 1
+            };
+            let waits = Arc::clone(&waits);
+            async move {
+                let app = waits.get().unwrap();
+                if is_first && is_renamed {
+                    app.state.sign_ins.rename("bob", "robert").await.unwrap();
+                }
+                if is_first {
+                    app.save("bob", eve).await;
+                }
+                Json(json!({ "id": 1001, "street": "1 Main Street" }))
+            }
+        });
+        let app = Arc::new(App::with(router).await);
+        assert!(shared.set(Arc::clone(&app)).is_ok());
+        app.save("ada", ADA).await;
+        app.save("bob", BOB).await;
+        let id = app.walk("/orders/1001", &[("cookie", ADA)]).await;
+        let check = app.check(json!({ "requests": [id], "as": ["bob"] })).await;
+        let bob = &check.rows[0].accounts["bob"];
+        let why = "bob was saved again or removed".to_string();
+        let expected = match is_renamed {
+            true => (vec![ADA, BOB, ADA], (Some(Verdict::Same), None)),
+            false => (vec![ADA, ADA], (Some(Verdict::Unclear), Some(why))),
+        };
+        assert_eq!(*seen.lock().unwrap(), expected.0);
+        assert_eq!((bob.verdict, bob.why.clone()), expected.1);
     }
 }
 

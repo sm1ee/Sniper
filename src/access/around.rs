@@ -23,14 +23,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    credentials, is_conditional, named, random_name, session_load_error,
+    credentials, ended_early, is_conditional, named, random_name, session_load_error,
     verdict::{graphql_error, in_body, is_time_spent, judge, visible, Verdict, SIGNED_OUT},
     wait_for, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
-    model::{HeaderRecord, TrafficKind, TransactionRecord},
+    model::{EditableRequest, HeaderRecord, TrafficKind, TransactionRecord, AROUND_NOTE},
     recheck::{asks_password, is_cut},
     response_changes::{compare, text, Change, Stopped},
     scanner::percent_decode,
@@ -230,7 +230,7 @@ impl TryAround {
     ) -> Result<Plan, String> {
         let id = named(session, &self.request).await?;
         let captured = session.store.get(id).await;
-        let captured = captured.ok_or("This request is no longer in HTTP.")?;
+        let captured = captured.ok_or("This session has no such request.")?;
         let is_read = matches!(captured.method.as_str(), "GET" | "HEAD")
             && matches!(captured.kind, TrafficKind::Http)
             && captured.path.starts_with('/');
@@ -245,10 +245,9 @@ impl TryAround {
         let place = place_of(&captured)?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
-        let sign_in = state.sign_ins.carried(&request.headers, &place);
+        let sign_in = state.sign_ins.had(&request.headers, &place);
         if let Some(name) = &sign_in {
-            let values = state.sign_ins.headers(name, &place)?;
-            sign_ins::renew(&mut request.headers, &values);
+            sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
         }
         let refused = AtOnceRequest {
             request,
@@ -580,6 +579,8 @@ struct Run {
     sender: Sender,
     plan: Plan,
     sent: usize,
+    /// The sign-in of the plan.
+    who: Option<Uuid>,
 }
 
 /// The ways in a row without an answer that end a check. Each can take as long as
@@ -607,6 +608,10 @@ impl Run {
         }
     }
 
+    async fn renewed(&self, request: &EditableRequest) -> EditableRequest {
+        sign_ins::renewed(&self.sender.state, self.who, &self.plan.place, request).await
+    }
+
     async fn go(mut self) -> Result<Outcome, String> {
         let refused = self.plan.refused.clone();
         let (ways, most) = (self.plan.ways(), self.plan.sends());
@@ -623,7 +628,7 @@ impl Run {
         let first = match self.send(&refused).await {
             Ok(first) => first,
             Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
-            Err(why) => return Ok(ended(&self, format!("Stopped: {why}"))),
+            Err(why) => return Ok(ended(&self, ended_early("", &why, self.sent))),
         };
         if let Some(why) = self.plan.not_refused(&first, self.plan.status) {
             return Ok(ended(&self, why));
@@ -637,7 +642,10 @@ impl Run {
         let gave = Arc::new(given_to_others(&self.sender.session, &self.plan).await);
         let was = refusal.status.unwrap_or_default();
         let (mut tried, mut stopped, mut silent) = (0, None, 0);
-        for pair in pairs {
+        for mut pair in pairs {
+            for asks in [&mut pair.asks, &mut pair.nowhere] {
+                asks.request = self.renewed(&asks.request).await;
+            }
             match self.ask(&pair, &refusal, &gave).await {
                 Ok(((came, why, same_as), answer)) => {
                     // Its row has a status all the same: the 502 of Sniper.
@@ -671,6 +679,8 @@ impl Run {
             // One server of several may refuse nothing, and its turn comes.
             let is_through = answers.iter().any(Tried::is_through);
             let times = if is_through { TURNS } else { 1 };
+            self.plan.refused.request = self.renewed(&refused.request).await;
+            let refused = self.plan.refused.clone();
             for _ in 0..times.min(most - self.sent) {
                 match self.send(&refused).await {
                     Ok(last) => {
@@ -685,7 +695,8 @@ impl Run {
                 }
             }
         }
-        let stopped = stopped.map(|why| format!("Stopped after {tried} of {ways} ways: {why}"));
+        let done = format!("{tried} of {ways} ways");
+        let stopped = stopped.map(|why| ended_early(&done, &why, self.sent));
         Ok(Outcome {
             says: in_words(ways, &answers, stopped),
             ways,
@@ -819,8 +830,10 @@ async fn checked(
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
-    wait_for(state, session, headers, |sender| async move {
+    wait_for(state, session, headers, AROUND_NOTE, |sender| async move {
+        let sign_in = plan.sign_in.as_ref();
         let run = Run {
+            who: sign_in.and_then(|name| sender.state.sign_ins.id(name, &plan.place)),
             sender,
             plan,
             sent: 0,

@@ -17,7 +17,7 @@ use rustls::{
 use sniper::{
     config::AppConfig,
     fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
-    model::{EditableRequest, HeaderRecord, TransactionRecord},
+    model::{EditableRequest, EditableResponse, HeaderRecord, TransactionRecord},
     proxy::{send_replay_request, serve_proxy},
     runtime::RuntimeSettingsUpdate,
     state::AppState,
@@ -109,7 +109,7 @@ async fn origin() -> Origin {
     Origin { addr, seen }
 }
 
-async fn tls_origin() -> Origin {
+fn self_signed_acceptor() -> TlsAcceptor {
     let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -123,7 +123,11 @@ async fn tls_origin() -> Origin {
                 )),
             )
             .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    TlsAcceptor::from(Arc::new(config))
+}
+
+async fn tls_origin() -> Origin {
+    let acceptor = self_signed_acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -885,13 +889,56 @@ async fn an_edit_on_a_connection_that_is_signed_in_is_said_to_leave_a_transfer_e
     );
 }
 
-// A response that Intercept changed is kept beside what the server sent, for
-// the scan to judge the server by. What the server sent has headers and a body
-// and no status, so the record keeps that too when the edit changes it.
+// hyper keeps to HTTP/1.0 on a connection whose last answer was that. The next
+// request then went out as HTTP/1.0 with a `connection: keep-alive` that nobody
+// wrote, and one in chunks without its body, while its row said HTTP/1.1.
 #[tokio::test]
-async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() {
-    let origin = origin().await;
-    let (state, proxy) = start_proxy("wire-edited-status").await;
+async fn a_request_after_an_http_1_0_answer_goes_out_as_it_came() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let (heads, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let heads = heads.clone();
+            tokio::spawn(async move {
+                loop {
+                    let head = read_request(&mut stream).await;
+                    if head.is_empty() {
+                        break;
+                    }
+                    heads.send(head).unwrap();
+                    let answer =
+                        b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi";
+                    stream.write_all(answer).await.unwrap();
+                }
+            });
+        }
+    });
+    let (_state, proxy) = start_proxy("wire-after-http-1-0").await;
+    for path in ["/first", "/second"] {
+        let request = format!(
+            "GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+        );
+        let answer = through_proxy(proxy, request).await;
+        assert!(answer.ends_with("hi"), "{answer}");
+        let head = String::from_utf8(seen.recv().await.unwrap()).unwrap();
+        assert!(
+            head.starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+            "{head}"
+        );
+        assert!(!head.contains("keep-alive"), "{head}");
+    }
+}
+
+/// What a client got of the answer of `origin` to `path`, after `edit` in Intercept.
+async fn edited_in_intercept(
+    state: &AppState,
+    proxy: SocketAddr,
+    origin: SocketAddr,
+    path: &str,
+    edit: impl FnOnce(&mut EditableResponse),
+) -> Vec<u8> {
     let session = state.session().await;
     session
         .runtime
@@ -902,13 +949,11 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         })
         .await
         .unwrap();
-    let authority = origin.addr;
-    let client = tokio::spawn(through_proxy(
-        proxy,
-        format!(
-            "GET http://{authority}/edited HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
-        ),
-    ));
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let request = format!(
+        "GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
     let mut held = Vec::new();
     for _ in 0..3_000 {
         held = session.intercepts.list().await;
@@ -933,26 +978,62 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let answer = answers.first().expect("the answer is held");
-    let mut response = session
-        .response_intercepts
-        .get(answer.id)
-        .await
-        .unwrap()
-        .response;
-    assert_eq!(response.status, 200);
-    response.status = 404;
-    session
-        .response_intercepts
-        .forward(answer.id, response, true)
-        .await
-        .unwrap();
-    let received = client.await.unwrap();
-    assert!(received.starts_with("HTTP/1.1 404"), "{received}");
+    let answers = &session.response_intercepts;
+    let mut response = answers.get(answer.id).await.unwrap().response;
+    edit(&mut response);
+    answers.forward(answer.id, response, true).await.unwrap();
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut got)).await;
+    got
+}
+
+// A response that Intercept changed is kept beside what the server sent, for
+// the scan to judge the server by. What the server sent has headers and a body
+// and no status, so the record keeps that too when the edit changes it.
+#[tokio::test]
+async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-edited-status").await;
+    let received = edited_in_intercept(&state, proxy, origin.addr, "/edited", |response| {
+        assert_eq!(response.status, 200);
+        response.status = 404;
+    })
+    .await;
+    assert!(
+        received.starts_with(b"HTTP/1.1 404"),
+        "{}",
+        String::from_utf8_lossy(&received)
+    );
     let record = record_for(&state, "/edited").await;
     assert_eq!(
         (record.status, record.original_status),
         (Some(404), Some(200))
     );
+}
+
+// An edit of one header sent the others on as the editor shows them, with
+// U+FFFD in place of each byte that is not UTF-8. An edited request keeps them.
+#[tokio::test]
+async fn an_edited_response_keeps_the_bytes_that_are_not_utf_8() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await;
+        let answer = b"HTTP/1.1 200 OK\r\nX-Name: caf\xe9\r\nX-Name: caf\xe8\r\nX-Other: \xe9\r\nContent-Length: 2\r\n\r\nhi";
+        stream.write_all(answer).await.unwrap();
+    });
+    let (state, proxy) = start_proxy("wire-edited-bytes").await;
+    let received = edited_in_intercept(&state, proxy, origin, "/bytes", |response| {
+        let other = response.headers.iter_mut().find(|it| it.name == "x-other");
+        other.unwrap().value = "\u{e9}".into();
+    })
+    .await;
+    let has = |line: &[u8]| received.windows(line.len()).any(|part| part == line);
+    let shown = String::from_utf8_lossy(&received);
+    assert!(has(b"X-Name: caf\xe9\r\nX-Name: caf\xe8\r\n"), "{shown}");
+    // What was typed goes out as that.
+    assert!(has("X-Other: \u{e9}\r\n".as_bytes()), "{shown}");
 }
 
 // The request went out and the server answered. Intercept holds the answer,
@@ -1361,4 +1442,75 @@ async fn a_replay_send_that_is_cancelled_while_it_connects_keeps_its_row() {
 
     let record = record_for(&state, "/not-sent").await;
     assert_eq!((record.status, record.response.is_none()), (None, true));
+}
+
+// Many servers end a TLS connection without saying so in TLS (close_notify),
+// and rustls gives that another error than the end of a plain connection. The
+// request that met such an end got a 502, where a browser sends it again, and
+// the row did not have what came of an answer.
+#[tokio::test]
+async fn a_tls_connection_that_ends_without_a_word_is_one_that_closed() {
+    let acceptor = self_signed_acceptor();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let told = seen.clone();
+    // Each connection answers one request, begins an answer to `/half` and
+    // hangs up on any other, always without a close_notify.
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, told) = (acceptor.clone(), told.clone());
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                for turn in 0.. {
+                    let request = String::from_utf8(read_request(&mut stream).await).unwrap();
+                    if request.is_empty() {
+                        return;
+                    }
+                    let path = request.split(' ').nth(1).unwrap().to_string();
+                    told.lock().unwrap().push(path.clone());
+                    let answer = match (&*path, turn) {
+                        ("/half", _) => "HTTP/1.1 200 OK\r\nX-Shop: to",
+                        (_, 0) => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld",
+                        _ => return,
+                    };
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+                    if path == "/half" {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let (state, proxy) = start_proxy("no-close-notify").await;
+    let get = |path: &str| {
+        format!(
+            "GET https://{address}{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    for path in ["/first", "/second"] {
+        let answer = through_proxy(proxy, get(path)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+        // The connection goes back to the pool when the body is read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(*seen.lock().unwrap(), ["/first", "/second", "/second"]);
+    let notes = record_for(&state, "/second").await.notes;
+    assert!(
+        notes[0].ends_with("the request was sent again."),
+        "{notes:?}"
+    );
+
+    // One that began to answer has taken the request: it is asked once.
+    let answer = through_proxy(proxy, get("/half")).await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let row = record_for(&state, "/half").await;
+    let shown = row.response.unwrap().body_preview;
+    assert!(shown.ends_with("HTTP/1.1 200 OK\r\nX-Shop: to"), "{shown}");
+    let half = |path: &&String| *path == "/half";
+    assert_eq!(seen.lock().unwrap().iter().filter(half).count(), 1);
+    assert!(!row.notes[0].contains("sent again"), "{:?}", row.notes);
 }

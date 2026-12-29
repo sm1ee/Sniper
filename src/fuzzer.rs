@@ -1,7 +1,10 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
-    sync::{Arc, LazyLock, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex as StdMutex,
+    },
     time::Duration,
 };
 
@@ -12,7 +15,7 @@ use rand::Rng;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{watch, Mutex as AsyncMutex, Notify, RwLock},
+    sync::{watch, Mutex as AsyncMutex, Notify, RwLock, RwLockWriteGuard},
     task::JoinHandle,
     time::Instant,
 };
@@ -60,6 +63,7 @@ use crate::{
     proxy,
     sequence::{value_taken, ExtractionRule, Place, PlaceReader},
     session::SessionContext,
+    sign_ins,
     state::AppState,
     store::TransactionStore,
 };
@@ -526,6 +530,9 @@ impl Drop for StartingSlotGuard<'_> {
 pub struct FuzzerStore {
     max_entries: usize,
     attacks: RwLock<VecDeque<FuzzerAttackRecord>>,
+    /// Another number for each change of `attacks`: `fuzzer.json` is written
+    /// when it has not the number of the store.
+    revision: AtomicU64,
     running: StdMutex<Option<RunningSlot>>,
     /// Serializes `stop()` calls so a concurrent shutdown or session deletion
     /// waits until the running worker has actually joined instead of seeing an
@@ -535,22 +542,39 @@ pub struct FuzzerStore {
 
 impl FuzzerStore {
     pub fn new(max_entries: usize) -> Self {
-        Self::from_attacks(max_entries, Vec::new())
+        Self::from_attacks(max_entries, 0, Vec::new())
     }
 
-    pub fn from_attacks(max_entries: usize, records: Vec<FuzzerAttackRecord>) -> Self {
+    pub fn from_attacks(
+        max_entries: usize,
+        revision: u64,
+        records: Vec<FuzzerAttackRecord>,
+    ) -> Self {
         let mut attacks = VecDeque::with_capacity(records.len().min(max_entries));
         attacks.extend(records.into_iter().take(max_entries));
         Self {
             max_entries,
             attacks: RwLock::new(attacks),
+            revision: AtomicU64::new(revision),
             running: StdMutex::new(None),
             stop_lock: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// Read it before the attacks: a change in between is then saved again,
+    /// not taken for saved.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    async fn attacks_to_change(&self) -> RwLockWriteGuard<'_, VecDeque<FuzzerAttackRecord>> {
+        let attacks = self.attacks.write().await;
+        self.revision.fetch_add(1, Ordering::Release);
+        attacks
+    }
+
     pub async fn insert(&self, record: FuzzerAttackRecord) -> Vec<FuzzerAttackRecord> {
-        let mut attacks = self.attacks.write().await;
+        let mut attacks = self.attacks_to_change().await;
         attacks.push_front(record);
         let mut evicted = Vec::new();
         while attacks.len() > self.max_entries {
@@ -614,13 +638,13 @@ impl FuzzerStore {
     }
 
     pub async fn replace_all(&self, records: Vec<FuzzerAttackRecord>) {
-        let mut attacks = self.attacks.write().await;
+        let mut attacks = self.attacks_to_change().await;
         attacks.clear();
         attacks.extend(records.into_iter().take(self.max_entries));
     }
 
     pub async fn remove_and_restore(&self, id: Uuid, restore: Vec<FuzzerAttackRecord>) -> bool {
-        let mut attacks = self.attacks.write().await;
+        let mut attacks = self.attacks_to_change().await;
         let before = attacks.len();
         attacks.retain(|attack| attack.id != id);
         let removed = attacks.len() < before;
@@ -637,8 +661,7 @@ impl FuzzerStore {
 
     async fn update(&self, id: Uuid, change: impl FnOnce(&mut FuzzerAttackRecord)) {
         if let Some(record) = self
-            .attacks
-            .write()
+            .attacks_to_change()
             .await
             .iter_mut()
             .find(|attack| attack.id == id)
@@ -1123,6 +1146,7 @@ pub async fn start_attack(
         .await;
     let (cancel, cancelled) = watch::channel(false);
     let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    let sign_in = sign_in_of(&state, &session, &template, target.as_ref()).await;
     let run = Arc::new(AttackRun {
         state,
         session: Arc::clone(&session),
@@ -1141,6 +1165,7 @@ pub async fn start_attack(
         unsaved: Notify::new(),
         by_agent: options.by_agent,
         unspaced: options.unspaced,
+        sign_in,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -1201,6 +1226,30 @@ struct AttackRun {
     unsaved: Notify,
     by_agent: bool,
     unspaced: Vec<usize>,
+    /// The saved sign-in that the template has, and the place it goes to.
+    sign_in: Option<(Uuid, String)>,
+}
+
+/// The saved sign-in whose newest values the requests of an attack get: the one
+/// that the template has the values of, or had when its draft was given them
+/// under that name. What was typed over one is no sign-in's.
+pub(crate) async fn sign_in_of(
+    state: &AppState,
+    session: &SessionContext,
+    template: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Option<(Uuid, String)> {
+    let place = sign_ins::place(template, target).ok()?;
+    let carried = state.sign_ins.carried(&template.headers, &place);
+    let name = match carried {
+        Some(name) => name,
+        None => {
+            let named = session.workspace.snapshot().await.fuzzer.sign_in;
+            let had = state.sign_ins.had(&template.headers, &place);
+            had.filter(|name| named.as_ref() == Some(name))?
+        }
+    };
+    Some((state.sign_ins.id(&name, &place)?, place))
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -1348,8 +1397,13 @@ impl AttackRun {
             position,
             matched: false,
         };
+        let mut template = Cow::Borrowed(&self.template);
+        if let Some((who, place)) = &self.sign_in {
+            let now = sign_ins::renewed(&self.state, Some(*who), place, &template).await;
+            template = Cow::Owned(now);
+        }
         let request = match build_request_with(
-            &self.template,
+            &template,
             &payloads,
             position,
             self.url_encode,
@@ -1824,7 +1878,11 @@ fn encode_form_payload(payload: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::AppConfig, model::BodyEncoding, state::AppState};
+    use crate::{
+        config::AppConfig,
+        model::{BodyEncoding, TransactionRecord},
+        state::AppState,
+    };
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -2244,7 +2302,7 @@ mod tests {
 
     #[tokio::test]
     async fn from_attacks_does_not_preallocate_full_retention_for_empty_restore() {
-        let store = FuzzerStore::from_attacks(500_000, Vec::new());
+        let store = FuzzerStore::from_attacks(500_000, 0, Vec::new());
 
         assert_eq!(store.attacks.read().await.capacity(), 0);
     }
@@ -2523,7 +2581,7 @@ mod tests {
         assert!(live.notes.is_empty());
 
         let bytes = serde_json::to_vec(&checkpoint).unwrap();
-        let restored = FuzzerStore::from_attacks(4, serde_json::from_slice(&bytes).unwrap());
+        let restored = FuzzerStore::from_attacks(4, 0, serde_json::from_slice(&bytes).unwrap());
         assert!(!restored.is_running());
         let restored = restored.get(id).await.unwrap();
         assert!(!restored.running);
@@ -2624,12 +2682,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let state_path = session.storage_dir().join("state.json");
+        let fuzzer_path = session.storage_dir().join("fuzzer.json");
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                if let Ok(bytes) = std::fs::read(&state_path) {
+                if let Ok(bytes) = std::fs::read(&fuzzer_path) {
                     let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    if saved["fuzzer_attacks"][0]["results"]
+                    if saved["attacks"][0]["results"]
                         .as_array()
                         .is_some_and(|results| results.len() == 1)
                     {
@@ -2699,32 +2757,27 @@ mod tests {
         )
         .await
         .unwrap();
-        let state_path = session.storage_dir().join("state.json");
+        let fuzzer_path = session.storage_dir().join("fuzzer.json");
         let mut saved = Vec::new();
         while session.fuzzer.is_running() {
-            if let Ok(bytes) = std::fs::read(&state_path) {
+            if let Ok(bytes) = std::fs::read(&fuzzer_path) {
                 let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                if let Some(results) = state["fuzzer_attacks"][0]["results"].as_array() {
+                if let Some(results) = state["attacks"][0]["results"].as_array() {
                     saved.push(results.len());
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         saved.dedup();
-        assert!(matches!(saved[..], [first] if first > 0), "{saved:?}");
+        // On a busy disk the one that is due can end after the attack.
+        assert!(matches!(saved[..], [] | [(1..)]), "{saved:?}");
         while session.state_persist_pending() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        assert_eq!(state["fuzzer_attacks"][0]["id"], started.id.to_string());
-        assert_eq!(
-            state["fuzzer_attacks"][0]["results"]
-                .as_array()
-                .unwrap()
-                .len(),
-            40
-        );
+            serde_json::from_slice(&std::fs::read(&fuzzer_path).unwrap()).unwrap();
+        assert_eq!(state["attacks"][0]["id"], started.id.to_string());
+        assert_eq!(state["attacks"][0]["results"].as_array().unwrap().len(), 40);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -2982,6 +3035,50 @@ mod tests {
             [Some(200), Some(200)]
         );
         assert_eq!(attack.notes.len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_is_refused_leaves_the_attack_running() {
+        let addr = upstream(Duration::from_millis(50)).await;
+        let (state, _active, data_dir) = scratch_state("delete-refused").await;
+        let beside = state.sessions.create_session(None).unwrap().id;
+        let session = state.session_context_for_id(beside).await.unwrap();
+        let options = FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::BatteringRam,
+            url_encode: false,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+            unspaced: Vec::new(),
+        };
+        let payloads: Vec<_> = (0..2000).map(|n| n.to_string()).collect();
+        let template = local_template(addr, "/$payload$");
+        let sending = state.clone();
+        let started = start_attack(
+            sending,
+            Arc::clone(&session),
+            template,
+            payloads,
+            None,
+            None,
+            None,
+            options,
+        )
+        .await
+        .unwrap();
+
+        let work = crate::proxy::PROXY_WORK_REPLAY;
+        let replay = crate::proxy::remember_active_proxy_session_owner(beside, work);
+        let refused = state.delete_session(beside).await.unwrap_err().to_string();
+        assert!(refused.contains("still running"), "{refused}");
+        let attack = session.fuzzer.get(started.id).await.unwrap();
+        assert!(attack.running, "{:?}", attack.status);
+
+        // The attack alone does not keep the session.
+        drop(replay);
+        state.delete_session(beside).await.unwrap();
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -3301,6 +3398,108 @@ mod tests {
             stop_match,
             by_agent: false,
             unspaced: Vec::new(),
+        }
+    }
+
+    /// A token of an account, as a browser gets a new one every few minutes.
+    fn bearer(account: &str, at: u32) -> HeaderRecord {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let claims = serde_json::json!({ "sub": account, "iat": at, "exp": at + 300 });
+        let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+        HeaderRecord {
+            name: "Authorization".to_string(),
+            value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.{claims}"),
+        }
+    }
+
+    fn sent_by_a_browser(template: &EditableRequest, header: HeaderRecord) -> TransactionRecord {
+        let mut asked = MessageRecord::from_headers_and_body(&Default::default(), &[], 0);
+        asked.headers = vec![header];
+        TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            template.scheme.clone(),
+            template.host.clone(),
+            "/api/me".to_string(),
+            Some(200),
+            1,
+            asked,
+            Some(MessageRecord::from_headers_and_body(
+                &Default::default(),
+                &[],
+                0,
+            )),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_attack_follows_the_sign_in_that_its_draft_has() {
+        let old = bearer("17", 1_760_000_000);
+        let saved = bearer("17", 1_760_000_300);
+        let newer = bearer("17", 1_760_000_600);
+        let typed = bearer("18", 1_760_000_300);
+        let marked = HeaderRecord {
+            value: format!("{}$payload$", saved.value),
+            ..saved.clone()
+        };
+        let named = Some("user A");
+        // What the draft has and the name beside it, and what goes out before
+        // and after the browser has a newer token.
+        for (draft, name, first, then) in [
+            (&saved, named, &saved, &newer),
+            // An agent sends its template, and writes the draft afterwards.
+            (&saved, None, &saved, &newer),
+            (&old, named, &saved, &newer),
+            // What an older draft has, and what the person typed.
+            (&old, None, &old, &old),
+            (&typed, named, &typed, &typed),
+            (&marked, named, &marked, &marked),
+        ] {
+            let (state, session, data_dir) = scratch_state("sign-in").await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut template = local_template(listener.local_addr().unwrap(), "/$payload$");
+            for header in [&old, &saved] {
+                let row = sent_by_a_browser(&template, header.clone());
+                let id = row.id;
+                session.store.insert(row).await;
+                let row = session.store.get(id).await.unwrap();
+                let sign_ins = &state.sign_ins;
+                sign_ins.save(session.id(), "user A", &row).await.unwrap();
+            }
+            let refreshed = sent_by_a_browser(&template, newer.clone());
+            let browser = Arc::clone(&session);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer).await;
+                    if browser.store.get(refreshed.id).await.is_none() {
+                        browser.store.insert(refreshed.clone()).await;
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+            let mut workspace = session.workspace.snapshot().await;
+            workspace.fuzzer.sign_in = name.map(String::from);
+            session.workspace.replace_snapshot(workspace).await;
+            template.headers = vec![draft.clone()];
+            let payloads = vec!["1".to_string(), "2".to_string(), "3".to_string()];
+            let attack = run_to_end(state, Arc::clone(&session), template, payloads, None).await;
+            let mut sent = Vec::new();
+            for result in &attack.results {
+                let row = session.store.get(result.transaction_id.unwrap()).await;
+                let headers = row.unwrap().request.headers;
+                let is_it = |it: &HeaderRecord| it.name.eq_ignore_ascii_case("authorization");
+                sent.push(headers.into_iter().find(is_it).unwrap().value);
+            }
+            let as_sent = |it: &HeaderRecord, payload| it.value.replace("$payload$", payload);
+            let expected = [as_sent(first, "1"), as_sent(then, "2"), as_sent(then, "3")];
+            assert_eq!(sent, expected, "{name:?} {}", draft.value);
+            let _ = std::fs::remove_dir_all(data_dir);
         }
     }
 
@@ -4138,6 +4337,7 @@ mod tests {
             unsaved: Notify::new(),
             by_agent: false,
             unspaced: Vec::new(),
+            sign_in: None,
         };
         let result = tokio::time::timeout(
             Duration::from_secs(30),

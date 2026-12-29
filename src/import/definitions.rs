@@ -1,5 +1,5 @@
-//! API definitions that a person imported: OpenAPI, Swagger and Postman. Their
-//! endpoints are kept with the session, and Not called reads them there.
+//! API definitions that a person imported: OpenAPI, Swagger, Postman and the
+//! schema of a GraphQL. Their endpoints are kept with the session, and Not called reads them there.
 
 use std::{cell::Cell, path::Path, sync::Arc};
 
@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{postman, File};
 use crate::{
-    not_called::{described, distinct, Named, MAX_ENDPOINTS},
+    not_called::{described, distinct, schema, Named, MAX_ENDPOINTS},
     session::SessionContext,
 };
 
@@ -34,7 +34,19 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
         .get("collection")
         .filter(|it| it.is_object())
         .unwrap_or(file);
+    if let Some(schema) = schema::of(file) {
+        let Some(base) = base else {
+            return Some(File::NoHost { is_schema: true });
+        };
+        let (endpoints, unread) = schema::listed(schema, base, &Cell::default());
+        return Some(File::Endpoints(endpoints, unread, 0));
+    }
     let has_no_host = Cell::new(false);
+    // The paths of an API stand below its address, and a query does not.
+    let base = base.cloned().map(|mut base| {
+        base.set_query(None);
+        base
+    });
     let place = |address: &str| {
         let whole = match address.strip_prefix("//") {
             Some(rest) => Url::parse(&format!("https://{rest}")),
@@ -44,7 +56,7 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
             return matches!(whole.scheme(), "http" | "https").then_some(whole);
         }
         has_no_host.set(true);
-        let base = base?.clone();
+        let base = base.clone()?;
         // `/` says nothing that the person who gave the address did not say.
         let is_more = !address.trim_matches('/').is_empty();
         Some(
@@ -60,7 +72,7 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
         described(file, place, &Cell::default())?
     };
     if has_no_host.get() && base.is_none() {
-        return Some(File::NoHost);
+        return Some(File::NoHost { is_schema: false });
     }
     let all = endpoints.len();
     let mut endpoints = distinct(endpoints);
@@ -70,7 +82,8 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
     Some(File::Endpoints(endpoints, unread, repeated))
 }
 
-/// Keeps one. The same file again takes the place of the first.
+/// Keeps one. The same file again takes the place of the first, and so does
+/// another schema of the same GraphQL.
 pub(super) async fn add(session: &Arc<SessionContext>, new: Definition) -> anyhow::Result<()> {
     change(session, |all| {
         let origins = |of: &Definition| {
@@ -79,7 +92,14 @@ pub(super) async fn add(session: &Arc<SessionContext>, new: Definition) -> anyho
             origins.dedup();
             origins
         };
-        all.retain(|it| it.name != new.name || origins(it) != origins(&new));
+        let graphql = |of: &Definition| {
+            let first = of.endpoints.first().filter(|it| it.by_field)?;
+            Some(first.address())
+        };
+        all.retain(|it| match (graphql(it), graphql(&new)) {
+            (None, None) => it.name != new.name || origins(it) != origins(&new),
+            (at, new) => at != new,
+        });
         all.push(new);
     })
     .await

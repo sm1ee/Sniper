@@ -60,3 +60,11 @@ test("the fields that take hosts carry the note, hidden", () => {
   }
   assert.match(web("app.js"), /document\.addEventListener\("input", showPortNote\)/);
 });
+
+// "All hosts" says what an empty field means, so an example beside it read as a host left out.
+test("each empty scope field says what empty means", () => {
+  const html = web("index.html");
+  for (const [id, says] of [["targetScopeEditor", "All hosts"], ["targetScopeExcludeEditor", "None"]]) {
+    assert.ok(html.includes(`<textarea id="${id}" rows="4" placeholder="${says}"></textarea>`), id);
+  }
+});

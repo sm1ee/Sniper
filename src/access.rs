@@ -5,15 +5,18 @@
 //! in HTTP history.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -37,7 +40,7 @@ use crate::{
     proxy::{try_send_replay_request_for_session, SentFrom},
     scanner::percent_decode,
     session::SessionContext,
-    sign_ins::{looks_signed_out, of, put_as},
+    sign_ins::{looks_signed_out, of, put_as, renewed},
     state::AppState,
 };
 
@@ -45,6 +48,7 @@ pub(crate) mod around;
 mod cache;
 pub(crate) mod change;
 pub(crate) mod inputs;
+pub(crate) mod params;
 pub(crate) mod plan;
 pub mod verdict;
 
@@ -315,7 +319,7 @@ fn random_name() -> String {
 }
 
 /// Whether such a name stands in a path.
-fn has_random_name(path: &str) -> bool {
+pub(crate) fn has_random_name(path: &str) -> bool {
     let is_one = |part: &str| {
         let digits = part.strip_prefix('k').unwrap_or_default();
         digits.len() == 15 && digits.bytes().all(|it| it.is_ascii_hexdigit())
@@ -657,9 +661,20 @@ fn is_kept(it: &AccessAnswer) -> bool {
     is_turned_away || matches!(it.verdict, Some(Verdict::Refused | Verdict::Different))
 }
 
-/// "Not sent: …." of a check, or "Stopped: ….". A refusal is a sentence already.
+/// "Not sent: …." of a check. A refusal is a sentence already.
 fn with_why(what: &str, why: &str) -> String {
     format!("{what}: {}.", why.trim_end_matches('.'))
+}
+
+/// How the result of a check begins that ended early: "Stopped after 8 of 23
+/// ways: the server answers 429". `done` is empty where it had only begun.
+fn ended_early(done: &str, why: &str, sent: usize) -> String {
+    let why = why.trim_end_matches('.');
+    match done {
+        _ if why == STOPPED => format!("Stopped after {}", count_of(sent, "request")),
+        "" => format!("Stopped: {why}"),
+        _ => format!("Stopped after {done}: {why}"),
+    }
 }
 
 /// Without these the server would say that nothing has changed, and no more.
@@ -763,7 +778,12 @@ impl Run {
         );
         request.headers.retain(|header| !is_conditional(header));
 
-        let owner = self.send(&request, record.id).await;
+        // A token can be renewed while a request waits for its turn.
+        let as_owner = || async {
+            self.turn().await;
+            renewed(&self.state, endpoint.who, place, &request).await
+        };
+        let owner = self.send(&as_owner().await, record.id).await;
         row.not_judged = owner.no_measure();
         row.owner_answer = Some(owner.answer.clone());
         if row.not_judged.is_some() {
@@ -774,15 +794,25 @@ impl Run {
         let mut others = Vec::new();
         for who in whom {
             let (state, mut request) = (&self.state, request.clone());
-            let name = who.map(String::as_str);
-            let (sent, token) = match put_as(state, &self.session, &mut request, name, place).await
-            {
+            self.turn().await;
+            // By the name that the account has now. Its values are read by that
+            // after a wait, so it has to be the same account's still.
+            let named = || Some(state.sign_ins.by_id(*endpoint.ids.get(who?)?)?.0);
+            let name = named();
+            let put = put_as(state, &self.session, &mut request, name.as_deref(), place).await;
+            let gone = who.filter(|_| name.is_none() || named() != name);
+            let put = match gone {
+                Some(who) => Err(format!("{who} was saved again or removed")),
+                None => put,
+            };
+            let (sent, token) = match put {
                 Ok(token) => (self.send(&request, record.id).await, token),
                 Err(why) => (Sent::nothing(why), false),
             };
             others.push((who.cloned(), sent, token));
         }
-        let again = self.send(&request, record.id).await;
+        let own_request = as_owner().await;
+        let again = self.send(&own_request, record.id).await;
         row.not_judged = again.no_measure();
         let own = owner.record.zip(again.record);
         let own = own.filter(|_| row.not_judged.is_none()).map(Arc::new);
@@ -816,19 +846,23 @@ impl Run {
         row.stands_out =
             row.accounts.values().any(is_given) && row.signed_out.as_ref().is_none_or(is_kept);
         if let Some(own) = own.filter(|_| row.signed_out.as_ref().is_some_and(is_kept)) {
-            row.cache = self.ask_the_cache(&endpoint, &request, &own).await;
+            row.cache = self.ask_the_cache(&endpoint, &own_request, &own).await;
             row.stands_out |= row.cache.as_ref().is_some_and(is_given);
         }
         row
     }
 
-    async fn send(&self, request: &EditableRequest, source: Uuid) -> Sent {
+    /// Waits until the next request may go out. One starts at a time, the delay
+    /// after the one before it.
+    async fn turn(&self) {
         if let Some(delay) = self.delay {
-            // One request starts at a time, the delay after the one before it.
             let mut next = self.next_start.lock().await;
             tokio::time::sleep_until(*next).await;
             *next = Instant::now() + delay.sample();
         }
+    }
+
+    async fn send(&self, request: &EditableRequest, source: Uuid) -> Sent {
         let by_agent = self.by_agent;
         let sent = try_send_replay_request_for_session(
             Arc::clone(&self.state),
@@ -837,7 +871,10 @@ impl Run {
             None,
             Some(source),
             None,
-            SentFrom::Access { by_agent },
+            SentFrom::Access {
+                by_agent,
+                note: crate::model::ACCESS_NOTE,
+            },
             &[],
         );
         // Counted before the answer: a stop leaves a row of what is out then.
@@ -888,6 +925,83 @@ impl Run {
 
 // ── A check that its caller waits for ──
 
+/// The id that a window gives its run, to ask how far it is and to stop it.
+const RUN_HEADER: &str = "x-sniper-run";
+/// Why a run ends that the person stopped.
+const STOPPED: &str = "it was stopped";
+
+/// How far a run is.
+#[derive(Default)]
+pub(crate) struct Progress {
+    sent: AtomicUsize,
+    /// All of it went out, and it waits for callbacks.
+    waits: AtomicBool,
+    stopped: AtomicBool,
+}
+
+/// The runs that a window follows.
+pub(crate) type Runs = Mutex<HashMap<Uuid, Arc<Progress>>>;
+
+/// A run while it goes on. Nobody can ask for it once this is gone.
+pub(crate) struct Going {
+    state: Arc<AppState>,
+    id: Option<Uuid>,
+    progress: Arc<Progress>,
+}
+
+impl Going {
+    /// An id is of one run: by one that goes on already, a window would stop the
+    /// run of another.
+    pub(crate) fn begin(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Self, Response> {
+        let id = headers.get(RUN_HEADER).and_then(|it| it.to_str().ok());
+        let id = id.and_then(|it| it.parse().ok());
+        let progress = Arc::<Progress>::default();
+        if let Some(id) = id {
+            let mut runs = state.runs.lock().unwrap();
+            if runs.contains_key(&id) {
+                let why = "This run is still going.";
+                return Err((StatusCode::CONFLICT, why).into_response());
+            }
+            runs.insert(id, Arc::clone(&progress));
+        }
+        Ok(Self {
+            state: Arc::clone(state),
+            id,
+            progress,
+        })
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.progress.stopped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.state.runs.lock().unwrap().remove(id);
+        }
+    }
+}
+
+/// How far a run is. A POST stops it first: whoever started it then gets what
+/// was found by then.
+pub async fn follow(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let run = state.runs.lock().unwrap().get(&id).cloned();
+    let run = run.ok_or_else(|| (StatusCode::NOT_FOUND, "This run has ended.".to_string()))?;
+    if method == Method::POST {
+        run.stopped.store(true, Ordering::Relaxed);
+    }
+    Ok(Json(serde_json::json!({
+        "sent": run.sent.load(Ordering::Relaxed),
+        "waits": run.waits.load(Ordering::Relaxed),
+    })))
+}
+
 /// Sends the requests of such a check, one after the other.
 struct Sender {
     state: Arc<AppState>,
@@ -896,18 +1010,30 @@ struct Sender {
     agent: Option<String>,
     /// Nothing more goes out once it is gone.
     caller: Weak<()>,
+    /// Says on each row which check sent it.
+    note: &'static str,
+    going: Going,
 }
 
 impl Sender {
-    /// Sends one request, once. The answer has a row in History if it left.
-    async fn send(&self, sent: &AtOnceRequest) -> Sent {
+    /// Why nothing more goes out: the person stopped it, or nobody waits for it
+    /// any more.
+    fn is_over(&self) -> Option<String> {
+        if self.going.is_stopped() {
+            return Some(STOPPED.to_string());
+        }
         let agents = &self.state.agents;
         if self.agent.as_ref().is_some_and(|it| !agents.may_send(it)) {
-            return Sent::nothing("the person stopped the agent".to_string());
+            return Some("the person stopped the agent".to_string());
         }
-        if self.caller.strong_count() == 0 {
-            let why = "the program or window that started the check went away";
-            return Sent::nothing(why.to_string());
+        let why = "the program or window that started the check went away";
+        (self.caller.strong_count() == 0).then(|| why.to_string())
+    }
+
+    /// Sends one request, once. The answer has a row in History if it left.
+    async fn send(&self, sent: &AtOnceRequest) -> Sent {
+        if let Some(why) = self.is_over() {
+            return Sent::nothing(why);
         }
         let by_agent = self.agent.is_some();
         let sent = try_send_replay_request_for_session(
@@ -917,7 +1043,10 @@ impl Sender {
             sent.target.clone(),
             sent.source_transaction_id,
             sent.http_version.clone(),
-            SentFrom::Access { by_agent },
+            SentFrom::Access {
+                by_agent,
+                note: self.note,
+            },
             &[],
         );
         let (record, why) = match sent.await {
@@ -925,6 +1054,8 @@ impl Sender {
             Err(error) => (error.record().cloned(), Some(error.to_string())),
         };
         let request = record.as_ref().map(|it| it.id);
+        let count = &self.going.progress.sent;
+        count.fetch_add(usize::from(request.is_some()), Ordering::Relaxed);
         Sent {
             answer: AccessAnswer {
                 verdict: None,
@@ -951,11 +1082,13 @@ async fn wait_for<F>(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     headers: &HeaderMap,
+    note: &'static str,
     check: impl FnOnce(Sender) -> F,
 ) -> Result<serde_json::Value, Response>
 where
     F: Future<Output = Result<serde_json::Value, String>> + Send + 'static,
 {
+    let going = Going::begin(&state, headers)?;
     let owner = begin_session_proxy_operation(&state, &session, None, None).await?;
     // It can have ended while the session was waited for. Without its run a call
     // of the agent would count as one of the person.
@@ -968,15 +1101,17 @@ where
         return Err((StatusCode::CONFLICT, why).into_response());
     }
     let waits = Arc::new(());
-    let going = check(Sender {
+    let check = check(Sender {
         state,
         session,
         agent,
         caller: Arc::downgrade(&waits),
+        note,
+        going,
     });
     let went = tokio::spawn(async move {
         let _owner = owner;
-        going.await
+        check.await
     });
     match went.await {
         Ok(went) => went.map_err(|why| (StatusCode::CONFLICT, why).into_response()),

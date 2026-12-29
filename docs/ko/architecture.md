@@ -53,11 +53,12 @@ flowchart LR
 - `src/scanner.rs`: 패시브 취약점 스캐너입니다.
 - `src/intercept.rs`, `src/match_replace.rs`: 요청 인터셉트 대기열과 Replace 규칙입니다.
 - `src/fuzzer.rs`, `src/websocket.rs`: payload 퍼저 엔진과 WebSocket 캡처입니다. `src/fuzzer/odd.rs`는 다른 것과 다르게 답한 결과를 찾습니다.
-- `src/import.rs`, `src/import/`: 사용자가 세션으로 가져오는 파일입니다. HAR 파일이나 Burp의 Save items에 든 요청은 캡처한 요청처럼 저장소에 넣고, API 정의의 엔드포인트는 아무도 호출하지 않은 엔드포인트 목록에 넣습니다.
+- `src/import.rs`, `src/import/`: 사용자가 세션으로 가져오는 파일입니다. HAR 파일이나 Burp의 Save items에 든 요청은 캡처한 요청처럼 저장소에 넣고, API 정의나 GraphQL 스키마의 엔드포인트는 아무도 호출하지 않은 엔드포인트 목록에 넣습니다.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access입니다. `plan.rs`가 엔드포인트마다 요청 하나를 고르고, `access.rs`가 계정마다 보내고, `verdict.rs`가 `response_changes.rs`로 응답을 판정합니다. `cache.rs`는 캐시가 저장할 만한 임의 주소에 소유자로 요청한 다음, 같은 주소와 소유자가 요청한 적 없는 주소에 로그아웃 상태로 요청합니다.
 - `src/access/change.rs`, `web/check-change.js`: Replay의 Check change입니다. 소유자로 두 번 조회하고, 다른 계정으로 한 번 쓰고, 다시 조회합니다. 쓰기가 반영되었는지는 쓰기의 응답이 아니라 소유자가 받는 데이터로 판단합니다.
 - `src/access/around.rs`, `web/around.js`: Try ways around입니다. 거부된 GET의 경로를 다르게 써서 보내고, 존재하지 않는 경로도 같은 방법으로 보냅니다. 두 응답이 다를 때만 우회한 것으로 봅니다.
-- `src/access/inputs.rs`, `web/inputs.js`: Check inputs입니다. 요청의 값마다 기호 하나를 붙여 보내고, 같은 기호 두 개를 붙여 보냅니다. 기호를 텍스트 이상으로 읽는 서버만 두 요청에 다르게 답합니다.
+- `src/access/inputs.rs`, `web/inputs.js`: Check inputs입니다. 요청의 값마다 기호 하나를 붙여 보내고, 같은 기호 두 개를 붙여 보냅니다. 기호를 텍스트 이상으로 읽는 서버만 두 요청에 다르게 답합니다. OAST가 켜져 있으면 주소가 될 수 있는 값에는 OAST 서버의 주소도 넣어 보내며, 콜백이 오면 서버가 그 주소를 호출한 것입니다.
+- `src/access/params.rs`: Guess parameters입니다. Check inputs와 같은 대화 상자를 씁니다. 한 요청에 이름을 여러 개 넣어 보내고, 응답이 달라진 묶음은 이름이 하나 남을 때까지 절반으로 나눕니다. 지어낸 이름을 함께 보내, 아무 이름이나 같은 결과를 내는 것은 아닌지 확인합니다.
 - `src/at_once.rs`, `web/at-once.js`: Replay의 Send at once입니다. 요청은 Replay와 같은 방법으로 나갑니다. 소스 트리에 함께 둔 reqwest의 훅이 다른 요청이 모두 도착할 때까지 끝부분을 붙잡아 둡니다.
 - `src/report.rs`: Finding을 Markdown으로 만듭니다. Findings의 메뉴, `sniper-cli`, 에이전트가 씁니다.
 - `src/response_changes.rs`, `web/replay-changes.js`: 두 응답의 차이를 구합니다. Replay의 Changes 버튼, `sniper-cli`, 에이전트가 같은 함수를 쓰고, 창은 화면의 텍스트에서 바뀐 위치를 찾기만 합니다.

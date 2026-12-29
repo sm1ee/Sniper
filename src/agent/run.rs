@@ -76,6 +76,9 @@ const TOKEN_ENV: &str = "SNIPER_AGENT_TOKEN";
 const CODEX_FAST: &str = "priority";
 /// How long a run without a question keeps its process.
 const IDLE: Duration = Duration::from_secs(10 * 60);
+/// How often what is said in a turn that goes on is written: all of the
+/// conversation each time, and an agent can work for hours.
+const SAVES_EVERY: Duration = Duration::from_secs(10);
 /// How long a process may take to leave once its input is closed. Claude Code
 /// can be renewing its sign-in then: ended in the middle of that, it leaves a
 /// sign-in on disk that no longer works, and the person is signed out.
@@ -2413,6 +2416,9 @@ async fn run(
     let (token, session) = (bridge.token.clone(), bridge.session);
     let folder = bridge.place.folder.clone();
     let _keeping = matches!(kind, Kind::Omp | Kind::Opencode).then(|| Keeping::new(&agents));
+    // What the person wrote is kept before anything is done with it: Sniper can
+    // be killed long before the next save.
+    agents.save_so_far(session).await;
     let environment = agents.programs.environment().await;
     // Stopped while the login shell was read.
     if agents.session_of(&token).is_none() {
@@ -2441,6 +2447,7 @@ async fn run(
     // yet, and may never do better: it can be signed out.
     let mut proved = false;
     let mut rests_at = Instant::now() + agents.programs.idle;
+    let mut saves_at = Instant::now();
     'run: loop {
         for heard in std::mem::take(&mut heard) {
             let heard = match heard {
@@ -2485,6 +2492,7 @@ async fn run(
                     break;
                 };
                 working = true;
+                agents.save_so_far(session).await;
                 turn.pictures = agents.read_pictures(session, &turn.names).await;
                 heard = dialect.turn(turn);
             }
@@ -2501,6 +2509,10 @@ async fn run(
                     break;
                 }
                 rests_at = Instant::now() + agents.programs.idle;
+            }
+            _ = tokio::time::sleep_until(saves_at), if working => {
+                agents.save_so_far(session).await;
+                saves_at = Instant::now() + SAVES_EVERY;
             }
         }
     }
@@ -3287,6 +3299,105 @@ mod tests {
         it.answer().await;
         let told = given(&it.log()).remove(0).0;
         assert!(told.contains("(Made page.html)"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn what_was_said_in_a_turn_is_there_after_sniper_was_killed_in_it() {
+        let mut it = Fixture::new();
+        let path = it.dir.join(it.session.to_string()).join("agent.json");
+        it.write(Kind::Claude, "wait here");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        let (name, token) = (Uuid::new_v4(), {
+            let sessions = it.agents.sessions();
+            let run = sessions[&it.session].run.as_ref();
+            run.unwrap().token.clone()
+        });
+        let file = it
+            .agents
+            .make_file(&token, "report.md".into(), "# One".into())
+            .await
+            .unwrap();
+        // One that the agent has not come to.
+        it.agents.change_run(&token, |conversation, revision| {
+            conversation.unread.push(Unread {
+                id: name,
+                text: "And this".to_string(),
+                from: Some("codex".to_string()),
+                about: None,
+                pictures: Vec::new(),
+                files: Vec::new(),
+            });
+            conversation.revision = revision;
+        });
+        for _ in 0..1_200 {
+            if std::fs::read_to_string(&path).is_ok_and(|kept| kept.contains("And this")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Nothing stops the run and nothing is saved: Sniper is gone at once.
+        let killed = std::mem::replace(&mut it.agents, Fixture::agents(&it.dir, IDLE));
+        it.agents.open(it.session).await;
+        assert!(
+            it.agents.changes_since(it.session, 0).is_some(),
+            "nothing was kept"
+        );
+        let (goes_on, items) = it.now();
+        let cut = "The agent was stopped before it was done, because Sniper was ending.";
+        assert!(!goes_on);
+        assert_eq!(items[..2], [you("wait here"), agent("Working on it")]);
+        assert_eq!(it.agents.files(it.session), [file.clone()]);
+        assert_eq!(items.last(), Some(&error(cut)));
+        let progress = it.progress(Some(name));
+        assert_eq!(progress["status"], "failed");
+        assert_eq!(progress["error"], cut);
+
+        // The turn that ends well says nothing of it, and its file is there.
+        killed.stop(it.session);
+        killed.save().await;
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("And this") && !kept.contains(cut), "{kept}");
+        let read = it.agents.file(it.session, "report.md").await;
+        assert_eq!(read, Some((file, b"# One".to_vec())));
+    }
+
+    /// The next save by the clock is up to `SAVES_EVERY` away.
+    #[tokio::test]
+    async fn a_message_is_kept_before_the_program_has_it() {
+        let it = Fixture::new();
+        let path = it.dir.join(it.session.to_string()).join("agent.json");
+        it.write(Kind::Claude, "Hello");
+        it.answer().await;
+        it.write(Kind::Claude, "wait here");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("wait here"), "a kill now loses it: {kept}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_with_sniper_does_not_pass_for_done() {
+        let mut it = Fixture::new();
+        let name = it.send(Kind::Claude, "codex", "wait here").unwrap();
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        let cut = "The agent was stopped before it was done, because Sniper was ending.";
+        let progress = it.progress(Some(name));
+        assert_eq!(progress["status"], "failed", "{progress}");
+        assert_eq!(progress["error"], cut);
+        assert_eq!(progress["answer"], "Working on it");
+        assert_eq!(it.now().1.last(), Some(&error(cut)));
+
+        // One that was done stays so.
+        it.write(Kind::Claude, "Hello");
+        let done = it.answer().await;
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert_eq!(it.now().1, done);
     }
 
     #[tokio::test]

@@ -341,6 +341,21 @@ the window. Sniper reads the names as Vite, Next.js (`_buildManifest.js`) and we
 write them, in a script or in a page. It guesses none, so an app that names its scripts
 another way has no line.
 
+The same button gets the source maps of the captured scripts, which have the code as it
+was written. A browser asks for one only while its developer tools are open. Sniper takes
+the address from the script's `sourceMappingURL` or its `SourceMap` header. Where a script
+names none, it tries `<script>.map` for the largest two scripts of a folder, and for the
+rest of the folder once one was there. A server that had none of five is not asked again.
+A map is kept up to 64 MB, and one press ends at 256 MB. A map is a row of HTTP alone, where
+**Sources** shows its files: the Service Map and **Not called** read none.
+
+An answer in HTTP that has the GraphQL schema gives a row for each query and mutation
+that no request asked for yet, under whatever name. **Ask for the schema**, in the menu
+of a GraphQL request in HTTP, opens the question for it in Replay. A query opens with an
+example for each argument that it needs, a mutation with null, or with
+`@include(if: $run)` where it needs none: neither changes anything until you fill it in.
+Both ask for the plain fields, two levels deep. Subscriptions are left out.
+
 The endpoints of an API definition that you brought in with **Capture ▸ HTTP ▸ ⋯ ▸
 Import…** are in the list too, on any host, until a request went to them. They open in
 Replay with the example values, headers and body that the file has. What stands in
@@ -348,7 +363,8 @@ another file (a remote `$ref`), HEAD, OPTIONS and TRACE operations and a Postman
 collection's **Authorization** tab are left out, and a `{{variable}}` that the
 collection has no value for stays as it is. Each file is named beside **Filter paths**;
 × there takes it away again. Each GraphQL operation of a collection has a row, until a
-request to that origin asked for it. Of other requests to one method and path the first
+request to that origin asked for it. A schema file has the same rows as a captured
+schema, and a newer one for the same address takes its place. Of other requests to one method and path the first
 has the row, and the message of the import counts the rest.
 
 ```bash

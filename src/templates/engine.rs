@@ -224,7 +224,12 @@ pub(super) fn flag(map: &Map<String, Value>, key: &str) -> Result<bool, CompileE
     match map.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(flag)) => Ok(*flag),
-        Some(_) => Err(reason(format!("field:{key}"))),
+        // What YAML 1.1, by which Nuclei reads a flag, has for them.
+        Some(value) => match text_of(value).to_ascii_lowercase().as_str() {
+            "yes" | "on" | "y" => Ok(true),
+            "no" | "off" | "n" => Ok(false),
+            _ => Err(reason(format!("field:{key}"))),
+        },
     }
 }
 

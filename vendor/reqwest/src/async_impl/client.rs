@@ -150,10 +150,20 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
         self.hyper.poll_ready(cx).map_err(crate::error::request)
     }
 
-    fn call(&mut self, req: hyper::Request<crate::async_impl::body::Body>) -> Self::Future {
+    fn call(&mut self, mut req: hyper::Request<crate::async_impl::body::Body>) -> Self::Future {
         let clone = self.hyper.clone();
         let mut inner = std::mem::replace(&mut self.hyper, clone);
-        Box::pin(async move { inner.call(req).await.map_err(crate::error::request) })
+        // Sniper: hyper would make each later request on this connection HTTP/1.0 too.
+        let connection = hyper_util::client::legacy::connect::capture_connection(&mut req);
+        Box::pin(async move {
+            let answer = inner.call(req).await.map_err(crate::error::request)?;
+            if answer.version() == http::Version::HTTP_10 {
+                if let Some(connection) = &*connection.connection_metadata() {
+                    connection.poison();
+                }
+            }
+            Ok(answer)
+        })
     }
 }
 

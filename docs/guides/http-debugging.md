@@ -398,7 +398,8 @@ knows are not read: such a time is taken for that of this computer.
 collection, as JSON or YAML. Its endpoints come into **Map ▸ APIs ▸ Not called**
 ([Service map](../integrations/service-map.md#api-lists-and-parameters)). When the
 file does not say at which host the API is, Sniper asks for the base address
-(`--base` in the CLI).
+(`--base` in the CLI). It takes a GraphQL schema too, the JSON that answers an
+introspection, and asks for the address of its GraphQL.
 
 ## Reading one transaction
 
@@ -418,6 +419,24 @@ or the result passes the 16 MiB decoding limit, Sniper keeps the encoded bytes
 rather than a partial result. `body_size` stays the wire size; a decoded body
 adds `decoded_body_size` and `content_decoded`. What a version before
 0.3.3 captured keeps its preview; capture the traffic again to see the rest.
+
+## Reading the original source
+
+A source map with the app's own code in it, or a script with such a map inside, has a
+**Sources** tab beside Pretty and Raw in HTTP. It lists the files of the app and shows the one
+you choose; libraries are behind a switch. `↑` and `↓` go through the list, and the search under
+the pane looks in the file that is open. Of a body over 10 MB, Pretty, Raw and Hex show the first
+10 MB. From the CLI, `--sources` lists the files, and `--source` prints one:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --sources
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --source src/api/orders.ts
+```
+
+A browser asks for a source map only while its developer tools are open. **Map ▸ APIs ▸ Not
+called ▸ Get them**, or `scope service-map get-scripts`, gets those of the captured scripts.
 
 ## Comparing two responses
 
@@ -443,8 +462,8 @@ The **Render** tab in HTTP history, Replay and the Fuzzer's results draws HTML
 and images in a sandboxed frame, with scripts, forms, links and network access
 off. **Settings ▸ Display ▸ Load images, styles and fonts in Render** lets it fetch
 the images, stylesheets and fonts a page names, through Sniper and the proxy
-chain. Those requests go to the target and any other host the page names, and
-HTTP history does not record them. Scripts never run.
+chain. Those requests go to the target and any other host the page names, but not to
+your OAST server, and HTTP history does not record them. Scripts never run.
 
 ## Findings in the history
 
@@ -457,6 +476,22 @@ In the Findings list, one issue on one host is one row, however many paths it wa
 found on: `×42` says how many. Press the count, or `→` on the selected row, to
 open them below it, and `←` to close it. The most severe one stands for the row,
 of those the newest. What the agent or you added is never put together.
+
+[The passive scanner](../integrations/passive-scanner.md) says what is listed, such as
+source code, settings with a password, and files of the system that a server gave out.
+
+**Error messages** is what a server says when it fails. How grave one is follows from
+what can be done with it:
+
+| Severity | What was in the response |
+| --- | --- |
+| High | a console that runs code (Werkzeug, Rails, Struts in development mode), or a page with the requests of other visitors (`trace.axd`, ELMAH, the Symfony profiler) |
+| Medium | the page of a framework with the source around the error, a toolbar for developers, a server for development (Vite, webpack, Next.js), a stack trace, or an error of a database or a template engine |
+| Low | an error message with a path of the server in it |
+
+An error that says it could not open a file which the request names is Medium, and the
+finding names the parameter. An article, an issue or an assistant that only shows such a
+text gets no finding, and neither does a page that gives back what the request sent.
 
 **Hide**, or `Delete`, takes a finding that means nothing here out of the list, the
 count and the marks in HTTP; on a closed row, all of them. **Rescan** does not bring
@@ -652,6 +687,11 @@ When `user B looks signed out` stands above a response, sign in again in that
 session's browser and press **Update**. Sniper puts a sign-in only on a request to a host it
 was saved for. The values are in the session's folder and go with the session.
 
+A sign-in with a token that names its account (a JWT) follows that session's browser by
+itself: when the browser gets a new token, the next request that Sniper signs in has it,
+also halfway through a Fuzzer attack or a check. Any other sign-in, and a value you typed
+over, stays as it is until you change it.
+
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
 sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
@@ -704,9 +744,12 @@ without a sign-in, what the Fuzzer, a template scan or a check of Sniper tried a
 2xx for, the random names of **Through a cache** (a request that you check by itself goes
 out all the same), and, with **Signed out** off, hosts that none of the accounts is saved
 for.
-The owner is not asked twice: Sniper knows a saved account by its values, or by a token
-(JWT) that names the same account, such as the one before a refresh. A row without a name
-beside **Owner** can be of an account that you also ticked, so look at whose data it is.
+The owner is not asked twice. Sniper knows a saved account by its values, by a part of
+them that no other saved account has, such as the cookie of a page without
+`Authorization`, or by a token (JWT) that names the same account, such as the one before a
+refresh. What it had before an **Update** counts where such a token stood beside it. A row
+without a name beside **Owner** can be of an account that you also ticked, so look at whose
+data it is.
 When the owner looks signed out, gets no 2xx or gets a GraphQL error, the row says so
 and nobody else is asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
 endpoints in all. The requests are in HTTP history.
@@ -765,7 +808,8 @@ open the page that shows it.
 **Send** looks twice as the owner, sends the write once, and looks again. Where that
 look shows no change, another one two seconds later has to agree before it says
 **Unchanged**. The write never goes out a second time, also when no answer comes. When the first look is no
-whole 2xx, or looks signed out, the write does not go out.
+whole 2xx, or looks signed out, the write does not go out. A GET from before its owner
+signed in again goes out with the sign-in saved now, and the result says so.
 
 | Verdict | What it means |
 | --- | --- |
@@ -844,6 +888,7 @@ value **Check** sends, one after the other:
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
 | `<`, `"` and `'` | They come back in the page unescaped |
+| An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
 
 A value that reacts is asked again with other signs, and has to react in the same way
 each time. What comes back unescaped is seen in one answer. At the end the request goes
@@ -853,17 +898,73 @@ statuses, **Retest** works too, and a later check that finds the fault again put
 **Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
 written.
 
+An address goes out in place of a value that is a URL or a host name, or whose name
+says so, such as `url`, `imageUrl` or `webhook`. That is one request, or two where the
+name says so and the value is no URL, and one more for the check: it has an address where
+no app reads one, so that a filter which opens each address it sees counts for nothing.
+Then the check asks
+the OAST server for callbacks for 10 seconds. An HTTP callback is a High finding, and a
+DNS callback alone a Low one, since a proxy or a mail check looks up hosts too. A redirect
+to the address is none, and neither is a call that went through Sniper from this machine,
+as from a browser that shows the page. A callback that comes later is in **Capture ▸
+OAST**, with the request that caused it. **Retest** cannot check such a finding: choose
+**Check inputs…** again. While OAST is off, the dialog says which values were not tried.
+
 `2 values unclear` means that nothing is written, for example because the page changes
 by itself. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503
 ends the check, and so do three requests in a row without an answer.
 
-Each request of a POST, PUT, PATCH or DELETE can change data, up to 163 times. The dialog
-says so before you press **Check**.
+Each request of a POST, PUT, PATCH or DELETE can change data, up to 163 times, or 184
+with addresses. The dialog says so before you press **Check**.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run
 sniper-cli findings check-inputs --request 12 --yes
 sniper-cli findings check-inputs --request 14 --can-change --yes
+```
+
+### Guessing parameters
+
+An endpoint can take parameters that no page, script or answer shows, such as `debug` or
+`include_deleted`. Right-click a GET or HEAD in HTTP history and choose **Guess
+parameters…** to look for them. Choose **Query** or **Headers**: the dialog says how many
+names go out, and in how many requests. The host has to be in Scope.
+
+For **Query** the names of this session go first: parameters that other endpoints of the
+site take, and fields of its JSON answers. Then come some 1,450 that apps often have.
+**Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
+Names that sign in are left out, and so are those that say what to do, such as `delete`.
+
+Many names go out in one request, each with a random value such as
+`7-k3f0a9c41b7d2e85`. Where the answer is another one, Sniper halves the group until one
+name is left. That name has to do the same five times, with a made-up name beside it
+that does nothing. The dialog then says one of two things:
+
+- `include_deleted changes the answer`
+- `lang comes back in the page`: its value stands there, so look at how it is escaped
+
+A line opens the request in HTTP history. **Findings** has one Info finding for the
+endpoint with all the names, and one for its headers, which a later run replaces. When
+nothing is found, nothing is written. Names that do something only together are not named: the result says that
+there may be some.
+
+Where a page changes by itself, as with an ad or a list in random order, what changes and
+all numbers are left out, and the result says so. If less than half of the page holds
+still, only its status is compared. Where a server refuses each name that it does not
+know, nothing can be found. A page that repeats its address, or shows all that it was
+sent, is no obstacle: a value counts as coming back only when it stands there more often
+than that of a made-up name in the same request.
+
+A request for **Headers** has a random name in its address, so no cache keeps the answer
+for others. A 429 or 503 ends the run, and so do three requests in a row without an
+answer, but for those that find how long an address the server takes. It also ends when
+the request as it is gets another page than before, such as that of a filter in front:
+the result says how many names were asked for by then. **Stop** ends it too.
+
+```bash
+sniper-cli findings guess-parameters --request 12 --dry-run
+sniper-cli findings guess-parameters --request 12 --yes
+sniper-cli findings guess-parameters --request 12 --in headers --yes
 ```
 
 ### Finding the request that caused a callback
@@ -896,7 +997,7 @@ Enter, or run `session rename --id <id> --name <name> --yes`.
 
 The data directory holds `certificates/`, `sessions/`, `runtime-state.json`,
 `startup-settings.json` and `ui-settings.json`. Each session directory holds
-`snapshot.json`, `state.json`, `workspace.json`, `transactions.ndjson`,
+`snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`, `transactions.ndjson`,
 `transactions.meta.ndjson` and two `.journal` files. Sniper reads bodies back from
 `transactions.ndjson` by byte offset, so do not edit these files while Sniper is
 running.

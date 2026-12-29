@@ -120,7 +120,7 @@ test("history cells use the shared labels and refresh their derived time and siz
 test("Notes says in a word what Sniper noted, and the person's own note as it is", () => {
   const c = fixture(["renderHistoryCell"], { state: {} });
   const cell = (note_preview, has_user_note = false) => c.renderHistoryCell("notes", { note_preview, has_user_note, note_count: 1 }, {});
-  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by Check access.", "Access"], ["Sent at the same moment as others.", "At once"],
+  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"], ["Sent by Try ways around.", "Ways around"], ["Sent by Check change.", "Check change"], ["Sent at the same moment as others.", "At once"],
     ["WebSocket upgrade proxied and mirrored into WebSockets history.", "WebSocket"]]) {
     assert.match(cell(note), new RegExp(`<span class="note-preview is-own">${word}</span>`));
     assert.ok(cell(note).includes(`title="${note}"`), "the sentence is in the tooltip");

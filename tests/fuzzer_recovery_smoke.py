@@ -110,8 +110,8 @@ def main():
 
         def checkpoint():
             try:
-                saved = json.loads((data_dir / "sessions" / session_id / "state.json").read_text())
-                result = next((item for item in saved["fuzzer_attacks"] if item["id"] == started["id"]), None)
+                saved = json.loads((data_dir / "sessions" / session_id / "fuzzer.json").read_text())
+                result = next((item for item in saved["attacks"] if item["id"] == started["id"]), None)
                 return result if result and len(result["results"]) == 1 else None
             except (OSError, ValueError, KeyError):
                 return None

@@ -53,11 +53,12 @@ flowchart LR
 - `src/scanner.rs`：被动漏洞扫描器。
 - `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与 Replace 规则。
 - `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。`src/fuzzer/odd.rs` 找出响应与其他不同的结果。
-- `src/import.rs`、`src/import/`：用户导入会话的文件。HAR 文件或 Burp 的 Save items 中的请求像捕获的请求一样写入存储，API 定义中的端点列入未调用端点的列表。
+- `src/import.rs`、`src/import/`：用户导入会话的文件。HAR 文件或 Burp 的 Save items 中的请求像捕获的请求一样写入存储，API 定义或 GraphQL schema 中的端点列入未调用端点的列表。
 - `src/access.rs`、`src/access/`、`web/access.js`：Check access。`plan.rs` 为每个端点选择一个请求，`access.rs` 以各个账号发送，`verdict.rs` 借助 `response_changes.rs` 判定响应。`cache.rs` 先以所有者身份请求一个可能被缓存的随机地址，再以未登录状态请求同一地址和一个所有者从未请求过的地址。
 - `src/access/change.rs`、`web/check-change.js`：Replay 的 Check change。先以所有者身份查看两次，以另一个账号写入一次，再查看一次。写入是否生效，以所有者得到的内容为准，不看写请求的响应。
 - `src/access/around.rs`、`web/around.js`：Try ways around。把被拒绝的 GET 的路径换成其他写法发送，并用同样的写法请求一个不存在的路径。只有两者得到的内容不同，才算绕过。
-- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。开启 OAST 时，可能是地址的值还会换成 OAST 服务器上的地址发送，收到回调就说明服务器访问了它。
+- `src/access/params.rs`：Guess parameters，与 Check inputs 共用对话框。一个请求带上许多名称；某一组得到不同的响应时，不断对半拆分，直到只剩一个。旁边再放一个编造的名称，以确认并非任何名称都有同样的效果。
 - `src/at_once.rs`、`web/at-once.js`：Replay 的 Send at once。每个请求都按 Replay 的方式发送，由内置 reqwest 副本中的钩子扣住末尾，直到其他请求都就位。
 - `src/report.rs`：把发现项写成 Markdown，供 Findings 菜单、`sniper-cli` 和 Agent 使用。
 - `src/response_changes.rs`、`web/replay-changes.js`：两个响应之间的差异。Replay 的 Changes 按钮、`sniper-cli` 和 Agent 调用同一个函数；窗口只负责在显示的文本中定位每处差异。

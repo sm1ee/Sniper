@@ -27,7 +27,7 @@ use model::PassiveKind;
 
 /// Bumped whenever classification or compilation changes, so an index built
 /// by an older engine is rebuilt instead of trusted.
-pub const ENGINE_VERSION: u32 = 11;
+pub const ENGINE_VERSION: u32 = 12;
 
 /// Rule ids of findings from passive templates; the rest of the id is the
 /// template id and, for a named matcher, `:<matcher>`.

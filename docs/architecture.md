@@ -83,7 +83,8 @@ works.
   capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
 - `src/import.rs`, `src/import/`: files that a person brings into a session. The
   requests of a HAR file or of Burp's Save items go into the store as captured ones,
-  and the endpoints of an API definition into the list of what nobody called.
+  and the endpoints of an API definition or a GraphQL schema into the list of what
+  nobody called.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
   one request for each endpoint, `access.rs` sends it as each account, and
   `verdict.rs` judges the answers by `response_changes.rs`. `cache.rs` asks as the
@@ -97,7 +98,11 @@ works.
   where the two get something else is it a way through.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
-  text answers the first in another way than the second.
+  text answers the first in another way than the second. With OAST on, a value that can
+  be an address goes out with one at the OAST server, and a callback shows the call.
+- `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
+  go out in one request, and a group that is answered in another way is halved until
+  one is left. A made-up name beside it shows that any name does not do the same.
 - `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
   out as Replay sends it, and a hook in the vendored reqwest keeps its end back
   until the others are there.

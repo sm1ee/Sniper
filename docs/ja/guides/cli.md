@@ -15,6 +15,7 @@
 sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
+sniper-cli --output compact capture http get --id <id> --source src/api/orders.ts
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
@@ -103,17 +104,21 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+`replay list` は、ワークスペース全体を、各タブのリクエストとレスポンスも含めて出力します。`replay list --summary` は、タブごとの短い項目だけを出力します。項目に入るのは、ID、ラベル、グループ、誰が開いたか、メソッド、URL、最後のステータス、送信回数です。
+
 ウィンドウやほかのコマンドも、Replayタブを含むワークスペースを保存します。`replay send` と `fuzzer run` は、その保存と重なると自動でやり直します。`WORKSPACE_CONFLICT` で失敗するのは、対象のタブか下書き自体が変わっていた場合だけで、このとき何も送信していません。リクエストや攻撃を送信した後にワークスペースを保存できなかった場合、コードは `PARTIAL_APPLY` になり、結果は `error.details.record`（`--async` では `error.details.attack`）に入ります。これを理由に送り直さないでください。
 
 ## Findingsとイベントログ
 
-`findings` と `event-log` コマンドは、`findings retest`、`check-inputs`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
+`findings` と `event-log` コマンドは、`findings retest`、`check-inputs`、`guess-parameters`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
 
 `findings report` は検出結果をMarkdownで出力します。内容は [Findings](http-debugging.md#findings-in-the-history) の **Copy report** と同じです。サインインに使う値と、見つかったシークレットは `[hidden]` に置き換わります。
 
 `findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。対象は、エージェントが [対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きで記録した検出結果です。POSTのようにデータを変える可能性があるリクエストには `--once` が必要で、1回だけ送ります。
 
-`findings check-inputs --request <id or number>` は、[リクエストのメニュー](http-debugging.md#checking-the-values-of-a-request) の **Check inputs…** と同じです。`says` に結果が入り、`values` の各項目には `came` が付きます。値は `reacts`（記録した `finding` 付き）、`nothing`、`unclear` のどれかです。POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。
+`findings check-inputs --request <id or number>` は、[リクエストのメニュー](http-debugging.md#checking-the-values-of-a-request) の **Check inputs…** と同じです。`says` に結果が入り、`values` の各項目には `came` が付きます。値は `reacts`（記録した `finding` 付き）、`nothing`、`unclear` のどれかです。POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。OASTがオンの間は、アドレスになりうる値をOASTサーバーのアドレスに置き換えたものも送ります。`addresses` には、その値の名前とサーバーが入ります（`--dry-run` でも同じ）。送らなかった場合は、その理由が入ります。
+
+`findings guess-parameters --request <id or number>` は、[同じメニュー](http-debugging.md#guessing-parameters) の **Guess parameters…** と同じです。対象はGETとHEADです。`--in headers` を付けると、ヘッダーを推測します。`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。`finding` は、それらの名前をまとめた検出結果です。
 
 `findings hide` は、検出結果を一覧と件数から外します。再スキャンしても戻りません。`findings list --hidden` で非表示のものを一覧し、`findings unhide` で1件ずつ戻します。
 

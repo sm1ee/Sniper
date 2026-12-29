@@ -1,5 +1,5 @@
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,19 +19,30 @@ use uuid::Uuid;
 use crate::{
     model::{BodyEncoding, MessageRecord, TransactionRecord},
     recheck::{Checked, FindingCheck, Outcome},
+    source_maps::is_map_path,
 };
 
+mod credentials;
+mod debug_pages;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
+mod quoted;
 pub(crate) mod returned_input;
+mod script_flows;
+mod sent_host;
 pub(crate) mod sent_links;
 mod served;
 mod sign_in_flow;
+mod signed;
+mod source_code;
+
+use quoted::Answer;
+pub(crate) use source_code::secrets as secrets_of_a_file;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
-const MAX_ADDRESSES: usize = 20;
+const MAX_ADDRESSES: usize = 200;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
 pub const AGENT_CATEGORY: &str = "agent";
@@ -40,6 +51,8 @@ pub const AGENT_CATEGORY: &str = "agent";
 pub const YOU: &str = "you";
 /// The same of what Check inputs found.
 pub const INPUTS: &str = "inputs";
+/// And of what Guess parameters found.
+pub const PARAMS: &str = "params";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -630,15 +643,20 @@ impl ScannerStore {
         true
     }
 
-    /// The requests that the findings with a check are sent and compared by.
-    pub async fn checked_requests(&self) -> HashSet<Uuid> {
+    /// The requests that the findings with a check are sent and compared by, and
+    /// those of the findings that a person or an agent added: no rescan finds one
+    /// of these again.
+    pub async fn needed_requests(&self) -> HashSet<Uuid> {
         let entries = self.entries.read().await;
-        let with_check = entries
-            .iter()
-            .filter_map(|it| Some((it, it.check.as_ref()?)));
-        with_check
-            .flat_map(|(it, check)| std::iter::once(it.record_id).chain(check.requests()))
-            .collect()
+        let needed =
+            |it: &&ScannerFinding| it.check.is_some() || it.rule_id.starts_with(AGENT_RULE_PREFIX);
+        let requests = |it: &ScannerFinding| {
+            let checked = it.check.iter().flat_map(|check| check.requests());
+            std::iter::once(it.record_id)
+                .chain(checked)
+                .collect::<Vec<_>>()
+        };
+        entries.iter().filter(needed).flat_map(requests).collect()
     }
 
     /// Each record's most severe finding, which is what HTTP history tints it by.
@@ -789,7 +807,8 @@ const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
 
 /// Whether the finding is about one thing that a site's hosts share: a token
 /// goes to each of them in a cookie, a script with a key in it is served by
-/// two, and an API is described by its test host as well.
+/// two, and an API is described by its test host as well. What a proxy or a
+/// framework adds to each answer, or leaves out, is one line of a configuration.
 fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
     finding.rule_id.is_empty()
         && match (finding.category.as_str(), finding.title.as_str()) {
@@ -797,7 +816,12 @@ fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
                 "disclosure",
                 INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
             ) => false,
-            ("disclosure" | "jwt", _) | ("info", API_DESCRIPTION) => true,
+            ("disclosure" | "jwt" | "header" | "cookie", _) | ("info", API_DESCRIPTION) => true,
+            ("server", title) => title.ends_with("version disclosure"),
+            (returned_input::CATEGORY, title) => script_flows::TITLES.contains(&title),
+            ("misconfig", title) => {
+                title.starts_with("CSP allows ") || title.starts_with("Missing Cache-Control")
+            }
             _ => false,
         }
 }
@@ -875,7 +899,7 @@ fn listed_key<T>(seen: &HashMap<FindingDedupKey, T>, finding: &ScannerFinding) -
 }
 
 /// One finding per issue, not per request. A missing header or a cookie's
-/// flags belong to the host; an open redirect, an error page, an exposed
+/// flags belong to the site; an open redirect, an error page, an exposed
 /// document or endpoint, or a caching policy to one endpoint, with ID segments
 /// grouped as the map groups them; a secret, a token, an address, a version
 /// banner, a CORS policy or a comment to its own value. Each request used to
@@ -898,9 +922,16 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // Each page of a list has other values.
         (
             "disclosure",
-            INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
+            INTERNAL_IP
+            | API_KEY_PATTERN
+            | leaks::TEMPORARY_AWS_KEY
+            | leaks::RESIDENT_NUMBER
+            | credentials::PASSWORD_HASH
+            | credentials::ONE_TIME,
         )
         | ("info", "Email address in response") => endpoint(),
+        // Each answer signs another link.
+        ("disclosure", title) if signed::TITLES.contains(&title) => endpoint(),
         // Each sign-in makes another token; its detail names the claims.
         ("jwt", NO_EXPIRATION | leaks::SECRET_CLAIM) => finding.detail.clone(),
         ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
@@ -923,19 +954,25 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // One handler writes them all.
         ("error", "Internal server error detail in error response") => String::new(),
-        ("error", title) if title.ends_with("debug page in response") => String::new(),
+        ("error", title) if debug_pages::is_of_the_host(title) => String::new(),
         // Each file of a repository says the same: all of it is there.
-        ("info", served::REPOSITORY) => String::new(),
+        ("info", served::REPOSITORY | served::PACKAGES) => String::new(),
         // One host signs people in to many apps.
         ("auth", title) if sign_in_flow::TITLES.contains(&title) => finding.evidence.clone(),
         ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
+        // One script stands in every page of an app.
+        (returned_input::CATEGORY, title) if script_flows::TITLES.contains(&title) => {
+            finding.evidence.clone()
+        }
         ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
         // A public policy is an endpoint's own mistake. A missing one is the
         // host's, as a missing security header is: an API has hundreds of
         // endpoints and one cache policy.
         ("misconfig", title) if title.starts_with("Cache-Control: public") => endpoint(),
+        // Source code, and a file of the system.
+        ("info", title) if title.ends_with(" in response") => endpoint(),
         ("info", title) if ENDPOINT_INFO_TITLES.contains(&title) => endpoint(),
         // A page the map names as exposed is at its path; what it names from a
         // header or a cookie is on every answer of the host.
@@ -963,10 +1000,6 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "GraphQL introspection enabled",
     "GraphQL suggests the names of fields",
     "WSDL service definition exposed",
-    "PHP source code in response",
-    "JSP source code in response",
-    "ASP source code in response",
-    "ColdFusion source code in response",
     "Database dump exposed",
     "Storage bucket listing exposed",
     served::OPEN_BUCKET,
@@ -1185,7 +1218,18 @@ impl Rescan {
 pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
     let mut seen = HashMap::new();
     let mut distinct: Vec<ScannerFinding> = Vec::new();
+    // An answer has one finding about its error. A new version can give it
+    // another title, and what the person put away must not come back with that.
+    let is_an_error = |it: &ScannerFinding| it.category == "error" && it.rule_id.is_empty();
+    let put_away: HashSet<Uuid> = findings
+        .iter()
+        .filter(|it| it.hidden && is_an_error(it))
+        .map(|it| it.record_id)
+        .collect();
     for finding in findings {
+        if !finding.hidden && is_an_error(&finding) && put_away.contains(&finding.record_id) {
+            continue;
+        }
         let key = listed_key(&seen, &finding);
         // A private key of an earlier version that was found again.
         let is_found_again = |it: &ScannerFinding| {
@@ -1201,10 +1245,15 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
                 new.insert(distinct.len());
                 distinct.push(finding);
             }
-            Entry::Occupied(first) if is_one_cause_for_a_site(&finding) => {
-                distinct[*first.get()].seen_also_at(&finding);
+            Entry::Occupied(first) => {
+                let first = &mut distinct[*first.get()];
+                // An earlier version listed it for each host: what the person
+                // put away on one of them must not come back with another.
+                first.hidden |= finding.hidden;
+                if is_one_cause_for_a_site(&finding) {
+                    first.seen_also_at(&finding);
+                }
             }
-            Entry::Occupied(_) => {}
         }
     }
     distinct
@@ -1367,6 +1416,8 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
     if config.is_rule_enabled("disclosure") {
         check_sensitive_data(record, &mut findings);
+        credentials::check(record, &mut findings);
+        signed::check(record, &mut findings);
     }
     if config.is_rule_enabled("cors") {
         check_cors(record, &mut findings);
@@ -1383,8 +1434,8 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
     if config.is_rule_enabled("info") {
         check_info_disclosure(record, &json, &mut findings);
-        check_source_code_disclosure(record, &mut findings);
         check_exposed_data_files(record, &mut findings);
+        source_code::check(record, &mut findings);
         check_exposures(record, &mut findings);
         check_actuator(record, &mut findings);
         served::check(record, &mut findings);
@@ -1393,6 +1444,16 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_auth_issues(record, &mut findings);
         served::check_who_gets_it(record, &json, &mut findings);
         findings.extend(sign_in_flow::finding(record));
+        findings.extend(script_flows::leads_elsewhere(record));
+        // It came out of a cache: that one may keep it says less.
+        if findings.iter().any(|it| it.title == served::SHARED_CACHE) {
+            findings.retain(|it| !it.title.starts_with("Cache-Control: public"));
+        }
+    }
+
+    if config.is_rule_enabled(returned_input::CATEGORY) {
+        script_flows::check(record, &mut findings);
+        findings.extend(sent_host::finding(record));
     }
 
     // Run enabled custom rules
@@ -2078,8 +2139,14 @@ fn extract_jwt_from_text(text: &str) -> Vec<String> {
     JWT.find_iter(text)
         .filter(|m| jwt_body_match_has_token_context(text, m))
         .map(|m| normalize_jwt_token_candidate(m.as_str()))
-        .filter(|token| looks_like_jwt(token))
+        .filter(|token| looks_like_jwt(token) && !is_the_sample_of_jwt_io(token))
         .collect()
+}
+
+/// The token that jwt.io opens with, which half of all manuals show.
+fn is_the_sample_of_jwt_io(token: &str) -> bool {
+    let claims = token.split('.').nth(1).and_then(decode_jwt_part);
+    claims.is_some_and(|claims| claims.contains("1234567890") && claims.contains("1516239022"))
 }
 
 fn jwt_body_match_has_token_context(text: &str, m: &regex::Match<'_>) -> bool {
@@ -2448,7 +2515,12 @@ fn cookie_requires_security_flags(name: &str, value: &str) -> bool {
 
 fn cookie_looks_auth_sensitive(name: &str, value: &str) -> bool {
     let value = value.trim().trim_matches('"');
-    if value.is_empty() || value.eq_ignore_ascii_case("null") {
+    // A flag or a time says of a session that there is one: `session_viewed=1`.
+    let is_a_flag = ["null", "none", "true", "false", "yes", "no", "on", "off"]
+        .iter()
+        .any(|flag| value.eq_ignore_ascii_case(flag));
+    let is_a_time = value.len() <= 13 && value.bytes().all(|digit| digit.is_ascii_digit());
+    if is_a_flag || is_a_time {
         return false;
     }
     if !is_auth_cookie_name(name) && !looks_like_jwt(&normalize_jwt_token_candidate(value)) {
@@ -2981,6 +3053,7 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
         }
     }
     found.extend(whole);
+    found.extend(credentials::secrets(text, title));
     found
 }
 
@@ -3300,6 +3373,16 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             );
             if label == "Password" {
                 for span in password_response_matches(body, script, re, &connections) {
+                    // Most are samples, but a manual inside has real ones.
+                    let shown = is_api_description(body)
+                        || (page && stands_in_a_code_sample(body, span.start));
+                    let (severity, detail) = match shown {
+                        true => (
+                            &Severity::Low,
+                            format!("{detail} It stands in a sample, so it may be made up."),
+                        ),
+                        false => (severity, detail.clone()),
+                    };
                     if !list_secret(record, findings, listed, severity, &title, &detail, span) {
                         break;
                     }
@@ -3312,6 +3395,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 let Some(m) = captures.get(0) else {
                     continue;
                 };
+                if !is_database_connection_label(label)
+                    && !is_card_number_label(label)
+                    && stands_in_for_a_secret(m.as_str())
+                {
+                    continue;
+                }
                 // Reported with its ID.
                 if aws_key
                     .as_ref()
@@ -3336,11 +3425,18 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                         continue;
                     }
                     // The one in a configuration is the service's.
-                    let before = previous_char_boundary(body, m.start().saturating_sub(40));
+                    let before = previous_char_boundary(body, m.start().saturating_sub(80));
                     let before = &body[before..m.start()];
+                    // The one of a shop opens what the shop shows to anybody.
+                    if before.contains("shopify-features") {
+                        continue;
+                    }
+                    // Farther away stand the settings of a person.
+                    let near = previous_char_boundary(body, m.start().saturating_sub(40));
+                    let near = &body[near..m.start()];
                     let of_a_config = ["config", "setting", "env"]
                         .iter()
-                        .any(|name| contains_ascii_ci(before, name));
+                        .any(|name| contains_ascii_ci(near, name));
                     if !script && !page && !of_a_config {
                         granted.push(m);
                         continue;
@@ -3501,6 +3597,40 @@ fn github_checksum(text: &str) -> String {
     crc.update(text.as_bytes());
     let digit = |place: u32| DIGITS[(crc.sum() / 62u32.pow(place) % 62) as usize] as char;
     (0..6).rev().map(digit).collect()
+}
+
+/// Whether a key shows only how one looks: a run of `x`, the digits in their
+/// order to the end, or a value that RFC 6749 prints.
+fn stands_in_for_a_secret(value: &str) -> bool {
+    const PRINTED: [&str; 4] = [
+        "2YotnFZFEjr1zCsicMWpAA",
+        "tGzv3JOkF0XG5Qx2TlKWIA",
+        "7Fjfp0ZBr1KtDRbnfVdmIw",
+        "gX1fBat3bV",
+    ];
+    let mut plain = value.to_ascii_lowercase();
+    plain.retain(|letter| letter.is_ascii_alphanumeric());
+    plain.contains("xxxxxxxxxx")
+        || plain.ends_with("0123456789abcdef")
+        || PRINTED.iter().any(|sample| value.ends_with(sample))
+}
+
+/// Whether a place of a page is in a piece of code that the page shows.
+fn stands_in_a_code_sample(body: &str, at: usize) -> bool {
+    let before = &body[previous_char_boundary(body, at.saturating_sub(4096))..at];
+    ["pre", "code"].iter().any(|tag| {
+        let open = before.rfind(&format!("<{tag}"));
+        open.is_some_and(|open| !before[open..].contains(&format!("</{tag}")))
+    })
+}
+
+/// Whether a body describes an API: OpenAPI and Swagger say so first.
+fn is_api_description(body: &str) -> bool {
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)(?:^|[{,\s])"?(?:openapi|swagger)"?\s*:\s*["']?[23]\."#)
+            .expect("valid description pattern")
+    });
+    NAMES.is_match(&body[..next_char_boundary(body, body.len().min(400))])
 }
 
 /// Ten times the same character: zero bytes in Base64, or a stand-in.
@@ -3797,7 +3927,13 @@ fn password_response_matches(
             spans.push(head.start()..end);
         }
     }
-    spans.retain(|span| !password_is_a_label_among_labels(body, span));
+    // `"input-password": "2015-07-29"`: when something was made or changed.
+    static DAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^[_-].*[:=]\s*["']?\d{4}-\d\d-\d\d(?:[T"'\s]|$)"#).expect("valid day")
+    });
+    spans.retain(|span| {
+        !password_is_a_label_among_labels(body, span) && !DAY.is_match(&body[span.clone()])
+    });
     // The sort is stable, so a legacy match goes before the literal at the same
     // key. A key inside a value that is listed is a part of that value.
     spans.sort_by_key(|span| span.start);
@@ -3886,6 +4022,17 @@ fn password_candidate_looks_like_secret(captures: &regex::Captures<'_>, script: 
     password_value_looks_like_secret(value, quoted, script)
 }
 
+/// `A,strength:E` and `null;const`: the scripts that stand in a page.
+fn is_minified_code(value: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[A-Za-z_$][\w$]{0,2},[A-Za-z_$][\w$]*[:,}]|(?:null|undefined|void 0)[;,})])",
+        )
+        .expect("valid code")
+    });
+    CODE.is_match(value)
+}
+
 fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> bool {
     let value = value.trim();
     if value.len() < 8 {
@@ -3895,7 +4042,11 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     // anywhere an unquoted flag, comparison or call (`!0`, `==e.type`, `f(x)`),
     // or a quote closing a string before a concatenation (`"pw: "+e.pw`).
     if value.starts_with('+')
-        || (!quoted && (script || value.starts_with(['!', '=']) || value.contains('(')))
+        || (!quoted
+            && (script
+                || value.starts_with(['!', '='])
+                || value.contains('(')
+                || is_minified_code(value)))
     {
         return false;
     }
@@ -3923,6 +4074,7 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
         || value.contains("://")
         || lower.contains("password")
         || lower.contains("passwd")
+        || is_a_word_for_a_password(&lower)
     {
         return false;
     }
@@ -4000,6 +4152,50 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     )
 }
 
+/// Whether a value, in lowercase, is the name of the field in another language,
+/// as a language file has it, or what a form says of the field. With a digit it
+/// can be a person's choice: `Passwort123`.
+fn is_a_word_for_a_password(lower: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "passwort",
+        "kennwort",
+        "motdepasse",
+        "contrase",
+        "wachtwoord",
+        "adgangskode",
+        "salasana",
+        "losenord",
+        "katasandi",
+    ];
+    const SAID_OF_IT: &[&str] = &[
+        "required",
+        "optional",
+        "disabled",
+        "enabled",
+        "encrypted",
+        "protected",
+        "unchanged",
+    ];
+    let word: String = lower.split(['-', '_']).collect();
+    word.bytes().all(|letter| letter.is_ascii_alphabetic())
+        && (NAMES.iter().any(|name| word.contains(name)) || SAID_OF_IT.contains(&word.as_str()))
+}
+
+/// Whether a value is words, as a label or a name is: two or more of letters
+/// alone, each in one case but for its first. A key has digits, or its cases
+/// mixed.
+fn reads_as_words(value: &str) -> bool {
+    let words: Vec<_> = value.split(['-', '_']).collect();
+    let is_word = |word: &&str| {
+        let bytes = word.as_bytes();
+        let is_of = |case: fn(&u8) -> bool, bytes: &[u8]| bytes.iter().all(case);
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphabetic()
+            && (is_of(u8::is_ascii_lowercase, &bytes[1..]) || is_of(u8::is_ascii_uppercase, bytes))
+    };
+    words.len() >= 2 && words.iter().all(is_word)
+}
+
 /// Whether a value spells letters of another script as JSON does: a backslash,
 /// `u` and four hex digits. A translation file names its fields, and the word
 /// for a password written in escapes is ASCII, as a password is.
@@ -4060,9 +4256,18 @@ fn is_generic_secret_label(label: &str) -> bool {
 }
 
 fn generic_secret_candidate_looks_like_secret(captures: &regex::Captures<'_>) -> bool {
-    let Some(value) = captured_secret_value(captures) else {
+    captured_secret_value(captures).is_some_and(generic_secret_value_looks_like_secret)
+}
+
+fn generic_secret_value_looks_like_secret(value: &str) -> bool {
+    // A comparison in a script: Base64 has the sign at its end alone.
+    if value.trim_end_matches('=').contains("==") {
         return false;
-    };
+    }
+    // Guess parameters sent it, under a name such as `client_secret`.
+    if crate::access::has_random_name(value) {
+        return false;
+    }
     let normalized = normalize_secret_candidate(value);
     if normalized.len() < 16 {
         return false;
@@ -4070,7 +4275,7 @@ fn generic_secret_candidate_looks_like_secret(captures: &regex::Captures<'_>) ->
     if secret_candidate_is_masked(&normalized) || secret_candidate_is_placeholder(&normalized) {
         return false;
     }
-    if secret_candidate_is_public_identifier(value) {
+    if secret_candidate_is_public_identifier(value) || reads_as_words(value) {
         return false;
     }
     if generic_secret_candidate_is_header_value_copy(&normalized) {
@@ -4215,6 +4420,8 @@ fn secret_candidate_is_public_identifier(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
         || lower.starts_with("pk_live_")
         || lower.starts_with("pk_test_")
+        // The `client_secret` of a payment, which Stripe makes for the browser.
+        || (["pi_", "seti_"].iter().any(|of| lower.starts_with(of)) && lower.contains("_secret_"))
 }
 
 fn is_card_number_label(label: &str) -> bool {
@@ -4239,11 +4446,17 @@ fn database_connection_string_has_credentials(candidate: &str) -> bool {
     let Ok(url) = url::Url::parse(candidate) else {
         return false;
     };
-    url.password().is_some_and(|password| {
-        !password.is_empty()
-            && !secret_candidate_is_masked(password)
-            && !secret_candidate_is_placeholder(password)
-    })
+    // The parser writes the `<password>` of a page as `%3Cpassword%3E`, and a
+    // page can have it escaped.
+    let password = percent_decode(url.password().unwrap_or_default());
+    !password.is_empty()
+        && !password.starts_with("&lt")
+        && !(password.starts_with('<') && password.ends_with('>'))
+        // As an image comes, on the reader's own machine: `guest:guest`.
+        && !(password == url.username()
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        && !secret_candidate_is_masked(&password)
+        && !secret_candidate_is_placeholder(&password)
 }
 
 fn mailgun_key_match_has_context(body: &str, m: &regex::Match<'_>) -> bool {
@@ -4263,24 +4476,50 @@ fn sensitive_file_path_match_is_template(body: &str, m: &regex::Match<'_>) -> bo
         .any(|template_suffix| suffix.starts_with(template_suffix))
 }
 
+/// Whether a word about cards stands near the number, as a word of its own:
+/// `card_number`, `cardNumber`, "Visa". `span`, `company` and `discarded` have
+/// one in them and are none, and the name of a class or a tag says how a page
+/// looks: `<div class="card">` is a box.
 fn card_number_match_has_payment_context(body: &str, m: &regex::Match<'_>) -> bool {
+    static LOOKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\bclass(?:name)?(?:\\*["'])?\s*[=:]\s*(?:\\*"[^"]*|\\*'[^']*|[^\s>]+)|</?[a-z][\w:-]*"#,
+        )
+        .expect("valid class pattern")
+    });
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[A-Z]+[a-z]*|[a-z]+").expect("valid word pattern"));
     let start = previous_char_boundary(body, m.start().saturating_sub(96));
     let end = next_char_boundary(body, (m.end() + 48).min(body.len()));
-    let context = body[start..end].to_ascii_lowercase();
+    // A list of classes can begin long before the number.
+    let from = previous_char_boundary(body, start.saturating_sub(512));
+    let looks: Vec<_> = LOOKS.find_iter(&body[from..end]).collect();
+    let words: Vec<_> = WORD
+        .find_iter(&body[start..end])
+        .filter(|word| {
+            let at = start - from + word.start();
+            !looks.iter().any(|it| it.range().contains(&at))
+        })
+        .map(|word| word.as_str().to_ascii_lowercase())
+        .collect();
+    let words = format!(" {} ", words.join(" "));
     [
-        "card",
-        "credit",
-        "debit",
-        "payment",
-        "billing",
-        "pan",
-        "cc_number",
-        "card_number",
-        "visa",
-        "mastercard",
+        " card ",
+        " cardnumber ",
+        " cardno ",
+        " creditcard ",
+        " debitcard ",
+        " cc number ",
+        " ccnumber ",
+        " pan ",
+        " visa ",
+        " mastercard ",
     ]
     .iter()
-    .any(|needle| context.contains(needle))
+    .any(|word| words.contains(word))
+        || ["카드번호", "카드 번호", "신용카드", "체크카드"]
+            .iter()
+            .any(|word| body[start..end].contains(word))
 }
 
 fn luhn_valid(candidate: &str) -> bool {
@@ -4314,16 +4553,19 @@ fn card_number_is_known_test(candidate: &str) -> bool {
         .chars()
         .filter(|ch| ch.is_ascii_digit())
         .collect::<String>();
-    matches!(
-        digits.as_str(),
-        "4111111111111111"
-            | "4242424242424242"
-            | "4000000000000002"
-            | "4000000000009995"
-            | "5555555555554444"
-            | "5105105105105100"
-            | "2223003122003222"
-    )
+    // Stripe has one of these for each country and each way a payment ends.
+    digits.starts_with("400000")
+        || matches!(
+            digits.as_str(),
+            "4111111111111111"
+                | "4242424242424242"
+                | "4000056655665556"
+                | "4100000000000019"
+                | "5200828282828210"
+                | "5555555555554444"
+                | "5105105105105100"
+                | "2223003122003222"
+        )
 }
 
 // ── Rule 5: CORS ──
@@ -4453,8 +4695,25 @@ fn site_of(host: &str) -> &str {
         "myshopify.com",
         "blogspot.com",
     ];
+    // Of somebody else each, however many labels deep they are.
+    const OWN_HOSTS: &[&str] = &[
+        ".run.app",
+        ".amazonaws.com",
+        ".windows.net",
+        ".azurecontainerapps.io",
+        ".railway.app",
+        ".supabase.co",
+        ".ngrok-free.app",
+        ".ngrok.app",
+        ".ngrok.io",
+        ".trycloudflare.com",
+        ".web-security-academy.net",
+    ];
     let host = host.trim_end_matches('.');
-    if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+    if host.starts_with('[')
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || OWN_HOSTS.iter().any(|it| host.ends_with(it))
+    {
         return host;
     }
     // Where the last two labels start, then the last three.
@@ -4567,11 +4826,12 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     // Only check 4xx/5xx responses
     let status = record.status.unwrap_or(0);
-    let shown = failures::finding(record, response);
+    let answer = Answer::new(record, response);
+    let shown = failures::finding(record, response, &answer);
     if status < 400 {
         match shown {
             Some(shown) => findings.push(shown),
-            None => check_success_error_signatures(record, response, findings),
+            None => check_success_error_signatures(record, response, &answer, findings),
         }
         return;
     }
@@ -4590,7 +4850,10 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     }
     // The errors below are of more databases, and say which.
     let shown = match shown {
-        Some(shown) if shown.title != failures::DATABASE => {
+        Some(shown)
+            if !matches!(&*shown.title, failures::DATABASE | failures::QUERY)
+                && shown.severity != Severity::Low =>
+        {
             findings.push(shown);
             return;
         }
@@ -4598,7 +4861,14 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     };
     // An error page that names the URL it could not serve repeats the words in
     // it: `/error_mysql` is the client's word, not the server's.
-    let body_lower = without_request_target(record, body.to_ascii_lowercase());
+    let mut body_lower = without_request_target(record, body.to_ascii_lowercase());
+    // So does a page of the site itself, in its scripts and in its menu.
+    if is_html_page_response(response) {
+        let mut menu = element_spans(&body_lower, &["script", "nav", "a"]);
+        // An anchor that is never closed runs on to the end of the next link.
+        menu.retain(|it| it.len() < 500 || !body_lower[it.start..].starts_with("<a"));
+        body_lower = blanked(body_lower, menu);
+    }
 
     static ERROR_PATTERNS: &[(&str, &str, Severity)] = &[
         // ── SQL / Database ──
@@ -4739,6 +5009,7 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             Severity::High,
         ),
         ("x-debug-token", "Symfony debug token", Severity::Medium),
+        ("size=2>error '", "Classic ASP error", Severity::Medium),
     ];
 
     static ERROR_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -4753,9 +5024,52 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         }
     }
 
+    let mut names_a_database = true;
     for (idx, &(pattern, label, ref severity)) in ERROR_PATTERNS.iter().enumerate() {
+        // From here on a pattern names no database, and says less than `shown`.
+        if pattern == "syntax error" {
+            names_a_database = false;
+            if shown
+                .as_ref()
+                .is_some_and(|it| it.severity != Severity::Low)
+            {
+                break;
+            }
+            // It says more than the words around it, "Internal server error".
+            let sent = Cell::new(false);
+            let trace = stack_trace(body, |m| {
+                let was_sent = answer.was_sent(m.as_str());
+                sent.set(sent.get() || was_sent);
+                !was_sent
+            });
+            // It gives back the one that the request sent.
+            if trace.is_none() && sent.get() {
+                return;
+            }
+            if let Some((label, m)) = trace {
+                let mut finding = make_finding(
+                    record,
+                    Severity::Medium,
+                    "error",
+                    format!("{label} in error response"),
+                    format!("HTTP {status} shows {label}."),
+                    truncate_evidence(evidence_window(body, m.start(), m.len(), 0, 0), 160),
+                );
+                let line = response.headers.len()
+                    + 3
+                    + body[..m.start()]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count();
+                finding.location = Some(location_for_line(record, "response", line));
+                findings.push(finding);
+                return;
+            }
+        }
         let pos = first_pos[idx];
-        if pos == usize::MAX {
+        // One hint for a host says that all of its errors have a detail.
+        let says_less = !names_a_database && shown.is_some() && pattern != "internal server error";
+        if pos == usize::MAX || says_less {
             continue;
         }
         let matched = match pattern {
@@ -4795,29 +5109,155 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             return; // One finding per response is enough
         }
     }
-    findings.extend(shown);
+    let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
+    findings.extend(shown.or_else(|| php_error(record, response, shows)));
 }
 
-/// PHP printing a warning or an error into a page, in its own markup, with
-/// the script's path and line.
-static PHP_HTML_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<b>(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated)</b>:\s+.{1,400}? in <b>[^<\n]{1,300}\.php</b> on line <b>\d+</b>")
-        .unwrap()
-});
+/// An error that PHP prints into an answer: in its own markup, or as text at
+/// the start of a page or in an answer that is none.
+fn php_error(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    shows: impl Fn(&regex::Match) -> bool,
+) -> Option<ScannerFinding> {
+    // The name of the file is any, as of one that is included. A long trace
+    // stands between the message and the last line.
+    static HTML: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<b>(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated)</b>:\s+(?:Uncaught [^\n]{1,400}? in (?:/|[A-Za-z]:\\)[^\n:<]{1,300}:\d+|(?s:.{1,400}?) in <b>(?:[^<\n]{1,300}\.php|(?:/|[A-Za-z]:\\)[^<\n]{1,300})</b> on line <b>\d+</b>)")
+            .expect("valid form of PHP's errors")
+    });
+    static TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[\n>"]|\\n)(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
+            .expect("valid form of PHP's errors")
+    });
+    let body = &response.body_preview;
+    let begins = |m: &regex::Match| body[..m.start()].trim().is_empty();
+    // PHP puts two blanks before what it says. Whoever copies it from a page
+    // into a forum has one. A hundred that do not count are a list of others.
+    let html = body.contains("</b>:").then(|| {
+        HTML.captures_iter(body).take(100).find(|captures| {
+            let m = captures.get(0).expect("whole match");
+            (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m)
+        })
+    });
+    let page = is_html_page_response(response);
+    let text = || {
+        let has_one = body.contains(" on line ") || body.contains("Stack trace:");
+        has_one.then(|| {
+            TEXT.captures_iter(body).take(100).find(|captures| {
+                let m = captures.get(0).expect("whole match");
+                (!page || begins(&m)) && shows(&m)
+            })
+        })
+    };
+    let captures = html.flatten().or_else(|| text()?)?;
+    let m = captures.get(0).expect("whole match");
+    let mut severity = match &captures[1] {
+        "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
+        _ => Severity::Low,
+    };
+    let mut detail = "The answer carries an error of PHP. It shows file paths, code structure and the stack the application runs on.".to_string();
+    if let Some(note) = failures::named_by_the_request(record, body, m.start()) {
+        severity = Severity::Medium;
+        detail.push_str(&note);
+    }
+    let mut finding = make_finding(
+        record,
+        severity,
+        "error",
+        failures::PHP_ERROR,
+        detail,
+        truncate_evidence(m.as_str().trim_start(), 160),
+    );
+    let line = body[..m.start()].matches('\n').count() + response.headers.len() + 3;
+    finding.location = Some(location_for_line(record, "response", line));
+    Some(finding)
+}
+
 // A JSON string escapes the newline and tab before a frame: `\n\tat com.…`.
 static JAVA_STACK_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\\[nt]|\b)at\s+(?:[A-Za-z_$][\w$]*\.){2,}[\w$<>]+\([\w$]+\.(?:java|kt|scala|groovy):\d+\)")
+    Regex::new(r"(?:\\[nt]|\b)at\s+(?:[A-Za-z_$][\w$]*\.)+[\w$<>]+\((?:[\w$]+\.(?:java|kt|scala|groovy|clj):\d+|Unknown Source)\)")
         .unwrap()
 });
+/// What a frame of Java has: the name of its file, or that it is not known.
+const JAVA_FILES: [&str; 6] = [
+    ".java:",
+    ".kt:",
+    ".scala:",
+    ".groovy:",
+    ".clj:",
+    "(Unknown Source)",
+];
+// The words of a frame follow the language of the server, and the name of the
+// file does not: `위치: Shop.Orders.Find(Int32 id) 파일 C:\shop\Orders.cs:줄 12`.
 static DOTNET_STACK_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bat [\w.`<>\[\]]+\([^)\n]{0,300}\) in [^\n"]{1,300}:line \d+"#).unwrap()
-});
-static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"Traceback \(most recent call last\):(?:\\n|\s)+File \\?"[^"\n]{1,300}\\?", line \d+"#,
+        r#"\bat [\w.`<>\[\]]+\([^)\n]{0,300}\) in [^\n"]{1,300}:line \d+|[\w.`<>\[\]]+\([^)\n]{0,300}\) \w+ [^\n"]{1,300}\.(?:cs|vb|fs|cshtml):[^\s\d:]{1,12} \d+"#,
     )
     .unwrap()
 });
+// Without the file of symbols a frame has no line. It has three blanks then,
+// and JavaScript's has four.
+static DOTNET_BARE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[^ ])   at (?:[\w`+<>\[\]|]|&lt;|&gt;)+(?:\.(?:[\w`+<>\[\],|]|&lt;|&gt;)+)+\([^)\n]{0,300}\)",
+    )
+    .unwrap()
+});
+static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"Traceback \(most recent call last\):(?:\\n|[\s|])+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
+    )
+    .unwrap()
+});
+
+/// The trace of an error page, and its first frame. Tomcat prints the frames
+/// of Java without the `at`.
+fn stack_trace(
+    body: &str,
+    shows: impl Fn(&regex::Match) -> bool,
+) -> Option<(&'static str, regex::Match<'_>)> {
+    static JAVA: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:[A-Za-z_$][\w$]*\.)+[\w$<>]+\((?:[\w$]+\.(?:java|kt|scala|groovy|clj):\d+|Unknown Source)\)")
+            .expect("valid frame")
+    });
+    let java = JAVA_FILES.iter().any(|file| body.contains(file));
+    if let Some(first) = java.then(|| first_of_two(&JAVA, body, &shows)).flatten() {
+        return Some(("Java stack trace", first));
+    }
+    if let Some(first) = dotnet_frame(body, &shows) {
+        return Some((".NET stack trace", first));
+    }
+    // A manual shows what an interpreter says to whoever types into it.
+    let typed = |m: &regex::Match| {
+        ["<stdin>", "<console>", "<ipython", "<pyshell"]
+            .iter()
+            .any(|file| m.as_str().contains(file))
+    };
+    let first = PYTHON_TRACEBACK
+        .find_iter(body.contains("Traceback (most").then_some(body)?)
+        .find(|m| !typed(m) && shows(m))?;
+    Some(("Python traceback", first))
+}
+
+/// The first frame, where there are two.
+fn first_of_two<'a>(
+    frame: &Regex,
+    body: &'a str,
+    shows: impl Fn(&regex::Match) -> bool,
+) -> Option<regex::Match<'a>> {
+    let mut frames = frame.find_iter(body).filter(|m| shows(m));
+    let first = frames.next()?;
+    frames.next().map(|_| first)
+}
+
+fn dotnet_frame(body: &str, shows: impl Fn(&regex::Match) -> bool) -> Option<regex::Match<'_>> {
+    let has_a_line = [":line ", ".cs:", ".vb:", ".fs:", ".cshtml:"];
+    let with_its_line = (has_a_line.iter().any(|text| body.contains(text)))
+        .then(|| DOTNET_STACK_FRAME.find_iter(body).find(|m| shows(m)));
+    let bare = || first_of_two(&DOTNET_BARE_FRAME, body, &shows);
+    (with_its_line.flatten()).or_else(|| body.contains("   at ").then(bare)?)
+}
 
 /// What an answer that succeeded still gives away. PHP prints its warnings
 /// into the page with the script's path, and an API can return a stack trace
@@ -4827,9 +5267,10 @@ static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
 fn check_success_error_signatures(
     record: &TransactionRecord,
     response: &MessageRecord,
+    answer: &Answer,
     findings: &mut Vec<ScannerFinding>,
 ) {
-    if is_binary_body(response) || javascript_or_css_response(record, response) {
+    if is_binary_body(response) || answer.is_of_others() {
         return;
     }
     let body = &response.body_preview;
@@ -4851,70 +5292,27 @@ fn check_success_error_signatures(
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
-    if body.contains("<b>") {
-        if let Some(captures) = PHP_HTML_ERROR.captures(body) {
-            let m = captures.get(0).expect("whole match");
-            let severity = match &captures[1] {
-                "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
-                _ => Severity::Low,
-            };
-            push(
-                severity,
-                "PHP error message in response",
-                m.start(),
-                m.len(),
-            );
-            return;
-        }
+    let shows = |m: &regex::Match| !answer.is_quoted(m.range());
+    if let Some(error) = php_error(record, response, shows) {
+        findings.push(error);
+        return;
     }
     if is_html_page_response(response) {
         return;
     }
-    let has_jvm_ext = body.contains(".java:")
-        || body.contains(".kt:")
-        || body.contains(".scala:")
-        || body.contains(".groovy:");
-    let java = if has_jvm_ext {
-        JAVA_STACK_FRAME.find_iter(body).take(2).collect::<Vec<_>>()
-    } else {
-        Vec::new()
+    let java = JAVA_FILES.iter().any(|file| body.contains(file));
+    let trace = match java.then(|| first_of_two(&JAVA_STACK_FRAME, body, shows)) {
+        Some(Some(first)) => Some(("Java stack trace", first)),
+        // Java's own frame says `at`.
+        _ => stack_trace(body, shows).filter(|(label, _)| *label != "Java stack trace"),
     };
-    if java.len() == 2 {
+    if let Some((label, m)) = trace {
         push(
             Severity::Medium,
-            "Java stack trace in response",
-            java[0].start(),
-            java[0].len(),
+            &format!("{label} in response"),
+            m.start(),
+            m.len(),
         );
-    } else if body.contains(":line ") {
-        if let Some(m) = DOTNET_STACK_FRAME.find(body) {
-            push(
-                Severity::Medium,
-                ".NET stack trace in response",
-                m.start(),
-                m.len(),
-            );
-            return;
-        }
-        if body.contains("Traceback (most recent call last):") {
-            if let Some(m) = PYTHON_TRACEBACK.find(body) {
-                push(
-                    Severity::Medium,
-                    "Python traceback in response",
-                    m.start(),
-                    m.len(),
-                );
-            }
-        }
-    } else if body.contains("Traceback (most recent call last):") {
-        if let Some(m) = PYTHON_TRACEBACK.find(body) {
-            push(
-                Severity::Medium,
-                "Python traceback in response",
-                m.start(),
-                m.len(),
-            );
-        }
     }
 }
 
@@ -5004,6 +5402,11 @@ fn error_pattern_is_too_generic(pattern: &str, body_lower: &str) -> bool {
         "unclosed quotation mark" | "unterminated string" => {
             !sql_error_indicator_has_database_context(body_lower)
         }
+        // An address that is not there, or a page with the details turned off.
+        "server error in '/' application" => {
+            body_lower.contains("the resource cannot be found.")
+                || aspnet_hides_the_error(body_lower)
+        }
         "stack trace" => stack_trace_pattern_is_suppressed(body_lower),
         "internal server error" => !internal_server_error_has_details(body_lower),
         "mysql"
@@ -5017,12 +5420,17 @@ fn error_pattern_is_too_generic(pattern: &str, body_lower: &str) -> bool {
             !error_pattern_has_token_boundary(pattern, body_lower)
                 || !database_error_pattern_has_context(pattern, body_lower)
         }
+        "runtime error" if aspnet_hides_the_error(body_lower) => true,
         "runtime error" | "fatal error" | "node_modules/" | "debug mode" | "django.core"
         | "laravel" | "spring boot" | "parse error:" => {
             !framework_error_pattern_has_context(pattern, body_lower)
         }
         _ => false,
     }
+}
+
+fn aspnet_hides_the_error(body_lower: &str) -> bool {
+    body_lower.contains("prevent the details of the application error from being viewed remotely")
 }
 
 fn error_pattern_has_token_boundary(pattern: &str, body_lower: &str) -> bool {
@@ -5035,6 +5443,8 @@ fn error_pattern_has_token_boundary(pattern: &str, body_lower: &str) -> bool {
         && after.is_none_or(|ch| !ch.is_ascii_alphanumeric())
 }
 
+/// Whether only the words "stack trace" are there, as in the title of an
+/// article, and nothing that a trace has.
 fn stack_trace_pattern_is_suppressed(body_lower: &str) -> bool {
     let Some(index) = body_lower.find("stack trace") else {
         return false;
@@ -5042,37 +5452,44 @@ fn stack_trace_pattern_is_suppressed(body_lower: &str) -> bool {
     let start = previous_char_boundary(body_lower, index.saturating_sub(32));
     let end = next_char_boundary(body_lower, (index + 96).min(body_lower.len()));
     let context = &body_lower[start..end];
-    [
-        "no stack trace",
-        "stack trace disabled",
-        "stack trace unavailable",
-        "stack trace not available",
-        "stack trace suppressed",
-        "stack trace hidden",
-        "stack trace omitted",
-        "stack trace redacted",
-    ]
-    .iter()
-    .any(|marker| context.contains(marker))
+    let is_shown = body_lower[index + "stack trace".len()..]
+        .trim_start_matches('"')
+        .starts_with(':')
+        || TRACE_MARKERS.iter().any(|marker| context.contains(marker));
+    !is_shown
+        || [
+            "no stack trace",
+            "stack trace disabled",
+            "stack trace unavailable",
+            "stack trace not available",
+            "stack trace suppressed",
+            "stack trace hidden",
+            "stack trace omitted",
+            "stack trace redacted",
+        ]
+        .iter()
+        .any(|marker| context.contains(marker))
 }
 
+const TRACE_MARKERS: &[&str] = &[
+    "exception",
+    "traceback",
+    "caused by",
+    "\n    at ",
+    "\n at ",
+    " in /",
+    ".php on line",
+    ".js:",
+    ".py:",
+    ".rb:",
+    ".java:",
+];
+
 fn internal_server_error_has_details(body_lower: &str) -> bool {
-    [
-        "exception",
-        "stack trace",
-        "traceback",
-        "caused by",
-        "\n    at ",
-        "\n at ",
-        " in /",
-        ".php on line",
-        ".js:",
-        ".py:",
-        ".rb:",
-        ".java:",
-    ]
-    .iter()
-    .any(|marker| body_lower.contains(marker))
+    body_lower.contains("stack trace")
+        || TRACE_MARKERS
+            .iter()
+            .any(|marker| body_lower.contains(marker))
 }
 
 fn sql_error_indicator_has_database_context(body_lower: &str) -> bool {
@@ -5093,6 +5510,9 @@ fn sql_error_indicator_has_database_context(body_lower: &str) -> bool {
     .any(|marker| body_lower.contains(marker))
 }
 
+/// Whether something is said of the database that a page names. An error page
+/// has "error" and "table" in it by itself, and a menu has "Connect", so those
+/// count beside the name alone.
 fn database_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool {
     let Some(index) = body_lower.find(pattern) else {
         return false;
@@ -5103,27 +5523,52 @@ fn database_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool {
         (index + pattern.len() + 128).min(body_lower.len()),
     );
     let context = &body_lower[start..end];
-    [
-        "error",
-        "exception",
-        "syntax",
-        "query",
-        "driver",
-        "odbc",
-        "jdbc",
-        "database",
-        "sqlstate",
-        "constraint",
-        "table",
-        "column",
-        "connect",
-        "connection",
-        "stack",
-        "trace",
-        "failed",
-    ]
-    .iter()
-    .any(|marker| context.contains(marker))
+    let (before, after) = (
+        &body_lower[start..index],
+        &body_lower[index + pattern.len()..end],
+    );
+    // `mysql_connect()`, or `SQLITE_CANTOPEN:`.
+    let is_of_its_api = after.starts_with('_')
+        && after
+            .trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+            .starts_with(['(', ':']);
+    is_of_its_api
+        || [
+            "exception",
+            "syntax",
+            "driver",
+            "odbc",
+            "jdbc",
+            "sqlstate",
+            "constraint",
+        ]
+        .iter()
+        .any(|marker| context.contains(marker))
+        || [
+            " error",
+            " query failed",
+            " connection error",
+            " connection failed",
+            " connection refused",
+            " connection to ",
+            " native client",
+            " server has gone away",
+            " server during query",
+            " server on '",
+            " server through socket",
+        ]
+        .iter()
+        .any(|marker| after.starts_with(marker))
+        || [
+            "failed to connect to ",
+            "unable to connect to ",
+            "not connect to ",
+            // "can't" and "couldn't", also with the quote as HTML writes it.
+            "t connect to ",
+            "error connecting to ",
+        ]
+        .iter()
+        .any(|marker| before.ends_with(marker))
 }
 
 fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool {
@@ -5200,21 +5645,26 @@ fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool 
         ]
         .iter()
         .any(|marker| context.contains(marker)),
-        "runtime error" | "fatal error" => [
-            "exception",
-            "stack trace",
-            "traceback",
-            " in /",
-            ".php on line",
-            ".js:",
-            ".rb:",
-            ".py:",
-            ".java:",
-            "line ",
-            " at ",
-        ]
-        .iter()
-        .any(|marker| context.contains(marker)),
+        "runtime error" | "fatal error" => {
+            [
+                "exception",
+                "stack trace",
+                "traceback",
+                " in /",
+                ".php on line",
+                ".js:",
+                ".rb:",
+                ".py:",
+                ".java:",
+                " at /",
+            ]
+            .iter()
+            .any(|marker| context.contains(marker))
+                || context
+                    .split("line ")
+                    .skip(1)
+                    .any(|after| after.starts_with(|digit: char| digit.is_ascii_digit()))
+        }
         _ => true,
     }
 }
@@ -5609,7 +6059,22 @@ fn is_auth_cookie_name(name: &str) -> bool {
             | "rememberme"
             | "remembertoken"
             | "logintoken"
+            | "aspxauth"
     ) {
+        return true;
+    }
+    // Frameworks whose cookies have more behind the name, or before it.
+    if [
+        "aspnetsessionid",
+        "aspsessionid",
+        "aspnetcorecookies",
+        "aspnetcoreidentity",
+        "wordpressloggedin",
+        "rememberweb",
+    ]
+    .iter()
+    .any(|name| compact.starts_with(name))
+    {
         return true;
     }
 
@@ -5658,7 +6123,12 @@ fn is_directory_listing(body: &str) -> bool {
     .any(|row| contains_ascii_ci(body, row))
         && HEADING.is_match(body)
         || WHOLE.is_match(body)
+        // Of Express.
+        || body.contains(SERVE_INDEX) && body.contains("<ul id=\"files\"")
 }
+
+/// How the listing of Express begins.
+const SERVE_INDEX: &str = "<title>listing directory /";
 
 fn check_info_disclosure(
     record: &TransactionRecord,
@@ -5690,6 +6160,7 @@ fn check_info_disclosure(
                 "directory listing for",
                 // IIS names neither.
                 "</h1><hr>",
+                SERVE_INDEX,
                 "<wsdl:definitions",
                 "<definitions",
             ])
@@ -5699,7 +6170,7 @@ fn check_info_disclosure(
     let mut may_wsdl = false;
     if INFO_MARKERS.is_match(body) {
         for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 3 {
+            if m.pattern().as_usize() < 4 {
                 may_dir_listing = true;
             } else {
                 may_wsdl = true;
@@ -5721,8 +6192,21 @@ fn check_info_disclosure(
         ));
     }
 
+    if body.starts_with("pool: ") && body.contains("\nprocess manager: ") {
+        findings.push(make_finding(
+            record,
+            Severity::Medium,
+            "info",
+            "PHP-FPM status exposed",
+            "The page counts the requests that PHP runs. With `?full` it lists each one, with its address, its parameters, its user and the path of the script.",
+            truncate_evidence(evidence_prefix(body, 120), 120),
+        ));
+    }
+
     // Source map references
-    if javascript_or_css_response(record, response) && body.contains("sourceMappingURL") {
+    let is_map = is_map_path(&record.path);
+    if !is_map && javascript_or_css_response(record, response) && body.contains("sourceMappingURL")
+    {
         static SOURCE_MAP: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?m)(?://[#@]|/\*[#@])\s*sourceMappingURL\s*=\s*[^\s*]+\.map\s*(?:\*/)?")
                 .unwrap()
@@ -5742,7 +6226,7 @@ fn check_info_disclosure(
     // Parse JSON at most once across all four JSON-based disclosure checks, and
     // skip JSON parsing altogether when none of their required markers appear.
     let trimmed = body.trim_start();
-    let looks_json = matches!(trimmed.as_bytes().first(), Some(b'{' | b'['));
+    let looks_json = !is_map && matches!(trimmed.as_bytes().first(), Some(b'{' | b'['));
     let has_unicode_escape = looks_json && body.contains("\\u");
     let maybe_graphql = looks_json && (has_unicode_escape || body.contains("__schema"));
     let maybe_email = looks_json && (has_unicode_escape || body.as_bytes().contains(&b'@'));
@@ -5762,7 +6246,7 @@ fn check_info_disclosure(
             "info",
             "GraphQL introspection enabled",
             "The server answers GraphQL introspection.",
-            "__schema { queryType { ... } }",
+            "__schema { ... }",
         ));
     }
 
@@ -5804,7 +6288,11 @@ fn check_info_disclosure(
     }
 
     // Version control metadata exposure
-    if maybe_git && parsed_json.is_some_and(git_commit_metadata_value_detected) {
+    if maybe_git
+        // The API of a host for code gives them to whoever may read the code.
+        && !record.path.contains("/repos/")
+        && parsed_json.is_some_and(git_commit_metadata_value_detected)
+    {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -5859,8 +6347,12 @@ fn check_info_disclosure(
 }
 
 fn graphql_introspection_value_detected(json: &serde_json::Value) -> bool {
-    json.pointer("/data/__schema/queryType")
-        .is_some_and(|value| value.is_object())
+    json.pointer("/data/__schema").is_some_and(|schema| {
+        schema["queryType"].is_object()
+            || schema["types"]
+                .as_array()
+                .is_some_and(|types| !types.is_empty())
+    })
 }
 
 fn javascript_or_css_response(
@@ -5869,6 +6361,10 @@ fn javascript_or_css_response(
 ) -> bool {
     let essence = response_mime_essence(response);
     if essence.contains("javascript") || essence.contains("ecmascript") || essence == "text/css" {
+        return true;
+    }
+    // A source map is JSON by its type, and all of it is code.
+    if is_map_path(&record.path) && !essence.contains("html") {
         return true;
     }
     // A type that says what the body is settles it: an HTML error page at a
@@ -6101,6 +6597,20 @@ fn response_can_contain_html_comments(
 }
 
 fn sensitive_html_comment_keyword(comment_lower: &str) -> Option<&'static str> {
+    // The name of a part of the page, as `admin menu` or the class that ends
+    // there, and the blocks of WordPress.
+    let text = comment_lower
+        .trim_start_matches("<!--")
+        .trim_end_matches("-->")
+        .trim();
+    let says_more = text.contains([':', '=', '@'])
+        || text.bytes().any(|byte| byte.is_ascii_digit())
+        || text.matches('/').count() > 1;
+    if (text.split_whitespace().count() <= 2 && !says_more)
+        || text.trim_start_matches('/').starts_with("wp:")
+    {
+        return None;
+    }
     const SENSITIVE_KEYWORDS: &[&str] = &[
         "password",
         "secret",
@@ -6227,287 +6737,7 @@ fn check_cross_domain_policy(record: &TransactionRecord, findings: &mut Vec<Scan
     }
 }
 
-// ── Server-side source and data files ──
-
-/// Server-side code that reached the client as text: a page whose PHP, JSP,
-/// ASP or ColdFusion tags were sent instead of run, or a backup copy of a
-/// script served as a file. Each pattern is a tag or a call only the server's
-/// language has, so a page that runs the code never shows it, a page that
-/// shows code to its readers escapes it (`&lt;?php`), and a client-side
-/// template's `<% %>` calls none of them.
-static SOURCE_CODE: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
-    [
-        ("PHP", r"(?i)<\?php[\s(]|<\?=\s*\$[a-z_]"),
-        (
-            "JSP",
-            r"<%@\s*(?:page|taglib|include)\b|<jsp:(?:include|forward|useBean|setProperty|getProperty|param)\b|<%[^%]{0,300}?\b(?:request\.getParameter|session\.getAttribute|out\.print(?:ln)?)\s*\(",
-        ),
-        (
-            "ASP",
-            r"<%@\s*(?:Page|Control|Master|Import|Register|Assembly|WebService|Application)\b|<%@\s*(?i:language)\s*=|<%[^%]{0,300}?\b(?:Response\.Write|Server\.(?:CreateObject|MapPath)|Request\.(?:Form|QueryString))\b",
-        ),
-        (
-            "ColdFusion",
-            r"(?i)<cf(?:query|set|output|include|script|param|component|function|mail|location)\b",
-        ),
-    ]
-    .into_iter()
-    .map(|(language, pattern)| {
-        (
-            language,
-            Regex::new(pattern).expect("valid source code pattern"),
-        )
-    })
-    .collect()
-});
-
-/// A server-side include the server did not process: it names the files and
-/// commands the page is put together from.
-static SERVER_SIDE_INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<!--\s*#\s*(?:(?:include|exec|echo|set|config|fsize|flastmod)\s+[a-z]+\s*=|printenv\b)")
-        .unwrap()
-});
-
-/// Code a developer left in an HTML comment: PHP's request arrays and
-/// database calls, an included script, ASP's and JSP's request and response
-/// objects. A commented-out script calls none of them.
-static COMMENT_CODE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"\$_(?:GET|POST|REQUEST|SERVER|SESSION|COOKIE|FILES|ENV)\s*\[|\b(?:mysqli?_(?:query|connect|real_connect|fetch_[a-z]+)|pg_(?:query|connect)|sqlsrv_(?:query|connect)|oci_(?:parse|connect))\s*\(|\b(?:require|include)(?:_once)?\s*\(?\s*['"][^'"\s]{1,200}\.php['"]|\bResponse\.Write\s*\(|\bServer\.(?:CreateObject|MapPath)\s*\(|\bRequest\.(?:Form|QueryString)\s*[(\[]|\brequest\.getParameter\s*\(|\bSystem\.out\.println\s*\(|\bConfigurationManager\.(?:AppSettings|ConnectionStrings)\b"#,
-    )
-    .unwrap()
-});
-
-/// A query in a comment, in the capitals a developer writes it in; prose that
-/// happens to say "select" and "from" is not written so.
-static COMMENT_SQL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"\bSELECT\s+(?:DISTINCT\s+)?(?:\*|[\w.`"\[\]]+(?:\s*,\s*[\w.`"\[\]]+)*)\s+FROM\s+[\w.`"\[\]]+|\bINSERT\s+INTO\s+[\w.`"\[\]]+\s*(?:\(|VALUES\b)|\bUPDATE\s+[\w.`"\[\]]+\s+SET\s+[\w.`"\[\]]+\s*=|\bDELETE\s+FROM\s+[\w.`"\[\]]+"#,
-    )
-    .unwrap()
-});
-
-/// Whether what `COMMENT_SQL` matched is capital letters and spaces alone: a
-/// template's note to whoever edits it ("SELECT COUNTRY FROM LIST"), which
-/// may end a sentence. A query shows a `*`, a list of columns, or a name
-/// written as code is.
-fn comment_sql_is_a_note(matched: &str) -> bool {
-    matched
-        .trim_end_matches('.')
-        .bytes()
-        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_whitespace())
-}
-
-/// How far into a comment code is looked for: a commented-out block of a
-/// script runs longer than the 500 characters the keyword rule reads.
-const COMMENT_CODE_BYTES: usize = 16 * 1024;
-
-fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
-    let Some(response) = &record.response else {
-        return;
-    };
-    if is_binary_body(response) || javascript_or_css_response(record, response) {
-        return;
-    }
-    let essence = response_mime_essence(response);
-    // Data quotes code as data: a snippet in a JSON field is content.
-    if essence == "application/json" || essence.ends_with("+json") {
-        return;
-    }
-    // Documentation quotes code too: a plugin's README or changelog shows how
-    // to call it. Rescanning a real session, every PHP source finding that was
-    // not a script's own text came from one.
-    let file = record
-        .path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    // A name that begins as a document's is one with a document's extension
-    // or with none: `upgrade.php.bak` is the backup of a script.
-    let document = matches!(
-        file.rsplit_once('.').map(|(_, extension)| extension),
-        None | Some("txt" | "html" | "htm")
-    );
-    if essence.contains("markdown")
-        || [".md", ".markdown", ".rst"]
-            .iter()
-            .any(|ext| file.ends_with(ext))
-        || (document
-            && ["readme", "changelog", "changes", "upgrade", "license"]
-                .iter()
-                .any(|name| file.starts_with(name)))
-    {
-        return;
-    }
-    let body = &response.body_preview;
-    if body.is_empty() {
-        return;
-    }
-    // Data is data under any type: an API that answers JSON as a page, a
-    // source map sent as a download.
-    if body.trim_start().starts_with(['{', '['])
-        && serde_json::from_str::<serde::de::IgnoredAny>(body).is_ok()
-    {
-        return;
-    }
-    let push = |findings: &mut Vec<ScannerFinding>,
-                severity: Severity,
-                title: String,
-                detail: &str,
-                start: usize,
-                len: usize| {
-        let mut evidence = evidence_window(body, start, len, 0, 100);
-        if is_comment_finding(&title) {
-            if let Some(end) = evidence.find("-->") {
-                evidence = &evidence[..end + 3];
-            }
-        }
-        let mut finding = make_finding(
-            record,
-            severity,
-            "info",
-            title,
-            detail,
-            truncate_evidence(evidence, 120),
-        );
-        let line = response.headers.len()
-            + 3
-            + body[..start].bytes().filter(|byte| *byte == b'\n').count();
-        finding.location = Some(location_for_line(record, "response", line));
-        findings.push(finding);
-    };
-    static SOURCE_CODE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        aho_corasick::AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
-            .build(["<?", "<%", "<jsp:", "<cf"])
-            .expect("valid source-code prefilter")
-    });
-    // What is not the server's own code. An editor in a page, such as a
-    // CMS's theme editor, holds the code it edits in a textarea; inline
-    // scripts and SSR JSON payloads carry code-like strings as client data.
-    // And a page that shows a request what it sent, as a search for
-    // `<?php echo 1;?>` does, shows the client's code: the request's target
-    // and body are looked at as sent and as a server decodes them.
-    let mut ignored_spans: Option<Vec<std::ops::Range<usize>>> = None;
-    let mut sent: Option<String> = None;
-    let mut left = MOST_SEARCHED;
-    let mut is_the_servers = |start: usize, code: &str| {
-        let spans =
-            ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
-        let next = spans.partition_point(|span| span.end <= start);
-        if spans.get(next).is_some_and(|span| span.start <= start) {
-            return false;
-        }
-        let sent = sent.get_or_insert_with(|| {
-            let mut sent = format!(
-                "{}\n{}",
-                record.path,
-                String::from_utf8_lossy(&record.request.body_bytes())
-            );
-            let decoded = percent_decode(&sent.replace('+', " "));
-            sent.push('\n');
-            sent.push_str(&decoded);
-            sent
-        });
-        left = left.saturating_sub(sent.len());
-        left > 0 && !sent.contains(code)
-    };
-    // Every SOURCE_CODE pattern starts with one of the prefilter's literals
-    // and every SERVER_SIDE_INCLUDE with `<!--`: a body without them skips
-    // the regexes.
-    if SOURCE_CODE_PREFILTER.is_match(body) {
-        for (language, pattern) in SOURCE_CODE.iter() {
-            let Some(m) = pattern
-                .find_iter(body)
-                .find(|m| is_the_servers(m.start(), m.as_str()))
-            else {
-                continue;
-            };
-            push(
-                findings,
-                Severity::Medium,
-                format!("{language} source code in response"),
-                "Server-side code was sent to the client instead of being run. It can show the application's logic, file paths, queries and credentials.",
-                m.start(),
-                m.len(),
-            );
-        }
-    }
-    if body.contains("<!--") {
-        if let Some(m) = SERVER_SIDE_INCLUDE
-            .find_iter(body)
-            .find(|m| is_the_servers(m.start(), m.as_str()))
-        {
-            push(
-                findings,
-                Severity::Low,
-                "Server-side include directive in response".to_string(),
-                "The page carries a server-side include the server did not process. It names the files or commands the page is built from.",
-                m.start(),
-                m.len(),
-            );
-        }
-    }
-    if !response_can_contain_html_comments(record, response) {
-        return;
-    }
-    let (mut code, mut sql) = (None, None);
-    let mut rest = 0;
-    while let Some(open) = body[rest..].find("<!--").map(|offset| rest + offset) {
-        let content_start = open + 4;
-        let Some(close) = body[content_start..]
-            .find("-->")
-            .map(|offset| content_start + offset)
-        else {
-            break;
-        };
-        let content = &body[content_start
-            ..previous_char_boundary(body, close.min(content_start + COMMENT_CODE_BYTES))];
-        if code.is_none() {
-            code = COMMENT_CODE
-                .find_iter(content)
-                .find(|m| is_the_servers(content_start + m.start(), m.as_str()))
-                .map(|m| (content_start + m.start(), m.len()));
-        }
-        if sql.is_none() {
-            sql = COMMENT_SQL
-                .find_iter(content)
-                .find(|m| {
-                    !comment_sql_is_a_note(m.as_str())
-                        && is_the_servers(content_start + m.start(), m.as_str())
-                })
-                .map(|m| (content_start + m.start(), m.len()));
-        }
-        if code.is_some() && sql.is_some() {
-            break;
-        }
-        rest = close + 3;
-    }
-    if let Some((start, len)) = code {
-        push(
-            findings,
-            Severity::Medium,
-            "Server-side code in HTML comment".to_string(),
-            "An HTML comment holds server-side code. Comments reach every visitor, and the code can show the application's logic, parameters and queries.",
-            start,
-            len,
-        );
-    }
-    if let Some((start, len)) = sql {
-        push(
-            findings,
-            Severity::Low,
-            "SQL query in HTML comment".to_string(),
-            "An HTML comment holds a SQL query. It shows table and column names an injection would need.",
-            start,
-            len,
-        );
-    }
-}
+// ── Data files ──
 
 /// Returns byte ranges of `<tag ...>...</tag>` elements (or `<tag ...>` to EOF
 /// when unclosed) for any ASCII tag name in `tags`, respecting tag-name boundaries.
@@ -7071,7 +7301,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                 "auth",
             format!("Session/token parameter in URL: {param}"),
                 "Session token or credentials found in URL. URLs are logged in browser history, server logs, and referer headers, exposing the token.",
-                truncate_evidence(&record.path, 120),
+                address_without_a_sign_in(&record.path),
             ));
     }
 
@@ -7373,15 +7603,19 @@ fn request_target_repetitions(
 /// byte, so that an offset into it still indexes the original text.
 fn without_request_target(record: &TransactionRecord, text_lower: String) -> String {
     let repetitions = request_target_repetitions(record, &text_lower);
-    if repetitions.is_empty() {
-        return text_lower;
+    blanked(text_lower, repetitions)
+}
+
+/// The text with blanks in these ranges. Each is a whole string or element, so
+/// it starts and ends on a character boundary and the text stays valid.
+fn blanked(text: String, ranges: Vec<std::ops::Range<usize>>) -> String {
+    if ranges.is_empty() {
+        return text;
     }
-    let mut bytes = text_lower.into_bytes();
-    for range in repetitions {
+    let mut bytes = text.into_bytes();
+    for range in ranges {
         bytes[range].fill(b' ');
     }
-    // Each range matched a whole string, so it starts and ends on a character
-    // boundary and blanking it leaves the text valid.
     String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
@@ -7540,6 +7774,32 @@ fn request_cookie_carries(record: &TransactionRecord, value: &str) -> bool {
         .any(|(_, cookie)| percent_decode(cookie.trim()) == value)
 }
 
+/// What signs a person or an app in, and has no place in an address at all.
+const SIGN_IN_PARAMETERS: [&str; 6] = [
+    "password",
+    "passwd",
+    "pwd",
+    "id_token",
+    "refresh_token",
+    "client_secret",
+];
+
+/// The address up to the first value of one of them, whichever is listed: a
+/// name can be a part of another (`old_password`), encoded, or in an address
+/// that a parameter has.
+fn address_without_a_sign_in(path: &str) -> String {
+    let mut from = 0;
+    for part in path.split_inclusive(['?', '&', ';', '#']) {
+        let said = percent_decode(part).to_ascii_lowercase();
+        if (SIGN_IN_PARAMETERS.iter()).any(|name| said.contains(&format!("{name}="))) {
+            let end = from + part.find('=').map_or(0, |at| at + 1);
+            return path[previous_char_boundary(path, end.saturating_sub(120))..end].to_string();
+        }
+        from += part.len();
+    }
+    truncate_evidence(path, 120)
+}
+
 fn is_session_token_parameter_name(name: &str) -> bool {
     matches!(
         name,
@@ -7553,7 +7813,7 @@ fn is_session_token_parameter_name(name: &str) -> bool {
             | "access_token"
             | "auth_token"
             | "api_key"
-    )
+    ) || SIGN_IN_PARAMETERS.contains(&name)
 }
 
 fn session_token_value_looks_sensitive(name: &str, value: &str) -> bool {
@@ -7567,10 +7827,16 @@ fn session_token_value_looks_sensitive(name: &str, value: &str) -> bool {
     if trimmed.len() < 16 && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return false;
     }
+    // A person's password can be short, and a flag (`pwd=1`) is shorter.
+    let is_a_password = matches!(name, "password" | "passwd" | "pwd") && trimmed.len() >= 6;
     !trimmed.is_empty()
         && !secret_candidate_is_masked(trimmed)
         && !secret_candidate_is_placeholder(trimmed)
-        && session_token_value_has_enough_signal(trimmed)
+        && !secret_candidate_is_public_identifier(trimmed)
+        && !trimmed.starts_with(['{', '<', '$'])
+        && (is_a_password || session_token_value_has_enough_signal(trimmed))
+        // Guess parameters sent it.
+        && !crate::access::has_random_name(trimmed)
 }
 
 fn session_api_key_value_is_public_identifier(value: &str) -> bool {
@@ -10695,6 +10961,23 @@ mod tests {
         assert_eq!(site_of("a.example.co.za"), "example.co.za");
         assert_eq!(site_of("www.example.com"), "example.com");
         assert_eq!(site_of("example.com."), "example.com");
+        // Each host there is of somebody else.
+        for under in [
+            "a.run.app",
+            "execute-api.us-east-1.amazonaws.com",
+            "s3.amazonaws.com",
+            "blob.core.windows.net",
+            "up.railway.app",
+            "eastus.azurecontainerapps.io",
+            "ngrok-free.app",
+            "trycloudflare.com",
+            "web-security-academy.net",
+            "supabase.co",
+        ] {
+            let host = format!("example.{under}");
+            assert_eq!(site_of(&host), host);
+        }
+        assert_eq!(site_of("www.amazonaws.com.example.com"), "example.com");
         assert_eq!(site_of("a.b.example.co.uk"), "example.co.uk");
         assert_eq!(site_of("example.co.kr"), "example.co.kr");
         assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
@@ -11525,6 +11808,29 @@ mod tests {
         );
     }
 
+    // `{__schema{types{name}}}`, which people write by hand, asks for no root.
+    #[test]
+    fn graphql_introspection_is_told_by_the_types_too() {
+        for (body, found) in [
+            (r#"{"data":{"__schema":{"types":[{"name":"User"}]}}}"#, 1),
+            (
+                r#"{"data":{"__schema":{"mutationType":{"name":"M"},"types":[{"name":"M"}]}}}"#,
+                1,
+            ),
+            (r#"{"data":{"__schema":{"types":[]}}}"#, 0),
+            (r#"{"data":{"__schema":null}}"#, 0),
+            (r#"{"data":{"types":[{"name":"User"}]}}"#, 0),
+        ] {
+            let kind = vec![("content-type", "application/json")];
+            let findings = findings_for_rule(&make_record(vec![], kind, body, 200), "info");
+            let listed = findings
+                .iter()
+                .filter(|it| it.title == "GraphQL introspection enabled")
+                .count();
+            assert_eq!(listed, found, "{body}");
+        }
+    }
+
     #[test]
     fn graphql_introspection_ignores_error_response_that_mentions_schema_querytype() {
         let record = make_record(
@@ -11749,6 +12055,14 @@ mod tests {
         ] {
             assert!(!reported(granted), "{granted}");
         }
+        // The person's own settings, and the answer's, are no configuration
+        // that has the token.
+        for granted in [
+            r#"{"id":7,"settings":{"theme":"dark","language":"en-US"},"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3"}"#,
+            r#"{"environment":"production","user":{"id":7,"name":"kim"},"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3"}"#,
+        ] {
+            assert!(!reported(granted), "{granted}");
+        }
         // A token with nothing of a grant beside it, and a secret that no
         // client is given.
         for leaked in [
@@ -11932,6 +12246,98 @@ mod tests {
                 .any(|finding| finding.title.contains("Possible Visa card number")),
             "Luhn-valid numbers need payment/card context before creating Findings"
         );
+    }
+
+    #[test]
+    fn a_card_number_needs_a_word_about_cards_near_it() {
+        let titles = |body: &str| -> Vec<String> {
+            let kind = if body.starts_with('{') {
+                "application/json"
+            } else {
+                "text/html"
+            };
+            let record = make_record(vec![], vec![("content-type", kind)], body, 200);
+            let found = findings_for_rule(&record, "disclosure").into_iter();
+            found.map(|finding| finding.title).collect()
+        };
+        // The number of a parcel, a post, a company or an order.
+        let long = format!(
+            r#"<div class="card {}" data-post-id="4539148803436467">"#,
+            "shadow ".repeat(30)
+        );
+        for body in [
+            "<p>Parcel <span>4539148803436467</span></p>",
+            r#"<div class="card" data-post-id="4539148803436467">"#,
+            "<div class=card data-post-id=4539148803436467>",
+            long.as_str(),
+            r#"<mat-card data-post-id="4539148803436467"></mat-card>"#,
+            r#"{"className":"card","children":"4539148803436467"}"#,
+            r#"{"html":"<li class=\"card\" data-id=\"4539148803436467\">"}"#,
+            r#"{"company":"Acme","reg_no":"4539148803436467"}"#,
+            r#"{"expanded":true,"orders":[{"id":"4539148803436467"}]}"#,
+            r#"{"discarded":false,"id":"4539148803436467"}"#,
+            r#"{"panel":"left","cardinality":3,"id":"4539148803436467"}"#,
+            r#"{"paymentId":"4539148803436467"}"#,
+            "<p>Order 4539148803436467</p><h2>Billing address</h2>",
+            "<h2>카드뉴스</h2><p>4539148803436467</p>",
+        ] {
+            assert_eq!(titles(body), Vec::<String>::new(), "{body}");
+        }
+        for body in [
+            r#"{"card_number":"4539148803436467"}"#,
+            r#"{"cardNumber":"4539148803436467"}"#,
+            r#"{"creditcard":"4539148803436467"}"#,
+            r#"{"card":{"holder":"A. Person","number":"4539148803436467"}}"#,
+            r#"{"maskedPan":null,"pan":"4539148803436467"}"#,
+            r#"{"accountPAN":"4539148803436467"}"#,
+            r#"<input name="cc-number" value="4539148803436467">"#,
+            "<p>Credit card: 4539 1488 0343 6467</p>",
+            "<dt>카드 번호</dt><dd>4539-1488-0343-6467</dd>",
+            "<td>Visa</td><td>4539148803436467</td>",
+            r#"<div class="card"><b>Card number</b> <span>4539148803436467</span></div>"#,
+        ] {
+            assert_eq!(
+                titles(body),
+                ["Possible Visa card number detected in response"],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_page_shows_as_an_example_or_hands_to_the_browser_is_no_secret() {
+        let titles = |body: &str| -> Vec<String> {
+            let record = make_record(vec![], vec![("content-type", "text/html")], body, 200);
+            let found = findings_for_rule(&record, "disclosure").into_iter();
+            found.map(|finding| finding.title).collect()
+        };
+        let stripe = "3MtwBwLkdIwHu7ix28a3tqPa_secret_YrKJUKribcBjcG8HVhfZluoGH";
+        for body in [
+            "<p>mysql://root:<password>@localhost/db</p>",
+            "<p>mysql://root:&lt;password&gt;@localhost/db</p>",
+            "<p>postgres://app:&lt;your-pass&gt;@localhost/db</p>",
+            "<p>Visa card 4000 0025 0000 3155, or 4000 0566 5566 5556 for debit</p>",
+            "<p>Brazil: Visa card 4000000760000002</p>",
+            &format!(r#"{{"client_secret":"pi_{stripe}"}}"#),
+            &format!(r#"{{"client_secret":"seti_{stripe}"}}"#),
+            // What Guess parameters sent, in a page that repeats its query.
+            "<a href='?client_secret=7-k7596b93b46a441e'>2</a>",
+            "<a href='?api_secret=7-k8f862fc6a454797&amp;q=1'>2</a>",
+        ] {
+            assert_eq!(titles(body), Vec::<String>::new(), "{body}");
+        }
+        for (body, title) in [
+            (
+                "<p>mysql://root:Tr0ub4dor%263@localhost/db</p>",
+                "MySQL connection string detected in response",
+            ),
+            (
+                &format!(r#"{{"client_secret":"{stripe}"}}"#),
+                "Secret/Token pattern detected in response",
+            ),
+        ] {
+            assert_eq!(titles(body), [title], "{body}");
+        }
     }
 
     #[test]
@@ -12674,6 +13080,31 @@ mod tests {
         );
     }
 
+    // It has the code of libraries, with their authors and their error texts.
+    #[test]
+    fn a_source_map_is_read_as_the_code_that_it_has() {
+        let code = [
+            "/** @author ann@example.net, bob@example.org */ export const a = 1;\n",
+            "throw new Error('You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version');\n",
+            "module.exports = c;\n//# sourceMappingURL=c.js.map",
+        ];
+        let map = serde_json::json!({
+            "version": 3, "sources": ["src/a.ts", "src/b.ts", "src/c.js"],
+            "sourcesContent": code, "names": [], "mappings": "AAAA",
+        });
+        for kind in ["application/json", "application/javascript", "text/plain"] {
+            let mut record =
+                make_record(vec![], vec![("content-type", kind)], &map.to_string(), 200);
+            record.path = "/assets/main.js.map".into();
+            let findings = scan_transaction(&record, &ScannerConfig::default());
+            let of_text = findings
+                .iter()
+                .filter(|it| matches!(&*it.category, "info" | "error" | "disclosure"));
+            let titles: Vec<_> = of_text.map(|it| it.title.as_str()).collect();
+            assert_eq!(titles, ["Source map with the original source"], "{kind}");
+        }
+    }
+
     #[test]
     fn source_map_header_is_reported_even_when_body_is_empty() {
         let record = make_record(
@@ -12880,6 +13311,61 @@ mod tests {
         assert!(!page.contains(&password), "a comparison in a page's script");
     }
 
+    // The scripts of a page are code as those of a file are: a minified
+    // `{password:A,strength:E}` was a password there. The rest is of two
+    // bundles that many apps have.
+    #[test]
+    fn code_in_a_page_and_a_date_are_no_secrets() {
+        let secrets = |kind: &str, body: &str| {
+            let mut titles = titles_for("/a", kind, body);
+            titles.retain(|it| it.contains("Password") || it.contains("pattern detected"));
+            titles
+        };
+        for (kind, body) in [
+            (
+                "text/html",
+                "<script>const{password:A,strength:E,ready:w}=y;</script>",
+            ),
+            (
+                "text/html",
+                "<script>u.password=null;const r=await R8(h8,c)</script>",
+            ),
+            (
+                "text/html",
+                "<script>x={ERR_PASSWORD:tr,ERR_INVALID_SIGNATURE:er}</script>",
+            ),
+            (
+                "application/javascript",
+                "d={\"input-number\":\"2015-07-29\",\"input-password\":\"2015-07-29\"}",
+            ),
+            (
+                "application/javascript",
+                "this.accessToken=null==mrsLoginResult?void 0:mrsLoginResult.jwt",
+            ),
+            ("application/json", r#"{"last_password": "2026-11-02"}"#),
+        ] {
+            assert_eq!(secrets(kind, body), Vec::<String>::new(), "{body}");
+        }
+        for (kind, body) in [
+            (
+                "text/html",
+                "<p>user=kim password=Nq72kLm0xZ,role:admin</p>",
+            ),
+            ("text/plain", "password: Nq72kLm0,xZ"),
+            // The first password of an account, by the day of birth.
+            ("application/json", r#"{"password": "1990-01-02"}"#),
+            (
+                "application/json",
+                concat!(
+                    r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN8"#,
+                    r#"sYbZk3vQ9pL=="}"#
+                ),
+            ),
+        ] {
+            assert_eq!(secrets(kind, body).len(), 1, "{body}");
+        }
+    }
+
     // `"password":"Passwort"` in a table of labels was a high finding.
     #[test]
     fn a_word_in_a_table_of_labels_is_not_a_password() {
@@ -12910,7 +13396,7 @@ mod tests {
                 ),
                 r#"password":"Tr0ub4dor9Horse""#,
             ),
-            (r#"{"password":"Passwort"}"#, r#"password":"Passwort""#),
+            (r#"{"password":"Sunshine"}"#, r#"password":"Sunshine""#),
             (
                 r#"{"id":7,"name":"Alice","city":"Berlin","country":"Germany","password":"Sunshine"}"#,
                 r#"password":"Sunshine""#,
@@ -15848,6 +16334,289 @@ mod tests {
         }
     }
 
+    // The words of a language file under `password`, `apiKey` and `accessToken`
+    // were high and medium findings, one for each format and language.
+    #[test]
+    fn the_words_of_a_language_file_are_no_secrets() {
+        let answer =
+            |kind: &str, body: &str| make_record(vec![], vec![("content-type", kind)], body, 200);
+        let listed = |kind: &str, body: &str| findings_for_rule(&answer(kind, body), "disclosure");
+        for word in [
+            "Passwort",
+            "Kennwort",
+            "NeuesPasswort",
+            "Motdepasse",
+            "Mot-de-passe",
+            "Contrasena",
+            "Wachtwoord",
+            "Adgangskode",
+            "required",
+        ] {
+            for (kind, body) in [
+                (
+                    "application/json",
+                    format!(r#"{{"password":"{word}","email":"E-mail"}}"#),
+                ),
+                (
+                    "text/plain",
+                    format!("auth.password={word}\nauth.email=E-mail\n"),
+                ),
+                ("text/yaml", format!("auth:\n  password: \"{word}\"\n")),
+            ] {
+                assert!(listed(kind, &body).is_empty(), "{body}");
+            }
+        }
+        for label in [
+            "Clave-de-API-privada",
+            "Toegangstoken-vernieuwen",
+            "API-sleutel-van-de-organisatie",
+            "Geheime-sleutel-invoeren",
+            "enter_the_key_of_the_shop",
+        ] {
+            for name in ["apiKey", "clientSecret", "accessToken"] {
+                for (kind, body) in [
+                    (
+                        "application/json",
+                        format!(r#"{{"config":{{"{name}":"{label}"}}}}"#),
+                    ),
+                    (
+                        "application/javascript",
+                        format!(r#"const e={{{name}:"{label}"}};"#),
+                    ),
+                ] {
+                    assert!(listed(kind, &body).is_empty(), "{body}");
+                }
+            }
+        }
+        for (name, value) in [
+            ("password", "Passwort123"),
+            ("password", "correcthorse"),
+            ("password", "required4Life"),
+            ("clientSecret", "Zk3vQ-pLx7Rt-WmN8sYb"),
+            ("clientSecret", "ZkQvp-LxRtWm-NsYbTe"),
+        ] {
+            let body = format!(r#"{{"{name}":"{value}"}}"#);
+            assert_eq!(listed("application/json", &body).len(), 1, "{body}");
+        }
+    }
+
+    // A form that shows how a token looks, the values of RFC 6749 and jwt.io,
+    // and a database on the reader's own machine were findings, some high.
+    #[test]
+    fn what_stands_in_for_a_secret_is_none() {
+        let listed = |kind: &str, body: &str| {
+            let record = make_record(vec![], vec![("content-type", kind)], body, 200);
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|finding| matches!(finding.category.as_str(), "disclosure" | "jwt"))
+                .map(|finding| (finding.title, finding.severity))
+                .collect::<Vec<_>>()
+        };
+        let (html, json) = ("text/html", "application/json");
+        let sample = concat!(
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        for (kind, body) in [
+            (html, r#"<input placeholder="glpat-xxxxxxxxxxxxxxxxxxxx">"#),
+            (
+                html,
+                "<pre>HEROKU_API_KEY=01234567-89ab-cdef-0123-456789abcdef</pre>",
+            ),
+            (json, r#"{"apiKey":"mk_live_xxxxxxxxxxxxxxxxxxxx"}"#),
+            (
+                json,
+                r#"{"clientSecret":"0123456789abcdef0123456789abcdef"}"#,
+            ),
+            (html, "<code>client_secret=7Fjfp0ZBr1KtDRbnfVdmIw</code>"),
+            (
+                html,
+                r#"<code>access_token: "2YotnFZFEjr1zCsicMWpAA"</code>"#,
+            ),
+            (html, &format!("<pre>Authorization: Bearer {sample}</pre>")),
+            (
+                html,
+                "<pre>postgres://postgres:postgres@localhost:5432/app</pre>",
+            ),
+            (html, "<pre>amqp://guest:guest@127.0.0.1:5672</pre>"),
+            // Every visitor of a shop has it: it opens what the shop shows.
+            (
+                html,
+                r#"<script id="shopify-features" type="application/json">{"accessToken":"0f3c41437441147ed6230ca66acb766d","shopId":7}</script>"#,
+            ),
+        ] {
+            assert!(
+                listed(kind, body).is_empty(),
+                "{body}: {:?}",
+                listed(kind, body)
+            );
+        }
+        for (kind, body, severity) in [
+            (
+                html,
+                "<pre>HEROKU_API_KEY=01a3f567-8bab-cdef-0123-4567c9abcdef</pre>",
+                Severity::High,
+            ),
+            (
+                json,
+                r#"{"apiKey":"mk_live_9d2f41c7b8e05a63f1d4"}"#,
+                Severity::Medium,
+            ),
+            (
+                html,
+                "<pre>postgres://postgres:postgres@db.example.com/app</pre>",
+                Severity::High,
+            ),
+            (
+                html,
+                "<pre>postgres://shop:Nq72kLm0xZ@localhost/app</pre>",
+                Severity::High,
+            ),
+            (html, r#"<p>password: "Nq72kLm0xZ"</p>"#, Severity::High),
+            // It can be a sample, and it can be the one of a manual inside.
+            (
+                html,
+                "<pre>{\n  \"password\": \"S3cur3P@ss!\"\n}</pre>",
+                Severity::Low,
+            ),
+            (
+                html,
+                r#"<p>Then: <code class="sh">password=Nq72kLm0xZ</code></p>"#,
+                Severity::Low,
+            ),
+            (
+                json,
+                r#"{"openapi":"3.0.1","paths":{"/login":{"post":{"example":{"password":"P@ssw0rd!23"}}}}}"#,
+                Severity::Low,
+            ),
+        ] {
+            let found = listed(kind, body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert_eq!(found[0].1, severity, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_is_a_session_by_its_name_and_a_value_that_can_be_one() {
+        let has_findings = |cookie: &str| {
+            let headers = vec![("set-cookie", cookie)];
+            let record = make_record(vec![], headers, "", 200);
+            !findings_for_rule(&record, "cookie").is_empty()
+        };
+        for cookie in [
+            "sessionid=Zk3vQ9pLx7Rt2WmN8sYb",
+            "ASP.NET_SessionId=ta1xnnqkzbd4w3qhvs2m5f0r",
+            "ASPSESSIONIDQABBCDRT=KDJFHGOPLKMNBVCXZASDFGHJ",
+            ".ASPXAUTH=9F2D41C7B8E05A63F1D4",
+            ".AspNetCore.Cookies=CfDJ8Nq72kLm0xZ",
+            ".AspNetCore.Identity.Application=CfDJ8Nq72kLm0xZ",
+            "wordpress_logged_in_5f1a=kim%7C1734680000%7CNq72kLm0xZ",
+            "remember_web_59ba36=eyJpdiI6Ik5xNzJrTG0weFoifQ",
+        ] {
+            assert!(has_findings(cookie), "{cookie}");
+        }
+        // It says whether there is one, or when.
+        for cookie in [
+            "session_viewed=1",
+            "auth_hint=0",
+            "auth-checked=true",
+            "has_session=false",
+            "visitor_session=1734680000",
+            "session_started=1734680000123",
+            "auth=none",
+            "aspnet_theme=dark-blue-7f3a",
+        ] {
+            assert!(!has_findings(cookie), "{cookie}");
+        }
+    }
+
+    // `<!-- admin menu -->` and the blocks of WordPress say nothing of the site.
+    #[test]
+    fn a_comment_that_only_names_a_part_of_the_page_is_none() {
+        let listed = |comment: &str| {
+            let body = format!("<html><!-- {comment} --><p>Hello</p></html>");
+            let record = make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+            !findings_for_rule(&record, "info").is_empty()
+        };
+        for comment in [
+            "admin menu",
+            "/.token",
+            "#admin-wrapper",
+            "debug",
+            "End Token",
+            "hide-admin-bar-based-on-user-roles",
+            r#"wp:group {"className":"admin-notice internal"}"#,
+            "/wp:group internal",
+        ] {
+            assert!(!listed(comment), "{comment}");
+        }
+        for comment in [
+            "admin: kim",
+            "password hunter2",
+            "internal route /admin",
+            "/internal/debug.php",
+            "token=abc",
+            "debug@example.com",
+            "TODO: admin",
+        ] {
+            assert!(listed(comment), "{comment}");
+        }
+    }
+
+    // The same header was behind both, on each address of the API.
+    #[test]
+    fn an_answer_out_of_a_cache_is_one_finding() {
+        let listed = |cache: &str, rule_off: &str| -> Vec<String> {
+            let headers = vec![
+                ("content-type", "application/json"),
+                ("cache-control", "public, max-age=600"),
+                ("x-cache", cache),
+            ];
+            let sent = vec![("cookie", "sessionid=Zk3vQ9pLx7Rt2WmN8sYb")];
+            let body = r#"{"email":"alice@corp.test","phone":"010-0000-0000"}"#;
+            let record = at(
+                "example.com",
+                "/api/me",
+                make_record(sent, headers, body, 200),
+            );
+            let mut config = ScannerConfig::default();
+            config.rules.insert(rule_off.to_string(), false);
+            let found = scan_transaction(&record, &config).into_iter();
+            found
+                .map(|finding| finding.title)
+                .filter(|title| title.contains("ache"))
+                .collect()
+        };
+        let public = "Cache-Control: public with session or authorization indicators";
+        assert_eq!(listed("HIT", "jwt"), [served::SHARED_CACHE]);
+        assert_eq!(listed("HIT", "auth"), [public]);
+        assert_eq!(listed("MISS", "jwt"), [public]);
+    }
+
+    // The API of a host for code answers with commits, as it should.
+    #[test]
+    fn the_commits_of_a_repository_that_an_api_serves_are_none() {
+        let commit = r#"[{"sha":"9f86d081884c7d659a2f","commit":{"author":{"name":"kim"},"message":"x"},"author":{}}]"#;
+        let listed = |path: &str| {
+            let record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                commit,
+                200,
+            );
+            let record = at("example.com", path, record);
+            findings_for_rule(&record, "info")
+                .iter()
+                .any(|it| it.title.starts_with("Git commit"))
+        };
+        assert!(!listed("/repos/a/b/commits?per_page=30"));
+        assert!(!listed("/api/v3/repos/a/b/commits/main"));
+        assert!(!listed("/api/v1/repos/a/b/git/commits"));
+        assert!(listed("/version.json"));
+        assert!(listed("/api/build"));
+    }
+
     // One endpoint asked for in five spellings was five findings.
     #[test]
     fn an_endpoint_has_one_finding_however_its_path_is_written() {
@@ -15991,12 +16760,56 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].hidden);
         assert_eq!(list[0].also_at, ["m.example.com", "api.example.com"]);
-        for number in 0..40 {
-            store
-                .add_address(&key(&format!("s{number}.example.com")), 0)
-                .await;
+        // One host in Scope must be found among those of a large site.
+        for number in 0..MAX_ADDRESSES + 10 {
+            let host = format!("s{number}.example.com");
+            let added = store.add_address(&key(&host), 0).await;
+            assert_eq!(added, number < MAX_ADDRESSES - 2, "{number}");
+            assert!(added || number >= 100, "{number}");
         }
         assert_eq!(store.snapshot(None).await[0].also_at.len(), MAX_ADDRESSES);
+    }
+
+    // A version before listed a missing header for each host. The person hid it
+    // on one of them, and another host's was found later.
+    #[tokio::test]
+    async fn what_was_hidden_on_one_host_stays_hidden_for_the_site() {
+        let title = "Missing Strict-Transport-Security";
+        let page = |host: &str| {
+            let page = make_record(vec![], vec![("content-type", "text/html")], "<p>", 200);
+            at(host, "/", page)
+        };
+        let of = |host: &str| found(&[page(host)], title).remove(0);
+        let mut hidden = of("www.example.com");
+        hidden.hidden = true;
+        let saved = vec![
+            of("api.example.com"),
+            of("shop.example.org"),
+            hidden.clone(),
+            of("m.example.com"),
+        ];
+        let store = ScannerStore::from_findings(100, saved);
+        let counts = (store.count().await, store.hidden_count().await);
+        assert_eq!(counts, (1, 1), "after the start");
+        assert_eq!(store.list(None).await[0].host, "shop.example.org");
+        let put_away = store.list_hidden(None).await;
+        let mut hosts = put_away[0].also_at.clone();
+        hosts.push(put_away[0].host.clone());
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            ["api.example.com", "m.example.com", "www.example.com"]
+        );
+
+        // Found again by a live scan and by a rescan.
+        assert!(!store.push(of("api.example.com")).await);
+        let sites = ["api.example.com", "www.example.com", "shop.example.org"];
+        let again = found(&sites.map(page), title);
+        let kept = store.snapshot(None).await;
+        let kept = kept.into_iter().filter(|it| it.hidden);
+        store.replace_all(kept.chain(again).collect()).await;
+        assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
+        assert_eq!(store.list(None).await[0].host, "shop.example.org");
     }
 
     #[tokio::test]
@@ -16110,6 +16923,376 @@ mod tests {
             assert_eq!(weak.len(), count, "{sent_for}: {weak:?}");
             assert!(weak.iter().all(|it| it.severity == Severity::Info));
         }
+    }
+
+    // An offset that fell into a letter of several bytes ended the scan of the
+    // row: whoever runs the site could keep a row out of the scan.
+    #[test]
+    fn a_letter_of_several_bytes_beside_any_sign_ends_no_scan() {
+        const JSON: &str = "application/json";
+        const JS: &str = "application/javascript";
+        const HTML: &str = "text/html";
+        let setting = "Secret in a setting in response";
+        let hash = "Password hash in response";
+        let code = "One-time code or reset link in the answer";
+        let secret = "Zk3vQ9pLx7Rt2WmN8sYb";
+        let long = secret.repeat(3);
+        let part = |text: &str| URL_SAFE_NO_PAD.encode(text);
+        let supabase = format!(
+            "{}.{}.{long}",
+            part(r#"{"alg":"HS256"}"#),
+            part(r#"{"iss":"supabase","ref":"a","role":"service_role"}"#)
+        );
+        let bcrypt = format!("$2y$10$N9qo8uLOickgx2ZMRZoMye{}", &long[..31]);
+        let bodies = [
+            (200, setting, JSON, format!(r#"{{"userSecret":"{secret}"}}"#)),
+            (200, setting, JS, format!("a={{user_secret:'{secret}'}}")),
+            (200, setting, JS, format!("var JWT_SECRET=`{secret}`;")),
+            (200, setting, JS, format!("a={{appPrivateKey: \"{secret}\"}}")),
+            (200, setting, JS, format!("a={{APP_PRIVATE_KEY:\"{secret}\"}}")),
+            (200, setting, HTML, format!("<script>app_private_key=\"{secret}\"</script>")),
+            (
+                200,
+                "Supabase service_role key in response",
+                JS,
+                format!("k=\"{supabase}\";"),
+            ),
+            (
+                200,
+                "Basic credentials in response",
+                JS,
+                format!("h={{Authorization:\"Basic {}\"}}", STANDARD.encode("svc:Nq72kLm0xZ")),
+            ),
+            (
+                200,
+                "Basic credentials in response",
+                JS,
+                "a=btoa(\"svc:Nq72kLm0xZ\")".to_string(),
+            ),
+            (200, hash, JSON, format!(r#"{{"passwordHash":"{bcrypt}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"$argon2id$v=19$m=65536,t=3,p=4${long}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"pbkdf2:sha256:600000${long}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"scrypt:32768:8:1${long}"}}"#)),
+            (200, hash, JSON, format!(r#"{{"hash":"$P$B{}"}}"#, &long[..31])),
+            (200, hash, JSON, format!(r#"{{"password_digest":"{}"}}"#, "9f86d081".repeat(8))),
+            (200, code, JSON, r#"{"otp":"482913"}"#.to_string()),
+            (200, code, JSON, r#"{"smsCode":482913}"#.to_string()),
+            (200, code, JSON, format!(r#"{{"resetToken":"{secret}"}}"#)),
+            (
+                200,
+                code,
+                JSON,
+                format!(r#"{{"resetUrl":"https://example.com/r?t={secret}"}}"#),
+            ),
+            (
+                200,
+                "Private key of a JWK in response",
+                JSON,
+                format!(r#"{{"keys":[{{"kty":"EC","d":"{long}"}}]}}"#),
+            ),
+            (
+                200,
+                "Private key of a JWK in response",
+                JSON,
+                format!(r#"{{"k":"{long}","kty":"oct"}}"#),
+            ),
+            (
+                200,
+                "Password detected in response",
+                HTML,
+                r#"<pre><code>{"password": "S3cur3P@ss!"}</code></pre>"#.to_string(),
+            ),
+            (
+                200,
+                "HTML comment contains 'password'",
+                HTML,
+                "<p>a</p><!-- password: hunter2 -->".to_string(),
+            ),
+            (
+                200,
+                "",
+                HTML,
+                "<!-- wp:group {\"a\":1} --><!-- /.admin-token -->".to_string(),
+            ),
+            (
+                500,
+                failures::QUERY,
+                JSON,
+                r#"{"error":"MongoServerError: unknown operator: $foo"}"#.to_string(),
+            ),
+            (
+                200,
+                "",
+                JSON,
+                r#"{"a":"It says\n\n`MongoServerError: x` and \"b\""}"#.to_string(),
+            ),
+            (
+                500,
+                "SQL error message in error response",
+                "text/plain",
+                "You have an error in your SQL syntax; check the manual that".to_string(),
+            ),
+            (
+                500,
+                "Python traceback in error response",
+                "text/plain",
+                "Traceback (most recent call last):\n  File \"/a.py\", line 3, in b\n    c()\nKeyError: 1"
+                    .to_string(),
+            ),
+            (
+                500,
+                "PHP stack trace in response",
+                JSON,
+                r#"{"trace":[{"file":"/srv/a.php","line":31},{"file":"/srv/b.php","line":3}]}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                "Azure link can change a whole container",
+                JS,
+                format!("u='https://example.com/a?sv=1&sp=rwdl&sr=c&se=2027-01-01&sig={secret}'"),
+            ),
+            (
+                200,
+                "Signed link is good for years",
+                JSON,
+                format!(
+                    r#"{{"u":"https://example.com/a?AWSAccessKeyId=A&Expires=4090000000&Signature={secret}"}}"#
+                ),
+            ),
+            (
+                200,
+                "Upload policy allows any file name",
+                JSON,
+                format!(
+                    r#"{{"policy":"{}"}}"#,
+                    STANDARD.encode(r#"{"expiration":"2027","conditions":[["starts-with","$key",""]]}"#)
+                ),
+            ),
+            (
+                200,
+                "Script writes a part of the address into the page",
+                JS,
+                "var q=new URLSearchParams(location.search).get('q');if(q){a.innerHTML='<b>'+q}"
+                    .to_string(),
+            ),
+            (
+                200,
+                "Script trusts a message from any site",
+                HTML,
+                "<script>addEventListener('message',e=>{var d=e.data;a.innerHTML=d.b})</script>"
+                    .to_string(),
+            ),
+            (
+                200,
+                "X-Forwarded-Host leads the links of the answer",
+                HTML,
+                "<a href=\"https://other.example.org/a\">a</a>".to_string(),
+            ),
+        ];
+        let scan = |status: u16, kind: &str, body: &str| {
+            let sent = vec![("X-Forwarded-Host", "other.example.org")];
+            let record = make_record(sent, vec![("content-type", kind)], body, status);
+            scan_transaction(&record, &ScannerConfig::default())
+        };
+        for (status, title, kind, body) in &bodies {
+            let titles: Vec<_> = scan(*status, kind, body)
+                .into_iter()
+                .map(|it| it.title)
+                .collect();
+            assert!(
+                title.is_empty() || titles.iter().any(|it| it == title),
+                "{body}: {titles:?}"
+            );
+            for letter in [
+                "비",
+                "🔑",
+                "\u{3000}\u{3000}",
+                "\u{a0}\u{3000}",
+                "\u{2003}",
+                "\u{200b}",
+            ] {
+                for (at, _) in body.char_indices().chain([(body.len(), ' ')]) {
+                    scan(
+                        *status,
+                        kind,
+                        &format!("{}{letter}{}", &body[..at], &body[at..]),
+                    );
+                }
+                // As far as a rule looks before and after a sign.
+                for shift in 0..4 {
+                    let (far, shift) = (letter.repeat(1600), &"abc"[..shift]);
+                    scan(*status, kind, &format!("{far}{shift}{body}{shift}{far}"));
+                }
+            }
+        }
+        let paths = [
+            "/login?password=Nq72kLm0xZ&old_password=Zk3vQ9pLx7",
+            "/t?access_token=Zk3vQ9pLx7Rt2WmN8sYb&client_secret=Zk3vQ9pLx7Rt2WmN8sYb",
+            "/a;jsessionid=Zk3vQ9pLx7Rt2WmN8sYb?pwd=Nq72kLm0xZ#id_token=Zk3vQ9pLx7",
+        ];
+        let scan = |path: &str| {
+            let record = make_record(vec![], vec![], "", 200);
+            scan_transaction(&at("example.com", path, record), &ScannerConfig::default());
+        };
+        for path in paths {
+            for letter in [
+                "비",
+                "🔑",
+                "\u{3000}\u{3000}",
+                "\u{a0}\u{3000}",
+                "\u{2003}",
+                "\u{200b}",
+            ] {
+                for (at, _) in path.char_indices().chain([(path.len(), ' ')]) {
+                    scan(&format!("{}{letter}{}", &path[..at], &path[at..]));
+                }
+                let far = letter.repeat(60);
+                scan(&format!("/{far}{path}{far}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_or_a_token_of_a_sign_in_counts_in_the_address() {
+        let listed = |path: &str| {
+            let record = at("example.com", path, make_record(vec![], vec![], "", 200));
+            let mut found = findings_for_rule(&record, "auth");
+            found.retain(|it| it.title.starts_with("Session/token parameter in URL"));
+            found.pop()
+        };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI3In0.Nq72kLm0xZNq72kLm0xZ";
+        for (path, name, secret) in [
+            (
+                "/login?user=kim&password=Nq72kLm0xZ".to_string(),
+                "password",
+                "Nq72kLm0xZ",
+            ),
+            (
+                "/login?userPw=1&passwd=Nq72%21m".to_string(),
+                "passwd",
+                "Nq72",
+            ),
+            (format!("/cb?id_token={jwt}"), "id_token", jwt),
+            (
+                "/t?refresh_token=Zk3vQ9pLx7Rt2WmN8sYb&x=1".to_string(),
+                "refresh_token",
+                "Zk3vQ9",
+            ),
+            (
+                "/t?client_secret=Zk3vQ9pLx7Rt2WmN8sYb".to_string(),
+                "client_secret",
+                "Zk3vQ9",
+            ),
+        ] {
+            let found = listed(&path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(
+                found.title,
+                format!("Session/token parameter in URL: {name}")
+            );
+            assert!(!found.evidence.contains(secret), "{}", found.evidence);
+        }
+        // The first secret ends it, whichever of them is listed.
+        for (path, evidence) in [
+            (
+                "/login?password=first-Nq72&old_password=second-Zk3v",
+                "/login?password=",
+            ),
+            (
+                "/login?old_password=second-Zk3v&password=first-Nq72",
+                "/login?old_password=",
+            ),
+            (
+                "/t?refresh_token=Zk3vQ9pLx7Rt2WmN8sYb&client_secret=Nq72kLm0xZNq72kLm0xZ",
+                "/t?refresh_token=",
+            ),
+            (
+                "/t?x=1&Client_Secret=Nq72kLm0xZNq72kLm0xZ&id_token=Zk3vQ9pLx7Rt2WmN8sYb",
+                "/t?x=1&Client_Secret=",
+            ),
+            (
+                "/t?pass%77ord=Nq72kLm0xZ&client%5Fsecret=Zk3vQ9pLx7Rt2WmN8sYb",
+                "/t?pass%77ord=",
+            ),
+            (
+                "/t?next=%2Fa%3Fpassword%3DZk3vQ9&password=Nq72kLm0xZ",
+                "/t?next=",
+            ),
+            (
+                "/a;pwd=Zk3vQ9pLx7?access_token=abcDEF123456ghiJKL&password=Nq72kLm0xZ",
+                "/a;pwd=",
+            ),
+            (
+                "/a?access_token=abcDEF123456ghiJKL&password=Nq72kLm0xZ",
+                "/a?access_token=abcDEF123456ghiJKL&password=",
+            ),
+        ] {
+            let found = listed(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(found.evidence, evidence, "{path}");
+        }
+        for path in [
+            "/login?password=",
+            "/login?password=1",
+            "/login?password=********",
+            "/login?password=password",
+            "/help?topic=password",
+            "/logout?id_token_hint=Zk3vQ9pLx7Rt2WmN8sYb",
+            "/t?client_secret={client_secret}",
+            "/t?client_secret=your_client_secret",
+            // Guess parameters made it up.
+            "/t?client_secret=7-k0123456789abcde",
+            "/pay?client_secret=pi_3MtwBwLkdIwHu7ix28a3tqPa_secret_YrKJUKribcBj",
+        ] {
+            assert!(listed(path).is_none(), "{path}");
+        }
+    }
+
+    // Four headers on each of eight hosts were 32 findings for one line in the
+    // configuration of a proxy.
+    #[test]
+    fn what_each_host_of_a_site_leaves_out_is_one_finding_with_the_hosts() {
+        let headers = vec![
+            ("content-type", "text/html"),
+            ("server", "nginx/1.22.1"),
+            ("content-security-policy", "script-src 'unsafe-inline'"),
+            ("set-cookie", "sessionid=Zk3vQ9pLx7Rt2WmN8sYb; Path=/"),
+        ];
+        let page = |host: &str, headers: Vec<(&str, &str)>| {
+            let record = make_record(vec![], headers, "<html><body>hello</body></html>", 200);
+            at(host, "/", record)
+        };
+        let hosts = ["www.example.com", "m.example.com", "shop.example.com"];
+        let rows = hosts.map(|host| page(host, headers.clone()));
+        for title in [
+            "Missing Strict-Transport-Security",
+            "Missing X-Content-Type-Options",
+            "Missing X-Frame-Options",
+            "Server version disclosure",
+            "CSP allows unsafe-inline",
+            "Cookie 'sessionid' missing HttpOnly flag",
+            "Cookie 'sessionid' missing Secure flag",
+            "Cookie 'sessionid' missing SameSite attribute",
+        ] {
+            let listed = found(&rows, title);
+            assert_eq!(listed.len(), 1, "{title}");
+            assert_eq!(listed[0].host, "www.example.com", "{title}");
+            assert_eq!(
+                listed[0].also_at,
+                ["m.example.com", "shop.example.com"],
+                "{title}"
+            );
+        }
+        // Another site, another version, another cookie.
+        let title = "Missing X-Frame-Options";
+        let two = ["a.example.com", "a.example.org"].map(|host| page(host, vec![]));
+        assert_eq!(found(&two, title).len(), 2);
+        let two =
+            ["nginx/1.22.1", "nginx/1.18.0"].map(|it| page("example.com", vec![("server", it)]));
+        assert_eq!(found(&two, "Server version disclosure").len(), 2);
+        // What only one host sends stays with it.
+        let backend = ["a.example.com", "b.example.com"]
+            .map(|host| page(host, vec![("x-backend-server", "web-1")]));
+        assert_eq!(found(&backend, "X-Backend-Server header exposed").len(), 2);
     }
 
     // Without Cache-Control a cache keeps what tells it for how long.
@@ -16300,6 +17483,77 @@ mod tests {
         // A health check that says what is down is that, not a database's error.
         let health = r#"{"status":"DOWN","components":{"redis":{"status":"DOWN","details":{"error":"RedisConnectionException"}}}}"#;
         assert_eq!(titles(health, 503), ["Spring Boot Actuator health exposed"]);
+    }
+
+    #[test]
+    fn an_error_page_that_names_a_database_or_a_trace_shows_neither() {
+        let titles = |kind: &str, body: &str| -> Vec<String> {
+            let record = make_record(vec![], vec![("content-type", kind)], body, 404);
+            let found = findings_for_rule(&record, "error").into_iter();
+            found.map(|finding| finding.title).collect()
+        };
+        const HTML: &str = "text/html";
+        const JSON: &str = "application/json";
+        for (kind, body) in [
+            (
+                HTML,
+                "<nav><a>Connect a database</a><a>MySQL</a><a>MongoDB</a></nav><h1>Error 404</h1>",
+            ),
+            (HTML, "<li>PostgreSQL</li><li>Tables</li><li>Queries</li>"),
+            (
+                HTML,
+                "<li>SQLite</li><li>Redis connections</li><p>The page failed to load</p>",
+            ),
+            (HTML, "<p>Recent posts: How to connect to MySQL</p>"),
+            (
+                HTML,
+                "<p>Recent posts: <a>Understanding a stack trace</a></p>",
+            ),
+            (
+                JSON,
+                r#"{"status":404,"error":"Not Found","message":"No plugin named mysql"}"#,
+            ),
+            (JSON, r#"{"error":"not_found","table":"redis"}"#),
+        ] {
+            assert_eq!(titles(kind, body), Vec::<String>::new(), "{body}");
+        }
+        for (body, title) in [
+            ("MySQL error 1045 (28000)", "MySQL error disclosure"),
+            ("MySQL server has gone away", "MySQL error disclosure"),
+            (
+                "Warning: mysql_fetch_array() expects parameter 1",
+                "MySQL error disclosure",
+            ),
+            (
+                "Failed to connect to MySQL: (2002)",
+                "MySQL error disclosure",
+            ),
+            (
+                "Can't connect to local MySQL server through socket",
+                "MySQL error disclosure",
+            ),
+            ("SQLITE_ERROR: no such column: x", "SQLite error disclosure"),
+            (
+                "Could not connect to Redis at 127.0.0.1:6379",
+                "Redis error disclosure",
+            ),
+            (
+                "Redis connection to 127.0.0.1:6379 failed",
+                "Redis error disclosure",
+            ),
+            (
+                "org.postgresql.util.PSQLException: no such relation",
+                "PostgreSQL error disclosure",
+            ),
+            ("Stack trace:\n#0 main", "Stack trace disclosure"),
+            (
+                "<h2>Stack trace</h2><pre>NullPointerException",
+                "Stack trace disclosure",
+            ),
+        ] {
+            let title = format!("{title} in error response");
+            assert_eq!(titles("text/plain", body), [title], "{body}");
+        }
     }
 
     #[test]
@@ -16569,6 +17823,64 @@ mod tests {
         ] {
             let listed = found(&[json_answer(body)], title);
             assert!(listed[0].evidence.starts_with(evidence), "{:?}", listed[0]);
+        }
+    }
+
+    // Version 0.5.1 gave the same page another title.
+    #[tokio::test]
+    async fn an_error_that_was_hidden_stays_so_under_another_title() {
+        let body = "<title>KeyError: 'id' // Werkzeug Debugger</title><script>EVALEX = true,";
+        let mut page = at("example.com", "/orders/7", json_answer(body));
+        page.status = Some(500);
+        page.response.as_mut().unwrap().headers[0].value = "text/html".into();
+        let mut rescan = Rescan::new(ScannerConfig::default());
+        rescan.scan(&page);
+        let is_an_error = |it: &ScannerFinding| it.category == "error";
+        let found: Vec<_> = (rescan.finish().0.into_iter())
+            .filter(is_an_error)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Werkzeug console exposed");
+        let mut older = found[0].clone();
+        older.id = Uuid::new_v4();
+        older.title = "Flask/Werkzeug debugger exposed in error response".into();
+        older.hidden = true;
+        let store = ScannerStore::from_findings(10, vec![older.clone()]);
+        // A rescan puts what is hidden before what it found.
+        store
+            .replace_all(vec![older.clone(), found[0].clone()])
+            .await;
+        assert_eq!((store.count().await, store.hidden_count().await), (0, 1));
+        // One of another page is another matter.
+        let mut other = found[0].clone();
+        other.record_id = Uuid::new_v4();
+        store.replace_all(vec![older, other]).await;
+        assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
+    }
+
+    #[test]
+    fn a_listing_of_express_and_a_status_of_php_fpm_are_listed() {
+        let listing =
+            "<title>listing directory /files/</title><ul id=\"files\" class=\"view-tiles\"><li>";
+        let pool = "pool:                 www\nprocess manager:      dynamic\nstart since:          5289\n";
+        for (body, title) in [
+            (listing, "Directory listing enabled"),
+            (pool, "PHP-FPM status exposed"),
+        ] {
+            let record = at("example.com", "/x", json_answer(body));
+            assert_eq!(found(&[record], title).len(), 1, "{title}");
+        }
+        for body in [
+            "<title>listing directory services</title><ul id=\"files\">",
+            "<p>The page begins with pool: www\nprocess manager: dynamic",
+        ] {
+            let record = at("example.com", "/x", json_answer(body));
+            for title in ["Directory listing enabled", "PHP-FPM status exposed"] {
+                assert!(
+                    found(std::slice::from_ref(&record), title).is_empty(),
+                    "{body}"
+                );
+            }
         }
     }
 }

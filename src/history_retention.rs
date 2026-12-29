@@ -250,10 +250,11 @@ impl RetentionEnvironment {
 }
 
 /// The requests that something else is about: the open Replay tabs, and the
-/// findings that send them again.
+/// findings that send them again or that a person added. The store itself keeps
+/// the rows with a note or a color.
 async fn protected(session: &SessionContext) -> HashSet<Uuid> {
     let mut ids = session.workspace.http_replay_source_ids().await;
-    ids.extend(session.scanner.checked_requests().await);
+    ids.extend(session.scanner.needed_requests().await);
     ids
 }
 

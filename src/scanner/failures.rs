@@ -10,114 +10,212 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 
 use super::{
-    evidence_window, is_binary_body, is_html_page_response, javascript_or_css_response,
-    location_for_line, make_finding, response_mime_essence, returned_input::values,
-    truncate_evidence, ScannerFinding, Severity,
+    debug_pages, evidence_window, is_binary_body, is_html_page_response, location_for_line,
+    make_finding, quoted::Answer, returned_input::values, stack_trace, truncate_evidence,
+    ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
 pub(super) const DATABASE: &str = "SQL error message in response";
-const TEMPLATE: &str = "Template engine error in response";
+pub(super) const PHP_ERROR: &str = "PHP error message in response";
+pub(super) const TEMPLATE: &str = "Template engine error in response";
+pub(super) const QUERY: &str = "Query error message in response";
 
-/// A debug page: its name, how much it gives away, the texts that only it has,
-/// and what it shows. The first is the evidence.
-static DEBUG_PAGES: &[(&str, Severity, &[&str], &str)] = &[
-    (
-        "Werkzeug console exposed",
-        Severity::High,
-        &["The debugger caught an exception in your WSGI application", "EVALEX = true"],
-        "the source around each frame, and has a console that runs Python for whoever knows its PIN",
-    ),
-    (
-        "Werkzeug debug page in response",
-        Severity::Medium,
-        &["The debugger caught an exception in your WSGI application"],
-        "the source around each frame of the trace",
-    ),
-    (
-        "Django debug page in response",
-        Severity::Medium,
-        &["<code>DEBUG = True</code>"],
-        "its routes, or its settings and the source around each frame of the trace",
-    ),
-    (
-        "Laravel debug page in response",
-        Severity::Medium,
-        &["window.ignite"],
-        "the source around each frame of the trace, the queries and the environment",
-    ),
-    (
-        "Laravel debug page in response",
-        Severity::Medium,
-        &["Whoops! There was an error.", "Environment &amp; details"],
-        "the source around each frame of the trace, and the environment",
-    ),
-    (
-        "Symfony debug page in response",
-        Severity::Medium,
-        &["<title>Symfony Exception</title>"],
-        "the source around each frame of the trace",
-    ),
-    (
-        "Symfony debug page in response",
-        Severity::Medium,
-        &["Symfony Exception", "sf-dump"],
-        "the source around each frame of the trace",
-    ),
-    (
-        "Rails debug page in response",
-        Severity::Medium,
-        &["<title>Action Controller: Exception caught</title>"],
-        "the source around the error, the parameters and the session",
-    ),
-    (
-        "ASP.NET debug page in response",
-        Severity::Medium,
-        &["<b> Source File: </b>", "<b>Stack Trace:</b>"],
-        "the source around the error and the trace",
-    ),
-];
+/// What a language prints of an error: the title, how grave it is, a text that
+/// stands near, the form, and whether one of them is enough. A frame of a
+/// trace asks for a second one, unless its form is of nothing else.
+struct Print {
+    title: &'static str,
+    severity: Severity,
+    near: &'static str,
+    form: Regex,
+    one: bool,
+}
 
-/// A frame of a stack trace. Two of them make one.
-static FRAMES: LazyLock<[(&str, &str, Regex); 5]> = LazyLock::new(|| {
+const TRACE: Severity = Severity::Medium;
+/// A message with the path of a file, or none.
+const MESSAGE: Severity = Severity::Low;
+
+/// The first that is there counts, so a trace stands before a message.
+static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
+    const NODE: &str = "Node.js stack trace in response";
+    const GO: &str = "Go stack trace in response";
+    const RUBY: &str = "Ruby stack trace in response";
+    const PHP: &str = "PHP stack trace in response";
+    const RUST: &str = "Rust panic in response";
+    const JAVA_MESSAGE: &str = "Java exception in response";
+    const NODE_MESSAGE: &str = "Node.js error message in response";
+    const RUBY_MESSAGE: &str = "Ruby error message in response";
+    const PERL_MESSAGE: &str = "Perl error message in response";
+    const SHELL_MESSAGE: &str = "Shell error message in response";
+    const R_MESSAGE: &str = "R error message in response";
+    const PERL: &str = r" at (?:/[\w.+-]+)+\.(?:pl|pm|cgi) line \d+(?:[.,]|\\n|\s)";
+    const SHELL: &str = r#"(?:^|[\n>"]|\\n)(?:/[\w.+-]+)+\.(?:sh|cgi|bash): (?:line )?\d+: \S"#;
+    const JAVA_CLASS: &str = r"(?:[a-z][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error)";
+    let java_field = format!(r#""(?:exception|cause0)":\s*"{JAVA_CLASS}\b"#);
+    let java_page = format!(r"<h2>HTTP ERROR \d+ {JAVA_CLASS}: ");
+    let two = |title, near, form: &str| (title, TRACE, near, form.to_string(), false);
+    let one = |title, near, form: &str| (title, TRACE, near, form.to_string(), true);
+    let message = |title, near, form: &str| (title, MESSAGE, near, form.to_string(), true);
     [
-        (
-            "Node.js stack trace in response",
+        two(
+            "Deno stack trace in response",
+            "(ext:",
+            r"\bat [^\n(<\\]+\((?:ext:|file:///)[^)\n<]+:\d+:\d+\)",
+        ),
+        // Before Node.js, whose frames have the same form.
+        two(
+            "Rust stack trace in response",
+            ".rs:",
+            r"\bat (?:\.?/|[A-Za-z]:\\)[^\s]+\.rs:\d+",
+        ),
+        // Of the server: a browser's frame has a URL.
+        two(
+            NODE,
             "    at ",
-            // Of the server: a browser's frame has a URL.
-            r"\bat (?:async )?[^\n(<\\]+\((?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^)\n<]+:\d+:\d+\)",
+            r"\bat (?:async )?(?:(?:[^\n(<\\]+|<anonymous> )\((?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^)\n<]+:\d+:\d+\)|(?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^\s)<\x22\\]+:\d+:\d+)",
         ),
-        (
-            "Node.js stack trace in response",
+        // Express writes a frame so, and an error can have one alone.
+        one(
+            NODE,
             "&nbsp;at ",
-            r"&nbsp;at (?:async )?[^\n(<\\]+\((?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^)\n<]+:\d+:\d+\)",
+            r"&nbsp;at (?:async )?(?:[^\n(<\\]+\()?(?:file://)?(?:/|[A-Za-z]:\\{1,2}|node:)[^)\n<]+:\d+:\d+",
         ),
-        (
-            "Go stack trace in response",
+        two(
+            GO,
             "goroutine ",
             r"\bgoroutine \d+ \[[a-z ,0-9]{3,40}\]:|(?:/[\w.@-]+)+\.go:\d+ \+0x[0-9a-f]+",
         ),
-        (
-            "Ruby stack trace in response",
-            ".rb:",
-            r"[\w./-]+\.rb:\d+:in (?:`|'|&#39;|&#x27;)",
+        // Of `pkg/errors`: a function, and its file on the next line.
+        two(GO, ".go:", r"[\w)](?:\n\t|\\n\\t)(?:/[\w.@+-]+)+\.go:\d+"),
+        two(RUBY, ".rb:", r"[\w./-]+\.rb:\d+:in (?:`|'|&#39;|&#x27;)"),
+        two(RUBY, "(erb):", r"\(erb\):\d+:in (?:`|'|&#39;|&#x27;)"),
+        // JSON can write each slash of a path with a backslash.
+        two(PHP, ".php(", r"#\d+ (?:\\?/|[A-Za-z]:\\{1,2})[^\n(<]+\.php\(\d+\): "),
+        two(PHP, ".php\",", r#""file":\s*"[^"\n]+\.php",\s*"line":\s*\d+"#),
+        one(
+            PHP,
+            "\"function\":",
+            r#""file":\s*"[^"\n]+\.php",\s*"line":\s*\d+,\s*"function":"#,
         ),
-        (
-            "PHP stack trace in response",
-            ".php(",
-            r"#\d+ (?:/|[A-Za-z]:\\{1,2})[^\n(<]+\.php\(\d+\): ",
+        one(PHP, "\"stack-trace\":", r##""stack-trace":\s*\[\s*"#0 "##),
+        one(PHP, "Exception #0 (", r"\d exception\(s\):(?:\n|\\n)Exception #0 \("),
+        one(
+            "Python traceback in response",
+            "\"stackTrace\":",
+            r#""stackTrace":\s*\[\s*"\s*File \\"/"#,
         ),
+        two(
+            "Java stack trace in response",
+            ".clj\" ",
+            r#"\[[\w.$/-]+ \w+ "[\w./-]+\.(?:cljc?|java)" \d+\]"#,
+        ),
+        two(
+            "Dart stack trace in response",
+            ".dart:",
+            r"#\d+\s+[^\n(]+\((?:file|dart|package):[^)\n]+\.dart:\d+:\d+\)",
+        ),
+        two("Crystal stack trace in response", ".cr:", r"from [\w./-]+\.cr:\d+:\d+ in '"),
+        two(
+            "Elixir stack trace in response",
+            ".ex:",
+            r"\(\w+(?: [\w.+-]+)?\) [\w./-]+\.(?:exs?|erl):\d+: ",
+        ),
+        one(
+            "Erlang stack trace in response",
+            "{file,",
+            r#"\{file,\s*(?:"|&quot;|\\")[^"&\\\n]+\.[eh]rl(?:"|&quot;|\\")\},\s*\{line,\s*\d+\}"#,
+        ),
+        one(
+            "Haskell stack trace in response",
+            " called at ",
+            r", called at [\w./-]+\.hs:\d+:\d+ in ",
+        ),
+        one("Tcl stack trace in response", "    while executing", r"    while executing(?:\n|\\n)"),
+        one(
+            "Lua stack trace in response",
+            "stack traceback:",
+            r"stack traceback:(?:\n|\\n)(?:\s|\\t)*[\w./\[]",
+        ),
+        message(RUST, "panicked at ", r"panicked at (?:'[^\n]{0,400}', )?[\w./@\\-]+\.rs:\d+:\d+"),
+        message(RUST, "called `Result::unwrap()` on an `Err` value: ", "called `Result::unwrap"),
+        message("Swift fatal error in response", ": Fatal error: ", r"\.swift:\d+: Fatal error: "),
+        message(
+            "C++ exception in response",
+            "terminate called after throwing an instance of '",
+            "terminate called after throwing",
+        ),
+        message("Lua error message in response", ".lua:", r"[\w./-]+\.lua:\d+: [a-z]"),
+        message(
+            "Go error message in response",
+            "runtime error: ",
+            r"\bruntime error: (?:invalid memory address|index out of range|slice bounds out of range|integer divide by zero)",
+        ),
+        message(PERL_MESSAGE, ".pl line ", PERL),
+        message(PERL_MESSAGE, ".pm line ", PERL),
+        message(PERL_MESSAGE, ".cgi line ", PERL),
+        message(SHELL_MESSAGE, ".sh: ", SHELL),
+        message(SHELL_MESSAGE, ".cgi: ", SHELL),
+        message(SHELL_MESSAGE, "awk: ", r"awk: [^\n]{1,200}\n input record number \d+"),
+        message(
+            "PowerShell error message in response",
+            "+ FullyQualifiedErrorId : ",
+            r"\+ FullyQualifiedErrorId : \w",
+        ),
+        message(
+            R_MESSAGE,
+            "Execution halted",
+            r"Error in [^\n]{1,200}\n(?:[^\n]{0,400}\n){0,5}Execution halted",
+        ),
+        message(
+            R_MESSAGE,
+            "\"500 - Internal server error\"",
+            r#""500 - Internal server error",\s*"message":\s*"Error in "#,
+        ),
+        message(
+            NODE_MESSAGE,
+            "ENOENT: ",
+            r"\bENOENT: no such file or directory, [a-z]+ '(?:/|[A-Za-z]:\\)[^'\n]{0,200}",
+        ),
+        message(NODE_MESSAGE, "\"syscall\":", r#""syscall":\s*"\w+",\s*"path":\s*""#),
+        message(
+            RUBY_MESSAGE,
+            "undefined method ",
+            r"undefined method [`'][\w.?!=\[\]]+'? for (?:nil|an instance of |#<)",
+        ),
+        message(RUBY_MESSAGE, "\"exception\":\"#<", r##""exception":"#<[A-Z]\w*"##),
+        message(JAVA_MESSAGE, "\"exception\":", &java_field),
+        message(JAVA_MESSAGE, "\"cause0\":", &java_field),
+        message(JAVA_MESSAGE, "<h2>HTTP ERROR ", &java_page),
     ]
-    .map(|(title, near, frame)| (title, near, Regex::new(frame).expect("valid frame")))
+    .into_iter()
+    .map(|(title, severity, near, form, one)| Print {
+        title,
+        severity,
+        near,
+        form: Regex::new(&form).expect("valid form of an error"),
+        one,
+    })
+    .collect()
 });
 
-/// What a database says of a query it could not read.
+/// What a database, or a driver for it, says of a query it could not read.
 static SQL_ERRORS: &[&str] = &[
     "You have an error in your SQL syntax",
+    // The quote after it, as it is, in JSON and in HTML.
     "syntax error at or near \"",
+    "syntax error at or near \\",
+    "syntax error at or near &",
+    "syntax error at end of input",
     "unterminated quoted string at or near",
+    "unterminated quoted identifier at or near",
     "quoted string not properly terminated",
     "SQL command not properly ended",
+    "ORA-00904: ",
+    "ORA-00907: ",
+    "ORA-00911: ",
+    "ORA-00936: ",
+    "ORA-00942: ",
     "Unclosed quotation mark after the character string",
     "Incorrect syntax near ",
     "SQLSTATE[42",
@@ -126,9 +224,16 @@ static SQL_ERRORS: &[&str] = &[
     "java.sql.SQLSyntaxErrorException",
     "SQLITE_ERROR",
     "sqlite3.OperationalError",
+    "SQLite3::query(): ",
+    "SqliteError: ",
+    "SQLite Error 1: ",
+    "SQL logic error",
     "psycopg2.errors.",
     "Microsoft OLE DB Provider for SQL Server",
     "DB2 SQL Error: SQLCODE=",
+    // The objects of mysql2 and of Hasura.
+    "\"sqlMessage\":\"",
+    "\"internal\":{\"statement\":\"",
 ];
 
 /// What a template engine says of a template it could not read.
@@ -151,27 +256,48 @@ static TEMPLATE_ERRORS: &[(&str, &str)] = &[
     ("ognl.OgnlException", "OGNL"),
 ];
 
+/// What the reader of another language says of a query that it could not read.
+static QUERY_ERRORS: &[(&str, &str)] = &[
+    ("InvalidSearchFilterException", "an LDAP filter"),
+    ("Bad search filter", "an LDAP filter"),
+    ("ldap.FILTER_ERROR", "an LDAP filter"),
+    ("::xpath(): Invalid expression", "an XPath expression"),
+    (
+        "DOMXPath::query(): Invalid expression",
+        "an XPath expression",
+    ),
+    ("XPath.XPathException: ", "an XPath expression"),
+    ("XPathExpressionException: ", "an XPath expression"),
+    ("etree.XPathEvalError: ", "an XPath expression"),
+    ("CastError: Cast to ", "a query for MongoDB"),
+    ("Cast to ObjectId failed for value ", "a query for MongoDB"),
+    ("MongoServerError: ", "a query for MongoDB"),
+    ("MongoQueryException: ", "a query for MongoDB"),
+    ("pymongo.errors.OperationFailure: ", "a query for MongoDB"),
+    ("unknown top level operator: $", "a query for MongoDB"),
+    ("Failed to parse query [", "a query for Elasticsearch"),
+    ("ast.QuerySyntaxException: ", "a query of Hibernate"),
+    (
+        "org.hibernate.query.SyntaxException: ",
+        "a query of Hibernate",
+    ),
+    ("Neo.ClientError.Statement.SyntaxError", "a query in Cypher"),
+    ("PrismaClientValidationError", "a query of Prisma"),
+    ("Invalid `prisma.", "a query of Prisma"),
+];
+
 /// What the answer shows of a failure, the most telling first.
 pub(super) fn finding(
     record: &TransactionRecord,
     response: &MessageRecord,
+    answer: &Answer,
 ) -> Option<ScannerFinding> {
     let body = &response.body_preview;
-    // A model that writes about a trace sends it a word at a time.
-    if is_binary_body(response)
-        || javascript_or_css_response(record, response)
-        || response_mime_essence(response) == "text/event-stream"
-    {
+    if is_binary_body(response) {
         return None;
     }
-    let status = record.status.unwrap_or(0);
-    let (failed, page) = (status >= 400, is_html_page_response(response));
-    let odd = odd_input(record);
-    if page && !failed && odd.is_none() {
-        return None;
-    }
-    let shown = |severity: &Severity, title: &str, detail: String, at: usize, len: usize| {
-        let evidence = evidence_window(body, at, len, 0, 80);
+    let show = |severity: &Severity, title: &str, detail: String, at: usize, len, after| {
+        let evidence = evidence_window(body, at, len, 0, after);
         let evidence = evidence.lines().next().unwrap_or("");
         let evidence = truncate_evidence(evidence, 160);
         let mut finding = make_finding(record, severity.clone(), "error", title, detail, evidence);
@@ -179,41 +305,81 @@ pub(super) fn finding(
         finding.location = Some(location_for_line(record, "response", line));
         Some(finding)
     };
-
-    if failed && page {
-        let debug_page = DEBUG_PAGES
-            .iter()
-            .find(|(_, _, texts, _)| texts.iter().all(|text| body.contains(text)));
-        if let Some((title, severity, texts, shows)) = debug_page {
-            let detail =
-                format!("The server runs in debug mode, and its error page shows {shows}.");
-            return shown(
-                severity,
-                title,
-                detail,
-                body.find(texts[0])?,
-                texts[0].len(),
-            );
-        }
+    let shown = |severity: &Severity, title: &str, detail: String, at: usize, len: usize| {
+        show(severity, title, detail, at, len, 80)
+    };
+    if let Some((title, at)) = debug_pages::development_script(record, response) {
+        let detail = debug_pages::DEVELOPMENT.to_string();
+        return shown(&Severity::Medium, title, detail, at, 0);
+    }
+    if answer.is_of_others() {
+        return None;
+    }
+    if let Some((page, mark)) = debug_pages::find(record, response, answer) {
+        // To the end of the text there. The source beside it can hold a
+        // password, and `SECRET` of Werkzeug unlocks the console.
+        let after = match page.severity {
+            Severity::High => 0,
+            _ => body[mark.end..].find('<').map_or(80, |end| end.min(80)),
+        };
+        let (at, len) = (mark.start, mark.len());
+        return show(
+            &page.severity,
+            page.title,
+            page.detail.into(),
+            at,
+            len,
+            after,
+        );
+    }
+    let status = record.status.unwrap_or(0);
+    let (failed, page) = (status >= 400, is_html_page_response(response));
+    let odd = odd_input(record);
+    if page && !failed && odd.is_none() {
+        return None;
     }
 
     // One pass for all of them, and the regexes only where a frame may be.
     static TEXTS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
-        let frames = FRAMES.iter().map(|(_, near, _)| *near);
+        let queries = QUERY_ERRORS.iter().map(|(text, _)| *text);
+        let prints = PRINTS.iter().map(|print| print.near);
         AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostFirst)
-            .build(engines.chain(SQL_ERRORS.iter().copied()).chain(frames))
+            .build(
+                engines
+                    .chain(SQL_ERRORS.iter().copied())
+                    .chain(queries)
+                    .chain(prints),
+            )
             .expect("valid error texts")
     });
-    let errors = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
+    let sql = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
+    let errors = sql + QUERY_ERRORS.len();
+    // Where nothing failed, and nothing that was sent could have made it, a
+    // person can have written it.
+    let written = !failed && odd.is_none();
+    let quoted = |m: &aho_corasick::Match| match written {
+        true => answer.is_quoted(m.range()) || answer.is_behind_words(m.start()),
+        false => answer.was_sent(&body[m.range()]),
+    };
     let mut error: Option<aho_corasick::Match> = None;
-    let mut near = [false; 5];
+    // Two forms can have one text near: the first of them stands for it.
+    let mut near = vec![false; PRINTS.len()];
+    let mut asked = 0;
     for m in TEXTS.find_iter(body) {
         match m.pattern().as_usize().checked_sub(errors) {
-            Some(frame) => near[frame] = true,
-            // A template that made a query is told by the engine's error.
-            None if error.is_none_or(|it| m.pattern() < it.pattern()) => error = Some(m),
+            Some(print) => near[print] = true,
+            // A template that made a query is told by the engine's error. An
+            // answer with a hundred of them is a list of others.
+            None if error.is_none_or(|it| m.pattern() < it.pattern()) && asked < 100 => {
+                asked += 1;
+                if written && is_a_part(&body[m.range()], &body[m.end()..]) {
+                    (error, asked) = (None, 100);
+                } else if !quoted(&m) {
+                    error = Some(m);
+                }
+            }
             None => {}
         }
     }
@@ -221,7 +387,17 @@ pub(super) fn finding(
         let sent = odd.map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
-        let (title, detail) = match TEMPLATE_ERRORS.get(m.pattern().as_usize()) {
+        let which = m.pattern().as_usize();
+        let query = which.checked_sub(sql).map(|at| QUERY_ERRORS[at].1);
+        let (title, detail) = match TEMPLATE_ERRORS.get(which) {
+            None if query.is_some() => (
+                QUERY,
+                format!(
+                    "The server could not read {}, and the answer has its error. Input that \
+                     becomes a part of a query can change what it asks for.{sent}",
+                    query.unwrap_or_default()
+                ),
+            ),
             Some((_, engine)) => (
                 TEMPLATE,
                 format!(
@@ -237,18 +413,83 @@ pub(super) fn finding(
         return shown(&Severity::Medium, title, detail, m.start(), m.len());
     }
 
-    FRAMES
-        .iter()
-        .zip(near)
-        .find_map(|((title, _, frame), near)| {
-            let mut frames = frame.find_iter(near.then_some(body)?);
-            let (first, _) = (frames.next()?, frames.next()?);
-            let detail = format!(
+    let is_near = |text: &str| {
+        let mut found = PRINTS.iter().zip(&near);
+        found.any(|(print, near)| *near && print.near == text)
+    };
+    let shows = |m: &regex::Match| match failed {
+        true => !answer.was_sent(m.as_str()),
+        false => !answer.is_quoted(m.range()),
+    };
+    let (print, m) = PRINTS.iter().find_map(|print| {
+        let mut found = print.form.find_iter(is_near(print.near).then_some(body)?);
+        let first = found.by_ref().find(shows)?;
+        (print.one || found.any(|m| shows(&m))).then_some((print, first))
+    })?;
+    if print.severity == TRACE {
+        let detail = format!(
             "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
              and the libraries it uses."
         );
-            shown(&Severity::Medium, title, detail, first.start(), first.len())
+        // What follows can be the arguments of a call: a password, for one.
+        return show(&print.severity, print.title, detail, m.start(), m.len(), 0);
+    }
+    // A trace of Java, .NET or Python says more, and is told by the caller.
+    if stack_trace(body, shows).is_some() {
+        return None;
+    }
+    let (severity, path) = match named_by_the_request(record, body, m.start()) {
+        Some(note) => (Severity::Medium, note),
+        None => (print.severity.clone(), String::new()),
+    };
+    let detail = format!(
+        "HTTP {status} shows an error of the server's own code. Such a message names files, lines \
+         and values that only the server should know.{path}"
+    );
+    shown(&severity, print.title, detail, m.start(), m.len())
+}
+
+/// Whether the server says that it could not open a file, and the name of it is
+/// a value of the request: whoever sends it can try others.
+pub(super) fn named_by_the_request(
+    record: &TransactionRecord,
+    body: &str,
+    at: usize,
+) -> Option<String> {
+    let error = evidence_window(body, at, 0, 0, 600);
+    let opens = [
+        "failed to open stream",
+        "Failed opening",
+        "No such file",
+        "no such file",
+    ];
+    if !opens.iter().any(|words| error.contains(words)) {
+        return None;
+    }
+    let request = record.original_request.as_ref().unwrap_or(&record.request);
+    values(&record.path, request)
+        .into_iter()
+        .find(|(_, value)| value.len() >= 3 && error.contains(value.as_str()))
+        .map(|(name, _)| {
+            format!(
+                " The value of {} in the request is in the path that the server tried to open: \
+                 another one can open another file.",
+                truncate_evidence(&name, 60)
+            )
         })
+}
+
+/// Whether a text is only a part of what a database says, as in the list of a
+/// firewall or of a scanner: MySQL always names its manual, and a state of SQL
+/// is followed by what it means.
+fn is_a_part(text: &str, after: &str) -> bool {
+    match text {
+        _ if text == SQL_ERRORS[0] => !after.starts_with("; check the manual"),
+        "SQLSTATE[42" | "SQLSTATE[HY" => !after
+            .split_once(']')
+            .is_some_and(|(state, says)| state.len() == 3 && says.starts_with([':', ' '])),
+        _ => false,
+    }
 }
 
 /// The name of the first value in the request that has a sign with which a
@@ -267,17 +508,22 @@ fn odd_input(record: &TransactionRecord) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::scanner::{scan_transaction, ScannerConfig};
     use serde_json::json;
 
-    fn listed(status: u16, path: &str, kind: &str, body: &str) -> Vec<(String, Severity)> {
+    pub(in crate::scanner) fn record(
+        status: u16,
+        path: &str,
+        kind: &str,
+        body: &str,
+    ) -> TransactionRecord {
         let answer = json!({
             "headers": [{ "name": "Content-Type", "value": kind }],
             "body_preview": body, "content_type": kind,
         });
-        let record = TransactionRecord::http(
+        TransactionRecord::http(
             chrono::Utc::now(),
             "GET".into(),
             "https".into(),
@@ -290,18 +536,46 @@ mod tests {
             vec![],
             None,
             None,
-        );
+        )
+    }
+
+    fn found(status: u16, path: &str, kind: &str, body: &str) -> Vec<ScannerFinding> {
         let mut config = ScannerConfig::default();
         for (rule, on) in &mut config.rules {
             *on = rule == "error";
         }
-        scan_transaction(&record, &config)
+        scan_transaction(&record(status, path, kind, body), &config)
+    }
+
+    pub(in crate::scanner) fn listed(
+        status: u16,
+        path: &str,
+        kind: &str,
+        body: &str,
+    ) -> Vec<(String, Severity)> {
+        found(status, path, kind, body)
             .into_iter()
             .map(|it| (it.title, it.severity))
             .collect()
     }
 
-    const HTML: &str = "text/html; charset=utf-8";
+    /// The text with letters of two to four bytes before it, after it and at
+    /// some places in it.
+    pub(in crate::scanner) fn with_letters(body: &str) -> Vec<String> {
+        const LETTERS: &str = "가🙂\u{3000}\u{a0}";
+        let mut places: Vec<_> = body.char_indices().map(|(at, _)| at).collect();
+        places.push(body.len());
+        let step = (places.len() / 12).max(1);
+        let mut texts: Vec<_> = places
+            .iter()
+            .step_by(step)
+            .map(|at| format!("{}{LETTERS}{}", &body[..*at], &body[*at..]))
+            .collect();
+        texts.push(format!("{LETTERS}{body}{LETTERS}"));
+        texts
+    }
+
+    pub(in crate::scanner) const HTML: &str = "text/html; charset=utf-8";
     const JSON: &str = "application/json";
 
     #[test]
@@ -488,5 +762,513 @@ mod tests {
             let expected: Vec<_> = expected.map(str::to_string).into_iter().collect();
             assert_eq!(found, expected, "{status} {path} {body}");
         }
+    }
+
+    // A feed, an answer of an assistant and a question of a forum quote what
+    // a database says. Nothing had failed there.
+    #[test]
+    fn a_text_that_quotes_an_error_is_none() {
+        let mysql = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version";
+        let quoted = "syntax error at or near \"FROM\"";
+        let feed = format!("<rss><channel><title>{mysql}</title></channel></rss>");
+        for (kind, body, expected) in [
+            ("application/rss+xml", feed.clone(), false),
+            ("application/xml", feed, false),
+            (
+                JSON,
+                json!({ "answer": format!("Postgres says `{quoted}`, so check the comma.") })
+                    .to_string(),
+                false,
+            ),
+            (
+                JSON,
+                json!({ "answer": format!("Two things.\n\nFirst: {mysql}") }).to_string(),
+                false,
+            ),
+            (
+                JSON,
+                json!({ "body": format!("<p>I get this:</p><pre>{mysql}</pre>") }).to_string(),
+                false,
+            ),
+            (
+                JSON,
+                json!({ "title": "You have an error in your SQL syntax near ''" }).to_string(),
+                false,
+            ),
+            // The server's own words, whatever stands before them.
+            (
+                JSON,
+                json!({ "error": format!("ERROR: {quoted}\n  Position: 45") }).to_string(),
+                true,
+            ),
+            (
+                JSON,
+                json!({ "ok": false, "message": format!("1064: {mysql}") }).to_string(),
+                true,
+            ),
+            (
+                JSON,
+                json!({ "html": format!("<div class=error>{mysql}</div>") }).to_string(),
+                true,
+            ),
+            // knex puts the query before it, and Prisma its own call and a code
+            // that opens there.
+            (
+                JSON,
+                json!({ "message": format!("select * from `items` where `shop` = 7 order by price) - {mysql}") })
+                    .to_string(),
+                true,
+            ),
+            (
+                JSON,
+                json!({ "errors": [{ "message": format!(
+                    "\nInvalid `prisma.$queryRawUnsafe()` invocation:\n\n\nRaw query failed. Code: `42601`. Message: `ERROR: {quoted}`"
+                ) }] })
+                .to_string(),
+                true,
+            ),
+            ("text/plain", format!("query failed: {mysql}"), true),
+            (
+                "application/xml",
+                format!("<fault><text>{mysql}</text></fault>"),
+                true,
+            ),
+        ] {
+            let found = listed(200, "/v1/items/3", kind, &body);
+            assert_eq!(!found.is_empty(), expected, "{kind} {body}: {found:?}");
+        }
+        // The same quote of a person, where a value could have broken a query.
+        let body = json!({ "title": "You have an error in your SQL syntax near ''" }).to_string();
+        assert_eq!(listed(200, "/v1/items?q=%27", JSON, &body).len(), 1);
+    }
+
+    // The words "Internal server error" or "stack trace" on such a page were
+    // the finding, at info.
+    #[test]
+    fn an_error_page_with_a_trace_is_told_by_the_trace() {
+        let java = "java.lang.NullPointerException: x\n\tat com.example.shop.Order.find(Order.java:21)\n\tat com.example.shop.Api.get(Api.java:9)\n";
+        let tomcat = java.replace("\tat ", "\t");
+        let python = "Traceback (most recent call last):\n  File \"/srv/app.py\", line 3, in show\nKeyError: 'id'\n";
+        let dotnet = "System.NullReferenceException: x\n   at Shop.Api.Get(Int32 id) in C:\\src\\Api.cs:line 12\n";
+        let page = |trace: &str| {
+            format!("<h1>Internal Server Error</h1><p>exception</p><pre>{trace}</pre>")
+        };
+        let laravel = r#"{"message":"Server Error","file":"/var/www/app/Order.php","line":3,"trace":[{"file":"/var/www/app/Order.php","line":7,"function":"find"},{"file":"/var/www/app/Api.php","line":9}]}"#;
+        for (kind, body, expected) in [
+            (HTML, page(java), "Java stack trace in error response"),
+            (HTML, page(&tomcat), "Java stack trace in error response"),
+            (
+                JSON,
+                json!({ "error": "Internal Server Error", "trace": java }).to_string(),
+                "Java stack trace in error response",
+            ),
+            (HTML, page(python), "Python traceback in error response"),
+            (HTML, page(dotnet), ".NET stack trace in error response"),
+            (JSON, laravel.to_string(), "PHP stack trace in response"),
+            (
+                JSON,
+                laravel.replace('/', "\\/"),
+                "PHP stack trace in response",
+            ),
+        ] {
+            assert_eq!(
+                listed(500, "/item/3", kind, &body),
+                [(expected.to_string(), Severity::Medium)],
+                "{body}"
+            );
+        }
+        for body in [
+            page("com.example.Order (Order.java:21)"),
+            page("See https://example.com/docs/Order.java"),
+            r#"{"file":"/var/www/app/Order.php","line":3}"#.to_string(),
+        ] {
+            let found = listed(500, "/item/3", HTML, &body);
+            assert!(
+                found.iter().all(|it| !it.0.contains("race")),
+                "{body}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_of_a_search_that_is_no_sql_is_told_by_its_language() {
+        for error in [
+            "javax.naming.directory.InvalidSearchFilterException: Unbalanced parenthesis; remaining name 'dc=x'",
+            "Warning: ldap_search(): Search: Bad search filter in /srv/a.php on line 3",
+            "ldap.FILTER_ERROR: {'desc': 'Bad search filter'}",
+            "Warning: SimpleXMLElement::xpath(): Invalid expression in /srv/a.php",
+            "Warning: DOMXPath::query(): Invalid expression in /srv/a.php",
+            "System.Xml.XPath.XPathException: 'a'' has an invalid token.",
+            "lxml.etree.XPathEvalError: Invalid predicate",
+            "CastError: Cast to ObjectId failed for value \"7'\" (type string) at path \"_id\"",
+            "MongoServerError: unknown operator: $foo",
+            "pymongo.errors.OperationFailure: unknown top level operator: $x",
+            "Failed to parse query [a']",
+            "org.hibernate.hql.internal.ast.QuerySyntaxException: unexpected token: '",
+            "org.hibernate.query.SyntaxException: At 1:23",
+            "Neo.ClientError.Statement.SyntaxError: Invalid input",
+            "PrismaClientValidationError: Argument `id` is missing.",
+            "Invalid `prisma.user.findMany()` invocation in /srv/a.ts:3",
+        ] {
+            let data = json!({ "error": error }).to_string();
+            let page = format!("<p>{error}</p>");
+            for (status, path, kind, body) in [
+                (500, "/find?q=a%27", JSON, data.as_str()),
+                (400, "/find?q=a", "text/plain", error),
+                (200, "/find?q=a", JSON, &data),
+                (200, "/find?q=a%27", HTML, &page),
+            ] {
+                let found = listed(status, path, kind, body);
+                assert_eq!(found, [(QUERY.to_string(), Severity::Medium)], "{status} {body}");
+            }
+            assert_eq!(listed(200, "/blog/ldap", HTML, &page), [], "{error}");
+            assert_eq!(listed(200, "/a.js?v=%27", "text/javascript", &data), [], "{error}");
+            let quoted = json!({ "answer": format!("It says `{error}`.") }).to_string();
+            assert_eq!(listed(200, "/v1/chat/3", JSON, &quoted), [], "{error}");
+        }
+        for body in [
+            r#"{"error":"We could not reach the LDAP server"}"#,
+            r#"{"error":"XPath is not supported"}"#,
+            r#"{"error":"Failed to parse query"}"#,
+            r#"{"error":"Your query is too long"}"#,
+        ] {
+            assert_eq!(listed(400, "/find?q=a%27", JSON, body), [], "{body}");
+        }
+    }
+
+    // Each address that is not there answers so, whether the details are on.
+    #[test]
+    fn the_words_of_aspnet_for_nothing_are_no_error() {
+        let page = |text: &str| {
+            format!("<title>x</title><H1>Server Error in '/' Application.<hr></H1><h2><i>{text}</i></h2>")
+        };
+        for text in [
+            "The resource cannot be found.</i></h2><b> Description: </b>HTTP 404. The resource you are looking for could have been removed",
+            "Runtime Error</i></h2> An application error occurred on the server. The current custom error settings for this application prevent the details of the application error from being viewed remotely (for security reasons).",
+        ] {
+            assert_eq!(listed(500, "/x.aspx", HTML, &page(text)), [], "{text}");
+        }
+        let shown = page("Object reference not set to an instance of an object.");
+        let found = listed(500, "/x.aspx", HTML, &shown);
+        assert_eq!(found[0].0, "ASP.NET application error in error response");
+    }
+
+    /// What each database says of a query with a loose quote, as the drivers
+    /// for PHP, Java, Python, Node, .NET and Go print it.
+    const QUERY_ERRORS: &[&str] = &[
+        // MySQL and MariaDB
+        "Uncaught mysqli_sql_exception: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ''1''' at line 1",
+        "SQLSTATE[42000]: Syntax error or access violation: 1064 You have an error in your SQL syntax; check the manual",
+        "java.sql.SQLSyntaxErrorException: You have an error in your SQL syntax; check the manual",
+        r#"pymysql.err.ProgrammingError: (1064, "You have an error in your SQL syntax; check the manual")"#,
+        "Error: ER_PARSE_ERROR: You have an error in your SQL syntax; check the manual",
+        "MySql.Data.MySqlClient.MySqlException (0x80004005): You have an error in your SQL syntax; check the manual",
+        // PostgreSQL
+        r#"pg_query(): Query failed: ERROR:  syntax error at or near "'" LINE 1: SELECT 1'"#,
+        r#"SQLSTATE[42601]: Syntax error: 7 ERROR:  syntax error at or near "'""#,
+        r#"org.postgresql.util.PSQLException: ERROR: syntax error at or near "'""#,
+        r#"psycopg2.errors.SyntaxError: syntax error at or near "'""#,
+        r#"psycopg.errors.SyntaxError: unterminated quoted identifier at or near """#,
+        r#"error: syntax error at or near "'""#,
+        r#"Npgsql.PostgresException (0x80004005): 42601: syntax error at or near "'""#,
+        r#"pq: syntax error at or near "'""#,
+        "ERROR: syntax error at end of input (SQLSTATE 42601)",
+        // SQL Server
+        "SQLSTATE[42000]: [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Unclosed quotation mark after the character string ''.",
+        "com.microsoft.sqlserver.jdbc.SQLServerException: Incorrect syntax near '1'.",
+        r#"pyodbc.ProgrammingError: ('42000', "[42000] [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]Incorrect syntax near '1'. (102)")"#,
+        "RequestError: Unclosed quotation mark after the character string ''.",
+        "System.Data.SqlClient.SqlException (0x80131904): Incorrect syntax near '1'.",
+        // Oracle
+        "Warning: oci_execute(): ORA-00933: SQL command not properly ended in /var/www/a.php on line 3",
+        "java.sql.SQLSyntaxErrorException: ORA-00936: missing expression",
+        "oracledb.exceptions.DatabaseError: ORA-01756: quoted string not properly terminated",
+        "Error: ORA-00936: missing expression",
+        "Oracle.ManagedDataAccess.Client.OracleException (0x80004005): ORA-00911: invalid character",
+        // SQLite
+        r#"Warning: SQLite3::query(): Unable to prepare statement: 1, near "'": syntax error in /var/www/a.php on line 3"#,
+        r#"SQLSTATE[HY000]: General error: 1 near "'": syntax error"#,
+        r#"org.sqlite.SQLiteException: [SQLITE_ERROR] SQL error or missing database (near "'": syntax error)"#,
+        r#"sqlite3.OperationalError: near "'": syntax error"#,
+        r#"Error: SQLITE_ERROR: near "'": syntax error"#,
+        r#"SqliteError: near "'": syntax error"#,
+        r#"Microsoft.Data.Sqlite.SqliteException (0x80004005): SQLite Error 1: 'near "'": syntax error'."#,
+        r#"System.Data.SQLite.SQLiteException (0x80004005): SQL logic error near "'": syntax error"#,
+    ];
+
+    #[test]
+    fn an_error_of_each_database_is_one_finding_whatever_the_status() {
+        const NAMES: [&str; 6] = [
+            DATABASE,
+            "SQL injection indicator in error response",
+            "SQL error message in error response",
+            "PostgreSQL error disclosure in error response",
+            "Oracle DB error disclosure in error response",
+            "SQLite error disclosure in error response",
+        ];
+        let mut wrong = vec![];
+        for &error in QUERY_ERRORS {
+            let page = error.replace('"', "&#34;").replace('\'', "&#39;");
+            let page = format!("<p>{page}</p>");
+            let data = json!({ "error": error }).to_string();
+            let trace = format!(
+                "Traceback (most recent call last):\n  File \"/srv/a.py\", line 3, in q\n{error}\n"
+            );
+            for (status, path, kind, body) in [
+                (500, "/item?id=1%27", JSON, data.as_str()),
+                (400, "/item?id=1", "text/plain", error),
+                (500, "/item?id=1%27", "text/plain", &trace),
+                (500, "/item?id=1%27", HTML, &page),
+                (200, "/item?id=1%27", HTML, &page),
+                (200, "/item?id=1", JSON, &data),
+            ] {
+                let found = listed(status, path, kind, body);
+                if !matches!(&found[..], [(it, _)] if NAMES.contains(&it.as_str())) {
+                    wrong.push(format!("{status} {body}\n    {found:?}"));
+                }
+            }
+            // An article that quotes it, and a bundle that knows it.
+            for (path, kind, body) in [
+                ("/blog/sql-injection", HTML, &page),
+                ("/a.js?v=%27", "text/javascript", &data),
+            ] {
+                let found = listed(200, path, kind, body);
+                if !found.is_empty() {
+                    wrong.push(format!("200 {path} {body}\n    {found:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // Words that are near, in an answer that failed.
+        for body in [
+            r#"{"error":"syntax error at or near line 3 of the filter"}"#,
+            r#"{"error":"unrecognized token: x"}"#,
+            r#"{"error":"Unknown column in your CSV file"}"#,
+            r#"{"error":"Missing expression in the template"}"#,
+            r#"{"error":"The SQL lab is closed"}"#,
+        ] {
+            assert_eq!(listed(400, "/q?id=1%27", JSON, body), [], "{body}");
+        }
+    }
+
+    /// What each language prints, in a short form.
+    const PRINTED: &[(u16, &str, &str, &str)] = &[
+        (500, JSON, r#"{"stack":"Http: closed\n    at Object.respondWith (ext:deno_http/01_http.js:328:21)\n    at async handle (file:///srv/shop/main.ts:27:7)"}"#, "Deno stack trace"),
+        (500, "text/plain", "no cart\n   3: orders::pay\n             at ./src/orders.rs:4:21\n   4: orders::main\n             at ./src/orders.rs:20:13", "Rust stack trace"),
+        (500, "text/plain", "TypeError: x\n    at /srv/shop/orders.js:4:22\n    at Array.map (<anonymous>)\n    at file:///srv/shop/bare.mjs:10:9", "Node.js stack trace"),
+        (500, HTML, "<pre>TypeError: x<br> &nbsp; &nbsp;at /srv/shop/orders.js:4:22</pre>", "Node.js stack trace"),
+        (200, "text/plain", "panic: x\n\ngoroutine 7 [running]:\nmain.show(0x1)\n\t/srv/app/main.go:12 +0x1d\n", "Go stack trace"),
+        (500, "text/plain", "order 7\nmain.load\n\t/srv/shop/main.go:12\nmain.main\n\t/srv/shop/main.go:15", "Go stack trace"),
+        (500, "text/plain", "a/order.rb:12:in `find'\na/orders.rb:7:in `show'", "Ruby stack trace"),
+        (200, "text/plain", "(erb):4:in 'block in <main>': x\n\tfrom (erb):3:in '<main>'", "Ruby stack trace"),
+        (500, JSON, r##"{"trace":"#0 \/srv\/a\/Order.php(12): find()\n#1 \/srv\/index.php(5): show()"}"##, "PHP stack trace"),
+        (500, JSON, r#"{"trace":[{"file":"/srv/a/Order.php","line":7},{"file":"/srv/a/Api.php","line":9}]}"#, "PHP stack trace"),
+        (200, JSON, r#"{"trace":[{"file":"/srv/a/Order.php","line":7,"function":"find"}]}"#, "PHP stack trace"),
+        (500, JSON, r##"{"stack-trace":["#0 /srv/a/Order.php(12): find()"]}"##, "PHP stack trace"),
+        (500, "text/plain", "1 exception(s):\nException #0 (Exception): no cart", "PHP stack trace"),
+        (200, JSON, r#"{"errorMessage":"x","errorType":"KeyError","stackTrace":["  File \"/var/task/app.py\", line 7, in handler\n"]}"#, "Python traceback"),
+        (200, JSON, r#"{"trace":"  + Exception Group Traceback (most recent call last):\n  |   File \"/srv/both.py\", line 6, in <module>\n"}"#, "Python traceback"),
+        (200, "text/plain", " :trace [[shop.orders$pay invoke \"orders.clj\" 31]\n  [clojure.lang.AFn run \"AFn.java\" 22]]", "Java stack trace"),
+        (200, "text/plain", "x\n\tat shop.orders$pay.invoke(orders.clj:31)\n\tat orders.run(orders.groovy:6)", "Java stack trace"),
+        (200, "text/plain", "x\n\tat com.example.Shop.pay(Unknown Source)\n\tat com.example.Shop.main(Unknown Source)", "Java stack trace"),
+        (200, "text/plain", "x\n   at Shop.Orders.Pay(String id)\n   at Shop.Program.Main(String[] args)", ".NET stack trace"),
+        (200, "text/plain", "x\n   위치: Shop.Orders.Pay(String id) 파일 C:\\src\\Orders.cs:줄 16", ".NET stack trace"),
+        (500, "text/plain", "#0      List.[] (dart:core-patch/growable_array.dart:254:60)\n#1      pay (file:///srv/bin/orders.dart:12:47)", "Dart stack trace"),
+        (500, "text/plain", "x (IndexError)\n  from cr1.cr:2:3 in 'pay'\n  from cr1.cr:4:1 in '__crystal_main'", "Crystal stack trace"),
+        (200, "text/plain", "** (KeyError) x\n    (shop 0.1.0) lib/shop/orders.ex:12: Shop.Orders.pay/1\n    (stdlib) proc_lib.erl:249: :proc_lib.init/3", "Elixir stack trace"),
+        (500, HTML, "<pre>{error,[{shop_orders,pay,1,[{file,&quot;src/shop_orders.erl&quot;},\n {line,12}]}]}</pre>", "Erlang stack trace"),
+        (500, "text/plain", "Prelude.head: empty list\n  error, called at ./Shop/Orders.hs:139:48 in shop:Shop.Orders", "Haskell stack trace"),
+        (200, "text/plain", "can't read \"total\": no such variable\n    while executing\n\"puts $total\"", "Tcl stack trace"),
+        (500, "text/plain", "lua: orders.lua:9: attempt to index a nil value\nstack traceback:\n\torders.lua:9: in local 'pay'", "Lua stack trace"),
+        (500, "text/plain", "thread 'main' panicked at src/main.rs:12:38:\nno cart", "Rust panic"),
+        (500, JSON, r#"{"error":"called `Result::unwrap()` on an `Err` value: ParseIntError { kind: InvalidDigit }"}"#, "Rust panic"),
+        (500, "text/plain", "orders/orders.swift:3: Fatal error: no cart for order 9", "Swift fatal error"),
+        (500, "text/plain", "terminate called after throwing an instance of 'std::out_of_range'", "C++ exception"),
+        (500, JSON, r#"{"error":"orders.lua:9: attempt to index a nil value"}"#, "Lua error message"),
+        (500, JSON, r#"{"error":"runtime error: invalid memory address or nil pointer dereference"}"#, "Go error message"),
+        (500, "text/plain", "Can't locate object method \"total\" at /srv/shop/method.pl line 5.\n", "Perl error message"),
+        (500, "text/plain", "no cart at /srv/shop/Shop/Cart.pm line 5.\n", "Perl error message"),
+        (500, "text/plain", "no cart at /srv/shop/orders.cgi line 5.\n", "Perl error message"),
+        (200, "text/plain", "Orders\n/srv/cgi-bin/orders.sh: line 5: jq: command not found\n", "Shell error message"),
+        (200, "text/plain", "Orders\n/srv/cgi-bin/orders.cgi: 6: jq: not found\n", "Shell error message"),
+        (200, "text/plain", "awk: division by zero\n input record number 1, file \n", "Shell error message"),
+        (500, "text/plain", "At C:\\shop\\orders.ps1:12 char:5\n    + FullyQualifiedErrorId : InvokeMethodOnNull", "PowerShell error message"),
+        (200, "text/plain", "Error in pay(id) : object 'total' not found\nCalls: show -> pay\nExecution halted\n", "R error message"),
+        (500, JSON, r#"{"error":"500 - Internal server error","message":"Error in pay(id): object 'total' not found\n"}"#, "R error message"),
+        (500, JSON, r#"{"message":"ENOENT: no such file or directory, open '/srv/shop/orders.json'"}"#, "Node.js error message"),
+        (500, JSON, r#"{"errno":-2,"code":"ENOENT","syscall":"open","path":"/srv/shop/orders.json"}"#, "Node.js error message"),
+        (500, HTML, "<h1>Error</h1>undefined method `total' for nil:NilClass<hr>", "Ruby error message"),
+        (404, JSON, r##"{"status":404,"exception":"#<ActionController::RoutingError: No route matches>"}"##, "Ruby error message"),
+        (500, JSON, r#"{"exception":"org.springframework.dao.DataAccessException"}"#, "Java exception"),
+        (500, JSON, r#"{"message":"x","cause0":"java.lang.IllegalStateException: x"}"#, "Java exception"),
+        (500, HTML, "<h2>HTTP ERROR 500 java.lang.IllegalStateException: no cart</h2>", "Java exception"),
+        (200, HTML, "<br />\n<b>Notice</b>:  Undefined index: id in <b>/srv/shop/orders.inc</b> on line <b>12</b><br />", "PHP error message"),
+        (200, HTML, "<br />\n<b>Warning</b>:  Undefined variable $a in <b>/srv/view.php(44) : eval()'d code</b> on line <b>3</b><br />", "PHP error message"),
+        (200, HTML, "<b>Fatal error</b>:  Uncaught Error: x in /srv/shop/Database.php:27\nStack trace:\n#0 {main}\n  thrown in <b>/srv", "PHP error message"),
+        (500, HTML, "<b>Parse error</b>:  x, unexpected token in <b>/srv/shop/orders.php</b> on line <b>31</b><br />", "PHP error message"),
+        (200, HTML, "\nParse error: x, unexpected end of file in /srv/shop/orders.php on line 31\n", "PHP error message"),
+        (200, JSON, "\nWarning: Undefined array key \"id\" in /srv/shop/orders.php on line 12\n{\"id\":null}", "PHP error message"),
+        (500, HTML, " <font face=\"Arial\" size=2>\n<p>ADODB.Field </font> <font face=\"Arial\" size=2>error '800a0bcd'</font>", "Classic ASP error"),
+        (500, JSON, r#"{"code":"ER_X","sqlState":"42S22","sqlMessage":"Unknown column 'x'"}"#, "SQL error message"),
+        (200, JSON, r#"{"errors":[{"extensions":{"internal":{"statement":"SELECT 1"}}}]}"#, "SQL error message"),
+    ];
+
+    #[test]
+    fn each_language_is_named_by_what_it_prints() {
+        for (status, kind, body, title) in PRINTED {
+            let found: Vec<_> = (listed(*status, "/orders/7", kind, body).into_iter())
+                .map(|it| it.0)
+                .collect();
+            let ends = [" in response", " in error response"].map(|end| format!("{title}{end}"));
+            assert!(
+                found.len() == 1 && ends.contains(&found[0]),
+                "{title} {body}: {found:?}"
+            );
+            // A forum and an assistant show the same.
+            let post = json!({ "id": 7, "author": "ann", "body": format!("It says:\n\n```\n{body}\n```") });
+            let post = listed(200, "/api/posts/7", JSON, &post.to_string());
+            assert!(post.is_empty(), "{body}: {post:?}");
+        }
+        for print in PRINTS.iter() {
+            assert!(
+                PRINTED.iter().any(|row| print.form.is_match(row.2)),
+                "no test of {} {}",
+                print.title,
+                print.form
+            );
+        }
+    }
+
+    #[test]
+    fn words_that_a_language_prints_too_are_no_error() {
+        for (status, kind, body) in [
+            (
+                500,
+                "text/plain",
+                "    at Array.map (<anonymous>)\n    at f (https://example.com/a.js:1:2)",
+            ),
+            (
+                500,
+                "text/plain",
+                "main.go:12 is too long, and so is /srv/main.go:13",
+            ),
+            (500, "text/plain", "see a/order.rb:12:in `find'"),
+            (500, "text/plain", "see lib/order.ex:12: a note"),
+            (500, "text/plain", "#0 /srv/a/Order.php(12): find()"),
+            (
+                500,
+                "text/plain",
+                "The crowd panicked at noon, src/main.rs did not",
+            ),
+            (
+                500,
+                "text/plain",
+                "Our service was terminated. Call at 5 in the evening.",
+            ),
+            (500, "text/plain", "It stopped while executing your order."),
+            (
+                200,
+                "text/plain",
+                "orders.lua:9 has the total, setup.sh: line by line",
+            ),
+            (
+                200,
+                "text/plain",
+                "Meet at /shop/a.pl line, then at the line 5.",
+            ),
+            (200, "text/plain", "Execution halted at the border."),
+            (
+                200,
+                "text/plain",
+                "The voice changes at line 12, where the warning: \"wake her\" is on line 14.",
+            ),
+            (
+                500,
+                JSON,
+                r#"{"message":"Warning: order 7 is locked. The invoice has an error on line 3."}"#,
+            ),
+            (500, JSON, r#"{"message":"undefined method of payment"}"#),
+            (
+                500,
+                JSON,
+                r#"{"exception":"none","cause":"com.example.Order"}"#,
+            ),
+            (500, JSON, r#"{"error":"runtime error: please call us"}"#),
+            (
+                400,
+                JSON,
+                r#"{"error":"ENOENT: no such file or directory, open 'orders.json'"}"#,
+            ),
+            (404, HTML, "<h2>HTTP ERROR 404 Not Found</h2>"),
+            (
+                200,
+                HTML,
+                "<p>The manual: <b>Warning</b>: x in <b>/srv/a.php</b> on line <b>12</b></p>",
+            ),
+            (
+                200,
+                HTML,
+                "<p>PHP says: Warning: x in /srv/a.php on line 12</p>",
+            ),
+        ] {
+            let found = listed(status, "/orders/7", kind, body);
+            assert!(found.is_empty(), "{status} {body}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn letters_of_more_than_one_byte_cut_no_text() {
+        for (status, kind, body, _) in PRINTED {
+            for body in with_letters(body) {
+                listed(*status, "/orders/7", kind, &body);
+            }
+        }
+    }
+
+    // The arguments of a call and the rows beside an error hold passwords.
+    #[test]
+    fn a_finding_of_a_trace_does_not_hold_the_password_beside_it() {
+        let secret = concat!("s3cr3t", "-Pa55w0rd");
+        for (status, kind, body) in [
+            (500, "text/plain", format!("#0 /srv/a/Db.php(12): PDO->__construct('mysql:host=db', 'root', '{secret}')\n#1 /srv/index.php(5): show()")),
+            (200, HTML, format!("<b>Fatal error</b>:  Uncaught Error: x in /srv/shop/Database.php:27\nStack trace:\n#0 /srv/a/Db.php(12): PDO-&gt;__construct('{secret}')")),
+            (500, "text/plain", format!("goroutine 7 [running]:\nmain.open({{0x1, \"{secret}\"}})\n\t/srv/app/main.go:12 +0x1d\n")),
+            (500, "text/plain", format!("x\n   at Shop.Db.Open(String s) in C:\\a\\Db.cs:line 3\npassword={secret}")),
+            (500, HTML, format!("<b> Exception Details: </b>System.Exception: x<br><b> Source Error: </b><pre>password=\"{secret}\"</pre>")),
+            (500, HTML, format!("<title>x // Werkzeug Debugger</title><script>EVALEX = true, SECRET = \"{secret}\"")),
+            (200, HTML, format!("<script>phpdebugbar.addDataSet({{\"__meta\":{{\"id\":\"X1\",\"datetime\":\"2026-12-29 10:00:00\",\"utime\":1,\"method\":\"GET\",\"uri\":\"/\"}},\"session\":\"{secret}\"")),
+            (200, HTML, format!("<a href=\"Trace.axd?clear=1\" class=\"link\">clear current trace</a><table><tr><td>Cookie</td><td>{secret}")),
+        ] {
+            let found = found(status, "/orders/7", kind, &body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            let all = format!("{} {}", found[0].evidence, found[0].detail);
+            assert!(!all.contains(secret), "{all}");
+        }
+    }
+
+    // `../` and a name of a file that come back in an error of a file say that
+    // the server opens what the request names.
+    #[test]
+    fn a_file_that_the_request_names_makes_an_error_weigh_more() {
+        let error = |name: &str| {
+            format!("\nWarning: include(pages/{name}.php): failed to open stream: No such file or directory in /srv/shop/index.php on line 8\n")
+        };
+        let of = |path: &str, body: &str| {
+            let found = found(200, path, "text/plain", body);
+            assert_eq!(found.len(), 1, "{path}");
+            (
+                found[0].severity.clone(),
+                found[0].detail.contains("The value of page"),
+            )
+        };
+        let named = of("/index.php?page=orders", &error("orders"));
+        assert_eq!(named, (Severity::Medium, true));
+        let not = of("/index.php?page=orders", &error("other"));
+        assert_eq!(not, (Severity::Low, false));
+        let node =
+            r#"{"message":"ENOENT: no such file or directory, open '/srv/shop/orders.json'"}"#;
+        let found = found(500, "/file?page=orders", JSON, node);
+        assert_eq!(found[0].severity, Severity::Medium);
     }
 }

@@ -46,6 +46,25 @@ test("closing an inactive tab preserves current unsynced CodeMirror text and foc
   assert.deepEqual(f.renders.map(render => render.kind), ["strip"]);
 });
 
+test("closing the tab the person types in says so and takes the caret out", async () => {
+  for (const [field, working] of [["httpReplayWorkbench", false], ["httpReplayToolbar", true], ["wsReplayPanel", false]]) {
+    const f = selectedFixture();
+    f.context.agentController = { tabsChanged() {}, isWorking: () => working };
+    const active = { blur() { f.document.activeElement = null; f.leftWith = f.state.activeReplayTabId; } };
+    f.document.activeElement = active;
+    f.els[field] = { contains: (node) => node === active };
+    await f.adopt(f.remote([f.b]));
+    assert.equal(f.state.activeReplayTabId, f.b.id);
+    assert.equal(f.document.activeElement, null);
+    // While the field still belongs to the closed tab, or its text is taken for the next one's.
+    assert.equal(f.leftWith, f.a.id);
+    assert.deepEqual(f.toasts.map(([message, type]) => [message, type]), [['"first" was closed elsewhere.', "info"]]);
+  }
+  const other = selectedFixture();
+  await other.adopt(other.remote([other.a]));
+  assert.deepEqual(other.toasts, []);
+});
+
 test("closing the last saved HTTP tab elsewhere leaves Replay empty with a monotonic sequence", async () => {
   const f = fixture(), a = f.tab("last");
   f.state.replayTabSequence = 93;
@@ -117,6 +136,25 @@ for (const [name, mutate] of Object.entries(conflicts)) {
     assert.equal(f.state.workspaceRevision, 10);
   });
 }
+
+// Opening a session blanks the fields of Replay, and nothing is drawn there until
+// somebody goes to it. What another client does meanwhile is not held off.
+for (const view of ["pretty", "hex"]) test(`a tab that was not drawn yet takes what another client changed, in the ${view} view`, async () => {
+  const blank = () => {
+    const f = selectedFixture();
+    f.setEditor(""); f.els.replayHostInput.value = ""; f.els.replayPortInput.value = "";
+    f.state.replayMessageViews.request = view;
+    f.context.renderedHttpReplayDraftOwner = null;
+    return f;
+  };
+  const changed = blank();
+  await changed.adopt(changed.remote([{ ...plain(changed.a), requestText: "GET /changed HTTP/1.1" }, changed.b]));
+  assert.equal(changed.a.requestText, "GET /changed HTTP/1.1");
+  const closed = blank();
+  await closed.adopt(closed.remote([closed.b]));
+  assert.deepEqual(plain(closed.state.replayTabs.map((tab) => tab.id)), [closed.b.id]);
+  assert.equal(closed.context.workspaceSaveConflictPending, false);
+});
 
 test("CRLF normalization alone is not a local edit", async () => {
   const f = selectedFixture(); f.setEditor(f.a.requestText.replace(/\r\n/g, "\n"));

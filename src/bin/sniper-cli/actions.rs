@@ -79,7 +79,8 @@ const NOT_TAKEN: &[&str] = &[
     "agent",
     // The server takes it from the person alone.
     "once",
-    "r#async",
+    // The agent gets rows of the tabs as it is.
+    "summary",
 ];
 
 /// Operations that take a text of their own, and what it is.
@@ -136,8 +137,8 @@ const ROW: &[(&str, &str)] = &[(
 /// Rows of a list in one answer.
 const LIST_ROWS: usize = 100;
 
-/// Words of the command line in what an operation says of itself, and what the
-/// agent reads instead.
+/// Words of the command line in what an operation says of itself or refuses,
+/// and what the agent reads instead.
 const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     (" Requires --yes.", ""),
     (
@@ -147,6 +148,18 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     (", separate from --yes", ""),
     ("; repeat --id in the legacy command", ""),
     ("`--page`", "`page`"),
+    (
+        "choose requests by --request or by a filter such as --host",
+        "choose requests by `requests` or by a filter such as `host`",
+    ),
+    (
+        "name an account with --as, or use --signed-out",
+        "name an account with `as`, or give `signed_out`",
+    ),
+    (
+        "provide at least one of --color, --clear-color, --note, or --clear-note",
+        "give at least one of `color`, `clear_color`, `note` and `clear_note`",
+    ),
     ("--clear-color", "`clear_color`"),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
@@ -669,6 +682,11 @@ fn name_example_id(name: &str, value: &mut Value) {
     }
 }
 
+/// Behind every refusal of a place, or it would tell a right guess. The value
+/// is empty first: what is filled in would stand in front of the hidden one.
+const FILL_IN: &str = "To fill in a value that signs in, open a tab in which it is empty, and \
+                       give `password=§§`";
+
 /// Puts the places to fill into a request: each is a text of it, with § around
 /// the value to replace. `shown` is the request with zeros for what the agent
 /// is not shown: a place that has some of it is as one that is not there.
@@ -687,7 +705,7 @@ fn mark(text: &str, shown: &str, positions: &[String]) -> Result<String> {
             .filter(|(at, _)| shown[*at..].starts_with(&plain))
             .collect();
         match found.as_slice() {
-            [] => bail!("the request has no `{plain}`"),
+            [] => bail!("the request, as it is shown to you, has no `{plain}`. {FILL_IN}"),
             [(at, _)] => places.push((*at, plain.len(), position)),
             found => bail!(
                 "the request has `{plain}` {} times: write more of the text around it",
@@ -934,7 +952,7 @@ impl Tools {
             bail!("give `payload_lists` one list for each of `positions`");
         }
         if run.positions.iter().any(|text| text.contains(HIDDEN)) {
-            bail!("a hidden value cannot be a position");
+            bail!("a hidden value cannot be a position. {FILL_IN}");
         }
         let mut payloads = run.payload_lists.iter().flatten().chain(&run.payloads);
         if let Some(text) = payloads.find(|text| text.contains(HIDDEN)) {
@@ -1019,6 +1037,7 @@ impl Tools {
                     .as_ref()
                     .map(|_| fuzzer_target_request_authority_for_request(&going.request));
                 fuzzer.request_text = text.clone();
+                fuzzer.sign_in = None;
                 let lists: Vec<_> = run
                     .payload_lists
                     .iter()
@@ -1143,6 +1162,12 @@ impl Tools {
         let mut input = action.input;
         let taken = fields(&spec);
         if let Some(name) = input.keys().find(|name| !taken.contains(name)) {
+            if name == "content" && takes_content(operation).is_some() {
+                bail!("give `content` beside `input`, not in it");
+            }
+            if taken.is_empty() {
+                bail!("{operation} does not take `{name}`: it takes no fields");
+            }
             bail!(
                 "{operation} does not take `{name}` here. It takes: {}",
                 taken.join(", ")
@@ -1451,12 +1476,10 @@ impl Tools {
             bail!(why);
         }
         match answer {
-            Some(answer) => bail!(
-                "{}",
-                answer["error"]["message"]
-                    .as_str()
-                    .unwrap_or("it did not work")
-            ),
+            Some(answer) => {
+                let why = answer["error"]["message"].as_str();
+                bail!(in_its_words(why.unwrap_or("it did not work").to_string()))
+            }
             None => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
         }
     }
@@ -1869,6 +1892,17 @@ mod tests {
             mark(&["§§ HTTP/1.1"]).unwrap(),
             "GET /orders/1002?of=1002§§ HTTP/1.1\nHost: shop.example.com\n\n"
         );
+        // One of a hidden value and one that is not there get the same answer,
+        // which says how such a value is filled in.
+        let text = "POST /login HTTP/1.1\n\npassword=Vb7kQ2mZ";
+        let shown = text.replace("Vb7kQ2mZ", "\0\0\0\0\0\0\0\0");
+        let refused = |guess: &str| {
+            let position = [format!("password=§{guess}§")];
+            let refused = super::mark(text, &shown, &position).unwrap_err();
+            refused.to_string().replace(guess, "<>")
+        };
+        assert_eq!(refused("Vb7kQ2mZ"), refused("Vb7kQ2mA"));
+        assert!(refused("AAAA").contains("open a tab in which it is empty"));
         for (positions, why) in [
             (&["§1002§"][..], "2 times"),
             (&["of=§1003§"], "has no"),

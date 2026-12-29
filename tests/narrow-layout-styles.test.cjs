@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8")
   .replace(/\r\n/g, "\n").replace(/\/\*[^]*?\*\//g, "");
@@ -44,4 +45,62 @@ test("HTTPS, a port and HTTP/1.1 are read whole at the largest text", () => {
     assert.ok(columns.length);
     for (const column of columns) assert.match(column, /^minmax\(86px, max-content\) minmax\(\d+px, 1fr\) var\(--target-port\)( minmax\(96px, max-content\))?$/);
   }
+});
+
+// Findings read "Pass…" beside a quarter of the table that belonged to no column.
+test("a spacer row adds no column to a table that hides some in a narrow centre", () => {
+  for (const name of ["renderFindingsVirtual", "renderWebsocketSessionTable"]) {
+    const spacers = loadFunctions([name])[name].toString().match(/virtual-spacer"><td[^>]*>/g);
+    assert.equal(spacers.length, 2, name);
+    for (const spacer of spacers) assert.doesNotMatch(spacer, /colspan/, name);
+  }
+});
+
+// With a frame open at 1100x700 and both side panels, none was left to click.
+test("an open frame, dragged taller or not, gives way before the list of frames does", () => {
+  for (const selector of [".websocket-frames-column .history-table-shell", ".websocket-workbench .history-table-shell"]) {
+    for (const body of bodies(selector)) assert.doesNotMatch(body, /min-height: 0/);
+  }
+  assert.match(bodies(".websocket-frames-column .history-table-shell").join(), /min-height: 80px/);
+  assert.match(bodies(".frame-detail-panel").join(), /flex: 0 1 240px/);
+  assert.match(loadFunctions(["initFrameDetailResizer"]).initFrameDetailResizer.toString(), /style\.flex = "0 1 " \+ h/);
+});
+
+test("the largest text cuts no column of the frames and pushes nothing of Replace over an edge", () => {
+  for (let column = 1; column <= 4; column++) {
+    assert.match(bodies(`.frame-table td:nth-child(${column})`).join(), /width: calc\(\dch \+ \d+px\)/, `column ${column}`);
+  }
+  assert.match(bodies("#matchReplacePanel .match-replace-rules-table").join(), /min-width: 0;/);
+  // The hidden Save keeps its place, so a second line would start with Delete.
+  assert.match(bodies("#matchReplaceEditorHeader .toolbar-actions").join(), /flex: none;\s*flex-wrap: nowrap;/);
+});
+
+// At 1100x700 with both side panels, each message had the height of one line.
+test("a request and a response that lie one over the other get more than half of a low window", () => {
+  // The table's own floor, or its last row runs over the head of the request.
+  assert.match(bodies(".traffic-region").join(), /min-height: 140px/);
+  assert.match(bodies(".proxy-shell").at(-1), /minmax\(140px, 1fr\)/);
+  assert.match(bodies(".proxy-shell").at(-1), /minmax\(180px, var\(--workbench-pane-height, 54vh\)\)/);
+  assert.match(css, /@container workspace \(max-width: 560px\) \{\s*\.proxy-shell \{/);
+  assert.ok(css.lastIndexOf(".proxy-shell {") > css.indexOf("@media (max-height: 760px)"), "after the rules for a low window");
+});
+
+// TCP Replay, an empty Replay and the confirm window had taller ones each.
+test("a button is as tall as the field beside it unless its place says otherwise", () => {
+  assert.match(bodies(".primary-action").find((body) => /min-height/.test(body) && /cursor: pointer/.test(body)), /min-height: var\(--control-h\);\s*padding: 4px 14px;/);
+  const confirm = loadFunctions(["showConfirmDialog"]).showConfirmDialog.toString();
+  assert.match(confirm, /<div class="modal-actions">/);
+  assert.doesNotMatch(confirm, /<button[^>]* style=/);
+});
+
+test("a row reached with the arrow keys does not stop under the head of its list", () => {
+  for (const selector of [".mini-table tbody tr", ".ws-frame-list .history-row", "#websocketFramesBody .history-row"]) {
+    assert.match(bodies(selector).join(), /scroll-margin-top: calc\(var\(--font-xs\) \+ 18px\)/, selector);
+  }
+});
+
+test("an open inspector hides only the panes it covers, and the Map's packets have none", () => {
+  const hiding = rules.filter(({ selectors, body }) => /visibility: hidden/.test(body) && /^\.lower-workbench/.test(selectors[0]));
+  assert.equal(hiding.length, 1);
+  assert.match(hiding[0].selectors[0], /^\.lower-workbench:has\(> \.inspector-column\):not\(\.inspector-collapsed\)/);
 });

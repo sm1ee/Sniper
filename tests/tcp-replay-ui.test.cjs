@@ -22,7 +22,7 @@ function fixture() {
   });
   const get = id => document.getElementById(id);
   const editors = () => get("tcpReplayMessages").children.map(block => block.children[0]);
-  return { controller, requests, sent, typed, get, editors };
+  return { controller, requests, sent, typed, get, editors, document };
 }
 const chunk = (sequence, direction, offset, text) => ({ sequence, direction, offset, data_base64: Buffer.from(text).toString("base64") });
 const record = { id: "c1", target: "db.example.com:5432", status: "closed", server_tls: true,
@@ -156,4 +156,21 @@ test("what is typed while a replay is on its way stays, in the field where it is
   assert.equal(JSON.parse(f.requests.at(-1).options.body).from, "r1");
   assert.deepEqual(f.editors().map(node => node.value), ["first"]);
   assert.equal(f.typed.at(-1), false);
+});
+
+test("a CR that is pasted is written out, since the field would drop it", async () => {
+  const f = fixture(), typed = [];
+  f.document.execCommand = (command, _, text) => { typed.push([command, text]); return true; };
+  f.controller.load(record);
+  const paste = (text) => {
+    const event = { clipboardData: { getData: () => text }, prevented: false, preventDefault() { this.prevented = true; } };
+    f.editors()[0].listeners.paste(event);
+    return event.prevented;
+  };
+  assert.equal(paste("48 0d\r\n0a"), false, "hex has no line endings of its own");
+  f.get("tcpReplayTextMode").listeners.click();
+  assert.equal(paste("no\nCR"), false);
+  assert.equal(paste("GET / HTTP/1.1\r\n\r\n"), true);
+  assert.deepEqual(typed, [["insertText", "GET / HTTP/1.1\\r\n\\r\n"]]);
+  assert.deepEqual([...tcp.decodeEditable(typed[0][1])], [...Buffer.from("GET / HTTP/1.1\r\n\r\n")]);
 });

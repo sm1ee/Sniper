@@ -1,0 +1,1014 @@
+//! Secrets that no form of their own tells: one under the name of a setting,
+//! the hash of a password, the code that a person should get by message, the
+//! private part of a key. Their name in the answer tells them, or what they
+//! decode to. The evidence is that name, and at most the first signs of the
+//! secret.
+
+use std::{ops::Range, sync::LazyLock};
+
+use aho_corasick::AhoCorasick;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use regex::Regex;
+use serde_json::Value;
+
+use super::{
+    contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
+    is_binary_body, make_finding, next_char_boundary, previous_char_boundary, request_names,
+    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder, signed,
+    stands_in_a_code_sample, stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity,
+    MOST_SEARCHED,
+};
+use crate::model::TransactionRecord;
+
+const SETTING: &str = "Secret in a setting in response";
+const SERVICE_ROLE: &str = "Supabase service_role key in response";
+const BASIC: &str = "Basic credentials in response";
+pub(super) const PASSWORD_HASH: &str = "Password hash in response";
+pub(super) const ONE_TIME: &str = "One-time code or reset link in the answer";
+const PRIVATE_JWK: &str = "Private key of a JWK in response";
+/// An answer with more of them says no more with the next.
+const MOST: usize = 5;
+
+/// What may have one of these, in the order of the numbers in `check`.
+static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new([
+        // 0..6: the end of a setting's name.
+        "Secret",
+        "SECRET",
+        "_secret",
+        "PrivateKey",
+        "PRIVATE_KEY",
+        "private_key",
+        // 6..10: `"role":"service_role"` in Base64, wherever it begins, and
+        // the issuer that Supabase puts first.
+        "yb2xlIjoic2VydmljZV9yb2xl",
+        "cm9sZSI6InNlcnZpY2Vfcm9sZ",
+        "JvbGUiOiJzZXJ2aWNlX3JvbGU",
+        "eyJpc3MiOiJzdXBhYmFz",
+        // 10..12
+        "Basic ",
+        "btoa(",
+        // 12..23
+        "$2a$",
+        "$2b$",
+        "$2y$",
+        "$argon2",
+        "pbkdf2",
+        "scrypt:",
+        "$P$B",
+        "Hash\"",
+        "_hash\"",
+        "Digest\"",
+        "_digest\"",
+        // 23
+        "\"kty\"",
+    ])
+    .expect("valid signs")
+});
+
+static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bauthorization\\*["']?\]?\s*[:=,]\s*\\*["'`]Basic ([A-Za-z0-9+/]{8,200}={0,2})\\*["'`]"#)
+        .expect("valid header")
+});
+
+static ABOUT_TO_BE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bbtoa\(\s*["'`]([^"'`\\:$]{1,80}:([^"'`\\$]{4,80}))["'`]\s*\)"#)
+        .expect("valid call")
+});
+
+static HASH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#""([A-Za-z0-9_-]{0,40})"\s*:\s*"(?:(\$2[abxy]\$\d\d\$[./\\A-Za-z0-9]{53,60}|"#,
+        r#"\$argon2(?:id|i|d)\$v=[^"]{30,}|(?:\$P\$B)[./\\A-Za-z0-9]{30,36}|"#,
+        r#"(?:\$?pbkdf2|scrypt)[^"\s]{0,30}[$:][^"\s]{30,})|([0-9a-fA-F]{32,128}|[A-Za-z0-9+/]{40,88}={0,2}))""#,
+    ))
+    .expect("valid hash")
+});
+
+static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)"(?:((?:sms|email|phone|mobile|login)?_?otp(?:_?code)?|"#,
+        r#"(?:sms|verify|verification|one_?time)_?code|one_?time_?pass(?:word|code))|"#,
+        r#"(passcode|pin(?:_?code)?|(?:auth|cert)_?(?:no|num|number|code))|"#,
+        r#"((?:password_?reset|reset_?password|reset|email_?verification|activation)_?token|"#,
+        r#"(?:password_?reset|reset_?password|reset|magic)_?(?:link|url)))"\s*:\s*"#,
+        r#"(?:"([^"\s]{4,600})"|(\d{4,8})\s*[,}\]])"#,
+    ))
+    .expect("valid name")
+});
+
+/// Where a text has the secrets that a finding of this title is about.
+pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
+    // The other parts of an RSA key are enough to make `d`.
+    static PARTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:d|k|p|q|dp|dq|qi)"\s*:\s*"([A-Za-z0-9_-]{20,}=*)"#).expect("valid parts")
+    });
+    // In an address, in JSON and in a field of a form.
+    static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:sig|[\w-]*signature)(?:=|"\s*(?::|value=)\s*")([^&\s"'<>\\]{8,})"#)
+            .expect("valid signature")
+    });
+    let of = |pattern: &Regex, groups: &[usize]| {
+        let mut found = Vec::new();
+        for it in pattern.captures_iter(text) {
+            found.extend(
+                groups
+                    .iter()
+                    .filter_map(|group| Some(it.get(*group)?.range())),
+            );
+        }
+        found
+    };
+    match title {
+        PASSWORD_HASH => of(&HASH, &[2, 3]),
+        ONE_TIME => of(&NAMED, &[4, 5]),
+        BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
+        PRIVATE_JWK => of(&PARTS, &[1]),
+        _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
+        _ => Vec::new(),
+    }
+}
+
+pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    let Some(response) = &record.response else {
+        return;
+    };
+    let body = response.body_preview.as_str();
+    if is_binary_body(response) || body.is_empty() {
+        return;
+    }
+    let essence = response_mime_essence(response);
+    let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
+    let json = body.trim_start().starts_with(['{', '[']) && !page;
+    let (mut settings, mut seen) = (Vec::new(), [false; 24]);
+    for sign in SIGNS.find_iter(body) {
+        let which = sign.pattern().as_usize();
+        seen[which] = true;
+        if which < 6 && settings.len() < 500 {
+            settings.push(sign.range());
+        }
+    }
+    let any = |range: Range<usize>| seen[range].contains(&true);
+    let from = findings.len();
+    // What a manual shows is made up.
+    let shown = |at: usize| page && stands_in_a_code_sample(body, at);
+    if json && is_api_description(body) {
+        return;
+    }
+    for sign in settings {
+        findings.extend(
+            secret_setting(record, body, sign)
+                .filter(|(_, at)| !shown(*at))
+                .map(|it| it.0),
+        );
+    }
+    if any(6..10) {
+        findings.extend(service_role(record, body));
+    }
+    if any(10..12) {
+        findings.extend(basic(record, body, &shown));
+    }
+    if json && any(12..23) {
+        findings.extend(password_hash(record, body));
+    }
+    if any(23..24) {
+        findings.extend(private_jwk(record, body, &shown));
+    }
+    if json && matches!(record.status, Some(200..=299)) {
+        findings.extend(one_time(record, body));
+    }
+    let mut listed: Vec<String> = Vec::new();
+    let mut at = 0;
+    findings.retain(|it| {
+        at += 1;
+        let again = at > from && (listed.contains(&it.evidence) || listed.len() >= MOST);
+        if at > from && !again {
+            listed.push(it.evidence.clone());
+        }
+        !again
+    });
+}
+
+/// A secret under a name of the app's own: `jwtSecret`, `AUTH_CLIENT_SECRET`,
+/// `NEXT_PUBLIC_STRIPE_SECRET`. The plain names have a line in `PATTERNS`.
+fn secret_setting(
+    record: &TransactionRecord,
+    body: &str,
+    sign: Range<usize>,
+) -> Option<(ScannerFinding, usize)> {
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\\*["']?\s{0,4}[:=]\s{0,4}\\*["'`]([^"'`\\\s]{16,200})\\*["'`]"#)
+            .expect("valid value")
+    });
+    let of_a_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+    let bytes = body.as_bytes();
+    let before = bytes[..sign.start].iter().rev().take(64);
+    let start = sign.start - before.take_while(|it| of_a_name(it)).count();
+    let after = bytes[sign.end..].iter().take(16);
+    let end = sign.end + after.take_while(|it| of_a_name(it)).count();
+    let name = &body[start..end];
+    let plain: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    let plain = plain.to_ascii_lowercase();
+    if !["secret", "secretkey", "secretaccesskey", "privatekey"].iter().any(|it| plain.ends_with(it))
+        || ["secret", "clientsecret", "secretkey", "apisecret", "awssecretaccesskey", "secretaccesskey"].contains(&plain.as_str())
+        // The person's own, to scan with a phone.
+        || ["otp", "mfa", "2fa", "twofactor"].iter().any(|it| plain.contains(it))
+    {
+        return None;
+    }
+    let to = next_char_boundary(body, (end + 260).min(body.len()));
+    let value = VALUE.captures(&body[end..to])?.get(1)?;
+    let secret = value.as_str();
+    // A key has no other letters, and the evidence ends after four of its bytes.
+    if !secret.is_ascii()
+        || !generic_secret_value_looks_like_secret(secret)
+        || stands_in_for_a_secret(secret)
+        || !secret.bytes().any(|byte| byte.is_ascii_digit())
+        // A template's variable, a path, or where a vault has it.
+        || secret.starts_with(['$', '{', '%', '/', '<'])
+        || secret.starts_with("__")
+        || secret.contains("://")
+        || secret.to_ascii_lowercase().contains("secret")
+    {
+        return None;
+    }
+    // For an hour, as a cloud gives an upload.
+    let around = &body[previous_char_boundary(body, start.saturating_sub(400))
+        ..next_char_boundary(body, (to + 400).min(body.len()))];
+    if plain == "accesskeysecret" && contains_ascii_ci(around, "securitytoken") {
+        return None;
+    }
+    let built_in = [
+        "NEXT_PUBLIC_",
+        "NUXT_PUBLIC_",
+        "VITE_",
+        "REACT_APP_",
+        "VUE_APP_",
+        "EXPO_PUBLIC_",
+        "GATSBY_",
+    ]
+    .iter()
+    .find(|prefix| name.starts_with(**prefix));
+    let built_in = built_in.map_or(String::new(), |prefix| {
+        format!(" The build puts each setting that begins with {prefix} into the scripts.")
+    });
+    let finding = make_finding(
+        record,
+        Severity::Medium,
+        "disclosure",
+        SETTING,
+        format!(
+            "The answer has the value of {name}. Whoever opens the app reads it, and passes for \
+             the app wherever that secret is asked for.{built_in}"
+        ),
+        &body[start..end + value.start() + 4],
+    );
+    Some((finding, start))
+}
+
+/// The key of a Supabase project that no rule of a row stops. The one for the
+/// browser differs from it by one claim.
+fn service_role(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{10,200}\.(eyJ[A-Za-z0-9_-]{20,800})\.[A-Za-z0-9_-]{20,}")
+            .expect("valid token")
+    });
+    let token = TOKEN.captures_iter(body).take(100).find(|token| {
+        decode_jwt_part(&token[1])
+            .and_then(|claims| serde_json::from_str::<Value>(&claims).ok())
+            .is_some_and(|claims| {
+                claims["role"] == "service_role"
+                    && claims["iss"].as_str().is_some_and(|by| by.starts_with("supabase"))
+                    // The demo keys of a project on the reader's own machine.
+                    && claims["iss"] != "supabase-demo"
+            })
+    })?;
+    let claims = token.get(1)?;
+    Some(make_finding(
+        record,
+        Severity::Critical,
+        "disclosure",
+        SERVICE_ROLE,
+        "The key passes by every row-level security policy of the Supabase project: whoever has \
+         it reads and changes all of its tables, users and files.",
+        &body[token.get(0)?.start()..claims.end().min(claims.start() + 80)],
+    ))
+}
+
+/// A name and a password for Basic authentication, encoded or about to be.
+fn basic(
+    record: &TransactionRecord,
+    body: &str,
+    shown: &dyn Fn(usize) -> bool,
+) -> Option<ScannerFinding> {
+    let mut left = MOST_SEARCHED;
+    let mut is_real = |pair: &str| {
+        let (name, password) = pair.split_once(':').unwrap_or_default();
+        // A style in a page that a script encodes has a colon too.
+        let is_a_name = |byte: u8| byte.is_ascii_alphanumeric() || b"._-@+\\/".contains(&byte);
+        !name.is_empty()
+            && name.bytes().all(is_a_name)
+            && password.len() >= 4
+            && pair.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+            && !secret_candidate_is_masked(password)
+            && !secret_candidate_is_placeholder(password)
+            // As RFC 7617 prints it.
+            && pair != "Aladdin:open sesame"
+            && !request_names(record, pair, &mut left)
+            && !request_names(record, &STANDARD.encode(pair), &mut left)
+    };
+    let encoded = ENCODED.captures_iter(body).take(20).find_map(|header| {
+        let value = header.get(1)?;
+        let pair = String::from_utf8(STANDARD.decode(value.as_str()).ok()?).ok()?;
+        let start = header.get(0)?.start();
+        (is_real(&pair) && !shown(start)).then_some(start..value.start() + 4)
+    });
+    let evidence = encoded.or_else(|| {
+        ABOUT_TO_BE.captures_iter(body).take(20).find_map(|call| {
+            let (start, pair) = (call.get(0)?.start(), call.get(1)?);
+            let named = pair.start() + pair.as_str().find(':')?;
+            (is_real(pair.as_str()) && !shown(start)).then_some(start..named + 1)
+        })
+    })?;
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        BASIC,
+        "The answer has a user name and a password for Basic authentication. Whoever reads it \
+         signs in with them.",
+        &body[evidence],
+    ))
+}
+
+/// The hash of a password under a name that the rule for passwords does not
+/// read: `passwordHash`, `hash`, `digest`.
+fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
+    let is_of_a_password = |name: &str| {
+        let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        let name = name.to_ascii_lowercase();
+        [
+            "passwordhash",
+            "passwdhash",
+            "passhash",
+            "pwdhash",
+            "pwhash",
+            "hashedpassword",
+            "passworddigest",
+        ]
+        .iter()
+        .any(|it| name.contains(it))
+    };
+    let mut first = None;
+    let mut found = std::collections::HashSet::new();
+    for hash in HASH.captures_iter(body) {
+        let name = &hash[1];
+        // Listed as a password, but for `hashedPassword`: that rule wants the
+        // word by itself.
+        let lower = name.to_ascii_lowercase();
+        if ["password", "passwd", "pwd"]
+            .iter()
+            .filter_map(|it| lower.strip_suffix(it))
+            .any(|before| before.is_empty() || before.ends_with(['_', '-']))
+        {
+            continue;
+        }
+        let Some(value) = hash
+            .get(2)
+            .or_else(|| hash.get(3).filter(|_| is_of_a_password(name)))
+        else {
+            continue;
+        };
+        // A digest has no form that its first signs tell, and with them each
+        // person's would be a finding of its own.
+        let form = if hash.get(2).is_some() { 4 } else { 0 };
+        first.get_or_insert(hash.get(0)?.start()..value.start() + form);
+        found.insert(value.as_str());
+    }
+    let detail = match found.len() {
+        1 => "The answer has the hash of a password. Whoever gets it can guess the password without asking the server.".to_string(),
+        many => format!("The answer has the hashes of {many} passwords. Whoever gets them can guess the passwords without asking the server."),
+    };
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        PASSWORD_HASH,
+        detail,
+        &body[first?],
+    ))
+}
+
+/// The code or the link that proves who has the phone or the address, in the
+/// answer to whoever asked for it.
+fn one_time(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
+    // Not `/certificates`: a document has a number too.
+    static OF_A_CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)otp|sms|verif|2fa|mfa|passcode|forgot|reset|(?:^|[/_-])cert(?:[^i]|$|ification|ify)")
+            .expect("valid path")
+    });
+    let mut left = MOST_SEARCHED;
+    let at = NAMED.captures_iter(body).take(200).find_map(|pair| {
+        let value = pair.get(4).or(pair.get(5))?;
+        let text = value.as_str();
+        let is_a_code = (4..=8).contains(&text.len()) && text.bytes().all(|it| it.is_ascii_digit());
+        // The part of a link that is not guessed.
+        let secret = text
+            .rsplit(['/', '=', '?', '&'])
+            .max_by_key(|part| part.len())?;
+        let is_a_token = secret.len() >= 16
+            && secret.bytes().any(|it| it.is_ascii_digit())
+            && secret.bytes().any(|it| it.is_ascii_alphabetic())
+            && !stands_in_for_a_secret(secret)
+            && !secret_candidate_is_placeholder(secret);
+        let counts = match (pair.get(1), pair.get(2)) {
+            (Some(_), _) => is_a_code,
+            // A card has a PIN, and an approval has a number.
+            (_, Some(_)) => {
+                is_a_code && OF_A_CODE.is_match(record.path.split('?').next().unwrap_or(""))
+            }
+            _ => is_a_token,
+        };
+        // Sent to be checked, it comes back to who knew it.
+        (counts && !request_names(record, text, &mut left))
+            .then_some(pair.get(0)?.start()..value.start())
+    })?;
+    let name = body[at.clone()].split('"').nth(1).unwrap_or_default();
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        ONE_TIME,
+        format!(
+            "The answer has {name}, which is meant for the owner of the phone or the address \
+             alone. If the answer comes without that person's sign-in, whoever asks for one takes \
+             the account over."
+        ),
+        &body[at],
+    ))
+}
+
+/// The private part of an RSA, EC or Ed25519 key, or a key that signs and
+/// verifies, in the form of a JWK.
+fn private_jwk(
+    record: &TransactionRecord,
+    body: &str,
+    shown: &dyn Fn(usize) -> bool,
+) -> Option<ScannerFinding> {
+    static KIND: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""kty"\s*:\s*"(RSA|EC|OKP|oct)""#).expect("valid kind"));
+    static PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:d"\s*:\s*"([A-Za-z0-9_-]{40,})|k"\s*:\s*"([A-Za-z0-9_-]{20,}))=*""#)
+            .expect("valid part")
+    });
+    KIND.captures_iter(body).take(50).find_map(|kind| {
+        let at = kind.get(0)?;
+        let from = previous_char_boundary(body, at.start().saturating_sub(4000));
+        let from = body[from..at.start()]
+            .rfind('{')
+            .map_or(from, |open| from + open);
+        let to = next_char_boundary(body, (at.end() + 4000).min(body.len()));
+        let key = &body[from..to];
+        let key = &key[..key.find('}').unwrap_or(key.len())];
+        let group = if &kind[1] == "oct" { 2 } else { 1 };
+        let (part, value) = PART
+            .captures_iter(key)
+            .find_map(|part| Some((part.get(0)?.start(), part.get(group)?.start())))?;
+        let start = from + part;
+        if shown(start) {
+            return None;
+        }
+        Some(make_finding(
+            record,
+            Severity::High,
+            "disclosure",
+            PRIVATE_JWK,
+            format!(
+                "The {} key in this JWK has its private part. Whoever has it signs the tokens \
+                 that the key is for, or reads what is encrypted to it.",
+                &kind[1]
+            ),
+            truncate_evidence(&body[start..from + value + 4], 120),
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{scan_transaction, ScannerConfig};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::json;
+
+    fn listed(asked: (&str, &str, &str), kind: &str, body: &str) -> Vec<ScannerFinding> {
+        let (method, path, sent) = asked;
+        let message = |kind: &str, body: &str| {
+            serde_json::from_value(json!({
+                "headers": [{ "name": "Content-Type", "value": kind }],
+                "body_preview": body, "content_type": kind,
+            }))
+            .unwrap()
+        };
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            method.into(),
+            "https".into(),
+            "example.com".into(),
+            path.into(),
+            Some(200),
+            1,
+            message("application/json", sent),
+            Some(message(kind, body)),
+            vec![],
+            None,
+            None,
+        );
+        let mut config = ScannerConfig::default();
+        for (rule, on) in &mut config.rules {
+            *on = rule == "disclosure";
+        }
+        scan_transaction(&record, &config)
+    }
+
+    /// What is listed for a body, and that no more of the secret is shown than
+    /// its first signs.
+    fn titles(kind: &str, body: &str, secret: &str) -> Vec<String> {
+        let found = listed(("GET", "/a", ""), kind, body);
+        for finding in &found {
+            assert!(!finding.evidence.contains(secret), "{}", finding.evidence);
+            assert!(body.contains(&finding.evidence), "{}", finding.evidence);
+        }
+        found.into_iter().map(|it| it.title).collect()
+    }
+
+    const JSON: &str = "application/json";
+    const JS: &str = "application/javascript";
+    const HTML: &str = "text/html";
+    const SECRET: &str = "Zk3vQ9pLx7Rt2WmN8sYb";
+
+    #[test]
+    fn a_secret_under_the_name_of_a_setting_is_told_by_it() {
+        for (kind, body) in [
+            (
+                JS,
+                format!(r#"var e={{NEXT_PUBLIC_API_SECRET:"{SECRET}"}}"#),
+            ),
+            (
+                JS,
+                format!(r#"const t={{VITE_SIGNING_PRIVATE_KEY:`{SECRET}`}}"#),
+            ),
+            (
+                JS,
+                format!(r#"window.env={{AUTH_CLIENT_SECRET:'{SECRET}'}}"#),
+            ),
+            (JS, format!(r#"r.jwtSecret="{SECRET}""#)),
+            (
+                JSON,
+                format!(r#"{{"oauth":{{"consumerSecret": "{SECRET}"}}}}"#),
+            ),
+            (
+                HTML,
+                format!(r#"<script>window.env={{"REACT_APP_HMAC_SECRET":"{SECRET}"}}</script>"#),
+            ),
+            (
+                HTML,
+                format!(r#"<script>f.push([1,"{{\"webhookSecret\":\"{SECRET}\"}}"])</script>"#),
+            ),
+        ] {
+            assert_eq!(titles(kind, &body, SECRET), [SETTING], "{body}");
+        }
+        for (kind, body) in [
+            (JS, r#"var e={NEXT_PUBLIC_API_SECRET:""}"#.to_string()),
+            (
+                JS,
+                r#"var e={jwtSecret:process.env.JWT_SECRET_2024}"#.to_string(),
+            ),
+            (JS, r#"var e={jwtSecret:"${JWT_SECRET_2024}"}"#.to_string()),
+            (JS, r#"var e={jwtSecret:"__JWT_SECRET_2024__"}"#.to_string()),
+            (JS, r#"var e={jwtSecret:"your_jwt_secret_123"}"#.to_string()),
+            (
+                JS,
+                r#"var e={consumerSecret:"oauth_consumer_secret2"}"#.to_string(),
+            ),
+            (
+                JS,
+                r#"var e={signingSecret:"settings.apps.signing"}"#.to_string(),
+            ),
+            (
+                JS,
+                r#"r.__SECRET_INTERNALS_DO_NOT_USE={current:"Zk3vQ9pLx7Rt2WmN8sYb"}"#.to_string(),
+            ),
+            (
+                JS,
+                r#"var e={appSecret:"xxxxxxxxxxxxxxxxxxxx"}"#.to_string(),
+            ),
+            (
+                JSON,
+                r#"{"webhookSecret":"Geheimnis-des-Webhooks","n":1}"#.to_string(),
+            ),
+            (
+                JSON,
+                r#"{"jwtSecret":"projects/12/secrets/jwt/versions/3"}"#.to_string(),
+            ),
+            (JSON, r#"{"appSecret":"****************"}"#.to_string()),
+            (
+                JSON,
+                format!(r#"{{"accessKeySecret":"{SECRET}","SecurityToken":"CAIS"}}"#),
+            ),
+            // The person's own, and of a payment that the browser makes.
+            (
+                JSON,
+                r#"{"totpSecret":"JBSWY3DPEHPK3PXPJBSWY3DP"}"#.to_string(),
+            ),
+            (
+                JSON,
+                r#"{"paymentSecret":"pi_3MtwBwLkdIwHu7ix28a3tqPa_secret_YrKJUKribcBj"}"#
+                    .to_string(),
+            ),
+            (
+                HTML,
+                format!(r#"<pre>module.exports = {{ jwtSecret: "{SECRET}" }}</pre>"#),
+            ),
+        ] {
+            assert!(titles(kind, &body, "-").is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_passes_by_the_rules_of_supabase_is_critical() {
+        let token = |claims: Value| {
+            let part = |it: &str| URL_SAFE_NO_PAD.encode(it);
+            let text = claims.to_string();
+            format!(
+                "{}.{}.{}",
+                part(r#"{"alg":"HS256","typ":"JWT"}"#),
+                part(&text),
+                "q".repeat(43)
+            )
+        };
+        let of = |iss: &str, role: &str| {
+            token(
+                json!({ "iss": iss, "ref": "abcdefghijklmnop", "role": role, "iat": 1, "exp": 2 }),
+            )
+        };
+        let end = "q".repeat(43);
+        for (kind, body) in [
+            (
+                JS,
+                format!(
+                    r#"createClient("https://x.example.com","{}")"#,
+                    of("supabase", "service_role")
+                ),
+            ),
+            (
+                JSON,
+                json!({ "url": "https://x.example.com", "key": of("supabase", "service_role") })
+                    .to_string(),
+            ),
+            (
+                JS,
+                format!(
+                    r#"a("{}");b("{}")"#,
+                    of("supabase", "anon"),
+                    of("supabase", "service_role")
+                ),
+            ),
+        ] {
+            let found = listed(("GET", "/a", ""), kind, &body);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(
+                (&*found[0].title, &found[0].severity),
+                (SERVICE_ROLE, &Severity::Critical)
+            );
+            assert!(!found[0].evidence.contains(&end));
+        }
+        for token in [
+            of("supabase", "anon"),
+            of("supabase", "authenticated"),
+            of("supabase-demo", "service_role"),
+            of("https://auth.example.com", "service_role"),
+            of("supabase", "service_role").replace(&end, ""),
+        ] {
+            let body = format!(r#"createClient("https://x.example.com","{token}")"#);
+            assert!(titles(JS, &body, "-").is_empty(), "{token}");
+        }
+    }
+
+    #[test]
+    fn a_name_and_password_for_basic_authentication_count_where_they_are_real() {
+        let of = |pair: &str| STANDARD.encode(pair);
+        for (kind, body) in [
+            (
+                JS,
+                format!(
+                    r#"fetch(u,{{headers:{{Authorization:"Basic {}"}}}})"#,
+                    of("svc:Nq72kLm0xZ")
+                ),
+            ),
+            (
+                JS,
+                format!(
+                    r#"r.setRequestHeader("Authorization","Basic {}")"#,
+                    of("svc:Nq72kLm0xZ")
+                ),
+            ),
+            (
+                JS,
+                format!(
+                    r#"d.headers.common['Authorization']='Basic {}'"#,
+                    of("svc:Nq72kLm0xZ")
+                ),
+            ),
+            (
+                JS,
+                r#"h={Authorization:"Basic "+btoa("svc:Nq72kLm0xZ")}"#.to_string(),
+            ),
+            (
+                JSON,
+                format!(
+                    r#"{{"upstream":{{"authorization":"Basic {}"}}}}"#,
+                    of("svc:Nq72kLm0xZ")
+                ),
+            ),
+        ] {
+            assert_eq!(
+                titles(kind, &body, &of("svc:Nq72kLm0xZ")),
+                [BASIC],
+                "{body}"
+            );
+        }
+        for (kind, body) in [
+            (
+                JS,
+                r#"h={Authorization:"Basic "+btoa(e+":"+t)}"#.to_string(),
+            ),
+            (
+                JS,
+                r#"h={Authorization:"Basic "+btoa("username:password")}"#.to_string(),
+            ),
+            (
+                JS,
+                r#"h={Authorization:"Basic "+btoa(`${e}:${t}`)}"#.to_string(),
+            ),
+            (
+                JS,
+                "x=btoa(\"<body></body><style>body { color-scheme: light dark; }</style>\")"
+                    .to_string(),
+            ),
+            (
+                JS,
+                format!(
+                    r#"h={{Authorization:"Basic {}"}}"#,
+                    of("Aladdin:open sesame")
+                ),
+            ),
+            (
+                JS,
+                format!(r#"h={{Authorization:"Basic {}"}}"#, of("user:********")),
+            ),
+            (
+                JS,
+                r#"h={Authorization:"Basic dGhpcyBpcyBub3QgYSBwYWly"}"#.to_string(),
+            ),
+            (JS, r#"t="Basic Information about you""#.to_string()),
+            (
+                HTML,
+                format!(
+                    r#"<pre>Authorization: "Basic {}"</pre>"#,
+                    of("svc:Nq72kLm0xZ")
+                ),
+            ),
+        ] {
+            assert!(titles(kind, &body, "-").is_empty(), "{body}");
+        }
+        // A tool that shows the request it got.
+        let body = format!(
+            r#"{{"headers":{{"Authorization":"Basic {}"}}}}"#,
+            of("svc:Nq72kLm0xZ")
+        );
+        let sent = of("svc:Nq72kLm0xZ");
+        assert!(listed(("POST", "/echo", &sent), JSON, &body).is_empty());
+    }
+
+    #[test]
+    fn a_password_hash_is_told_by_its_form_or_its_name() {
+        let bcrypt = "$2b$12$PS9ChjrF7Z.5PD1Z2EXZ8f39G0rUBBNFDeiTBXOiXU1MRWcf7TAdH";
+        let argon =
+            "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0$RdescudvJCsgt3ub4b7dWRWJTmaaJObG";
+        let django =
+            "pbkdf2_sha256$600000$Nq72kLm0xZ1a$3kQv0n5m1xJq8mZs7YbT4wR2uVd6PfGhLcKeXiAoBtM=";
+        for body in [
+            format!(r#"{{"id":7,"passwordHash":"{bcrypt}"}}"#),
+            format!(r#"{{"id":7,"hash":"{bcrypt}"}}"#),
+            format!(r#"{{"id":7,"pw":"{argon}"}}"#),
+            format!(r#"{{"id":7,"credential":"{django}"}}"#),
+            r#"{"id":7,"password_hash":"4ee0d253b0f72f094fb4350e480ba179"}"#.to_string(),
+            format!(r#"{{"id":7,"hashedPassword":"{bcrypt}"}}"#),
+            format!(r#"{{"id":7,"userPassword":"{argon}"}}"#),
+            r#"{"id":7,"passwordDigest":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#.to_string(),
+        ] {
+            assert_eq!(titles(JSON, &body, "m1xJq8mZs7"), [PASSWORD_HASH], "{body}");
+        }
+        // Two people are one finding, and each page of a list is the same one.
+        let list = |first: u8| {
+            let row =
+                |id: u8| format!(r#"{{"id":{id},"passwordHash":"{}{id:02}"}}"#, &bcrypt[..58]);
+            format!("[{},{}]", row(first), row(first + 1))
+        };
+        let found = listed(("GET", "/users?page=1", ""), JSON, &list(10));
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].detail.contains("of 2 passwords"),
+            "{}",
+            found[0].detail
+        );
+        // One endpoint gives them all away, whoever is asked for.
+        let key = |path: &str, hash: &str| {
+            let body = format!(r#"{{"passwordHash":"{}"}}"#, hash.repeat(4));
+            crate::scanner::finding_dedup_key(&listed(("GET", path, ""), JSON, &body)[0])
+        };
+        assert_eq!(key("/u/7", "9f86d081"), key("/u/8", "4ee0d253"));
+        assert_ne!(key("/u/7", "9f86d081"), key("/me", "9f86d081"));
+        // Listed as a password already.
+        let hashed = format!(r#"{{"hashed_password":"{bcrypt}"}}"#);
+        assert_eq!(listed(("GET", "/a", ""), JSON, &hashed).len(), 1);
+        let body = format!(r#"{{"password":"{bcrypt}"}}"#);
+        assert_eq!(titles(JSON, &body, "-"), ["Password detected in response"]);
+        for (kind, body) in [
+            (JSON, r#"{"commitHash":"4ee0d253b0f72f094fb4350e480ba179"}"#.to_string()),
+            (JSON, r#"{"fileHash":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#.to_string()),
+            (JSON, r#"{"passwordHash":null}"#.to_string()),
+            (JSON, r#"{"passwordHash":"bcrypt"}"#.to_string()),
+            (JSON, r#"{"text":"A bcrypt hash begins with $2b$12$ and has 60 signs"}"#.to_string()),
+            (JS, format!(r#"var dummy="{bcrypt}""#)),
+            (HTML, format!("<pre>{bcrypt}</pre>")),
+            (JSON, format!(r#"{{"openapi":"3.0.1","example":{{"hash":"{bcrypt}"}}}}"#)),
+        ] {
+            assert!(titles(kind, &body, "-").is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_code_that_should_come_by_message_counts_in_the_answer() {
+        let phone = r#"{"phone":"010-0000-0000"}"#;
+        let token = "9f86d081884c7d659a2feaa0c55ad015";
+        for (path, sent, body) in [
+            (
+                "/v1/otp/send",
+                phone,
+                r#"{"ok":true,"otp":"482913"}"#.to_string(),
+            ),
+            (
+                "/v1/sms",
+                phone,
+                r#"{"verificationCode":482913}"#.to_string(),
+            ),
+            (
+                "/v1/sms/send",
+                phone,
+                r#"{"data":{"authNo":"482913"}}"#.to_string(),
+            ),
+            (
+                "/v1/users/7",
+                "",
+                r#"{"id":7,"smsCode":"4829"}"#.to_string(),
+            ),
+            (
+                "/certification/send",
+                phone,
+                r#"{"certNo":"482913"}"#.to_string(),
+            ),
+            ("/member/cert", phone, r#"{"certNum":"482913"}"#.to_string()),
+            (
+                "/password/forgot",
+                phone,
+                format!(r#"{{"resetToken":"{token}"}}"#),
+            ),
+            (
+                "/v1/users/7",
+                "",
+                format!(r#"{{"id":7,"reset_password_token":"{token}"}}"#),
+            ),
+            (
+                "/password/forgot",
+                phone,
+                format!(r#"{{"resetLink":"https://example.com/reset?token={token}"}}"#),
+            ),
+        ] {
+            let found = listed(("POST", path, sent), JSON, &body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert_eq!(found[0].title, ONE_TIME);
+            assert!(!found[0].evidence.contains("4829") && !found[0].evidence.contains(token));
+        }
+        for (path, sent, body) in [
+            (
+                "/v1/otp/send",
+                phone,
+                r#"{"otpLength":6,"otpExpiresIn":180000}"#,
+            ),
+            (
+                "/v1/otp/send",
+                phone,
+                r#"{"otp":true,"otpCode":null,"verificationCode":""}"#,
+            ),
+            (
+                "/v1/otp/send",
+                phone,
+                r#"{"code":"0000","resultCode":200000}"#,
+            ),
+            (
+                "/v1/otp/send",
+                phone,
+                r#"{"otp":"******","verificationCode":"required"}"#,
+            ),
+            // It comes back to who sent it.
+            (
+                "/v1/otp/check",
+                r#"{"otp":"482913"}"#,
+                r#"{"otp":"482913","ok":true}"#,
+            ),
+            // The approval of a card, and a meeting.
+            ("/v1/payments/7", "", r#"{"authNo":"482913","card":"****"}"#),
+            ("/v1/meetings/7", "", r#"{"passcode":"482913"}"#),
+            // The number of a document.
+            (
+                "/api/certificates?page=1",
+                "",
+                r#"{"items":[{"id":7,"certNo":"20240017"}]}"#,
+            ),
+            ("/api/certificate/7", "", r#"{"certNo":"20240017"}"#),
+            (
+                "/v1/settings",
+                "",
+                r#"{"resetUrl":"https://example.com/account/reset-password"}"#,
+            ),
+            (
+                "/v1/settings",
+                "",
+                r#"{"resetToken":"your_reset_token_here_1"}"#,
+            ),
+        ] {
+            let found = listed(("POST", path, sent), JSON, body);
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
+        let script = r#"var e={otp:"482913","smsCode":"482913"}"#;
+        assert!(listed(("GET", "/a.js", ""), JS, script).is_empty());
+    }
+
+    #[test]
+    fn the_private_part_of_a_jwk_counts() {
+        let long = "Ab1Cd2Ef3Gh4".repeat(12);
+        let (n, d) = (&long[..86], &long[3..89]);
+        for (kind, body) in [
+            (
+                JSON,
+                format!(r#"{{"keys":[{{"kty":"RSA","n":"{n}","e":"AQAB","d":"{d}","p":"x"}}]}}"#),
+            ),
+            (
+                JSON,
+                format!(
+                    r#"{{"d":"{}","crv":"P-256","kty":"EC","x":"a","y":"b"}}"#,
+                    &d[..43]
+                ),
+            ),
+            (
+                JSON,
+                format!(
+                    r#"{{"keys":[{{"kty": "oct", "kid": "1", "k": "{}"}}]}}"#,
+                    &d[..43]
+                ),
+            ),
+            (
+                JS,
+                format!(
+                    r#"var k={{"kty":"OKP","crv":"Ed25519","x":"a","d":"{}"}}"#,
+                    &d[..43]
+                ),
+            ),
+        ] {
+            assert_eq!(titles(kind, &body, &d[..20]), [PRIVATE_JWK], "{body}");
+        }
+        for (kind, body) in [
+            (
+                JSON,
+                format!(r#"{{"keys":[{{"kty":"RSA","n":"{n}","e":"AQAB","kid":"a"}}]}}"#),
+            ),
+            (
+                JSON,
+                format!(r#"{{"keys":[{{"kty":"RSA","n":"{n}"}}],"d":"{d}"}}"#),
+            ),
+            (JSON, r#"{"kty":"EC","d":"","x":"a"}"#.to_string()),
+            (JSON, r#"{"kty":"oct","k":"short"}"#.to_string()),
+            (
+                JS,
+                r#"switch(e.kty){case"RSA":return{"kty":"RSA","d":e.d}}"#.to_string(),
+            ),
+            (
+                HTML,
+                format!(r#"<pre>{{"kty":"RSA","n":"{n}","d":"{d}"}}</pre>"#),
+            ),
+        ] {
+            assert!(titles(kind, &body, "-").is_empty(), "{body}");
+        }
+    }
+}

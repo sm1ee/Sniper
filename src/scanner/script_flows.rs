@@ -1,0 +1,820 @@
+//! A part of the address, or a message from another window, that a script puts
+//! into the page as markup, runs as code or goes to. Nothing is sent and
+//! nothing runs, so a value counts only while it can be followed: within one
+//! function, through a few variables, and without anything that may have
+//! checked or escaped it. In doubt it is none.
+
+use std::{ops::Range, sync::LazyLock};
+
+use aho_corasick::AhoCorasick;
+use regex::Regex;
+
+use super::{
+    find_ascii_ci, is_binary_body, is_external_redirect_location, is_html_page_response,
+    javascript_or_css_response, make_finding, next_char_boundary, previous_char_boundary,
+    redirect_stays_on_the_site, response_mime_essence, returned_input, truncate_evidence,
+    ScannerFinding, Severity,
+};
+use crate::model::TransactionRecord;
+
+const MARKUP: &str = "Script writes a part of the address into the page";
+const CODE: &str = "Script runs a part of the address as code";
+const GOES: &str = "Script goes to an address that the link names";
+const MESSAGE: &str = "Script trusts a message from any site";
+pub(super) const TITLES: [&str; 4] = [MARKUP, CODE, GOES, MESSAGE];
+/// How far a value is followed, and how much stands before one of its uses.
+const FOLLOWED: usize = 1500;
+const BEFORE: usize = 300;
+/// A script with more of them says no more with the next.
+const MOST: usize = 5;
+/// What the scripts of one answer may cost, in values that are looked at: one
+/// that is written to take long would hold up the scan. A variable costs its
+/// own search.
+const MOST_WORK: usize = 5000;
+const A_VARIABLE: usize = 20;
+
+/// What may stand between a place and the value that ends up in it: a text
+/// before it, and calls that leave it as it is.
+const GLUE: &str = r#"(?:(?:"[^"\\\n]*"|'[^'\\\n]*'|[\w$.]+)\s*\+\s*|\(\s*|(?:decodeURIComponent|decodeURI|unescape|String)\(\s*|`[^`$\n]*\$\{\s*)*"#;
+
+/// Where a value does harm, up to the value.
+static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+    let glue = GLUE;
+    Regex::new(&format!(
+        r#"(?:(?P<markup>\.(?:innerHTML|outerHTML|srcdoc)\s*\+?=\s*|\.insertAdjacentHTML\(\s*["'`]\w+["'`]\s*,\s*|\bdocument\.write(?:ln)?\(\s*|\.html\(\s*|\b__html:\s*|(?:\$|jQuery)\(\s*(?:"<[^"\n]*"|'<[^'\n]*')\s*\+\s*)|(?P<code>(?:^|[^\w$.])eval\(\s*|\bnew Function\(\s*|\.globalEval\(\s*)){glue}$|(?P<goes>(?:^|[^\w$.])(?:(?:window|document|self|top|parent)\.)?location(?:\.href)?\s*=\s*|\blocation\.(?:assign|replace)\(\s*)(?:decodeURIComponent\(\s*|decodeURI\(\s*|\(\s*)*$"#
+    ))
+    .expect("valid places")
+});
+
+/// What leaves the value a text that its sender chose: less of it, or a part.
+static KEPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:\.(?:slice\(\s*\d*\s*\)|substr(?:ing)?\(\s*[\d, ]*\)|split\([^()\n]{1,12}\)|match\(/[^/()\n]*\((?:\[\^[&#;=]+\]|\.)[*+]\)[^/()\n]*/i?\)|trim\(\)|toString\(\)|pop\(\)|replace\((?:["'][#?]["']|/\^?\\?[#?]\+?/|/\\\+/g)\s*,\s*["'] ?["']\))|\[\d\])*"#)
+        .expect("valid calls")
+});
+
+/// What a value is, and so how it is used.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// `location.hash`, or what a query has under a name.
+    Text,
+    /// `new URLSearchParams(location.search)`.
+    Query,
+    /// The data of a message, or a part of it.
+    Message,
+}
+
+struct Flow {
+    title: &'static str,
+    place: String,
+    evidence: Range<usize>,
+}
+
+pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    let Some(response) = &record.response else {
+        return;
+    };
+    let body = response.body_preview.as_str();
+    if is_binary_body(response) || !matches!(record.status, Some(200..=299)) {
+        return;
+    }
+    let scripts = if is_html_page_response(response) {
+        inline_scripts(body)
+    } else if javascript_or_css_response(record, response)
+        && !response_mime_essence(response).contains("css")
+    {
+        vec![0..body.len()]
+    } else {
+        return;
+    };
+    let mut found: Vec<ScannerFinding> = Vec::new();
+    let mut left = MOST_WORK;
+    for script in scripts {
+        for (from, flow) in flows(&body[script.clone()], &mut left) {
+            let evidence = script.start + flow.evidence.start..script.start + flow.evidence.end;
+            let evidence = truncate_evidence(&body[evidence], 160);
+            if found.len() == MOST || found.iter().any(|it| it.evidence == evidence) {
+                continue;
+            }
+            let (place, title) = (flow.place, flow.title);
+            let detail = match title {
+                MARKUP => format!(
+                    "{from} ends up in {place}, and nothing between them checks or escapes it. A \
+                     link with markup there runs a script in the page of whoever opens it."
+                ),
+                CODE => format!(
+                    "{from} ends up in {place}, and nothing between them checks it. A link with \
+                     code there runs it in the page of whoever opens it."
+                ),
+                GOES => format!(
+                    "The page goes to the address in {from}, and nothing checks which one that \
+                     is. A link leads to another site from here, or runs a script by javascript:."
+                ),
+                _ => format!(
+                    "The data of a message ends up in {place}, and nothing asks for its origin. \
+                     Any site that opens this page, or frames it, can send one."
+                ),
+            };
+            found.push(make_finding(
+                record,
+                Severity::Medium,
+                returned_input::CATEGORY,
+                title,
+                detail,
+                evidence,
+            ));
+        }
+    }
+    findings.extend(found);
+}
+
+/// The code of the scripts that stand in a page.
+fn inline_scripts(body: &str) -> Vec<Range<usize>> {
+    let bytes = body.as_bytes();
+    let mut scripts = Vec::new();
+    let mut from = 0;
+    while let Some(tag) = find_ascii_ci(&bytes[from..], b"<script").map(|at| from + at) {
+        let Some(open) = body[tag..].find('>').map(|at| tag + at + 1) else {
+            break;
+        };
+        let end = find_ascii_ci(&bytes[open..], b"</script").map_or(body.len(), |at| open + at);
+        let kind = body[tag..open].to_ascii_lowercase();
+        if !["json", "template", "text/x-", "text/html"]
+            .iter()
+            .any(|it| kind.contains(it))
+        {
+            scripts.push(open..end);
+        }
+        from = end;
+    }
+    scripts
+}
+
+fn flows(script: &str, left: &mut usize) -> Vec<(String, Flow)> {
+    static SOURCES: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        AhoCorasick::new([
+            "location.hash",
+            "location.search",
+            "location.href",
+            "document.URL",
+            "document.referrer",
+            "message\"",
+            "message'",
+            "message`",
+            "onmessage",
+        ])
+        .expect("valid sources")
+    });
+    let mut found = Vec::new();
+    for source in SOURCES.find_iter(script) {
+        if *left == 0 {
+            break;
+        }
+        if source.pattern().as_usize() >= 5 {
+            if let Some(flow) = message(script, source.start(), left) {
+                found.push((String::new(), flow));
+            }
+            continue;
+        }
+        let name = &script[source.range()];
+        let start = script[..source.start()]
+            .strip_suffix("window.")
+            .or(script[..source.start()].strip_suffix("document."))
+            .or(script[..source.start()].strip_suffix("self."))
+            .map_or(source.start(), str::len);
+        // `new URL(location.href).searchParams` and `new URLSearchParams(…)`.
+        let (mut start, mut end, mut kind) = (start, source.end(), Kind::Text);
+        let before = &script[previous_char_boundary(script, start.saturating_sub(24))..start];
+        for (call, then) in [("new URLSearchParams(", ""), ("new URL(", ".searchParams")] {
+            if !before.ends_with(call) {
+                continue;
+            }
+            let after = &script[end + KEPT.find(&script[end..]).map_or(0, |it| it.end())..];
+            let Some(rest) = after.strip_prefix(')').and_then(|it| it.strip_prefix(then)) else {
+                continue;
+            };
+            (start, end, kind) = (start - call.len(), script.len() - rest.len(), Kind::Query);
+        }
+        let mut names = Vec::new();
+        if let Some(flow) = follow(script, start..end, kind, &mut names, 3, left) {
+            // The address as a whole begins as this site does.
+            let whole = kind == Kind::Text && name != "location.hash";
+            if flow.title != GOES || !whole {
+                let from = match names.last() {
+                    Some(parameter) => format!("the parameter {parameter} of the address"),
+                    None => name.to_string(),
+                };
+                found.push((from, flow));
+            }
+        }
+    }
+    found
+}
+
+/// Where the value that stands at `at` does harm: at once, or by a variable.
+fn follow(
+    script: &str,
+    at: Range<usize>,
+    kind: Kind,
+    names: &mut Vec<String>,
+    steps: usize,
+    left: &mut usize,
+) -> Option<Flow> {
+    static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\.get\(\s*["'`]([^"'`\\\n]{1,60})["'`]\s*\)"#).expect("valid call")
+    });
+    static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+        let glue = GLUE;
+        Regex::new(&format!(
+            r"(?:^|[^\w$.])([A-Za-z_$][\w$]*)\s*=\s*(?:JSON\.parse\(\s*)?{glue}$"
+        ))
+        .expect("valid assignment")
+    });
+    *left = left.checked_sub(1)?;
+    let (mut end, mut kind) = (at.end, kind);
+    if kind == Kind::Query {
+        if let Some(call) = PARAMETER.captures(&script[end..]) {
+            names.push(truncate_evidence(&call[1], 60));
+            end += call[0].len();
+            kind = Kind::Text;
+        }
+    }
+    let from = previous_char_boundary(script, at.start.saturating_sub(BEFORE));
+    let before = &script[from..at.start];
+    let place = (kind != Kind::Query)
+        .then(|| PLACE.captures(before))
+        .flatten();
+    let assigned = || ASSIGNED.captures(before);
+    let glued = match &place {
+        Some(place) => place.get(0)?,
+        None => assigned()?.get(0)?,
+    };
+    // Each bracket that was opened before it, and what follows it.
+    let opened = glued.as_str().matches('(').count();
+    end += KEPT.find(&script[end..])?.end();
+    let mut closed = 0;
+    while closed < opened && script[end..].starts_with(')') {
+        (closed, end) = (closed + 1, end + 1);
+        end += KEPT.find(&script[end..])?.end();
+    }
+    let then = script[end..].trim_start_matches([' ', '\t']);
+    let goes_on = then.is_empty()
+        || then.starts_with([';', ',', ')', '}', '+', '\n', '\r'])
+        || then.starts_with("||")
+        || then.starts_with("??")
+        || then.starts_with("</")
+        // `new Function(value)()`
+        || then.starts_with("()");
+    if !goes_on {
+        return None;
+    }
+    if let Some(place) = place {
+        let title = match (kind, place.name("markup"), place.name("code")) {
+            (Kind::Message, ..) => MESSAGE,
+            (_, Some(_), _) => MARKUP,
+            (_, _, Some(_)) => CODE,
+            _ => GOES,
+        };
+        let what = ["markup", "code", "goes"]
+            .iter()
+            .find_map(|it| place.name(it))?;
+        let name = what
+            .as_str()
+            .trim_matches(|it: char| !it.is_ascii_alphanumeric());
+        // Without the sign that stands before a name.
+        let start = what
+            .as_str()
+            .find(|it: char| it.is_ascii_alphanumeric() || "._$".contains(it));
+        return Some(Flow {
+            title,
+            place: name.split(['(', '=', ' ', ':']).next()?.to_string(),
+            evidence: from + what.start() + start?..end,
+        });
+    }
+    let name = assigned()?.get(1)?.as_str();
+    let steps = steps.checked_sub(1)?;
+    *left = left.saturating_sub(A_VARIABLE);
+    let (rest, texts) = scope_after(script, end);
+    // A callback, or a function within, that calls something else by the name.
+    let variable = regex::escape(name);
+    let use_of = Regex::new(&format!(
+        r"(?P<shadow>(?:function\s*[\w$]*)?\([^()]{{0,80}}(?:^|[^\w$.]){variable}\b[^()]{{0,80}}\)\s*(?:=>|\{{)|(?:^|[^\w$.]){variable}\s*=>)|(?:^|[^\w$.])(?P<at>{variable})(?P<part>(?:\.[A-Za-z_$][\w$]*)*)(?P<then>[^\w$]|$)"
+    ))
+    .ok()?;
+    let mut from = 0;
+    while let Some(used) = use_of.captures_at(rest, from) {
+        if used.name("shadow").is_some() {
+            return None;
+        }
+        let (at, part, then) = (used.name("at")?, used.name("part")?, used.name("then")?);
+        from = at.end();
+        if texts.iter().any(|text| text.contains(&at.start())) {
+            continue;
+        }
+        let stop = match kind {
+            Kind::Message => part.end(),
+            _ => at.end(),
+        };
+        let start = end + at.start();
+        if let Some(flow) = follow(script, start..end + stop, kind, names, steps, left) {
+            return Some(flow);
+        }
+        if may_be_checked(rest, at.range(), part.as_str(), &rest[then.start()..]) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether a use of a variable may be a check of its value, or gives it another.
+fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool {
+    static CALLED_WITH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([\w$]+)\(\s*$").expect("valid call"));
+    let before = &rest[previous_char_boundary(rest, at.start.saturating_sub(60))..at.start];
+    let then = then.trim_start();
+    if part.is_empty() {
+        // Another value, a comparison with one that is known, a key of a table.
+        let compared = then.strip_prefix("===").or(then.strip_prefix("=="));
+        let compared = compared
+            .or(then.strip_prefix("!=="))
+            .or(then.strip_prefix("!="));
+        let with_nothing = compared.is_some_and(|with| {
+            ["null", "undefined", "\"\"", "''", "void 0"]
+                .iter()
+                .any(|it| with.trim_start().starts_with(it))
+        });
+        if !with_nothing && (compared.is_some() || then.starts_with('=')) {
+            return true;
+        }
+        let before = before.trim_end();
+        if before.ends_with(['[', '=']) && then.starts_with([']', ')', '&', '|', '?']) {
+            return true;
+        }
+    } else if [
+        ".match",
+        ".startsWith",
+        ".indexOf",
+        ".includes",
+        ".search",
+        ".endsWith",
+        ".test",
+    ]
+    .iter()
+    .any(|call| part.ends_with(call))
+    {
+        return true;
+    }
+    then.starts_with("in ")
+        || CALLED_WITH.captures(before).is_some_and(|call| {
+            !matches!(
+                &call[1],
+                "if" | "decodeURIComponent"
+                    | "decodeURI"
+                    | "unescape"
+                    | "String"
+                    | "log"
+                    | "alert"
+                    | "parse"
+            ) && then.starts_with([',', ')'])
+        })
+}
+
+/// The code after a place, up to the end of the block that it is in, and where
+/// in it a text stands.
+fn scope_after(script: &str, from: usize) -> (&str, Vec<Range<usize>>) {
+    let to = next_char_boundary(script, (from + FOLLOWED).min(script.len()));
+    let rest = &script[from..to];
+    let (mut depth, mut quote, mut texts) = (0usize, None, Vec::new());
+    let mut escaped = false;
+    for (at, byte) in rest.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(_), b'\\') => {
+                escaped = !escaped;
+                continue;
+            }
+            (Some((open, start)), _)
+                if (open == byte && !escaped) || (open != b'`' && byte == b'\n') =>
+            {
+                if open != b'`' {
+                    texts.push(start..at);
+                }
+                quote = None;
+            }
+            (None, b'"' | b'\'' | b'`') => quote = Some((byte, at)),
+            (None, b'{') => depth += 1,
+            (None, b'}') => match depth.checked_sub(1) {
+                Some(outer) => depth = outer,
+                None => return (&rest[..at], texts),
+            },
+            _ => {}
+        }
+        escaped = false;
+    }
+    (rest, texts)
+}
+
+/// A listener for messages that puts their data somewhere and never asks who
+/// sent it.
+fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
+    static LISTENER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"^(?:(?:window\.|self\.|globalThis\.|[^\w$.])?addEventListener\(\s*["'`]message["'`]\s*,\s*|"#,
+            r#"window\.onmessage\s*=\s*)\(?\s*(?:async\s*)?(?:function\s*[\w$]*\s*\(\s*(?:([\w$]+)|\{\s*data\s*(?::\s*([\w$]+)\s*)?\})\s*\)\s*\{"#,
+            r#"|\(?\s*(?:([\w$]+)|\{\s*data\s*(?::\s*([\w$]+)\s*)?\})\s*\)?\s*=>\s*\{?)"#,
+        ))
+        .expect("valid listener")
+    });
+    let from = previous_char_boundary(script, near.saturating_sub(40));
+    let before = &script[from..near];
+    let begins = [
+        "window.addEventListener",
+        "self.addEventListener",
+        "globalThis.addEventListener",
+    ]
+    .iter()
+    .find_map(|it| before.rfind(it))
+    .or_else(|| {
+        before
+            .rfind("addEventListener")
+            .map(|at| previous_char_boundary(before, at.saturating_sub(1)))
+    })
+    .or_else(|| before.rfind("window."))?;
+    let listener = LISTENER.captures(&script[from + begins..])?;
+    let start = from + begins + listener.get(0)?.end();
+    *left = left.saturating_sub(A_VARIABLE);
+    let (body, _) = scope_after(script, start);
+    let event = listener.get(1).or(listener.get(3)).map(|it| it.as_str());
+    // Whoever asks for the origin, or hands the event on, may check it.
+    if ["origin", ".source"].iter().any(|it| body.contains(it)) {
+        return None;
+    }
+    let data = match event {
+        Some(event) => {
+            let handed_on = Regex::new(&format!(r"\(\s*{}\s*[,)]", regex::escape(event))).ok()?;
+            if handed_on.is_match(body) {
+                return None;
+            }
+            format!(r"{}\.data", regex::escape(event))
+        }
+        None => listener
+            .get(2)
+            .or(listener.get(4))
+            .map_or("data", |it| it.as_str())
+            .to_string(),
+    };
+    let data = Regex::new(&format!(
+        r"(?:^|[^\w$.])({data}(?:\.[A-Za-z_$][\w$]*)*)(?:[^\w$]|$)"
+    ))
+    .ok()?;
+    let mut at = 0;
+    while let Some(used) = data.captures_at(body, at).and_then(|it| it.get(1)) {
+        at = used.end();
+        let range = start + used.start()..start + used.end();
+        if let Some(flow) = follow(script, range, Kind::Message, &mut Vec::new(), 3, left) {
+            return Some(flow);
+        }
+    }
+    None
+}
+
+/// An address of another site that the query names, where the page goes by
+/// itself: a redirect that no status or Location tells.
+pub(super) fn leads_elsewhere(record: &TransactionRecord) -> Option<ScannerFinding> {
+    static GOES_TO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:<meta\b[^>]*\brefresh\b[^>]*\burl\s*=\s*['"]?|\blocation(?:\.href)?\s*=\s*["'`]|\blocation\.(?:replace|assign)\(\s*["'`])\s*$"#)
+            .expect("valid redirect")
+    });
+    // Not `0;url=/leave?to=`: that is an address of this site.
+    static REFRESHES_TO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)^\s*[\d.]+\s*[;,]\s*(?:url\s*=\s*)?["']?$"#).expect("valid refresh")
+    });
+    let response = record.response.as_ref()?;
+    let (_, query) = record.path.split_once('?')?;
+    if is_binary_body(response) || !matches!(record.status, Some(200..=299)) {
+        return None;
+    }
+    let query = query.split('#').next().unwrap_or(query);
+    let body = response.body_preview.as_str();
+    let page = is_html_page_response(response);
+    let refresh = response.header_value("refresh").unwrap_or("").trim_end();
+    let refreshes_to = refresh.strip_suffix(['"', '\'']).unwrap_or(refresh);
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(_, value)| {
+            (8..2048).contains(&value.len())
+                && (value.starts_with("//") || value.contains("://"))
+                && is_external_redirect_location(value, &record.scheme, &record.host)
+                && !redirect_stays_on_the_site(value, record)
+        })
+        .find_map(|(name, value)| {
+            let forms = [
+                value.to_string(),
+                value.replace('&', "&amp;"),
+                value.replace('/', "\\/"),
+            ];
+            let is_refresh = refreshes_to
+                .strip_suffix(value.as_ref())
+                .is_some_and(|before| REFRESHES_TO.is_match(before));
+            let shown = if is_refresh {
+                format!("Refresh: {}", truncate_evidence(refresh, 80))
+            } else {
+                let at = forms.iter().filter(|_| page).find_map(|form| {
+                    body.match_indices(form.as_str())
+                        .take(20)
+                        .find_map(|(at, _)| {
+                            let from = previous_char_boundary(body, at.saturating_sub(120));
+                            let before = GOES_TO.find(&body[from..at])?;
+                            let ends =
+                                body[at + form.len()..].starts_with(['"', '\'', '`', '>', ' ']);
+                            ends.then_some(from + before.start()..at + form.len())
+                        })
+                })?;
+                truncate_evidence(&body[at], 160)
+            };
+            Some(make_finding(
+                record,
+                Severity::Medium,
+                "auth",
+                "Possible open redirect",
+                format!(
+                    "The query names an address of another site in '{}', and the page goes there \
+                     by itself.",
+                    truncate_evidence(&name, 60)
+                ),
+                shown,
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{scan_transaction, ScannerConfig};
+    use serde_json::json;
+
+    fn listed(path: &str, kind: &str, body: &str) -> Vec<ScannerFinding> {
+        let answer = json!({
+            "headers": [{ "name": "Content-Type", "value": kind }],
+            "body_preview": body, "content_type": kind,
+        });
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            path.into(),
+            Some(200),
+            1,
+            serde_json::from_value(json!({})).unwrap(),
+            Some(serde_json::from_value(answer).unwrap()),
+            vec![],
+            None,
+            None,
+        );
+        let mut config = ScannerConfig::default();
+        for (rule, on) in &mut config.rules {
+            *on = rule == "input" || rule == "auth";
+        }
+        scan_transaction(&record, &config)
+    }
+
+    const JS: &str = "application/javascript";
+    const HTML: &str = "text/html";
+
+    #[test]
+    fn a_part_of_the_address_is_followed_to_where_it_does_harm() {
+        for (title, script) in [
+            (MARKUP, "el.innerHTML=location.hash"),
+            (MARKUP, "el.innerHTML = '<b>' + decodeURIComponent(location.hash.slice(1)) + '</b>';"),
+            (MARKUP, "document.write('<img src=\"/t?'+location.search+'\">')"),
+            (MARKUP, "var q=location.search.substring(3);document.getElementById('q').innerHTML=q;"),
+            (MARKUP, "const p=new URLSearchParams(window.location.search);const q=p.get('q');if(q){$('.r').html(q)}"),
+            (MARKUP, "const q=new URL(location.href).searchParams.get('q');box.insertAdjacentHTML('beforeend',`<i>${q}</i>`)"),
+            (MARKUP, "let q=new URLSearchParams(location.search).get(\"q\")||\"\";\nout.innerHTML = \"You asked for \" + q;"),
+            (MARKUP, "function a(){var h=decodeURIComponent(location.hash);b.onclick=function(){c.innerHTML=h}}"),
+            (MARKUP, "$('<div>'+location.hash+'</div>').appendTo('body')"),
+            // The name of the variable in a text before it, and the way before
+            // URLSearchParams.
+            (MARKUP, "var p=new URLSearchParams(location.search);var ref=p.get('ref');document.write('<img src=\"/t?ref='+ref+'\">')"),
+            (MARKUP, "var m=location.search.match(/msg=([^&]*)/);if(m){$('.n').html(decodeURIComponent(m[1]))}"),
+            (CODE, "function a(){eval(location.hash.slice(1))}"),
+            (CODE, "eval(location.hash.slice(1))"),
+            (CODE, "var cb=new URLSearchParams(location.search).get('cb');new Function(cb)()"),
+            (GOES, "location.href=new URLSearchParams(location.search).get('next')"),
+            (GOES, "const u=new URLSearchParams(location.search).get('u')||'/';setTimeout(()=>{window.location=u},100)"),
+            (GOES, "var p=new URLSearchParams(location.search);if(p.get('to'))location.replace(p.get('to'))"),
+            (GOES, "location.replace(location.hash.slice(1))"),
+        ] {
+            let found = listed("/a.js", JS, script);
+            assert_eq!(found.len(), 1, "{script}: {found:?}");
+            assert_eq!((&*found[0].title, &*found[0].category), (title, "input"), "{script}");
+            let evidence = &found[0].evidence;
+            assert!(script.contains(evidence), "{evidence}");
+            assert!(evidence.starts_with(|it: char| it.is_alphanumeric() || "._$".contains(it)), "{evidence}");
+            let page = format!("<html><body><script nonce=a>{script}</script></body></html>");
+            assert_eq!(listed("/", HTML, &page).len(), 1, "{page}");
+        }
+    }
+
+    #[test]
+    fn what_may_have_been_checked_or_is_no_markup_is_none() {
+        for script in [
+            "el.textContent=location.hash",
+            "el.innerHTML=encodeURIComponent(location.search)",
+            "el.innerHTML=DOMPurify.sanitize(location.hash)",
+            "el.innerHTML=escapeHtml(decodeURIComponent(location.hash))",
+            "el.innerHTML=location.hash.replace(/</g,'&lt;')",
+            "el.innerHTML=decodeURIComponent(location.hash).replace(/[^a-z]/g,'')",
+            "el.innerHTML=location.hash?'<b>on</b>':''",
+            "el.innerHTML=location.search.indexOf('a')>-1?a:b",
+            "el.innerHTML=location.hash.length",
+            "el.innerHTML='<a href=\"/x\">'+location.pathname.length+'</a>'",
+            "el.innerHTML=parseInt(location.hash.slice(1))",
+            "var m=location.hash.match(/tab=(\\d+)/);if(m)el.innerHTML=m[1]",
+            "var m=location.hash.match(/tab=([a-z]+)/);if(m)el.innerHTML=m[1]",
+            "var q=location.hash;q=clean(q);el.innerHTML=q",
+            "var q=location.hash.slice(1);if(/^[a-z]+$/.test(q))el.innerHTML=q",
+            "var q=location.hash.slice(1);if(tabs.includes(q))el.innerHTML=q",
+            "var q=location.hash.slice(1);if(q in tabs)el.innerHTML=q",
+            "var q=location.hash.slice(1);if(q==='a'||q==='b')el.innerHTML=q",
+            "var q=location.hash.slice(1);el.innerHTML=tabs[q]",
+            // Another variable of that name, and another function.
+            "function a(){var e=location.hash;b(e)}function c(e){d.innerHTML=e}",
+            "var e=location.hash;x.forEach(function(e){d.innerHTML=e})",
+            "var e=location.hash;x.forEach(e=>{d.innerHTML=e})",
+            "var e=location.hash;x.map((t,e)=>d.innerHTML=e)",
+            "var o={hash:location.hash};el.innerHTML=hash",
+            // To an address of this site.
+            "location.href='/login?next='+location.search",
+            "location.href=location.href.split('#')[0]",
+            "location.href=location.search",
+            "location.replace(location.pathname+location.search)",
+            "var n=new URLSearchParams(location.search).get('n');location.href='/login?next='+n",
+            "var n=new URLSearchParams(location.search).get('n');if(n.startsWith('/'))location.href=n",
+            "var n=new URLSearchParams(location.search).get('n');if(safe(n))location.href=n",
+            "var n=new URLSearchParams(location.search).get('n');location.search='?n='+n",
+            "var n=new URLSearchParams(location.search).get('n');state.location=n==='a'",
+            "router.eval(location.hash)",
+        ] {
+            let found = listed("/a.js", JS, script);
+            assert!(found.is_empty(), "{script}: {found:?}");
+        }
+        // Not a script: a guide, data, a style and a page that has it as text.
+        let script = "el.innerHTML=location.hash";
+        for (kind, body) in [
+            (HTML, format!("<pre>{script}</pre>")),
+            (
+                HTML,
+                format!("<script type=\"text/x-template\">{script}</script>"),
+            ),
+            ("application/json", format!("{{\"code\":\"{script}\"}}")),
+            ("text/css", script.to_string()),
+            ("text/plain", script.to_string()),
+        ] {
+            assert!(listed("/a", kind, &body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_message_counts_where_nothing_asks_who_sent_it() {
+        for script in [
+            "window.addEventListener('message',function(e){document.getElementById('x').innerHTML=e.data})",
+            "addEventListener(\"message\",e=>{box.innerHTML=e.data.html})",
+            "window.addEventListener('message', (event) => {\n  if (event.data.type === 'go') location.href = event.data.url;\n});",
+            "window.onmessage=function(e){eval(e.data)}",
+            "window.addEventListener(\"message\",(function(t){var n=JSON.parse(t.data);r.innerHTML=n.body}))",
+            "window.addEventListener('message',({data})=>{box.innerHTML=data.html})",
+        ] {
+            let found = listed("/a.js", JS, script);
+            assert_eq!(found.len(), 1, "{script}: {found:?}");
+            assert_eq!(found[0].title, MESSAGE);
+        }
+        for script in [
+            "window.addEventListener('message',function(e){if(e.origin!==o)return;x.innerHTML=e.data})",
+            "window.addEventListener('message',function(e){if(e.source===f.contentWindow)x.innerHTML=e.data})",
+            "window.addEventListener('message',function(e){if(!ok(e))return;x.innerHTML=e.data})",
+            "window.addEventListener('message',({data,origin})=>{if(origin===o)x.innerHTML=data})",
+            "window.addEventListener('message',function(e){x.textContent=e.data})",
+            "window.addEventListener('message',function(e){if(e.data==='close')x.innerHTML=''})",
+            "window.addEventListener('message',function(e){x.innerHTML=clean(e.data)})",
+            "worker.addEventListener('message',function(e){x.innerHTML=e.data})",
+            "worker.onmessage=function(e){x.innerHTML=e.data}",
+            "socket.onmessage=function(e){x.innerHTML=e.data}",
+            "window.addEventListener('click',function(e){x.innerHTML=e.data})",
+        ] {
+            let found = listed("/a.js", JS, script);
+            assert!(found.is_empty(), "{script}: {found:?}");
+        }
+    }
+
+    // Written to be followed for as long as it can be, 2 MB of this took more
+    // than a minute.
+    #[test]
+    fn a_script_made_to_take_long_ends_soon() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "a=location.hash;b=a;c=b;b=a;c=b;b=a;".to_string(),
+            "<script>a=location.hash;b=a</script>".to_string(),
+            format!(
+                "addEventListener('message',e=>{{{}}});",
+                "b=e.data;".repeat(80)
+            ),
+        ] {
+            let kind = if unit.starts_with('<') { HTML } else { JS };
+            assert!(listed("/a.js", kind, &unit.repeat(1_000_000 / unit.len())).is_empty());
+        }
+        // 7 s in a debug build that has the machine to itself: every rule reads it.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        // What an ordinary bundle has does not come near that.
+        let script = "var h=location.hash;show(h);".repeat(100) + "el.innerHTML=location.hash";
+        assert_eq!(listed("/a.js", JS, &script).len(), 1);
+    }
+
+    // The same bundle on two hosts, and one script of the template of each page.
+    #[test]
+    fn one_script_is_one_finding_wherever_it_stands() {
+        let page = "<script>el.innerHTML=location.hash</script>";
+        let key = |path: &str| {
+            let found = listed(path, HTML, page);
+            crate::scanner::finding_scope(&found[0])
+        };
+        assert_eq!(key("/a"), key("/b?c=1"));
+    }
+
+    #[test]
+    fn a_refresh_header_counts_when_it_goes_to_the_address_itself() {
+        let to = "https://other.example.org/a";
+        let refreshes = |refresh: &str| {
+            let answer = json!({ "headers": [{ "name": "Refresh", "value": refresh }] });
+            let record = TransactionRecord::http(
+                chrono::Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                format!("/out?url={to}"),
+                Some(200),
+                1,
+                serde_json::from_value(json!({})).unwrap(),
+                Some(serde_json::from_value(answer).unwrap()),
+                vec![],
+                None,
+                None,
+            );
+            leads_elsewhere(&record).is_some()
+        };
+        for goes in [
+            format!("0;url={to}"),
+            format!("3; URL='{to}'"),
+            format!("0, {to}"),
+        ] {
+            assert!(refreshes(&goes), "{goes}");
+        }
+        for stays in [
+            format!("0;url=/leave?to={to}"),
+            format!("0;url=/login?next=/a&from={to}"),
+            "5".to_string(),
+        ] {
+            assert!(!refreshes(&stays), "{stays}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_goes_where_the_query_says_is_an_open_redirect() {
+        let asked = "/out?url=https%3A%2F%2Fother.example.org%2Fa";
+        let to = "https://other.example.org/a";
+        for body in [
+            format!("<meta http-equiv=\"refresh\" content=\"0;url={to}\">"),
+            format!("<META HTTP-EQUIV=Refresh CONTENT=\"3; URL='{to}'\">"),
+            format!("<script>location.href = \"{to}\";</script>"),
+            format!(
+                "<script>window.location.replace('{}')</script>",
+                to.replace('/', "\\/")
+            ),
+        ] {
+            let found = listed(asked, HTML, &body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert_eq!(found[0].title, "Possible open redirect");
+        }
+        for (path, body) in [
+            (asked, format!("<a href=\"{to}\">Go on</a>")),
+            (asked, format!("<script>var next = \"{to}\";</script>")),
+            (
+                asked,
+                "<script>location.href = \"/home\";</script>".to_string(),
+            ),
+            (
+                asked,
+                format!("<script>location.href = \"/leave?to={to}\";</script>"),
+            ),
+            (
+                "/out",
+                format!("<script>location.href = \"{to}\";</script>"),
+            ),
+            (
+                "/out?url=https%3A%2F%2Fwww.example.com%2Fa",
+                "<script>location.href = \"https://www.example.com/a\";</script>".to_string(),
+            ),
+        ] {
+            let found = listed(path, HTML, &body);
+            assert!(found.is_empty(), "{path} {body}: {found:?}");
+        }
+    }
+}

@@ -3500,7 +3500,8 @@ a.secondary-action {
 
 .filter-bar > .select-box {
   flex: 1 1 100px;
-  max-width: 120px;
+  /* "All methods" and its arrow, also with large text. */
+  max-width: max(120px, calc(var(--font-xs) * 5.1 + 46px));
 }
 
 .filter-bar > .agent-chip {
@@ -4497,6 +4498,10 @@ input.switch-input:focus-visible {
   font-weight: 600;
 }
 
+/* The empty list above has said it. */
+.nothing-listed .pane-empty,
+.tcp-conversation.is-empty.nothing-listed { visibility: hidden; }
+
 /* With nothing selected a workbench says so once, in its first pane, and hides
    what works on a message. Hidden, not gone: nothing moves with the first click. */
 .pane-empty {
@@ -5293,7 +5298,7 @@ body.pane-resizing-y {
 .sequence-step-card .step-header button:nth-of-type(3) { grid-column: -2; }
 .sequence-step-card .step-header.with-scheme { grid-template-columns: auto auto minmax(0, 1fr) repeat(3, auto); }
 .sequence-step-card .step-header.with-scheme input { grid-column-start: 3; }
-.sequence-step-card .step-scheme {
+.sequence-step-card :is(.step-scheme, .step-server) {
   border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--panel-code);
@@ -5361,6 +5366,18 @@ body.pane-resizing-y {
   font-size: var(--font-xs);
   overflow-wrap: anywhere;
 }
+.sequence-step-card .step-target {
+  white-space: nowrap;
+}
+.sequence-step-card .step-server {
+  flex: 0 1 280px;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--mono);
+}
+.sequence-step-card .step-server[aria-invalid="true"] {
+  border-color: var(--danger);
+}
 .sequence-step-card .step-note.hidden {
   display: none;
 }
@@ -5379,8 +5396,12 @@ body.pane-resizing-y {
 .sequence-step-card .step-extractions {
   container: sequence-extractions / inline-size;
 }
-.sequence-step-card .ext-add {
+.sequence-step-card .step-adds {
+  display: flex;
+  gap: 12px;
   place-self: start end;
+}
+.sequence-step-card .ext-add {
   padding: 0;
   border: 0;
   background: none;
@@ -6290,7 +6311,7 @@ button.target-path-item:focus-visible {
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  flex: 0 0 240px;
+  flex: 0 1 240px;
   overflow: hidden;
 }
 
@@ -6350,11 +6371,6 @@ button.target-path-item:focus-visible {
   font-size: var(--font-xs);
   text-align: center;
   background: rgba(255, 255, 255, 0.025);
-}
-
-.websocket-workbench .history-table-shell {
-  min-height: 0;
-  height: 100%;
 }
 
 .stack-panel {
@@ -6518,13 +6534,13 @@ button.target-path-item:focus-visible {
 /* Frame table column widths — shrink everything except Preview */
 .frame-table { min-width: 280px; }
 .frame-table th:nth-child(1),
-.frame-table td:nth-child(1) { width: 32px; }
+.frame-table td:nth-child(1) { width: calc(4ch + 8px); }
 .frame-table th:nth-child(2),
-.frame-table td:nth-child(2) { width: 24px; }
+.frame-table td:nth-child(2) { width: calc(1ch + 14px); }
 .frame-table th:nth-child(3),
-.frame-table td:nth-child(3) { width: 42px; }
+.frame-table td:nth-child(3) { width: calc(5ch + 8px); }
 .frame-table th:nth-child(4),
-.frame-table td:nth-child(4) { width: 50px; }
+.frame-table td:nth-child(4) { width: calc(6ch + 8px); }
 
 .panel-toolbar,
 .replay-header {
@@ -8897,10 +8913,11 @@ button.utility-button.replay-tab-add {
 
 .primary-action,
 .secondary-action {
-  min-height: 40px;
-  padding: 0 16px;
+  min-height: var(--control-h);
+  padding: 4px 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
+  font-size: var(--font-xs);
   cursor: pointer;
 }
 
@@ -9493,7 +9510,8 @@ button.utility-button.replay-tab-add {
     grid-column: 1 / -1;
   }
 
-  .lower-workbench:not(.inspector-collapsed) > :is(.request-column, .response-column) {
+  /* The packets of the Map have no inspector. */
+  .lower-workbench:has(> .inspector-column):not(.inspector-collapsed) > :is(.request-column, .response-column) {
     visibility: hidden;
   }
 
@@ -9642,6 +9660,19 @@ button.utility-button.replay-tab-add {
   }
 }
 
+/* Both messages share this height where they stack, so it is more than that of
+   two side by side. After the rules for a low window, which set it too. */
+@container workspace (max-width: 560px) {
+  .proxy-shell {
+    grid-template-rows:
+      auto
+      auto
+      minmax(140px, 1fr)
+      1px
+      minmax(180px, var(--workbench-pane-height, 54vh));
+  }
+}
+
 @media (max-width: 560px) {
   .app-shell {
     padding: 0;
@@ -9700,6 +9731,106 @@ button.utility-button.replay-tab-add {
 /* When editor-shell contains only a cm-container, override the 2-column grid */
 .editor-shell > .cm-container:only-child {
   grid-column: 1 / -1;
+}
+
+/* The files of a source map, beside the one that the editor has. */
+.editor-shell.has-source-files {
+  grid-template: minmax(0, 1fr) / minmax(150px, 32%) minmax(0, 1fr);
+}
+
+.source-files {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  font-size: var(--font-xs);
+}
+
+.source-files [hidden] {
+  display: none;
+}
+
+.source-files-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.source-files-head > .pane-search {
+  flex-basis: 110px;
+}
+
+.source-libraries {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-h);
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.source-list {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+}
+
+.source-list:focus {
+  outline: none;
+}
+
+.source-list:focus-visible .source-file[aria-selected="true"] {
+  outline: 2px solid var(--point);
+  outline-offset: -2px;
+}
+
+.source-rows {
+  position: relative;
+}
+
+.source-file {
+  position: absolute;
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.source-file:hover {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.source-file[aria-selected="true"] {
+  background: var(--point-soft);
+}
+
+.source-file > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-file > :first-child {
+  flex-shrink: 0;
+  max-width: 75%;
+}
+
+.source-folder,
+.source-none {
+  color: var(--text-dim);
+}
+
+.source-none {
+  margin: 0;
+  padding: 10px;
 }
 
 /* Fuzzer payload placeholder highlight */
@@ -10320,7 +10451,9 @@ button.utility-button.replay-tab-add {
 }
 
 /* Not under the head that stays at the top. */
-.ws-frame-list .history-row {
+.mini-table tbody tr,
+.ws-frame-list .history-row,
+#websocketFramesBody .history-row {
   scroll-margin-top: calc(var(--font-xs) + 18px);
 }
 
@@ -10936,8 +11069,7 @@ button.utility-button.replay-tab-add {
 .service-map-content, .service-map-api-catalog { flex: 1; }
 .service-map-toolbar { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 10px; min-height: var(--control-h); padding: 8px 14px; border-bottom: 1px solid var(--line); position: relative; }
 /* Every control in the row has the app's compact toolbar box, as in HTTP
-   history. The shared .secondary-action alone is a 40px dialog button, so the
-   zoom and Filter buttons stood a third taller than their neighbours. */
+   history. */
 .service-map-toolbar :is(.secondary-action, .scope-pill, .service-map-mode, .service-map-search, .service-map-product-filters > summary) { min-height: var(--control-h); padding: 4px 14px; font-size: var(--font-xs); border-radius: var(--radius-md); }
 .service-map-reload { flex: 0 0 auto; white-space: nowrap; }
 .service-map-reload.service-map-background-refresh:disabled { opacity: 1; cursor: default; }
@@ -11281,6 +11413,9 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .service-map-detail-header p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .service-map-api-row .service-map-method { max-width: min(8em, 32%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .service-map-api-copy > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.4; max-height: 2.8em; }
+/* These have no details that give the whole name. In a schema the names differ
+   at the end, and two lines cut them all to the same one. */
+.service-map-not-called .service-map-api-copy > span { -webkit-line-clamp: 4; max-height: 5.6em; }
 .service-map-api-count { flex-shrink: 0; }
 
 /* Single-source, opt-in evidence stays bounded inside the existing inspector. */
@@ -11498,12 +11633,17 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .access-none { color: var(--text-dim); }
 .access-open { box-shadow: inset 0 0 0 1px var(--point-border); }
 .access-host { display: block; color: var(--text-dim); font-size: var(--font-xs); }
-.access-choices { display: grid; gap: 8px; }
+.access-choices { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.access-choices > span { color: var(--text-soft); font-size: var(--font-xs); }
 .access-choices:empty { display: none; }
 .access-form { width: min(460px, 100%); }
 .access-form .modal-body { display: grid; gap: 14px; }
+.access-form .recon-help { font-variant-numeric: tabular-nums; }
+/* Away from Stop: a press that comes as the run ends must not start another. */
+.access-form .run-again { margin-right: auto; }
 .at-once-what { overflow-wrap: anywhere; }
 .at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
+.at-once-answers[role="radiogroup"] { gap: 8px 20px; }
 /* Room for a line and a row of answers from the start: the dialog is centred, so
    its Send would go down under the hand that presses it again. */
 .access-form .at-once-says { min-height: 1.45em; }
@@ -11516,8 +11656,8 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 @container workspace (max-width: 700px) {
   .access-panes { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
   .access-panes > .message-pane + .message-pane { border-left: 0; border-top: 1px solid var(--line); }
-  .scan-shell .access-table { min-width: calc(232px + var(--columns, 3) * 92px); }
-  .access-table th:nth-child(n + 3) { width: 92px; }
+  .scan-shell .access-table { min-width: calc(192px + var(--columns, 3) * 82px); }
+  .access-table th:nth-child(n + 3) { width: 82px; }
 }
 /* Templates reuses Recon's form, table and detail styles; only its layout is its own. */
 .templates-shell {
@@ -11930,12 +12070,18 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .fuzzer-payloads-card > .panel-toolbar .secondary-action { padding-right: 8px; }
 
 /* Keep single-line rule controls compact without fixing their height. */
-/* Reserve categorical text, with "Unsaved" beside it, and its padding; only long content shares the remainder. */
+/* Reserve categorical text, with "Unsaved" beside it, and its padding; only long content shares the remainder,
+   and is cut there: a floor in ch stood over the divider at the largest text. */
 #matchReplacePanel .match-replace-rules-table {
-  min-width: calc(128px + 44ch);
+  min-width: 0;
 }
 #matchReplacePanel .match-replace-col-on { width: 56px; }
 #matchReplacePanel .match-replace-col-place { width: calc(23ch + 24px); }
+/* The title gives way: Save keeps its place while hidden, and would send Delete to a second line. */
+#matchReplaceEditorHeader .toolbar-actions {
+  flex: none;
+  flex-wrap: nowrap;
+}
 
 /* Fields is an inspection overlay; hiding the editor preserves its draft/history. */
 .protobuf-fields-open > .editor-panel,

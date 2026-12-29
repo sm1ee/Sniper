@@ -785,7 +785,9 @@ async fn saved_http_tab_active_guard_is_checked_again_after_a_queued_session_swi
         let mut switching = Box::pin(fixture.state.activate_session(other));
         // Polling the real activation future while holding the old session lock
         // deterministically queues the switch before the request in Tokio's FIFO mutex.
-        // It asks for that lock once it has saved the old session.
+        // It asks for that lock once it has saved the old session, which it does
+        // where the files need it.
+        session.store.rewrite_at_next_save();
         let saved = || {
             fixture
                 .state

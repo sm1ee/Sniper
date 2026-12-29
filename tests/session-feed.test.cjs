@@ -171,6 +171,28 @@ test("an empty history says that capture is paused and offers to go on", () => {
   assert.match(idle.context.emptySessionMessage(), /^No traffic reaches this session\./);
 });
 
+// What TCP holds put the dot on Intercept, whose lists were empty.
+test("the dot of what is held stands on the tab that holds it", () => {
+  const tab = () => ({ dot: false, title: "", classList: { toggle(_name, on) { this.tab.dot = on; } } });
+  const els = { interceptTab: tab(), tcpTab: tab() };
+  for (const each of Object.values(els)) each.classList.tab = each;
+  let row;
+  const page = loadFunctions(["renderUnsavedCapture"], {
+    els, currentSessionId: () => "main", state: { sessionActivity: { get: () => row } },
+  });
+  const shown = () => Object.values(els).map((each) => [each.dot, each.title]);
+  for (const [held, heldTcp, intercept, tcp] of [
+    [0, 0, [false, ""], [false, ""]],
+    [1, 1, [false, ""], [true, "1 held"]],
+    [2, 0, [true, "2 held"], [false, ""]],
+    [3, 1, [true, "2 held"], [true, "1 held"]],
+  ]) {
+    row = { held, heldTcp };
+    page.renderUnsavedCapture();
+    assert.deepEqual(shown(), [intercept, tcp]);
+  }
+});
+
 test("the activity read says where the listener records and which ports are open", () => {
   const drawn = [];
   const f = fixture(["applySessionActivity"], {

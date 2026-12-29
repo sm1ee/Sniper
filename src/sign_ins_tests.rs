@@ -746,7 +746,9 @@ fn token(claims: Value) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let part = |it: Value| URL_SAFE_NO_PAD.encode(it.to_string());
     let header = part(json!({ "alg": "HS256", "typ": "JWT" }));
-    format!("{header}.{}.c2lnbmF0dXJlLW9mLWl0", part(claims))
+    // A real signature is another one for other claims.
+    let claims = part(claims);
+    format!("{header}.{claims}.{claims}")
 }
 
 #[tokio::test]
@@ -799,10 +801,42 @@ async fn a_token_of_the_same_account_tells_whose_a_request_is() {
         owner(&[("Authorization", &bearer), ("Cookie", &cookie)]),
         None
     );
-    assert_eq!(owner(&[("Cookie", "sid=aaaa1111bbbb2222")]), None);
+    // A page with a part of what one account has, and of nobody else.
+    assert_eq!(owner(&[("Cookie", "sid=aaaa1111bbbb2222")]), name);
     // A token of the app beside a cookie of the person.
     let elsewhere = page("eeee5555ffff6666", &old);
     assert_eq!(owner(&[("Cookie", &elsewhere)]), None);
+}
+
+// Somebody signs in anew, and History has what they sent before that.
+#[tokio::test]
+async fn a_request_from_before_an_update_is_of_the_same_account() {
+    let place = "https://shop.example.com";
+    let of = |sub: &str, at: u32| {
+        let claims = json!({ "sub": sub, "iat": at, "exp": at + 900 });
+        format!("Bearer {}", token(claims))
+    };
+    let app = App::new();
+    let session = app.session("a").await;
+    let save = |cookie: &'static str, bearer: String| {
+        let sent = [("Authorization", &*bearer), ("Cookie", cookie)];
+        let record = row("https://shop.example.com/api/me", &sent, 200, &[]);
+        app.save(&session, "user B", record)
+    };
+    let owner = |lines: &[(&str, &str)]| app.state.sign_ins.owner(&headers(lines), place);
+    let before = of("18", 1_760_000_000);
+    save(B, of("18", 1_760_000_900)).await.unwrap();
+    save(NEWER_B, of("18", 1_760_009_000)).await.unwrap();
+    let name = Some("user B".to_string());
+    assert_eq!(owner(&[("Authorization", &before), ("Cookie", B)]), name);
+    // The cookie of somebody else, and somebody else with the cookie.
+    assert_eq!(owner(&[("Authorization", &before), ("Cookie", A)]), None);
+    let other = of("19", 1_760_000_000);
+    assert_eq!(owner(&[("Authorization", &other), ("Cookie", B)]), None);
+
+    // The name goes to another account, and what it had says nothing of that.
+    save(A, other).await.unwrap();
+    assert_eq!(owner(&[("Authorization", &before), ("Cookie", B)]), None);
 }
 
 #[tokio::test]
@@ -997,6 +1031,500 @@ async fn an_update_takes_the_newest_request_that_is_signed_in() {
         update().await.expect(path);
         assert_eq!(sign_ins.headers("user B", place).unwrap()[0].value, cookie);
     }
+}
+
+/// A token of an account from a time on, as the tests of `follow` need it.
+fn token_of(sub: &str, at: i64) -> String {
+    let place = "https://shop.example.com";
+    token(json!({ "iss": place, "sub": sub, "role": "user", "iat": at, "exp": at + 300 }))
+}
+
+const DEVICE: &str = "sid=aaaa1111bbbb2222";
+
+#[tokio::test]
+async fn a_sign_in_follows_its_account_before_something_goes_out() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let cookie = |device: &str, token: &str| format!("{device}; at={token}; theme=dark");
+    let (first, second) = (token_of("17", 1_760_000_900), token_of("17", 1_760_001_200));
+    let saved = row(shop, &[("Cookie", &cookie(DEVICE, &first))], 200, &[]);
+    let mut later = saved.started_at;
+    app.save(&home, "user A", saved).await.unwrap();
+    let opaque = row("https://api.example.com/", &[("Cookie", A)], 200, &[]);
+    app.save(&home, "user B", opaque).await.unwrap();
+
+    let goes_out = |name: &'static str, host: &'static str| {
+        let (state, home) = (Arc::clone(&app.state), Arc::clone(&home));
+        async move {
+            let mut request = draft("https", host, &[("Host", host)]);
+            let place = format!("https://{host}");
+            let put = put_as(&state, &home, &mut request, Some(name), &place).await;
+            put.unwrap();
+            request.headers[1].value.clone()
+        }
+    };
+    let ours = |host| goes_out("user A", host);
+    let mut add = |mut record: TransactionRecord| {
+        later += chrono::Duration::seconds(1);
+        record.started_at = later;
+        home.store.insert(record)
+    };
+    assert_eq!(ours("shop.example.com").await, cookie(DEVICE, &first));
+
+    // Another account, one with other rights, another browser, one whose
+    // token names nobody, a token from before, and what is said elsewhere,
+    // signed out, or by Sniper.
+    let sent = |cookie: String| row(shop, &[("Cookie", &cookie)], 200, &[]);
+    let admin = token(json!({ "iss": place, "sub": "17", "role": "admin", "iat": 1 }));
+    let elsewhere = "https://other.example.com/api/me";
+    let mut own = sent(cookie(DEVICE, &second));
+    own.notes.push(REPLAY_NOTE.to_string());
+    for (why, record) in [
+        (
+            "another account",
+            sent(cookie(DEVICE, &token_of("18", 1_760_001_200))),
+        ),
+        ("other rights", sent(cookie(DEVICE, &admin))),
+        (
+            "another browser",
+            sent(cookie("sid=cccc3333dddd4444", &second)),
+        ),
+        ("no account", sent(cookie(DEVICE, "9c8b7a6d5e4f3a2b1c0d"))),
+        (
+            "from before",
+            sent(cookie(DEVICE, &token_of("17", 1_760_000_000))),
+        ),
+        (
+            "elsewhere",
+            row(elsewhere, &[("Cookie", &cookie(DEVICE, &second))], 200, &[]),
+        ),
+        (
+            "signed out",
+            row(shop, &[("Cookie", &cookie(DEVICE, &second))], 401, &[]),
+        ),
+        ("by Sniper", own),
+    ] {
+        add(record).await;
+        assert_eq!(
+            ours("shop.example.com").await,
+            cookie(DEVICE, &first),
+            "{why}"
+        );
+    }
+    // The same place, by a value that names no account. Update takes it.
+    add(row(
+        "https://api.example.com/",
+        &[("Cookie", NEWER_B)],
+        200,
+        &[],
+    ))
+    .await;
+    assert_eq!(goes_out("user B", "api.example.com").await, A);
+    app.state
+        .sign_ins
+        .update("user B", None, &home.store)
+        .await
+        .unwrap();
+    assert_eq!(goes_out("user B", "api.example.com").await, NEWER_B);
+
+    let newer = sent(cookie(DEVICE, &second));
+    let number = add(newer).await;
+    assert_eq!(ours("shop.example.com").await, cookie(DEVICE, &second));
+    // Replay's "Sign in as" and `sniper-cli` get it from here.
+    let third = token_of("17", 1_760_001_500);
+    add(sent(cookie(DEVICE, &third))).await;
+    let asks = json!({ "request": draft("https", "shop.example.com", &[]), "name": "user A" });
+    let (_, text) = app.call("POST", "/api/sign-ins/put", asks).await;
+    let expected = headers(&[("Cookie", &cookie(DEVICE, &third))]);
+    assert_eq!(request_of(&text).headers, expected);
+    // The list says from when it is.
+    let list = app.state.sign_ins.list();
+    let host = &serde_json::to_value(&list[0]).unwrap()["hosts"][0];
+    assert_eq!(host["captured_at"], json!(later), "{number:?}");
+}
+
+/// What a sign-in has after a client of its session sent something later.
+async fn followed(saved: &[(&str, &str)], later: &[(&str, &str)], status: u16) -> bool {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let first = row(shop, saved, 200, &[]);
+    app.save(&home, "user A", first).await.unwrap();
+    let mut second = row(shop, later, status, &[]);
+    second.started_at += chrono::Duration::seconds(1);
+    home.store.insert(second).await;
+    let now = newest(&app.state, "user A", place).await.unwrap();
+    assert!(now == headers(saved) || now == headers(later));
+    now == headers(later)
+}
+
+#[tokio::test]
+async fn a_sign_in_as_somebody_else_does_not_become_the_one_behind_it() {
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let cookie = |at: i64| format!("admin_token={}", token_of("1", at));
+    let (old, new) = (1_760_000_900, 1_760_001_200);
+    let saved = [
+        ("Authorization", &*bearer("17", old)),
+        ("Cookie", &*cookie(old)),
+    ];
+    // The admin acts as 17, and then as nobody else.
+    let as_17 = [
+        ("Authorization", &*bearer("17", new)),
+        ("Cookie", &*cookie(new)),
+    ];
+    let as_admin = [
+        ("Authorization", &*bearer("1", new)),
+        ("Cookie", &*cookie(new)),
+    ];
+    assert!(followed(&saved, &as_17, 200).await);
+    assert!(!followed(&saved, &as_admin, 200).await);
+
+    // Nor is what the admin sends a request of that sign-in.
+    let app = App::new();
+    let home = app.session("home").await;
+    let first = row("https://shop.example.com/", &saved, 200, &[]);
+    app.save(&home, "user A", first).await.unwrap();
+    let owner = |lines: &[(&str, &str)]| {
+        let sign_ins = &app.state.sign_ins;
+        sign_ins.owner(&headers(lines), "https://shop.example.com")
+    };
+    assert_eq!(owner(&as_17).as_deref(), Some("user A"));
+    assert_eq!(owner(&as_admin), None);
+}
+
+#[tokio::test]
+async fn a_sign_in_keeps_all_that_says_who_sends_it() {
+    let bearer = |at: i64| format!("Bearer {}", token_of("web-app", at));
+    let user = "shopper=4f3a2b1c0d9e8f7a6b5c";
+    let (old, new) = (bearer(1_760_000_900), bearer(1_760_001_200));
+    let saved = [("Authorization", &*old), ("Cookie", user)];
+    let later = [("Authorization", &*new), ("Cookie", user)];
+    assert!(followed(&saved, &later, 200).await);
+    // The token is the app's, and nobody is signed in.
+    assert!(!followed(&saved, &later[..1], 200).await);
+    // One name can stand there twice: a cookie of the site and one of the app.
+    let twice = "JSESSIONID=4f3a2b1c0d9e8f7a; JSESSIONID=9c8b7a6d5e4f3a2b";
+    let (saved, later) = ([saved[0], ("Cookie", twice)], [later[0], ("Cookie", twice)]);
+    assert!(followed(&saved, &later, 200).await);
+}
+
+#[tokio::test]
+async fn a_token_that_somebody_changed_is_no_newer_one() {
+    let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
+    let good = bearer(1_760_000_900);
+    // What a check of the signature is tried with, and 403 is a refusal of it.
+    let signed = |token: &str, by: &str| format!("{}.{by}", token.rsplit_once('.').unwrap().0);
+    let forged = signed(&good, "AAAA");
+    assert_ne!(good, forged);
+    for status in [200, 403] {
+        let (saved, later) = ([("Authorization", &*good)], [("Authorization", &*forged)]);
+        assert!(!followed(&saved, &later, status).await, "{status}");
+    }
+    // Nor is one that was made to live longer: the real ones end before it, and
+    // none of them would be followed any more.
+    let (later, own) = (bearer(1_790_000_000), good.rsplit_once('.').unwrap().1);
+    let taken = |later: String, status| {
+        let good = good.clone();
+        async move {
+            followed(
+                &[("Authorization", &good)],
+                &[("Authorization", &later)],
+                status,
+            )
+            .await
+        }
+    };
+    assert!(!taken(signed(&later, own), 200).await);
+    assert!(!taken(signed(&later, ""), 200).await);
+    assert!(!taken(signed(&later, "b3RoZXI"), 403).await);
+    assert!(taken(signed(&later, "b3RoZXI"), 200).await);
+    // A server of a developer can sign none of its tokens.
+    let (first, next) = (signed(&good, ""), signed(&bearer(1_760_001_200), ""));
+    let (saved, later) = ([("Authorization", &*first)], [("Authorization", &*next)]);
+    assert!(followed(&saved, &later, 200).await);
+}
+
+#[tokio::test]
+async fn a_name_that_was_saved_again_meanwhile_keeps_what_it_was_given() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let mut rows = [
+        ("17", 1_760_000_900),
+        ("17", 1_760_001_200),
+        ("18", 1_760_001_200),
+    ]
+    .map(|(sub, at)| row(shop, &[("Authorization", &bearer(sub, at))], 200, &[]));
+    for (at, row) in rows.iter_mut().enumerate() {
+        row.started_at += chrono::Duration::seconds(at as i64);
+    }
+    let [first, second, other] = rows;
+    app.save(&home, "user A", first).await.unwrap();
+    home.store.insert(second).await;
+    // The person gives the name to another account while a send looks for newer
+    // values of the old one. The save is first in line.
+    let sign_ins = &app.state.sign_ins;
+    let saving = Arc::clone(&sign_ins.saving).lock_owned().await;
+    let save = sign_ins.save(home.id(), "user A", &other);
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(saving);
+    };
+    let (saved, _, ()) = tokio::join!(save, newest(&app.state, "user A", place), release);
+    saved.unwrap();
+    let now = sign_ins.headers("user A", place).unwrap();
+    let theirs = bearer("18", 1_760_001_200);
+    assert_eq!(now, headers(&[("Authorization", &theirs)]));
+}
+
+#[tokio::test]
+async fn a_run_follows_its_sign_in_under_another_name() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
+    let (old, new) = (bearer(1_760_000_900), bearer(1_760_001_200));
+    let saved = row(shop, &[("Authorization", &old)], 200, &[]);
+    let mut later = row(shop, &[("Authorization", &new)], 200, &[]);
+    later.started_at = saved.started_at + chrono::Duration::seconds(1);
+    app.save(&home, "user A", saved).await.unwrap();
+    let who = app.state.sign_ins.id("user A", place);
+    app.state.sign_ins.rename("user A", "user C").await.unwrap();
+    home.store.insert(later).await;
+    let request = draft("https", "shop.example.com", &[("Authorization", &old)]);
+    let sent = renewed(&app.state, who, place, &request).await;
+    assert_eq!(sent.headers, headers(&[("Authorization", &new)]));
+}
+
+// The browser of a session cookie is not followed, as nothing tells whose a new
+// one is. The person says so with Update, and a run goes on with that. A key that
+// every client of an app sends tells nobody from another either.
+#[tokio::test]
+async fn a_run_keeps_to_its_sign_in_and_not_to_the_name() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let sent = |url, cookie: &str| {
+        let headers = [("X-Api-Key", "3f9a8b7c-of-the-app"), ("Cookie", cookie)];
+        row(url, &headers, 200, &[])
+    };
+    app.save(&home, "user A", sent(shop, A)).await.unwrap();
+    app.save(&home, "user B", sent(shop, B)).await.unwrap();
+    let who = app.state.sign_ins.id("user A", place);
+    let request = sent(shop, A).editable_request();
+    let goes_out = || async {
+        let request = renewed(&app.state, who, place, &request).await;
+        request.headers[1].value.clone()
+    };
+    let newer = A.replace(&A[A.len() - 6..], "newer1");
+    home.store.insert(sent(shop, &newer)).await;
+    let sign_ins = &app.state.sign_ins;
+    sign_ins.update("user A", None, &home.store).await.unwrap();
+    // One more host is no reason to go back.
+    let api = sent("https://api.example.com/me", &newer);
+    app.save(&home, "user A", api).await.unwrap();
+    assert_eq!(goes_out().await, newer);
+    // Nor is what the name is at that host by now.
+    let newest = sent("https://api.example.com/me", NEWER_B);
+    app.save(&home, "user A", newest).await.unwrap();
+    assert_eq!(goes_out().await, newer);
+    sign_ins.rename("user A", "user C").await.unwrap();
+    sign_ins.rename("user B", "user A").await.unwrap();
+    assert_eq!(goes_out().await, newer);
+    sign_ins.remove("user C").await.unwrap();
+    assert_eq!(goes_out().await, A);
+}
+
+#[tokio::test]
+async fn a_run_stays_with_the_account_that_it_began_as() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let ours = bearer("17", 1_760_000_900);
+    let sent = |value: &str| row(shop, &[("Authorization", value)], 200, &[]);
+    app.save(&home, "user A", sent(&ours)).await.unwrap();
+    let who = app.state.sign_ins.id("user A", place);
+    let request = draft("https", "shop.example.com", &[("Authorization", &ours)]);
+    let goes_out = || async {
+        let request = renewed(&app.state, who, place, &request).await;
+        request.headers[0].value.clone()
+    };
+    assert_eq!(goes_out().await, ours);
+    // The name is another account's by now.
+    let theirs = sent(&bearer("18", 1_760_001_200));
+    app.save(&home, "user A", theirs).await.unwrap();
+    assert_eq!(goes_out().await, ours);
+}
+
+// A look at the history of a session takes a while, and the name can be saved for
+// somebody else in it.
+#[tokio::test]
+async fn a_name_that_is_saved_for_another_while_a_run_waits_is_not_taken() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    app.save(&home, "user A", row(shop, &[("Cookie", A)], 200, &[]))
+        .await
+        .unwrap();
+    let who = app.state.sign_ins.id("user A", place);
+    let request = draft("https", "shop.example.com", &[("Cookie", A)]);
+    let waits = app.state.sign_ins.followed.lock().await;
+    let theirs = async {
+        let saved = app.save(&home, "user A", row(shop, &[("Cookie", B)], 200, &[]));
+        saved.await.unwrap();
+        drop(waits);
+    };
+    // The first one is asked first, and gets as far as the look.
+    let (sent, ()) = tokio::join!(renewed(&app.state, who, place, &request), theirs);
+    assert_eq!(sent.headers, headers(&[("Cookie", A)]));
+}
+
+#[tokio::test]
+async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
+    use std::sync::atomic::Ordering;
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |at: i64| format!("Bearer {}", token_of("17", at));
+    let saved = row(shop, &[("Authorization", &bearer(1_760_000_900))], 200, &[]);
+    app.save(&home, "user A", saved).await.unwrap();
+    let reads = || home.store.newest_reads.load(Ordering::Relaxed);
+    let before = reads();
+    let all_at_once = || async {
+        let sends = (0..16).map(|_| newest(&app.state, "user A", place));
+        for got in futures_util::future::join_all(sends).await {
+            got.unwrap();
+        }
+    };
+    for _ in 0..100 {
+        all_at_once().await;
+        // The Fuzzer's own rows go into the same history.
+        let mut own = row(shop, &[("Authorization", &bearer(1_760_001_200))], 200, &[]);
+        own.notes.push(REPLAY_NOTE.to_string());
+        home.store.insert(own).await;
+    }
+    assert_eq!(reads() - before, 1);
+    // What a client waits for says nothing yet.
+    let mut asked = row(shop, &[("Authorization", &bearer(1_760_001_200))], 200, &[]);
+    let answer = asked.response.take();
+    let id = asked.id;
+    home.store.insert(asked).await;
+    all_at_once().await;
+    assert_eq!(reads() - before, 1);
+    let answered = |record: &mut TransactionRecord| record.response = answer.clone();
+    home.store.update_record(id, answered).await.unwrap();
+    all_at_once().await;
+    let got = newest(&app.state, "user A", place).await.unwrap();
+    assert_eq!(got, headers(&[("Authorization", &bearer(1_760_001_200))]));
+    // Once for the answer, and once by the newer value.
+    assert_eq!(reads() - before, 3);
+}
+
+#[tokio::test]
+async fn a_value_that_was_renewed_is_still_the_one_of_its_sign_in() {
+    let mut app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let (old, new) = (bearer("17", 1_760_000_900), bearer("17", 1_760_001_200));
+    let first = row(
+        shop,
+        &[("Authorization", &old), ("Cookie", DEVICE)],
+        200,
+        &[],
+    );
+    app.save(&home, "user A", first).await.unwrap();
+    let mut second = row(
+        shop,
+        &[("Authorization", &new), ("Cookie", DEVICE)],
+        200,
+        &[],
+    );
+    second.started_at += chrono::Duration::seconds(1);
+    home.store.insert(second).await;
+    newest(&app.state, "user A", place).await.unwrap();
+
+    for again in [false, true] {
+        if again {
+            app.start_again();
+        }
+        let sign_ins = &app.state.sign_ins;
+        let had = |lines: &[(&str, &str)]| sign_ins.had(&headers(lines), place);
+        let name = Some("user A".to_string());
+        for bearer in [&old, &new] {
+            assert_eq!(had(&[("Authorization", bearer), ("Cookie", DEVICE)]), name);
+        }
+        // A finding can be that the old one still works.
+        let sent = headers(&[("Authorization", &old), ("Cookie", DEVICE)]);
+        assert_eq!(sign_ins.carried(&sent, place), None);
+        // One that the person typed over.
+        for typed in [
+            &bearer("18", 1_760_000_900),
+            "Bearer §token§",
+            "Bearer null",
+        ] {
+            assert_eq!(had(&[("Authorization", typed), ("Cookie", DEVICE)]), None);
+        }
+        assert_eq!(had(&[("Authorization", &old), ("Cookie", A)]), None);
+        // It can still work, so it stays where it was saved for, and out of
+        // what the agent reads.
+        let sent = draft("https", "x", &[("X-Old", &old)]);
+        let api = "https://api.example.com";
+        let check = |place| sign_ins.check(&sent, &sent.headers, place, &home);
+        assert!(check(api).await.is_err());
+        check(place).await.unwrap();
+        let token = old.strip_prefix("Bearer ").unwrap();
+        assert_eq!(sign_ins.values(|it| it == token).len(), 1);
+    }
+
+    // The name is given to another account. Its requests are not the old one's.
+    let theirs = bearer("18", 1_760_001_500);
+    let sent = [("Authorization", &*theirs), ("Cookie", DEVICE)];
+    let third = row(shop, &sent, 200, &[]);
+    app.save(&home, "user A", third).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let had = |lines: &[(&str, &str)]| sign_ins.had(&headers(lines), place);
+    assert_eq!(had(&sent).as_deref(), Some("user A"));
+    assert_eq!(had(&[("Authorization", &new), ("Cookie", DEVICE)]), None);
+}
+
+#[test]
+fn one_of_two_values_with_one_name_can_be_what_is_tried() {
+    let mut request = headers(&[("Cookie", &format!("{A}; sid=§1§")), ("X-Api-Key", "k-1")]);
+    let now = headers(&[("Cookie", B), ("X-Api-Key", "k-2")]);
+    renew(&mut request, &now);
+    let expected = headers(&[("Cookie", &format!("{A}; sid=§1§")), ("X-Api-Key", "k-2")]);
+    assert_eq!(request, expected);
 }
 
 #[tokio::test]
@@ -1344,6 +1872,142 @@ async fn a_held_request_tells_where_a_client_sends_a_value() {
 }
 
 #[tokio::test]
+async fn an_update_does_not_take_who_signed_in_after_the_account() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (me, place) = ("https://shop.example.com/me", "https://shop.example.com");
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let sent = |value: &str| row(me, &[("Authorization", value)], 200, &[]);
+    let ours = bearer("17", 1_760_000_900);
+    app.save(&home, "user A", sent(&ours)).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    let has = || sign_ins.headers("user A", place).unwrap()[0].value.clone();
+
+    // The browser is signed out, and in as somebody that has no name here.
+    home.store.insert(sent(&bearer("18", 1_760_001_200))).await;
+    let update = || sign_ins.update("user A", None, &home.store);
+    assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
+    assert_eq!(has(), ours);
+    // Nor who somebody acts as beside their own sign-in.
+    let theirs = format!("admin_token={}", token_of("18", 1_760_001_200));
+    let as_18 = [("Authorization", &*ours), ("Cookie", &*theirs)];
+    home.store.insert(row(me, &as_18, 200, &[])).await;
+    assert_eq!(update().await.err().unwrap(), NOTHING_NEWER);
+    // The same account with other rights is still the one.
+    let claims = json!({ "sub": "17", "role": "admin", "iat": 1_760_001_300 });
+    let again = format!("Bearer {}", token(claims));
+    home.store.insert(sent(&again)).await;
+    update().await.unwrap();
+    assert_eq!(has(), again);
+}
+
+#[tokio::test]
+async fn a_header_against_forgery_brings_nobody_else_with_it() {
+    let of_a_token = format!("admin_token={}", token_of("1", 1_760_000_900));
+    for admin in [&*of_a_token, "admin_session=4f3a2b1c0d9e8f7a"] {
+        a_header_brings_nobody_else(admin).await;
+    }
+}
+
+async fn a_header_brings_nobody_else(admin: &str) {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = ("https://shop.example.com/", "https://shop.example.com");
+    let customer = format!("Bearer {}", token_of("17", 1_760_000_900));
+    let saved = row(shop, &[("Cookie", admin)], 200, &[]);
+    let mut later = saved.started_at;
+    app.save(&home, "admin", saved).await.unwrap();
+    // The admin's own page, and then what the admin sends as a customer.
+    let own = [("Cookie", admin), ("X-CSRF-Token", "3f9a8b7c-own")];
+    let as_customer = [
+        ("Cookie", admin),
+        ("Authorization", &*customer),
+        ("X-CSRF-Token", "9c8b7a6d-theirs"),
+    ];
+    for lines in [&own[..], &as_customer[..]] {
+        let mut sent = row(shop, lines, 200, &[]);
+        later += chrono::Duration::seconds(1);
+        sent.started_at = later;
+        home.store.insert(sent).await;
+    }
+    let mut request = draft(
+        "https",
+        "shop.example.com",
+        &[("Cookie", A), ("X-CSRF-Token", "7d1e2f3a-other")],
+    );
+    let left = put_as(&app.state, &home, &mut request, Some("admin"), place).await;
+    assert_eq!((request.headers, left), (headers(&own), Ok(false)));
+}
+
+// The app renews its token every few minutes, and a write is long ago by then.
+#[tokio::test]
+async fn an_account_keeps_its_header_against_forgery_when_its_token_is_renewed() {
+    let app = App::new();
+    let here = app.session("here").await;
+    let place = "https://shop.example.com";
+    let shop = "https://shop.example.com/api/me";
+    let of = |sub: &str, at: u32| {
+        let claims = json!({ "sub": sub, "iat": at, "exp": at + 900 });
+        format!("Bearer {}", token(claims))
+    };
+    // The one that wrote was not the newest when it was saved, nor later.
+    let (first, wrote, newest) = (
+        of("18", 1_760_000_000),
+        of("18", 1_760_000_900),
+        of("18", 1_760_001_800),
+    );
+    let before = "sid=5c6b7a8d9e0f1a2b3c4d";
+    for cookie in [before, B] {
+        let sent = [("authorization", &*first), ("cookie", cookie)];
+        let saved = app.save(&here, "user B", row(shop, &sent, 200, &[]));
+        saved.await.unwrap();
+    }
+    let mut later = Utc::now();
+    let mut add = |lines: &[(&str, &str)]| {
+        later += chrono::Duration::seconds(1);
+        let mut record = row(shop, lines, 200, &[]);
+        record.started_at = later;
+        here.store.insert(record)
+    };
+    let writes = [
+        ("authorization", &*wrote),
+        ("cookie", B),
+        ("x-csrf-token", "9c8b7a6d-of-b"),
+    ];
+    add(&writes).await;
+    // A session from before an Update has a token of its own.
+    let ended = [
+        ("authorization", &*wrote),
+        ("cookie", before),
+        ("x-csrf-token", "of-the-session-before"),
+    ];
+    add(&ended).await;
+    // An admin's cookie beside a token of the account is not the account.
+    let as_b = [
+        ("authorization", &*newest),
+        ("cookie", A),
+        ("x-csrf-token", "of-somebody-else"),
+    ];
+    add(&as_b).await;
+    add(&[("authorization", &*newest), ("cookie", B)]).await;
+
+    let asked = [
+        ("authorization", &*of("17", 1_760_000_000)),
+        ("cookie", A),
+        ("x-csrf-token", "3f9a8b7c-of-a"),
+    ];
+    let mut request = draft("https", "shop.example.com", &asked);
+    request.method = "PATCH".to_string();
+    let left = put_as(&app.state, &here, &mut request, Some("user B"), place).await;
+    let own = [
+        ("authorization", &*newest),
+        ("cookie", B),
+        ("x-csrf-token", "9c8b7a6d-of-b"),
+    ];
+    assert_eq!((request.headers, left), (headers(&own), Ok(false)));
+}
+
+#[tokio::test]
 async fn an_account_gets_its_own_header_against_forgery() {
     let app = App::new();
     let here = app.session("here").await;
@@ -1433,4 +2097,401 @@ async fn an_account_gets_its_own_header_against_forgery() {
     let mut request = draft("https", "other.example.com", &asked);
     let refused = put_as(&app.state, &here, &mut request, Some("user B"), nowhere).await;
     assert!(refused.is_err() && request.headers == headers(&asked));
+}
+
+// ── Whose a request is ──
+
+/// Headers in short: `K` is the key of an app, `S1` a cookie of a session, `D1`
+/// one of a device, `r1` one of another path, `17@1` a token of account 17 from
+/// time 1, and `at=17@1` one in a cookie.
+fn in_short(text: &str) -> Vec<HeaderRecord> {
+    let of = |text: &str| {
+        let (sub, at) = text.split_once('@').unwrap();
+        token_of(sub, 1_760_000_000 + 300 * at.parse::<i64>().unwrap())
+    };
+    let long = |number: &str| format!("{number}f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let (mut found, mut cookies) = (Vec::new(), Vec::new());
+    for word in text.split_whitespace() {
+        match word.split_at(1) {
+            ("K", number) => found.push(("X-Api-Key", long(&format!("4{number}")))),
+            ("S", number) => cookies.push(format!("session={}", long(number))),
+            ("D", number) => cookies.push(format!("device={}", long(number))),
+            ("r", number) => cookies.push(format!("refresh_token={}", long(number))),
+            ("a", token) => cookies.push(format!("at={}", of(&token[2..]))),
+            _ => found.push(("Authorization", format!("Bearer {}", of(word)))),
+        }
+    }
+    if !cookies.is_empty() {
+        found.push(("Cookie", cookies.join("; ")));
+    }
+    let lines: Vec<_> = found.iter().map(|(name, it)| (*name, &**it)).collect();
+    headers(&lines)
+}
+
+/// Who a request is of for each that asks, once `steps` came after `before`, in
+/// which it was sent: the owner, as whom it goes out, a retest, the Fuzzer, a run
+/// that began before the steps, and whose header against forgery it has.
+async fn whose(before: &str, request: &str, steps: &str) -> String {
+    let (app, place) = (App::new(), "https://shop.example.com");
+    let session = app.session("a").await;
+    let began = Utc::now() - chrono::Duration::hours(1);
+    let mut second = 0;
+    let mut sent = |host: &str, what: &str| {
+        let url = format!("https://{host}.example.com/api/me");
+        let mut record = row(&url, &[], 200, &[]);
+        record.request.headers = in_short(what);
+        second += 1;
+        record.started_at = began + chrono::Duration::seconds(second);
+        record
+    };
+    let mut captured = sent("shop", request);
+    let forgery = headers(&[("X-Csrf-Token", "of-this-request")]);
+    captured.request.headers.extend(forgery.iter().cloned());
+    let captured = (captured.id, session.store.insert(captured).await).0;
+    let captured = session.store.get(captured).await.unwrap();
+    let own = captured.editable_request();
+
+    let sign_ins = &app.state.sign_ins;
+    let mut kept = (None, None, None);
+    let all = [before, "captured", steps].join(";");
+    for step in all.split(';').map(str::trim).filter(|it| !it.is_empty()) {
+        let (does, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let (name, what) = rest.split_once(' ').unwrap_or((rest, ""));
+        match does {
+            "save" => _ = app.save(&session, name, sent("shop", what)).await.unwrap(),
+            "elsewhere" => _ = app.save(&session, name, sent("api", what)).await.unwrap(),
+            "update" => {
+                session.store.insert(sent("shop", what)).await;
+                let updated = sign_ins.update(name, Some(place), &session.store);
+                updated.await.unwrap();
+            }
+            "rename" => _ = sign_ins.rename(name, what).await.unwrap(),
+            "remove" => sign_ins.remove(name).await.unwrap(),
+            _ => {
+                let had = sign_ins.had(&own.headers, place);
+                let who = had.as_ref().and_then(|name| sign_ins.id(name, place));
+                kept = (sign_ins.carried(&own.headers, place), had, who);
+            }
+        }
+    }
+
+    // What goes out says it: the newest values of a name in the request, or the
+    // request as it was.
+    let names = sign_ins.names_for(place);
+    let goes_as = |sent: &[HeaderRecord]| {
+        let as_name = |name: &&String| {
+            let mut own = own.headers.clone();
+            renew(&mut own, &sign_ins.headers(name, place).unwrap());
+            own == sent
+        };
+        (sent != own.headers).then(|| names.iter().find(as_name).cloned())
+    };
+    let who = |name: Option<String>, sent: Option<&[HeaderRecord]>| {
+        let told = name.unwrap_or_else(|| "-".to_string());
+        match sent.and_then(goes_as) {
+            Some(sent) if sent.as_ref() != Some(&told) => format!("{told}, sent as {sent:?}"),
+            _ => told,
+        }
+    };
+
+    let mut told = vec![
+        who(sign_ins.owner(&own.headers, place), None),
+        who(sign_ins.had(&own.headers, place), None),
+    ];
+    let check = json!({
+        "control_id": captured.id, "control": "", "shows": [], "was_there": true,
+        "sign_in": kept.0, "control_sign_in": kept.0,
+    });
+    let finding = json!({
+        "id": Uuid::new_v4(), "record_id": captured.id, "found_at": Utc::now(),
+        "severity": "info", "category": "", "title": "", "detail": "", "evidence": "",
+        "host": "shop.example.com", "path": "/api/me", "check": check,
+    });
+    let finding: crate::scanner::ScannerFinding = serde_json::from_value(finding).unwrap();
+    let id = finding.id;
+    session.scanner.replace_all(vec![finding]).await;
+    let plan = crate::recheck::Plan::of(&app.state, &session, id).await;
+    let attack = plan.unwrap().attack;
+    told.push(who(attack.sign_in, Some(&attack.request.headers)));
+
+    let mut workspace = session.workspace.snapshot().await;
+    workspace.fuzzer.sign_in = kept.1;
+    session.workspace.replace_snapshot(workspace).await;
+    let fuzzer = crate::fuzzer::sign_in_of(&app.state, &session, &own, None).await;
+    let named = |id: Uuid| {
+        names
+            .iter()
+            .find(|name| sign_ins.id(name, place) == Some(id))
+            .cloned()
+    };
+    told.push(who(fuzzer.and_then(|(id, _)| named(id)), None));
+
+    // Its name is not told, so only what goes out says as whom.
+    let run = renewed(&app.state, kept.2, place, &own).await;
+    told.push(match goes_as(&run.headers) {
+        Some(name) => name.unwrap_or("mixed".to_string()),
+        None => kept.2.and_then(named).unwrap_or("-".to_string()),
+    });
+
+    let mut its_own = Vec::new();
+    for name in &names {
+        let values = sign_ins.headers(name, place).unwrap();
+        let tokens = ["x-csrf-token".to_string()];
+        let found = newest_with(&app.state, &session, name, &values, place, &tokens).await;
+        its_own.extend(found.map(|_| name.clone()));
+    }
+    told.push(match its_own.is_empty() {
+        true => "-".to_string(),
+        false => its_own.join("+"),
+    });
+    told.join(" ")
+}
+
+// Each that asks whose a request is, by all that can become of a sign-in. A
+// request that goes out as somebody else and an owner who is not are the two that
+// must never be; "-" leaves it as it was captured.
+#[tokio::test]
+async fn whose_a_request_is_whoever_asks() {
+    let (ada, ada2, nobody, visitor) = (
+        "ada ada ada ada ada ada",
+        "ada2 ada2 ada2 ada2 ada2 ada2",
+        "- - - - - -",
+        "visitor visitor visitor visitor visitor visitor",
+    );
+    // What was saved when it was sent; the request; what came after. Then the
+    // owner, as whom it goes out, a retest, the Fuzzer, a run, and the header.
+    let table = [
+        // A token that names the account.
+        ("save ada K 17@1", "K 17@1", "", ada),
+        ("save ada K 17@1", "K 17@1", "update ada K 17@2", ada),
+        ("save ada K 17@1", "K 17@1", "save ada K 17@2", ada),
+        ("save ada K 17@2", "K 17@1", "", "ada - - - - ada"),
+        ("save ada K 17@2", "K 18@1", "", nobody),
+        ("save ada K 17@1", "K 17@1", "save ada K 18@2", nobody),
+        ("save ada K 17@1", "K 17@1", "rename ada ada2", ada2),
+        (
+            "save ada K 17@1",
+            "K 17@1",
+            "rename ada ada2; update ada2 K 17@2",
+            "ada2 ada2 ada2 - ada2 ada2",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@1",
+            "rename ada ada2; update ada2 K 17@2; save ada K 18@2",
+            "ada2 ada2 ada2 - ada2 ada2",
+        ),
+        ("save ada K 17@1", "K 17@1", "remove ada", nobody),
+        (
+            "save ada K 17@1",
+            "K 17@1",
+            "remove ada; save ada K 17@3",
+            "ada - ada - - ada",
+        ),
+        (
+            "save ada K 17@1; elsewhere ada K 17@1",
+            "K 17@1",
+            "update ada K 17@2; elsewhere ada K 17@2",
+            ada,
+        ),
+        // One more value, one less, and one of somebody else beside it.
+        ("save ada K 17@1", "K 17@1", "update ada K 17@2 r2", ada),
+        (
+            "save ada K 17@1",
+            "K 17@1 r1",
+            "update ada K 17@2 r2",
+            "- - ada - ada -",
+        ),
+        (
+            "save ada K 17@1 D1",
+            "K 17@1 D1",
+            "update ada K 17@2",
+            "ada ada ada ada ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@1 at=18@1",
+            "",
+            "ada ada ada ada ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@1 at=18@1",
+            "update ada K 17@2",
+            "ada ada ada ada ada -",
+        ),
+        (
+            "save ada K 17@1; save bob K at=18@1",
+            "K 17@1 at=18@1",
+            "",
+            nobody,
+        ),
+        // A cookie that names nobody.
+        ("save ada K S1", "K S1", "", ada),
+        ("save ada K S1", "K S3", "", nobody),
+        (
+            "save ada K S1",
+            "K S1",
+            "update ada K S2",
+            "- - ada - ada -",
+        ),
+        ("save ada K S1", "K S1", "save ada K S2", "- - ada - - -"),
+        (
+            "save ada K S1",
+            "K S1 r1",
+            "update ada K S2 r2",
+            "- - ada - ada -",
+        ),
+        (
+            "save ada K S1",
+            "K S1 r1",
+            "update ada K S2 r2; update ada K S3 r3",
+            "- - ada - ada -",
+        ),
+        (
+            "save ada K S1 r1",
+            "K S1 r1",
+            "save ada K S2",
+            "- - ada - - -",
+        ),
+        (
+            "save ada K S1",
+            "K S1",
+            "rename ada ada2; update ada2 K S2",
+            "- - ada2 - ada2 -",
+        ),
+        (
+            "save ada K S1",
+            "K S1",
+            "rename ada ada2; save ada2 K S2",
+            "- - - - - -",
+        ),
+        (
+            "save ada K S1",
+            "K S1",
+            "rename ada ada2; update ada2 K S2; save ada K S3",
+            "- - ada2 - ada2 -",
+        ),
+        ("save ada K S1", "K S1", "remove ada; save ada K S3", nobody),
+        (
+            "save ada K S1",
+            "K S1",
+            "remove ada; save ada K 18@1",
+            nobody,
+        ),
+        ("save ada K S1", "K S1", "save ada K 18@1", nobody),
+        (
+            "save ada K S1; elsewhere ada K S1",
+            "K S1",
+            "update ada K S2; elsewhere ada K S2",
+            "- - ada - ada -",
+        ),
+        ("save ada K1", "K1", "save ada K2", "- - ada - - -"),
+        // It was saved under a wrong name first.
+        (
+            "save bob K S1; save bob K S3; save ada K S1",
+            "K S1",
+            "update ada K S2",
+            "- - ada - ada -",
+        ),
+        (
+            "save bob K S1; save bob K S3; save ada K S1",
+            "K S1",
+            "update ada K S2; remove ada",
+            nobody,
+        ),
+        // Both, and a page that has a part of them.
+        (
+            "save ada S1 17@1",
+            "S1 17@1",
+            "update ada S2 17@2",
+            "ada - ada - ada -",
+        ),
+        (
+            "save ada S1 17@2",
+            "S1 17@1",
+            "save ada S2 17@3",
+            "ada - - - - -",
+        ),
+        ("save ada S1 17@1", "S3 17@1", "", nobody),
+        ("save ada S1 17@1", "S1", "", "ada ada - ada ada -"),
+        (
+            "save ada S1 17@1",
+            "S1",
+            "update ada S2 17@2",
+            "ada - - - ada -",
+        ),
+        ("save ada S1 17@1", "S1 D1", "", nobody),
+        (
+            "save ada D1 at=17@1 17@1",
+            "D1 at=17@1",
+            "update ada D1 at=17@2 17@2",
+            "ada ada - ada ada ada",
+        ),
+        ("save ada S1 17@1", "S1 18@2", "save ada S2 18@1", nobody),
+        // Two accounts in one browser, or behind the key of one app.
+        ("save ada D1 17@1", "D1", "", "ada - - - - -"),
+        ("save ada D1 S1 17@1; save bob D1 S2 18@1", "D1", "", nobody),
+        (
+            "save ada D1 S1 17@1; save bob D1 S2 18@1",
+            "D1 S1",
+            "",
+            "ada ada - ada ada -",
+        ),
+        (
+            "save ada D1 S1; save bob D1 S3",
+            "D1 S3",
+            "update ada D1 S2; remove bob",
+            nobody,
+        ),
+        (
+            "save ada D1 S1; save bob D1 S3",
+            "D1 S3",
+            "update ada D1 S2; remove bob; rename ada bob",
+            nobody,
+        ),
+        (
+            "save ada 90@1 S1; save visitor2 90@1",
+            "90@1 S3",
+            "",
+            nobody,
+        ),
+        (
+            "save ada 90@1 S1",
+            "90@1 S1",
+            "remove ada; save bob 90@1 S3",
+            nobody,
+        ),
+        (
+            "save ada 90@1 S1",
+            "90@1 S1",
+            "remove ada; save ada 90@1 S3",
+            nobody,
+        ),
+    ];
+    let alone = [
+        ("save ada K S1", "K", "", "ada - - - - -"),
+        ("save ada K S1; save visitor K", "K", "", visitor),
+    ];
+    // A visitor beside them who sends the key of the app alone.
+    let beside = table
+        .iter()
+        .filter(|(_, request, ..)| request.contains('K'));
+    let beside = beside.map(|(before, request, steps, expected)| {
+        let before = format!("{before}; save visitor K");
+        (before, *request, *steps, *expected)
+    });
+    let table = table.iter().chain(&alone);
+    let table =
+        table.map(|(before, request, steps, it)| (before.to_string(), *request, *steps, *it));
+    let mut wrong = Vec::new();
+    for (before, request, steps, expected) in table.chain(beside) {
+        let told = whose(&before, request, steps).await;
+        if told != expected {
+            wrong.push(format!(
+                "{before} | {request} | {steps}\n  is {told}\n  not {expected}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

@@ -1195,7 +1195,7 @@ fn front_technologies_keep_evidence_with_each_source_origin() {
                 for evidence in &item.evidence {
                     assert_eq!(
                         evidence_origins[evidence], item.source_origin,
-                        "View source must select the evidence's own origin"
+                        "a technology's row must open a request of the evidence's own origin"
                     );
                 }
             }
@@ -2192,6 +2192,14 @@ fn a_replayed_answer_and_a_diagnostic_path_are_read() {
             Some("Sent by Template Scan."),
             5,
         ),
+        answer(
+            "f.example.com",
+            "/js/app.js.map",
+            "application/json",
+            trace,
+            Some(crate::model::SOURCE_MAP_NOTE),
+            6,
+        ),
     ]);
     let found = |origin: &str| {
         let (map, _) = store
@@ -2224,6 +2232,11 @@ fn a_replayed_answer_and_a_diagnostic_path_are_read() {
             "{scanned}"
         );
     }
+    let map = found("https://f.example.com");
+    assert!(
+        map.is_empty(),
+        "a source map has the texts of code: {map:?}"
+    );
 }
 
 // A page that is not UTF-8, as many Korean sites still serve in EUC-KR, is

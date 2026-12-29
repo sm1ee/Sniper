@@ -15,6 +15,7 @@
 sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
+sniper-cli --output compact capture http get --id <id> --source src/api/orders.ts
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
@@ -103,17 +104,21 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+`replay list`는 Replay 작업 공간 전체를 출력하며, 탭마다 요청과 응답이 들어 있습니다. `replay list --summary`는 탭마다 짧은 행만 출력합니다. 행에는 ID, 이름, 그룹, 탭을 연 주체, 메서드, URL, 마지막 상태 코드, 보낸 횟수가 있습니다.
+
 작업 공간은 앱 창과 다른 명령도 저장하며, Replay 탭도 그 안에 있습니다. `replay send`와 `fuzzer run`은 다른 쪽이 먼저 저장했으면 다시 시도합니다. 보내려던 탭이나 초안 자체가 바뀌었을 때만 `WORKSPACE_CONFLICT`로 실패하고, 이때는 아무것도 보내지 않은 상태입니다. 요청이나 공격은 나갔지만 작업 공간을 저장하지 못하면 코드는 `PARTIAL_APPLY`이고, 응답은 `error.details.record`에 있습니다(`--async`를 주면 `error.details.attack`). 이 오류 때문에 다시 보내지는 마세요.
 
 ## Findings와 이벤트 로그
 
-`findings`와 `event-log` 명령은 읽기만 하므로 `--yes`가 필요 없습니다. `findings retest`, `check-inputs`, `hide`, `unhide`는 예외입니다. 활성 세션을 읽으며, `--session-id <uuid>`를 주면 전환하지 않고 다른 세션을 읽습니다. `call`은 읽은 세션의 ID를 `meta.session_id`에 담습니다. 목록은 기본으로 최신 항목 100개를 돌려줍니다. `--limit`은 양수여야 하고 페이지 기능은 없습니다. `findings get`은 근거를 캡처된 그대로, 가리지 않고 돌려주므로 에이전트에 주거나 저장하기 전에 확인하세요.
+`findings`와 `event-log` 명령은 읽기만 하므로 `--yes`가 필요 없습니다. `findings retest`, `check-inputs`, `guess-parameters`, `hide`, `unhide`는 예외입니다. 활성 세션을 읽으며, `--session-id <uuid>`를 주면 전환하지 않고 다른 세션을 읽습니다. `call`은 읽은 세션의 ID를 `meta.session_id`에 담습니다. 목록은 기본으로 최신 항목 100개를 돌려줍니다. `--limit`은 양수여야 하고 페이지 기능은 없습니다. `findings get`은 근거를 캡처된 그대로, 가리지 않고 돌려주므로 에이전트에 주거나 저장하기 전에 확인하세요.
 
 `findings report`는 Finding을 Markdown으로 출력합니다. [Findings](http-debugging.md#findings-in-the-history)의 **Copy report**가 복사하는 것과 같습니다. 로그인에 쓰는 값과 발견된 비밀 값은 `[hidden]`으로 바꿉니다.
 
 `findings retest`는 Finding의 요청을 다시 보내고 결과를 출력합니다. `result`는 `still_there`, `not_reproduced`, `gone`, `control_same`, `signed_out` 중 하나이고, `says`는 같은 결과를 문장으로 알려 줍니다. 에이전트가 [대조 요청(control)](../../integrations/agent-panel.md#checking-a-finding)과 함께 적은 Finding에 쓸 수 있습니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--once`가 필요하고, 한 번만 보냅니다.
 
-`findings check-inputs --request <id or number>`는 [요청 메뉴](http-debugging.md#checking-the-values-of-a-request)의 <strong>Check inputs…</strong>와 같습니다. `says`가 결과이고, `values`의 항목마다 `came`이 있습니다. `came`은 `reacts`(이때 적은 Finding이 `finding`에 있습니다), `nothing`, `unclear` 중 하나입니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다.
+`findings check-inputs --request <id or number>`는 [요청 메뉴](http-debugging.md#checking-the-values-of-a-request)의 <strong>Check inputs…</strong>와 같습니다. `says`가 결과이고, `values`의 항목마다 `came`이 있습니다. `came`은 `reacts`(이때 적은 Finding이 `finding`에 있습니다), `nothing`, `unclear` 중 하나입니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다. OAST가 켜져 있으면 주소가 될 수 있는 값에는 OAST 서버의 주소도 넣어 보냅니다. `addresses`에 그런 값의 이름과 서버가 나오고, 주소를 보내지 않으면 그 이유가 나옵니다. `--dry-run`에서도 볼 수 있습니다.
+
+`findings guess-parameters --request <id or number>`는 [같은 메뉴](http-debugging.md#guessing-parameters)의 <strong>Guess parameters…</strong>와 같고, GET이나 HEAD에 씁니다. `--in headers`는 헤더를 추측합니다. `values`에는 효과가 있었던 이름이 나오고, `came`은 `changes`, `comes_back`, `unclear` 중 하나입니다. `finding`은 그 이름들을 적은 Finding입니다.
 
 `findings hide`는 Finding을 목록과 개수에서 빼며, 다시 스캔해도 돌아오지 않습니다. `findings list --hidden`은 숨긴 Finding을 보여 주고, `findings unhide`는 되돌립니다.
 

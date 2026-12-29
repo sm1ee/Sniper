@@ -1,19 +1,31 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::{body::Bytes, http::Uri, response::Html};
+use axum::{
+    body::Bytes,
+    extract::Path,
+    http::{Method, Uri},
+    response::Html,
+};
 use serde_json::json;
 use url::form_urlencoded;
 
 use super::{
-    super::tests::{App, ADA},
+    super::{
+        follow,
+        tests::{renewing, token, App, Stops, ADA},
+        Going, RUN_HEADER,
+    },
     *,
 };
-use crate::{model::HeaderRecord, runtime::RuntimeSettingsUpdate};
+use crate::{
+    model::{HeaderRecord, INPUTS_NOTE},
+    runtime::RuntimeSettingsUpdate,
+};
 
 /// What a page answers to a value, and to which request in a row.
 type Page = fn(&str, usize) -> Response;
 
-fn page(body: String) -> Response {
+pub(super) fn page(body: String) -> Response {
     Html(format!("<title>Shop</title><main>{body}</main>")).into_response()
 }
 
@@ -22,7 +34,7 @@ fn status(status: u16, body: &str) -> Response {
     (status, body.to_string()).into_response()
 }
 
-fn escaped(text: &str) -> String {
+pub(super) fn escaped(text: &str) -> String {
     let text = text.replace('&', "&amp;").replace('<', "&lt;");
     text.replace('"', "&quot;").replace('\'', "&#39;")
 }
@@ -133,12 +145,21 @@ async fn serve(page: Page) -> App {
     App::with(router).await
 }
 
-async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+pub(super) async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), request, more).await
+}
+
+pub(super) async fn run_as(
+    app: &App,
+    headers: &HeaderMap,
+    request: Uuid,
+    more: Value,
+) -> Result<Value, String> {
     let mut asked = json!({ "session_id": app.session.id(), "request": request.to_string() });
     let fields = asked.as_object_mut().unwrap();
     fields.extend(more.as_object().unwrap().clone());
     let asked = serde_json::from_value(asked).unwrap();
-    match checked(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+    match checked(Arc::clone(&app.state), &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let status = response.status().as_u16();
@@ -168,7 +189,7 @@ async fn says(app: &App, path: &str) -> (String, Vec<String>) {
 }
 
 /// The findings of Check inputs, and those of the rule for a page.
-async fn listed(app: &App) -> Vec<ScannerFinding> {
+pub(super) async fn listed(app: &App) -> Vec<ScannerFinding> {
     let mut found = app.session.scanner.snapshot(None).await;
     found.retain(|it| it.category == INPUTS || it.category == returned_input::CATEGORY);
     found
@@ -246,11 +267,30 @@ fn the_values_of_a_request() {
 
 #[tokio::test]
 async fn a_value_that_reacts_is_told_with_its_proof() {
-    let cases: [(&str, Page, &str, &str); 12] = [
+    let cases: [(&str, Page, &str, &str); 14] = [
         // `LIKE '%<q>%'`: with two quotes it looks for one, and has no result.
         (
             "/search?q=shoe",
             |q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q)),
+            "q reacts to a quote",
+            "' gives 500, '' gives 200",
+        ),
+        // A page that has the length of what it got, or that of what it is.
+        (
+            "/search?q=shoe",
+            |q, _| match between_quotes(q, '\'') {
+                Some(_) => page(format!("<p>{} letters</p>", q.len())),
+                None => sql_error(),
+            },
+            "q reacts to a quote",
+            "' gives 500, '' gives 200",
+        ),
+        (
+            "/search?q=shoe",
+            |q, _| match between_quotes(q, '\'') {
+                Some(q) => Json(json!({ "length": q.len(), "q": q })).into_response(),
+                None => sql_error(),
+            },
             "q reacts to a quote",
             "' gives 500, '' gives 200",
         ),
@@ -364,6 +404,17 @@ async fn a_value_that_reacts_is_told_with_its_proof() {
 
 // It said "Gone" of what a check had found a moment ago.
 #[tokio::test]
+async fn a_token_that_was_renewed_meanwhile_is_taken() {
+    let (app, seen) = renewing(4, |_| page("nothing of it".to_string())).await;
+    let id = app.walk("/?q=shoe", &[("cookie", &token(1))]).await;
+    run(&app, id, json!({})).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let (before, since) = seen.split_at(4);
+    assert!(before.iter().all(|it| *it == token(1)));
+    assert!(since.len() > 3 && since.iter().all(|it| *it == token(301)));
+}
+
+#[tokio::test]
 async fn a_fault_that_is_found_again_is_still_there() {
     let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;
     let id = app.walk("/search?q=shoe", &[("cookie", ADA)]).await;
@@ -415,7 +466,7 @@ async fn nothing_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let moves = "1 value unclear: the page changes by itself.";
-    let cases: [(&str, &str, Page, &str); 17] = [
+    let cases: [(&str, &str, Page, &str); 19] = [
         (
             "a search that echoes",
             "/search?q=shoe",
@@ -444,6 +495,21 @@ async fn nothing_is_written_in_doubt() {
             |q, _| match between_quotes(q, '\'') {
                 Some(_) => results("shoe"),
                 None => status(406, "Blocked"),
+            },
+            nothing,
+        ),
+        (
+            "the length of it",
+            "/a?q=shoe",
+            |q, _| page(format!("<p>{} letters</p>", q.len())),
+            nothing,
+        ),
+        (
+            "the length of it, up to a limit",
+            "/a?q=shoe",
+            |q, _| match q.len() {
+                0..=5 => page(format!("<p>{} letters</p>", q.len())),
+                _ => status(400, "Too long"),
             },
             nothing,
         ),
@@ -610,6 +676,9 @@ async fn what_can_change_data_needs_a_yes() {
         let says = format!("{name} reacts to a quote: ' gives 500, '' gives 200");
         assert_eq!(answer["values"][0]["says"], says, "{answer}");
     }
+    for (row, _) in app.sent().await {
+        assert!(row.notes.iter().any(|it| it == INPUTS_NOTE));
+    }
     let asked: CheckInputs = serde_json::from_value(json!({
         "session_id": app.session.id(), "request": "1", "can_change": true,
     }))
@@ -627,6 +696,30 @@ async fn what_can_change_data_needs_a_yes() {
     let plan = asked.plan(&app.session, &app.state).await.unwrap();
     let why = "POST can change data each time it is sent, so only the person checks its values.";
     assert_eq!(plan.refuses(true, true).unwrap(), why);
+}
+
+// It can be there, in another session: one was forgotten to be named.
+#[tokio::test]
+async fn a_request_of_another_session_is_not_called_gone() {
+    let app = serve(|q, _| results(q)).await;
+    let (session_id, request) = (app.session.id(), Uuid::new_v4().to_string());
+    let inputs = CheckInputs {
+        session_id,
+        request: request.clone(),
+        can_change: false,
+        preview: false,
+    };
+    let around = crate::access::around::TryAround {
+        session_id,
+        request,
+        preview: false,
+    };
+    let refused = [
+        inputs.plan(&app.session, &app.state).await.err(),
+        around.plan(&app.session, &app.state).await.err(),
+    ];
+    let says = Some("This session has no such request.".to_string());
+    assert_eq!(refused, [says.clone(), says]);
 }
 
 #[tokio::test]
@@ -693,6 +786,54 @@ async fn it_ends_where_the_server_has_enough() {
         assert_eq!(app.sent().await.len(), sent);
         assert!(listed(&app).await.is_empty());
     }
+}
+
+// What a value did is sure once the page has kept still to the end.
+#[tokio::test]
+async fn a_stop_writes_nothing_that_is_not_sure() {
+    // While the second value is checked, and in the last look at the page.
+    for path in ["/search?q=shoe&w=shoe", "/search?q=shoe"] {
+        let its = Stops::at(14, |_, uri, _| {
+            let query = uri.query().unwrap().as_bytes();
+            let (_, q) = form_urlencoded::parse(query).next().unwrap();
+            between_quotes(&q, '\'').map_or_else(sql_error, |q| results(&q))
+        })
+        .await;
+        let id = its.app.walk(path, &[]).await;
+        let answer = run_as(&its.app, &its.headers, id, json!({}));
+        let answer = answer.await.unwrap();
+        let why = "the check ended before it was sure";
+        let says = format!("Stopped after 14 requests. 1 value unclear: {why}.");
+        assert_eq!(answer["says"], says, "{path}: {answer}");
+        let first = &answer["values"][0];
+        assert_eq!((&first["name"], &first["says"]), (&json!("q"), &json!(why)));
+        assert!(listed(&its.app).await.is_empty(), "{path}");
+        its.went().await;
+    }
+}
+
+// Its Stop would end the run of the other window, and its end would leave the
+// other one with an id that nobody knows.
+#[tokio::test]
+async fn an_id_is_of_one_run_while_that_goes_on() {
+    let its = Stops::at(99, |_, _, _| page("shoes".to_string())).await;
+    let id = its.app.walk("/search?q=shoe", &[]).await;
+    let begin = |headers: &HeaderMap| Going::begin(&its.app.state, headers).ok();
+    let mut others = HeaderMap::new();
+    others.insert(RUN_HEADER, Uuid::new_v4().to_string().parse().unwrap());
+    let (first, other) = (begin(&its.headers).unwrap(), begin(&others).unwrap());
+    let sent = its.app.sent().await.len();
+    let again = run_as(&its.app, &its.headers, id, json!({})).await;
+    assert_eq!(again.unwrap_err(), "409 This run is still going.");
+    assert_eq!(its.app.sent().await.len(), sent);
+
+    let run = its.headers[RUN_HEADER].to_str().unwrap().parse().unwrap();
+    let state = State(Arc::clone(&its.app.state));
+    let told = follow(state, Method::POST, Path(run)).await.unwrap().0;
+    assert_eq!(told, json!({ "sent": 0, "waits": false }));
+    assert_eq!((first.is_stopped(), other.is_stopped()), (true, false));
+    drop(first);
+    assert!(begin(&its.headers).is_some());
 }
 
 #[tokio::test]

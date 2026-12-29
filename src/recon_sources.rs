@@ -1076,7 +1076,7 @@ pub async fn submit_urlscan(
     (Vec::new(), report)
 }
 
-fn entity_decode(value: &str) -> String {
+pub(crate) fn entity_decode(value: &str) -> String {
     // A deliberately small HTML/XML entity decoder. Unknown entities remain
     // literal; they never manufacture a tag or cause active content execution.
     static ENTITIES: OnceLock<Regex> = OnceLock::new();

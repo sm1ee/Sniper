@@ -25,6 +25,7 @@ use sniper::{
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth, sign_ins,
+    source_maps::{self, SourceMap},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -54,6 +55,8 @@ const BODY_PART: usize = 12_000;
 /// Bytes of one binary body in one answer, and of all that are in it.
 const BYTES_PART: usize = 256;
 const BYTES_ANSWER: usize = 2_048;
+/// Files of a source map in one answer.
+const FILES: usize = 400;
 /// Characters of one answer. Claude Code writes one of 50,000 to a file, which
 /// this agent has no tool to open.
 const ANSWER: usize = 45_000;
@@ -205,7 +208,8 @@ fn tool_list() -> Vec<Value> {
                 "id": text("Its id, where another tool gave that instead."),
                 "tab": number("A Replay tab, instead of a captured request."),
                 "request_body_from": number("Read on in the request body from this character, or byte of a binary one."),
-                "response_body_from": number("Read on in the response body from this character, or byte of a binary one."),
+                "response_body_from": number("Read on in the response body, or in the file of `source`, from this character, or byte of a binary one."),
+                "source": text("The original source, where the response is a source map or a script with its map inside: the name of a file gives its text, a part of a name lists the files with it, and \"\" those of the app."),
             }),
             &[],
         ),
@@ -721,6 +725,7 @@ struct RequestRead {
     compared_to: Option<u64>,
     request_body_from: Option<usize>,
     response_body_from: Option<usize>,
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -929,6 +934,15 @@ impl Tools {
         search.method = search.method.filter(|method| !method.trim().is_empty());
         if let Some(number) = search.request {
             return self.places(number, &search).await;
+        }
+        // It would be looked for as this text. Whether a request has the value
+        // is not told: only that the agent asks with what it was shown.
+        let asked = search.contains.iter().chain(&search.query);
+        if asked.into_iter().any(|text| text.contains(HIDDEN)) {
+            bail!(
+                "a hidden value cannot be searched for: Sniper searches what you are shown. Read the \
+                 requests with request_read: from 16 characters on, the same number is the same value"
+            );
         }
         let (mut text, matched) = self.search(&search).await?;
         if !matched && search.read_address() {
@@ -1152,6 +1166,10 @@ impl Tools {
         if read.compared_to.is_some() && part {
             bail!("`compared_to` goes with `request` or `id` alone");
         }
+        let other = read.tab.or(from_request).is_some() || read.compared_to.is_some();
+        if read.source.is_some() && other {
+            bail!("`source` goes with `request` or `id`, and `response_body_from`");
+        }
         let record = match (read.request, read.id, read.tab) {
             (Some(number), None, None) => self.record(number).await?,
             (None, Some(id), None) => self.by_id(id).await?,
@@ -1186,6 +1204,10 @@ impl Tools {
             return Ok((self.compared(&before, &record).await?, None));
         }
         read_at(sign_ins::place_of(&record));
+        if let Some(name) = &read.source {
+            let text = self.source_text(&record, name, from_response.unwrap_or(0));
+            return Ok((text.await?, None));
+        }
         let record = as_text(record);
         let number = record.sequence;
         let request = record.editable_request();
@@ -1350,6 +1372,15 @@ impl Tools {
         for header in &response.headers {
             text += &self.header_text(header);
         }
+        let map = source_maps::of(response).filter(|map| from == 0 && !map.files.is_empty());
+        if let Some(map) = &map {
+            text += &format!("\nSource map: {}. ", files_text(map));
+            text += "request_read with `source` \"\" lists them.\n";
+        }
+        // The rest of one is of no use, and can be 60 MB.
+        if map.is_some() && source_maps::is_map(response) {
+            return Ok(text);
+        }
         let body = self
             .body_text(
                 &response.body_preview,
@@ -1371,6 +1402,50 @@ impl Tools {
             text += &self.header_text(trailer);
         }
         Ok(text)
+    }
+
+    /// The files of the source map that a response has, or the text of one.
+    async fn source_text(
+        &self,
+        record: &TransactionRecord,
+        name: &str,
+        from: usize,
+    ) -> Result<String> {
+        let map = record.response.as_ref().and_then(source_maps::of);
+        let map = map.context("this response has no source map")?;
+        let of = format!("#{} {}", record.sequence, cut(&record.path, 300));
+        if let Some(file) = map.files.iter().find(|file| file.name == name) {
+            self.step(&format!("Read {}", cut(name, 300)), Some(record.id), None)
+                .await;
+            let (utf8, field) = (BodyEncoding::Utf8, "response_body_from");
+            let text = file.text.as_deref().unwrap_or_default();
+            let text = self.body_text(text, &utf8, false, from, field).await?;
+            return Ok(format!("{name}, in the source map of {of}\n\n{text}"));
+        }
+        let read = format!("Read the files of {}", cut(&record.path, 300));
+        self.step(&read, Some(record.id), None).await;
+        let listed = map
+            .files
+            .iter()
+            .filter(|it| !name.is_empty() || !it.library);
+        let listed = listed.map(|file| format!("{} ({})\n", file.name, file.size));
+        // Looked through as the agent sees them, like all that it searches.
+        let listed = self.hide(&listed.collect::<String>()).await?;
+        let part = name.to_lowercase();
+        let listed = listed
+            .lines()
+            .filter(|it| it.to_lowercase().contains(&part));
+        let listed: Vec<_> = listed.collect();
+        let mut text = format!("Source map of {of}: {}.\n", files_text(&map));
+        text += &match listed.len() {
+            0 if !name.is_empty() => format!("No file has “{name}” in its name.\n"),
+            count if count > FILES => {
+                format!("{FILES} of {count} are here: more of a name in `source` gives the rest.\n")
+            }
+            _ => String::new(),
+        };
+        let shown = &listed[..listed.len().min(FILES)];
+        Ok(format!("{text}\nName (bytes)\n{}", shown.join("\n")))
     }
 
     /// One part of a body, which says how to read on.
@@ -1485,16 +1560,17 @@ impl Tools {
         Ok(shown.collect())
     }
 
-    async fn map(&self, origin: Option<String>) -> Result<ServiceMap> {
+    /// Also says how many bodies the map has yet to read.
+    async fn map(&self, origin: Option<String>) -> Result<(ServiceMap, usize)> {
         let mut query = vec![("all_rows".to_string(), "true".to_string())];
         query.extend(origin.map(|origin| ("origin".to_string(), origin)));
         let path = format!("/api/target/service-map?{}", encode_query(query));
-        self.get(&session_query_path(&path, Some(self.session)))
-            .await
+        let path = session_query_path(&path, Some(self.session));
+        read_service_map_to_its_end(&self.api, &self.api.long_client, &path, None).await
     }
 
     async fn service_map(&self, read: ServiceMapRead) -> Result<String> {
-        let map = match &read.origin {
+        let (map, waiting) = match &read.origin {
             None => self.map(None).await?,
             Some(asked) => {
                 // The server takes an origin in one spelling, with no default
@@ -1503,9 +1579,9 @@ impl Tools {
                     Some(origin) => Some(self.map(Some(origin)).await?),
                     None => None,
                 };
-                match map.filter(|map| !map.origins.is_empty()) {
+                match map.filter(|(map, _)| !map.origins.is_empty()) {
                     Some(map) => map,
-                    None => bail!(no_origin_text(asked, self.map(None).await?.origins)),
+                    None => bail!(no_origin_text(asked, self.map(None).await?.0.origins)),
                 }
             }
         };
@@ -1521,13 +1597,18 @@ impl Tools {
             let read = |origin: &str| map.origins.iter().any(|it| it.origin == origin);
             named.endpoints.retain(|it| read(&it.origin));
             let origin = |url: &str| sniper::service_map::canonical_origin(url);
-            named
-                .scripts
-                .retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
+            for all in [&mut named.scripts, &mut named.maps] {
+                all.retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
+            }
         }
         self.step("Read the service map", None, None).await;
         let named = not_called_text(&named, whole) + &not_loaded_text(&named);
-        Ok(map_text(&map, &runtime, whole) + &named)
+        // First, as a long answer is cut at its end.
+        let missing = match waiting {
+            0 => String::new(),
+            _ => format!("Bodies that are not read yet: {waiting}. Products and their versions can be missing; read the map again for the rest.\n"),
+        };
+        Ok(missing + &map_text(&map, &runtime, whole) + &named)
     }
 
     async fn findings_read(&self, read: FindingsRead) -> Result<String> {
@@ -2619,7 +2700,37 @@ fn not_called_text(list: &NotCalledList, whole: bool) -> String {
 }
 
 fn not_loaded_text(list: &NotCalledList) -> String {
-    let scripts = &list.scripts;
+    let (scripts, maps) = (&list.scripts, list.maps.len());
+    let mut text = scripts_text(list, scripts);
+    if maps > 0 {
+        let guessed = list.maps.iter().filter(|it| it.guessed).count();
+        text += &format!(
+            "\nSource maps, with the original source, that action target.service_map.scripts.get \
+             can also get: {maps}{}.\n",
+            match guessed {
+                0 => String::new(),
+                _ => format!(", {guessed} of them a guess"),
+            }
+        );
+    }
+    text
+}
+
+/// What a source map has, in a few words.
+fn files_text(map: &SourceMap) -> String {
+    let libraries = map.files.iter().filter(|file| file.library).count();
+    let own = map.files.len() - libraries;
+    let mut text = format!("files of the app: {own}, of libraries: {libraries}");
+    if map.without_text > 0 {
+        text += &format!(", without their text: {}", map.without_text);
+    }
+    if map.partial {
+        text += ", and its end is missing";
+    }
+    text
+}
+
+fn scripts_text(list: &NotCalledList, scripts: &[sniper::not_called::NotLoaded]) -> String {
     if scripts.is_empty() {
         return String::new();
     }

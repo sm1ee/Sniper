@@ -821,6 +821,35 @@ async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
     }
 }
 
+// HTTP/2 lets a client say its site in `Host` alone. The site of the tunnel went
+// out as `:authority` beside that, and a server goes by `:authority`.
+#[tokio::test]
+async fn a_call_without_an_authority_goes_to_the_site_of_its_host() {
+    let origin = origin(false, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-host-alone").await;
+    let mut stream = tunnel(proxy, origin).await;
+    let asks = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/echo.Echo/Missing"),
+        ("host", "shop.example.com"),
+        ("content-type", "application/grpc"),
+    ];
+    let mut call = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    call.extend(frame(SETTINGS, 0, 0, &[]));
+    call.extend(head(END_STREAM, 1, &asks));
+    stream.write_all(&call).await.unwrap();
+    let answered = |record: &TransactionRecord| record.response.is_some();
+    let record = record_that(&state, "/echo.Echo/Missing", answered).await;
+    let answer = record.response.unwrap().headers;
+    let read = |name: &str| Some(&*answer.iter().find(|it| it.name == name)?.value);
+    let named = format!("shop.example.com:{}", origin.port());
+    assert_eq!(read("x-authority"), Some(&*named));
+    assert_eq!(read("x-host"), None);
+    let says = format!("Sent as :authority {named}.");
+    assert!(record.notes.contains(&says), "{:?}", record.notes);
+}
+
 /// An upstream proxy that leads every tunnel to `origin`, answers any other
 /// request itself, and tells what it was asked for.
 async fn chain_to(origin: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<String>) {
@@ -1066,6 +1095,19 @@ async fn a_call_with_much_metadata_passes() {
     assert_eq!(answer.trailers().unwrap().get("x-large"), Some(&large));
     let record = record_for(&state, "/echo.Echo/Unary").await;
     assert_eq!(record.response_trailers.len(), 3);
+
+    // And from Replay.
+    let request = EditableRequest::from_message_record(
+        &record.scheme,
+        &record.host,
+        &record.method,
+        &record.path,
+        &record.request,
+    );
+    let sent = send_replay_request(state, request, None, Some(record.id), None);
+    let replayed = soon("the answer", sent).await.unwrap();
+    assert_eq!(replayed.status, Some(200), "{:?}", replayed.notes);
+    assert_eq!(replayed.response_trailers, record.response_trailers);
 }
 
 #[tokio::test]
@@ -1406,4 +1448,113 @@ async fn an_answer_that_breaks_off_says_why_as_the_server_did() {
     let noted = |record: &TransactionRecord| !record.notes.join("").contains("still");
     let record = record_that(&state, "/echo.Echo/Unary", noted).await;
     assert!(record.cut_off().is_some(), "{:?}", record.notes);
+}
+
+// hyper tells of a stream that its server cancels as of one that ended: an
+// answer without its last bytes stood in its row as a whole one.
+#[tokio::test]
+async fn an_answer_that_is_cancelled_is_none_that_came_whole() {
+    const LONG: [(&str, &str); 2] = [(":status", "200"), ("content-length", "700")];
+    const WHOLE: [(&str, &str); 2] = [(":status", "200"), ("content-length", "6")];
+    // Many answers do not say how long they are.
+    const UNTOLD: [(&str, &str); 1] = [(":status", "200")];
+    fn part(stream: u32) -> Vec<u8> {
+        frame(DATA, 0, stream, b"a part")
+    }
+    fn end(stream: u32) -> Vec<u8> {
+        frame(DATA, END_STREAM, stream, b"a part")
+    }
+    // SETTINGS that let more of each request come.
+    fn more() -> Vec<u8> {
+        frame(SETTINGS, 0, 0, &[0, 4, 0, 32, 0, 0])
+    }
+    let answers: [(fn(u32) -> Vec<u8>, &str); 9] = [
+        (
+            |id| [head(0, id, &LONG), part(id), reset(id, 8)].concat(),
+            "6 of 700 bytes",
+        ),
+        (
+            |id| [head(0, id, &UNTOLD), part(id), reset(id, 8)].concat(),
+            "after 6 bytes",
+        ),
+        (
+            |id| [head(0, id, &UNTOLD), part(id), reset(id, 0)].concat(),
+            "after 6 bytes",
+        ),
+        (
+            |id| [head(0, id, &LONG), reset(id, 8)].concat(),
+            "0 of 700 bytes",
+        ),
+        (|id| [head(0, id, &WHOLE), end(id)].concat(), ""),
+        // It wants no more of the request.
+        (
+            |id| [head(0, id, &UNTOLD), end(id), reset(id, 0)].concat(),
+            "",
+        ),
+        (
+            |id| [head(0, id, &WHOLE), part(id), reset(id, 0)].concat(),
+            "",
+        ),
+        (|id| head(END_STREAM, id, &UNTOLD), ""),
+        // The rest of a long request is about to go out when it comes.
+        (
+            |id| [more(), head(0, id, &UNTOLD), end(id), reset(id, 0)].concat(),
+            "",
+        ),
+    ];
+    let (state, proxy) = start_proxy("h2-cancelled").await;
+    for (at, (answer, expected)) in answers.into_iter().enumerate() {
+        let origin = origin_by_hand(answer).await;
+        let mut channel = speak_http2(tunnel(proxy, origin).await).await;
+        let path = format!("/echo.Echo/Unary{at}");
+        let mut ask = unary(origin, &format!("Unary{at}"));
+        let uri = ask.uri().to_string().replace("https:", "http:");
+        *ask.uri_mut() = uri.parse().unwrap();
+        let answer = soon("the answer", channel.send_request(ask)).await.unwrap();
+        let mut answer = answer.into_body();
+        let came = loop {
+            match soon("the end", answer.frame()).await {
+                Some(Ok(_)) => {}
+                Some(Err(_)) => break false,
+                None => break true,
+            }
+        };
+        assert_eq!(came, expected.is_empty(), "{at}: the client");
+        let relayed = record_that(&state, &path, |_| true).await;
+        let request = EditableRequest::from_message_record(
+            &relayed.scheme,
+            &relayed.host,
+            &relayed.method,
+            &relayed.path,
+            &relayed.request,
+        );
+        let replay = |request: EditableRequest| {
+            let http2 = Some("HTTP/2".to_string());
+            let sent = send_replay_request(state.clone(), request, None, Some(relayed.id), http2);
+            async move { soon("the replay", sent).await.unwrap() }
+        };
+        let replayed = replay(request.clone()).await;
+        // One that the server does not take in full.
+        let mut long = request;
+        long.body = "x".repeat(1 << 20);
+        (long.headers).retain(|it| !it.name.eq_ignore_ascii_case("content-length"));
+        let uploaded = replay(long).await;
+        // Beside one, a cancelled answer looks as a whole one does.
+        let told = Some(expected).filter(|it| it.contains(" of "));
+        for (what, record, expected) in [
+            ("relayed", &relayed, expected),
+            ("replayed", &replayed, expected),
+            ("uploaded", &uploaded, told.unwrap_or_default()),
+        ] {
+            let why = record.cut_off().unwrap_or_default();
+            assert_eq!(why.is_empty(), expected.is_empty(), "{at}, {what}: {why}");
+            assert!(why.contains(expected), "{at}, {what}: {why}");
+            let response = record.response.as_ref().unwrap();
+            assert_eq!(
+                response.preview_truncated,
+                !expected.is_empty(),
+                "{at}, {what}"
+            );
+        }
+    }
 }

@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, agentController: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  const context = vm.createContext({ console, agentController: null, _historySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
@@ -36,6 +36,12 @@ function loadFunctions(names, globals = {}) {
     if (globals.state) globals.state.historyHiddenColumns ??= [], globals.state._historyColumnsGone ??= [];
     context.HISTORY_COLUMNS_THAT_GO ??= [];
   }
+  // The response pane of HTTP also shows the files of a source map, and the
+  // start of a body that the editor cannot take whole.
+  if (names.some(name => ["renderMessagePanes", "renderViewTabs", "buildMessagePresentation", "shownHistoryResponseView"].includes(name))) {
+    names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
+    context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
+  }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {
     names = [...new Set([...names, ...["clamp", "sanitizeReplayRequestPercent", "applyReplayArrangement", "centreWithin"].filter(name => !(name in globals))])];
@@ -54,6 +60,13 @@ function loadFunctions(names, globals = {}) {
   if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
     context.askAboutUnsavedEdits ??= () => false;
   }
+  // So does the browser, before its tab closes.
+  if (names.includes("flushWorkspaceStateOnUnload") && !names.includes("sessionsWithUnsavedEdits")) {
+    context.sessionsWithUnsavedEdits ??= () => [];
+  }
+  if (names.includes("askAboutUnsavedEdits")) names = [...new Set([...names, "sessionsWithUnsavedEdits"])];
+  // A tool without a result says why.
+  if (names.includes("markEmptyDecoderOutputs")) names = [...new Set([...names, "decoderOutputsNote"])];
   // An empty response pane of Replay says whether the request changed since.
   if (["renderReplay", "renderReplayEmptyResponse", "renderReplayResponseOnly", "clearReplayResponseForDraftChange", "keepUnsentReplayEdit", "sendReplay"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent"].filter(name => !(name in globals))])];
@@ -83,7 +96,11 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("renderSequencePanel") && !names.includes("keepSequencePaste")) names = [...names, "keepSequencePaste"];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
     names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
-      "followSequenceStepEdit", "setSequenceStepScheme", "defaultHttpPortForScheme", "urlTargetOfEdit", "requestUrlTarget"])];
+      "followSequenceStepEdit", "setSequenceStepScheme", "setSequenceStepServer", "isLikelyIpv6Literal", "validateManualRepeaterTargetInput", "explicitAuthorityPort", "normalizeFuzzerTargetOverride", "normalizeRepeaterTargetInput", "authorityToTargetState", "normalizePortValue", "stripIpv6Brackets", "defaultHttpPortForScheme", "urlTargetOfEdit", "requestUrlTarget"])];
+  }
+  // A new draft of the Fuzzer asks whose sign-in it has.
+  if (["openFuzzerFromReplay", "openFuzzerFromRecord", "openFuzzerFromPacket", "readFuzzerSavedRun"].some(name => names.includes(name)) && !("nameFuzzerSignIn" in globals)) {
+    names = [...new Set([...names, "nameFuzzerSignIn"])];
   }
   if (["resetFuzzer", "confirmFuzzerReset"].some(name => names.includes(name))) names = [...new Set([...names, "openedFuzzerBase"])];
   if (names.includes("updateFuzzerRequestText")) {
@@ -398,6 +415,7 @@ function loadFunctions(names, globals = {}) {
   context.paneMenuPlace ??= () => null;
   context.hidePortNotes ??= () => {};
   context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
+  context.HISTORY_ONLY_TUNNELS = appSource.match(/const HISTORY_ONLY_TUNNELS = "([^"]+)"/)?.[1];
   context.HISTORY_BODY_HITS_MAX = 5000;
   // Forward and the queue's menu read a held message from its editor, and
   // whatever changes the selection keeps an edit that is there.

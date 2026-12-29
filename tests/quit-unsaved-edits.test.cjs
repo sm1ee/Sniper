@@ -90,3 +90,29 @@ test("an update asks before it starts, and its own saves do not ask", async () =
   assert.equal(went, 1);
   assert.equal(f.context.askAboutUnsavedEdits("Update", () => {}), false);
 });
+
+// `sniper` in a browser tab has no quit to stop: the tab closed over the edits.
+test("a browser tab asks before it closes over unsaved edits, and its connections stay while it does", () => {
+  const leave = (change, { type = "beforeunload", ipc } = {}) => {
+    const f = fixture(), event = { type, asked: false, preventDefault() { this.asked = true; } };
+    let ended = 0;
+    change(f);
+    const context = loadFunctions(["flushWorkspaceStateOnUnload", "requestWorkspaceUnloadPrompt", "sessionsWithUnsavedEdits", "currentUnsavedEdits"], {
+      state: f.state, unsavedEdits: f.unsavedEdits, currentSessionId: () => "a", proxySettingsDirty: () => Boolean(f.state.settingsDirty),
+      window: { clearTimeout() {}, ipc },
+      wsTranscriptSaveTimer: null, wsTranscriptFirstDirtyAt: 0, workspaceSaveConflictPending: false, workspaceLoaded: true,
+      workspaceSaveDirty: false, workspaceSaveTimer: null, workspaceSaveInFlight: false, WORKSPACE_UNLOAD_UNSAVED_MESSAGE: "Unsaved edits",
+      syncReplayDraftsBeforeWorkspaceClose() {}, disconnectWsReplayTabsOnUnload() { ended += 1; },
+    });
+    context.flushWorkspaceStateOnUnload(event);
+    return [event.asked, ended];
+  };
+  assert.deepEqual(leave(() => {}), [false, 0]);
+  assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }), [true, 0]);
+  assert.deepEqual(leave((f) => { f.state.matchReplaceDirty = true; }), [true, 0]);
+  assert.deepEqual(leave((f) => { f.state.settingsDirty = true; f.state.proxySettingsFilled = new Map(); }), [true, 0]);
+  assert.deepEqual(leave((f) => { f.unsavedEdits.set("b", { rules: {} }); }), [true, 0]);
+  assert.deepEqual(leave((f) => { f.unsavedEdits.set("deleted", { rules: {} }); }), [false, 0]);
+  assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }, { ipc: {} }), [false, 0], "the desktop app asks by itself");
+  assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }, { type: "pagehide" }), [false, 1]);
+});

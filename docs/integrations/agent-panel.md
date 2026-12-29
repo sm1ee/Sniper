@@ -243,6 +243,7 @@ The card of a check of a change shows the write, whom it goes out as, and the GE
 tells whether it took effect. The card for ways around a 403 shows the refused request
 and how many requests go out at most. The card for a check of inputs shows the request,
 the names of its values and the most requests. The agent can check a GET or HEAD alone.
+The card for guessed parameters shows the request, how many names, and the most requests.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -275,7 +276,7 @@ reads could try to talk it into that.
 - Hiding a finding
 - A check of a change, which sends a write as another account
 - Trying ways around a 401 or 403
-- Checking the inputs of a request
+- Checking the inputs of a request, and guessing its parameters
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 
@@ -325,7 +326,9 @@ characters or more the same number is the same value, so the agent can tell whet
 A shorter one has another number at each place, beginning with 0, because a guess with the number of the real one would
 tell it. A comparison of two responses leaves the short ones out. It also hides a value whose name says that
 it signs in, such as `access_token`, `password`, `client_secret` or `api_key`, in a
-URL, JSON, a form or a header of its own name, and an AWS secret key beside its id.
+URL, JSON, XML, a form or a header of its own name, and an AWS secret key beside its id.
+In a list such as `tokens` and in a script, as in `setItem("access_token", "…")`, it
+hides what looks random, as words and names stand there too.
 The name stays, and so do labels and places to fill in, such as `{{token}}`.
 A sign-in you saved in Sniper the agent can put on a request by its name, for the
 hosts it was saved for. It cannot save, update, rename or remove one. A request of
@@ -375,6 +378,8 @@ is one, which the agent sees when it reads that request.
 
 Sniper keeps the conversation and the one before it in the session's folder,
 beside the traffic, with their images and files, and deletes them with the session.
+It writes them every ten seconds while the agent works, so if Sniper is killed the
+conversation is there up to then, and says that Sniper ended.
 What the agent may do is not kept: after a restart it asks before sending. OMP and OpenCode also save each conversation, so Sniper has
 OpenCode delete it and removes OMP's file when the program ends. If Sniper is
 killed, OpenCode's copy stays in its list of sessions. OMP puts a copy of each

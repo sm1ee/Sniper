@@ -1217,3 +1217,18 @@ for (const kind of ['legacy', 'CodeMirror']) test(`passive ${kind} sync cannot r
   assert.equal(f.context.syncActiveHttpReplayDraftFromDom(), true);
   assert.equal(f.old.requestText, original); assert.equal(f.old.httpVersionMode, 'HTTP/1.1'); assert.equal(f.requests.length, 1);
 });
+
+// Replay is drawn when somebody goes to it. Until then its fields are blank,
+// or those of the session that was left, and none of that is an edit.
+for (const [leaves, leave] of [
+  ['the window closes', (f) => { vm.runInContext(source('syncActiveHttpReplayDraftFromDom'), f.context); f.context.syncActiveHttpReplayDraftFromDom(); }],
+  ['another tab is opened', (f) => f.context.preserveActiveHttpReplayDraftBeforeNavigation(f.context.getActiveReplayTab(), 'switching tabs')],
+]) test(`a tab that was not drawn since its session was opened keeps its request when ${leaves}`, async () => {
+  const f = setup(); f.dashboard();
+  const { pending } = await f.start('view'); f.succeed(0, {}); assert.equal(await pending, undefined);
+  const tab = f.context.getActiveReplayTab();
+  const kept = () => plain([tab.requestText, tab.targetScheme, tab.targetHost, tab.targetPort, tab.targetManuallyEdited]);
+  const before = kept(); assert.notEqual(tab.requestText, '');
+  leave(f);
+  assert.deepEqual(kept(), before);
+});

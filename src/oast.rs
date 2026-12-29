@@ -530,6 +530,28 @@ impl OastStore {
         }
     }
 
+    /// The domain that payloads are made under now, or why none can be made: the
+    /// end of a sentence.
+    pub(crate) async fn payload_domain(&self) -> Result<String, &'static str> {
+        let config = self.config.read().await;
+        if !config.enabled || config.server_url.is_empty() {
+            return Err("OAST is off in Capture ▸ Settings");
+        }
+        if config.provider != OastProvider::Custom
+            && !self.registration_matches_config(&config).await
+        {
+            return Err("this session has no registration at the OAST server");
+        }
+        Ok(extract_domain(&config.server_url))
+    }
+
+    /// The callbacks that a payload brought.
+    pub(crate) async fn calls_of(&self, payload: &OwnPayload) -> Vec<OastCallback> {
+        let entries = self.entries.read().await;
+        let its = entries.iter().filter(|it| payload.is_called_by(it));
+        its.cloned().collect()
+    }
+
     /// Why the last poll or registration failed, if it did and the server and
     /// token are still the ones it was sent with.
     pub async fn last_failure(&self) -> Option<String> {
@@ -944,6 +966,65 @@ pub async fn generate_payload(store: &OastStore) -> Option<(String, String)> {
             }
         }
     }
+}
+
+/// A payload whose callbacks are told from those of every other one.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnPayload {
+    /// A host name.
+    pub(crate) host: String,
+    /// An address, without its scheme.
+    pub(crate) address: String,
+    mark: String,
+    /// The mark stands in what the server received, not in its id.
+    in_data: bool,
+}
+
+impl OwnPayload {
+    /// Whether one of its addresses is at the host of a request.
+    pub(crate) fn is_at(&self, host: &str) -> bool {
+        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+        let of_address = self.address.split('/').next().unwrap_or_default();
+        [&self.host, of_address]
+            .iter()
+            .any(|it| it.eq_ignore_ascii_case(host))
+    }
+
+    fn is_called_by(&self, callback: &OastCallback) -> bool {
+        match self.in_data {
+            true => callback.raw_data.to_ascii_lowercase().contains(&self.mark),
+            false => callback
+                .correlation_id
+                .trim()
+                .eq_ignore_ascii_case(&self.mark),
+        }
+    }
+}
+
+pub(crate) async fn own_payload(store: &OastStore) -> Option<OwnPayload> {
+    let (_, host) = generate_payload(store).await?;
+    // BOAST files all calls of a session under one id, wherever that stands.
+    let in_data = store.get_config().await.provider == OastProvider::Boast;
+    let (mark, host, address) = match in_data {
+        true => {
+            let mark = random_hex(13);
+            (
+                mark.clone(),
+                format!("{mark}.{host}"),
+                format!("{host}/{mark}"),
+            )
+        }
+        false => {
+            let mark = host.split('.').next().unwrap_or_default().to_string();
+            (mark, host.clone(), format!("{host}/"))
+        }
+    };
+    Some(OwnPayload {
+        host,
+        address,
+        mark,
+        in_data,
+    })
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1620,12 +1701,17 @@ pub fn start_oast_poller_for_state(state: Arc<AppState>) -> tokio::task::JoinHan
     tokio::spawn(run_oast_poller_for_state(state))
 }
 
-pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
-    let client = reqwest::Client::builder()
+/// What polls an OAST server.
+pub(crate) fn client() -> reqwest::Client {
+    reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(Duration::from_secs(15))
         .build()
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
+    let client = client();
 
     let mut prev_session_id: Option<Uuid> = None;
     let mut prev_provider: Option<OastProvider> = None;
@@ -1982,22 +2068,22 @@ fn oast_poll_target_still_current(latest: &OastConfig, polled: &OastConfig) -> b
         && latest.token == polled.token
 }
 
-/// Polls a session's own Interactsh registration once and files what came
-/// in its store. The shared poller polls only the active session; a Template
-/// Scan still waiting on callbacks in another one calls this itself.
-pub(crate) async fn poll_session_interactsh(
-    session: &Arc<SessionContext>,
-    client: &reqwest::Client,
-) {
+/// Polls the OAST server of a session once and files what came in its store. The
+/// shared poller polls only the active session; a Template Scan still waiting on
+/// callbacks in another one calls this itself, and so does Check inputs.
+pub(crate) async fn poll_session(session: &Arc<SessionContext>, client: &reqwest::Client) {
     let config = session.oast.get_config().await;
-    if !config.enabled
-        || config.provider != OastProvider::Interactsh
-        || !session.oast.registration_matches_config(&config).await
-    {
+    if session.oast.payload_domain().await.is_err() {
         return;
     }
     let generation = session.oast.clear_generation();
-    let poll = poll_interactsh_from_store(&session.oast, &config, client).await;
+    let poll = match config.provider {
+        OastProvider::Interactsh => {
+            poll_interactsh_from_store(&session.oast, &config, client).await
+        }
+        OastProvider::Boast => poll_boast(&session.oast, &config, client).await,
+        OastProvider::Custom => poll_custom(&config, client).await,
+    };
     note_poll(session, &config, &poll).await;
     if poll.unregistered {
         let then = "and gets a new one when the proxy records into it again";
@@ -2541,7 +2627,7 @@ mod tests {
         for (second, listed) in [(1, 1), (2, 2)] {
             let at = format!("2026-01-02T03:04:0{second}.5Z");
             next.lock().unwrap().push(interaction(request, &at));
-            poll_session_interactsh(&session, &client).await;
+            poll_session(&session, &client).await;
             assert_eq!(session.oast.count().await, listed, "after call {second}");
         }
         let restored = OastStore::new(16);
@@ -2552,7 +2638,7 @@ mod tests {
         next.lock()
             .unwrap()
             .push(interaction(request, "2026-01-02T03:04:07Z"));
-        poll_session_interactsh(&session, &client).await;
+        poll_session(&session, &client).await;
         assert_eq!(session.oast.count().await, 1, "after Clear");
 
         server.abort();
@@ -2570,7 +2656,7 @@ mod tests {
             interaction("GET /3 HTTP/1.1", "yesterday"),
         ]);
 
-        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+        poll_session(&session, &reqwest::Client::new()).await;
 
         let received: Vec<_> = session.oast.list(None).await;
         assert_eq!(received.len(), 3);
@@ -2599,7 +2685,7 @@ mod tests {
             .unwrap()
             .push(interaction(&posted, "2026-01-02T03:04:05Z"));
 
-        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+        poll_session(&session, &reqwest::Client::new()).await;
 
         let restored = OastStore::new(16);
         restored.restore(session.oast.snapshot().await).await;
@@ -2626,7 +2712,7 @@ mod tests {
             )
         }));
 
-        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+        poll_session(&session, &reqwest::Client::new()).await;
 
         assert_eq!(session.oast.count().await, 5_000);
 
@@ -2645,7 +2731,7 @@ mod tests {
         .await;
         let (state, _) = state_with_interactsh(&url).await;
         let session = state.session().await;
-        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+        poll_session(&session, &reqwest::Client::new()).await;
         server.abort();
 
         let events = oast_events(&session).await;
@@ -2661,7 +2747,7 @@ mod tests {
         .await;
         let (state, _) = state_with_interactsh(&url).await;
         let session = state.session().await;
-        poll_session_interactsh(&session, &reqwest::Client::new()).await;
+        poll_session(&session, &reqwest::Client::new()).await;
 
         let events = oast_events(&session).await;
         assert_eq!(events.len(), 1, "{events:?}");
@@ -2689,6 +2775,52 @@ mod tests {
             !oast_endpoint_url("https://interact.example.test", "deregister", &[])
                 .contains("token=")
         );
+    }
+
+    #[tokio::test]
+    async fn a_payload_of_its_own_is_told_by_its_callbacks() {
+        let call = |id: &str, data: &str| OastCallback {
+            correlation_id: id.to_string(),
+            raw_data: data.to_string(),
+            ..callback("http")
+        };
+        let store = OastStore::new(10);
+        assert!(own_payload(&store).await.is_none());
+        store
+            .pretend_interactsh("https://oast.example.com", &"c".repeat(20))
+            .await;
+        let [one, two] = [own_payload(&store).await, own_payload(&store).await].map(Option::unwrap);
+        assert_eq!(one.address, format!("{}/", one.host));
+        let id = one.host.strip_suffix(".oast.example.com").unwrap();
+        let its = call(&id.to_ascii_uppercase(), "");
+        assert!(one.is_called_by(&its) && !two.is_called_by(&its));
+        assert!(one.is_at(&format!("{}:443", one.host)) && !one.is_at(&two.host));
+
+        // One id for all, so only what the server received tells them apart.
+        let config = OastConfig {
+            provider: OastProvider::Boast,
+            ..store.get_config().await
+        };
+        store.update_config(config).await;
+        assert!(store.payload_domain().await.is_err());
+        let state = RegistrationState::Boast {
+            server_url: "https://oast.example.com".to_string(),
+            secret: "secret".to_string(),
+            id: "session".to_string(),
+        };
+        store.set_registration(state).await;
+        assert_eq!(store.payload_domain().await.unwrap(), "oast.example.com");
+        let [one, two] = [own_payload(&store).await, own_payload(&store).await].map(Option::unwrap);
+        let path = one.address.strip_prefix("session.oast.example.com/");
+        let its = call("session", &format!("GET /{} HTTP/1.1", path.unwrap()));
+        assert!(one.is_called_by(&its) && !two.is_called_by(&its));
+        let its = call(
+            "session",
+            &format!("GET / HTTP/1.1\r\nHost: {}\r\n", one.host),
+        );
+        assert!(one.is_called_by(&its) && !two.is_called_by(&its));
+        assert!(!one.is_called_by(&call("session", "GET / HTTP/1.1")));
+        assert!(one.is_at("session.oast.example.com") && one.is_at(&one.host));
     }
 
     #[test]
@@ -3340,7 +3472,8 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(30), register_started_rx)
+        // A debug build takes seconds to make the RSA key that is registered.
+        tokio::time::timeout(Duration::from_secs(120), register_started_rx)
             .await
             .expect("registration request should start")
             .expect("registration signal should be delivered");

@@ -88,8 +88,8 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   distinto a los demás.
 - `src/import.rs`, `src/import/`: archivos que una persona importa en una
   sesión. Las peticiones de un archivo HAR o de Save items de Burp entran en el
-  almacén como capturadas, y los endpoints de una definición de API, en la lista
-  de los que nadie llamó.
+  almacén como capturadas, y los endpoints de una definición de API o de un
+  esquema GraphQL, en la lista de los que nadie llamó.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` elige
   una petición por endpoint, `access.rs` la envía como cada cuenta y
   `verdict.rs` juzga las respuestas con `response_changes.rs`. `cache.rs`
@@ -103,7 +103,13 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   la forma solo cuenta como vía de paso si las dos reciben respuestas distintas.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Cada valor de una
   petición sale con un signo y con dos. Solo lo que lee el signo como algo más
-  que texto responde al primero de otra forma que al segundo.
+  que texto responde al primero de otra forma que al segundo. Con OAST activado,
+  un valor que puede ser una dirección sale también con una del servidor OAST, y
+  un callback demuestra la llamada.
+- `src/access/params.rs`: Guess parameters, en el diálogo de Check inputs. Cada
+  petición lleva muchos nombres, y un grupo que recibe otra respuesta se divide
+  por la mitad hasta que queda un nombre. Otro inventado a su lado demuestra que
+  no ocurre lo mismo con cualquiera.
 - `src/at_once.rs`, `web/at-once.js`: Send at once de Replay. Cada petición sale
   como la envía Replay, y un hook en el reqwest incluido en el repositorio
   retiene su final hasta que están las demás.

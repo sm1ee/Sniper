@@ -403,6 +403,19 @@ pub struct Unread {
     pub files: Vec<File>,
 }
 
+impl Unread {
+    fn said(self) -> What {
+        What::You {
+            message: self.from.is_some().then_some(self.id),
+            text: self.text,
+            from: self.from,
+            about: self.about,
+            pictures: self.pictures,
+            files: self.files,
+        }
+    }
+}
+
 /// The person's answer to a request that waits.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -527,9 +540,17 @@ impl Conversation {
     }
 
     fn said(&self) -> Said {
+        let mut items: Vec<_> = self.items.iter().map(|item| item.what.clone()).collect();
+        // Read again only when Sniper ended in the turn: it is written once more
+        // when the turn is over.
+        if self.working {
+            items.extend(self.unread.iter().cloned().map(Unread::said));
+            let text = CUT_OFF.to_string();
+            items.push(What::Error { text });
+        }
         Said {
             conversation: self.id,
-            items: self.items.iter().map(|item| item.what.clone()).collect(),
+            items,
         }
     }
 
@@ -574,15 +595,7 @@ impl Conversation {
         let (read, unread): (Vec<_>, _) = all.into_iter().partition(|it| is(it.id));
         self.unread = unread;
         for it in read {
-            let you = What::You {
-                message: it.from.is_some().then_some(it.id),
-                text: it.text,
-                from: it.from,
-                about: it.about,
-                pictures: it.pictures,
-                files: it.files,
-            };
-            self.push(you, revision);
+            self.push(it.said(), revision);
             self.asked_at = Instant::now();
             self.revision = revision;
         }
@@ -707,6 +720,9 @@ impl Conversation {
 
 /// The step that says that a turn was stopped.
 const STOPPED: &str = "Stopped";
+/// What a turn ends with that was running when Sniper was quit or killed. A quit
+/// can fail, and then Sniper goes on without the turn.
+const CUT_OFF: &str = "The agent was stopped before it was done, because Sniper was ending.";
 const RUN_ENDED: &str = "This agent run has ended.";
 const ASK_AGAIN: &str = "The person has to allow this request now. Ask again.";
 const NOT_SHOWN: &str = "This is not the request that the card showed, so nothing is sent: ask \
@@ -1164,9 +1180,16 @@ impl Agents {
         })
     }
 
+    /// For a Sniper that ends. A turn that goes on is not done, and says so as
+    /// after a kill: what the agent had said so far is no answer.
     pub fn stop_all(&self) {
         self.change(|sessions, revision| {
             for conversation in sessions.values_mut() {
+                conversation.read(|_| true, revision);
+                if conversation.working {
+                    let text = CUT_OFF.to_string();
+                    conversation.push(What::Error { text }, revision);
+                }
                 conversation.stop(revision);
             }
         })

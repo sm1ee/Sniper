@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -296,9 +296,12 @@ pub struct TransactionStore {
     retention_events: broadcast::Sender<TransactionRetentionEvent>,
     in_progress: Arc<InProgressTransactions>,
     late_syncs: Arc<LateSyncs>,
-    /// `StoreInner::edits` when each line of transactions.ndjson was last that of
-    /// its row. None if a line was not, and then the next save rewrites the file.
-    edits_in_file: Mutex<Option<(Uuid, Uuid)>>,
+    /// `StoreInner::service_map_structure_epoch` when each line of
+    /// transactions.ndjson was last that of its row, but for the rows in
+    /// `StoreInner::annotated`. With another one there are lines whose rows are
+    /// gone, or may be if it is nil. None if a line was not that of its row, and
+    /// then the next save rewrites the file.
+    structure_in_file: Mutex<Option<Uuid>>,
     retention_trim_sequence: AtomicU64,
     retention_compacted_sequence: AtomicU64,
     journal_tx: Option<mpsc::Sender<TransactionJournalCommand>>,
@@ -320,37 +323,51 @@ pub struct TransactionStore {
     max_entries: Option<usize>,
     next_sequence: AtomicU64,
     next_event_sequence: AtomicU64,
+    /// See `client_answers`.
+    client_answers: AtomicU64,
     #[cfg(test)]
     before_transaction_event_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     pub(crate) site_map_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) newest_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// A persistence plan binds its records to the journal and file versions from
 /// which they were captured. A later live mutation must never adopt its bodies.
 #[derive(Debug)]
 pub struct TransactionPersistenceSnapshot {
-    entries: Vec<(TransactionRecord, Option<crate::session::BodyLocator>)>,
+    entries: Vec<(Arc<TransactionRecord>, Option<crate::session::BodyLocator>)>,
     body_generations: HashMap<Uuid, Uuid>,
     file_generation: Uuid,
     complete_capture: bool,
-    edits: (Uuid, Uuid),
+    structure: Uuid,
     lines_are_rows: bool,
+    /// The file still has lines of rows that were removed or replaced.
+    pub(crate) rows_are_gone: bool,
+    annotated: HashMap<Uuid, u64>,
     failed_syncs: u64,
     pub latest_event_sequence: u64,
     pub journal_rotation_confirmed: bool,
 }
 
 impl TransactionPersistenceSnapshot {
-    /// Whether the file needs no more than the rows without a locator: no other
-    /// row was removed, annotated or renumbered since it was written.
-    pub(crate) fn lines_are_rows(&self) -> bool {
-        self.lines_are_rows
+    /// The rows whose line is older than their annotations, where the file needs
+    /// no more than those and the rows without a locator: none was renumbered
+    /// since it was written.
+    pub(crate) fn annotated_since(&self) -> Option<&HashMap<Uuid, u64>> {
+        self.lines_are_rows.then_some(&self.annotated)
+    }
+
+    /// Once they are written: the store lets go of the bodies then, and would
+    /// have to copy a row that is still shared.
+    pub(crate) fn let_go_of_rows(&mut self) {
+        self.entries = Vec::new();
     }
 }
 
 impl std::ops::Deref for TransactionPersistenceSnapshot {
-    type Target = [(TransactionRecord, Option<crate::session::BodyLocator>)];
+    type Target = [(Arc<TransactionRecord>, Option<crate::session::BodyLocator>)];
 
     fn deref(&self) -> &Self::Target {
         &self.entries
@@ -358,7 +375,7 @@ impl std::ops::Deref for TransactionPersistenceSnapshot {
 }
 
 impl IntoIterator for TransactionPersistenceSnapshot {
-    type Item = (TransactionRecord, Option<crate::session::BodyLocator>);
+    type Item = (Arc<TransactionRecord>, Option<crate::session::BodyLocator>);
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -464,11 +481,16 @@ pub(crate) struct RetentionStatusDetails {
     pub identity_conflict: bool,
 }
 
+/// Whether somebody marked the row, which is a reason to keep it. A Replace rule
+/// can give a color to each row that comes, and leaves the revision at 0.
+fn is_marked(record: &TransactionRecord) -> bool {
+    record.user_note.is_some() || record.color_tag.is_some() && record.annotation_revision > 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionTrimOutcome {
     pub deleted_ids: Vec<Uuid>,
     pub current_count: usize,
-    pub protected_count: usize,
     pub event_sequence: u64,
     /// Bytes the deleted rows still occupy in `transactions.ndjson`, which only
     /// a snapshot rewrite reclaims. Rows not yet snapshotted count nothing.
@@ -553,7 +575,7 @@ pub(crate) enum NullableStringPatch {
 }
 
 #[derive(Serialize)]
-struct TransactionJournalInsert<'a> {
+struct TransactionJournalRow<'a> {
     #[serde(rename = "type")]
     entry_type: &'static str,
     record: &'a TransactionRecord,
@@ -574,6 +596,21 @@ enum TransactionJournalCommand {
     StopForTest { ack: mpsc::Sender<()> },
 }
 
+impl TransactionJournalCommand {
+    /// Tells whoever sent it why nothing was written.
+    fn refuse(self, error: io::Error) {
+        let ack = match self {
+            Self::Append { ack, .. } => ack,
+            Self::Rotate { ack } => Some(ack),
+            #[cfg(test)]
+            Self::StopForTest { .. } => None,
+        };
+        if let Some(ack) = ack {
+            let _ = ack.send(Err(error));
+        }
+    }
+}
+
 /// A private publication fence, unrelated to persisted rows or evidence tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ServiceMapMetadataEpoch(Uuid);
@@ -581,8 +618,10 @@ pub(crate) struct ServiceMapMetadataEpoch(Uuid);
 struct StoreInner {
     /// Oldest to newest. New captures append, queries iterate in reverse.
     /// `VecDeque` + `head_offset` makes cap-enforcing `trim_to_max_entries` O(1)
-    /// per evicted record instead of O(N) memmove + `by_id` map rebuild.
-    entries: VecDeque<TransactionRecord>,
+    /// per evicted record instead of O(N) memmove + `by_id` map rebuild. A row
+    /// is shared with a save and a scan that read it: a copy of each for them
+    /// took the memory of all the bodies once more.
+    entries: VecDeque<Arc<TransactionRecord>>,
     summaries: VecDeque<CachedSummary>,
     // Parallel to entries, including duplicate IDs. Only annotations retain a token.
     body_generations: VecDeque<Uuid>,
@@ -598,11 +637,13 @@ struct StoreInner {
     // append, annotations and body-file changes preserve the projected rows.
     service_map_metadata_epoch: Uuid,
     // Annotations change filtered map membership without changing evidence.
-    // A save relies on it too (`edits`).
     service_map_annotation_epoch: Uuid,
+    /// The rows annotated since the file was written, with their revision. They
+    /// keep their locator: the line has their bodies, though not the annotations.
+    annotated: HashMap<Uuid, u64>,
     /// Changes only when rows are removed or replaced, which moves the rows a
     /// whole-history map reads by index; updates and appends keep it. A save
-    /// relies on it too (`edits`).
+    /// relies on it too (`structure_in_file`).
     service_map_structure_epoch: Uuid,
     by_id: HashMap<Uuid, usize>,
     /// Where a record's line sits in transactions.ndjson, for records whose bodies
@@ -624,17 +665,20 @@ struct StoreInner {
 /// loaded from `transactions.meta.ndjson` has none of them; one replayed from the
 /// journal has all of it.
 fn transaction_carries_bodies(record: &TransactionRecord) -> bool {
-    if !record.request.body_preview.is_empty() {
-        return true;
-    }
+    held_body_len(record) > 0
+}
+
+fn held_body_len(record: &TransactionRecord) -> usize {
     [
+        Some(&record.request),
         record.response.as_ref(),
         record.original_request.as_ref(),
         record.original_response.as_ref(),
     ]
     .into_iter()
     .flatten()
-    .any(|message| !message.body_preview.is_empty())
+    .map(|message| message.body_preview.len())
+    .sum()
 }
 
 pub(crate) fn strip_transaction_bodies(record: &mut TransactionRecord) {
@@ -675,6 +719,10 @@ fn keep_located_bodies_on_disk(
             strip_transaction_bodies(record);
         }
     }
+}
+
+fn is_answer_to_a_client(record: &TransactionRecord) -> bool {
+    record.response.is_some() && !record.is_sent_by_sniper()
 }
 
 /// Ends when a row is in memory. A row that is given up meanwhile, as its task was
@@ -1076,8 +1124,8 @@ const PARALLEL_SUMMARY_MIN_RECORDS: usize = 4096;
 /// Each record's summary, in order. A summary depends on its record alone,
 /// and building them was most of what opening a large session spent after
 /// parsing it, so a large history is summarized on every core.
-fn summarize_records(entries: &[TransactionRecord]) -> Vec<CachedSummary> {
-    let summarize = |records: &[TransactionRecord]| {
+fn summarize_records(entries: &[Arc<TransactionRecord>]) -> Vec<CachedSummary> {
+    let summarize = |records: &[Arc<TransactionRecord>]| {
         records
             .iter()
             .map(|record| CachedSummary::new(record.summary()))
@@ -1279,7 +1327,6 @@ struct CachedSummary {
     quick_haystack: String,
     advanced_haystack: String,
     advanced_haystack_lower: String,
-    header_haystack: String,
 }
 
 impl CachedSummary {
@@ -1337,7 +1384,8 @@ impl CachedSummary {
             summary.content_type.as_deref().unwrap_or("")
         );
         let advanced_haystack_lower = advanced_haystack.to_ascii_lowercase();
-        let header_haystack = std::mem::take(&mut summary.header_search_text);
+        // Its row has the headers.
+        summary.header_search_text = String::new();
 
         Self {
             summary,
@@ -1352,44 +1400,41 @@ impl CachedSummary {
             quick_haystack,
             advanced_haystack,
             advanced_haystack_lower,
-            header_haystack,
         }
     }
 
-    /// The headers of a browser's request are kilobytes, so they are not kept in
-    /// lower case too. A search puts them in one buffer, row after row.
-    fn lowercase_headers_contain(&self, needle: &str) -> bool {
-        thread_local! {
-            static LOWERCASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-        }
-        LOWERCASE.with_borrow_mut(|lowercase| {
-            lowercase.clear();
-            lowercase.push_str(&self.header_haystack);
-            lowercase.make_ascii_lowercase();
-            lowercase.contains(needle)
-        })
-    }
-
-    fn list_summary(&self, search_headers: bool) -> TransactionSummary {
+    /// With the headers of its row, where they are searched.
+    fn list_summary(&self, row: Option<&TransactionRecord>) -> TransactionSummary {
         let mut summary = self.summary.clone();
-        if search_headers {
+        if let Some(row) = row {
             // Keep default CLI/selection payloads and allocations metadata-only.
-            summary.header_search_text = self.header_haystack.clone();
+            row.add_header_search_text(&mut summary.header_search_text);
         }
         summary
     }
 }
 
-impl StoreInner {
-    /// Changes with each edit that leaves a line of transactions.ndjson behind
-    /// its row while the row keeps its locator, or removes the row.
-    fn edits(&self) -> (Uuid, Uuid) {
-        (
-            self.service_map_annotation_epoch,
-            self.service_map_structure_epoch,
-        )
+/// The headers of a browser's request are kilobytes, so no row keeps them as one
+/// text too. A search puts them in one buffer, row after row.
+fn headers_match(row: &TransactionRecord, matches: impl FnOnce(&mut String) -> bool) -> bool {
+    thread_local! {
+        static HEADERS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     }
+    HEADERS.with_borrow_mut(|headers| {
+        headers.clear();
+        row.add_header_search_text(headers);
+        matches(headers)
+    })
+}
 
+fn lowercase_headers_contain(row: &TransactionRecord, needle: &str) -> bool {
+    headers_match(row, |headers| {
+        headers.make_ascii_lowercase();
+        headers.contains(needle)
+    })
+}
+
+impl StoreInner {
     fn history_token(&self) -> (Uuid, Uuid, usize) {
         (
             self.service_map_metadata_epoch,
@@ -1423,15 +1468,21 @@ impl StoreInner {
 
     fn from_oldest_first(mut entries: Vec<TransactionRecord>) -> Self {
         normalize_storage_sequences(&mut entries);
-        let summaries: VecDeque<CachedSummary> = summarize_records(&entries).into();
+        // Before the summaries, which need as much memory as the list that ends
+        // here. `collect` would leave the rows in its memory and keep all of it.
+        let mut rows = VecDeque::with_capacity(entries.len());
+        rows.extend(entries.into_iter().map(Arc::new));
+        let mut entries = rows;
+        let summaries: VecDeque<CachedSummary> =
+            summarize_records(entries.make_contiguous()).into();
         let mut by_id = HashMap::with_capacity(entries.len());
         for (index, record) in entries.iter().enumerate() {
             by_id.insert(record.id, index);
         }
         let body_generations: VecDeque<Uuid> = entries.iter().map(|_| Uuid::new_v4()).collect();
         Self {
-            unread: UnreadIndex::of(&entries),
-            entries: entries.into(),
+            unread: UnreadIndex::of(entries.iter().map(|record| &**record)),
+            entries,
             summaries,
             body_generations,
             head_offset: 0,
@@ -1439,6 +1490,7 @@ impl StoreInner {
             file_generation: Uuid::new_v4(),
             service_map_metadata_epoch: Uuid::new_v4(),
             service_map_annotation_epoch: Uuid::new_v4(),
+            annotated: HashMap::new(),
             service_map_structure_epoch: Uuid::new_v4(),
             by_id,
             locators: HashMap::new(),
@@ -1465,7 +1517,7 @@ impl StoreInner {
             self.by_id.insert(record.id, logical);
             self.locators.remove(&record.id);
             self.body_generations.push_back(Uuid::new_v4());
-            self.entries.push_back(record);
+            self.entries.push_back(Arc::new(record));
             self.summaries.push_back(CachedSummary::new(summary));
             return;
         };
@@ -1473,7 +1525,7 @@ impl StoreInner {
         // Reusing an ID creates a new full record, never a view of the old body.
         self.locators.remove(&record.id);
         self.body_generations.push_back(Uuid::new_v4());
-        self.entries.push_back(record);
+        self.entries.push_back(Arc::new(record));
         self.summaries.push_back(CachedSummary::new(summary));
     }
 
@@ -1571,7 +1623,7 @@ impl TransactionStore {
                 worker: Arc::clone(&in_progress.notify),
             }),
             in_progress,
-            edits_in_file: Mutex::new(None),
+            structure_in_file: Mutex::new(None),
             retention_trim_sequence: AtomicU64::new(0),
             retention_compacted_sequence: AtomicU64::new(0),
             journal_tx: None,
@@ -1586,10 +1638,13 @@ impl TransactionStore {
             next_event_sequence: AtomicU64::new(
                 max_seq.max(latest_event_sequence).saturating_add(1),
             ),
+            client_answers: AtomicU64::new(0),
             #[cfg(test)]
             before_transaction_event_hook: Mutex::new(None),
             #[cfg(test)]
             site_map_reads: Default::default(),
+            #[cfg(test)]
+            newest_reads: Default::default(),
         }
     }
 
@@ -1628,7 +1683,7 @@ impl TransactionStore {
             .try_write()
             .expect("new store is not shared yet");
         inner.locators = locators;
-        *store.edits_in_file.lock().unwrap() = Some(inner.edits());
+        *store.structure_in_file.lock().unwrap() = Some(inner.service_map_structure_epoch);
         drop(inner);
         store
     }
@@ -1744,7 +1799,7 @@ impl TransactionStore {
             if inner.locators.contains_key(&record.id) {
                 match rehydrate_checked(&inner.entries[index], &inner, self.storage_dir.as_deref())
                 {
-                    Ok(full) => inner.entries[index] = full,
+                    Ok(full) => inner.entries[index] = Arc::new(full),
                     Err(error) => {
                         let generation = inner.body_generations[index];
                         inner.unresolved_body_generations.insert(generation);
@@ -1758,7 +1813,9 @@ impl TransactionStore {
                 .unsaved
                 .insert(record.id, self.latest_event_sequence());
         }
+        let is_client_answer = is_answer_to_a_client(&record);
         inner.push(record, summary.clone());
+        self.count_client_answer(is_client_answer);
         let mut retention_trimmed = false;
         if let Some(max_entries) = self.max_entries {
             retention_trimmed = inner.trim_to_max_entries(max_entries);
@@ -1909,7 +1966,7 @@ impl TransactionStore {
             .summaries
             .retain(|cached| !selected.contains(&cached.summary.id));
         inner.locators.retain(|id, _| !selected.contains(id));
-        inner.unread = UnreadIndex::of(&inner.entries);
+        inner.unread = UnreadIndex::of(inner.entries.iter().map(|record| &**record));
         inner.rebase_indices();
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.service_map_structure_epoch = Uuid::new_v4();
@@ -2016,20 +2073,27 @@ impl TransactionStore {
             // From the cursor up, so that the page has no gap to the rows a
             // list already holds, however many came since.
             let upwards = descending && filters.after_sequence.is_some();
-            let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if upwards {
+            let iter: Box<dyn Iterator<Item = _> + '_> = if upwards {
                 let after = filters.after_sequence.map(|after| after.saturating_add(1));
                 let start = newest_scan_end(summaries, after).min(scan_end);
-                Box::new(summaries.range(start..scan_end))
+                Box::new(
+                    (summaries.range(start..scan_end)).zip(inner.entries.range(start..scan_end)),
+                )
             } else if descending {
-                Box::new(summaries.range(..scan_end).rev())
+                Box::new(
+                    (summaries.range(..scan_end))
+                        .zip(inner.entries.range(..scan_end))
+                        .rev(),
+                )
             } else {
-                Box::new(summaries.iter())
+                Box::new(summaries.iter().zip(&inner.entries))
             };
-            for cached in iter {
+            for (cached, row) in iter {
                 if filters.hide_connect
                     && cached.summary.method == "CONNECT"
                     && matches_filters(
                         cached,
+                        row,
                         query.as_deref(),
                         method.as_deref(),
                         host.as_deref(),
@@ -2047,6 +2111,7 @@ impl TransactionStore {
                 }
                 if !matches_filters(
                     cached,
+                    row,
                     query.as_deref(),
                     method.as_deref(),
                     host.as_deref(),
@@ -2065,7 +2130,7 @@ impl TransactionStore {
                 let matched_index = matched_count;
                 matched_count += 1;
                 if matched_index >= offset && (limit == 0 || items.len() < limit) {
-                    items.push(cached.list_summary(filters.search_headers));
+                    items.push(cached.list_summary(filters.search_headers.then_some(&**row)));
                 }
                 if stop_after.is_some_and(|threshold| matched_count >= threshold) {
                     exhausted = false;
@@ -2092,12 +2157,13 @@ impl TransactionStore {
 
         let mut hidden_connect_count = 0usize;
         let mut filtered = Vec::new();
-        for cached in summaries.iter().rev() {
+        for (cached, row) in summaries.iter().zip(&inner.entries).rev() {
             if filters.hide_connect
                 && before_sequence.is_none()
                 && cached.summary.method == "CONNECT"
                 && matches_filters(
                     cached,
+                    row,
                     query.as_deref(),
                     method.as_deref(),
                     host.as_deref(),
@@ -2115,6 +2181,7 @@ impl TransactionStore {
             }
             if matches_filters(
                 cached,
+                row,
                 query.as_deref(),
                 method.as_deref(),
                 host.as_deref(),
@@ -2131,6 +2198,12 @@ impl TransactionStore {
             }
         }
         let filtered_total = filtered.len();
+        let in_list = |cached: &CachedSummary| {
+            cached.list_summary(filters.search_headers.then(|| {
+                let number = cached.summary.sequence;
+                &*inner.entries[inner.entries.partition_point(|row| row.sequence < number)]
+            }))
+        };
 
         let items: Vec<TransactionSummary> = if limit == 0 {
             // limit=0 means unlimited
@@ -2138,7 +2211,7 @@ impl TransactionStore {
             filtered
                 .into_iter()
                 .skip(offset)
-                .map(|cached| cached.list_summary(filters.search_headers))
+                .map(|cached| in_list(cached))
                 .collect()
         } else if offset >= filtered_total {
             Vec::new()
@@ -2147,7 +2220,7 @@ impl TransactionStore {
             sort_filtered_records_window(&mut filtered, filters, offset, page_end);
             filtered[offset..page_end]
                 .iter()
-                .map(|cached| cached.list_summary(filters.search_headers))
+                .map(|cached| in_list(cached))
                 .collect()
         };
 
@@ -2398,6 +2471,7 @@ impl TransactionStore {
                 if record.method == "CONNECT"
                     || !matches_filters(
                         &inner.summaries[index],
+                        record,
                         None,
                         None,
                         None,
@@ -2555,6 +2629,7 @@ impl TransactionStore {
                 });
                 if !matches_filters(
                     &inner.summaries[index],
+                    record,
                     None,
                     None,
                     None,
@@ -2825,6 +2900,7 @@ impl TransactionStore {
             });
             if !matches_filters(
                 cached,
+                record,
                 None,
                 None,
                 None,
@@ -3055,6 +3131,7 @@ impl TransactionStore {
                     locked
                         .entries
                         .iter()
+                        .map(|record| &**record)
                         .zip(locked.body_generations.iter().copied())
                         .rev(),
                     max_records,
@@ -3896,7 +3973,8 @@ impl TransactionStore {
         runtime: &crate::runtime::RuntimeSettingsSnapshot,
     ) -> crate::session::TrafficOverview {
         let inner = self.inner.read().await;
-        crate::session::TrafficOverview::from_records(inner.entries.iter(), runtime)
+        let records = inner.entries.iter().map(|record| &**record);
+        crate::session::TrafficOverview::from_records(records, runtime)
     }
 
     /// The cookies and credentials in the headers of the records that are
@@ -4010,6 +4088,17 @@ impl TransactionStore {
         Some(self.rehydrate(record, &inner))
     }
 
+    /// The record with its bodies, without a copy of those that are in memory.
+    pub(crate) async fn shared(&self, id: Uuid) -> Option<Arc<TransactionRecord>> {
+        let inner = self.inner.read().await;
+        let record = inner.entries.get(inner.index_of(&id)?)?;
+        Some(if inner.locators.contains_key(&id) {
+            Arc::new(self.rehydrate(record, &inner))
+        } else {
+            Arc::clone(record)
+        })
+    }
+
     /// What `read` makes of each of these records that is still here. It sees
     /// them without the bodies that are on disk alone.
     pub async fn read_without_bodies<T>(
@@ -4044,8 +4133,11 @@ impl TransactionStore {
         &self,
         is: impl Fn(&TransactionRecord) -> bool,
     ) -> Option<TransactionRecord> {
+        #[cfg(test)]
+        self.newest_reads.fetch_add(1, Ordering::Relaxed);
         let inner = self.inner.read().await;
-        inner.entries.iter().rev().find(|it| is(it)).cloned()
+        let newest = inner.entries.iter().rev().find(|it| is(it));
+        newest.map(|it| TransactionRecord::clone(it))
     }
 
     /// Calls `look` with every retained record and its bodies, on several
@@ -4256,9 +4348,10 @@ impl TransactionStore {
                         .before_sequence
                         .is_none_or(|before| cached.summary.sequence < before)
                 })
-                .filter(|(_, cached)| {
+                .filter(|(index, cached)| {
                     matches_filters(
                         cached,
+                        &inner.entries[*index],
                         query.as_deref(),
                         method.as_deref(),
                         host.as_deref(),
@@ -4344,7 +4437,7 @@ impl TransactionStore {
                         if !needs_bodies {
                             // URL and headers are always resident in memory; avoid
                             // seeking transactions.ndjson when bodies are unchecked.
-                            Some(record.clone())
+                            Some(Arc::clone(record))
                         } else if inner.is_authoritative(&candidate.id, idx) {
                             rehydrate_checked_reusing_file(
                                 record,
@@ -4353,11 +4446,12 @@ impl TransactionStore {
                                 &mut open_file,
                                 &mut line_buf,
                             )
+                            .map(Arc::new)
                             .ok()
                         } else {
                             // An older duplicate owns its resident body, never
                             // the locator belonging to the newest same-ID row.
-                            Some(record.clone())
+                            Some(Arc::clone(record))
                         }
                     }) {
                         Some(record) => record,
@@ -4487,15 +4581,17 @@ impl TransactionStore {
                 .is_authoritative(&record.id, index)
                 .then(|| inner.locators.get(&record.id).copied())
                 .flatten();
-            entries.push((record.clone(), locator));
+            entries.push((Arc::clone(record), locator));
         }
-        let edits = inner.edits();
+        let structure = inner.service_map_structure_epoch;
+        let in_file = *self.structure_in_file.lock().unwrap();
         Ok(TransactionPersistenceSnapshot {
             complete_capture: entries.len() == inner.entries.len(),
             // A locator is found by its ID, which stands for one row alone.
-            lines_are_rows: *self.edits_in_file.lock().unwrap() == Some(edits)
-                && inner.by_id.len() == inner.entries.len(),
-            edits,
+            lines_are_rows: in_file.is_some() && inner.by_id.len() == inner.entries.len(),
+            rows_are_gone: in_file != Some(structure),
+            structure,
+            annotated: inner.annotated.clone(),
             entries,
             // The rotation synced all there was, and nothing has come since.
             failed_syncs: self.late_syncs.failed.load(Ordering::Acquire),
@@ -4584,9 +4680,7 @@ impl TransactionStore {
         updated_record.graphql = crate::graphql::of_record(&updated_record);
         let mut journaled = false;
         if let Some(tx) = &self.journal_tx {
-            if let Some(line) = encode_transaction_journal_line(&TransactionJournalEntry::Update {
-                record: updated_record.clone(),
-            }) {
+            if let Some(line) = encode_transaction_row_journal_line("update", &updated_record) {
                 let late = Some(Arc::clone(&self.late_syncs));
                 if let Err(error) = append_transaction_journal(tx, line, late).await {
                     if require_journal_append {
@@ -4622,7 +4716,9 @@ impl TransactionStore {
         if updated_record.unread != inner.entries[index].unread {
             inner.unread.note(&updated_record);
         }
-        inner.entries[index] = updated_record;
+        let is_client_answer = is_answer_to_a_client(&updated_record);
+        inner.entries[index] = Arc::new(updated_record);
+        self.count_client_answer(is_client_answer);
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.body_generations[index] = Uuid::new_v4();
         inner.summaries[index] = CachedSummary::new(summary.clone());
@@ -4773,7 +4869,7 @@ impl TransactionStore {
         let Some(index) = inner.index_of(&id) else {
             return Ok(None);
         };
-        let Some(record) = inner.entries.get_mut(index) else {
+        let Some(record) = inner.entries.get_mut(index).map(Arc::make_mut) else {
             return Ok(None);
         };
         if let Some(tag) = color_tag {
@@ -4800,9 +4896,12 @@ impl TransactionStore {
         inner.summaries[index] = CachedSummary::new(summary.clone());
         if has_annotation_patch {
             inner.service_map_annotation_epoch = Uuid::new_v4();
+            inner.annotated.insert(id, next_annotation_revision);
         }
         drop(inner);
         if has_annotation_patch {
+            // A row that loses its mark can be one too many.
+            self.notify_retention_work();
             self.publish_transaction_event(summary.clone());
         }
         Ok(Some(AnnotationUpdate {
@@ -4900,13 +4999,21 @@ impl TransactionStore {
         rename()?;
         for index in 0..inner.entries.len() {
             let id = inner.entries[index].id;
-            if locators.contains_key(&id) && inner.is_authoritative(&id, index) {
-                strip_transaction_bodies(&mut inner.entries[index]);
+            // Not each row: one that is shared would be copied for it.
+            if transaction_carries_bodies(&inner.entries[index])
+                && locators.contains_key(&id)
+                && inner.is_authoritative(&id, index)
+            {
+                strip_transaction_bodies(Arc::make_mut(&mut inner.entries[index]));
             }
         }
         inner.locators = locators;
         inner.file_generation = next_file_generation;
-        *self.edits_in_file.lock().unwrap() = Some(snapshot.edits);
+        *self.structure_in_file.lock().unwrap() = Some(snapshot.structure);
+        // One that was annotated again during the save has an old line still.
+        inner
+            .annotated
+            .retain(|id, revision| snapshot.annotated.get(id) != Some(revision));
         // Not by the locators: a row that changed during the save has none, and
         // its journal line needs no more than the row that is now in the file.
         inner
@@ -4924,10 +5031,26 @@ impl TransactionStore {
         self.late_sync_failed() || inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
     }
 
-    /// For what the rows do not show: a line with another number than its row, or
-    /// traffic that has to go from the disk.
+    /// For what the rows do not show: a line with another number than its row.
     pub(crate) fn rewrite_at_next_save(&self) {
-        *self.edits_in_file.lock().unwrap() = None;
+        *self.structure_in_file.lock().unwrap() = None;
+    }
+
+    /// The next save leaves no line in the file but those of the rows there are,
+    /// whether or not one was removed since the last.
+    pub(crate) fn purge_at_next_save(&self) {
+        if let Some(structure) = self.structure_in_file.lock().unwrap().as_mut() {
+            *structure = Uuid::nil();
+        }
+    }
+
+    pub(crate) fn rewrites_at_next_save(&self) -> bool {
+        (self.structure_in_file.lock().unwrap()).is_none_or(|structure| structure.is_nil())
+    }
+
+    pub(crate) async fn has_repeated_ids(&self) -> bool {
+        let inner = self.inner.read().await;
+        inner.by_id.len() != inner.entries.len()
     }
 
     /// Whether rows were acknowledged that only a full save can still put on disk.
@@ -4994,7 +5117,9 @@ impl TransactionStore {
     ) -> RetentionStatusDetails {
         let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
-        let protected = self.protected_existing_ids(&inner, saved_source_ids);
+        let mut protected = self.protected_existing_ids(&inner, saved_source_ids);
+        let marked = inner.entries.iter().filter(|record| is_marked(record));
+        protected.extend(marked.map(|record| record.id));
         let all_records_protected = inner.by_id.keys().all(|id| protected.contains(id));
         let excess = target.map_or(0, |target| inner.entries.len().saturating_sub(target));
         let identity_conflict =
@@ -5051,7 +5176,8 @@ impl TransactionStore {
                 if remaining == 0 || ids.len() == limit {
                     break;
                 }
-                if protected.contains(&record.id) || !seen.insert(record.id) {
+                let is_kept = protected.contains(&record.id) || is_marked(record);
+                if is_kept || !seen.insert(record.id) {
                     continue;
                 }
                 let count = occurrences.as_ref().map_or(1, |counts| counts[&record.id]);
@@ -5074,7 +5200,6 @@ impl TransactionStore {
         Ok(RetentionTrimOutcome {
             deleted_ids: ids,
             current_count: inner.entries.len(),
-            protected_count: self.protected_existing_ids(&inner, saved_source_ids).len(),
             event_sequence: self.latest_event_sequence(),
             reclaimable_bytes,
         })
@@ -5111,7 +5236,7 @@ impl TransactionStore {
         locators.retain(|id, _| inner.by_id.contains_key(id));
         for record in inner.entries.iter_mut() {
             if locators.contains_key(&record.id) {
-                strip_transaction_bodies(record);
+                strip_transaction_bodies(Arc::make_mut(record));
             }
         }
         inner.locators = locators;
@@ -5148,6 +5273,19 @@ impl TransactionStore {
         locator: crate::session::BodyLocator,
     ) {
         self.inner.write().await.locators.insert(id, locator);
+    }
+
+    /// A number that is another one once a client of the proxy got an answer,
+    /// whatever Sniper sends itself: until then the clients say nothing new.
+    pub(crate) fn client_answers(&self) -> (Uuid, u64) {
+        let answers = self.client_answers.load(Ordering::Acquire);
+        (self.saved_cursor_generation, answers)
+    }
+
+    /// With `inner` locked, so that whoever sees the number sees the row too.
+    fn count_client_answer(&self, is_one: bool) {
+        let more = u64::from(is_one);
+        self.client_answers.fetch_add(more, Ordering::Release);
     }
 
     pub fn latest_sequence(&self) -> u64 {
@@ -5237,9 +5375,10 @@ fn newest_scan_end(summaries: &VecDeque<CachedSummary>, before_sequence: Option<
 }
 
 fn snapshot_entries(inner: &StoreInner, limit: Option<usize>) -> Vec<TransactionRecord> {
+    let rows = (inner.entries.iter().rev()).map(|record| TransactionRecord::clone(record));
     match limit {
-        Some(n) => inner.entries.iter().rev().take(n).cloned().collect(),
-        None => inner.entries.iter().rev().cloned().collect(),
+        Some(n) => rows.take(n).collect(),
+        None => rows.collect(),
     }
 }
 
@@ -5255,33 +5394,27 @@ fn start_transaction_journal_writer(
     journal_path: PathBuf,
 ) -> Option<mpsc::Sender<TransactionJournalCommand>> {
     let (tx, rx) = mpsc::channel::<TransactionJournalCommand>();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
     let spawn_result = thread::Builder::new()
         .name("sniper-transaction-journal".to_string())
         .spawn(move || {
             if let Some(parent) = journal_path.parent() {
                 if let Err(error) = create_private_dir_all(parent) {
                     warn!(?error, path = %parent.display(), "failed to create transaction journal directory");
-                    let _ = ready_tx.send(Err(error));
-                    return;
                 }
             }
 
-            let file = match open_private_append_file(&journal_path) {
-                Ok(file) => file,
-                Err(error) => {
-                    warn!(?error, path = %journal_path.display(), "failed to open transaction journal");
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-            #[cfg(not(windows))]
-            let mut file = file;
+            // Each command tries again where this fails. With no writer until
+            // the next start, each row was a full save that its answer waited for.
+            let mut kept = open_private_append_file(&journal_path)
+                .inspect_err(|error| warn!(?error, path = %journal_path.display(), "failed to open transaction journal"))
+                .ok();
             // An idle open child file prevents renaming its session directory
             // on Windows. Close before acknowledging every queued write too.
-            #[cfg(windows)]
-            drop(file);
-            let _ = ready_tx.send(Ok(()));
+            if cfg!(windows) {
+                kept = None;
+            }
+            let _ = ready_tx.send(());
 
             // Set while the file ends in half a line that could not be cut off.
             let mut whole_len = None;
@@ -5307,8 +5440,8 @@ fn start_transaction_journal_writer(
                     command,
                     Ok(TransactionJournalCommand::Append { late: Some(_), .. })
                 ) {
-                    if let Some((_, late)) = unsynced.take() {
-                        if let Err(error) = sync_journal_file(&file, &journal_path) {
+                    if let (Some((_, late)), Some(file)) = (unsynced.take(), &kept) {
+                        if let Err(error) = sync_journal_file(file, &journal_path) {
                             warn!(?error, path = %journal_path.display(), "failed to sync captured rows in the transaction journal");
                             late.tell_failed();
                             failed_sync = Some(error);
@@ -5320,13 +5453,14 @@ fn start_transaction_journal_writer(
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                #[cfg(windows)]
-                let mut file = match open_private_append_file(&journal_path) {
+                let file = kept
+                    .take()
+                    .map_or_else(|| open_private_append_file(&journal_path), Ok);
+                let mut file = match file {
                     Ok(file) => file,
                     Err(error) => {
-                        // The command goes with its acknowledgement, which
-                        // tells who sent it that nothing was written.
-                        warn!(?error, path = %journal_path.display(), "failed to reopen session journal");
+                        warn!(?error, path = %journal_path.display(), "failed to open transaction journal");
+                        command.refuse(error);
                         continue;
                     }
                 };
@@ -5404,13 +5538,16 @@ fn start_transaction_journal_writer(
                         let _ = ack.send(result);
                     }
                 }
+                #[cfg(not(windows))]
+                {
+                    kept = Some(file);
+                }
             }
         });
 
     match spawn_result {
         Ok(_) => match ready_rx.recv() {
-            Ok(Ok(())) => Some(tx),
-            Ok(Err(_)) => None,
+            Ok(()) => Some(tx),
             Err(error) => {
                 warn!(
                     ?error,
@@ -5581,15 +5718,15 @@ fn rotate_transaction_journal_file(file: &mut fs::File, journal_path: &Path) -> 
     if make_journal_the_checkpoint(file, journal_path)? {
         return Ok(());
     }
-    let active = match fs::read(journal_path) {
-        Ok(active) => active,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+    let len = match fs::metadata(journal_path) {
+        Ok(journal) => journal.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
         Err(error) => return Err(error),
     };
 
-    if !active.is_empty() {
+    if len > 0 {
         let checkpoint_path = transaction_journal_checkpoint_path(journal_path);
-        merge_transaction_journal_checkpoint(&checkpoint_path, &active)?;
+        merge_transaction_journal_checkpoint(&checkpoint_path, journal_path)?;
     }
 
     crate::platform::truncate_journal(file, journal_path)
@@ -5639,25 +5776,37 @@ fn temporary_checkpoint_path(checkpoint_path: &Path) -> PathBuf {
     checkpoint_path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()))
 }
 
-fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -> io::Result<()> {
+/// Adds the journal to the end of the checkpoint, from file to file: on Windows
+/// each save does this, and had all that was captured since the last one in memory
+/// twice.
+fn merge_transaction_journal_checkpoint(
+    checkpoint_path: &Path,
+    journal_path: &Path,
+) -> io::Result<()> {
     if let Some(parent) = checkpoint_path.parent() {
         create_private_dir_all(parent)?;
     }
 
-    let mut checkpoint = match fs::read(checkpoint_path) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    if !checkpoint.is_empty() && !checkpoint.ends_with(b"\n") {
-        checkpoint.push(b'\n');
-    }
-    checkpoint.extend_from_slice(active);
-
     let tmp_path = temporary_checkpoint_path(checkpoint_path);
     let write_result = (|| -> io::Result<()> {
-        let mut tmp = open_private_truncate_file(&tmp_path)?;
-        tmp.write_all(&checkpoint)?;
+        let tmp = open_private_truncate_file(&tmp_path)?;
+        let mut tmp = io::BufWriter::with_capacity(256 * 1024, tmp);
+        match fs::File::open(checkpoint_path) {
+            Ok(mut checkpoint) => {
+                if io::copy(&mut checkpoint, &mut tmp)? > 0 {
+                    let mut last = [0];
+                    checkpoint.seek(SeekFrom::End(-1))?;
+                    checkpoint.read_exact(&mut last)?;
+                    if last != *b"\n" {
+                        tmp.write_all(b"\n")?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        io::copy(&mut fs::File::open(journal_path)?, &mut tmp)?;
+        let tmp = tmp.into_inner()?;
         tmp.sync_all()?;
         drop(tmp);
         crate::platform::rename(&tmp_path, checkpoint_path)?;
@@ -5682,16 +5831,27 @@ pub(crate) fn transaction_journal_checkpoint_path(journal_path: &Path) -> PathBu
 }
 
 fn encode_transaction_insert_journal_line(record: &TransactionRecord) -> Option<Vec<u8>> {
-    let entry = TransactionJournalInsert {
-        entry_type: "insert",
-        record,
-    };
-    encode_transaction_journal_line(&entry)
+    encode_transaction_row_journal_line("insert", record)
+}
+
+fn encode_transaction_row_journal_line(
+    entry_type: &'static str,
+    record: &TransactionRecord,
+) -> Option<Vec<u8>> {
+    // Room for the quotes and line ends that JSON escapes too: a line that
+    // doubles as it grows asks for four times its bytes.
+    let room = held_body_len(record) / 4 * 5 + 2048;
+    let entry = TransactionJournalRow { entry_type, record };
+    encode_journal_line(&entry, Vec::with_capacity(room))
 }
 
 fn encode_transaction_journal_line(entry: &impl Serialize) -> Option<Vec<u8>> {
-    match serde_json::to_vec(entry) {
-        Ok(mut line) => {
+    encode_journal_line(entry, Vec::new())
+}
+
+fn encode_journal_line(entry: &impl Serialize, mut line: Vec<u8>) -> Option<Vec<u8>> {
+    match serde_json::to_writer(&mut line, entry) {
+        Ok(()) => {
             line.push(b'\n');
             Some(line)
         }
@@ -5919,6 +6079,7 @@ fn collect_record_matches(
 
 fn matches_filters<'a>(
     cached: &'a CachedSummary,
+    row: &TransactionRecord,
     query: Option<&str>,
     method: Option<&str>,
     host: Option<&str>,
@@ -6040,17 +6201,42 @@ fn matches_filters<'a>(
     }
 
     if let Some(matcher) = advanced_matcher {
-        if !matcher.matches(cached, filters.search_headers) {
+        if !matcher.matches(cached, filters.search_headers.then_some(row)) {
             return false;
         }
     }
 
     let Some(value) = query else { return true };
     let quick = &cached.quick_haystack;
-    let is_seen = |unseen: &Unseen| unseen.row(quick, &summary.path).contains(value);
-    (quick.contains(value) && filters.unseen.as_ref().is_none_or(is_seen))
-        || (filters.search_headers && cached.lowercase_headers_contain(value))
+    let is_seen = |unseen: &Unseen| quick_finds(&unseen.row(quick, &summary.path), value);
+    (quick_finds(quick, value) && filters.unseen.as_ref().is_none_or(is_seen))
+        || (filters.search_headers && lowercase_headers_contain(row, value))
         || filters.body_hits.contains(&summary.sequence)
+}
+
+/// Whether the text of a row (`quick_haystack`) has what is searched, which can
+/// also be a URL or the first line of a request.
+fn quick_finds(text: &str, value: &str) -> bool {
+    if text.contains(value) {
+        return true;
+    }
+    let (method, address) = value.split_once(' ').unwrap_or(("", value));
+    let address = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| address.strip_prefix(scheme))
+        .unwrap_or(address);
+    let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+    // The ID and the number, then the method, the host and the path.
+    let mut words = text.splitn(5, ' ').skip(2);
+    let (Some(its_method), Some(its_host), Some(rest)) = (words.next(), words.next(), words.next())
+    else {
+        return false;
+    };
+    (method.is_empty() || method == its_method)
+        && match path {
+            "" => !host.is_empty() && its_host.contains(host),
+            _ => its_host.ends_with(host) && rest.starts_with(path),
+        }
 }
 
 fn compare_filtered_record(
@@ -6377,7 +6563,8 @@ impl AdvancedSearchMatcher {
         })
     }
 
-    fn matches(&self, cached: &CachedSummary, search_headers: bool) -> bool {
+    /// `row` is given where its headers are searched too.
+    fn matches(&self, cached: &CachedSummary, row: Option<&TransactionRecord>) -> bool {
         match self {
             Self::Plain {
                 needle,
@@ -6386,10 +6573,10 @@ impl AdvancedSearchMatcher {
             } => {
                 let matched = if *case_sensitive {
                     cached.advanced_haystack.contains(needle)
-                        || (search_headers && cached.header_haystack.contains(needle))
+                        || row.is_some_and(|row| headers_match(row, |it| it.contains(needle)))
                 } else {
                     cached.advanced_haystack_lower.contains(needle)
-                        || (search_headers && cached.lowercase_headers_contain(needle))
+                        || row.is_some_and(|row| lowercase_headers_contain(row, needle))
                 };
                 if *negative {
                     !matched
@@ -6403,17 +6590,18 @@ impl AdvancedSearchMatcher {
                 // that holds them all stays, for a pattern that spans two.
                 let summary = &cached.summary;
                 let request_line = format!("{} {}", summary.method, summary.path);
-                let headers = search_headers.then_some(cached.header_haystack.as_str());
                 let matched = [
                     summary.host.as_str(),
                     &request_line,
                     &summary.path,
                     summary.content_type.as_deref().unwrap_or(""),
                     &cached.advanced_haystack,
-                    headers.unwrap_or(""),
                 ]
                 .into_iter()
-                .any(|text| !text.is_empty() && regex.is_match(text));
+                .any(|text| !text.is_empty() && regex.is_match(text))
+                    || row.is_some_and(|row| {
+                        headers_match(row, |it| !it.is_empty() && regex.is_match(it))
+                    });
                 if *negative {
                     !matched
                 } else {
@@ -6478,7 +6666,8 @@ pub(crate) mod tests {
                 ["G", "H", "I", "J", "K", "L"].map(header).into();
             store.insert(row).await;
         }
-        let text = store.inner.read().await.summaries[0].header_haystack.len();
+        let row = store.newest(|_| true).await.unwrap();
+        let text = row.summary().header_search_text.len();
         for advanced in [false, true] {
             let needle = Some("no such header".to_string());
             let mut filters = ListFilters {
@@ -6502,6 +6691,15 @@ pub(crate) mod tests {
                 took[7], took[14]
             );
         }
+    }
+
+    // They stayed in the memory of the list they were loaded in, as so many
+    // pointers in 50 MB for 50,000 rows.
+    #[test]
+    fn loaded_rows_do_not_keep_the_memory_of_their_list() {
+        let rows: Vec<_> = (0..100).map(|_| test_record("example.com")).collect();
+        let kept = StoreInner::from_oldest_first(rows).entries.capacity();
+        assert!(kept < 200, "room for {kept}");
     }
 
     #[test]
@@ -6533,12 +6731,14 @@ pub(crate) mod tests {
     #[test]
     fn history_size_search_matches_displayed_half_unit_values() {
         for (bytes, displayed) in [(1280, "1.3 KB"), (10752, "11 KB"), (512, "512 B")] {
-            let mut summary = test_record("example.com").summary();
+            let record = test_record("example.com");
+            let mut summary = record.summary();
             summary.request_bytes = 0;
             summary.response_bytes = bytes;
             let cached = CachedSummary::new(summary);
             assert!(matches_filters(
                 &cached,
+                &record,
                 Some(&displayed.to_ascii_lowercase()),
                 None,
                 None,
@@ -6619,18 +6819,51 @@ pub(crate) mod tests {
         assert_eq!(found("example.com:8443 /api/orders").await, 1);
     }
 
+    // A URL from "Copy URL", or the first line of a request, found nothing: the
+    // row's text has a space between the host and the path.
+    #[tokio::test]
+    async fn the_quick_search_finds_a_request_by_its_url_or_its_first_line() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        for host in ["shop.example.com", "example.com:8443"] {
+            store.insert(record_with_bodies(host, "", "")).await;
+        }
+        for (query, count) in [
+            ("https://shop.example.com/api/orders", 1),
+            ("http://shop.example.com/API/", 1),
+            ("https://shop.example.com", 1),
+            ("example.com:8443/api", 1),
+            ("example.com/api/orders", 1),
+            ("POST /api/orders", 2),
+            ("post example.com:8443/api", 1),
+            ("POST https://shop.example.com/", 1),
+            ("api/orders", 2),
+            ("GET /api/orders", 0),
+            ("POST /orders", 0),
+            ("https://other.example.com/api/orders", 0),
+            ("https://", 0),
+        ] {
+            let filters = ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            };
+            assert_eq!(store.list(&filters).await.len(), count, "{query}");
+        }
+    }
+
     #[test]
     fn history_since_parser_retains_cutoffs_for_valid_inputs() {
         let old = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let mut summary = test_record("example.com").summary();
+        let record = test_record("example.com");
+        let mut summary = record.summary();
         summary.started_at = old;
         let cached = CachedSummary::new(summary);
         for since in ["1h", "30m", "2d", "60s", " 1h ", "01h", "2026-01-01"] {
             let cutoff = parse_history_since(since).expect(since);
             assert!(!matches_filters(
                 &cached,
+                &record,
                 None,
                 None,
                 None,
@@ -7972,6 +8205,7 @@ pub(crate) mod tests {
                 locked
                     .entries
                     .iter()
+                    .map(|record| &**record)
                     .zip(locked.body_generations.iter().copied())
                     .rev(),
                 500,
@@ -8239,6 +8473,7 @@ pub(crate) mod tests {
                         locked
                             .entries
                             .iter()
+                            .map(|record| &**record)
                             .zip(locked.body_generations.iter().copied())
                             .rev(),
                         max_records,
@@ -8322,6 +8557,7 @@ pub(crate) mod tests {
                         locked
                             .entries
                             .iter()
+                            .map(|record| &**record)
                             .zip(locked.body_generations.iter().copied())
                             .rev(),
                         max_records,
@@ -8400,6 +8636,7 @@ pub(crate) mod tests {
                         locked
                             .entries
                             .iter()
+                            .map(|record| &**record)
                             .zip(locked.body_generations.iter().copied())
                             .rev(),
                         max_records,
@@ -9610,14 +9847,50 @@ pub(crate) mod tests {
             assert_eq!(store.retention_status(&saved).await, (7, 3));
             let outcome = store.trim_retention(4, &saved, 10).await.unwrap();
             assert_eq!(outcome.deleted_ids, vec![ids[1], ids[3], ids[4]]);
-            assert_eq!((outcome.current_count, outcome.protected_count), (4, 3));
+            assert_eq!(outcome.current_count, 4);
             assert!(store.get(ids[6]).await.is_some());
             let outcome = store.trim_retention(1, &saved, 10).await.unwrap();
             assert_eq!(outcome.deleted_ids, vec![ids[6]]);
-            assert_eq!((outcome.current_count, outcome.protected_count), (3, 3));
+            assert_eq!(outcome.current_count, 3);
             let outcome = store.trim_retention(1, &saved, 10).await.unwrap();
             assert!(outcome.deleted_ids.is_empty());
             drop(lease);
+            drop(store);
+            fs::remove_dir_all(path).unwrap();
+        }
+
+        // The oldest went first, whatever the person had written on them.
+        #[tokio::test]
+        async fn retention_leaves_rows_with_a_note_or_a_color() {
+            let mut records = records(6);
+            records[0].user_note = Some("the order of somebody else".into());
+            records[2].color_tag = Some("red".into());
+            records[2].annotation_revision = 1;
+            // A Replace rule did this one, and can do every row that comes.
+            records[1].color_tag = Some("blue".into());
+            let ids: Vec<_> = records.iter().map(|record| record.id).collect();
+            let (store, path) = journal_store(records);
+            let none = HashSet::new();
+
+            let status = store.retention_status_details(&none, Some(1)).await;
+            assert_eq!((status.total_count, status.protected_count), (6, 2));
+            let outcome = store.trim_retention(4, &none, 10).await.unwrap();
+            assert_eq!(outcome.deleted_ids, [ids[1], ids[3]]);
+            let outcome = store.trim_retention(1, &none, 10).await.unwrap();
+            assert_eq!(outcome.deleted_ids, [ids[4], ids[5]]);
+            let status = store.retention_status_details(&none, Some(1)).await;
+            assert!(status.all_records_protected && !status.identity_conflict);
+
+            // Without its note a row is as any other, also when nothing comes in.
+            let notify = store.retention_notify();
+            while notify.notified().now_or_never().is_some() {}
+            store
+                .update_annotations(ids[0], None, Some(None))
+                .await
+                .unwrap();
+            assert!(notify.notified().now_or_never().is_some());
+            let outcome = store.trim_retention(1, &none, 10).await.unwrap();
+            assert_eq!(outcome.deleted_ids, [ids[0]]);
             drop(store);
             fs::remove_dir_all(path).unwrap();
         }
@@ -9735,7 +10008,7 @@ pub(crate) mod tests {
             assert!(!outcome.immediate_snapshot_required());
             let cleanup = cleanup.await.unwrap();
             assert!(cleanup.deleted_ids.is_empty());
-            assert_eq!((cleanup.current_count, cleanup.protected_count), (1, 1));
+            assert_eq!(cleanup.current_count, 1);
             assert_eq!(store.get(id).await.unwrap().id, id);
             assert!(rx.try_recv().is_err());
             drop(guard);
@@ -11260,6 +11533,41 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // On Windows each save adds the journal to the checkpoint in this way.
+    #[test]
+    fn a_journal_goes_to_the_end_of_the_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("sniper-merge-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let journal = dir.join("transactions.journal");
+        let checkpoint = transaction_journal_checkpoint_path(&journal);
+        for (there, comes, both) in [
+            (None, "b\n", "b\n"),
+            (Some(""), "b\n", "b\n"),
+            (Some("a\n"), "b\n", "a\nb\n"),
+            // The end of a line that a crash cut off is no part of the next one.
+            (Some("a"), "b\n", "a\nb\n"),
+            (Some("a\n"), "b", "a\nb"),
+            (Some("a"), "", "a"),
+        ] {
+            let _ = fs::remove_file(&checkpoint);
+            if let Some(there) = there {
+                fs::write(&checkpoint, there).unwrap();
+            }
+            fs::write(&journal, comes).unwrap();
+            let mut file = open_private_append_file(&journal).unwrap();
+            // Only a journal without a checkpoint can take its name.
+            if there.is_none() {
+                merge_transaction_journal_checkpoint(&checkpoint, &journal).unwrap();
+            } else {
+                rotate_transaction_journal_file(&mut file, &journal).unwrap();
+                assert_eq!(fs::read_to_string(&journal).unwrap(), "");
+            }
+            assert_eq!(fs::read_to_string(&checkpoint).unwrap(), both, "{there:?}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // Each compaction copied the 64 MB of the journal, and captures waited for it.
     #[cfg(unix)]
     #[tokio::test]
@@ -11317,21 +11625,6 @@ pub(crate) mod tests {
             assert_eq!(names, 2, "{fails}");
             let _ = fs::remove_dir_all(dir);
         }
-    }
-
-    #[test]
-    fn transaction_journal_writer_reports_open_failure() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "sniper-store-journal-open-failure-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let journal_path = data_dir.join("transactions.journal");
-        std::fs::create_dir_all(&journal_path).unwrap();
-
-        let writer = start_transaction_journal_writer(journal_path);
-
-        assert!(writer.is_none());
-        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[cfg(unix)]
@@ -13112,7 +13405,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn failed_writer_startup_can_rotate_after_storage_recovers() {
+    async fn a_journal_that_did_not_open_is_tried_again() {
         let dir = std::env::temp_dir().join(format!("sniper-startup-rotate-{}", Uuid::new_v4()));
         let journal = dir.join("transactions.journal");
         fs::create_dir_all(&journal).unwrap();
@@ -13120,10 +13413,21 @@ pub(crate) mod tests {
         let line = encode_transaction_insert_journal_line(&record).unwrap();
         let store =
             TransactionStore::from_records_with_journal(vec![record], journal.clone(), None);
-        assert!(store.journal_tx.is_none());
-        assert!(store.journal_start_failed);
+        let why = store.snapshot_for_persistence(None).await.unwrap_err();
+        assert_ne!(why.kind(), io::ErrorKind::BrokenPipe, "{why}");
+        let refused = store.insert(test_record("refused.example.com")).await;
+        assert!(refused.immediate_snapshot_required());
+        assert!(store.has_unsaved().await);
         fs::remove_dir(&journal).unwrap();
         fs::write(&journal, &line).unwrap();
+        // It goes on behind what is there, and no row after it needs a full save.
+        let later = test_record("later.example.com");
+        let taken = store.insert(later.clone()).await;
+        assert!(!taken.immediate_snapshot_required());
+        store.settle_journal().await.unwrap();
+        let lines = fs::read(&journal).unwrap();
+        assert!(lines.starts_with(&line));
+        assert!(String::from_utf8_lossy(&lines[line.len()..]).contains(&later.id.to_string()));
         assert!(
             store
                 .snapshot_for_persistence(None)
@@ -13134,7 +13438,7 @@ pub(crate) mod tests {
         assert!(fs::read(&journal).unwrap().is_empty());
         assert_eq!(
             fs::read(dir.join("transactions.journal.checkpoint")).unwrap(),
-            line
+            lines
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -13815,7 +14119,8 @@ pub(crate) mod tests {
             list.sort_by_key(|row| row.0);
             assert_eq!(list, left, "step {step}");
             let inner = store.inner.read().await;
-            assert_eq!(inner.unread, UnreadIndex::of(&inner.entries), "step {step}");
+            let rows = inner.entries.iter().map(|record| &**record);
+            assert_eq!(inner.unread, UnreadIndex::of(rows), "step {step}");
         }
     }
 

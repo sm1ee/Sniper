@@ -419,6 +419,57 @@ async fn an_old_server_is_shown_with_the_error_of_the_try_that_got_further() {
     }
 }
 
+// The second try has the platform's words. Those of macOS are one sentence for
+// every certificate, and "bad protocol version" where a server has TLS 1.3 alone.
+#[tokio::test]
+async fn a_certificate_that_is_refused_is_said_to_be_with_why() {
+    let proxy = Proxy::start("refused-certificate").await;
+    let update = RuntimeSettingsUpdate {
+        upstream_insecure: Some(false),
+        ..Default::default()
+    };
+    proxy.update(update).await;
+    for (ended, why) in [
+        (2000, "The server's certificate has expired."),
+        (
+            4000,
+            "No authority that Sniper knows signed the server's certificate.",
+        ),
+    ] {
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(1999, 1, 1);
+        params.not_after = rcgen::date_time_ymd(ended, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+        let mut browser = Browser::open(&proxy, site, false).await;
+        let request = format!("GET https://{site}/{ended} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        browser.stream.write_all(request.as_bytes()).await.unwrap();
+        let path = format!("/{ended}");
+        let proxied = proxy.row(&path, |row| row.status.is_some()).await;
+        for row in [proxied, proxy.replay("https", site).await] {
+            assert!(row.notes.concat().contains(why), "{:?}", row.notes);
+        }
+    }
+}
+
 /// An address that nothing listens on.
 async fn closed() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -882,6 +933,7 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
 
         let row = proxy.row(&format!("/{at}"), |_| true).await;
         assert_eq!(row.request.body_size, SIZE);
+        assert_eq!(row.request.headers[0].name, "Host");
         assert!(row.request.preview_truncated);
         let says = |note: &String| note.starts_with("The request body is over 64 MiB");
         assert!(row.notes.iter().any(says), "{:?}", row.notes);
@@ -917,6 +969,7 @@ async fn an_upload_over_the_limit_keeps_its_part_when_the_site_is_down() {
     assert_eq!(row.status, Some(502));
     assert_eq!(row.request.body_size, OVER_THE_LIMIT);
     assert_eq!(row.request.body_bytes(), &body[..4096]);
+    assert_eq!(row.request.headers[0].name, "Host");
     assert!(!format!("{:?}", row.notes).contains("it went to the site"));
 }
 

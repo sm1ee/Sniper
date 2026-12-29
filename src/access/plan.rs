@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{cache::Caches, has_random_name};
 use crate::{
     graphql::{self, Kind},
-    model::{EditableRequest, TrafficKind, TransactionRecord},
+    model::{EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE},
     scanner::percent_decode,
     scope::is_host_in_scope,
     service_map::{path_group, request_kind},
@@ -97,8 +97,12 @@ pub(crate) struct Endpoint {
     pub place: String,
     /// The saved sign-in it carries.
     pub owner: Option<String>,
+    /// The one whose newest values it gets, by `SignIns::id`.
+    pub who: Option<Uuid>,
     /// The others that are saved for its place.
     pub others: Vec<String>,
+    /// Those by `SignIns::id`: a name can be of another account while it runs.
+    pub ids: HashMap<String, Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -133,7 +137,10 @@ impl Plan {
                 Err(why) => why,
                 Ok(mut new) => {
                     let Endpoint { asks, place, .. } = &new.endpoint;
-                    new.endpoint.owner = sign_ins.owner(&asks.headers, place);
+                    let had = sign_ins.had(&asks.headers, place);
+                    let owner = sign_ins.owner(&asks.headers, place);
+                    new.endpoint.who = had.and_then(|name| sign_ins.id(&name, place));
+                    new.endpoint.owner = owner;
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {
                         std::collections::hash_map::Entry::Vacant(free) => {
@@ -167,6 +174,8 @@ impl Plan {
             let names = names.or_insert_with(|| sign_ins.names_for(place)).iter();
             let names = names.filter(|name| Some(*name) != endpoint.owner.as_ref());
             endpoint.others = names.cloned().collect();
+            let id = |name: &String| Some((name.clone(), sign_ins.id(name, place)?));
+            endpoint.ids = endpoint.others.iter().filter_map(id).collect();
             plan.endpoints.push(endpoint);
         }
         plan.endpoints.sort_by_key(|it| (it.number, it.request));
@@ -342,8 +351,11 @@ impl Candidate {
         names.dedup();
         let group = path_group(path).unwrap_or_else(|| path.to_string());
         let good = matches!(record.status, Some(200..=299 | 304));
-        // At a name that a check made up a 200 is the page before it, once more.
-        if record.is_a_guess() && !is_chosen && (!good || has_random_name(&record.path)) {
+        // At a name that a check made up a 200 is the page before it, once more. So
+        // is what Check inputs gets, as it writes a value of that page in other ways.
+        let is_made_up =
+            has_random_name(&record.path) || record.notes.iter().any(|note| note == INPUTS_NOTE);
+        if record.is_a_guess() && !is_chosen && (!good || is_made_up) {
             return Err(LeftOut::Guess);
         }
         Ok(Self {
@@ -368,7 +380,9 @@ impl Candidate {
                 operation: graphql.and_then(|it| it.title()),
                 place,
                 owner: None,
+                who: None,
                 others: Vec::new(),
+                ids: HashMap::new(),
             },
         })
     }
@@ -562,6 +576,12 @@ mod tests {
             assert_eq!(why(&record), Some(LeftOut::Guess), "{path}");
             record.notes.clear();
             assert_eq!(why(&record), None, "{path}");
+        }
+        // Check inputs writes a value anew: `k4014/../1003` is the order 1003.
+        for path in ["/orders/k4014%2F..%2F1003", "/orders/1004-1"] {
+            let mut record = row("GET", path, &[SESSION], &[]);
+            record.notes = vec![INPUTS_NOTE.to_string()];
+            assert_eq!(why(&record), Some(LeftOut::Guess), "{path}");
         }
         // Somebody chose what Replay sent, and what a browser asked for is no guess.
         assert_eq!(words(REPLAY_NOTE, Some(403)), None);

@@ -87,16 +87,20 @@ impl Fixture {
         id
     }
 
-    /// Runs sniper-cli. What it prints, errors included, has no value.
-    async fn command(&self, args: &[&str]) -> Result<Value, String> {
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+    async fn run(&self, args: &[&str]) -> std::process::Output {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
             .env("SNIPER_DATA_DIR", &self.dir)
             .args(["--output", "compact", "--api", &self.api])
             .args((!args.contains(&"--dry-run")).then_some("--yes"))
             .args(args)
             .output()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Runs sniper-cli. What it prints, errors included, has no value.
+    async fn command(&self, args: &[&str]) -> Result<Value, String> {
+        let output = self.run(args).await;
         let printed = String::from_utf8([output.stdout.clone(), output.stderr].concat()).unwrap();
         for value in [COOKIE, TOKEN, SECOND] {
             assert!(!printed.contains(value), "{args:?}: {printed}");
@@ -268,6 +272,9 @@ async fn a_fuzzer_draft_is_signed_in_by_a_name_and_signed_out() {
     let theirs = format!("Host: shop.example.com\ncookie: session={COOKIE}\n");
     assert!(draft.contains(&theirs), "{draft}");
     assert!(draft.starts_with("GET /orders/§1§ "), "{draft}");
+    // An attack takes the newer values of that name.
+    let name = |workspace: Value| workspace["fuzzer"]["sign_in"].clone();
+    assert_eq!(name(fixture.workspace().await), "user B");
 
     let elsewhere = set(&["--sign-in", "user B", "--port", "8443"]);
     let refused = fixture.command(&elsewhere).await.unwrap_err();
@@ -279,6 +286,23 @@ async fn a_fuzzer_draft_is_signed_in_by_a_name_and_signed_out() {
     fixture.command(&set(&["--signed-out"])).await.unwrap();
     let draft = fixture.workspace().await["fuzzer"]["request_text"].clone();
     assert!(!draft.as_str().unwrap().contains("cookie"), "{draft}");
+    assert_eq!(name(fixture.workspace().await), Value::Null);
+
+    // A captured request has the name of the sign-in that it carries.
+    let own = fixture
+        .capture("shop.example.com", COOKIE)
+        .await
+        .to_string();
+    let other = fixture
+        .capture("shop.example.com", SECOND)
+        .await
+        .to_string();
+    for (id, whose) in [(own, json!("user B")), (other, Value::Null)] {
+        let set = ["fuzzer", "set-template", "--transaction-id", &id];
+        // It prints a captured request as it was captured.
+        assert!(fixture.run(&set).await.status.success());
+        assert_eq!(name(fixture.workspace().await), whose);
+    }
 }
 
 // The accounts are saved sign-ins, so the values stay in the server here too.

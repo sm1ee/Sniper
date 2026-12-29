@@ -32,6 +32,46 @@ test("they stay with the list, a field and a chord otherwise", () => {
   assert.deepEqual(fixture(["Copy"])("Enter"), [undefined, false]);
 });
 
+// The item had the focus, and it goes out of view with its menu. A window that it
+// opened gave the focus to a main tab then, where the arrows move no list.
+test("the focus goes back to where it was before the item that was chosen runs", () => {
+  const leave = (event, { walked = true, target } = {}) => {
+    const list = { name: "list", isConnected: true, focus() { document.activeElement = this; } };
+    const document = { activeElement: list, querySelectorAll: () => [menu] };
+    const item = { name: "item", getClientRects: () => [1], contains: (at) => at === item, focus() { document.activeElement = this; }, closest: () => menu };
+    const menu = { getClientRects: () => [1], querySelectorAll: () => [item] };
+    list.closest = () => null;
+    const c = loadFunctions(["onOpenMenuKeydown", "leaveOpenMenu"], { document, menuCameFrom: null, isSelectableTextTarget: () => false });
+    if (walked) c.onOpenMenuKeydown({ key: "ArrowDown", target: list, preventDefault() {}, stopPropagation() {} });
+    c.leaveOpenMenu({ target: item, ...event, ...(target ? { target } : {}) });
+    return document.activeElement.name;
+  };
+  assert.equal(leave({ type: "click" }), "list");
+  assert.equal(leave({ type: "keydown", key: "Escape" }), "list");
+  assert.equal(leave({ type: "keydown", key: "ArrowDown" }), "item");
+  assert.equal(leave({ type: "click" }, { walked: false }), "list");
+});
+
+// "Save sign-in…" and "New group…" put a field in place of the menu. It took the
+// focus with it when it went, and the next Tab began at the top of the page.
+test("the focus goes back to where it was after a name was given or left", () => {
+  const press = (key, value = "Alice") => {
+    const list = { name: "list", focus() { document.activeElement = this; } };
+    const document = { activeElement: list };
+    const input = { name: "field", value, select() {}, focus() { document.activeElement = this; }, addEventListener: (_, handler) => { input.press = handler; } };
+    const c = loadFunctions(["askReplayGroupName", "normalizeReplayTabCustomLabel", "escapeHtml"], {
+      document, sessionContextMenuEl: { querySelector: () => input }, closeSessionContextMenu() { document.activeElement = null; },
+    });
+    c.askReplayGroupName(null, "", () => {});
+    input.press({ key, stopPropagation() {} });
+    return document.activeElement?.name;
+  };
+  assert.equal(press("Enter"), "list");
+  assert.equal(press("Escape"), "list");
+  assert.equal(press("a"), "field");
+  assert.equal(press("Enter", ""), "field");
+});
+
 // The ⋯ menus are <details>: Esc left them open, and in Settings it closed the
 // dialog around them instead.
 test("Esc closes an open ⋯ menu alone, before the dialog around it", () => {
@@ -70,4 +110,39 @@ test("a press on a row of a ⋯ menu closes it and leaves the focus on the ⋯, 
   menu.open = true;
   c.onMoreMenuClick({ target: outside });
   assert.deepEqual([menu.open, focused], [false, 1]);
+});
+
+// The menu key, or Shift+F10, had a menu in the Fuzzer's results alone.
+test("the menu key opens the menu of the chosen row of the list on screen", () => {
+  const marks = { websocketFramesBody: "tr.frame-selected", fuzzerResultsBody: "tr.fuzzer-result-selected", accessRows: "tr.recon-selected" };
+  const list = (name, { chosen = true, drawn = true } = {}) => {
+    const row = { name, getClientRects: () => (drawn ? [1] : []), getBoundingClientRect: () => ({ left: 10, bottom: 40 }),
+      dispatchEvent(event) { opened.push([name, event.type, event.clientX, event.clientY]); } };
+    return { querySelector: (selector) => (chosen && selector.includes(marks[name] || "tr.selected") ? row : null), row };
+  };
+  let opened = [];
+  const press = (els, { key = "ContextMenu", shiftKey = false, target = "body", dialog = null, extra = {} } = {}) => {
+    opened = [];
+    const names = ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody"];
+    const c = loadFunctions(["onRowMenuKey"], {
+      els: { ...Object.fromEntries(names.map((name) => [name, list(name, { drawn: false })])), ...els },
+      getActiveModalAction: () => dialog, isEditableTarget: (at) => at === "field" || !!at.closest,
+      MouseEvent: class { constructor(type, init) { Object.assign(this, { type }, init); } },
+    });
+    const event = { key, shiftKey, target, taken: false, preventDefault() { this.taken = true; }, ...extra };
+    c.onRowMenuKey(event);
+    return [opened, event.taken];
+  };
+  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows"]) {
+    assert.deepEqual(press({ [name]: list(name) }), [[[name, "contextmenu", 26, 40]], true]);
+  }
+  const http = { historyTableBody: list("http") };
+  assert.equal(press(http, { key: "F10", shiftKey: true })[1], true);
+  // A row of the sidebar has the focus itself.
+  const session = list("session").row;
+  assert.deepEqual(press(http, { target: { closest: () => session } })[0].map(([name]) => name), ["session"]);
+  for (const options of [{ key: "F10" }, { key: "Enter" }, { target: "field" }, { target: { closest: () => null } }, { dialog: {} }, { extra: { isComposing: true } }, { extra: { metaKey: true } }]) {
+    assert.deepEqual(press(http, options), [[], false], JSON.stringify(options));
+  }
+  assert.deepEqual(press({ historyTableBody: list("http", { chosen: false }) }), [[], false]);
 });

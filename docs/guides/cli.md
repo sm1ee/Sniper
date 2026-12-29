@@ -24,6 +24,7 @@ Open a new terminal afterwards.
 sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
+sniper-cli --output compact capture http get --id <id> --source src/api/orders.ts
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
@@ -161,6 +162,10 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+`replay list` prints the whole workspace, each tab with its request and its answers.
+`replay list --summary` prints a short row for each tab instead: its ID, label, group,
+who opened it, method, URL, last status and number of sends.
+
 The window and other commands save the workspace too, with its Replay tabs.
 `replay send` and `fuzzer run` try again when one of them did, and fail with
 `WORKSPACE_CONFLICT` only when their own tab or draft changed; nothing was sent then.
@@ -170,8 +175,8 @@ with `--async`). Do not send it again for that.
 
 ## Findings and the event log
 
-The `findings` and `event-log` commands but `findings retest`, `check-inputs`, `hide`
-and `unhide` are reads and need no `--yes`. They read the active session, or another one with
+The `findings` and `event-log` commands but `findings retest`, `check-inputs`,
+`guess-parameters`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
@@ -191,6 +196,14 @@ change something, such as a POST, needs `--once` and is sent once.
 [menu of a request](http-debugging.md#checking-the-values-of-a-request). `says` is the
 result, and each of `values` has `came`: `reacts`, with the `finding` it wrote,
 `nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
+While OAST is on, a value that can be an address goes out with one at the OAST server
+too. `addresses` names those values and the server, also with `--dry-run`, or says why
+none went out.
+
+`findings guess-parameters --request <id or number>` is **Guess parameters…** in the
+[same menu](http-debugging.md#guessing-parameters), for a GET or HEAD. `--in headers`
+guesses headers. `values` has the names that did something, and `came` is `changes`,
+`comes_back` or `unclear`. `finding` is the one that lists them.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.

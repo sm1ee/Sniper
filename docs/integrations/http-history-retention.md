@@ -19,10 +19,13 @@ integer) or `off: true`, and optionally `session_id`. Writes need `--yes`.
 ## What gets deleted
 
 N counts the whole history; cleanup deletes the oldest unprotected rows first.
-Rows in progress, originals referenced by Replay tabs saved before cleanup, and
-the requests of findings that can be [checked](agent-panel.md#checking-a-finding)
-are protected, so the total can stay above N. Saving a tab later does not bring
-back a deleted original. If workspace durability is uncertain, nothing is
+Rows in progress, rows that you or an agent gave a note or a color, originals
+referenced by Replay tabs saved before cleanup, and the requests of findings that
+you or an agent added or that can be
+[checked](agent-panel.md#checking-a-finding) are protected, so the total can stay
+above N. A color of a Replace rule protects no row. Once the protected rows fill
+N, each new row is deleted: raise N. Saving a tab later does not bring back a
+deleted original. If workspace durability is uncertain, nothing is
 deleted. Turning retention Off stops deletion but restores nothing.
 
 Space freed by a policy change is reclaimed promptly. At the target, each new

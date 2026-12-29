@@ -105,6 +105,8 @@ function utf8StringToByteString(value) {
 }
 
 function parseDecoderTime(input) {
+  // What JavaScript and most APIs write. As seconds it would be after the year 5000.
+  if (/^\d{12,13}$/.test(input)) return new Date(Number(input));
   // Unix output may be negative or fractional; leave all other date syntax alone.
   var unix = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(input);
   if (!unix || unix[0] !== input) {

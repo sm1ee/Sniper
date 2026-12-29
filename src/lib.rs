@@ -58,6 +58,7 @@ pub mod session_ports;
 pub mod sign_ins;
 pub mod skill_status;
 pub mod skills;
+pub mod source_maps;
 pub mod special_host;
 pub mod state;
 pub mod store;

@@ -475,6 +475,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/agent.js", script!("agent.js"))
         .route("/agent-code.js", script!("agent-code.js"))
         .route("/replay-changes.js", script!("replay-changes.js"))
+        .route("/sources.js", script!("sources.js"))
         .route("/sign-ins.js", script!("sign-ins.js"))
         .route("/access.js", script!("access.js"))
         .route("/at-once.js", script!("at-once.js"))
@@ -555,6 +556,11 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/access/change", post(crate::access::change::check))
         .route("/api/access/around", post(crate::access::around::check))
         .route("/api/access/inputs", post(crate::access::inputs::check))
+        .route("/api/access/params", post(crate::access::params::guess))
+        .route(
+            "/api/access/runs/:id",
+            get(crate::access::follow).post(crate::access::follow),
+        )
         .route("/api/access/checks/:id", get(crate::access::get))
         .route("/api/access/checks/:id/stop", post(crate::access::stop))
         .route("/api/templates/:id", get(crate::templates::library::get))
@@ -727,6 +733,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/transactions-page", get(list_transactions_page))
         .route("/api/transactions-search", get(search_transactions))
         .route("/api/transactions/:id", get(get_transaction))
+        .route("/api/transactions/:id/source-map", get(get_source_map))
         .route(
             "/api/transactions/:id/annotations",
             patch(update_transaction_annotations),
@@ -1426,6 +1433,12 @@ struct TransactionSearchQuery {
 #[derive(Debug, Deserialize)]
 struct TransactionGetQuery {
     session_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourceMapQuery {
+    session_id: Option<Uuid>,
+    file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4077,14 +4090,15 @@ async fn duplicate_saved_http_tab(
 /// Who sniper-cli says drives it. Any local client can send the header, so it
 /// is a short label at most.
 fn named_actor(headers: &HeaderMap) -> Option<String> {
-    let name = headers.get("x-sniper-actor")?.to_str().ok()?;
+    // Not `to_str`: that one takes ASCII alone.
+    let name = std::str::from_utf8(headers.get("x-sniper-actor")?.as_bytes()).ok()?;
     actor_label(name)
 }
 
 fn actor_label(name: &str) -> Option<String> {
-    let name = name.trim();
-    let is_label = !name.is_empty() && name.len() <= 32 && !name.contains(char::is_control);
-    is_label.then(|| name.to_string())
+    let name: String = name.trim().chars().take(32).collect();
+    let is_label = !name.is_empty() && !name.contains(char::is_control);
+    is_label.then(|| name.trim_end().to_string())
 }
 
 /// `named_actor`, for Replay to name on the tabs it opens or changes. Only
@@ -4766,6 +4780,7 @@ fn merge_workspace_keepalive_fuzzer(
     }
     if !incoming.request_text.is_empty() {
         current.request_text = incoming.request_text;
+        current.sign_in = incoming.sign_in;
     }
     if !incoming.payloads_text.is_empty() {
         current.payloads_text = incoming.payloads_text;
@@ -5997,6 +6012,7 @@ async fn pin_upstream_peer_settings_session(
     // must not hydrate retained history or activate background work. A session
     // with an open port is loaded, and records peers as the active one does.
     let session = match query.session_id {
+        Some(id) if !state.sessions.contains_session(id) => return Err(there_is_no("session", id)),
         Some(id) => resolve_live_service_map_session(state, id).await,
         None => Some(state.active_session_for_read().await),
     };
@@ -7263,6 +7279,9 @@ async fn get_target_service_map_openapi(
             .into_response();
     }
     let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
+        if !state.sessions.contains_session(query.session_id) {
+            return there_is_no("session", query.session_id);
+        }
         return (
             StatusCode::CONFLICT,
             "Rows are read here only for the session the proxy listener records into",
@@ -8616,6 +8635,31 @@ async fn get_transaction(
     match session.store.get(id).await {
         Some(record) => Json(record.with_answered_connect()).into_response(),
         None => there_is_no("request", id),
+    }
+}
+
+/// The files of the source map that a response is, or the text of one of them.
+async fn get_source_map(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<SourceMapQuery>,
+) -> Response {
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    let Some(record) = session.store.get(id).await else {
+        return there_is_no("request", id);
+    };
+    // One of 60 MB takes a while.
+    let read = tokio::task::spawn_blocking(move || {
+        let map = record.response.as_ref().and_then(crate::source_maps::of);
+        let map = map.ok_or("This response has no source map.")?;
+        map.only(query.file.as_deref())
+    });
+    match read.await {
+        Ok(Ok(map)) => Json(map).into_response(),
+        Ok(Err(why)) => (StatusCode::NOT_FOUND, why).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -10284,7 +10328,7 @@ async fn agent_ask(
     let place = sign_ins::place(request, target);
     let whom = place.ok().and_then(|place| {
         let sign_ins = &state.sign_ins;
-        sign_ins.carried(&request.headers, &place)
+        sign_ins.had(&request.headers, &place)
     });
     let holds_another = proxy::can_hold_another(&state, request).await;
     let mut request = Outgoing::new(request, target);
@@ -12296,6 +12340,19 @@ mod tests {
         assert_eq!(files, written);
     }
 
+    /// Waits for the moment at which `call` stands still. A call that failed never
+    /// comes to it, and the test waited for ever with the lock that others need.
+    async fn reached<T: std::fmt::Debug>(
+        moment: tokio::sync::oneshot::Receiver<()>,
+        call: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            biased;
+            moment = moment => moment.unwrap(),
+            ended = call => panic!("the call ended before that: {ended:?}"),
+        }
+    }
+
     async fn api_route_response(
         state: Arc<AppState>,
         method: reqwest::Method,
@@ -12426,6 +12483,28 @@ mod tests {
         assert_eq!(state.session().await.id().to_string(), created["id"]);
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A name that was dropped left a session that nobody had made.
+    #[test]
+    fn an_agent_is_named_in_any_script_and_a_long_name_is_cut() {
+        let named = |name: &str| {
+            let mut headers = HeaderMap::new();
+            let name = axum::http::HeaderValue::from_bytes(name.as_bytes()).unwrap();
+            headers.insert("x-sniper-actor", name);
+            super::named_actor(&headers)
+        };
+        let long = "가나다라마".repeat(8);
+        assert_eq!(named(" 한글봇 ").as_deref(), Some("한글봇"));
+        assert_eq!(
+            named(&long).unwrap(),
+            long.chars().take(32).collect::<String>()
+        );
+        assert_eq!(
+            named(&format!("{} b", "a".repeat(31))).unwrap(),
+            "a".repeat(31)
+        );
+        assert_eq!(named(" "), None);
     }
 
     // sniper-cli names the agent that drives it on every request. A session
@@ -13754,6 +13833,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&it.data_dir);
     }
 
+    // The browser gets a new token every few minutes, also while a card waits.
+    #[tokio::test]
+    async fn a_card_is_still_right_once_its_sign_in_was_renewed() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let it = AgentActs::new("sniper-route-agent-renewed").await;
+        let row = |at: u64| {
+            let claims = serde_json::json!({ "sub": "17", "iat": at, "exp": at + 300 });
+            let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+            let mut record = test_replay_response_record("/me", 200);
+            (record.scheme, record.host) = ("http".to_string(), "127.0.0.1:9".to_string());
+            record.request.headers = vec![HeaderRecord {
+                name: "Authorization".to_string(),
+                value: format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.{claims}"),
+            }];
+            record
+        };
+        let (old, new) = (row(1_760_000_900), row(1_760_001_200));
+        let sign_ins = &it.state.sign_ins;
+        sign_ins.save(it.session, "user B", &old).await.unwrap();
+        let mut template = test_editable_request("/orders/§1002§");
+        (template.scheme, template.host) = (old.scheme.clone(), old.host.clone());
+        template.headers = old.request.headers.clone();
+        let attack = serde_json::json!({
+            "session_id": it.session, "template": template, "payloads": ["1"],
+        });
+        let mut call = it.call("POST", "/api/fuzzer/attacks", attack);
+        while !it.items().iter().any(|it| matches!(it, What::Allow { .. })) {
+            assert!(!call.is_finished(), "no card came up");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sign_ins.save(it.session, "user B", &new).await.unwrap();
+        let (_, detail) = it.answer(&mut call, super::Answer::Send).await;
+        assert!(detail.starts_with("As user B\n"), "{detail}");
+        let (status, text) = call.await.unwrap();
+        assert!(status < 300, "{status} {text}");
+        let _ = std::fs::remove_dir_all(&it.data_dir);
+    }
+
     // The person lets the whole request go out, and the card had one of its
     // lines and a part of its body.
     #[tokio::test]
@@ -14276,6 +14393,21 @@ mod tests {
         assert!(text.contains("Nothing reacted."), "{text}");
         assert_eq!(it.last_step().1.as_deref(), Some("history"));
 
+        // The OAST server hears of the request too, so the card names it.
+        let oast = "https://oast.example.com";
+        session.oast.pretend_interactsh(oast, &"c".repeat(20)).await;
+        let mut record = test_replay_response_record("/get?url=https://example.com/", 200);
+        (record.id, record.host) = (Uuid::new_v4(), host.to_string());
+        record.scheme = "http".to_string();
+        record.request.headers.clear();
+        let id = record.id.to_string();
+        session.store.insert(record).await;
+        let card = it.asked("POST", path, asked(&id), super::Answer::Skip);
+        let (_, detail, ..) = card.await;
+        let says = "url: also with an address at the OAST server oast.example.com, and 10 \
+                    seconds for its callbacks\nAt most 21 requests, one after the other";
+        assert!(detail.ends_with(says), "{detail}");
+
         let scope = crate::runtime::RuntimeSettingsUpdate {
             scope_patterns: Some(vec!["127.0.0.1".to_string()]),
             ..Default::default()
@@ -14284,6 +14416,67 @@ mod tests {
         let (status, why) = it.at_once("POST", path, asked("3")).await;
         let is_told = why.contains("outside Scope");
         assert_eq!((status, is_told), (403, true), "{why}");
+    }
+
+    #[tokio::test]
+    async fn guessed_parameters_have_one_card() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-params").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        let shop = axum::Router::new().fallback(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "Shoes" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        for method in ["GET", "POST"] {
+            let mut record = test_replay_response_record("/search?q=shoe", 200);
+            (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+            (record.scheme, record.host) = ("http".to_string(), host.clone());
+            record.request.headers.clear();
+            session.store.insert(record).await;
+        }
+        let path = "/api/access/params";
+        let asked = |request: &str, part: &str| {
+            serde_json::json!({
+                "session_id": it.session, "request": request, "in": part,
+            })
+        };
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+
+        // What it counts sends nothing, so it needs no card.
+        let mut counts = asked("1", "headers");
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert_eq!(status, 200, "{text}");
+        let counts: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let card = it.asked("POST", path, asked("1", "headers"), super::Answer::Skip);
+            let (title, detail, status, _) = card.await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Guess parameters at http://{host}?"));
+            let detail_is = format!(
+                "GET http://{host}/search?q=shoe\n{} names in headers\n\
+                 At most {} requests, one after the other",
+                counts["names"], counts["planned"]
+            );
+            assert_eq!(detail, detail_is);
+        }
+        it.state.agents.set_mode(it.session, Mode::Never);
+        let (status, why) = it.at_once("POST", path, asked("2", "query")).await;
+        let is_told = why.contains("Only a GET or HEAD is guessed at");
+        assert_eq!((status, is_told, sent()), (403, true, 0), "{why}");
+
+        it.state.agents.set_mode(it.session, Mode::Ask);
+        let card = it.asked("POST", path, asked("1", "headers"), super::Answer::Send);
+        let (_, _, status, text) = card.await;
+        assert_eq!((status, counts["usual"] == sent()), (200, true), "{text}");
+        assert!(text.contains("Nothing found."), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("history"));
     }
 
     #[tokio::test]
@@ -14516,7 +14709,10 @@ mod tests {
         let body = serde_json::Value::Null;
         let allowed = look(path.clone(), body.clone()).await;
         sign_ins.save(it.session, "user A", &order).await.unwrap();
-        is_refused(it.let_through(&allowed, &path, &body).await, 0);
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        // A 409 of this one says that something went out.
+        assert_eq!((status, sent()), (422, 0), "{why}");
+        assert!(why.contains("Ask again"), "{why}");
         let allowed = look(path.clone(), body.clone()).await;
         let (status, why) = it.let_through(&allowed, &path, &body).await;
         assert_eq!((status, sent()), (200, 4), "{why}");
@@ -14568,6 +14764,7 @@ mod tests {
         for (at, (path, address, status)) in [
             ("/api/access/around", "/admin/users", 403),
             ("/api/access/inputs", "/search?q=shoe", 200),
+            ("/api/access/params", "/search?q=shoe", 200),
         ]
         .into_iter()
         .enumerate()
@@ -14588,7 +14785,9 @@ mod tests {
             let mut record = walk("127.0.0.1", &format!("/assets/{name}.js"), 200, ada);
             let answer = record.response.as_mut().unwrap();
             answer.content_type = Some("text/javascript".to_string());
-            answer.body_preview = format!("x(()=>import(\"./{names}.js\"))");
+            // With its map inside, so that none is asked for.
+            let map = "//# sourceMappingURL=data:application/json,{}";
+            answer.body_preview = format!("x(()=>import(\"./{names}.js\"))\n{map}");
             session.store.insert(record)
         };
         script("index", "Orders-4c1f0a2b").await;
@@ -15715,8 +15914,8 @@ mod tests {
         assert!(status < 300, "{status} {text}");
         it.state.agents.set_mode(it.session, Mode::Any);
         let own = serde_json::json!({ "session_id": it.session });
-        let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
-        accepted.await.unwrap();
+        let mut run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+        reached(accepted, &mut run).await;
         let mode = |body| api_route_json(it.state.clone(), reqwest::Method::POST, settings, body);
         assert_eq!(mode(look.clone()).await.0, 204);
         release.send(()).unwrap();
@@ -15818,8 +16017,8 @@ mod tests {
             let (status, text) = it.at_once("POST", "/api/sequences", sequence).await;
             assert!(status < 300, "{status} {text}");
             let own = serde_json::json!({ "session_id": it.session });
-            let run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
-            accepted.await.unwrap();
+            let mut run = it.call("POST", &format!("/api/sequences/{id}/run"), own);
+            reached(accepted, &mut run).await;
             run.abort();
             let _ = run.await;
             // The server hears of the closed connection before the answer comes.
@@ -18395,23 +18594,45 @@ mod tests {
                 "WebSocket connection",
             ),
             ("GET /api/replay/ws-frames/{id}", "", "WebSocket connection"),
+            ("GET /api/tcp/connections/{id}", "", "connection"),
+            (
+                "GET /api/tcp/connections/{id}/raw?direction=client_to_server",
+                "",
+                "connection",
+            ),
         ];
         let ask = |route: &str, query: String, body: &str| {
             let (method, path) = route.split_once(' ').unwrap();
-            let path = path.replace("{id}", &id.to_string()) + &query;
+            let mark = if path.contains('?') { "&" } else { "?" };
+            let path = path.replace("{id}", &id.to_string()) + mark + &query;
             let (state, method) = (state.clone(), method.parse().unwrap());
             let body = serde_json::from_str(body).ok();
             async move { api_route_response(state, method, &path, body).await }
         };
         for (route, body, what) in of_a_session {
-            let (status, told) = ask(route, format!("?session_id={session}"), body).await;
+            let (status, told) = ask(route, format!("session_id={session}"), body).await;
             assert_eq!(status, 404, "{route}: {told}");
             assert_eq!(told, format!("There is no {what} {id}."), "{route}");
             let other = Uuid::new_v4();
-            let (status, told) = ask(route, format!("?session_id={other}"), body).await;
+            let (status, told) = ask(route, format!("session_id={other}"), body).await;
             assert_eq!(status, 404, "{route}: {told}");
             assert_eq!(told, format!("There is no session {other}."), "{route}");
         }
+        // These were told that the session receives no traffic.
+        for route in [
+            "GET /api/target/service-map/openapi?origin=https://example.com",
+            "GET /api/transactions/upstream-peer-settings",
+        ] {
+            let (status, told) = ask(route, format!("session_id={id}"), "").await;
+            assert_eq!(status, 404, "{route}: {told}");
+            assert_eq!(told, format!("There is no session {id}."), "{route}");
+        }
+        let (status, told) = ask("GET /api/templates/{id}", String::new(), "").await;
+        assert_eq!(status, 404, "{told}");
+        assert!(
+            told.contains(&format!("There is no template {id}.")),
+            "{told}"
+        );
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -28189,6 +28410,9 @@ mod tests {
         assert_eq!(kept.detail, "As bob.");
         assert!(kept.outlives_rescan());
         assert_eq!(session.scanner.severe_count().await, 1);
+        // Nothing finds it again, so its request stays when old ones are deleted.
+        let history = crate::history_retention::snapshot(&session, false, false, None).await;
+        assert_eq!(history.status.protected_count, 1);
 
         assert_eq!(add(serde_json::json!({})).await.0.as_u16(), 409);
         assert_eq!(
@@ -28242,20 +28466,20 @@ mod tests {
                 .map(|finding| (finding.host, finding.record_id))
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
-        let (gone, again) = (page("gone.example.com"), page("again.example.com"));
+        let (gone, again) = (page("gone.example.com"), page("again.example.org"));
         let expected = gone.id;
         session.store.insert(gone).await;
         session.store.insert(again).await;
         assert_eq!(rescan().await.len(), 2);
 
         session.store.delete_all().await.unwrap();
-        let newer = page("again.example.com");
+        let newer = page("again.example.org");
         let there = newer.id;
         session.store.insert(newer).await;
         let hosts = rescan().await;
         assert_eq!(hosts["gone.example.com"], expected);
         // Found again, it points at the request that can be opened.
-        assert_eq!(hosts["again.example.com"], there);
+        assert_eq!(hosts["again.example.org"], there);
         assert_eq!(hosts.len(), 2);
 
         let _ = std::fs::remove_dir_all(path);
@@ -30795,7 +31019,7 @@ mod tests {
 
         // It is saved with the attack; the values are not.
         session.persist_state_only().await.unwrap();
-        let saved = std::fs::read_to_string(session.storage_dir().join("state.json")).unwrap();
+        let saved = std::fs::read_to_string(session.storage_dir().join("fuzzer.json")).unwrap();
         assert!(saved.contains("shown_value") && !saved.contains("ann@example.com"));
 
         let none = serde_json::json!({ "session_id": session.id(), "rule": null });
@@ -34549,11 +34773,11 @@ mod tests {
         for refused_meanwhile in [true, false] {
             let (entered, resume) =
                 session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
-            let save = tokio::spawn({
+            let mut save = tokio::spawn({
                 let (state, session) = (state.clone(), session.clone());
                 async move { state.persist_session_context(&session).await }
             });
-            entered.await.unwrap();
+            reached(entered, &mut save).await;
             let ended = session.store.update_record_durable(rows[0].id, |row| {
                 row.status = Some(201);
             });
@@ -34724,9 +34948,9 @@ mod tests {
             // A request that comes meanwhile is none of those that were cleared.
             let (entered, resume) =
                 session.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
-            let cleared =
+            let mut cleared =
                 tokio::spawn(api_route_response(state.clone(), method, path, Some(input)));
-            entered.await.unwrap();
+            reached(entered, &mut cleared).await;
             let late = test_replay_response_record("/late", 200);
             session.store.insert(late).await;
             resume.send(()).unwrap();
@@ -36758,7 +36982,7 @@ async fn tcp_connection_raw(
         .raw(id, query.direction)
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response())?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .ok_or_else(|| there_is_no("connection", id))?;
     let side = match query.direction {
         crate::tcp_capture::Direction::ClientToServer => "client",
         crate::tcp_capture::Direction::ServerToClient => "server",
@@ -36811,7 +37035,7 @@ async fn tcp_connection(
                 .into_response()
         })?
         .map(Json)
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+        .ok_or_else(|| there_is_no("connection", id))
 }
 
 async fn tcp_intercept_policy(
