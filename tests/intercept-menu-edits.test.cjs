@@ -145,6 +145,10 @@ test("the menu of a held response copies its URL and the response as the editor 
   f.text = f.text.replace("200", "404").replace("two", "three");
   assert.equal(await run("Copy response body"), "three");
   assert.match(await run("Copy response raw"), /^HTTP\/1\.1 404\r?\n[^]*Content-Length: 5\r?\n\r?\nthree$/);
+  // Its type is what says that these bytes are a text.
+  response.response = { status: 200, headers: [{ name: "Content-Type", value: "text/plain; charset=euc-kr" }], body: "x9Gx2w==", body_encoding: "base64" };
+  state.selectedResponseInterceptRecord = null;
+  assert.equal(await run("Copy response body"), "\ud55c\uae00", f.toasts.join());
   state.selectedResponseInterceptId = "held-b";
   open();
   assert.deepEqual(f.chosen, [["response", "held-r"]]);

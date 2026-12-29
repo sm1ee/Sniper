@@ -39024,8 +39024,9 @@ async function copyHeldResponse(id, part, isCurrent) {
     const held = await loadInterceptForMenu(id, "response");
     if (!isCurrent()) return;
     const response = draft?.edited ? interceptForwardPayload("response", held, draft).response : held.response;
-    await copyMessageContentForRecord({ ...held, status: response.status, response: { ...response, body_preview: response.body } },
-      `response-${part}`, { isCurrent });
+    // A text that is not UTF-8 is known by its type.
+    const message = { ...response, body_preview: response.body, content_type: headerValue(response.headers, "content-type") };
+    await copyMessageContentForRecord({ ...held, status: response.status, response: message }, `response-${part}`, { isCurrent });
   } catch (error) {
     if (isCurrent()) handleClipboardActionError(error);
   }
