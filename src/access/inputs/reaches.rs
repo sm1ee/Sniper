@@ -7,7 +7,7 @@
 use url::{Position, Url};
 
 use super::*;
-use crate::{recon_sources::entity_decode, scanner::given_to, sign_ins::signs_in_on};
+use crate::{recon_sources::entity_decode, scanner::given_to};
 
 /// The words in a name that say that its value names a file.
 const FILE_WORDS: [&str; 32] = [

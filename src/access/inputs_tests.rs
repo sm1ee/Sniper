@@ -283,6 +283,71 @@ fn the_values_of_a_request() {
     assert!(get(none).is_empty(), "{:?}", get(none));
     let some = "/a?code=KR&postcode=1&pins=2&spin=3&footprint=4&signature=5&key=6&tokens=7";
     assert_eq!(get(some).len(), 8, "{:?}", get(some));
+    // However a password, a code or a key is called, and where it stands.
+    for name in [
+        "pass",
+        "user_pass",
+        "userpass",
+        "pw",
+        "userPw",
+        "userPW",
+        "mb_pw",
+        "mbpw",
+        "loginPw",
+        "pwCheck",
+        "passphrase",
+        "pswd",
+        "passKey",
+        "%EB%B9%84%EB%B0%80%EB%B2%88%ED%98%B8",
+        "OTPCode",
+        "otpcode",
+        "TOTPCode",
+        "mfacode",
+        "tfaCode",
+        "2faCode",
+        "certNo",
+        "certNum",
+        "cert_number",
+        "authNo",
+        "authNum",
+        "authenticationCode",
+        "smsNo",
+        "verifyNo",
+        "verifyCode",
+        "emailCode",
+        "%EC%9D%B8%EC%A6%9D%EB%B2%88%ED%98%B8",
+        "%ED%95%80%EB%B2%88%ED%98%B8",
+        "appKey",
+        "accessKey",
+        "serviceKey",
+        "subscription-key",
+        "authKey",
+        "privateKey",
+    ] {
+        assert_eq!(get(&format!("/a?{name}=483920&q=1")), ["q"], "{name}");
+    }
+    for name in [
+        "compass",
+        "bypass",
+        "concertNo",
+        "author",
+        "authorNo",
+        "phoneNo",
+        "monkey",
+        "opinion",
+    ] {
+        assert_eq!(get(&format!("/a?{name}=7")), [name]);
+    }
+    for path in [
+        "/otp/verify/483920",
+        "/verify-code/483920",
+        "/user/passwordReset/64a7c3f29b1d0e8f5a6b7c8d",
+        "/otp/verify?code=483920",
+        "/sms-verification?no=483920",
+    ] {
+        assert!(get(path).is_empty(), "{path}: {:?}", get(path));
+    }
+    assert_eq!(get("/certificates/1002"), ["certificates/{number}"]);
 
     let form = "application/x-www-form-urlencoded";
     assert_eq!(names("POST", "/a", form, "q=1&w=%C3%A9", false), ["q", "w"]);
@@ -296,6 +361,28 @@ fn the_values_of_a_request() {
         names("POST", "/a", "application/json", body, false),
         ["user.name"]
     );
+    let body = r#"{"otp": {"code": "1"}, "pin": {"value": "2"}, "verification": {"code": "3"}, "address": {"code": "4"}}"#;
+    assert_eq!(
+        names("POST", "/a", "application/json", body, false),
+        ["address.code"]
+    );
+    // Each request to sign in is an attempt, whatever else is wrong in it.
+    for (body, its) in [
+        ("name=bob&pass=s3&form_id=user_login_form&op=Log+in", "name"),
+        (
+            "user%5Bemail%5D=a&user%5Bpassword%5D=b&locale=en",
+            "user[email]",
+        ),
+        ("mb_id=bob&mb_password=b&url=%2F", "mb_id"),
+        ("userId=bob&userPw=b&login_type=1&client_id=x", "userId"),
+    ] {
+        assert_eq!(names("POST", "/user/login", form, body, false), [its]);
+    }
+    assert!(names("POST", "/login/7", form, "lang=en", false).is_empty());
+    let query = "email=a&password=b&lang=en";
+    assert_eq!(get(&format!("/login?{query}")), ["email"]);
+    // A page to sign in on is none.
+    assert_eq!(get("/login?next=/account&lang=en"), ["next", "lang"]);
     assert!(names("POST", "/a", "application/json", r#"{"a": "x""#, false).is_empty());
     assert!(names("POST", "/a", "multipart/form-data", "q=1", false).is_empty());
     // The stack of a thread has no room for each level of such a body.
@@ -1061,6 +1148,45 @@ pub(super) async fn post(app: &App, method: &str, kind: &'static str, body: &str
     let id = record.id;
     app.session.store.insert(record).await;
     id
+}
+
+// Four wrong ones, and the right one opens nothing any more.
+#[tokio::test]
+async fn no_check_locks_an_account() {
+    let router = axum::Router::new().fallback(|body: String| async move {
+        static WRONG: AtomicUsize = AtomicUsize::new(0);
+        let fields: std::collections::HashMap<_, _> = form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        let of = |name: &str| fields.get(name).map(String::as_str);
+        match (of("name"), of("pass"), of("certNo")) {
+            _ if WRONG.load(Ordering::SeqCst) > 3 => page("Blocked".to_string()),
+            (Some("bob"), Some("s3"), _) => page("Hello bob".to_string()),
+            (.., Some("483920")) => page("Verified".to_string()),
+            (Some(name), ..) if name != "bob" => page("Unknown".to_string()),
+            _ => {
+                WRONG.fetch_add(1, Ordering::SeqCst);
+                page("Wrong".to_string())
+            }
+        }
+    });
+    let app = App::with(router).await;
+    for (path, body) in [
+        ("/user/login", "name=bob&pass=s3&form_id=user_login_form"),
+        ("/cert/check.do", "certNo=483920&phone=010"),
+    ] {
+        let id = post(&app, "POST", "application/x-www-form-urlencoded", body).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.path) = (Uuid::new_v4(), path.to_string());
+        let id = record.id;
+        app.session.store.insert(record).await;
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        assert_eq!(answer["says"], "Nothing reacted.", "{answer}");
+        for (row, _) in app.sent().await {
+            let shown = row.response.unwrap().body_preview;
+            assert!(!shown.contains("Blocked"), "{path}: {shown}");
+        }
+    }
 }
 
 #[tokio::test]

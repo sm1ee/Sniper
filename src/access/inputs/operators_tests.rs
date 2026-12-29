@@ -434,7 +434,7 @@ async fn an_operator_goes_out_where_a_request_reads_or_signs_in() {
     let id = r#"{"id":"b7"}"#;
     let cases = [
         ("POST", "/api/login", JSON, LOGIN),
-        ("POST", "/login.do", FORM, "userId=bob&userPwd=s3"),
+        ("POST", "/login.do", FORM, "userId=mark&userPw=s3"),
         (
             "POST",
             "/auth/signin",

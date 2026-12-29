@@ -48,7 +48,7 @@ use crate::{
     service_map::path_group,
     service_map_auth::names_a_session,
     session::SessionContext,
-    sign_ins::{self, is_against_forgery, looks_signed_out, place_of},
+    sign_ins::{self, is_against_forgery, looks_signed_out, place_of, signs_in_on},
     state::AppState,
 };
 
@@ -136,25 +136,6 @@ impl Input {
         words(self.name.rsplit('.').next().unwrap_or_default()).into_iter()
     }
 
-    /// Whether it is a code for one time, a PIN or a key: a few wrong ones use the code
-    /// up or lock the account. Not `code`, which is a country or a coupon as well. For
-    /// Guess parameters such a name is one to guess: no request had it.
-    fn is_a_code_or_key(&self) -> bool {
-        static CODE: LazyLock<Regex> = LazyLock::new(|| {
-            let of = "verif[a-z]*|security|sms|login|auth|reset|recovery|backup|confirm[a-z]*|activation|(?:one|1)time";
-            Regex::new(&format!(
-                "(?:{of})(?:code|password)$|api_?key|2fa|twofactor"
-            ))
-            .expect("valid")
-        });
-        const WORDS: [&str; 9] = [
-            "cvc", "cvv", "mfa", "otp", "passcode", "pin", "secret", "token", "totp",
-        ];
-        let name = self.name.rsplit('.').next().unwrap_or_default();
-        let plain: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
-        self.words().any(|it| WORDS.contains(&&*it)) || CODE.is_match(&plain.to_ascii_lowercase())
-    }
-
     fn is_id(&self) -> bool {
         is_an_id(&self.value)
     }
@@ -205,12 +186,19 @@ fn is_an_id(text: &str) -> bool {
     path_group(text).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
 }
 
+/// A text cut at its signs, its digits and its humps: `userPW` and `OTPCode` are two
+/// words each.
 fn words(text: &str) -> Vec<String> {
-    static HUMP: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").expect("valid"));
-    let text = HUMP.replace_all(text, "$1 $2").to_ascii_lowercase();
+    static HUMPS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        ["([a-z0-9])([A-Z])", "([A-Z])([A-Z][a-z])"].map(|it| Regex::new(it).expect("valid"))
+    });
+    let mut text = text.to_string();
+    for hump in HUMPS.iter() {
+        text = hump.replace_all(&text, "$1 $2").into_owned();
+    }
     let words = text.split(|it: char| !it.is_ascii_alphabetic());
-    words.map(str::to_string).collect()
+    let words = words.filter(|it| !it.is_empty());
+    words.map(str::to_ascii_lowercase).collect()
 }
 
 /// The values that are worth a check, each name once.
@@ -243,15 +231,26 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
     } else if request.has_json_body() && from_str::<Value>(body).is_ok() {
         strings(body, "", body.trim(), &mut found);
     }
+    let is_left_out = |it: &Input| {
+        let is_of_a_code = match it.part {
+            Part::Path => is_about_a_code(&path[..it.at.start]),
+            _ => is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name),
+        };
+        is_of_a_code || is_secret(&it.name, &it.value)
+    };
+    // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in
+    // on is none.
+    let signs_in = signs_in_on(path)
+        && (!matches!(&*request.method, "GET" | "HEAD") || found.iter().any(is_left_out));
     let mut seen = HashSet::new();
     found.retain(|it| {
-        let name = it.name.to_ascii_lowercase();
         // The text of an operation is no value of it.
+        let name = it.name.to_ascii_lowercase();
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
         !name.is_empty()
-            && !is_secret(&name, &it.value)
-            && !it.is_a_code_or_key()
+            && !is_left_out(it)
             && !is_an_operation
+            && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
             && seen.insert(it.name.clone())
     });
     for input in &mut found {
@@ -263,13 +262,96 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
 /// Whether it signs in or is against forgery: a wrong password sixteen times
 /// locks an account.
 pub(super) fn is_secret(name: &str, value: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    names_a_session(&name, value) || is_against_forgery(&name) || is_a_password(&name)
+    names_a_session(name, value) || is_against_forgery(name) || is_a_password(name)
 }
 
 fn is_a_password(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.contains("passw") || name.contains("pwd")
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        let text = "(?i)passw|passphrase|pwd|pswd|contrase|비밀번호|비번|암호|パスワード|密码|密碼\
+                    |(?:admin|login|mb|mem|member|my|new|old|user|usr)(?:pass|pw)$";
+        Regex::new(text).expect("valid")
+    });
+    let is_it = |it: &String| matches!(&**it, "mdp" | "pass" | "passkey" | "psw" | "pw" | "senha");
+    words(name).iter().any(is_it) || NAME.is_match(name)
+}
+
+/// The words for a code for one time, a PIN or a key.
+const CODES: [&str; 11] = [
+    "cvc", "cvv", "hotp", "mfa", "otp", "passcode", "pin", "secret", "tfa", "token", "totp",
+];
+
+/// Whether it names one of these: a few wrong ones use the code up or lock the account.
+/// Not `code`, which is a country or a coupon as well. For Guess parameters such a name
+/// is one to guess: no request had it.
+fn is_a_code_or_key(name: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        let of = "verif[a-z]*|security|sms|login|auth(?:entication|orization)?|reset|recovery|\
+                  backup|confirm[a-z]*|activation|(?:one|1)time|otp|[mt]fa|(?:^|[^n])cert[a-z]*";
+        Regex::new(&format!(
+            "(?:{of})(?:code|no|num|number|password)$|(?:mail|mobile|phone|pin)code$|\
+             (?:access|api|app|auth|private|secret|service|subscription)key|2fa|twofactor|\
+             인증번호|인증코드|인증키|핀번호|보안코드|보안번호|확인코드"
+        ))
+        .expect("valid")
+    });
+    // `otp.code` is one, whatever part of the name says it.
+    let plain: String = name.chars().filter(|it| it.is_alphanumeric()).collect();
+    words(name).iter().any(|it| CODES.contains(&&**it)) || CODE.is_match(&plain.to_lowercase())
+}
+
+/// Whether a path is of such a code: `/otp/verify` with a `code`, `/verify-code/483920`.
+fn is_about_a_code(path: &str) -> bool {
+    let is_it = |it: &String| {
+        let begins = ["activat", "reset", "verif"];
+        CODES.contains(&&**it) || it == "cert" || begins.iter().any(|its| it.starts_with(its))
+    };
+    words(path).iter().any(is_it) || path.contains("2fa")
+}
+
+fn can_be_a_code(name: &str) -> bool {
+    let last = words(name).pop().unwrap_or_default();
+    matches!(&*last, "code" | "key" | "no" | "num" | "number" | "value")
+}
+
+/// Whether it is the name of whoever signs in: `userId`, `user[email]`, `mb_id`.
+fn names_the_user(name: &str) -> bool {
+    const WORDS: [&str; 32] = [
+        "account",
+        "acct",
+        "address",
+        "customer",
+        "email",
+        "handle",
+        "id",
+        "identifier",
+        "identity",
+        "j",
+        "log",
+        "login",
+        "loginid",
+        "logon",
+        "mail",
+        "mb",
+        "mem",
+        "member",
+        "memberid",
+        "mobile",
+        "name",
+        "nick",
+        "nickname",
+        "nm",
+        "no",
+        "number",
+        "phone",
+        "uid",
+        "user",
+        "userid",
+        "username",
+        "usr",
+    ];
+    let its = words(name.rsplit(['.', '[', '$', ':']).next().unwrap_or_default());
+    !its.is_empty() && its.iter().all(|it| WORDS.contains(&&**it))
+        || ["아이디", "이메일"].iter().any(|it| name.contains(it))
 }
 
 fn pairs(text: &str, from: usize, part: Part, found: &mut Vec<Input>) {

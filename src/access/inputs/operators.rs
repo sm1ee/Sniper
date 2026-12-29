@@ -5,7 +5,7 @@
 //! no more than that.
 
 use super::*;
-use crate::{access::params::ACTS, sign_ins::signs_in_on};
+use crate::access::params::ACTS;
 
 /// The most requests for it, beside those that `MOST_FOR_A_VALUE` has room for: the
 /// operator and what stands beside it, three times.
@@ -181,9 +181,10 @@ impl CheckInputs {
             let does = words_in(value).any(|it| READS.contains(&&*it));
             does || signs_in && signs_in_on(value)
         };
+        let is_who = |name: &str| signs_in && names_the_user(name);
         let is_harmless = |(name, value): &(String, String)| {
             !changes(name)
-                && (says_nothing(name, value) || !changes(value))
+                && (says_nothing(name, value) || is_who(name) || !changes(value))
                 && (!chooses(name) || reads(value))
         };
         (is_known || signs_in)
@@ -268,8 +269,7 @@ fn words_in(text: &str) -> impl Iterator<Item = String> {
     static WHEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new("(?i)(?:creat|updat|modifi|publish)ed[_-]?(?:at|on|date|time)").expect("valid")
     });
-    let words = words(&WHEN.replace_all(text, " "));
-    words.into_iter().filter(|it| !it.is_empty())
+    words(&WHEN.replace_all(text, " ")).into_iter()
 }
 
 /// Whether a word can change something, by what it begins with: `deleteuser`, `removed`.
@@ -290,7 +290,7 @@ fn chooses(name: &str) -> bool {
 
 /// What signs in and an ID have letters by chance, and an address is somebody's name.
 fn says_nothing(name: &str, value: &str) -> bool {
-    is_secret(name, value) || is_an_id(value) || value.contains('@')
+    is_secret(name, value) || is_a_code_or_key(name) || is_an_id(value) || value.contains('@')
 }
 
 /// Whether the last part of a path only shows what it names: `users`, `userList`.
