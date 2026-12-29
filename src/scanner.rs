@@ -6619,17 +6619,24 @@ fn check_info_disclosure(
     if response_can_contain_html_comments(record, response) && body.contains("<!--") {
         static COMMENT: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"<!--[\s\S]{0,500}?-->").unwrap());
+        let (mut line, mut read) = (response.headers.len() + 3, 0);
         for m in COMMENT.find_iter(body) {
             let comment = m.as_str().to_ascii_lowercase();
             if let Some(keyword) = sensitive_html_comment_keyword(&comment) {
-                findings.push(make_finding(
+                let mut finding = make_finding(
                     record,
                     Severity::Info,
                     "info",
                     format!("HTML comment contains '{keyword}'"),
                     "HTML comments may reveal developer notes, internal paths, or sensitive information to users.",
                     truncate_evidence(m.as_str(), 120),
-                ));
+                );
+                // That of the word: the first line of a comment can be `<!--`.
+                let at = m.start() + comment.find(keyword).unwrap_or(0);
+                line += body[read..at].matches('\n').count();
+                read = at;
+                finding.location = Some(location_for_line(record, "response", line));
+                findings.push(finding);
             }
         }
     }

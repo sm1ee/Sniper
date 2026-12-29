@@ -170,7 +170,7 @@ async fn markdown(
                 shows += &format!(" ({size} bytes)");
                 text.truncate(start);
                 let head = hide(text, start, &titles).await;
-                format!("{}\n\n{LEFT_OUT}", beside(&head, head.len(), 0))
+                format!("{}\n\n{LEFT_OUT}", beside(&head, head.len(), 0, 0))
             } else {
                 let was_at = place(&text, line.unwrap_or(1), finding);
                 // Of all of a body: its first line can say what a table has.
@@ -198,7 +198,11 @@ async fn markdown(
                 let shown = String::from_utf8(shown).expect("whole letters");
                 match finding.outlives_rescan() {
                     true => around(&shown, at),
-                    false => beside(&shown, start, at),
+                    // A comment beside it can have a password too.
+                    false if finding.title.starts_with("HTML comment contains") => {
+                        beside(&shown, start, at, 0)
+                    }
+                    false => beside(&shown, start, at, BESIDE),
                 }
             };
             rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
@@ -355,8 +359,9 @@ fn around(text: &str, at: usize) -> String {
     shown.join("\n")
 }
 
-/// The status, the headers, and the lines of the body beside a place in it.
-fn beside(text: &str, body: usize, at: usize) -> String {
+/// The status, the headers, and the line of a place in the body with so many on
+/// either side.
+fn beside(text: &str, body: usize, at: usize, lines_beside: usize) -> String {
     let head = text[..body].trim_end().split('\n');
     let mut shown: Vec<_> = head.map(|line| cut_line(line, 0)).collect();
     if body == text.len() {
@@ -370,8 +375,8 @@ fn beside(text: &str, body: usize, at: usize) -> String {
     let (from, to) = match at < body {
         true => (0, 0),
         false => (
-            place.saturating_sub(BESIDE),
-            lines.len().min(place + BESIDE + 1),
+            place.saturating_sub(lines_beside),
+            lines.len().min(place + lines_beside + 1),
         ),
     };
     shown.extend((from > 0).then(|| CUT_OUT.into()));
@@ -872,15 +877,36 @@ Check the owner.
         assert_eq!(reports, [("Archive of the app exposed".into(), due)]);
     }
 
-    /// Another word than those of a rule can be the password.
+    /// Another word than those of a rule can be the password, in the lines beside
+    /// it too.
     #[tokio::test]
     async fn a_report_of_a_comment_has_its_word_alone() {
-        let page = "<p>a</p>\n<!-- login ann / Vh7-Lantern-39 (admin) -->\n<p>b</p>";
-        let reports = reports_of("/a", "text/html", page.as_bytes()).await;
-        let due = "HTTP/1.1 200\ncontent-type: text/html\n\n<p>a</p>\n<!--[hidden]admin[hidden]-->\n<p>b</p>";
-        assert_eq!(
-            reports,
-            [("HTML comment contains 'admin'".into(), due.into())]
+        for (word, page, shown) in [
+            (
+                "admin",
+                "<p>Test login: ann / Vh7-Lantern-39</p>\n<!-- login ann / Vh7-Lantern-39 (admin) -->\n<!-- ann / Vh7-Lantern-39 -->",
+                "[...]\n<!--[hidden]admin[hidden]-->\n[...]",
+            ),
+            (
+                "todo",
+                "<!-- ann / Vh7-Lantern-39 -->\n<p>a</p>\n<!--\nTODO: out before production\n-->",
+                "[...]\n<!--[hidden]TODO[hidden]-->",
+            ),
+        ] {
+            let reports = reports_of("/a", "text/html", page.as_bytes()).await;
+            let due = format!("HTTP/1.1 200\ncontent-type: text/html\n\n{shown}");
+            assert_eq!(reports, [(format!("HTML comment contains '{word}'"), due)]);
+        }
+    }
+
+    /// The body has no line in a report, so whoever reads it looks at the one
+    /// that it names.
+    #[tokio::test]
+    async fn a_report_names_a_line_only_where_the_rule_knows_it() {
+        let php = "<?php\n$c = mysqli_connect('db01', 'shop', 'Vh7-Lantern-39');\n$b = 1;\n";
+        let (raw, json) = (
+            format!("\n\n\n{php}"),
+            serde_json::json!({ "content": php }),
         );
     }
 
