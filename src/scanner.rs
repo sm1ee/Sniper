@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod credentials;
+mod debug_pages;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
@@ -952,7 +953,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // One handler writes them all.
         ("error", "Internal server error detail in error response") => String::new(),
-        ("error", title) if title.ends_with("debug page in response") => String::new(),
+        ("error", title) if debug_pages::is_of_the_host(title) => String::new(),
         // Each file of a repository says the same: all of it is there.
         ("info", served::REPOSITORY | served::PACKAGES) => String::new(),
         // One host signs people in to many apps.
@@ -4837,7 +4838,10 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     }
     // The errors below are of more databases, and say which.
     let shown = match shown {
-        Some(shown) if !matches!(&*shown.title, failures::DATABASE | failures::QUERY) => {
+        Some(shown)
+            if !matches!(&*shown.title, failures::DATABASE | failures::QUERY)
+                && shown.severity != Severity::Low =>
+        {
             findings.push(shown);
             return;
         }
@@ -4993,6 +4997,7 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             Severity::High,
         ),
         ("x-debug-token", "Symfony debug token", Severity::Medium),
+        ("size=2>error '", "Classic ASP error", Severity::Medium),
     ];
 
     static ERROR_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
@@ -5007,17 +5012,25 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         }
     }
 
+    let mut names_a_database = true;
     for (idx, &(pattern, label, ref severity)) in ERROR_PATTERNS.iter().enumerate() {
         // From here on a pattern names no database, and says less than `shown`.
         if pattern == "syntax error" {
-            if shown.is_some() {
+            names_a_database = false;
+            if shown
+                .as_ref()
+                .is_some_and(|it| it.severity != Severity::Low)
+            {
                 break;
             }
             // It says more than the words around it, "Internal server error".
-            if let Some((label, m)) = stack_trace(body) {
-                if answer.was_sent(m.as_str()) {
-                    return;
-                }
+            let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
+            let trace = stack_trace(body, shows);
+            // It gives back the one that the request sent.
+            if trace.is_none() && stack_trace(body, |_| true).is_some() {
+                return;
+            }
+            if let Some((label, m)) = trace {
                 let mut finding = make_finding(
                     record,
                     Severity::Medium,
@@ -5038,7 +5051,9 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             }
         }
         let pos = first_pos[idx];
-        if pos == usize::MAX {
+        // One hint for a host says that all of its errors have a detail.
+        let says_less = !names_a_database && shown.is_some() && pattern != "internal server error";
+        if pos == usize::MAX || says_less {
             continue;
         }
         let matched = match pattern {
@@ -5078,58 +5093,154 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             return; // One finding per response is enough
         }
     }
-    findings.extend(shown);
+    let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
+    findings.extend(shown.or_else(|| php_error(record, response, shows)));
 }
 
-/// PHP printing a warning or an error into a page, in its own markup, with
-/// the script's path and line.
-static PHP_HTML_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<b>(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated)</b>:\s+.{1,400}? in <b>[^<\n]{1,300}\.php</b> on line <b>\d+</b>")
-        .unwrap()
-});
+/// An error that PHP prints into an answer: in its own markup, or as text at
+/// the start of a page or in an answer that is none.
+fn php_error(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    shows: impl Fn(&regex::Match) -> bool,
+) -> Option<ScannerFinding> {
+    // The name of the file is any, as of one that is included. A long trace
+    // stands between the message and the last line.
+    static HTML: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<b>(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated)</b>:\s+(?:Uncaught [^\n]{1,400}? in (?:/|[A-Za-z]:\\)[^\n:<]{1,300}:\d+|(?s:.{1,400}?) in <b>(?:[^<\n]{1,300}\.php|(?:/|[A-Za-z]:\\)[^<\n]{1,300})</b> on line <b>\d+</b>)")
+            .expect("valid form of PHP's errors")
+    });
+    static TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:^|[\n>"]|\\n)(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
+            .expect("valid form of PHP's errors")
+    });
+    let body = &response.body_preview;
+    let begins = |m: &regex::Match| body[..m.start()].trim().is_empty();
+    // PHP puts two blanks before what it says. Whoever copies it from a page
+    // into a forum has one.
+    let html = body.contains("</b>:").then(|| {
+        HTML.captures_iter(body).find(|captures| {
+            let m = captures.get(0).expect("whole match");
+            (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m)
+        })
+    });
+    let page = is_html_page_response(response);
+    let text = || {
+        let has_one = body.contains(" on line ") || body.contains("Stack trace:");
+        has_one.then(|| {
+            TEXT.captures_iter(body).find(|captures| {
+                let m = captures.get(0).expect("whole match");
+                (!page || begins(&m)) && shows(&m)
+            })
+        })
+    };
+    let captures = html.flatten().or_else(|| text()?)?;
+    let m = captures.get(0).expect("whole match");
+    let mut severity = match &captures[1] {
+        "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
+        _ => Severity::Low,
+    };
+    let mut detail = "The answer carries an error of PHP. It shows file paths, code structure and the stack the application runs on.".to_string();
+    if let Some(note) = failures::named_by_the_request(record, body, m.start()) {
+        severity = Severity::Medium;
+        detail.push_str(&note);
+    }
+    let mut finding = make_finding(
+        record,
+        severity,
+        "error",
+        failures::PHP_ERROR,
+        detail,
+        truncate_evidence(m.as_str().trim_start(), 160),
+    );
+    let line = body[..m.start()].matches('\n').count() + response.headers.len() + 3;
+    finding.location = Some(location_for_line(record, "response", line));
+    Some(finding)
+}
+
 // A JSON string escapes the newline and tab before a frame: `\n\tat com.…`.
 static JAVA_STACK_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:\\[nt]|\b)at\s+(?:[A-Za-z_$][\w$]*\.){2,}[\w$<>]+\([\w$]+\.(?:java|kt|scala|groovy):\d+\)")
+    Regex::new(r"(?:\\[nt]|\b)at\s+(?:[A-Za-z_$][\w$]*\.)+[\w$<>]+\((?:[\w$]+\.(?:java|kt|scala|groovy|clj):\d+|Unknown Source)\)")
         .unwrap()
 });
+/// What a frame of Java has: the name of its file, or that it is not known.
+const JAVA_FILES: [&str; 6] = [
+    ".java:",
+    ".kt:",
+    ".scala:",
+    ".groovy:",
+    ".clj:",
+    "(Unknown Source)",
+];
+// The words of a frame follow the language of the server, and the name of the
+// file does not: `위치: Shop.Orders.Find(Int32 id) 파일 C:\shop\Orders.cs:줄 12`.
 static DOTNET_STACK_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bat [\w.`<>\[\]]+\([^)\n]{0,300}\) in [^\n"]{1,300}:line \d+"#).unwrap()
+    Regex::new(
+        r#"\bat [\w.`<>\[\]]+\([^)\n]{0,300}\) in [^\n"]{1,300}:line \d+|[\w.`<>\[\]]+\([^)\n]{0,300}\) \w+ [^\n"]{1,300}\.(?:cs|vb|fs|cshtml):[^\s\d:]{1,12} \d+"#,
+    )
+    .unwrap()
+});
+// Without the file of symbols a frame has no line. It has three blanks then,
+// and JavaScript's has four.
+static DOTNET_BARE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[^ ])   at (?:[\w`+<>\[\]|]|&lt;|&gt;)+(?:\.(?:[\w`+<>\[\],|]|&lt;|&gt;)+)+\([^)\n]{0,300}\)",
+    )
+    .unwrap()
 });
 static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"Traceback \(most recent call last\):(?:\\n|\s)+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
+        r#"Traceback \(most recent call last\):(?:\\n|[\s|])+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
     )
     .unwrap()
 });
 
 /// The trace of an error page, and its first frame. Tomcat prints the frames
 /// of Java without the `at`.
-fn stack_trace(body: &str) -> Option<(&'static str, regex::Match<'_>)> {
+fn stack_trace(
+    body: &str,
+    shows: impl Fn(&regex::Match) -> bool,
+) -> Option<(&'static str, regex::Match<'_>)> {
     static JAVA: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:[A-Za-z_$][\w$]*\.){2,}[\w$<>]+\([\w$]+\.(?:java|kt|scala|groovy):\d+\)")
+        Regex::new(r"(?:[A-Za-z_$][\w$]*\.)+[\w$<>]+\((?:[\w$]+\.(?:java|kt|scala|groovy|clj):\d+|Unknown Source)\)")
             .expect("valid frame")
     });
-    if [".java:", ".kt:", ".scala:", ".groovy:"]
-        .iter()
-        .any(|kind| body.contains(kind))
-    {
-        let mut frames = JAVA.find_iter(body);
-        if let (Some(first), Some(_)) = (frames.next(), frames.next()) {
-            return Some(("Java stack trace", first));
-        }
+    let java = JAVA_FILES.iter().any(|file| body.contains(file));
+    if let Some(first) = java.then(|| first_of_two(&JAVA, body, &shows)).flatten() {
+        return Some(("Java stack trace", first));
     }
-    let dotnet = body
-        .contains(":line ")
-        .then(|| DOTNET_STACK_FRAME.find(body))
-        .flatten();
-    let python = || {
-        body.contains("Traceback (most")
-            .then(|| PYTHON_TRACEBACK.find(body))
-            .flatten()
+    if let Some(first) = dotnet_frame(body, &shows) {
+        return Some((".NET stack trace", first));
+    }
+    // A manual shows what an interpreter says to whoever types into it.
+    let typed = |m: &regex::Match| {
+        ["<stdin>", "<console>", "<ipython", "<pyshell"]
+            .iter()
+            .any(|file| m.as_str().contains(file))
     };
-    dotnet
-        .map(|first| (".NET stack trace", first))
-        .or_else(|| Some(("Python traceback", python()?)))
+    let first = PYTHON_TRACEBACK
+        .find_iter(body.contains("Traceback (most").then_some(body)?)
+        .find(|m| !typed(m) && shows(m))?;
+    Some(("Python traceback", first))
+}
+
+/// The first frame, where there are two.
+fn first_of_two<'a>(
+    frame: &Regex,
+    body: &'a str,
+    shows: impl Fn(&regex::Match) -> bool,
+) -> Option<regex::Match<'a>> {
+    let mut frames = frame.find_iter(body).filter(|m| shows(m));
+    let first = frames.next()?;
+    frames.next().map(|_| first)
+}
+
+fn dotnet_frame(body: &str, shows: impl Fn(&regex::Match) -> bool) -> Option<regex::Match<'_>> {
+    let has_a_line = [":line ", ".cs:", ".vb:", ".fs:", ".cshtml:"];
+    let with_its_line = (has_a_line.iter().any(|text| body.contains(text)))
+        .then(|| DOTNET_STACK_FRAME.find_iter(body).find(|m| shows(m)));
+    let bare = || first_of_two(&DOTNET_BARE_FRAME, body, &shows);
+    (with_its_line.flatten()).or_else(|| body.contains("   at ").then(bare)?)
 }
 
 /// What an answer that succeeded still gives away. PHP prints its warnings
@@ -5165,76 +5276,27 @@ fn check_success_error_signatures(
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
-    if body.contains("<b>") {
-        // PHP puts two blanks before what it says. Whoever copies it from a
-        // page into a forum has one.
-        let error = PHP_HTML_ERROR.captures_iter(body).find(|captures| {
-            let m = captures.get(0).expect("whole match");
-            (m.as_str().contains("</b>:  ") || body[..m.start()].trim().is_empty())
-                && !answer.is_quoted(m.range())
-        });
-        if let Some(captures) = error {
-            let m = captures.get(0).expect("whole match");
-            let severity = match &captures[1] {
-                "Fatal error" | "Parse error" | "Catchable fatal error" => Severity::Medium,
-                _ => Severity::Low,
-            };
-            push(
-                severity,
-                "PHP error message in response",
-                m.start(),
-                m.len(),
-            );
-            return;
-        }
+    let shows = |m: &regex::Match| !answer.is_quoted(m.range());
+    if let Some(error) = php_error(record, response, shows) {
+        findings.push(error);
+        return;
     }
     if is_html_page_response(response) {
         return;
     }
-    let has_jvm_ext = body.contains(".java:")
-        || body.contains(".kt:")
-        || body.contains(".scala:")
-        || body.contains(".groovy:");
-    let java = if has_jvm_ext {
-        JAVA_STACK_FRAME
-            .find_iter(body)
-            .filter(|m| !answer.is_quoted(m.range()))
-            .take(2)
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
+    let java = JAVA_FILES.iter().any(|file| body.contains(file));
+    let trace = match java.then(|| first_of_two(&JAVA_STACK_FRAME, body, shows)) {
+        Some(Some(first)) => Some(("Java stack trace", first)),
+        // Java's own frame says `at`.
+        _ => stack_trace(body, shows).filter(|(label, _)| *label != "Java stack trace"),
     };
-    if java.len() == 2 {
+    if let Some((label, m)) = trace {
         push(
             Severity::Medium,
-            "Java stack trace in response",
-            java[0].start(),
-            java[0].len(),
+            &format!("{label} in response"),
+            m.start(),
+            m.len(),
         );
-        return;
-    }
-    let dotnet = body.contains(":line ").then(|| {
-        DOTNET_STACK_FRAME
-            .find_iter(body)
-            .find(|m| !answer.is_quoted(m.range()))
-    });
-    // A manual shows what an interpreter says to whoever types into it.
-    let typed = |m: &regex::Match| {
-        ["<stdin>", "<console>", "<ipython", "<pyshell"]
-            .iter()
-            .any(|file| m.as_str().contains(file))
-    };
-    let python = || {
-        PYTHON_TRACEBACK
-            .find_iter(body.contains("Traceback (most").then_some(body)?)
-            .find(|m| !typed(m) && !answer.is_quoted(m.range()))
-    };
-    let trace = match dotnet.flatten() {
-        Some(m) => Some((".NET stack trace in response", m)),
-        None => python().map(|m| ("Python traceback in response", m)),
-    };
-    if let Some((title, m)) = trace {
-        push(Severity::Medium, title, m.start(), m.len());
     }
 }
 

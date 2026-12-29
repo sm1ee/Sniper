@@ -32,6 +32,9 @@ const HOSTS: &[&str] = &[
     "npmjs.org",
     "packagist.org",
     "pastebin.com",
+    // These run the code that a visitor wrote.
+    "play.golang.org",
+    "play.rust-lang.org",
     "pypi.org",
     "sentry.io",
     "stackblitz.com",
