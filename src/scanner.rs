@@ -862,6 +862,8 @@ const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
 const INTERNAL_IP: &str = "Internal IP address detected in response";
 const EMAIL_ADDRESS: &str = "Email address in response";
 const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
+/// Its evidence has the password, so each is a finding of its own.
+const PASSWORD: &str = "Password detected in response";
 /// Findings of a password whose evidence is the name before it alone. Its digest
 /// tells it from another one.
 const PASSWORDS_BY_NAME: &[&str] = &[
@@ -909,7 +911,8 @@ fn has_its_most<'a>(
 ) -> bool {
     let place = |it: &ScannerFinding| (it.host.clone(), plain_path(&it.path));
     let is_one = |it: &&ScannerFinding| it.title == finding.title && place(it) == place(finding);
-    !finding.digest.is_empty() && listed.filter(is_one).nth(2).is_some()
+    let can_be_another = !finding.digest.is_empty() || finding.title == PASSWORD;
+    can_be_another && listed.filter(is_one).nth(2).is_some()
 }
 
 /// Tells the passwords of an answer from others without a word of them. Each
@@ -18195,9 +18198,24 @@ mod tests {
                     .collect(),
                 2,
             ),
+            (
+                "the pages of a list with three of them on each",
+                (0..8)
+                    .map(|page| {
+                        let of = |it: usize| {
+                            serde_json::json!({ "id": it, "password": format!("Red{page}Spoon{it}") })
+                        };
+                        let path = format!("/users?page={page}");
+                        rows(&path, json, serde_json::json!([of(1), of(2), of(3)]).to_string())
+                    })
+                    .collect(),
+                2,
+            ),
         ] {
             let session = Uuid::new_v4();
-            let of_a_password = |it: &ScannerFinding| PASSWORDS_BY_NAME.contains(&&*it.title);
+            let of_a_password = |it: &ScannerFinding| {
+                PASSWORDS_BY_NAME.contains(&&*it.title) || it.title == PASSWORD
+            };
             let live = ScannerStore::new(100);
             let mut rescan = Rescan::new(ScannerConfig::default()).for_session(session);
             for (path, kind, body) in answers {

@@ -70,10 +70,13 @@ give out is one finding too. Its description ends with **Also at**, which lists
 up to 20 of the other addresses, and **In scope only** keeps it while one of
 them is in Scope.
 
-The passwords that a rule finds in an answer are one finding, on however many
-pages of the host they stand. An address that answers with another password each
-time has at most three. The pages of an exported table are one finding. The
-finding keeps the name of the password and not the password.
+A password that stands beside its name, such as `"password":"…"`, is one finding
+for each password, **Password detected in response**, and its evidence has the
+password as it was captured. The passwords of a table, a list of settings, a form,
+XML, a command or a source map are one finding for all of them in an answer, on
+however many pages of the host they stand, and it keeps their name and not the
+password. The pages of an exported table are one finding. An address that answers
+with another password each time has at most three of either kind.
 
 A severity says what the captured traffic shows. What is only a hint, such as a
 missing header, an internal address or a JWT without `exp`, is **Info**.
