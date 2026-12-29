@@ -103,22 +103,25 @@ impl Site {
         let its = Arc::clone(&me);
         let router = axum::Router::new().fallback(
             move |method: Method, uri: Uri, headers: HeaderMap, body: String| async move {
-                let mut me = its.lock().unwrap();
                 let path = uri.path_and_query().unwrap().as_str();
                 let shop = match method == Method::GET {
                     true => looks,
                     false => {
                         let write = (headers.clone(), path.to_string(), body.clone());
-                        me.writes.push(write);
+                        its.lock().unwrap().writes.push(write);
                         writes
                     }
                 };
-                shop(&mut Asked {
+                let answer = shop(&mut Asked {
                     headers: &headers,
                     path,
                     body: &body,
-                    me: &mut me,
-                })
+                    me: &mut its.lock().unwrap(),
+                });
+                if answer.status() == StatusCode::GATEWAY_TIMEOUT {
+                    std::future::pending::<()>().await;
+                }
+                answer
             },
         );
         let app = App::with(router).await;
@@ -393,6 +396,18 @@ async fn a_write_that_any_site_can_send() {
             |it| {
                 it.does(true);
                 StatusCode::SWITCHING_PROTOCOLS.into_response()
+            },
+            form(NAME),
+            Some(NONE),
+            "high",
+            "",
+            took_name,
+        ),
+        (
+            "it does it and never answers",
+            |it| {
+                it.does(true);
+                StatusCode::GATEWAY_TIMEOUT.into_response()
             },
             form(NAME),
             Some(NONE),
