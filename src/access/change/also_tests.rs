@@ -643,6 +643,17 @@ async fn a_field_is_looked_for_where_its_sender_is_shown() {
     // As it is written it is ada's, whose newest is not the newest of all.
     asked["as"] = Value::Null;
     app.walk("/me/two", &[("cookie", BOB)]).await;
+    // An agent can have typed the cookie, and is not told whose it is.
+    for (by_agent, owner) in [(false, Some("ada")), (true, None)] {
+        let mut typed: CheckChange = serde_json::from_value(asked.clone()).unwrap();
+        typed.preview = true;
+        let plan = typed
+            .plan(&app.session, &app.state, by_agent)
+            .await
+            .unwrap();
+        let look = plan.also_look.and_then(|it| it.owner);
+        assert_eq!(look.as_deref(), owner);
+    }
     let answer = run(&app, asked).await.unwrap();
     let expected = r#"changed; role "member" > "admin"; name "Ada" > "Bob""#;
     assert_eq!(told(&answer), expected);
