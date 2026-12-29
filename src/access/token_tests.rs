@@ -2335,6 +2335,53 @@ async fn the_scan_says_nothing_of_a_token_that_was_made_here() {
     nothing_twice().await;
 }
 
+/// Nor does it repeat what the check said where the person tries such a token too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scan_does_not_repeat_what_the_check_said_of_an_address() {
+    let site = Site::with(|it| me(it.if_signed_or(takes_none))).await;
+    let bearer = |token: &str| ("authorization", format!("Bearer {token}"));
+    let none = signed(json!({ "alg": "none" }), claims(), KEY);
+    let none = bearer(&none[..=none.rfind('.').unwrap()]);
+    let (own, sid) = (bearer(&adas()), ("cookie", SID.to_string()));
+    site.tried(&Method::GET, &[(own.0, &own.1)]).await;
+    let session = &site.app.session;
+    let json = HeaderMap::from_iter([(
+        "content-type".parse().unwrap(),
+        "application/json".parse().unwrap(),
+    )]);
+    for (path, count) in [("/api/me", 0), ("/api/you", 2)] {
+        let mut rescan = crate::scanner::Rescan::new(Default::default())
+            .with_history(Some(Arc::clone(&session.store)));
+        for sent in [
+            &[][..],
+            &[own.clone()],
+            &[none.clone()],
+            &[own.clone(), sid.clone()],
+            &[none.clone(), sid.clone()],
+        ] {
+            let sent: Vec<_> = sent.iter().map(|it| (it.0, &*it.1)).collect();
+            let id = site.app.walk(path, &sent).await;
+            let mut row = session.store.get(id).await.unwrap();
+            row.id = Uuid::new_v4();
+            row.status = Some(if sent.is_empty() { 401 } else { 200 });
+            let (body, long) = (DATA.as_bytes(), DATA.len());
+            row.response = Some(MessageRecord::from_headers_and_body(&json, body, long));
+            session.store.insert(row.clone()).await;
+            tokio::task::block_in_place(|| rescan.scan(&row));
+        }
+        let (mut found, _) = rescan.finish();
+        found.retain(|it| it.category == "jwt");
+        let titles: Vec<_> = found.iter().rev().map(|it| &*it.title).collect();
+        let [accepted, same] = [
+            "JWT accepted without a signature",
+            "JWT without a signature gets the same answer",
+        ];
+        assert_eq!(titles, [accepted, same], "{path}");
+        without_its_own(session, &mut found).await;
+        assert_eq!(found.len(), count, "{path}");
+    }
+}
+
 /// The agent is told what shows a finding, and a Retest reads no hidden value.
 #[test]
 fn a_secret_is_no_text_to_know_an_answer_by() {
