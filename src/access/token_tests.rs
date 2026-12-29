@@ -1336,7 +1336,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
         "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
     let not_without = |others: &str| format!("The token does not sign in without {others}.");
     const RT: &str = "rt=rt-3f9a8b7c6d5e4f3a2b1c";
-    let table: [(&str, Shop, String, &str, String); 12] = [
+    let table: [(&str, Shop, String, &str, String); 13] = [
         (
             "the app wants its team",
             |it| match it.cookie("org") {
@@ -1395,6 +1395,17 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             format!("at={}; 9c1f77e0b24d5e9a6c3f9a1c; org=acme", adas()),
             "unclear",
             not_without("a cookie without a name"),
+        ),
+        // The end of a value in base64 is no name before one.
+        (
+            "a cookie without a name that ends like one in base64",
+            |it| match it.header("cookie").contains("OWMxZjc3ZTBiMjRkNWU5YQ") {
+                true => me(read(it.cookie("at")).filter(|it| it.is_signed)),
+                false => refused(),
+            },
+            format!("at={}; OWMxZjc3ZTBiMjRkNWU5YQ==; org=acme", adas()),
+            "unclear",
+            not_without("a cookie without a value"),
         ),
         // As the filter of a proxy has them: where one is missing, the rest is wrong.
         (

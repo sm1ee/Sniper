@@ -97,6 +97,10 @@ fn is_cookie(header: &HeaderRecord) -> bool {
 /// `a=1` of a cookie, by the name that `who` has for it.
 fn cookie(pair: &str) -> (String, &str) {
     match pair.split_once('=') {
+        // It can be a value in base64 alone, which ends like that.
+        Some((_, rest)) if rest.trim().trim_matches('=').is_empty() => {
+            ("a cookie without a value".to_string(), pair.trim())
+        }
         Some((name, value)) => (format!("cookie {}", name.trim()), value.trim()),
         // All of it is the value, which no text may have.
         None => ("a cookie without a name".to_string(), pair.trim()),
