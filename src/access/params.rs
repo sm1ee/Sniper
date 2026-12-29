@@ -671,20 +671,26 @@ type Pieces = HashSet<String>;
 type News = HashSet<(bool, String)>;
 
 /// A body without what was sent, cut where a tag, a line or a part of JSON ends.
-/// All numbers are one, and so are long random words.
-fn pieces(body: &str) -> Pieces {
+pub(super) fn cut(body: &str, sent: &Regex) -> Vec<String> {
+    let body = without_sent(body, sent);
+    let pieces = body.split(|it| "<>{}[],\r\n".contains(it)).map(str::trim);
+    let pieces = pieces.filter(|it| !it.is_empty());
+    pieces.map(str::to_string).collect()
+}
+
+/// A piece with all numbers as one, and so are long random words.
+pub(super) fn flat(piece: &str) -> String {
     static COUNTS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[0-9A-Za-z_-]{16,}|[0-9]+(?:[.:][0-9]+)*").expect("valid"));
     let plain = |it: &Captures| match it[0].bytes().any(|it| it.is_ascii_digit()) {
         true => "0".to_string(),
         false => it[0].to_string(),
     };
-    let body = without_sent(body, &SENT);
-    let pieces = body.split(|it| "<>{}[],\r\n".contains(it)).map(str::trim);
-    let pieces = pieces.filter(|it| !it.is_empty());
-    pieces
-        .map(|it| COUNTS.replace_all(it, plain).into_owned())
-        .collect()
+    COUNTS.replace_all(piece, plain).into_owned()
+}
+
+fn pieces(body: &str) -> Pieces {
+    cut(body, &SENT).iter().map(|it| flat(it)).collect()
 }
 
 /// Those of an answer, away from the proxy: a long body takes a while to read.
@@ -703,11 +709,11 @@ fn shows(piece: &str, name: &str) -> bool {
 
 /// What of a page that changes by itself can be compared. One answer never
 /// tells: what comes or goes in one of two alone does so by itself.
-struct Still {
+pub(super) struct Still {
     /// Each answer without a name, or with made-up ones, had these.
-    steady: Pieces,
+    pub(super) steady: Pieces,
     /// At least one answer had these, and not because of a name.
-    known: Pieces,
+    pub(super) known: Pieces,
 }
 
 impl Still {
@@ -728,7 +734,7 @@ impl Still {
 
     /// Takes the pieces of an answer without a name that an app can have. False
     /// when it is another page, or less than half of it holds still.
-    fn learn(&mut self, pieces: Pieces) -> bool {
+    pub(super) fn learn(&mut self, pieces: Pieces) -> bool {
         let steady: Pieces = self.steady.intersection(&pieces).cloned().collect();
         if steady.len() * 2 < pieces.len().max(self.steady.len()) {
             return false;
@@ -745,7 +751,7 @@ impl Still {
         }
     }
 
-    fn news(&self, pieces: Pieces) -> News {
+    pub(super) fn news(&self, pieces: Pieces) -> News {
         let gone = self.steady.difference(&pieces).cloned();
         let mut news: News = gone.map(|it| (false, it)).collect();
         news.extend(pieces.into_iter().map(|it| (true, it)));
@@ -1537,4 +1543,4 @@ async fn guessed(
 
 #[cfg(test)]
 #[path = "params_tests.rs"]
-mod tests;
+pub(super) mod tests;

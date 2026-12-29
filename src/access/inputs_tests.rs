@@ -508,7 +508,15 @@ async fn nothing_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let moves = "1 value unclear: the page changes by itself.";
-    let cases: [(&str, &str, Page, &str); 40] = [
+    // One of so many, by chance.
+    fn any(at: usize, of: usize) -> usize {
+        ((at + 1).wrapping_mul(2_654_435_761) >> 9) % of
+    }
+    fn word(at: usize, length: usize) -> String {
+        let letter = |it| char::from(b"abcdefghkmnpqrstuvwxyz+/"[any(at * 31 + it, 24)]);
+        (0..length).map(letter).collect()
+    }
+    let cases: [(&str, &str, Page, &str); 56] = [
         (
             "a search that echoes",
             "/search?q=shoe",
@@ -598,16 +606,184 @@ async fn nothing_is_written_in_doubt() {
             nothing,
         ),
         (
+            "a token of another length each time",
+            "/login?q=ada",
+            |_, at| {
+                let token = word(at, 5 + any(at, 9));
+                Json(json!({ "ok": true, "token": token })).into_response()
+            },
+            nothing,
+        ),
+        (
+            "numbers and times of its own",
+            "/me?q=ada",
+            |_, at| {
+                let own =
+                    json!({ "at": 1_700_000 + at, "seen": any(at, 9), "is_new": any(at, 2) == 0 });
+                Json(json!({ "name": "ada", "own": own })).into_response()
+            },
+            nothing,
+        ),
+        (
+            "a list of JSON in random order",
+            "/shoes?q=shoe",
+            |_, at| {
+                let mut shoes = SHOES.map(|it| (any(at * 5 + it.len(), 97), json!({ "name": it })));
+                shoes.sort_by_key(|it| it.0);
+                Json(json!(shoes.map(|it| it.1))).into_response()
+            },
+            nothing,
+        ),
+        (
+            "an advertisement now and then",
+            "/shoes?q=shoe",
+            |_, at| {
+                let mut shoes = json!({ "shoes": SHOES });
+                if at % 3 == 1 {
+                    shoes["ad"] = json!({ "text": "Boots for less" });
+                }
+                Json(shoes).into_response()
+            },
+            moves,
+        ),
+        (
+            "another advertisement out of a hundred each time",
+            "/search?q=shoe",
+            |_, at| {
+                page(format!(
+                    "<h1>Shoes</h1><p>Red</p><b>New in: {}</b>",
+                    word(any(at, 100), 6)
+                ))
+            },
+            nothing,
+        ),
+        (
+            "one of a hundred texts each time",
+            "/search?q=shoe",
+            |_, at| {
+                let any = any(at, 100);
+                page(format!(
+                    "<h1>Shoes</h1><p>Red</p><b>{} is {}</b>",
+                    word(any, 6),
+                    word(any * 3, 5)
+                ))
+            },
+            moves,
+        ),
+        (
+            "an A/B test",
+            "/shoes?q=shoe",
+            |_, at| {
+                let of = |look: &str, more: Value| json!({ "shoes": SHOES, look: more });
+                Json(match any(at, 2) {
+                    0 => of("grid", json!({ "columns": 3 })),
+                    _ => of("list", json!(true)),
+                })
+                .into_response()
+            },
+            moves,
+        ),
+        (
+            "an A/B test in a page",
+            "/shoes?q=shoe",
+            |_, at| match any(at, 2) {
+                0 => page("<h1>Shoes</h1><p>Red</p><p>Blue</p><button>Buy</button>".into()),
+                _ => page("<h1>Shoes</h1><p>Red</p><p>Blue</p><a class=add>Add to bag</a>".into()),
+            },
+            nothing,
+        ),
+        (
+            "two pages that have nothing in common",
+            "/shoes?q=shoe",
+            |_, at| match any(at, 2) {
+                0 => page("<h1>Shoes</h1><p>Red</p><p>Blue</p>".into()),
+                _ => Html("<h2>All that we sell</h2><i>Red</i><i>Blue</i>").into_response(),
+            },
+            moves,
+        ),
+        (
+            "what is left of a rate, in the body",
+            "/me?q=ada",
+            |_, at| Json(json!({ "name": "ada", "left": 60 - at.min(60) })).into_response(),
+            nothing,
+        ),
+        // It is none left with the first requests for the value.
+        (
+            "a rate that ends, in the body",
+            "/me?q=ada",
+            |_, at| {
+                Json(match at {
+                    0..=6 => json!({ "name": "ada", "left": 7 - at }),
+                    _ => json!({ "error": "Too many requests" }),
+                })
+                .into_response()
+            },
+            nothing,
+        ),
+        (
+            "a balancer with two versions",
+            "/me?q=ada",
+            |_, at| {
+                let new =
+                    json!({ "name": "ada", "version": 2, "groups": [], "token": word(at, 6) });
+                let old = json!({ "name": "ada", "version": 1, "token": word(at, 6) });
+                Json(if at % 2 == 0 { new } else { old }).into_response()
+            },
+            moves,
+        ),
+        (
+            "a balancer with two versions, by chance",
+            "/me?q=ada",
+            |_, at| {
+                let new =
+                    json!({ "name": "ada", "version": 2, "groups": [], "token": word(at, 6) });
+                let old = json!({ "name": "ada", "version": 1, "token": word(at, 6) });
+                Json(if any(at, 3) == 0 { new } else { old }).into_response()
+            },
+            moves,
+        ),
+        (
+            "a page with a new nonce and a field against forgery",
+            "/search?q=shoe",
+            |q, at| {
+                page(format!(
+                    "<h1>Results for {}</h1><script nonce=\"{}==\" src=/a.js></script>\
+                     <input type=hidden name=csrf value={}><p>Red</p>",
+                    escaped(q),
+                    word(at, 22),
+                    word(at * 7, 9)
+                ))
+            },
+            nothing,
+        ),
+        (
+            "it leads on with a new code",
+            "/authorize?q=shop",
+            |_, at| {
+                leads(&format!(
+                    "https://app.example.com/cb?code={}&state=1",
+                    word(at, 9)
+                ))
+            },
+            nothing,
+        ),
+        (
+            "it leads to a new page each time",
+            "/start?q=shop",
+            |_, at| leads(&format!("/orders/{}", word(at, 9))),
+            moves,
+        ),
+        (
             "a counter",
             "/search?q=shoe",
             |_, at| page(clock(at)),
-            moves,
+            nothing,
         ),
         (
             "a list in another order",
             "/search?q=shoe",
             |_, at| page(format!("{} {}", SHOES[at % 3], SHOES[(at + 1) % 3])),
-            moves,
+            nothing,
         ),
         (
             "a 500 now and then",
@@ -739,7 +915,7 @@ async fn nothing_is_written_in_doubt() {
             "a file that counts its visitors",
             "/file?q=invoice.pdf",
             |_, at| page(clock(at)),
-            moves,
+            nothing,
         ),
         (
             "it leads to a page to sign in on, which has the address",
@@ -978,7 +1154,7 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(
         (told, counts["values"].as_array().unwrap().len()),
-        ([2, 73, 163], 10)
+        ([2, 73, 166], 10)
     );
 
     let id = app.walk("/search?q=shoe", &[]).await;

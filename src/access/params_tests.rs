@@ -747,9 +747,9 @@ async fn nothing_is_written_in_doubt() {
 }
 
 /// What of a page changes by itself, by chance and by which request in a row it is.
-type Moving = fn(&mut StdRng, usize) -> String;
+pub(in crate::access) type Moving = fn(&mut StdRng, usize) -> String;
 
-const MOVING: [(&str, Moving); 16] = [
+pub(in crate::access) const MOVING: [(&str, Moving); 16] = [
     ("an ad out of five in turn", |_, at| {
         let ads = ["Boots", "Laces", "Socks", "Polish", "Belts"];
         format!("<aside><b>{}</b> for less</aside>", ads[at % 5])
@@ -830,7 +830,7 @@ const MOVING: [(&str, Moving); 16] = [
 ];
 
 /// A word for each number, without a digit in it.
-fn letters(number: usize) -> String {
+pub(in crate::access) fn letters(number: usize) -> String {
     let letter = |it: usize| char::from(b'a' + (it % 26) as u8);
     format!("{}{}shoe", letter(number), letter(number / 26))
 }

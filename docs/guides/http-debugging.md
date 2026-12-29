@@ -952,8 +952,9 @@ sniper-cli access other-site --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, at most 16 for each value, and more for a value that is tried
-as a path, as an address or in a header. The host has to be in Scope.
+many requests go out: three, or six where the page changes by itself, at most 16 for each
+value, and more for a value that is tried as a path, as an address or in a header. The
+host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
@@ -1015,8 +1016,10 @@ as from a browser that shows the page. A callback that comes later is in **Captu
 OAST**, with the request that caused it. **Retest** cannot check such a finding: choose
 **Check inputs…** again. While OAST is off, the dialog says which values were not tried.
 
-`2 values unclear` means that nothing is written, for example because the page changes
-by itself. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503
+Where the page changes by itself, as with a new token each time, what differs between
+these requests as they are is left out: in JSON another value of a member, in a page its
+pieces. `2 values unclear` means that nothing is written, for example because too little
+of the page holds still. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503
 ends the check, and so do three requests in a row without an answer.
 
 Each request of a POST, PUT, PATCH or DELETE can change data. The dialog says so, and how

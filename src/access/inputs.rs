@@ -53,8 +53,10 @@ use crate::{
 };
 
 mod addresses;
+mod moves;
 mod reaches;
 
+use moves::Moves;
 use reaches::Reach;
 
 const MOST_VALUES: usize = 10;
@@ -62,6 +64,8 @@ const MOST_VALUES: usize = 10;
 const MOST_FOR_A_VALUE: usize = 16;
 /// The request as it is, twice first and once last.
 const AS_IT_IS: usize = 3;
+/// And so often more where these show that the page changes by itself.
+const IF_IT_MOVES: usize = 3;
 /// How often a sign has to be answered in the same way.
 const ROUNDS: usize = 3;
 /// The requests in a row without an answer that end a check.
@@ -399,7 +403,7 @@ impl Plan {
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
         let signs = MOST_FOR_A_VALUE * self.inputs.len();
-        AS_IT_IS + signs + self.reach_sends() + self.address_sends()
+        AS_IT_IS + IF_IT_MOVES + signs + self.reach_sends() + self.address_sends()
     }
 
     /// How many go out where nothing reacts.
@@ -487,15 +491,19 @@ fn is_like(
         None | Some(Stopped::ManyChanges) => {}
         Some(_) => return None,
     }
+    let says_nothing = |it: &Change| it.noise || is_time_spent(&it.at) || is_length(it, lengths);
+    let is_like = in_body(&found).all(says_nothing);
+    Some(is_like)
+}
+
+/// Whether a page shows how long each value is. Both have to be the length of their
+/// own: `5 results` are none.
+fn is_length(change: &Change, [was, is]: &[Vec<usize>; 2]) -> bool {
     let shows = |text: &Option<String>, of: &[usize]| {
         let number = text.as_ref().and_then(|it| it.parse().ok());
         number.is_some_and(|it| of.contains(&it))
     };
-    // Both have to be the length of their own value: `5 results` are none.
-    let [was, is] = lengths;
-    let is_length = |it: &Change| shows(&it.old, was) && shows(&it.new, is);
-    let is_like = in_body(&found).all(|it| it.noise || is_time_spent(&it.at) || is_length(it));
-    Some(is_like)
+    shows(&change.old, was) && shows(&change.new, is)
 }
 
 /// A number as an answer has it, however its digits are grouped.
@@ -611,6 +619,8 @@ pub(super) struct Asker {
     last: Option<Uuid>,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
+    /// What can be compared of a page that changes by itself.
+    moves: Option<Arc<Moves>>,
     /// Why nothing can be said of what is asked for now.
     pub(super) doubt: Option<String>,
     /// Answers in the place of a server: a test over many runs would take every
@@ -645,6 +655,7 @@ impl Asker {
             silent: 0,
             last: None,
             by_status: None,
+            moves: None,
             doubt: None,
             #[cfg(test)]
             stands_in: None,
@@ -725,11 +736,19 @@ impl Asker {
     ) -> Option<bool> {
         let (one, other, echo) = (Arc::clone(one), Arc::clone(other), echo.clone());
         let by_status = self.by_status.is_some();
+        let moves = self.moves.clone().filter(|_| !by_status);
+        let doubt = match &moves {
+            Some(_) => MOVES,
+            None => "its answers cannot be compared",
+        };
         // A long body takes a while to read.
-        let like = move || is_like(&one, &other, &echo, &lengths, by_status);
+        let like = move || match moves {
+            Some(moves) => moves.are_alike(&one, &other, &echo, &lengths),
+            None => is_like(&one, &other, &echo, &lengths, by_status),
+        };
         let like = tokio::task::spawn_blocking(like).await.ok().flatten();
         if like.is_none() {
-            self.doubt = Some("its answers cannot be compared".to_string());
+            self.doubt = Some(doubt.to_string());
         }
         like
     }
@@ -763,6 +782,29 @@ impl Asker {
         };
         Ok([base, again])
     }
+
+    /// The same for Check inputs. More answers show what of a page that changes by
+    /// itself holds still.
+    async fn settle(&mut self) -> Result<Answer, Ended> {
+        let mut answers = self.first().await?.to_vec();
+        let base = Arc::clone(&answers[0]);
+        if self.by_status != Some(MOVES) {
+            return Ok(base);
+        }
+        let asks = self.request.clone();
+        for _ in 0..IF_IT_MOVES {
+            match self.send(&asks).await? {
+                Some(more) if more.status == base.status => answers.push(more),
+                _ => return Ok(base),
+            }
+        }
+        let moves = tokio::task::spawn_blocking(move || Moves::of(&answers));
+        self.moves = moves.await.ok().flatten().map(Arc::new);
+        if self.moves.is_some() {
+            self.by_status = None;
+        }
+        Ok(base)
+    }
 }
 
 struct Run {
@@ -772,8 +814,8 @@ struct Run {
 
 impl Run {
     async fn go(mut self) -> Result<Outcome, String> {
-        let base = match self.asker.first().await {
-            Ok([base, _]) => base,
+        let base = match self.asker.settle().await {
+            Ok(base) => base,
             Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
@@ -997,6 +1039,20 @@ impl Run {
         echo: &Regex,
         plain: bool,
     ) -> Result<Pair, Ended> {
+        let by_status = self.asker.by_status;
+        let pair = self.rounds(asked, pairs, echo, plain).await;
+        self.asker.by_status = by_status;
+        pair
+    }
+
+    async fn rounds(
+        &mut self,
+        asked: &mut Asked,
+        pairs: [(String, String); ROUNDS],
+        echo: &Regex,
+        plain: bool,
+    ) -> Result<Pair, Ended> {
+        let mut opened = Vec::new();
         let mut shown: Option<(Answer, Answer)> = None;
         for (round, (one, two)) in pairs.into_iter().enumerate() {
             let mut answers = [None, None];
@@ -1014,6 +1070,9 @@ impl Run {
                         }
                         _ => self.is_closed(asked, &answer, text, echo, plain).await,
                     };
+                    if at == 0 {
+                        opened.push(Arc::clone(&answer));
+                    }
                     answers[at] = Some(answer);
                 }
                 match round {
@@ -1024,6 +1083,13 @@ impl Run {
             }
             if let ([Some(one), Some(two)], None) = (answers, &shown) {
                 shown = Some((one, two));
+            }
+        }
+        if let (Some(moves), None) = (self.asker.moves.clone(), self.asker.by_status) {
+            let echo = echo.clone();
+            let share = move || moves.share(&opened, &echo);
+            if tokio::task::spawn_blocking(share).await.ok() != Some(true) {
+                return Ok(Pair::Unclear(MOVES.to_string()));
             }
         }
         Ok(shown.map_or(Pair::Nothing, |(one, two)| Pair::Differ(one, two)))
@@ -1043,6 +1109,10 @@ impl Run {
         let beside = |other: &str| [other, text].map(|it| lengths(&asked.input.value, it));
         let (as_it_is, with_word) = (beside(""), beside(&asked.word));
         let base = &asked.base;
+        // Another status tells enough, whatever else changes in the page.
+        if self.asker.moves.is_some() && answer.status != base.status {
+            self.asker.by_status = Some(MOVES);
+        }
         if is_filter && answer.status != base.status
             || self.asker.alike_but(base, answer, echo, as_it_is).await != Some(false)
         {
@@ -1220,11 +1290,16 @@ impl Run {
             false => format!("{title}: {sent} gives {its}, {harmless} gives {other}"),
         };
         let (one, two) = (Arc::clone(&control), Arc::clone(&answer));
+        let moves = self.asker.moves.clone();
+        let echo = echo(&[sent, harmless]);
         let evidence = tokio::task::spawn_blocking(move || {
             let found = compare((&*one).into(), (&*two).into());
-            let new = in_body(&found)
-                .filter(|it| !it.noise)
-                .find_map(|it| it.new.clone());
+            let new = match moves {
+                Some(moves) => moves.first_new(&one, &two, &echo),
+                None => in_body(&found)
+                    .filter(|it| !it.noise)
+                    .find_map(|it| it.new.clone()),
+            };
             new.unwrap_or_default()
                 .chars()
                 .take(MOST_EVIDENCE)
