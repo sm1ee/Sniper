@@ -382,6 +382,25 @@ impl<'a> Answer<'a> {
             || (essence == "application/json" && head.starts_with('{') && head.contains("}\n{"))
     }
 
+    /// A stream of what a model writes, a few letters in each line.
+    pub(super) fn is_a_stream_of_an_assistant(&self) -> bool {
+        let body = &self.response.body_preview;
+        let begins = &body[..next_char_boundary(body, body.len().min(4096))];
+        self.is_a_stream()
+            && [
+                "\"candidates\"",
+                "\"choices\"",
+                "\"completion\"",
+                "\"content_block",
+                "\"delta\"",
+                "\"reply\"",
+                "\"response\":",
+                "\"token\"",
+            ]
+            .iter()
+            .any(|sign| begins.contains(sign))
+    }
+
     /// Documentation quotes code: a plugin's README or changelog shows how to
     /// call it.
     fn is_a_document(&self) -> bool {
@@ -500,6 +519,17 @@ impl<'a> Answer<'a> {
             .samples
             .get_or_init(|| element_spans(body, &["pre", "code"]));
         holds(samples, at)
+    }
+
+    /// Whether it stands in a sentence of a page, as `<code>a</code>` does.
+    pub(super) fn is_in_a_line_of_code(&self, at: usize) -> bool {
+        let body = &self.response.body_preview;
+        self.is_in_a_sample(at)
+            && self.samples.get().into_iter().flatten().any(|it| {
+                it.contains(&at)
+                    && body[it.start..].as_bytes()[1].eq_ignore_ascii_case(&b'c')
+                    && !body[it.clone()].contains('\n')
+            })
     }
 
     /// Whether the request has this text, as sent or decoded: a page that

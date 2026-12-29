@@ -30,6 +30,9 @@ const AN_EXPRESSION: &str = r"\{\{|\{%|[$#*@]\{|<%|__";
 const A_COMMAND_BY_NAME: &str = r"(?i)(?:^|[;|&`\n]|\$\()\s*(?:/[\w/]+/)?(?:cmd(?:\.exe)? +/c +)?(?:id|ls|dir|cat|type|whoami|uname|ver|ps|netstat|ss|env|printenv|set|ip|ipconfig|ifconfig|systeminfo|hostname|pwd|net|tasklist|powershell|sh|bash)\b";
 /// A folder of the system, by its whole path or out of another one.
 const A_SYSTEM_FOLDER: &str = r"(?i)^(?:file:/+)?/?(?:etc|proc)/|^file:/|^[a-z]:[/\\]|\.\.[/\\](?:.*[/\\])?(?:etc|proc|var|usr|root|home|windows|winnt)[/\\]";
+/// The same, by a path that no document of a site has: `etc/fstab` and
+/// `C:/docs/readme.txt` can be ones.
+const A_FOLDER_OF_THE_SYSTEM: &str = r"(?i)^(?:file:/+)?/(?:etc|proc)/|^(?:file:/+)?[a-z]:[/\\]+(?:windows|winnt|inetpub|users|program)|\.\.[/\\](?:.*[/\\])?(?:etc|proc|var|usr|root|home|windows|winnt)[/\\]";
 /// The address at which a cloud tells a server about itself, as it is also
 /// written.
 const A_CLOUD: &str =
@@ -215,7 +218,7 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             SYSTEM_FILE,
             &["# "],
             r"(?:\A|[\n>])[ \t]*(# +[A-Za-z/][^\n<{]{4,80})",
-            A_SYSTEM_FOLDER,
+            A_FOLDER_OF_THE_SYSTEM,
             false,
             SYSTEM_FILE_IS,
         ),
@@ -391,6 +394,34 @@ fn string_at(body: &str, at: usize) -> Option<String> {
     strings.next()?.ok()
 }
 
+/// Whether a value of the request is a command, and no language or topic that
+/// a page is about: it has a sign that ends another one, or only a command is
+/// called so, or its field runs one. Where the output stands in a sample, the
+/// name alone says too little.
+fn is_a_command(name: &str, value: &str, sample: bool) -> bool {
+    static SIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;|&`\n]|\$\(").expect("valid"));
+    static RUNS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)cmd|command|exec|shell|^(?:c|code|do|ping|proc|process|run|sh|x)$")
+            .expect("valid")
+    });
+    // The others are words too: `type`, `set`, `net`, `bash`.
+    static OWN_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:/[\w/]+/)?(?:(?:cat|dir|env|hostname|ifconfig|ipconfig|ls|netstat|powershell|printenv|ps|pwd|ss|systeminfo|tasklist|uname|ver|whoami)\b|\w+(?:\.exe)?\s+\S)")
+            .expect("valid")
+    });
+    SIGNED.is_match(value) || RUNS.is_match(name) || !sample && OWN_NAME.is_match(value)
+}
+
+/// Whether a sentence follows the first heading, as in Markdown.
+fn is_a_document(after: &str) -> bool {
+    let next = after.lines().map(str::trim).find(|line| !line.is_empty());
+    next.is_some_and(|line| {
+        line.contains(' ')
+            && line.starts_with(char::is_uppercase)
+            && line.ends_with(['.', ':', '!', '?'])
+    })
+}
+
 /// A file of the system in an answer, or what a command printed. A page about
 /// Linux has the same lines, so in a page the request must have asked for them.
 fn given(
@@ -414,7 +445,12 @@ fn given(
     });
     rows.into_iter().find_map(|(row, at)| {
         let (title, _, looks, asks, alone, means) = row;
-        let asked = brought(files, asks);
+        // A page about a command shows what it prints in a sample.
+        let sample = !json && answer.is_in_a_sample(at);
+        let mut asking = files.iter().filter(|(name, value)| {
+            *title != COMMAND || is_a_command(name.as_deref().unwrap_or(""), &plain(value), sample)
+        });
+        let asked = asking.find_map(|it| brought(std::slice::from_ref(it), asks));
         if asked.is_none() && !alone {
             return None;
         }
@@ -431,6 +467,13 @@ fn given(
                     || line.matches(':').count() == 6
             });
         if (asked.is_none() && !begins) || answer.was_sent(shown.as_str()) {
+            return None;
+        }
+        // One line of a file in a sentence, and the heading of a document.
+        let is_told = *title == SYSTEM_FILE
+            && (!json && answer.is_in_a_line_of_code(at)
+                || shown.as_str().starts_with("# ") && is_a_document(&text[shown.end()..]));
+        if is_told {
             return None;
         }
         // As the map says of the page.
@@ -1600,6 +1643,31 @@ mod tests {
                 "",
             ),
             ("/a?f=ldap.conf", html, conf, ""),
+            // A document about one.
+            (
+                "/docs?page=etc/fstab",
+                text,
+                "# The file fstab\nIt lists the disks.\n",
+                "",
+            ),
+            (
+                "/docs?file=/etc/fstab",
+                text,
+                "# The file fstab\n\nIt lists the disks.\n",
+                "",
+            ),
+            (
+                "/view?file=C:/docs/readme.txt",
+                text,
+                "# Read me first\nx\n",
+                "",
+            ),
+            (
+                "/docs?file=/etc/hosts",
+                html,
+                "<p>Write <code>127.0.0.1 localhost</code> in it.</p>",
+                "",
+            ),
             ("/a?f=etc", text, "# Notes\nBuy milk\n", ""),
         ]);
     }
@@ -1663,6 +1731,23 @@ mod tests {
                 "<pre>\nMicrosoft Windows [Versi\u{f3}n 10.0.20348.2322]\n</pre>",
                 command,
             ),
+            (
+                "/run?command=set",
+                html,
+                &format!("<pre>{variables}</pre>"),
+                command,
+            ),
+            ("/run?a=ls+-la", text, files, command),
+            // A page about it, by its language or its topic.
+            (
+                "/docs/install?lang=bash",
+                html,
+                &format!("<pre>$ ls -l\n{files}</pre>"),
+                "",
+            ),
+            ("/docs?topic=ls", html, &format!("<pre>{files}</pre>"), ""),
+            ("/docs?section=net", html, &format!("<p>{sockets}</p>"), ""),
+            ("/files?type=set", text, files, ""),
             // Nobody asked: a manual, a list of files, a build log.
             ("/docs/dir", html, &format!("<pre>{french}</pre>"), ""),
             ("/files?sort=name", text, files, ""),

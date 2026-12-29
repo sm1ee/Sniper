@@ -828,7 +828,7 @@ Check the owner.
             ("Login in a settings file exposed", ": PSK \"«made up»\"\nann : EAP \"«made-up»\"\n: RSA a.key \"«made-up»\""),
             ("Login in a settings file exposed", "network={\n\tssid=\"shop\"\n\tpsk=\"«made-up»\"\n}"),
             ("Login in a settings file exposed", "requirepass «made-up»\nmasterauth «made-up»"),
-            ("Login in a settings file exposed", "<Host>db01</Host>\n<Pass encoding=\"base64\">«bWFkZQ==»</Pass>"),
+            ("Login in a settings file exposed", "<Host>db01</Host>\n<Pass encoding=\"«base64»\">«bWFkZQ==»</Pass>"),
             ("WireGuard key in response", "PrivateKey = «bWFkZS11cA=»\nPublicKey = bWFk\nPresharedKey = «bWFkZS11cA=»"),
             ("Settings of a Java app exposed", "<property name=\"password\"><value>«made-up»</value></property>"),
             ("Password in XML in response", "<a><user>ann</user><password>«made up»</password><Token>«a»</Token></a>"),

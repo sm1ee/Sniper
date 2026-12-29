@@ -3389,7 +3389,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     let value = value.split('\\').next().unwrap_or(value);
                     // An assistant streams what it writes, and nobody shows a
                     // reader a word that is in use.
-                    if !is_a_field && answer.is_a_stream()
+                    if !is_a_field && answer.is_a_stream_of_an_assistant()
                         || shown
                             && (reads_as_words(value)
                                 || value.bytes().all(|it| it.is_ascii_lowercase()))
@@ -12651,6 +12651,16 @@ mod tests {
                 "text/html",
                 "<script>var a = {password: \"Tr0ub4dor&3\"};</script>",
             ),
+            // The log of a container, an object in each line.
+            (
+                "application/x-ndjson",
+                "{\"level\":\"info\",\"msg\":\"start DB_PASSWORD=Tr0ub4dor&3\"}\n{\"level\":\"info\",\"msg\":\"ready\"}\n",
+            ),
+            (
+                "application/json",
+                "{\"msg\":\"start DB_PASSWORD=Tr0ub4dor&3\"}\n{\"msg\":\"ready\"}\n",
+            ),
+            ("text/event-stream", "data: {\"line\":\"DB_PASSWORD=Tr0ub4dor&3\"}\n\n"),
         ] {
             assert_eq!(listed("/a", kind, body), [Severity::High], "{body}");
         }

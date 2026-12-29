@@ -50,6 +50,9 @@ const fn page(
     }
 }
 
+const HANGFIRE: &str = "Hangfire dashboard exposed";
+const HANGFIRE_IS: &str =
+    "The page lists the jobs of the server with their arguments, and can start or delete them.";
 const VITE: &str = "Vite development server exposed";
 const NEXT: &str = "Next.js development server exposed";
 const WEBPACK: &str = "webpack development server exposed";
@@ -152,13 +155,11 @@ static PAGES: &[Page] = &[
         &["window.Telescope = {"],
         "Telescope has the requests of every visitor, with their sessions, queries, mails and log lines.",
     ),
-    page(
-        "Hangfire dashboard exposed",
-        HIGH,
-        Always,
-        &["Hangfire Dashboard</title>"],
-        "The page lists the jobs of the server with their arguments, and can start or delete them.",
-    ),
+    // Its menu, or the settings that its script reads: an article has the
+    // same title.
+    page(HANGFIRE, HIGH, Fine, &["Hangfire Dashboard</title>", "/recurring\""], HANGFIRE_IS),
+    page(HANGFIRE, HIGH, Fine, &["Hangfire Dashboard</title>", "hangfireConfig"], HANGFIRE_IS),
+    page(HANGFIRE, HIGH, Fine, &["Hangfire Dashboard</title>", "pollInterval"], HANGFIRE_IS),
     page(
         "Sidekiq dashboard exposed",
         HIGH,
@@ -177,7 +178,7 @@ static PAGES: &[Page] = &[
         "Database console exposed",
         LOW,
         Always,
-        &[" - Adminer</title>"],
+        &[" - Adminer</title>", "auth[driver]"],
         "Adminer signs in to any database that the server reaches, with a name and a password.",
     ),
     page(
@@ -798,7 +799,7 @@ mod tests {
         (200, "<span class=\"tracecontent\"><b><h1>Application Trace</h1></b>", "ASP.NET trace exposed", HIGH),
         (200, "<title>[PRODUCTION] Sidekiq</title></head><body class=\"admin\" data-poll-path=\"\">", "Sidekiq dashboard exposed", HIGH),
         (200, "<title>Flower</title><table id=\"workers-table\">", "Celery dashboard exposed", HIGH),
-        (200, "<title>Login - Adminer</title>", "Database console exposed", LOW),
+        (200, "<title>Login - Adminer</title><select name='auth[driver]'>", "Database console exposed", LOW),
         (200, "<div id=\"yii-debug-toolbar\" data-url=\"/debug/default/toolbar?tag=1\">", "Yii debug toolbar in response", MEDIUM),
         (200, "<script async id=\"mini-profiler\" src=\"/mini-profiler-resources/includes.min.js\" data-ids=\"7\"></script>", "MiniProfiler toolbar in response", LOW),
         (200, "<div id=\"flDebug\" style=\"display:none;\">", "Flask debug toolbar in response", MEDIUM),
@@ -806,7 +807,9 @@ mod tests {
         (200, "<h1>/debug/events</h1><table id=\"req-status\">", "Go request trace exposed", MEDIUM),
         (200, "<title>Telescope - Shop</title><script>window.Telescope = {\"path\":\"telescope\"}</script>", "Laravel Telescope exposed", HIGH),
         (200, "<title>Horizon - Shop</title><script>window.Horizon = {\"path\":\"horizon\"}</script>", "Laravel Horizon exposed", MEDIUM),
-        (200, "<title>Overview \u{2013} Hangfire Dashboard</title>", "Hangfire dashboard exposed", HIGH),
+        (200, "<title>Overview \u{2013} Hangfire Dashboard</title><a href=\"/hangfire/recurring\">Recurring Jobs</a>", "Hangfire dashboard exposed", HIGH),
+            (200, "<title>Overview \u{2013} Hangfire Dashboard</title><div id=\"hangfireConfig\" data-pollinterval=\"2000\">", "Hangfire dashboard exposed", HIGH),
+        (200, "<title>Jobs \u{2013} Hangfire Dashboard</title><script>hangfire.config = { pollInterval: 2000 };</script>", "Hangfire dashboard exposed", HIGH),
         (200, "<title>Druid Stat Index</title>", "Druid monitor exposed", MEDIUM),
         (200, "<link rel=\"stylesheet\" href=\"?resource=monitoring.css\"/><title>Moniteur sur /shop</title>", "JavaMelody monitor exposed", MEDIUM),
         (200, "<title>Statistics Report for HAProxy</title>", "HAProxy statistics exposed", LOW),
@@ -861,6 +864,10 @@ mod tests {
     #[test]
     fn a_page_that_only_looks_like_one_is_none() {
         for (status, body) in [
+            // An article about the dashboard, and one that asks who it is.
+            (200, "<title>How to secure the Hangfire Dashboard</title><h1>Jobs</h1>"),
+            (401, "<title>Hangfire Dashboard</title><a href=\"/hangfire/recurring\">"),
+            (200, "<title>Plugins - Adminer</title><h1>Plugins</h1>"),
             // The names, in words.
             (500, "<h1>Symfony Exception handling</h1>"),
             (404, "<title>Whoops</title><p>Whoops! There was an error."),

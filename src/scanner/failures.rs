@@ -545,9 +545,16 @@ pub(super) fn finding(
         true => (Severity::Low, format!("{detail}{IN_DOUBT}")),
         false => (severity.clone(), detail),
     };
+    // The page of an address that is gone has the articles of the site in its
+    // menu. Where the query broke, that menu has the error of it.
+    let is_an_article = |at| {
+        odd.is_none()
+            && (around.is_some() || matches!(status, 404 | 410))
+            && answer.is_in_a_link(at)
+    };
     let quoted = |m: &aho_corasick::Match| match written {
         true => answer.is_quoted_or_data(m.range()) || answer.is_behind_words(m.start()),
-        false => answer.was_sent(&body[m.range()]) || answer.is_in_a_link(m.start()),
+        false => answer.was_sent(&body[m.range()]) || is_an_article(m.start()),
     };
     let mut error: Option<aho_corasick::Match> = None;
     // Two forms can have one text near: the first of them stands for it.
@@ -570,7 +577,7 @@ pub(super) fn finding(
         }
     }
     if let Some(m) = error {
-        let sent = odd.map_or(String::new(), |name| {
+        let sent = odd.as_ref().map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
         let which = m.pattern().as_usize();
@@ -608,7 +615,7 @@ pub(super) fn finding(
     let (print, m) = PRINTS.iter().find_map(|print| {
         let is_told = |at| match written {
             true => answer.is_behind_words(at),
-            false => answer.is_in_a_link(at),
+            false => is_an_article(at),
         };
         // `'%s'` stands where the name would.
         let is_a_form = |text: &str| ["%s", "%-.", "%d"].iter().any(|it| text.contains(it));
@@ -661,13 +668,18 @@ pub(super) fn place_in_code(
             .expect("valid file")
     });
     static BEHIND: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^:\d{1,6}\b|^(?:\W*(?:(?:around|at|in|near|on|the)\W+){0,3}|[^.]{0,60}?, )[Ll]ine(?: ?[Nn]umber)?\W{1,6}\d{1,6}\b")
+        Regex::new(r"^:\d{1,6}\b|^(?:\W*(?:(?:around|at|in|near|on|the)\W+){0,3}|[^.]{0,60}?, )[Ll]ine(?: ?[Nn]umber)?\W{1,6}[1-9]\d{0,5}\b")
             .expect("valid line")
     });
     static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b[Ll]ine\W{1,4}\d{1,6}\W{1,3}(?:in|of)\W{1,4}(?:file\W{1,3})?$")
             .expect("valid line")
     });
+    static HOST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^/?(?:[\w-]+\.){2,}(?:cr|pl|pm|py|rs)$").expect("valid host")
+    });
+    static PORT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^:(?:80|443|\d{4,5})\b").expect("valid port"));
     // What a reader sees of it.
     static MARKUP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"<[^<>]*>|&#?\w{1,8};|\s+").expect("valid markup"));
@@ -682,16 +694,28 @@ pub(super) fn place_in_code(
         MARKUP.replace_all(&body[from..to], " ")
     };
     let file = FILE.find_iter(body).take(50).find(|file| {
-        let name = file.as_str();
-        let is_of_a_host =
-            || name.starts_with("www.") || body[..file.start()].ends_with(['/', '@']);
-        let counts = match page {
-            true => !is_of_a_host(),
-            false => {
-                let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
-                is_whole && !answer.is_quoted_or_data(file.range())
-            }
-        };
+        let (name, before) = (file.as_str(), &body[..file.start()]);
+        // `.pl`, `.rs` and `.py` end the name of a host too: it has no folder,
+        // and a port, a mail or a phone number stands beside it.
+        let bare = !name[1..].contains(['/', '\\']);
+        let is_of_a_host = name.starts_with("www.")
+            || before.ends_with(":/")
+            || (page && before.ends_with(['/', '@']))
+            || (bare
+                && (name.contains('@')
+                    || HOST.is_match(name)
+                    || PORT.is_match(&body[file.end()..])));
+        let counts = !is_of_a_host
+            && match page {
+                true => !answer.is_quoted(file.range()),
+                // With 422 a file that the person sent is refused.
+                false => {
+                    let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
+                    is_whole
+                        && record.status != Some(422)
+                        && !answer.is_quoted_or_data(file.range())
+                }
+            };
         counts
             && (BEHIND.is_match(&near(file.end(), file.end() + 400))
                 || BEFORE.is_match(&near(file.start().saturating_sub(200), file.start())))
@@ -1041,6 +1065,20 @@ pub(super) mod tests {
             ] {
                 assert_eq!(listed(404, "/kb/old", HTML, &page), [], "{page}");
             }
+            // A menu that the query of this request fills has its error.
+            let menu = format!("<nav><ul>{text}</ul></nav><h1>Shop</h1>");
+            for (status, path) in [
+                (500, "/shop?cat=1%27"),
+                (200, "/shop?cat=1%27"),
+                (500, "/shop"),
+            ] {
+                assert_eq!(
+                    listed(status, path, HTML, &menu).len(),
+                    1,
+                    "{status} {path}"
+                );
+            }
+            assert_eq!(listed(200, "/shop", HTML, &menu), [], "{menu}");
             // Beside one it is the page's own.
             let page = format!("<h1>Error</h1><pre>{text}</pre><a href=\"/\">Back</a>");
             assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
@@ -1327,8 +1365,23 @@ pub(super) mod tests {
             "<p>order.php and the deadline 12 May</p>",
             "<p>Try /cart.php</p><p>Bus line 12 stops here</p>",
             "<p>Your request to /shop.php was blocked. Rule 942100, line 1</p>",
+            // The ending of a file is that of a host in some countries.
+            "<p>Could not connect to backend.example.pl:8443</p>",
+            "<p>Could not connect to example.rs:443</p>",
+            "<p>Write to help@example.py, line 22 123 45 67</p>",
+            "<p>help.example.rs</p><p>Line: 0800 123</p>",
+            "<script src=\"/_next/static/chunks/main.ts:1\"></script>",
         ] {
             assert_eq!(listed(404, "/pay.php", HTML, body), [], "{body}");
+        }
+        for host in [
+            "api.example.pl",
+            "api.example.rs",
+            "example.py",
+            "example.cr",
+        ] {
+            let body = json!({ "message": format!("request to https://{host}:8443/pay failed, reason: connect ECONNREFUSED") });
+            assert_eq!(listed(502, "/pay", JSON, &body.to_string()), [], "{body}");
         }
         let post =
             r#"{"title":"Nim","post":"I get Error: unhandled exception: no key [KeyError]"}"#;
@@ -1336,6 +1389,7 @@ pub(super) mod tests {
         for body in [
             r#"{"error":"syntax error","file":"pay.py","line":12}"#,
             r#"{"error":"line 12 of your file is too long"}"#,
+            r#"{"errors":[{"path":"/src/main.py","line":12,"message":"E501 line too long"}]}"#,
         ] {
             assert_eq!(listed(422, "/check", JSON, body), [], "{body}");
         }
