@@ -933,6 +933,7 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
 
         let row = proxy.row(&format!("/{at}"), |_| true).await;
         assert_eq!(row.request.body_size, SIZE);
+        assert_eq!(row.request.headers[0].name, "Host");
         assert!(row.request.preview_truncated);
         let says = |note: &String| note.starts_with("The request body is over 64 MiB");
         assert!(row.notes.iter().any(says), "{:?}", row.notes);
@@ -968,6 +969,7 @@ async fn an_upload_over_the_limit_keeps_its_part_when_the_site_is_down() {
     assert_eq!(row.status, Some(502));
     assert_eq!(row.request.body_size, OVER_THE_LIMIT);
     assert_eq!(row.request.body_bytes(), &body[..4096]);
+    assert_eq!(row.request.headers[0].name, "Host");
     assert!(!format!("{:?}", row.notes).contains("it went to the site"));
 }
 

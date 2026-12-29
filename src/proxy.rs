@@ -7499,7 +7499,7 @@ impl UnansweredRequest {
     /// With the body as far as it has gone out.
     fn with_heard(mut self, max_preview: usize) -> Self {
         if let Some((headers, heard)) = &self.live {
-            self.request = capture_heard(headers, heard, max_preview);
+            self.request = capture_heard(&self.request, headers, heard, max_preview);
             if let Some(original) = &mut self.original_request {
                 has_body_of(&mut original.message, &self.request);
             }
@@ -9209,12 +9209,22 @@ fn has_body_of(original: &mut MessageRecord, sent: &MessageRecord) {
     };
 }
 
-fn capture_heard(headers: &HeaderMap, heard: &Heard, max_preview: usize) -> MessageRecord {
+/// `was` is the request as it was before its body: its headers have the names
+/// that the client wrote.
+fn capture_heard(
+    was: &MessageRecord,
+    headers: &HeaderMap,
+    heard: &Heard,
+    max_preview: usize,
+) -> MessageRecord {
     let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
     // An answer can come before the last of the upload.
     let promised = heard.promised.filter(|_| !heard.broke_off);
     let size = promised.unwrap_or(heard.size);
-    capture_streamed(headers, &heard.first, size, max_preview)
+    MessageRecord {
+        headers: was.headers.clone(),
+        ..capture_streamed(headers, &heard.first, size, max_preview)
+    }
 }
 
 impl StreamedRecordContext {
@@ -9315,7 +9325,9 @@ impl StreamedRecordContext {
         let capture =
             |headers: &HeaderMap| capture_streamed(headers, &preview, body_size, self.max_preview);
         let request_capture = match &self.live_request {
-            Some((headers, heard)) => capture_heard(headers, heard, self.max_preview),
+            Some((headers, heard)) => {
+                capture_heard(&self.request_capture, headers, heard, self.max_preview)
+            }
             None => self.request_capture.clone(),
         };
         let mut original_request = self.original_request_capture.clone();
