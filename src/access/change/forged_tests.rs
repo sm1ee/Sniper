@@ -612,6 +612,26 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             "The write answers 303 to login.example.net/in/(hidden)/now. Nothing changed in /me.",
             &[],
         ),
+        // Of HedgeDoc, where whoever has the link reads the note, and of an invitation.
+        (
+            "it leads to a secret link with one digit",
+            |_| {
+                let to = "/notes/hTqWzRvBnMkLpXcDfGjS2a/edit";
+                (StatusCode::FOUND, [("location", to)]).into_response()
+            },
+            shows,
+            form(NAME),
+            "The write answers 302 to /notes/(hidden)/edit. Nothing changed in /me.",
+            &[],
+        ),
+        (
+            "it leads to a short code without a digit",
+            |_| (StatusCode::FOUND, [("location", "/join/AbCd-EfGh")]).into_response(),
+            shows,
+            form(NAME),
+            "The write answers 302 to /join/(hidden). Nothing changed in /me.",
+            &[],
+        ),
         (
             "the thing is gone",
             |it| {
@@ -1176,7 +1196,13 @@ fn what_another_site_has_to_know() {
         path("/cpsess3547384756/api/v2/email"),
         ["part 1 of the path"]
     );
-    assert!(path("/api/v1/oauth2/getUserByName/1042").is_empty());
+    assert!(path("/api/v1/oauth2/getUserName/1042").is_empty());
+    for path_with_one in [
+        "/invites/KvQxTbLmNpRsWzKvQxTbLmN7",
+        "/join/AbCd-EfGh-IjKl/yes",
+    ] {
+        assert_eq!(path(path_with_one), ["part 2 of the path"]);
+    }
     // jQuery and curl send JSON with the type of a form.
     let body = |body: &str| {
         let kind = json!([{ "name": "Content-Type", "value": FORM }]);

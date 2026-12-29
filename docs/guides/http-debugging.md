@@ -901,7 +901,9 @@ There is no verdict, and no finding by itself. The result says:
   without x-team.` It names each value that is no plain word, short number, address or date.
 
 A new value is shown where it is one that you sent. Of another one `(hidden)` stands there
-where it can be a secret, as new recovery codes are. Open the look to see it.
+where it can be a secret, as new recovery codes are. Open the look to see it. A
+part of an address that is no plain word or number, such as the secret of a link, is
+`(hidden)` too.
 
 If any site can make the change, **Add finding…** starts a finding with all this, and you
 choose its severity. To see whether the server asks for a token, take it out of the request

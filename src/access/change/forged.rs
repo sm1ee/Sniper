@@ -280,11 +280,10 @@ pub(super) fn is_made_up(value: &str) -> bool {
     value.split_whitespace().any(|it| !PLAIN.is_match(it))
 }
 
-/// Whether a part of a path is a token, as cPanel has it there, or an id. `v1`,
-/// `oauth2` and `getUserByName` are of the app.
+/// Whether a part of a path is a token, as cPanel has it there, or an id. `v1` and
+/// `oauth2` are of the app.
 fn is_token_part(part: &str) -> bool {
-    let digits = part.bytes().filter(u8::is_ascii_digit).count();
-    part.len() >= 8 && digits >= 3 && is_made_up(part)
+    part.len() >= 8 && is_made_up(part)
 }
 
 /// The name of a body that has none.
@@ -491,15 +490,16 @@ fn answered(answer: Option<&TransactionRecord>) -> String {
         format!(
             " to {}{}",
             host.unwrap_or_default(),
-            without_tokens(to.path())
+            // A code of an invitation is short too.
+            without_tokens(to.path(), is_made_up)
         )
     });
     format!("{ANSWERS} {status}{}.", leads.unwrap_or_default())
 }
 
 /// A path as it can stand in a report: a part of it can sign somebody in.
-fn without_tokens(path: &str) -> String {
-    let shown = |it| if is_token_part(it) { HIDDEN } else { it };
+fn without_tokens(path: &str, is_token: fn(&str) -> bool) -> String {
+    let shown = |it| if is_token(it) { HIDDEN } else { it };
     path.split('/').map(shown).collect::<Vec<_>>().join("/")
 }
 
@@ -520,7 +520,7 @@ impl Forged {
         let shows = look
             .operation
             .clone()
-            .unwrap_or_else(|| without_tokens(shows));
+            .unwrap_or_else(|| without_tokens(shows, is_token_part));
         let nothing = judged.verdict == Outcome::Unchanged;
         let nothing = nothing.then(|| format!("Nothing changed in {shows}."));
         let why = judged.why.as_deref();
@@ -531,7 +531,7 @@ impl Forged {
         judged.why = Some(all.into_iter().flatten().collect::<Vec<_>>().join(" "));
         judged.verdict = Outcome::Sent;
 
-        let parts = address(path).0.split('/').filter(|it| !is_token_part(it));
+        let parts = address(path).0.split('/').filter(|it| !is_made_up(it));
         let wrote = wrote.iter().map(|it| &**it).chain(parts);
         let wrote: Vec<_> = wrote.map(in_words).collect();
         for change in &mut judged.changes {
