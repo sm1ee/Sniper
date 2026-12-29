@@ -28925,17 +28925,26 @@ function openReplayStripMenu(event, items) {
 function askReplayGroupName(click, name, save, label = "Group name") {
   click?.stopPropagation();
   const from = document.activeElement;
-  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">`;
+  sessionContextMenuEl.innerHTML = `<div class="settings-inline-control"><input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">
+    <button class="secondary-action" type="button">Save</button></div>`;
   const input = sessionContextMenuEl.querySelector("input");
-  input.addEventListener("keydown", (event) => {
+  const leave = (next) => {
+    closeSessionContextMenu();
+    from?.focus({ preventScroll: true });
+    if (next) save(next);
+  };
+  const take = () => {
+    const next = normalizeReplayTabCustomLabel(input.value);
+    if (next) leave(next);
+    else input.focus();
+  };
+  const button = sessionContextMenuEl.querySelector("button");
+  button.addEventListener("click", take);
+  sessionContextMenuEl.querySelector("div").addEventListener("keydown", (event) => {
     event.stopPropagation();
     if (event.isComposing || event.keyCode === 229) return;
-    const next = event.key === "Enter" ? normalizeReplayTabCustomLabel(input.value) : "";
-    if (event.key === "Escape" || next) {
-      closeSessionContextMenu();
-      from?.focus({ preventScroll: true });
-    }
-    if (next) save(next);
+    if (event.key === "Escape") leave();
+    else if (event.key === "Enter" && event.target !== button) take();
   });
   input.focus();
   input.select();

@@ -55,21 +55,29 @@ test("the focus goes back to where it was before the item that was chosen runs",
 // "Save sign-in…" and "New group…" put a field in place of the menu. It took the
 // focus with it when it went, and the next Tab began at the top of the page.
 test("the focus goes back to where it was after a name was given or left", () => {
-  const press = (key, value = "Alice") => {
+  const press = (key, value = "Alice", from = "input") => {
     const list = { name: "list", focus() { document.activeElement = this; } };
     const document = { activeElement: list };
-    const input = { name: "field", value, select() {}, focus() { document.activeElement = this; }, addEventListener: (_, handler) => { input.press = handler; } };
+    const field = (name) => ({ name, value, select() {}, focus() { document.activeElement = this; }, addEventListener(_, handler) { this.press = handler; } });
+    const parts = { div: field("div"), input: field("field"), button: field("save") };
     const c = loadFunctions(["askReplayGroupName", "normalizeReplayTabCustomLabel", "escapeHtml"], {
-      document, sessionContextMenuEl: { querySelector: () => input }, closeSessionContextMenu() { document.activeElement = null; },
+      document, sessionContextMenuEl: { querySelector: (part) => parts[part] }, closeSessionContextMenu() { document.activeElement = null; },
     });
-    c.askReplayGroupName(null, "", () => {});
-    input.press({ key, stopPropagation() {} });
-    return document.activeElement?.name;
+    const saved = [];
+    c.askReplayGroupName(null, "", (name) => saved.push(name));
+    if (key === "click") parts.button.press({});
+    else parts.div.press({ key, target: parts[from], stopPropagation() {} });
+    return [document.activeElement?.name, ...saved];
   };
-  assert.equal(press("Enter"), "list");
-  assert.equal(press("Escape"), "list");
-  assert.equal(press("a"), "field");
-  assert.equal(press("Enter", ""), "field");
+  assert.deepEqual(press("Enter"), ["list", "Alice"]);
+  assert.deepEqual(press("Escape"), ["list"]);
+  assert.deepEqual(press("a"), ["field"]);
+  assert.deepEqual(press("Enter", ""), ["field"]);
+  // By the mouse alone there was no way to save it.
+  assert.deepEqual(press("click"), ["list", "Alice"]);
+  assert.deepEqual(press("click", " "), ["field"]);
+  assert.deepEqual(press("Escape", "Alice", "button"), ["list"]);
+  assert.deepEqual(press("Enter", "Alice", "button"), ["field"], "its click saves");
 });
 
 // The ⋯ menus are <details>: Esc left them open, and in Settings it closed the
