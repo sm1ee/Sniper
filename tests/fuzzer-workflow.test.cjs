@@ -106,6 +106,10 @@ test("numeric ranges are inclusive when reachable and support safe descending in
   assert.deepEqual(workflow.numericRange(Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER), ["9007199254740990", "9007199254740991"]);
   assert.deepEqual(workflow.numericRange(-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER), ["-9007199254740991", "0", "9007199254740991"]);
   assert.equal(workflow.numericRange(1, 5000).length, 5000);
+  // A code of four digits: the server knows 0099 and not 99.
+  assert.deepEqual(workflow.numericRange("0098", "0101"), ["0098", "0099", "0100", "0101"]);
+  assert.deepEqual(workflow.numericRange("10", "08", "-1"), ["10", "09", "08"]);
+  assert.deepEqual(workflow.numericRange("0", "10", "5"), ["0", "5", "10"]);
 });
 
 test("numeric ranges reject unsafe, fractional, missing, zero-step, reverse and oversized ranges before allocating", () => {

@@ -96,7 +96,10 @@
     }
     const count = (last - first) / stride + 1n;
     if (count > BigInt(limits.payloads)) throw new Error(`Range cannot exceed ${limits.payloads} payloads.`);
-    return Array.from({ length: Number(count) }, (_, index) => String(first + BigInt(index) * stride));
+    // `0000` through `9999`: a code of four digits has its zeros.
+    const written = [start, end].map(value => String(value).trim());
+    const width = written.some(value => /^0\d/.test(value)) ? Math.max(...written.map(value => value.length)) : 0;
+    return Array.from({ length: Number(count) }, (_, index) => String(first + BigInt(index) * stride).padStart(width, "0"));
   }
 
   function credentialName(name) {
