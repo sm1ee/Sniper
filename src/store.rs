@@ -6220,6 +6220,11 @@ fn quick_finds(text: &str, value: &str) -> bool {
     if text.contains(value) {
         return true;
     }
+    // A first line that was copied ends with its version, which no row shows.
+    let value = match value.rsplit_once(" http/") {
+        Some((line, version)) if version.bytes().all(|b| b.is_ascii_digit() || b == b'.') => line,
+        _ => value,
+    };
     let (method, address) = value.split_once(' ').unwrap_or(("", value));
     let address = ["https://", "http://"]
         .iter()
@@ -6841,6 +6846,11 @@ pub(crate) mod tests {
             ("POST /orders", 0),
             ("https://other.example.com/api/orders", 0),
             ("https://", 0),
+            ("POST /api/orders HTTP/1.1", 2),
+            ("POST https://shop.example.com/api/orders HTTP/2", 1),
+            ("/api/orders HTTP/1.1", 2),
+            ("GET /api/orders HTTP/1.1", 0),
+            ("POST /api/orders HTTP/x", 0),
         ] {
             let filters = ListFilters {
                 query: Some(query.into()),
