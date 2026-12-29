@@ -344,7 +344,7 @@ pub(super) fn judge(
 ) -> Judged {
     let sent = values_sent(write);
     let judged = looked(looks, &sent, || {
-        let stood = stood_there(&sent, looks[1]).then(|| STOOD.to_string());
+        let stood = had_all(&sent, looks[1]).then(|| STOOD.to_string());
         Judged::new(Outcome::Unchanged, stood)
     });
     match first.filter(|it| judged.changes.is_empty() && !it.changes.is_empty()) {
@@ -355,6 +355,16 @@ pub(super) fn judge(
         },
         _ => judged,
     }
+}
+
+/// Whether the look had every value for sure: a 1, or nothing at all, stands in any
+/// page.
+fn had_all(sent: &[Leaf], look: &TransactionRecord) -> bool {
+    let page = text(look.response.as_ref()).unwrap_or_default();
+    let values = sent.iter().map(|(_, value)| plainly(value));
+    let long: Vec<_> = values.filter(|it| it.len() >= SHORTEST).collect();
+    let is_there = |it: &String| longest_in(&page, std::slice::from_ref(it)).is_some();
+    stood_there(sent, look) && !long.is_empty() && long.iter().all(is_there)
 }
 
 /// Leaves of a change what was sent, and of the rest what can be no secret: after a
@@ -474,6 +484,9 @@ fn shown(text: &str, wrote: &[String]) -> String {
     }
 }
 
+/// A value that is found again as a word of a text.
+const SHORTEST: usize = 3;
+
 /// The longest value that was sent and is a word of a text, or several, and where.
 fn longest_in<'a>(text: &str, wrote: &'a [String]) -> Option<(usize, &'a str)> {
     let place = |word: &str| {
@@ -483,7 +496,7 @@ fn longest_in<'a>(text: &str, wrote: &'a [String]) -> Option<(usize, &'a str)> {
             !is_in(before.chars().next_back()) && !is_in(after.chars().next())
         })
     };
-    let words = wrote.iter().filter(|it| it.len() >= 3);
+    let words = wrote.iter().filter(|it| it.len() >= SHORTEST);
     let found = words.filter_map(|it| Some((place(it)?, &**it)));
     found.max_by_key(|(_, it)| it.len())
 }
