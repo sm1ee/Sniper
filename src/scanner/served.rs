@@ -870,7 +870,7 @@ fn names_in_an_archive(head: &[u8]) -> Vec<Cow<'_, str>> {
 /// server. A release has a folder of settings and an example of them too, so
 /// they count below the folder that a server gives out, or by a name that no
 /// release has.
-fn has_the_app(file: &str, head: &[u8]) -> bool {
+fn has_the_app(head: &[u8]) -> bool {
     static NAMES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:^|/)(?:wp-config\.php|\.htpasswd|\.git/(?:HEAD|config|index)|id_(?:rsa|ed25519|ecdsa)|",
@@ -890,12 +890,11 @@ fn has_the_app(file: &str, head: &[u8]) -> bool {
             .filter_map(|it| it.strip_suffix("configuration.php"));
         folders.any(|it| has(&format!("{it}administrator/")))
     };
-    names.iter().any(|it| NAMES.is_match(it) && !is_of_a_sample(it))
+    names
+        .iter()
+        .any(|it| NAMES.is_match(it) && !is_of_a_sample(it))
         || has_joomla()
         || has("appsettings.Production.json") && has("web.config")
-        // What a server has beside its settings.
-        || has_an_env(file, &names)
-            && ["vendor/", "node_modules/", "storage/logs/", ".sql"].iter().any(|it| has(it))
 }
 
 /// Whether an archive that is no release has a file `.env`.
@@ -956,7 +955,7 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
             !A_PAGE.is_match(&head)
                 && texts[*row].is_match(&head)
                 && match FILES[*row].4 {
-                    OF_A_SERVER => has_the_app(&file, &head),
+                    OF_A_SERVER => has_the_app(&head),
                     WITH_AN_ENV => has_an_env(&file, &names_in_an_archive(&head)),
                     _ => true,
                 }
@@ -2229,7 +2228,7 @@ mod tests {
         }
         for (path, pack, names, severity) in [
             ("/site.zip", zip, &["index.php", "wp-config.php"][..], High),
-            // A starter kit has an `.env` too, and not what stands beside it here.
+            // A starter kit has an `.env` too, and folders like those of a server.
             (
                 "/files/1.zip",
                 zip,
@@ -2245,23 +2244,28 @@ mod tests {
             (
                 "/files/1.zip",
                 zip,
-                &["shop/.env", "shop/vendor/autoload.php"],
-                High,
+                &[
+                    "kit/.env",
+                    "kit/public/assets/vendor/bootstrap/css/bootstrap.min.css",
+                    "kit/prisma/migrations/20260101000000_init/migration.sql",
+                ],
+                Medium,
             ),
             (
                 "/files/1.tar",
                 tar,
-                &["a/.env", "a/storage/logs/a.log"],
-                High,
+                &["a/.env", "a/vendor/autoload.php", "a/storage/logs/a.log"],
+                Medium,
             ),
             // A day is no version.
             (
                 "/shop-2026.12.29.zip",
                 zip,
                 &["shop/.env", "shop/node_modules/a/b.js"],
-                High,
+                Medium,
             ),
             ("/shop_29.12.2026.zip", zip, &["shop/.env"], Medium),
+            ("/a.zip", zip, &["shop/.env", "shop/shop-dump.sql"], High),
             (
                 "/site.zip",
                 zip,
