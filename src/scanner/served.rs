@@ -4,6 +4,7 @@
 
 use std::{borrow::Cow, cell::LazyCell, collections::HashSet, sync::LazyLock};
 
+use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::{bytes, Regex, RegexSet};
 use serde_json::Value;
@@ -425,6 +426,83 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
     ),
 ];
 
+/// What answers a developer, or a tool of one: a text near its beginning, how
+/// it begins, how much it matters, the title, and what it means. The address is
+/// up to the server. A group of the pattern is what a finding shows.
+const FOR_DEVELOPERS: &[(&str, &str, Severity, &str, &str)] = &[
+    (
+        "\"utime\":",
+        r#"\A\s*(\{"__meta":|\[)\{"id":"[^"]*","datetime":"[^"]*","utime":[\d.]+,"#,
+        Severity::High,
+        "Laravel Debugbar store exposed",
+        "The store has the requests of every visitor, with their sessions, queries and log lines.",
+    ),
+    (
+        "\"type\":\"request\"",
+        r#"\A\s*\{("id":"[\d-]+[^"]*","version":1,"type":"request"),"time":"#,
+        Severity::High,
+        "Clockwork store exposed",
+        "The store has the requests of every visitor, with their sessions, queries and log lines.",
+    ),
+    (
+        "webSocketDebuggerUrl",
+        r#"("webSocketDebuggerUrl"\s*:\s*"ws[^"]*)"#,
+        Severity::High,
+        DEBUGGER,
+        DEBUGGER_IS,
+    ),
+    (
+        "\"Protocol-Version\"",
+        r#"("Browser"\s*:\s*"[^"]*",\s*"Protocol-Version")"#,
+        Severity::High,
+        DEBUGGER,
+        DEBUGGER_IS,
+    ),
+    // Each argument ends with a NUL.
+    (
+        "\0",
+        r"\A([\w./\\:-]{4,})(?:\x00[\t\x20-\x7e]*)*?\x00[-/][\t\x20-\x7e]*(?:\x00[\t\x20-\x7e]*)*\z",
+        Severity::Medium,
+        "Command line of the server exposed",
+        "This is how the server was started, with every option. Passwords are often among them.",
+    ),
+    (
+        "Full thread dump ",
+        r"\A(?:[\d: -]+\r?\n)?(Full thread dump [^\n]{4,200}):\s*\n",
+        Severity::Medium,
+        "Java thread dump exposed",
+        "It shows what each thread of the application is doing, its libraries, and the version of Java.",
+    ),
+    (
+        "profile: ",
+        r"\A(goroutine profile: total \d+|heap profile: \d+: \d+ \[)",
+        Severity::Medium,
+        "Go profile exposed",
+        "It shows the functions that the server runs, and `/debug/pprof/cmdline` beside it how it was started.",
+    ),
+    // As JSON, and as `env` prints it. In a setting for a container the path
+    // begins with a variable.
+    (
+        "\"PATH\"",
+        r#""(?:COMPUTERNAME|HOME|HOSTNAME|LOGNAME|PWD|SHLVL|USER)"\s*:\s*"[^"]*",(?s:.*)("PATH"\s*:\s*"/[^"$]*bin)|("PATH"\s*:\s*"/[^"$]*bin)[^"$]*",(?s:.*)"(?:HOME|HOSTNAME|LOGNAME|PWD|SHLVL|USER)"\s*:"#,
+        Severity::High,
+        ENVIRONMENT,
+        ENVIRONMENT_IS,
+    ),
+    (
+        "PATH=/",
+        r"\A(?:[A-Za-z_]\w*=[^\n]*\n){2,}(PATH=/[^\n]*bin)|\A(?:[A-Za-z_]\w*=[^\n]*\n)?(PATH=/[^\n]*bin)[^\n]*\n[A-Za-z_]\w*=",
+        Severity::High,
+        ENVIRONMENT,
+        ENVIRONMENT_IS,
+    ),
+];
+const DEBUGGER: &str = "Debugger exposed";
+const DEBUGGER_IS: &str = "A debugger of Node.js or of a browser answers here. Whoever connects to its WebSocket runs code on that machine.";
+const ENVIRONMENT: &str = "Environment of a process exposed";
+const ENVIRONMENT_IS: &str =
+    "These are the variables that the app was started with. They often have its passwords and keys.";
+
 /// The names of `FILES` in one set, and the text of each.
 static FILE_RULES: LazyLock<(RegexSet, Vec<bytes::Regex>)> = LazyLock::new(|| {
     const SECRET: &str =
@@ -525,6 +603,44 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
     ))
 }
 
+/// An endpoint of `FOR_DEVELOPERS`.
+fn for_developers(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
+    static RULES: LazyLock<(AhoCorasick, Vec<bytes::Regex>)> = LazyLock::new(|| {
+        let near = FOR_DEVELOPERS.iter().map(|(near, ..)| *near);
+        let forms = FOR_DEVELOPERS
+            .iter()
+            .map(|(_, form, ..)| bytes::Regex::new(form));
+        let forms = forms.collect::<Result<_, _>>().expect("valid");
+        (AhoCorasick::new(near).expect("valid"), forms)
+    });
+    if is_html_page_response(response) || is_kept_for_others(record) {
+        return None;
+    }
+    let (near, forms) = &*RULES;
+    let head = head(response);
+    let mut tried = HashSet::new();
+    let mut rows = near
+        .find_overlapping_iter(&*head)
+        .map(|it| it.pattern().as_usize());
+    let (row, shown) = rows.find_map(|row| {
+        let shown = tried.insert(row).then(|| forms[row].captures(&head))??;
+        Some((
+            row,
+            shown.iter().skip(1).flatten().next()?.as_bytes().to_vec(),
+        ))
+    })?;
+    let (_, _, severity, title, detail) = &FOR_DEVELOPERS[row];
+    let shown = String::from_utf8_lossy(&shown);
+    Some(make_finding(
+        record,
+        severity.clone(),
+        "info",
+        *title,
+        *detail,
+        truncate_evidence(shown.trim(), 120),
+    ))
+}
+
 pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let Some(response) = &record.response else {
         return;
@@ -541,6 +657,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         } else if is_a_backup(&path.to_ascii_lowercase()) && !is_html_page_response(response) {
             findings.extend(backup(record, path, findings));
         }
+        findings.extend(for_developers(record, response));
     }
     if is_binary_body(response) {
         return;
@@ -922,6 +1039,11 @@ mod tests {
     };
 
     fn listed(asked: Asked) -> Vec<(String, Severity)> {
+        let found = scanned(asked).into_iter();
+        found.map(|it| (it.title, it.severity)).collect()
+    }
+
+    fn scanned(asked: Asked) -> Vec<ScannerFinding> {
         let headers = |list: &[(&str, &str)]| {
             let mut headers = axum::http::HeaderMap::new();
             for (name, value) in list {
@@ -950,8 +1072,7 @@ mod tests {
         for (rule, on) in &mut config.rules {
             *on = matches!(rule.as_str(), "info" | "auth");
         }
-        let found = scan_transaction(&record, &config).into_iter();
-        found.map(|it| (it.title, it.severity)).collect()
+        scan_transaction(&record, &config)
     }
 
     fn check(asked: Asked, expected: Option<(&str, Severity)>) {
@@ -1470,6 +1591,83 @@ mod tests {
                 },
                 expected,
             );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_for_developers_is_told_by_how_its_answer_begins() {
+        let (json, text) = (
+            "application/json; charset=UTF-8",
+            "text/plain; charset=utf-8",
+        );
+        let listed_as = |status: u16, path: &str, kind: &str, body: &str| {
+            let found = listed(Asked {
+                status,
+                path,
+                response: &[("content-type", kind)],
+                body: body.as_bytes(),
+                ..ASKED
+            });
+            found
+                .into_iter()
+                .map(|(title, _)| title)
+                .collect::<Vec<_>>()
+        };
+        for (path, kind, body, title) in [
+            ("/_debugbar/open?op=find", json, r#"[{"id":"X1","datetime":"2026-12-29 10:00:00","utime":1798538400.1,"method":"GET","uri":"\/","ip":"192.0.2.7"}]"#, "Laravel Debugbar store exposed"),
+            ("/bar", json, r#"{"__meta":{"id":"X1","datetime":"2026-12-29 10:00:00","utime":1798538400.1,"method":"GET"},"php":{}}"#, "Laravel Debugbar store exposed"),
+            ("/__clockwork/latest", json, r#"{"id":"1798538400-1234-5678","version":1,"type":"request","time":1798538400.1,"method":"GET"}"#, "Clockwork store exposed"),
+            ("/json/version", json, "{\n  \"Browser\": \"node.js/v22.1.0\",\n  \"Protocol-Version\": \"1.1\"\n}", "Debugger exposed"),
+            ("/json", json, r#"[{"id":"7","type":"page","webSocketDebuggerUrl":"ws://example.com:9222/devtools/page/7"}]"#, "Debugger exposed"),
+            ("/debug/pprof/cmdline", text, "/srv/shopd\0-listen=:8080\0-dsn=shop:made-up-word@tcp(db:3306)/shop", "Command line of the server exposed"),
+            ("/a", "application/octet-stream", "java\0-Xmx512m\0-jar\0/srv/shop.jar\0", "Command line of the server exposed"),
+            ("/manage/dump", text, "2026-12-29 10:00:00\nFull thread dump OpenJDK 64-Bit Server VM (21.0.1+12 mixed mode):\n\n\"main\" #1 prio=5\n", "Java thread dump exposed"),
+            ("/debug/pprof/goroutine?debug=1", text, "goroutine profile: total 12\n3 @ 0x43e2ce\n", "Go profile exposed"),
+            ("/debug/pprof/heap?debug=1", text, "heap profile: 5: 9680 [54: 1234] @ heap/1048576\n", "Go profile exposed"),
+            ("/env", json, r#"{"HOSTNAME":"web-1","DB_PASS":"made-up-word","PATH":"/usr/local/bin:/usr/bin"}"#, "Environment of a process exposed"),
+            ("/debug/env", text, "HOSTNAME=web-1\nDB_PASS=made-up-word\nPATH=/usr/local/bin:/usr/bin\nHOME=/root\n", "Environment of a process exposed"),
+        ] {
+            assert_eq!(listed_as(200, path, kind, body), [title], "{path} {body}");
+            assert_eq!(listed_as(404, path, kind, body), [""; 0], "404 {path}");
+            // A manual has the same in a sample.
+            let page = format!("<h1>How to</h1><pre>{}</pre>", body.replace('<', "&lt;"));
+            assert_eq!(listed_as(200, path, "text/html", &page), [""; 0], "{page}");
+        }
+        for (kind, body) in [
+            (
+                json,
+                r#"[{"id":"X1","datetime":"2026-12-29 10:00:00","title":"Concert"}]"#,
+            ),
+            (
+                json,
+                r#"{"id":"17-1","version":1,"type":"invoice","time":17}"#,
+            ),
+            (json, r#"{"Browser":"Firefox","visits":7}"#),
+            (json, r#"{"url":"wss://example.com/live"}"#),
+            (json, r#"{"PATH":"/shop/lamps","HOME":"/"}"#),
+            (
+                json,
+                r#"{"remoteEnv":{"PATH":"${containerEnv:PATH}:/srv/bin","HOME":"/root"}}"#,
+            ),
+            (text, "s\0h\0o\0p\0 \0-\0a\0"),
+            (text, "Ann\0Bob\0"),
+            (text, "A full thread dump helps here.\n"),
+            (text, "pool: the big one\nlane: 4\n"),
+            (text, "PATH=/usr/bin\n"),
+        ] {
+            assert_eq!(listed_as(200, "/a", kind, body), [""; 0], "{body}");
+        }
+        for body in [
+            "/srv/shopd\0-dsn=shop:made-up-word@tcp(db)/shop",
+            "DB_PASS=made-up-word\nHOME=/root\nPATH=/usr/bin\n",
+        ] {
+            let found = scanned(Asked {
+                response: &[("content-type", text)],
+                body: body.as_bytes(),
+                ..ASKED
+            });
+            let shown = &found[0].evidence;
+            assert!(!shown.is_empty() && !shown.contains("made-up"), "{shown}");
         }
     }
 
