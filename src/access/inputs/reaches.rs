@@ -358,6 +358,9 @@ impl Run {
             let part = parts.into_iter().find(|it| leads.text.contains(it));
             let part = part.or(leads.to.host_str()).unwrap_or_default();
             let part = part.to_string();
+            // `origin:port@host` reads as a password, and no text is shown by one that
+            // is hidden.
+            let shown = |it: &str| it[it.find('@').unwrap_or(0)..].to_string();
             let path = request.request.path.split('?').next().unwrap_or_default();
             let signs_in = signs_in_on(path) || input.words().collect::<String>() == "redirecturi";
             let (severity, why) = match signs_in {
@@ -376,10 +379,10 @@ impl Run {
                     format!("{name}: {part}"),
                     Shows::Header {
                         name: name.to_string(),
-                        value: part,
+                        value: shown(&part),
                     },
                 ),
-                None => (leads.text.clone(), Shows::Text(leads.text)),
+                None => (leads.text.clone(), Shows::Text(shown(&leads.text))),
             };
             return Ok(Some(Judged::Reacts(Box::new(Found {
                 finding: self.finding(title, severity, &says, why, &evidence, &answer),

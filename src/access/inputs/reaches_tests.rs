@@ -372,7 +372,7 @@ async fn a_redirect_to_another_site_is_told_as_a_browser_reads_it() {
         q.starts_with("https://partner.example.com")
     }
     const PARTNER: &str = "/go?q=https://partner.example.com/a";
-    let cases: [(&str, &str, Page, &str, Severity); 14] = [
+    let cases: [(&str, &str, Page, &str, Severity); 16] = [
         (
             "no check",
             "/go?q=/account",
@@ -494,6 +494,32 @@ async fn a_redirect_to_another_site_is_told_as_a_browser_reads_it() {
                 ))
             },
             "https://HOST/",
+            Severity::Low,
+        ),
+        // What stands between a name and an `@` is hidden as a password.
+        (
+            "it has to begin with an address that has a port",
+            "/go?q=http://127.0.0.1:8080/a",
+            |q, _| {
+                leads(match q.starts_with("http://127.0.0.1:8080") {
+                    true => q,
+                    false => "/",
+                })
+            },
+            "http://127.0.0.1:8080@HOST/",
+            Severity::Low,
+        ),
+        (
+            "the same in the page",
+            "/go?q=http://127.0.0.1:8080/a",
+            |q, _| {
+                let its = q.starts_with("http://127.0.0.1:8080");
+                let to = if its { escaped(q) } else { "/".to_string() };
+                page(format!(
+                    "<meta http-equiv=refresh content=\"0;url={to}\">Wait"
+                ))
+            },
+            "http://127.0.0.1:8080@HOST/",
             Severity::Low,
         ),
         // Each code is another one.
