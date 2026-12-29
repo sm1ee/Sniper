@@ -115,14 +115,24 @@ pub(super) async fn forge(
         without.retain(|it| !it.eq_ignore_ascii_case(&header.name));
         request.headers.push(header.clone());
     }
-    // A payment would go a second time, and a change of one field take the rest away.
+    // A payment would go a second time, a change of one field take the rest away, and
+    // a form that is only looked at be saved.
+    const HOLD_BACK: [&str; 10] = [
+        "idempoten",
+        "paypal-request-id",
+        "repeatability-request-id",
+        "client-token",
+        "http-method",
+        "method-override",
+        "up-validate",
+        "precognition",
+        "dry-run",
+        "validate-only",
+    ];
     let holds_back = |name: &&String| {
         let name = name.to_ascii_lowercase();
-        let has = |part: &str| name.contains(part);
         matches!(&*name, "if-match" | "if-none-match" | "if-unmodified-since")
-            || ["idempotency", "http-method", "method-override"]
-                .into_iter()
-                .any(has)
+            || HOLD_BACK.iter().any(|part| name.contains(part))
     };
     let guards: Vec<_> = without.iter().filter(holds_back).cloned().collect();
     if !guards.is_empty() {

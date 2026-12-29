@@ -921,7 +921,22 @@ async fn nothing_goes_out_that_a_browser_would_not_send() {
             more("X-HTTP-Method-Override, x-idempotency-key"),
         ),
     ];
-    for (write, set, why) in table {
+    // Of Wise, YooKassa, PayPal, Azure and Amazon; with those of Unpoly and Laravel the
+    // server only looks at the form.
+    let kept = [
+        "X-idempotence-uuid",
+        "Idempotence-Key",
+        "X-Idempotent-Key",
+        "PayPal-Request-Id",
+        "Repeatability-Request-ID",
+        "X-Amz-Client-Token",
+        "X-Up-Validate",
+        "Precognition",
+        "X-Dry-Run",
+        "X-Validate-Only",
+    ];
+    let kept = kept.map(|name| (also(form(NAME), name, "true"), NONE, more(name)));
+    for (write, set, why) in table.into_iter().chain(kept) {
         let site = Site::with(|it| it.does(true), |it| it.shows()).await;
         site.captured("/me", &[("cookie", ADA)], &[("set-cookie", set)], "")
             .await;

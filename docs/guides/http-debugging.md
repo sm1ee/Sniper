@@ -887,8 +887,10 @@ Nothing goes out for:
 
 - a PUT, PATCH or DELETE or a body of another type, since a browser asks the server first;
 - a cookie that HTTP has with `SameSite=Lax` or `Strict`;
-- a write with `Idempotency-Key`, `If-Match`, `If-Unmodified-Since` or a header that
-  changes the method. Such a page cannot send them, and without them the server can do more.
+- a write with `Idempotency-Key` or another header against a second payment, `If-Match`,
+  `If-Unmodified-Since`, a header that changes the method, or one with which the server
+  only checks a form, as `X-Up-Validate`. Such a page cannot send them, and without them
+  the server can do more.
 
 There is no verdict, and no finding by itself. The result says:
 
