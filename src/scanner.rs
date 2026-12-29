@@ -4630,8 +4630,25 @@ fn site_of(host: &str) -> &str {
         "myshopify.com",
         "blogspot.com",
     ];
+    // Of somebody else each, however many labels deep they are.
+    const OWN_HOSTS: &[&str] = &[
+        ".run.app",
+        ".amazonaws.com",
+        ".windows.net",
+        ".azurecontainerapps.io",
+        ".railway.app",
+        ".supabase.co",
+        ".ngrok-free.app",
+        ".ngrok.app",
+        ".ngrok.io",
+        ".trycloudflare.com",
+        ".web-security-academy.net",
+    ];
     let host = host.trim_end_matches('.');
-    if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+    if host.starts_with('[')
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || OWN_HOSTS.iter().any(|it| host.ends_with(it))
+    {
         return host;
     }
     // Where the last two labels start, then the last three.
@@ -11048,6 +11065,23 @@ mod tests {
         assert_eq!(site_of("a.example.co.za"), "example.co.za");
         assert_eq!(site_of("www.example.com"), "example.com");
         assert_eq!(site_of("example.com."), "example.com");
+        // Each host there is of somebody else.
+        for under in [
+            "a.run.app",
+            "execute-api.us-east-1.amazonaws.com",
+            "s3.amazonaws.com",
+            "blob.core.windows.net",
+            "up.railway.app",
+            "eastus.azurecontainerapps.io",
+            "ngrok-free.app",
+            "trycloudflare.com",
+            "web-security-academy.net",
+            "supabase.co",
+        ] {
+            let host = format!("example.{under}");
+            assert_eq!(site_of(&host), host);
+        }
+        assert_eq!(site_of("www.amazonaws.com.example.com"), "example.com");
         assert_eq!(site_of("a.b.example.co.uk"), "example.co.uk");
         assert_eq!(site_of("example.co.kr"), "example.co.kr");
         assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
