@@ -940,6 +940,13 @@ Check the owner.
                 &format!("{json:#}"),
                 "",
             ),
+            (
+                "Python source code in response",
+                "/api/file?name=app.py",
+                "application/json",
+                &format!("{:#}", serde_json::json!({ "content": "import os\nfrom flask import Flask\napp = Flask(__name__)\n" })),
+                "",
+            ),
             // The same name stands above it, and has no password there.
             (
                 "Password of a command in response",

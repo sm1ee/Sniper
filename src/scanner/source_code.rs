@@ -780,13 +780,13 @@ fn named_source(
             let find = |sign: &Regex| {
                 let in_a_string = name.as_ref().and_then(|_| {
                     let mut strings = strings.iter();
-                    strings.find_map(|text| Some((code_at(text, sign.find(text)?.start()), 0)))
+                    strings.find_map(|text| Some((code_at(text, sign.find(text)?.start()), None)))
                 });
                 in_a_string.or_else(|| {
                     let mut signs = sign.find_iter(head);
                     let sign = signs.find(|it| !answer.is_quoted(it.range()))?;
                     let line = head[..sign.start()].matches('\n').count();
-                    Some((code_at(head, sign.start()), line))
+                    Some((code_at(head, sign.start()), Some(line)))
                 })
             };
             let [of_an_app, any] = &lines;
@@ -836,13 +836,14 @@ fn rot13(text: &str) -> String {
 }
 
 /// The finding of source code. What the request asked for by name counts more
-/// than what stands somewhere.
+/// than what stands somewhere. Code in a string of JSON has no line: its own are
+/// not those of the answer.
 fn source(
     record: &TransactionRecord,
     language: &str,
     asked: Option<String>,
     shown: &str,
-    line: usize,
+    line: Option<usize>,
 ) -> ScannerFinding {
     let mut finding = make_finding(
         record,
@@ -855,7 +856,7 @@ fn source(
         ),
         shown,
     );
-    finding.location = Some(line_of_body(record, line));
+    finding.location = line.map(|line| line_of_body(record, line));
     finding
 }
 
@@ -1049,7 +1050,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
                     language,
                     brought_by(Some(&name), ""),
                     &shown,
-                    line,
+                    Some(line),
                 ))
             }
             None => given(record, &files, &answer, &file).map(|mut it| {
@@ -1077,10 +1078,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
                     Some((language, sign))
                 })?;
                 let shown = code_at(file, sign.start());
-                let mut found = source(record, language, asked.clone(), &shown, 0);
-                // Its lines are not those of the answer.
-                found.location = None;
-                Some(found)
+                Some(source(record, language, asked.clone(), &shown, None))
             }));
         }
         return;
@@ -1153,7 +1151,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     if let Some((language, sign)) = code {
         let line = body[..sign.start()].matches('\n').count();
         let shown = code_at(body, sign.start());
-        findings.push(source(record, language, asked.clone(), &shown, line));
+        findings.push(source(record, language, asked.clone(), &shown, Some(line)));
     } else if body.contains("<!--") {
         if let Some(m) = SERVER_SIDE_INCLUDE
             .find_iter(body)
