@@ -1384,20 +1384,33 @@ fn open_single_encoding(encoding: &str, body: &[u8], limit: usize) -> Option<Ope
             zstd::stream::read::Decoder::finish,
         ),
         "deflate" => {
-            // Some servers leave out its zlib head.
             let zlib = inflate(true, body, limit);
-            if matches!(zlib, Some((_, None))) {
-                return zlib;
+            // The label is wrong on many a text, which begins like a raw block.
+            if matches!(zlib, Some((_, None))) || is_text(body) {
+                return zlib.filter(|(_, flaw)| flaw.is_none());
             }
-            let raw = inflate(false, body, limit);
+            // Some servers leave out its zlib head.
+            let raw = inflate(false, body, limit).filter(is_sure);
             match &zlib {
                 Some((out, _)) if !out.is_empty() && !matches!(raw, Some((_, None))) => zlib,
                 _ => raw,
             }
         }
-        "br" => open_brotli(body, limit),
+        "br" => {
+            open_brotli(body, limit).filter(|it| it.1.is_none() || is_sure(it) && !is_text(body))
+        }
         _ => None,
     }
+}
+
+/// Raw deflate and Brotli have no mark, so that anything can pass for their start.
+/// What came of it takes the place of what the server sent: in doubt it does not.
+fn is_sure((opened, flaw): &OpenedBody) -> bool {
+    flaw.is_none() || is_text(opened)
+}
+
+fn is_text(bytes: &[u8]) -> bool {
+    is_textual_body_preview(None, bytes, true)
 }
 
 /// Reads one member after the other: the first alone is not all of a body, and
@@ -2246,10 +2259,28 @@ mod tests {
                 assert!(all.preview_truncated);
                 assert!(decode_content_encoding(&headers, &more).is_none());
 
-                // What is not compressed at all stays as it came.
-                let (none, note) = opened(b"not compressed", true);
-                assert_eq!((none.body_preview.as_str(), note), ("not compressed", None));
-                assert!(!none.content_decoded && !none.preview_truncated);
+                // What is not compressed at all stays as it came. Deflate without
+                // its head and Brotli have no mark: these can begin like one.
+                for plain in [
+                    "not compressed",
+                    r#"{"user":{"id":17,"name":"Ann","email":"ann@example.com"}}"#,
+                    r#"[{"id":1,"name":"Ann"},{"id":2,"name":"Bo"}]"#,
+                    r#"callback({"id":1,"name":"Ann"})"#,
+                    r#""a quoted text""#,
+                    "body{color:#333}\n.menu{display:none}",
+                    "\n\n<!doctype html><p>Two lines before it</p>",
+                    "name,email\nAnn,ann@example.com\n",
+                    "1\tfalse\nname\t1\n",
+                ] {
+                    for whole in [true, false] {
+                        let (none, note) = opened(plain.as_bytes(), whole);
+                        assert_eq!((none.body_preview.as_str(), note), (plain, None));
+                        assert!(!none.content_decoded, "{encoding}: {plain}");
+                    }
+                }
+                let korean = b"{\"name\":\"\xc7\xd1\xb1\xdb\",\"id\":1,\"role\":\"admin\"}";
+                let (none, note) = opened(korean, true);
+                assert_eq!((none.body_bytes(), note), (korean.to_vec(), None));
             }
         }
 
