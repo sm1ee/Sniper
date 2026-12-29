@@ -5,7 +5,7 @@
 
 use std::{ops::Range, sync::LazyLock};
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, MatchKind};
 
 use super::{
     failures::{DATABASE, PHP_ERROR, TEMPLATE},
@@ -509,7 +509,19 @@ pub(super) fn find(
         let all = AhoCorasick::new(&marks).expect("valid marks of debug pages");
         (marks, all)
     });
+    // Nearly every page is one that succeeded and has none of its marks. This
+    // search skips through it.
+    static MAY_BE: LazyLock<AhoCorasick> = LazyLock::new(|| {
+        let fine = PAGES.iter().filter(|page| page.when != Failed);
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(fine.map(|page| page.marks[0]))
+            .expect("valid marks of debug pages")
+    });
     let failed = record.status.unwrap_or(0) >= 400;
+    if !failed && !MAY_BE.is_match(body) {
+        return None;
+    }
     let mut places: Vec<Option<usize>> = vec![None; MARKS.0.len()];
     for mark in MARKS.1.find_overlapping_iter(body) {
         let place = &mut places[mark.pattern()];

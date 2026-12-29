@@ -1,5 +1,5 @@
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -5035,10 +5035,14 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 break;
             }
             // It says more than the words around it, "Internal server error".
-            let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
-            let trace = stack_trace(body, shows);
+            let sent = Cell::new(false);
+            let trace = stack_trace(body, |m| {
+                let was_sent = answer.was_sent(m.as_str());
+                sent.set(sent.get() || was_sent);
+                !was_sent
+            });
             // It gives back the one that the request sent.
-            if trace.is_none() && stack_trace(body, |_| true).is_some() {
+            if trace.is_none() && sent.get() {
                 return;
             }
             if let Some((label, m)) = trace {
@@ -5128,9 +5132,9 @@ fn php_error(
     let body = &response.body_preview;
     let begins = |m: &regex::Match| body[..m.start()].trim().is_empty();
     // PHP puts two blanks before what it says. Whoever copies it from a page
-    // into a forum has one.
+    // into a forum has one. A hundred that do not count are a list of others.
     let html = body.contains("</b>:").then(|| {
-        HTML.captures_iter(body).find(|captures| {
+        HTML.captures_iter(body).take(100).find(|captures| {
             let m = captures.get(0).expect("whole match");
             (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m)
         })
@@ -5139,7 +5143,7 @@ fn php_error(
     let text = || {
         let has_one = body.contains(" on line ") || body.contains("Stack trace:");
         has_one.then(|| {
-            TEXT.captures_iter(body).find(|captures| {
+            TEXT.captures_iter(body).take(100).find(|captures| {
                 let m = captures.get(0).expect("whole match");
                 (!page || begins(&m)) && shows(&m)
             })
