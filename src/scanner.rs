@@ -6221,7 +6221,14 @@ fn is_directory_listing(body: &str) -> bool {
     static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
         let python = r"directory listing for /[^<]*</h1>\s*<hr>\s*<ul>";
         let iis = r"[^<]* - /[^<]*</h1><hr>\s*<pre>";
-        Regex::new(&format!("(?i)<h1>(?:{python}|{iis})")).unwrap()
+        // nginx and Caddy can write one as data.
+        let nginx = r#"\[\s*\{ "name":"[^"]*", "type":"[a-z]+", "mtime":""#;
+        let caddy = r#"\[\{"name":"[^"]*","size":\d+,"url":"\./"#;
+        let xml = r#"<\?xml[^>]*>\s*<list>\s*<(?:directory|file) mtime=""#;
+        Regex::new(&format!(
+            r"(?i)<h1>(?:{python}|{iis})|\A\s*(?:{nginx}|{caddy}|{xml})"
+        ))
+        .unwrap()
     });
     // nginx has only the link in place of Apache's words.
     [
@@ -6271,6 +6278,9 @@ fn check_info_disclosure(
                 // IIS names neither.
                 "</h1><hr>",
                 SERVE_INDEX,
+                "\", \"mtime\":\"",
+                "\",\"mod_time\":\"",
+                "<list>",
                 "<wsdl:definitions",
                 "<definitions",
             ])
@@ -6280,7 +6290,7 @@ fn check_info_disclosure(
     let mut may_wsdl = false;
     if INFO_MARKERS.is_match(body) {
         for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 4 {
+            if m.pattern().as_usize() < 7 {
                 may_dir_listing = true;
             } else {
                 may_wsdl = true;
@@ -7010,6 +7020,7 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
             if let Some(m) = DATABASE_DUMP
                 .find(head)
                 .filter(|_| anonymous && record.method.eq_ignore_ascii_case("GET"))
+                .filter(|_| !served::is_a_sample_of_data(record, body))
             {
                 findings.push(make_finding(
                     record,
@@ -7191,7 +7202,7 @@ static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLo
         (
             "env",
             Severity::High,
-            r#""activeProfiles"\s*:\s*\[[^\]]*\]\s*,\s*(?:"defaultProfiles"\s*:\s*\[[^\]]*\]\s*,\s*)?"propertySources"\s*:\s*\["#.into(),
+            r#""activeProfiles"\s*:\s*\[[^\]]*\]\s*,\s*(?:"defaultProfiles"\s*:\s*\[[^\]]*\]\s*,\s*)?"propertySources"\s*:\s*\[|\A\s*\{\s*"property"\s*:\s*\{\s*"source"\s*:"#.into(),
             "the server's properties and environment, which can hold passwords and keys",
         ),
         (
@@ -11906,6 +11917,13 @@ mod tests {
         ] {
             assert!(is_listing(body), "{server}");
         }
+        for body in [
+            "[\r\n{ \"name\":\"2026\", \"type\":\"directory\", \"mtime\":\"Sun, 01 Mar 2026 15:01:00 GMT\" }\r\n]",
+            "<?xml version=\"1.0\"?>\r\n<list>\r\n<file mtime=\"2026-03-01T15:01:00Z\" size=\"12\">a.txt</file>\r\n</list>",
+            r#"[{"name":"a.txt","size":12,"url":"./a.txt","mod_time":"2026-03-01T15:01:00Z","mode":420,"is_dir":false}]"#,
+        ] {
+            assert!(is_listing(body), "{body}");
+        }
         for (page, body) in [
             (
                 "an article on listings",
@@ -14221,6 +14239,11 @@ mod tests {
                 "env",
                 Severity::High,
                 "{\n  \"activeProfiles\" : [ ],\n  \"defaultProfiles\" : [ \"default\" ],\n  \"propertySources\" : [ ]\n}",
+            ),
+            (
+                "env",
+                Severity::High,
+                r#"{"property":{"source":"systemEnvironment","value":"made-up"},"activeProfiles":["prod"]}"#,
             ),
             (
                 "configprops",

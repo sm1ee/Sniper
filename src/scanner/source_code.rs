@@ -35,8 +35,7 @@ const A_SYSTEM_FOLDER: &str = r"(?i)^(?:file:/+)?/?(?:etc|proc)/|^file:/|^[a-z]:
 const A_FOLDER_OF_THE_SYSTEM: &str = r"(?i)^(?:file:/+)?/(?:etc|proc)/|^(?:file:/+)?[a-z]:[/\\]+(?:windows|winnt|inetpub|users|program)|\.\.[/\\](?:.*[/\\])?(?:etc|proc|var|usr|root|home|windows|winnt)[/\\]";
 /// The address at which a cloud tells a server about itself, as it is also
 /// written.
-const A_CLOUD: &str =
-    r"(?i)169\.254\.|metadata\.\w+\.|100\.100\.100\.200|2852039166|0xa9fea9fe|a9fe:a9fe|fd00:ec2";
+const A_CLOUD: &str = r"(?i)169\.254\.|metadata\.\w+\.|100\.100\.100\.200|2852039166|0xa9fea9fe|a9fe:a9fe|fd00:ec2|://[^/]+/[\w./-]*(?:meta-?data|user-data)(?:/|$)";
 /// An address that only the server reaches, as a URL or with its port: a
 /// private one, itself, or a name without a domain.
 const AN_ADDRESS_INSIDE: &str = r"(?i)(?:://(?:[^/@]*@)?|^)(?:(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|0)\.[\d.]+|0x[0-9a-f]+|localhost|\[[0-9a-f:.]+\]):\d|://(?:[^/@]*@)?(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|0)\.\d|(?:https?|gopher|dict|ftp|tcp|ldap)://(?:[^/@]*@)?(?:[\w-]+|\[[0-9a-f:.]+\])(?:[:/]|$)";
@@ -61,6 +60,15 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             A_FILE,
             true,
             "This is the list of accounts of the server. Whatever gave it reads any file that the app can: look for its settings, and for its source code.",
+        ),
+        // The first line alone, which a program could not read.
+        (
+            "/etc/passwd in response",
+            &["root:"],
+            r"(root:[x*!]?:0:0:[^:\n<]{0,80}:/[^:\n<]{0,80}:/[\w/]{1,40})",
+            r"(?i)(?:^|/)etc/passwd(?:$|[%?#\x00])",
+            false,
+            "The server read /etc/passwd, the list of its accounts, and its error has the first line. Whatever read it reads any file that the app can: look for its settings, and for its source code.",
         ),
         (
             "Password hash file exposed",
@@ -143,6 +151,15 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
                 "ya29.",
             ],
             r#"(AWS-HMAC|(?:azEnvironment|compartmentId|droplet_id|instanceId|launch_index|machineType|resource|serviceAccounts|vmId)(?:"|&quot;|&#34;)\s*:\s*[^\s,}<]{1,60}|access_token(?:"|&quot;|&#34;)\s*:\s*(?:"|&quot;|&#34;)ya29\.)"#,
+            A_CLOUD,
+            false,
+            CLOUD_IS,
+        ),
+        // What a node of a cluster signs in with.
+        (
+            CLOUD,
+            &["KUBELET_CERT: ", "KUBELET_KEY: ", "KUBE_PROXY_TOKEN: "],
+            r"(?m)^(KUBE(?:LET_CERT|LET_KEY|_PROXY_TOKEN)): \S",
             A_CLOUD,
             false,
             CLOUD_IS,
@@ -337,15 +354,17 @@ fn plain(value: &str) -> String {
             plain = percent_decode(&plain);
         }
     }
-    plain
+    // Jolokia writes a slash in a value so.
+    plain.replace("!/", "/")
 }
 
 /// What of the request asked for a file, as the end of a finding's detail: the
 /// value of this name, or an address that leaves its folder. An address that
 /// does not is only where the file is.
 pub(super) fn brought_by(name: Option<&str>, file: &str) -> Option<String> {
-    static LEAVES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\.\.[/\\]|\{\{|\$\{|://|[;|&`(]\s*id\b").expect("valid"));
+    static LEAVES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\.\.[/\\]|\{\{|\$\{|://|//(?:etc|proc)/|[;|&`(]\s*id\b").expect("valid")
+    });
     match name {
         None if !LEAVES.is_match(&plain(file)) => None,
         None => Some(" The address of the request brought it.".to_string()),
@@ -470,9 +489,10 @@ fn given(
             return None;
         }
         // One line of a file in a sentence, and the heading of a document.
-        let is_told = *title == SYSTEM_FILE
-            && (!json && answer.is_in_a_line_of_code(at)
-                || shown.as_str().starts_with("# ") && is_a_document(&text[shown.end()..]));
+        let is_told = !*alone && title.starts_with("/etc/") && body.trim_start().starts_with('<')
+            || *title == SYSTEM_FILE
+                && (!json && answer.is_in_a_line_of_code(at)
+                    || shown.as_str().starts_with("# ") && is_a_document(&text[shown.end()..]));
         if is_told {
             return None;
         }
@@ -595,7 +615,7 @@ const BY_NAME: &[(&str, &str, &str, &str, bool)] = &[
     (
         "Node.js",
         r"\.(?:[cm]?js|ts)",
-        r#"^(?:(?:const|let|var) [\w${}, :]+ = require\(|import (?:[^'"\n]{1,300} from )?)['"](?:express(?:-session)?|koa|fastify|@nestjs/[\w-]+|@hapi/hapi|mysql2?(?:/promise)?|pg|mongoose|sequelize|typeorm|knex|@prisma/client|ioredis|bcrypt(?:js)?|dotenv(?:/config)?|h3|jsonwebtoken|mongodb|next/(?:headers|server)|nodemailer|passport|stripe|child_process|node:child_process)['"]"#,
+        r#"^(?:(?:const|let|var) [\w${}, :]+ = require\(|import (?:[^'"\n]{1,300} from )?)['"](?:express(?:-session)?|koa|fastify|@nestjs/[\w-]+|@hapi/hapi|mysql2?(?:/promise)?|pg|mongoose|sequelize|typeorm|knex|@prisma/client|ioredis|bcrypt(?:js)?|dotenv(?:/config)?|h3|jsonwebtoken|mongodb|next/(?:headers|server)|nodemailer|passport|stripe|child_process|node:child_process)['"]|^\s*(?:async )?fetch\(req(?:uest)?, ?env\b"#,
         r"^(?:const|let|var) [\w${}, :]+ = require\(|^module\.exports\b|\bprocess\.env\.[A-Z]",
         false,
     ),
@@ -1428,6 +1448,14 @@ mod tests {
             ("/a", html, environ, "Environment of a process in response"),
             // A page about it has the same lines: the request decides.
             ("/a", html, &page, ""),
+            // The first line, in the error of a program that could not read it.
+            ("/themes?file=/etc/passwd", json, r#"{"ok":false,"message":"no section headers: 'root:x:0:0:root:/root:/bin/bash\\n'"}"#, passwd),
+            ("/themes?file=shop", json, r#"{"ok":false,"message":"no section headers: 'root:x:0:0:root:/root:/bin/bash\\n'"}"#, ""),
+            ("/man?page=/etc/passwd", html, "<p>As in <code>root:x:0:0:root:/root:/bin/bash</code>.</p>", ""),
+            ("/jolokia/exec/a:type=DiagnosticCommand/add/!/etc!/passwd", text, r#"{"value":"At 'root:x:0:0:root:\/root:\/bin\/bash'.\nroot:x:0:0:root:\/root:\/bin\/bash\nbin:x:1:1:bin:\/bin:\/sbin\/nologin\n"}"#, passwd),
+            // What a node of a cluster is given, by a name that leads there.
+            ("/preview?src=http://rebind.example.com/0.1/meta-data/attributes/kube-env", text, "CLUSTER_NAME: shop\nKUBE_PROXY_TOKEN: bWFkZS11cA==\n", "Metadata of a cloud server in response"),
+            ("/docs/kube-env", text, "CLUSTER_NAME: shop\nKUBE_PROXY_TOKEN: bWFkZS11cA==\n", ""),
             ("/a?f=../../etc/passwd", html, &page, passwd),
             ("/a?f=..%252f..%252fetc%252fpasswd", html, &page, passwd),
             ("/a?f=file:///etc/passwd", html, &page, passwd),
@@ -1876,6 +1904,9 @@ mod tests {
             ("/server.js", script, "'use strict';\nconst express = require('express');\n", "Node.js source code in response"),
             ("/app.mjs", script, "import mysql from 'mysql2/promise';\n", "Node.js source code in response"),
             ("/src/a.controller.ts", "video/mp2t", "import { Get } from '@nestjs/common';\n", "Node.js source code in response"),
+            // A worker of Cloudflare, which the folder of the site has beside it.
+            ("/_worker.js", script, "var src = {\n  async fetch(request, env, ctx) {\n    return env.DB.prepare('select 1').all();\n  }\n};\n", "Node.js source code in response"),
+            ("/sw.js", script, "self.addEventListener('fetch', (event) => {\n  event.respondWith(fetch(event.request));\n});\n", ""),
             ("/a.js", script, "import { ref } from 'vue';\nconst a = \"const e = require('express')\\n\";\n", ""),
             ("/a.lua", file, "ngx.say(\"hello\")\n", "Lua source code in response"),
             ("/a.lua", file, "print(\"hello\")\n", ""),
