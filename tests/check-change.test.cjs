@@ -215,10 +215,10 @@ test("another site is offered where a page of one can send it, and the person sa
   assert.equal(it.button("Add finding…").className, "secondary-action");
   it.button("Add finding…").listeners.click();
   assert.deepEqual([it.found[0][0], it.found[0][1].title, it.closes], ["r3", "Any site can make this change", 1]);
-  // The page can be an old one.
+  // Where nothing changed there is nothing to say.
   changes = [];
   await it.submit();
-  assert.ok(it.button("Add finding…"));
+  assert.equal(it.button("Add finding…"), undefined);
 });
 
 test("after its end the same check starts again in the same window", async () => {

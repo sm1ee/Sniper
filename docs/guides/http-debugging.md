@@ -906,9 +906,9 @@ where it can be a secret, as new recovery codes are, or a number of more than th
 that is not near the one before. Open the look to see it. A part of an address that is no
 plain word or number, such as the secret of a link, is `(hidden)` too.
 
-If any site can make the change, **Add finding…** starts a finding with all this, and you
-choose its severity. To see whether the server asks for a token, take it out of the request
-and send it again.
+Where something changed, **Add finding…** starts a finding with all this, if any site can
+make the change, and you choose its severity. To see whether the server asks for a token,
+take it out of the request and send it again.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run

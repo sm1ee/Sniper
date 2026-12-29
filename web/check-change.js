@@ -253,7 +253,7 @@
       if (isDone) cancel.focus();
       if (error) return draw({ line: error.message, warns: true });
       draw({ line: resultLine(result), warns: result.verdict === "not_sent", result });
-      if (!["changed", "sent"].includes(result.verdict)) return;
+      if (!["changed", "sent"].includes(result.verdict) || !result.changes.length) return;
       const write = result.sent.find((row) => row.does === "write").request;
       const sender = name.as ? ` as ${name.as}` : name.signed_out ? " signed out" : "";
       footer.append(button(result.verdict === "sent" ? "secondary-action" : "primary-action", "Add finding…", () => {
