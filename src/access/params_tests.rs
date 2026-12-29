@@ -893,7 +893,7 @@ async fn run_until<R: Into<Reply>>(
         agent: None,
         caller: Arc::downgrade(&waits),
         note: PARAMS_NOTE,
-        going: super::super::Going::begin(&app.state, &HeaderMap::new()),
+        going: super::super::Going::begin(&app.state, &HeaderMap::new()).unwrap(),
     };
     let (place, most) = (&plan.place, plan.sends().min(end));
     let mut asker = Asker::new(sender, &None, place, &plan.request, false, most);

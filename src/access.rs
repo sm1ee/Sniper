@@ -950,19 +950,25 @@ pub(crate) struct Going {
 }
 
 impl Going {
-    pub(crate) fn begin(state: &Arc<AppState>, headers: &HeaderMap) -> Self {
+    /// An id is of one run: by one that goes on already, a window would stop the
+    /// run of another.
+    pub(crate) fn begin(state: &Arc<AppState>, headers: &HeaderMap) -> Result<Self, Response> {
         let id = headers.get(RUN_HEADER).and_then(|it| it.to_str().ok());
         let id = id.and_then(|it| it.parse().ok());
         let progress = Arc::<Progress>::default();
         if let Some(id) = id {
             let mut runs = state.runs.lock().unwrap();
+            if runs.contains_key(&id) {
+                let why = "This run is still going.";
+                return Err((StatusCode::CONFLICT, why).into_response());
+            }
             runs.insert(id, Arc::clone(&progress));
         }
-        Self {
+        Ok(Self {
             state: Arc::clone(state),
             id,
             progress,
-        }
+        })
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -1082,7 +1088,7 @@ async fn wait_for<F>(
 where
     F: Future<Output = Result<serde_json::Value, String>> + Send + 'static,
 {
-    let going = Going::begin(&state, headers);
+    let going = Going::begin(&state, headers)?;
     let owner = begin_session_proxy_operation(&state, &session, None, None).await?;
     // It can have ended while the session was waited for. Without its run a call
     // of the agent would count as one of the person.

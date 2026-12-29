@@ -1,11 +1,20 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::{body::Bytes, http::Uri, response::Html};
+use axum::{
+    body::Bytes,
+    extract::Path,
+    http::{Method, Uri},
+    response::Html,
+};
 use serde_json::json;
 use url::form_urlencoded;
 
 use super::{
-    super::tests::{renewing, token, App, Stops, ADA},
+    super::{
+        follow,
+        tests::{renewing, token, App, Stops, ADA},
+        Going, RUN_HEADER,
+    },
     *,
 };
 use crate::{
@@ -801,6 +810,30 @@ async fn a_stop_writes_nothing_that_is_not_sure() {
         assert!(listed(&its.app).await.is_empty(), "{path}");
         its.went().await;
     }
+}
+
+// Its Stop would end the run of the other window, and its end would leave the
+// other one with an id that nobody knows.
+#[tokio::test]
+async fn an_id_is_of_one_run_while_that_goes_on() {
+    let its = Stops::at(99, |_, _, _| page("shoes".to_string())).await;
+    let id = its.app.walk("/search?q=shoe", &[]).await;
+    let begin = |headers: &HeaderMap| Going::begin(&its.app.state, headers).ok();
+    let mut others = HeaderMap::new();
+    others.insert(RUN_HEADER, Uuid::new_v4().to_string().parse().unwrap());
+    let (first, other) = (begin(&its.headers).unwrap(), begin(&others).unwrap());
+    let sent = its.app.sent().await.len();
+    let again = run_as(&its.app, &its.headers, id, json!({})).await;
+    assert_eq!(again.unwrap_err(), "409 This run is still going.");
+    assert_eq!(its.app.sent().await.len(), sent);
+
+    let run = its.headers[RUN_HEADER].to_str().unwrap().parse().unwrap();
+    let state = State(Arc::clone(&its.app.state));
+    let told = follow(state, Method::POST, Path(run)).await.unwrap().0;
+    assert_eq!(told, json!({ "sent": 0, "waits": false }));
+    assert_eq!((first.is_stopped(), other.is_stopped()), (true, false));
+    drop(first);
+    assert!(begin(&its.headers).is_some());
 }
 
 #[tokio::test]
