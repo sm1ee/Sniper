@@ -276,6 +276,10 @@ fn is_a_password(value: &str) -> bool {
         && value.contains(char::is_alphabetic)
         && !(value.len() > 9 && value.as_bytes()[4] == b'-' && value.as_bytes()[7] == b'-'
             && value.as_bytes()[..4].iter().all(u8::is_ascii_digit))
+        // The number of a paper: `PWD-2024-00012`.
+        && !value.trim_start_matches(|it: char| it.is_ascii_uppercase())
+            .strip_prefix('-')
+            .is_some_and(|it| it.len() > 5 && it.chars().all(|it| it.is_ascii_digit() || it == '-'))
         // Where a vault or an app has it, and a label.
         && !["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
         && !value.ends_with(':')
@@ -414,6 +418,72 @@ fn names_a_password(name: &str) -> bool {
     !is_about_a_password(name) && !before.any(|it| OF_ELSE.contains(&it.as_str()))
 }
 
+/// Whether a name says where the password is for, `smtp.password`, or is that of
+/// a variable, `DB_PASSWORD`. A name of a form or of a text file says no more
+/// than `login.password`.
+fn is_of_a_service(name: &str) -> bool {
+    const SERVICES: &[&str] = &[
+        "admin",
+        "amqp",
+        "api",
+        "backup",
+        "bind",
+        "broker",
+        "cache",
+        "cert",
+        "database",
+        "datasource",
+        "db",
+        "elastic",
+        "exchange",
+        "ftp",
+        "imap",
+        "jdbc",
+        "kafka",
+        "keystore",
+        "ldap",
+        "mail",
+        "mongo",
+        "mongodb",
+        "mq",
+        "mqtt",
+        "mssql",
+        "mysql",
+        "oracle",
+        "pg",
+        "pop3",
+        "postgres",
+        "postgresql",
+        "proxy",
+        "queue",
+        "rabbitmq",
+        "radius",
+        "redis",
+        "registry",
+        "root",
+        "sasl",
+        "service",
+        "sftp",
+        "smb",
+        "smtp",
+        "snmp",
+        "sql",
+        "ssh",
+        "ssl",
+        "svc",
+        "tls",
+        "truststore",
+        "vault",
+        "vpn",
+    ];
+    !name.contains(char::is_lowercase)
+        || words_of(name).iter().any(|word| {
+            let ends = ["password", "passwd", "pwd", "passphrase"];
+            let before = ends.iter().find_map(|it| word.strip_suffix(it));
+            SERVICES.contains(&before.unwrap_or(word))
+        })
+}
+
 /// `icon-eye-2`, `state.form.f2`, `3f9a1c07be`: what a program calls something,
 /// in small letters. A password can look so too, so the name has to tell more.
 fn is_a_slug(value: &str) -> bool {
@@ -502,7 +572,10 @@ fn in_a_table(body: &str) -> Vec<Range<usize>> {
         let ends = ["passphrase", "password", "passwd", "pwd"];
         (ends.iter().any(|it| name.ends_with(it)) && !name.contains(' ')
             || PASSWORDS.contains(&name))
-            && !is_about_a_password(name)
+            && names_a_password(name)
+            // The word in each language, and the ones that most people take.
+            && !(name.is_ascii() && names.iter().any(|it| PASSWORDS.contains(&it.as_str()) && it != name))
+            && !names.iter().any(|it| ["rank", "count", "frequency"].contains(&it.as_str()))
             // It says whose they are. `rank,password` is a list of words.
             && names.iter().any(|it| {
                 ["user", "login", "mail", "account", "name", "host", "server", "url", "site"]
@@ -799,7 +872,10 @@ fn password_of_a_file(
         return None;
     }
     let names = truncate_evidence(body.lines().next().unwrap_or(""), 120);
-    let first = in_a_table(body).into_iter().find(is_real);
+    // Each of a column that is something else is in small letters.
+    let first = in_a_table(body)
+        .into_iter()
+        .find(|at| is_real(at) && !is_a_slug(&body[at.clone()]));
     if first.is_none() && hashes == 0 {
         return None;
     }
@@ -925,7 +1001,16 @@ fn password_beside_its_name(
         // Some write `&`, `/` and `<` with a backslash.
         let value = format!("\"{}\"", &body[at.clone()]);
         let value = &serde_json::from_str::<String>(&value).ok()?;
-        let counts = is_a_password(value)
+        let named = body[name.clone()].rsplit('"').nth(1)?;
+        // Without the place it is for, a name is that of a field or of a text
+        // too: the value has to look like nothing else.
+        let is_told = is_of_a_service(named)
+            || !named.contains(' ')
+                && value.contains(|it: char| it.is_ascii_digit())
+                && !is_a_slug(value);
+        let counts = is_told
+            && names_a_password(named)
+            && is_a_password(value)
             && !is_a_place(value)
             && !answer.is_quoted(at)
             && !request_names(record, value, &mut left);
@@ -1983,6 +2068,17 @@ mod tests {
             "key,forgot_password\nde,Passwort-vergessen-1?\n",
             "rank,password\n1,password1\n2,made-up-7Q\n",
             "| user | password |\n|---|---|\n| ann | made-up-7Q |\n",
+            // A rule for one, the most used ones, the word in each language.
+            "site_id,min_password,reset_url\n7,Min12+Digit,https://example.com/r\n",
+            "site_id,password_policy,url_reset_password\n7,Strong-12,app.link/Reset-2\n",
+            "rank,password,count,name\n1,qwerty123A,371612,Top 25\n",
+            "id,password,frequency\n1,qwerty123A,371612\n",
+            "id;password;passwort;mot de passe;senha\n7;Password-2;Kennung-2;Mot-2-passe;Senha-2a\n",
+            "id,name,pwd,category\n1,Ann Example,PWD-2024-00012,visual\n",
+            "user|last_login|pwd\nann|2026-01-01|set-2024\nbob|2026-01-02|unset-1x\n",
+            "name,icon_password\nform,Lock-24px\n",
+            "id,name,Field password\n1,Login,Input-3A\n",
+            "id,name,example_password\n1,Login,Made-up-7Q\n",
         ] {
             assert_eq!(titles("text/csv", body, "-"), [""; 0], "{body}");
         }
@@ -1997,6 +2093,21 @@ mod tests {
             assert_eq!(titles("text/csv", &body, &hash), [PASSWORD_HASH], "{body}");
             let body = format!("<?xml version=\"1.0\"?><user><password>{hash}</password></user>");
             assert_eq!(titles("text/xml", &body, &hash), [PASSWORD_HASH], "{body}");
+        }
+        for body in [
+            "user,password\nann,kettle-77\nbob,Birch-Rain-63\n",
+            "user,password\nann,SUMMER2026\nbob,SUMMER-2026\n",
+            "host,port,db_password\ndb1,5432,xK9mQ2vL7pR4\n",
+            "url,username,password\nhttps://example.com,ann,Birch-Rain-63\n",
+            "account;smtp_pwd\nann;Birch-Rain-63\n",
+            "server\tlogin\tpasswd\ndb1\tann\tBirch-Rain-63\n",
+            "name,exchange_password\nann,Birch-Rain-63\n",
+            "ID,Benutzername,Passwort\n1,ann,Birch-Rain-63\n",
+            "site,ftp password hint,ftp_password\na,dog,Birch-Rain-63\n",
+            "employee_id,initialPassword\n7,Birch-Rain-63\n",
+            "mail,keystore_passphrase\nann@example.com,Birch-Rain-63\n",
+        ] {
+            assert_eq!(titles("text/csv", body, "-"), [IN_A_TABLE], "{body}");
         }
         let form = listed(("GET", "/import-template.csv", ""), "text/csv", &row(","));
         assert!(form.is_empty(), "{form:?}");
@@ -2048,6 +2159,55 @@ mod tests {
             (JSON, r#"{"id":7,"author":"ann","body":"Try this:\n```\nsshpass -p Birch_Stove88 ssh a\n```"}"#, ""),
             (HTML, "<p>Run it:</p><pre>sshpass -p Birch_Stove88 ssh ann@example.com</pre>", ""),
         ]);
+        // A flag, a link, a template, a rule, a label, the name of a picture.
+        for (name, value) in [
+            ("reset_password", "d-f43daeeaef504760851f727007e0b5d0"),
+            ("forgot_password", "variant-b2"),
+            ("Change password", "nav-change-02"),
+            ("Username & password", "basic-auth-1"),
+            ("strongest password", "Tr0ub4dor-3"),
+            ("hash_algorithm_password", "argon2id-v19"),
+            ("min_length_password", "min-12-chars"),
+            ("policy.password", "Min12+Digit"),
+            ("icon-password", "lock-24px"),
+            ("field.password", "spacing-04"),
+            ("element_id_password", "input-3a"),
+            ("url_reset_password", "app.link/reset-2"),
+            ("screen_change_password", "screen_v3"),
+            ("login.password", "Adgangskode*"),
+            ("form.password", "Salasana*"),
+            ("wifi_password", "Wi-Fi-heslo"),
+            ("DB_PASSWORD_LABEL_PASSWORD", "Kennwort-DB*"),
+            ("Password", "auth_type_2"),
+            ("password", "state.form.f2"),
+            ("max_retries_password", "Tries-5x"),
+            ("password", "0b6f3a0e-3f0e-4c3a-9d52-7f3b1c2d4e5f"),
+        ] {
+            let body = json!([{ "name": name, "value": value }]).to_string();
+            let found = listed(("GET", "/a", ""), JSON, &body);
+            assert!(found.is_empty(), "{body}: {found:?}");
+        }
+        for (name, value) in [
+            ("exchange.password", "Birch-Canoe17"),
+            ("smtp.password", "kettle-blue-77"),
+            ("DB_PASSWORD", "shop-db-2026"),
+            ("PASSWORD", "shop-db-2026"),
+            ("spring.datasource.password", "kettle-blue-77"),
+            ("ldapBindPassword", "kettle-blue-77"),
+            ("dbpassword", "kettle-blue-77"),
+            ("SMTP password", "Birch-Canoe17"),
+            ("keystore_passphrase", "kettle-blue-77"),
+            ("x_password", "Birch-Canoe17"),
+            ("password", "Birch-Canoe17"),
+            ("admin_password", "xK9mQ2vL7pR4"),
+            ("app.password", "hunter2x9"),
+            ("rabbitmq.default_pwd", "kettle-blue-77"),
+        ] {
+            let body = json!([{ "name": name, "value": value }]).to_string();
+            let found = listed(("GET", "/a", ""), JSON, &body);
+            let found: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(found, [IN_A_SETTING], "{body}");
+        }
         let log = "+ sshpass -p Birch_Stove88 scp a.war ann@example.com:/srv/\n";
         let found = listed(("GET", "/job/shop/7/consoleText", ""), TEXT, log);
         assert_eq!(found[0].title, OF_A_COMMAND);
