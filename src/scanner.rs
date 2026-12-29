@@ -28,6 +28,7 @@ pub(crate) mod jwt_secrets;
 mod leaks;
 pub(crate) mod returned_input;
 mod script_flows;
+mod sent_host;
 pub(crate) mod sent_links;
 mod served;
 mod sign_in_flow;
@@ -1437,6 +1438,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
 
     if config.is_rule_enabled(returned_input::CATEGORY) {
         script_flows::check(record, &mut findings);
+        findings.extend(sent_host::finding(record));
     }
 
     // Run enabled custom rules
@@ -17197,9 +17199,53 @@ mod tests {
                 r#"{"trace":[{"file":"/srv/a.php","line":31},{"file":"/srv/b.php","line":3}]}"#
                     .to_string(),
             ),
+            (
+                200,
+                "Azure link can change a whole container",
+                JS,
+                format!("u='https://example.com/a?sv=1&sp=rwdl&sr=c&se=2027-01-01&sig={secret}'"),
+            ),
+            (
+                200,
+                "Signed link is good for years",
+                JSON,
+                format!(
+                    r#"{{"u":"https://example.com/a?AWSAccessKeyId=A&Expires=4090000000&Signature={secret}"}}"#
+                ),
+            ),
+            (
+                200,
+                "Upload policy allows any file name",
+                JSON,
+                format!(
+                    r#"{{"policy":"{}"}}"#,
+                    STANDARD.encode(r#"{"expiration":"2027","conditions":[["starts-with","$key",""]]}"#)
+                ),
+            ),
+            (
+                200,
+                "Script writes a part of the address into the page",
+                JS,
+                "var q=new URLSearchParams(location.search).get('q');if(q){a.innerHTML='<b>'+q}"
+                    .to_string(),
+            ),
+            (
+                200,
+                "Script trusts a message from any site",
+                HTML,
+                "<script>addEventListener('message',e=>{var d=e.data;a.innerHTML=d.b})</script>"
+                    .to_string(),
+            ),
+            (
+                200,
+                "X-Forwarded-Host leads the links of the answer",
+                HTML,
+                "<a href=\"https://other.example.org/a\">a</a>".to_string(),
+            ),
         ];
         let scan = |status: u16, kind: &str, body: &str| {
-            let record = make_record(vec![], vec![("content-type", kind)], body, status);
+            let sent = vec![("X-Forwarded-Host", "other.example.org")];
+            let record = make_record(sent, vec![("content-type", kind)], body, status);
             scan_transaction(&record, &ScannerConfig::default())
         };
         for (status, title, kind, body) in &bodies {
