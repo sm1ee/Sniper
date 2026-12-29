@@ -11636,6 +11636,9 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .access-choices:empty { display: none; }
 .access-form { width: min(460px, 100%); }
 .access-form .modal-body { display: grid; gap: 14px; }
+.access-form .recon-help { font-variant-numeric: tabular-nums; }
+/* Away from Stop: a press that comes as the run ends must not start another. */
+.access-form .run-again { margin-right: auto; }
 .at-once-what { overflow-wrap: anywhere; }
 .at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
 .at-once-answers[role="radiogroup"] { gap: 8px 20px; }

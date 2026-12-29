@@ -45,20 +45,28 @@ class Node {
 }
 
 async function dialog(answer, preview = () => plan, show = open) {
-  const it = { asked: [], opened: [], closes: 0 };
+  const it = { asked: [], opened: [], runs: [], ids: 0, closes: 0 };
   show({
     document: { createElement: (tag) => new Node(tag) },
     sessionId: () => "s1",
-    request: async (to, { body, signal }) => {
+    newId: () => `run-${it.ids += 1}`,
+    request: async (to, { method, headers, body, signal }) => {
+      // How far a run is, and Stop.
+      if (to.startsWith("/api/access/runs/")) {
+        it.runs.push([method, to]);
+        if (method === "POST") it.stopped();
+        return { ok: true, json: async () => ({ sent: 42, waits: false }) };
+      }
       const asked = JSON.parse(body);
       it.asked.push([to, asked]);
+      it.run = headers["x-sniper-run"];
       it.signal = signal;
       const given = await (asked.preview ? preview : answer)(asked, signal);
       return given.ok === undefined ? { ok: true, json: async () => given } : given;
     },
     openDialog: (backdrop, onClose) => {
       it.page = backdrop;
-      return () => { it.closes += 1; onClose(); };
+      return it.close = () => { it.closes += 1; onClose(); };
     },
     openRow: (id) => it.opened.push(["row", id]),
     openFinding: (id) => it.opened.push(["finding", id]),
@@ -79,11 +87,26 @@ test("it counts first, sends once, and a line opens its finding", async () => {
   await it.submit();
   assert.deepEqual(it.asked[1], ["/api/access/inputs", { session_id: "s1", request: "r7", can_change: false }]);
   assert.deepEqual(it.lines(), ["GET /search: q, sort, page", result.says, "page: its answers do not agree"]);
-  assert.deepEqual(it.buttons(), [result.values[0].says, "Close"]);
+  assert.deepEqual(it.buttons(), [result.values[0].says, "Check again", "Close"]);
   it.button(result.values[0].says).listeners.click();
   assert.deepEqual([it.opened, it.closes], [[["finding", "f1"]], 1]);
+});
+
+test("after its end the same check starts again in the same window", async () => {
+  let answer = result;
+  const it = await dialog(() => answer);
   await it.submit();
-  assert.equal(it.asked.length, 2);
+  assert.equal(Node.focused, it.button("Close"));
+  answer = { ...plan, says: "Nothing reacted.", values: [], finding: null };
+  const again = it.submit();
+  // What the last one found is not told of this one.
+  assert.deepEqual(it.lines().slice(1), ["0 of at most 51 requests"]);
+  assert.equal(it.page.all("div").find((node) => node.classes.size === 0 && node.className.includes("around-ways")).hidden, true);
+  assert.deepEqual([it.button("Check").disabled, !!it.button("Stop")], [true, true]);
+  await again;
+  assert.deepEqual(it.asked[2], it.asked[1]);
+  assert.equal(it.lines()[1], "Nothing reacted.");
+  assert.equal(it.closes, 0);
 });
 
 test("it says where an address goes, or that none does, also beside the result", async () => {
@@ -96,10 +119,14 @@ test("it says where an address goes, or that none does, also beside the result",
 
 test("what is unclear for one reason is said once", async () => {
   const why = "the page changes by itself";
-  const values = ["q", "sort"].map((name) => ({ name, came: "unclear", says: why }));
-  const it = await dialog(() => ({ ...plan, says: `2 values unclear: ${why}.`, values }));
+  const values = plan.values.map((name) => ({ name, came: "unclear", says: why }));
+  const it = await dialog(() => ({ ...plan, says: `3 values unclear: ${why}.`, values }));
   await it.submit();
-  assert.deepEqual(it.lines(), ["GET /search: q, sort, page", `2 values unclear: ${why}.`]);
+  assert.deepEqual(it.lines(), ["GET /search: q, sort, page", `3 values unclear: ${why}.`]);
+  // Which one it is, where the check did not come to the others.
+  const cut = await dialog(() => ({ ...plan, says: `Stopped after 14 requests. 1 value unclear: ${why}.`, values: values.slice(0, 1) }));
+  await cut.submit();
+  assert.equal(cut.lines()[2], `q: ${why}`);
 });
 
 test("a request that can change data says so, and no key sends it at once", async () => {
@@ -113,10 +140,10 @@ test("a request that can change data says so, and no key sends it at once", asyn
   await it.submit();
   assert.equal(it.asked[1][1].can_change, true);
   assert.deepEqual(warning(), []);
-  assert.deepEqual(it.buttons(), ["Close"]);
+  assert.deepEqual(it.buttons(), ["Check again", "Close"]);
 });
 
-test("Stop ends it, and an error is said", async () => {
+test("closing the window ends it, and an error is said", async () => {
   const refused = await dialog(() => result, () => ({ ok: false, text: async () => "shop.example.com is outside Scope." }));
   assert.deepEqual(refused.lines(), ["shop.example.com is outside Scope."]);
   assert.equal(refused.button("Check").disabled, true);
@@ -127,10 +154,26 @@ test("Stop ends it, and an error is said", async () => {
     signal.addEventListener("abort", () => failed(new Error("aborted")));
   }));
   await it.submit();
-  assert.equal(it.lines()[1], "Sending…");
-  it.button("Stop").listeners.click();
+  assert.equal(it.lines()[1], "0 of at most 51 requests");
+  it.close();
   await settle();
-  assert.deepEqual([it.signal.aborted, it.closes], [true, 1]);
+  assert.deepEqual([it.signal.aborted, it.runs], [true, []]);
+});
+
+test("Stop asks for what was found by then, and the window shows it", async () => {
+  let found;
+  const it = await dialog(() => new Promise((done) => { found = done; }));
+  const says = "Stopped after 43 requests. 1 value unclear: the check ended before it was sure.";
+  it.stopped = () => found({ ...result, says });
+  await it.submit();
+  it.button("Stop").listeners.click();
+  assert.equal(it.lines()[1], "Stopping…");
+  await settle();
+  assert.deepEqual(it.runs, [["POST", `/api/access/runs/${it.run}`]]);
+  assert.deepEqual([it.signal.aborted, it.closes, it.lines()[1]], [false, 0, says]);
+  assert.deepEqual(it.buttons(), [result.values[0].says, "Check again", "Close"]);
+  it.button("Close").listeners.click();
+  assert.equal(it.closes, 1);
 });
 
 const names = (asked) => ({
@@ -160,15 +203,22 @@ test("names go to the place that is chosen, and each opens its row", async () =>
   assert.deepEqual(it.lines(), ["GET /search: 105 headers", "About 11 requests, at most 212, one after the other."]);
   await it.submit();
   assert.deepEqual(it.asked[2], ["/api/access/params", { ...asks, in: "headers" }]);
-  assert.deepEqual([query.disabled, headers.disabled], [true, true]);
+  assert.deepEqual([query.disabled, headers.disabled], [false, false]);
   assert.deepEqual(it.lines(), ["GET /search: 105 headers", says]);
   // Close on the left and what follows on the right, as in the other windows.
-  assert.deepEqual(it.buttons(), [...values.map((it) => it.says), "Close", "Open in Findings"]);
+  assert.deepEqual(it.buttons(), [...values.map((it) => it.says), "Guess again", "Close", "Open in Findings"]);
   assert.equal(it.button("Open in Findings").className, "primary-action");
   assert.equal(Node.focused, it.button("Close"));
   it.button("X-Debug changes the answer").listeners.click();
   it.button("Open in Findings").listeners.click();
   assert.deepEqual(it.opened, [["row", "r9"], ["finding", "f1"]]);
+  // The other place is another check: it is counted, and starts with its name.
+  query.listeners.change();
+  assert.deepEqual(it.page.all("form")[0].children[2].children.map((node) => node.textContent), ["Close", "Guess"]);
+  await settle();
+  assert.equal(it.lines()[1], "About 11 requests, at most 212, one after the other.");
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1), ["/api/access/params", { ...asks, in: "query" }]);
 });
 
 test("the count of a place that is no longer chosen is not shown", async () => {

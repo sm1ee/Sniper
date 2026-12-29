@@ -28850,6 +28850,7 @@ function replayDialogHost() {
     document,
     request: (path, options) => fetch(path, options),
     sessionId: currentSessionId,
+    newId: generateUuid,
     openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
     openRow: jumpToTransaction,
     askForFinding,

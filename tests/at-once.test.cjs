@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const { answerLabel, open, resultLine } = require("../web/at-once.js");
+const { answerLabel, ask, open, resultLine } = require("../web/at-once.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -124,12 +124,68 @@ test("what the server refuses is said, and can be sent again", async () => {
   assert.equal(it.button("Send").disabled, false);
 });
 
+test("a line follows a run by an id of its own, and leaves nothing behind", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const follow = () => {
+    const it = { looks: [], said: { ok: true, sent: 7 }, line: new Node("p") };
+    it.line.setAttribute = (name, value) => { it[name] = value; };
+    const app = {
+      newId: () => `run-${follow.ids += 1}`,
+      request: (to, { method, headers }) => {
+        if (headers) {
+          it.id = headers["x-sniper-run"];
+          return new Promise((done, failed) => Object.assign(it, { done, failed }));
+        }
+        it.looks.push(`${method} ${to}`);
+        return Promise.resolve({ ok: it.said.ok, json: async () => it.said });
+      },
+    };
+    it.run = ask(app, { path: "/api/access/inputs", body: {}, says: it.line, planned: 236 });
+    return it;
+  };
+  follow.ids = 0;
+  const [one, other] = [follow(), follow()];
+  assert.equal(one.line.textContent, "0 of at most 236 requests");
+  // A screen reader would read out each number.
+  assert.equal(one["aria-busy"], "true");
+  one.said.sent = 42;
+  t.mock.timers.tick(500);
+  await turn();
+  assert.deepEqual([one.looks, other.looks], [["GET /api/access/runs/run-1"], ["GET /api/access/runs/run-2"]]);
+  assert.deepEqual([one, other].map((it) => it.line.textContent), ["42 of at most 236 requests", "7 of at most 236 requests"]);
+  one.said.waits = true;
+  t.mock.timers.tick(500);
+  await turn();
+  assert.equal(one.line.textContent, "Waiting for callbacks");
+
+  // Sniper does not know the run yet, so Stop is said until the answer comes.
+  one.said = { ok: false };
+  one.run.stop();
+  await turn();
+  t.mock.timers.tick(500);
+  await turn();
+  assert.equal(one.line.textContent, "Stopping…");
+  assert.deepEqual(one.looks.slice(2), ["POST /api/access/runs/run-1", "POST /api/access/runs/run-1"]);
+  one.done("answer");
+  assert.equal(await one.run.answer, "answer");
+  one.line.textContent = "Nothing reacted.";
+  assert.equal(one["aria-busy"], "false");
+  other.failed(new Error("aborted"));
+  await assert.rejects(other.run.answer, /aborted/);
+  const looks = [one.looks.length, other.looks.length];
+  t.mock.timers.tick(5_000);
+  await turn();
+  assert.deepEqual([one.looks.length, other.looks.length], looks);
+  assert.equal(one.line.textContent, "Nothing reacted.");
+});
+
 test("Replay gives the requests of its tabs, each with its target and version", () => {
   const opened = [], toasts = [], reported = [];
   const field = (value) => ({ value, reportValidity() { reported.push(this.value); } });
   const { sendReplayTabsAtOnce, els } = loadFunctions(["sendReplayTabsAtOnce", "replayTabSend", "replaySendLine", "replayDialogHost"], {
     askForFinding() {},
-    SniperAtOnce: { MOST: 50, open: (app, what) => opened.push(what) }, document: {}, currentSessionId() {}, jumpToTransaction() {},
+    SniperAtOnce: { MOST: 50, open: (app, what) => opened.push(what) }, document: {}, currentSessionId() {}, generateUuid() {}, jumpToTransaction() {},
     createDefaultEditableRequest: () => ({}),
     parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "GET", path: text, preview_truncated: text === "/cut" }),
     getRepeaterTargetConfig: (tab) => tab.target, replayTargetOverridePayload: (_tab, _request, target) => target || null,

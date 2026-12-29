@@ -37,6 +37,7 @@
       Object.assign(input, { type: "radio", name: "guessIn", value, checked: value === place });
       input.addEventListener("change", () => {
         place = value;
+        start();
         // A click does not focus it in WebKit, and Guess is off for a moment.
         input.focus();
         count();
@@ -49,14 +50,23 @@
     says.setAttribute("role", "status");
     values.hidden = true;
     body.append(what, ...(place ? [places] : []), addresses, says, values);
-    const send = button("primary-action", kind.start), cancel = button("secondary-action", "Cancel", () => close());
+    const send = button("", ""), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     send.disabled = true;
-    footer.append(cancel, send);
+    start();
     const going = new AbortController();
     const dismiss = app.openDialog(backdrop, () => going.abort());
     const close = () => dismiss();
-    let plan = null;
+    let plan = null, run = null;
+
+    // As it is before a run, without what the last one found.
+    function start() {
+      send.className = "primary-action";
+      send.textContent = kind.start;
+      values.replaceChildren();
+      values.hidden = true;
+      footer.replaceChildren(cancel, send);
+    }
 
     function say(line, isError = false) {
       says.textContent = line;
@@ -66,10 +76,11 @@
     // The answer, or nothing when it is said why there is none.
     async function ask(asks) {
       try {
-        const response = await app.request(kind.route, {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: session, request: id, in: place, ...asks }), signal: going.signal,
-        });
+        const body = { session_id: session, request: id, in: place, ...asks };
+        if (!asks.preview) run = root.SniperAtOnce.ask(app, { path: kind.route, body, signal: going.signal, says, planned: plan.planned });
+        const response = await (run?.answer ?? app.request(kind.route, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: going.signal,
+        }));
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send it. Try again.");
         return await response.json();
       } catch (error) {
@@ -81,8 +92,8 @@
     function draw(result) {
       say(result.says);
       const [first] = result.values;
-      // The line above has said it of them all.
-      const isSaid = result.values.every(({ came, says: why }) => came === "unclear" && why === first.says);
+      // The line above has said it of them all, unless the check did not come to some.
+      const isSaid = !(plan.values?.length > result.values.length) && result.values.every(({ came, says: why }) => came === "unclear" && why === first.says);
       const told = isSaid ? [] : result.values.filter(({ came }) => came !== "nothing");
       values.replaceChildren(...told.map(({ name, came, says: how, finding, request }) => {
         if (came === "unclear") return element("p", "recon-help at-once-what", `${name}: ${how}`);
@@ -122,13 +133,17 @@
       event.preventDefault();
       if (send.disabled) return;
       for (const input of [send, ...choices]) input.disabled = true;
+      start();
       cancel.textContent = "Stop";
-      say("Sending…");
       // Whoever presses it has read the warning.
       const result = await ask({ can_change: plan.can_change });
+      run = null;
       if (going.signal.aborted) return;
+      for (const input of [send, ...choices]) input.disabled = false;
       cancel.textContent = "Close";
-      footer.replaceChildren(cancel);
+      send.className = "secondary-action run-again";
+      send.textContent = `${kind.start} again`;
+      footer.replaceChildren(send, cancel);
       if (result) draw(result);
       cancel.focus();
     });
