@@ -543,7 +543,7 @@ fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
     {
         None
     } else if ends("token apikey accesskey jwt sessionid sessid authorization")
-        || is("sid session auth")
+        || is("sid session auth xsid xsession xauth")
         || after_cut && begun("password secret token apikey sessionid")
     {
         Some(8)
@@ -1624,6 +1624,27 @@ mod tests {
             r#"{"compass":"north","bypass":"never","code":"NOT_FOUND"}"#,
         ] {
             assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
+
+    // An app's own header of a session, and `Sid` with a value that is as short.
+    #[test]
+    fn a_session_under_a_name_with_an_x_is_hidden() {
+        for (name, value) in [
+            ("X-Sid", "9f2c7be1a04d4c6e8b51"),
+            ("X-Sid", "kq82mzpw41xt"),
+            ("X-Session", "kq82mzpw41xt"),
+            ("X-Auth", "ann:kq82mzpw41"),
+            ("Sid", "kq82mzpw41xt"),
+        ] {
+            let head = format!("GET /a HTTP/1.1\r\nHost: example.com\r\n{name}: {value}\r\n\r\n");
+            assert_eq!(told(&head), [value], "{head}");
+        }
+        for head in [
+            "GET /a HTTP/1.1\r\nX-Auth: required\r\nX-Session: new-session\r\n\r\n",
+            "GET /a HTTP/1.1\r\nX-Side: 9f2c7be1a04d4c6e8b51\r\nTaxAuth: kq82mzpw41xt\r\n\r\n",
+        ] {
+            assert!(told(head).is_empty(), "{head}: {:?}", told(head));
         }
     }
 
