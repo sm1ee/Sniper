@@ -972,7 +972,29 @@ fn password_of_a_file(
                 || parts == 2
                 || !value.contains(|it: char| it.is_ascii_digit()))
     };
-    let first = cells.iter().find(|at| is_real(at) && !is_a_state(at));
+    // `kv/prod/db-01`, a UUID, `see-keepass-12` and `4.13.1-r2`.
+    static OF_ELSE: LazyLock<Regex> = LazyLock::new(|| {
+        let uuid = "(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
+        let path = "[a-z0-9._-]+(?:/[a-z0-9._-]+)+";
+        Regex::new(&format!(
+            r"^(?:{path}|{uuid}|see-.*|v?[0-9]+\.[0-9]+\.[0-9]+[-+.].*)$"
+        ))
+        .expect("valid form")
+    });
+    // `pol-std-a1` in one row, `pol-std-b7` in the next: names of something.
+    let begins = |at: &Range<usize>| {
+        let value = &body[at.clone()];
+        value.rfind(['-', '/']).map(|end| &value[..end])
+    };
+    let beginning = cells.first().and_then(begins);
+    let are_names = beginning.is_some()
+        && cells.iter().all(|it| begins(it) == beginning)
+        && cells
+            .iter()
+            .any(|it| body[it.clone()] != body[cells[0].clone()]);
+    let first = cells.iter().find(|at| {
+        is_real(at) && !is_a_state(at) && !are_names && !OF_ELSE.is_match(&body[(*at).clone()])
+    });
     if first.is_none() && hashes == 0 {
         return None;
     }
@@ -2336,7 +2358,7 @@ mod tests {
     #[test]
     fn a_table_with_the_passwords_of_users_is_told_by_its_first_line() {
         let row = |by: &str| {
-            format!("id{by}email{by}password\n1{by}ann@example.com{by}made-up-7Q\n2{by}bob@example.com{by}made-up-8Z\n")
+            format!("id{by}email{by}password\n1{by}ann@example.com{by}made-up-7Q\n2{by}bob@example.com{by}not-real-8Z\n")
         };
         for body in [
             row(","),
@@ -2347,7 +2369,7 @@ mod tests {
             assert_eq!(titles("text/csv", &body, "made-up"), [IN_A_TABLE], "{body}");
             let hidden = secret_cells(&body);
             let hidden: Vec<_> = hidden.into_iter().map(|it| &body[it]).collect();
-            assert_eq!(hidden, ["made-up-7Q", "made-up-8Z"], "{body}");
+            assert_eq!(hidden, ["made-up-7Q", "not-real-8Z"], "{body}");
             assert_eq!(titles(HTML, &body, "-"), [""; 0], "{body}");
         }
         for name in ["Passwort", "Mot de passe", "비밀번호", "パスワード"] {
@@ -2389,6 +2411,13 @@ mod tests {
             "name,icon_password\nform,Lock-24px\n",
             "id,name,Field password\n1,Login,Input-3A\n",
             "id,name,example_password\n1,Login,Made-up-7Q\n",
+            // Where a vault has it, and the name of what it is.
+            "name,host,username,password\ndb1,db01,root,kv/prod/db-01\ndb2,db02,root,kv/prod/db-02\n",
+            "name,host,password\ndb1,db01,vault/shop/db1\ndb2,db02,secret/web/a2\n",
+            "name,host,password\ndb1,db01,see-keepass-12\ndb2,db02,see-vault-7\n",
+            "id,name,password\n1,ann,0b6f3a0e-3f0e-4c3a-9d52-7f3b1c2d4e5f\n2,bob,1c7a4b1f-4a1f-4d4b-8e63-8a4c2d3e5f60\n",
+            "id,name,password\n1,Standard,Pol-Std-A1\n2,Admin,Pol-Std-B7\n",
+            "name,host,password\ndb1,db01,4.13.1-r2\ndb2,db02,5.0.2-r1\n",
         ] {
             assert_eq!(titles("text/csv", body, "-"), [""; 0], "{body}");
         }
