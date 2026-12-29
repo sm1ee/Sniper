@@ -13,10 +13,10 @@ use serde_json::Value;
 
 use super::{
     contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
-    is_binary_body, make_finding, next_char_boundary, previous_char_boundary, quoted::Answer,
-    request_names, response_mime_essence, secret_candidate_is_masked,
-    secret_candidate_is_placeholder, signed, stands_in_for_a_secret, truncate_evidence,
-    ScannerFinding, Severity, MOST_SEARCHED,
+    is_binary_body, make_finding, next_char_boundary, password_value_looks_like_secret,
+    previous_char_boundary, quoted::Answer, request_names, response_mime_essence,
+    secret_candidate_is_masked, secret_candidate_is_placeholder, signed, stands_in_for_a_secret,
+    truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 
@@ -26,6 +26,9 @@ const BASIC: &str = "Basic credentials in response";
 pub(super) const PASSWORD_HASH: &str = "Password hash in response";
 pub(super) const ONE_TIME: &str = "One-time code or reset link in the answer";
 const PRIVATE_JWK: &str = "Private key of a JWK in response";
+const IN_XML: &str = "Password in XML in response";
+const IN_A_TABLE: &str = "Passwords in a table in response";
+const VPN_KEY: &str = "WireGuard key in response";
 /// An answer with more of them says no more with the next.
 const MOST: usize = 5;
 
@@ -97,6 +100,63 @@ static NAMED: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid name")
 });
 
+/// A password under its name in XML: an element, a property with a name, and
+/// the pairs of a property list and of `web.xml`. The rule for passwords reads
+/// an attribute.
+static PASSWORD_IN_XML: LazyLock<Regex> = LazyLock::new(|| {
+    const NAME: &str = r"[\w.:-]*(?:passphrase|passw(?:or)?d|pwd)";
+    const VALUE: &str = r"\s*(?:<!\[CDATA\[)?([^<>\s\]]{8,200})(?:\]\]>)?\s*</";
+    Regex::new(&format!(
+        r#"(?i)<{NAME}(?:\s[^<>]*)?>\s*(?:<value>)?{VALUE}|<[\w:.-]+\s(?:[^<>]{{0,200}}\s)?(?:name|key)="{NAME}"(?:\s+value="([^"<>\s]{{8,200}})"|\s*>\s*(?:<value>)?{VALUE})|<(?:key|name|param-name|env-entry-name)>\s*{NAME}\s*</[\w-]+>\s*<(?:string|value|param-value|env-entry-value)>{VALUE}"#
+    ))
+    .expect("valid XML")
+});
+
+/// The base point times this number is the public key: 32 bytes, so the last
+/// letter has only two of its six bits.
+static WIREGUARD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\n|\\n)[ \t]*PrivateKey[ \t]*=[ \t]*([A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=)")
+        .expect("valid key")
+});
+
+/// Whether somebody wrote this value: no encrypted one, no stand-in, and no
+/// word that a form shows beside its field.
+fn is_a_password(value: &str) -> bool {
+    password_value_looks_like_secret(value, true, false)
+        && !secret_candidate_is_masked(value)
+        && !(value.starts_with('{') && value.ends_with('}'))
+        && !value.chars().all(char::is_alphabetic)
+        && !value.starts_with("${")
+        // When it was changed.
+        && !(value.len() > 9 && value.as_bytes()[4] == b'-' && value.as_bytes()[7] == b'-'
+            && value.as_bytes()[..4].iter().all(u8::is_ascii_digit))
+}
+
+/// The passwords in a table whose first line says which cell has them.
+fn in_a_table(body: &str) -> Option<Vec<Range<usize>>> {
+    let first = body.lines().next().filter(|it| it.len() < 4000)?;
+    let count = |by: &char| first.matches(*by).count();
+    let by = [',', ';', '\t', '|'].into_iter().max_by_key(count)?;
+    let bare = |cell: &str| cell.trim_matches(['\u{feff}', ' ', '"', '\'']).to_string();
+    let which = first.split(by).position(|cell| {
+        let name = bare(cell).to_ascii_lowercase();
+        let ends = ["passphrase", "password", "passwd", "pwd"];
+        ends.iter().any(|it| name.ends_with(it)) && !name.contains(' ')
+    })?;
+    // One cell alone is a list of words.
+    let cells = first.split(by).count();
+    let rows = body.lines().skip(1).filter(|_| cells > 1);
+    let found = rows.filter_map(|row| {
+        // A comma inside quotes shifts the cells behind it.
+        let cell = row.split(by).nth(which)?;
+        let value = bare(cell);
+        let is_one = row.split(by).count() == cells && is_a_password(&value);
+        let at = cell.as_ptr() as usize - body.as_ptr() as usize + cell.find(&value)?;
+        is_one.then(|| at..at + value.len())
+    });
+    Some(found.collect())
+}
+
 /// Where a text has the secrets that a finding of this title is about.
 pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     // The other parts of an RSA key are enough to make `d`.
@@ -124,6 +184,9 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
         ONE_TIME => of(&NAMED, &[4, 5]),
         BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
         PRIVATE_JWK => of(&PARTS, &[1]),
+        IN_XML => of(&PASSWORD_IN_XML, &[1, 2, 3, 4]),
+        VPN_KEY => of(&WIREGUARD, &[1]),
+        IN_A_TABLE => in_a_table(text).unwrap_or_default(),
         _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
         _ => Vec::new(),
     }
@@ -174,6 +237,12 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     }
     if any(23..24) {
         findings.extend(private_jwk(record, body, &shown));
+    }
+    if !page {
+        findings.extend(password_of_a_file(record, body, &answer));
+    }
+    if any(3..4) && !page {
+        findings.extend(vpn_key(record, body, &answer));
     }
     if json && matches!(record.status, Some(200..=299)) {
         findings.extend(one_time(record, body));
@@ -265,6 +334,87 @@ fn secret_setting(
         &body[start..end + value.start() + 4],
     );
     Some((finding, start))
+}
+
+/// A password in XML, or those of users in a table.
+fn password_of_a_file(
+    record: &TransactionRecord,
+    body: &str,
+    answer: &Answer,
+) -> Option<ScannerFinding> {
+    let starts = body.trim_start_matches('\u{feff}').trim_start();
+    let mut left = MOST_SEARCHED;
+    let mut is_real = |at: &Range<usize>| {
+        is_a_password(&body[at.clone()]) && !request_names(record, &body[at.clone()], &mut left)
+    };
+    if starts.starts_with('<') {
+        if !["pass", "pwd"].iter().any(|it| contains_ascii_ci(body, it)) {
+            return None;
+        }
+        let is_open = |at: usize, open: &str, close: &str| {
+            let opened = body[..at].rfind(open);
+            opened.is_some_and(|from| !body[from..at].contains(close))
+        };
+        let shown = PASSWORD_IN_XML
+            .captures_iter(body)
+            .take(20)
+            .find_map(|it| {
+                let (whole, value) = (it.get(0)?, it.iter().skip(1).flatten().next()?);
+                // An example, and what a person wrote.
+                let told = is_open(whole.start(), "<!--", "-->")
+                    || is_open(whole.start(), "<![CDATA[", "]]>");
+                (!told && is_real(&value.range())).then_some(whole.start()..value.start())
+            })?;
+        if answer.is_of_others() {
+            return None;
+        }
+        return Some(make_finding(
+            record,
+            Severity::High,
+            "disclosure",
+            IN_XML,
+            "The answer has a password under its name. Whoever reads it signs in with it.",
+            &body[shown],
+        ));
+    }
+    if starts.starts_with(['{', '[']) {
+        return None;
+    }
+    let first = in_a_table(body)?.into_iter().find(is_real)?;
+    let path = record.path.to_ascii_lowercase();
+    let is_a_form = ["example", "sample", "template"]
+        .iter()
+        .any(|it| path.contains(it));
+    if is_a_form || answer.is_of_others() {
+        return None;
+    }
+    let row = body[..first.start].matches('\n').count();
+    Some(make_finding(
+        record,
+        Severity::High,
+        "disclosure",
+        IN_A_TABLE,
+        format!("The first line names a column of passwords, and line {} has one that can be read. Whoever has the table signs in as those users.", row + 1),
+        truncate_evidence(body.lines().next().unwrap_or(""), 120),
+    ))
+}
+
+/// The key of a VPN, in a file or in the string of a router's API.
+fn vpn_key(record: &TransactionRecord, body: &str, answer: &Answer) -> Option<ScannerFinding> {
+    let key = WIREGUARD.captures_iter(body).take(20).find_map(|it| {
+        let key = it.get(1)?;
+        let is_real = !stands_in_for_a_secret(key.as_str()) && !answer.is_quoted(key.range());
+        is_real.then_some(key)
+    })?;
+    let start = body[..key.start()].rfind("PrivateKey")?;
+    Some(make_finding(
+        record,
+        Severity::Medium,
+        "disclosure",
+        VPN_KEY,
+        "The answer has the private key of one end of a VPN. Whoever has it can be that end: a server's key opens the network to all who trust it, a person's is one way in.",
+        &body[start..key.start() + 4],
+    ))
 }
 
 /// The key of a Supabase project that no rule of a row stops. The one for the
@@ -1010,6 +1160,114 @@ mod tests {
             ),
         ] {
             assert!(titles(kind, &body, "-").is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_password_in_xml_counts_under_its_name_in_each_form() {
+        const XML: &str = "text/xml";
+        const WORD: &str = "made-up-word-7Q";
+        for body in [
+            "<settings><server><id>a</id><password>WORD</password></server></settings>",
+            "<unattend><AutoLogon><Password>\n<Value>WORD</Value>\n<PlainText>true</PlainText></Password></AutoLogon></unattend>",
+            "<config><password><![CDATA[WORD]]></password></config>",
+            "<property name=\"connection.password\">WORD</property>",
+            "<beans><property name=\"password\" value=\"WORD\"/></beans>",
+            "<configuration><add key=\"SmtpPassword\" value=\"WORD\"/></configuration>",
+            "<beans><property name=\"dbPassword\"><value>WORD</value></property></beans>",
+            "<plist><dict><key>password</key>\n<string>WORD</string></dict></plist>",
+            "<web-app><context-param><param-name>db.password</param-name><param-value>WORD</param-value></context-param></web-app>",
+            "<soap:Envelope><ns2:user><ns2:userPassword>WORD</ns2:userPassword></ns2:user></soap:Envelope>",
+        ] {
+            let body = format!("<?xml version=\"1.0\"?>\n{}", body.replace("WORD", WORD));
+            for kind in [XML, "application/octet-stream"] {
+                assert_eq!(titles(kind, &body, WORD), [IN_XML], "{body}");
+            }
+            let hidden = secrets(&body, IN_XML);
+            assert!(hidden.iter().any(|it| body[it.clone()] == *WORD), "{body}");
+            for kept in [
+                format!("<a><!-- {body} --></a>"),
+                format!("<post><body><![CDATA[I use {}]]></body></post>", body.replace("<![CDATA[", "").replace("]]>", "")),
+                body.replace(WORD, "${DB_PASSWORD}"),
+                body.replace(WORD, "{COQLCE6DU6GtcS5P=}"),
+                body.replace(WORD, "**********"),
+                body.replace(WORD, "Kennwort"),
+                body.replace(WORD, "Your new password"),
+                body.replace(WORD, ""),
+            ] {
+                assert_eq!(titles(XML, &kept, "-"), [""; 0], "{kept}");
+            }
+            assert_eq!(titles(HTML, &body, "-"), [""; 0], "{body}");
+            // What the person typed.
+            let sent = json!({ "a": WORD }).to_string();
+            assert!(listed(("POST", "/a", &sent), XML, &body).is_empty(), "{body}");
+        }
+        for body in [
+            "<policy><minPassword>8</minPassword><lastPassword>2026-01-02T10:00:00Z</lastPassword></policy>",
+            "<user><passwordExpired>made-up-word-7Q</passwordExpired></user>",
+            "<element name=\"password\" type=\"xs:string\"/>",
+            "<resources><string name=\"password\">Kennwort</string></resources>",
+        ] {
+            assert_eq!(titles(XML, body, "-"), [""; 0], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_table_with_the_passwords_of_users_is_told_by_its_first_line() {
+        let row = |by: &str| {
+            format!("id{by}email{by}password\n1{by}ann@example.com{by}made-up-7Q\n2{by}bob@example.com{by}made-up-8Z\n")
+        };
+        for body in [
+            row(","),
+            row(";"),
+            row("\t"),
+            format!("\u{feff}{}", row(",")),
+        ] {
+            assert_eq!(titles("text/csv", &body, "made-up"), [IN_A_TABLE], "{body}");
+            let hidden = secrets(&body, IN_A_TABLE);
+            let hidden: Vec<_> = hidden.into_iter().map(|it| &body[it]).collect();
+            assert_eq!(hidden, ["made-up-7Q", "made-up-8Z"], "{body}");
+            assert_eq!(titles(HTML, &body, "-"), [""; 0], "{body}");
+        }
+        for body in [
+            "id,email,password\n",
+            "id,email,password\n1,ann@example.com,\n",
+            "id,email,password\n1,ann@example.com,********\n",
+            "field,label,password\nlogin,Login,required\n",
+            "id,email,password_changed\n1,ann@example.com,2026-01-02\n",
+            "Your password, please\nmade-up,made-up-7Q\n",
+            "password\nmade-up-7Q\n",
+        ] {
+            assert_eq!(titles("text/csv", body, "-"), [""; 0], "{body}");
+        }
+        let form = listed(("GET", "/import-template.csv", ""), "text/csv", &row(","));
+        assert!(form.is_empty(), "{form:?}");
+    }
+
+    #[test]
+    fn the_key_of_a_vpn_is_told_by_its_form() {
+        const KEY: &str = "bWFkZS11cC13b3JkLW5vdC1hLXJlYWwta2V5LTAwMDE=";
+        let file = format!("[Interface]\nAddress = 198.51.100.2/32\nPrivateKey = {KEY}\n");
+        for (kind, body) in [
+            ("text/plain", file.clone()),
+            ("application/octet-stream", file.replace('\n', "\r\n")),
+            (JSON, json!({ "result": { "text": file } }).to_string()),
+        ] {
+            assert_eq!(titles(kind, &body, KEY), [VPN_KEY], "{body}");
+            let hidden = secrets(&body, VPN_KEY);
+            assert_eq!(&body[hidden[0].clone()], KEY);
+        }
+        for (kind, body) in [
+            ("text/plain", file.replace("Private", "Public")),
+            ("text/plain", file.replace(KEY, "<your private key>")),
+            ("text/plain", file.replace(KEY, "bWFkZS11cA==")),
+            (HTML, format!("<pre>{file}</pre>")),
+            (
+                JSON,
+                json!({ "answer": format!("Write this:\n\n```\n{file}```") }).to_string(),
+            ),
+        ] {
+            assert_eq!(titles(kind, &body, "-"), [""; 0], "{body}");
         }
     }
 }

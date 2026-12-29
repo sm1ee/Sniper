@@ -32,6 +32,9 @@ pub(super) const PACKAGES: &str = "List of packages exposed";
 const PACKAGES_ARE: &str = "It names the libraries of the app with their versions: look up which have known bugs. The folder of the project is served, so ask for its settings and its source code too.";
 const DEPLOYMENT: &str = "Deployment file exposed";
 const DEPLOYMENT_IS: &str = "It shows how the app is built and put on its servers: their names, the commands, and which secrets there are. The folder of the project is served, so ask for its settings and its source code too.";
+const LOGIN: &str = "Login in a settings file exposed";
+const LOGIN_IS: &str = "This file signs a program of the server in to another one: a database, a network or other servers.";
+const LOG_IS: &str = "A server or application log is served at this path. Logs hold client addresses, requested URLs, errors and often tokens.";
 const ENV: &str = r"\.env(?:\.(?:local|prod|production|dev|development|stage|staging|test|testing|qa|live|docker))?";
 const SPRING: &str = r"(?:application|bootstrap)(?:-[\w-]+)?\.(?:properties|ya?ml)";
 const COMPOSE: &str = r"(?:docker-)?compose(?:[.-][\w-]+)*\.ya?ml";
@@ -182,6 +185,77 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         Severity::High,
         "tomcat-users.xml file exposed",
         "This file has names and passwords of Tomcat. One with the role `manager-gui` or `manager-script` can put an app on the server.",
+    ),
+    // Logins and keys, each in the words of its program.
+    (
+        r"(?:redis|sentinel|rclone|wpa_supplicant[\w-]*)\.conf|ipsec\.secrets",
+        r#"(?m)^\s*(?:(?:requirepass|masterauth)\s+|(?:pass|psk)\s*=\s*)LITERAL|:\s*(?:PSK|EAP|XAUTH)\s+"[^"]"#,
+        Severity::High,
+        LOGIN,
+        LOGIN_IS,
+    ),
+    (
+        r"(?:inventory|hosts)(?:\.ini)?|(?:group|host)_vars/.+",
+        r"\bansible_\w*pass(?:word)?\s*[=:]\s*LITERAL",
+        Severity::High,
+        LOGIN,
+        LOGIN_IS,
+    ),
+    (
+        r"winscp\.ini|[^/]*\.rdp|(?:sitemanager|recentservers|filezilla[\w-]*)\.xml",
+        r"(?m)^Password=[0-9A-F]{8}|^password 51:b:[0-9A-Fa-f]{8}|<Pass(?:\s[^>]*)?>[^<\s]",
+        Severity::High,
+        LOGIN,
+        "A person of the server signs in to another one with this file. Its password is only encoded, or encrypted with a key that the program has.",
+    ),
+    (
+        r"(?:secrets?|credentials?|parameters)\.ya?ml|(?:group|host)_vars/.+",
+        r"(?m)^\s*SECRET:[ \t]*LITERAL",
+        Severity::High,
+        "Settings with a password exposed",
+        "This file has the settings of the app, with a password or a key among them.",
+    ),
+    (
+        r"credentials\.xml",
+        r"SystemCredentialsProvider\b",
+        Severity::High,
+        "Credentials of Jenkins exposed",
+        "This file has the logins that Jenkins builds and deploys with. The files `master.key` and `hudson.util.Secret` in its folder `secrets` decrypt them.",
+    ),
+    (
+        r"[^/]*\.ppk",
+        r"\APuTTY-User-Key-File-\d",
+        Severity::High,
+        "Private key of PuTTY exposed",
+        "Whoever has this key signs in to the servers that know it, unless a password encrypts it.",
+    ),
+    (
+        r"[^/]*\.kdbx?",
+        r"\A(?-u:\x03\xD9\xA2\x9A)",
+        Severity::Medium,
+        "KeePass database exposed",
+        "This file has the passwords of a person. One password encrypts it, and it can be guessed offline.",
+    ),
+    (
+        r"[^/]*\.(?:jks|keystore|p12|pfx)",
+        r"\A(?s-u:\xFE\xED\xFE\xED|\x30(?:[\x00-\x7F]|\x81.|\x82..|\x83...)\x02\x01\x03)",
+        Severity::Medium,
+        "Key store exposed",
+        "This file has a private key with its certificate. One password encrypts it, and it can be guessed offline.",
+    ),
+    (
+        r"\.ssh/(?:authorized_keys2?|known_hosts|config)",
+        r"(?m)^(?:[^\n#]* )?(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-[\w-]+) AAAA|^\s*(?i:host|match)\s+\S",
+        Severity::Medium,
+        "Folder .ssh exposed",
+        "This file names who signs in to the server, or the servers that it signs in to. Ask for the keys beside it: `id_rsa` and `id_ed25519`.",
+    ),
+    (
+        r"\.htdigest|[^/]*\.ldif",
+        r"(?m)^[^\s:]+:[^\n:]+:[0-9a-f]{32}\s*$|^(?:userPassword|unicodePwd)::? ?\S{8}",
+        Severity::High,
+        "Password hash file exposed",
+        "This file has the names of users and the hashes of their passwords. They can be guessed offline.",
     ),
     (
         r"[^/]*\.tfstate(?:\.backup)?",
@@ -347,6 +421,13 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         "A file with the rows of a database is served at this path. It can hold every table's rows, including users and their password hashes.",
     ),
     (
+        r"[^/]*\.sql",
+        r"(?mi)^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:FUNCTION|PROCEDURE|TABLE|TRIGGER|VIEW)\s",
+        Severity::Low,
+        "Database schema exposed",
+        "This file has the tables of the app or the code that runs in its database, with every name that a query needs.",
+    ),
+    (
         r"[^/]*\.sw[a-p]",
         r"\Ab0VIM",
         Severity::Medium,
@@ -358,9 +439,33 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         r#"(?m)^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[[a-z]+\] \d+#\d+: |(?:[DIWEF], \[[^\]\n]*\]\s+[A-Z]+ -- : (?:\[[\w-]+\] )*)?Started [A-Z]+ "/|\[\d{4}-\d\d-\d\d[ T][^\]\n]*\] [\w-]+\.[A-Z]+: |\[\d\d-[A-Z][a-z]{2}-\d{4} [^\]\n]*\] PHP |0 (?:info it worked|verbose cli) )"#,
         Severity::Medium,
         "Log file exposed",
-        "A server or application log is served at this path. Logs hold client addresses, requested URLs, errors and often tokens.",
+        LOG_IS,
+    ),
+    // By its form: IIS, whatever writes a level behind the time, Django and
+    // syslog.
+    (
+        r"[^/]*\.log(?:[.-][\d.-]+)?|(?:access|error)_log|catalina\.out|nohup\.out|syslog",
+        concat!(
+            r#"\A(?:\x{FEFF})?#(?:Software: Microsoft|Fields: (?:date )?time)"#,
+            r#"|(?m)^\[?\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d{3,9})?(?:Z|[+-]\d\d:?\d\d)?\]?[^\n]{0,100}?[^\w\n](?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|CRITICAL|FATAL)[^\w\n]"#,
+            r#"|^\d\d-[A-Z][a-z]{2}-\d{4} \d\d:\d\d:\d\d\.\d{3} [A-Z]+ \["#,
+            r#"|^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[[^\]\n]*\]\[[^\]\n]*\]\[[^\]\n]*\]\[(?:error|info|trace|warning)\]"#,
+            r#"|^\[\d\d/[A-Z][a-z]{2}/\d{4} \d\d:\d\d:\d\d\] "[A-Z]+ /"#,
+            r#"|^[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d [\w.-]+ [\w./-]+(?:\[\d+\])?: "#,
+            r#"|^\{[^\n]*"(?:level|severity)"\s*:[^\n]*"(?:message|msg)"\s*:"#,
+        ),
+        Severity::Medium,
+        "Log file exposed",
+        LOG_IS,
     ),
     // What the app is built from.
+    (
+        r"crontab|cron\.d/[^/]+",
+        r"(?m)^\s*(?:(?:[\d*/,-]+\s+){5}|@(?:daily|hourly|monthly|reboot|weekly)\s+)\S",
+        Severity::Low,
+        DEPLOYMENT,
+        DEPLOYMENT_IS,
+    ),
     (
         r"\.gitlab-ci\.yml|\.travis\.yml|bitbucket-pipelines\.yml|azure-pipelines\.yml|\.circleci/config\.yml|\.github/workflows/[^/]+\.ya?ml",
         r"(?m)^\s*(?:stages|script|image|jobs|pipelines|steps|before_script):",
@@ -1580,6 +1685,104 @@ mod tests {
                 b"\xD0\xCF\x11\xE0\xA1\xB1",
                 Some(("Thumbs.db file exposed", Low)),
             ),
+        ] {
+            let response = &[("content-type", "application/octet-stream")];
+            check(
+                Asked {
+                    path,
+                    response,
+                    body,
+                    ..ASKED
+                },
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn a_login_a_key_or_a_log_is_told_in_the_form_of_each_program() {
+        use Severity::{High, Low, Medium};
+        let login = "Login in a settings file exposed";
+        let (settings, ssh) = ("Settings with a password exposed", "Folder .ssh exposed");
+        let (hashes, log) = ("Password hash file exposed", "Log file exposed");
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG1hZGUtdXAtd29yZA ann@shop";
+        let line = |form: &str| {
+            let lines = [("30.123", "INFO"), ("31.456", "WARN"), ("32.789", "ERROR")];
+            let lines = lines.map(|(at, it)| form.replace("AT", at).replace("INFO", it));
+            lines.join("\n") + "\n"
+        };
+        for (path, body, expected) in [
+            ("/redis.conf", "bind 0.0.0.0\nrequirepass made-up-word\n".to_string(), Some((login, High))),
+            ("/redis.conf", "# requirepass foobared\nport 6379\n".into(), None),
+            ("/.config/rclone/rclone.conf", "[shop]\ntype = sftp\npass = bm90LWEta2V5\n".into(), Some((login, High))),
+            ("/etc/ipsec.secrets", ": PSK \"made-up-word\"\n".into(), Some((login, High))),
+            ("/wpa_supplicant.conf", "network={\n    ssid=\"Shop\"\n    psk=\"made-up-word\"\n}\n".into(), Some((login, High))),
+            ("/inventory.ini", "[web]\na.example.com ansible_ssh_pass=made-up-word\n".into(), Some((login, High))),
+            ("/inventory.ini", "[web]\na.example.com ansible_ssh_pass=\"{{ vault_pass }}\"\n".into(), None),
+            ("/WinSCP.ini", "[Sessions\\a]\nHostName=a.example.com\nPassword=A35C755E6D593D32\n".into(), Some((login, High))),
+            ("/server.rdp", "full address:s:192.0.2.9\r\npassword 51:b:01000000D08C9DDF\r\n".into(), Some((login, High))),
+            ("/server.rdp", "full address:s:192.0.2.9\r\nprompt for credentials:i:1\r\n".into(), None),
+            ("/sitemanager.xml", "<?xml version=\"1.0\"?><FileZilla3><Pass encoding=\"base64\">bWFkZQ==</Pass></FileZilla3>".into(), Some((login, High))),
+            ("/config/secrets.yml", "production:\n  secret_key_base: 6d6164652d75702d\n".into(), Some((settings, High))),
+            ("/config/secrets.yml", "production:\n  secret_key_base: <%= ENV[\"SECRET_KEY_BASE\"] %>\n".into(), None),
+            ("/group_vars/all.yml", "mysql_root_password: \"made-up-word\"\n".into(), Some((settings, High))),
+            ("/group_vars/all.yml", "mysql_root_password: \"{{ vault_password }}\"\n".into(), None),
+            ("/config/navigation.yml", "password: made-up-word\n".into(), None),
+            ("/credentials.xml", "<?xml version='1.1'?>\n<com.cloudbees.plugins.credentials.SystemCredentialsProvider plugin=\"a\">".into(), Some(("Credentials of Jenkins exposed", High))),
+            ("/credentials.xml", "<credentials><a/></credentials>".into(), None),
+            ("/deploy.ppk", "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n".into(), Some(("Private key of PuTTY exposed", High))),
+            ("/deploy.ppk", "A key goes here.\n".into(), None),
+            ("/.ssh/authorized_keys", format!("# deploy\n{key}\n"), Some((ssh, Medium))),
+            ("/root/.ssh/known_hosts", format!("192.0.2.7 {key}\n"), Some((ssh, Medium))),
+            ("/.ssh/config", "Host shop\n  HostName 192.0.2.7\n".into(), Some((ssh, Medium))),
+            ("/ann.pub", format!("{key}\n"), None),
+            ("/.htdigest", "ann:shop:0123456789abcdef0123456789abcdee\n".into(), Some((hashes, High))),
+            ("/sums.txt", "a:b:0123456789abcdef0123456789abcdee\n".into(), None),
+            ("/backup.ldif", "dn: uid=ann,dc=example,dc=com\nuserPassword:: e1NTSEF9bm90LWE=\n".into(), Some((hashes, High))),
+            ("/backup.ldif", "dn: uid=ann,dc=example,dc=com\nmail: ann@example.com\n".into(), None),
+            ("/crontab", "SHELL=/bin/sh\n*/5 * * * * www-data /srv/shop/cron.php\n".into(), Some((DEPLOYMENT, Low))),
+            ("/crontab", "This page explains the five fields.\n".into(), None),
+            ("/sql/pay.sql", "CREATE OR REPLACE FUNCTION pay(id int) RETURNS void AS $$\n".into(), Some(("Database schema exposed", Low))),
+            ("/sql/pay.sql", "SELECT 1;\n".into(), None),
+            // A log in each form.
+            ("/logs/u_ex261228.log", "#Software: Microsoft Internet Information Services 10.0\r\n#Version: 1.0\r\n#Fields: date time c-ip\r\n".into(), Some((log, Medium))),
+            ("/logs/app.log", line("2026-12-28 10:15:AT  INFO 4821 --- [nio-8080-exec-1] c.e.shop.Order : paid"), Some((log, Medium))),
+            ("/app.log.1", line("2026-12-28 10:15:AT INFO [http-8080-1] com.example.Order - paid").replace('.', ","), Some((log, Medium))),
+            ("/debug.log", line("2026-12-28T10:15:ATZ - shop.orders - INFO - paid"), Some((log, Medium))),
+            ("/shop.log", line("{\"level\":\"INFO\",\"time\":\"2026-12-28T10:15:ATZ\",\"msg\":\"paid\"}"), Some((log, Medium))),
+            ("/shop.log", line("INFO:shop.orders:paid"), None),
+            ("/server.log", "[28/Dec/2026 10:15:30] \"GET /orders/7 HTTP/1.1\" 200 512\n".into(), Some((log, Medium))),
+            ("/var/log/auth.log", "Dec 28 10:15:30 shop-1 sshd[4821]: Accepted publickey for deploy\n".into(), Some((log, Medium))),
+            ("/runtime/logs/app.log", "2026-12-28 10:15:30 [192.0.2.7][-][-][error][yii\\db\\Exception] x\n".into(), Some((log, Medium))),
+            ("/logs/catalina.out", "28-Dec-2026 10:15:30.123 INFO [main] org.apache.catalina.startup.Catalina.start x\n".into(), Some((log, Medium))),
+            ("/ship.log", "2026-12-28 10:15:30 Lisbon to Porto\n".into(), None),
+            ("/times.txt", line("2026-12-28 10:15:AT INFO at gate 7"), None),
+        ] {
+            let response = &[("content-type", "application/octet-stream")];
+            let asked = |path, body| Asked { path, response, body, ..ASKED };
+            check(asked(path, body.as_bytes()), expected);
+            let page = format!("<html><body><pre>{body}</pre></body></html>");
+            check(asked(path, page.as_bytes()), None);
+        }
+        let store = "Key store exposed";
+        for (path, body, expected) in [
+            (
+                "/passwords.kdbx",
+                &b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5"[..],
+                Some(("KeePass database exposed", Medium)),
+            ),
+            (
+                "/shop.jks",
+                b"\xFE\xED\xFE\xED\0\0\0\x02",
+                Some((store, Medium)),
+            ),
+            (
+                "/shop.p12",
+                b"\x30\x82\x09\xC1\x02\x01\x03\x30",
+                Some((store, Medium)),
+            ),
+            ("/shop.p12", b"\x30\x82\x09\xC1\x06\x09\x2A\x86", None),
+            ("/passwords.kdbx", b"PK\x03\x04", None),
         ] {
             let response = &[("content-type", "application/octet-stream")];
             check(

@@ -730,7 +730,10 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         Regex::new(r"(?m)^[^\s:]+:(?:\d+|\*):[^\s:]*:[^\s:]+:(.+)$").expect("valid")
     });
     static HASHES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^[^\s:]+:([^\s:]{13,})").expect("valid"));
+        LazyLock::new(|| Regex::new(r"(?m)^[^\s:]+:(?:[^\n:]+:)??([^\s:]{13,})").expect("valid"));
+    static OF_PUTTY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"Private-Lines: \d+\s+((?:[A-Za-z0-9+/=]+\s+)+)").expect("valid")
+    });
 
     let is_code = title.ends_with(" source code in response");
     let is_given = GIVEN.iter().any(|row| row.0 == title);
@@ -805,6 +808,7 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
     match title {
         "Login of a database exposed" => add(&PGPASS, 0),
         "Password hash file exposed" => add(&HASHES, 0),
+        "Private key of PuTTY exposed" => add(&OF_PUTTY, 0),
         "Kubernetes secret exposed" => {
             let mut data = ["\ndata:", "\nstringData:"].iter();
             if let Some(at) = data.find_map(|it| text.find(it)) {
