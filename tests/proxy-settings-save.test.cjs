@@ -476,3 +476,16 @@ test("settings that were not saved are unsaved on the way back to their session,
   assert.equal(f.c.proxySettingsDirty(), true, "Save and Revert are there");
   assert.equal(f.posts.length, 0);
 });
+
+// The bar with Save stays behind with the page, so OAST still said "Turn on
+// OAST" after its switch was on, and nothing told that it was not saved.
+test("the tab of Settings says that something in it is not saved", () => {
+  const read = (name) => require("node:fs").readFileSync(require("node:path").join(__dirname, "../web", name), "utf8");
+  const page = read("index.html"), styles = read("styles.css");
+  assert.match(page, /data-proxy-tab="proxy-settings">Settings <small class="match-replace-unsaved">Unsaved<\/small><\/button>/);
+  const rule = styles.match(/\.proxy-shell:not\(:has\(([^{]*)\)\) \.sub-tab \.match-replace-unsaved \{\s*display: none;/);
+  assert.ok(rule, "it is hidden while everything is saved");
+  const places = rule[1].split(",").map((place) => place.trim().split(":")[0].slice(1));
+  assert.deepEqual(places, ["proxySettingsSaveBar", "historyRetentionSave", "upstreamPeerSave"]);
+  for (const id of places) assert.match(page, new RegExp(`id="${id}"`));
+});

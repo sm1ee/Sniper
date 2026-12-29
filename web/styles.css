@@ -3278,6 +3278,11 @@ a.secondary-action {
   display: none;
 }
 
+/* The tab of Settings has the same word: its bar with Save is not on the other tabs. */
+.proxy-shell:not(:has(#proxySettingsSaveBar:not(.hidden), #historyRetentionSave:enabled, #upstreamPeerSave:enabled)) .sub-tab .match-replace-unsaved {
+  display: none;
+}
+
 /* Logger has no view strip either: it is one list to the edges. */
 .logger-shell {
   grid-template-rows: minmax(0, 1fr);
