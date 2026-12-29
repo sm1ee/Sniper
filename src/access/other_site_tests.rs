@@ -367,7 +367,7 @@ fn what_a_browser_does_with_a_cookie() {
 async fn it_finds_an_answer_that_another_site_can_read() {
     const ANY: &str = "Any site can read this answer with the person's cookies: it allows http://{random}.example.net with credentials.";
     const HELD: &str = "A page on another subdomain can read this answer with the person's cookies: it allows http://{random}.example.com with credentials. The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
-    let table: [(&str, Shop, Option<&str>, &str, &str, usize); 11] = [
+    let table: [(&str, Shop, Option<&str>, &str, &str, usize); 13] = [
         ("any", |it| me(it, true), Some(NONE), "high", ANY, 4),
         (
             "nothing says how the cookie was set",
@@ -420,6 +420,29 @@ async fn it_finds_an_answer_that_another_site_can_read() {
             "A page on another subdomain can read this answer with the person's cookies: it allows http://{random}.example.com with credentials.",
             9,
         ),
+        // A gateway allows whoever asks, and the app behind it does not.
+        (
+            "a gateway, and an app that lets one through",
+            |it| match it.is_in() && ["", "http://app.example.com"].iter().any(|own| it.origin() == *own) || it.origin().starts_with("http://app.example.com.") {
+                true => me(it, true),
+                false => (StatusCode::FORBIDDEN, allowed(it.origin(), "true"), "{}").into_response(),
+            },
+            Some(NONE),
+            "high",
+            "Another site can read this answer with the person's cookies: it allows http://app.example.com.{random}.example.net with credentials.",
+            6,
+        ),
+        (
+            "a guest for all but one",
+            |it| match it.is_in() && !["", "http://app.example.com", "null"].contains(&it.origin()) {
+                true => (allowed(it.origin(), "true"), r#"{"id":0,"email":"","plan":""}"#).into_response(),
+                false => me(it, true),
+            },
+            Some(NONE),
+            "high",
+            "Any site can read this answer with the person's cookies: it allows null with credentials.",
+            6,
+        ),
         // The cookie goes to a page of the same site alone.
         ("any, and a cookie that stays", |it| me(it, true), Some(LAX), "low", HELD, 5),
         (
@@ -448,7 +471,7 @@ async fn it_finds_an_answer_that_another_site_can_read() {
             Some(NONE),
             "high",
             ANY,
-            4,
+            5,
         ),
         // Signed out it is a page to sign in on, with 200.
         (
@@ -589,7 +612,7 @@ async fn it_finds_nothing_where_no_other_site_can() {
         (
             "it looks where a request comes from",
             |it| match it.header("sec-fetch-site") {
-                "cross-site" => (allowed(it.origin(), "true"), StatusCode::FORBIDDEN).into_response(),
+                "cross-site" | "same-site" => (allowed(it.origin(), "true"), StatusCode::FORBIDDEN).into_response(),
                 _ => me(it, true),
             },
             Some(NONE),
@@ -620,7 +643,7 @@ async fn it_finds_nothing_where_no_other_site_can() {
         (
             "it says another thing each time",
             |it| {
-                let body = format!(r#"{{"word":"{}"}}"#, ["pear", "plum", "fig", "lime", "kiwi", "date", "melon"][it.count % 7]);
+                let body = format!(r#"{{"word":"{}"}}"#, "pear ".repeat(it.count + 1));
                 (allowed(it.origin(), "true"), body).into_response()
             },
             Some(NONE),

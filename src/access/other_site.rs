@@ -996,7 +996,8 @@ impl Run {
         let script = script.map(|origin| (How::Runs, origin));
         let asks = if is_socket { How::Opens } else { How::Reads };
         let tries = script.chain(origins.iter().map(|origin| (asks, origin)));
-        let mut found = None;
+        let mut own = [Arc::clone(&first), Arc::clone(&first)];
+        let (mut found, mut other) = (None, None);
         for (how, origin) in tries {
             let (row, without) = self.send_from(how, origin, |_| true).await?;
             let Some(got) = gets(how, &row, origin) else {
@@ -1005,12 +1006,20 @@ impl Run {
             // It is a script for everybody, and may have nothing in it.
             let is_nobodys = how == How::Runs
                 && judged([&nobody, &nobody], &row, false).await.0 == Verdict::Same;
-            if !is_nobodys {
-                found = Some((how, origin, row, without, got));
+            if is_nobodys {
+                continue;
+            }
+            // A gateway allows whoever asks, and the app behind it may not.
+            let is_own = self.is_own(&mut own, &row).await?;
+            let allowed = (how, origin, row, without, got);
+            if is_own {
+                found = Some(allowed);
                 break;
             }
+            other.get_or_insert(allowed);
         }
-        let Some((how, mut origin, mut row, mut without, mut got)) = found else {
+        let is_own = found.is_some();
+        let Some((how, mut origin, mut row, mut without, mut got)) = found.or(other) else {
             // An ended session and a server that is down allow nothing either.
             if let Err(said) = self.send_as_it_is().await? {
                 return Ok(said);
@@ -1020,8 +1029,8 @@ impl Run {
             let says = format!("None of {count} origins of another site {what}.");
             return Ok(Said::new(Came::NotFound, says));
         };
-        let cookies = match origin.is_same_site {
-            // They all go along from there.
+        let cookies = match origin.is_same_site || !is_own {
+            // They all go along from there, or it got nothing by them.
             true => Vec::new(),
             false => self.plan.cookies.clone(),
         };
@@ -1036,7 +1045,6 @@ impl Run {
             signs_in: false,
             goes: Goes::Unknown,
         };
-        let mut own = [Arc::clone(&first), Arc::clone(&first)];
         let mut enough = None;
         for (stays, needs) in [
             ([&held[..], &unsure].concat(), None),
@@ -1050,7 +1058,8 @@ impl Run {
                 continue;
             }
             let (its, _) = self.send_from(how, origin, has).await?;
-            if gets(how, &its, origin).is_some() && self.is_own(&mut own, &its).await? {
+            let is_got = gets(how, &its, origin).is_some();
+            if is_got && self.is_own(&mut own, &its).await? {
                 enough = Some((its, needs));
                 break;
             }
@@ -1098,7 +1107,7 @@ impl Run {
             return Ok(Said::new(came, says).by(&row));
         }
         let (verdict, why) = judged(own, &row, false).await;
-        if verdict != Verdict::Same {
+        if verdict != Verdict::Same || !is_own {
             let answers = match row.status == first.status {
                 true => "gives another answer".to_string(),
                 false => format!("answers {}", status(&row)),
