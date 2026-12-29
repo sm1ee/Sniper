@@ -329,6 +329,12 @@ impl Response {
         }
     }
 
+    /// Whether the body came to its end. A stream of HTTP/2 that its server
+    /// cancelled has no more frames either, and did not.
+    pub fn is_end_stream(&self) -> bool {
+        http_body::Body::is_end_stream(self.res.body())
+    }
+
     /// The next frame of the body. `chunk` passes over the trailers.
     pub async fn frame(&mut self) -> Option<crate::Result<http_body::Frame<Bytes>>> {
         use http_body_util::BodyExt;
