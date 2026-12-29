@@ -2106,7 +2106,7 @@ function bindEvents() {
     if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
     if (event.target.closest?.("[data-show-certificate]")) {
       openDisplaySettingsModal();
-      // The section below this button is out of view as Settings opens.
+      // Its section is the one to read, not the first of Settings.
       els.openCertFolderButton.focus();
     }
     if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();

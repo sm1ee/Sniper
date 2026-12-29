@@ -510,7 +510,7 @@
                   </div>
                 </header>
                 <div id="tcpStreamSurface" class="tcp-stream-surface">
-                  <div class="tcp-conversation" id="tcpStreamBytes" tabindex="0" aria-label="Captured TCP bytes">Select a connection</div>
+                  <div class="tcp-conversation is-empty" id="tcpStreamBytes" tabindex="0" aria-label="Captured TCP bytes">Select a connection</div>
                   <div id="tcpInterceptHistory" class="tcp-intercept-history"></div>
                   <footer class="pane-footer" id="tcpStreamMeta"></footer>
                 </div>
@@ -2220,6 +2220,28 @@
                 <dd id="proxySettingsStartupPath">Loading…</dd>
               </dl>
             </section>
+<section class="filter-group filter-group-wide">
+              <div class="filter-group-header">
+                <h3>Certificate authority</h3>
+                <div class="filter-group-actions">
+                  <button class="secondary-action" id="openCertFolderButton" type="button">Open folder</button>
+                </div>
+              </div>
+              <p class="modal-copy">Trust this CA to read HTTPS traffic. A device that uses the proxy gets it from the certificate page.</p>
+
+              <dl class="modal-list">
+                <dt>Common name</dt>
+                <dd id="certificateName">Loading…</dd>
+                <dt>Valid until</dt>
+                <dd id="certificateExpiry">Loading…</dd>
+                <dt>PEM file</dt>
+                <dd id="certificatePemPath">Loading…</dd>
+                <dt>DER file</dt>
+                <dd id="certificateDerPath">Loading…</dd>
+                <dt>Certificate page</dt>
+                <dd id="certificatePage">Loading…</dd>
+              </dl>
+            </section>
 <section class="filter-group">
               <h3>Command line</h3>
               <p class="modal-copy">Use sniper-cli in a terminal.</p>
@@ -2250,28 +2272,6 @@
               <button class="secondary-action hidden" id="vulndataRescan" type="button">Rescan</button>
               <p class="modal-copy settings-inline-status" id="vulndataMessage" role="status" aria-live="polite"></p>
               <input class="hidden" id="vulndataImportFile" type="file" multiple accept=".json,.csv,.gz,application/json,text/csv,application/gzip" />
-            </section>
-<section class="filter-group filter-group-wide">
-              <div class="filter-group-header">
-                <h3>Certificate authority</h3>
-                <div class="filter-group-actions">
-                  <button class="secondary-action" id="openCertFolderButton" type="button">Open folder</button>
-                </div>
-              </div>
-              <p class="modal-copy">Trust this CA to read HTTPS traffic. A device that uses the proxy gets it from the certificate page.</p>
-
-              <dl class="modal-list">
-                <dt>Common name</dt>
-                <dd id="certificateName">Loading…</dd>
-                <dt>Valid until</dt>
-                <dd id="certificateExpiry">Loading…</dd>
-                <dt>PEM file</dt>
-                <dd id="certificatePemPath">Loading…</dd>
-                <dt>DER file</dt>
-                <dd id="certificateDerPath">Loading…</dd>
-                <dt>Certificate page</dt>
-                <dd id="certificatePage">Loading…</dd>
-              </dl>
             </section>
           </div>
           <div class="display-settings-grid" id="settingsDisplayPanel" data-settings-panel="display" role="tabpanel" aria-labelledby="settingsDisplayTab">
