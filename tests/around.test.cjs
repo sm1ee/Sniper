@@ -52,20 +52,28 @@ class Node {
 }
 
 async function dialog(answer, preview = () => plan) {
-  const it = { asked: [], opened: [], found: [], closes: 0 };
+  const it = { asked: [], opened: [], found: [], runs: [], ids: 0, closes: 0 };
   open({
     document: { createElement: (tag) => new Node(tag) }, formatSize,
     sessionId: () => "s1",
-    request: async (to, { body, signal }) => {
+    newId: () => `run-${it.ids += 1}`,
+    request: async (to, { method, headers, body, signal }) => {
+      // How far a run is, and Stop.
+      if (to.startsWith("/api/access/runs/")) {
+        it.runs.push([method, to]);
+        if (method === "POST") it.stopped();
+        return { ok: true, json: async () => ({ sent: 42, waits: false }) };
+      }
       const asked = JSON.parse(body);
       it.asked.push([to, asked]);
+      it.run = headers["x-sniper-run"];
       it.signal = signal;
       const given = await (asked.preview ? preview : answer)(asked, signal);
       return given.ok === undefined ? { ok: true, json: async () => given } : given;
     },
     openDialog: (backdrop, onClose) => {
       it.page = backdrop;
-      return () => { it.closes += 1; onClose(); };
+      return it.close = () => { it.closes += 1; onClose(); };
     },
     openRow: (id) => it.opened.push(id),
     askForFinding: (...what) => it.found.push(what),
@@ -87,19 +95,23 @@ test("it counts first, sends once, and lists only what got through", async () =>
   assert.deepEqual(it.asked[1], ["/api/access/around", { session_id: "s1", request: "r7", preview: false }]);
   assert.equal(it.lines()[1], found.says);
   const ways = ["//admin/users · 200 · 51 B · Same as #3", "X-Rewrite-URL: /admin/users · 200 · 51 B"];
-  assert.deepEqual(it.buttons(), [...ways, "Close", "Add finding…"]);
+  assert.deepEqual(it.buttons(), [...ways, "Try again", "Close", "Add finding…"]);
+  // The same again, in the same window.
+  const again = it.submit();
+  assert.deepEqual([it.lines()[1], it.page.all("div").at(-1).hidden], ["0 of at most 50 requests", true]);
+  assert.deepEqual(it.page.all("form")[0].children[2].children.map((node) => node.textContent), ["Stop", "Try"]);
+  await again;
+  assert.deepEqual([it.asked[2], it.lines()[1]], [it.asked[1], found.says]);
   it.button(ways[1]).listeners.click();
   assert.deepEqual([it.opened, it.closes], [["r12"], 1]);
   it.button("Add finding…").listeners.click();
   assert.deepEqual(it.found, [["r9", finding(found, formatSize)]]);
-  await it.submit();
-  assert.equal(it.asked.length, 2);
 });
 
 test("nothing is offered where nothing got through, and an error is said", async () => {
   const none = await dialog(() => ({ ...plan, says: "24 ways, all refused.", answers: [] }));
   await none.submit();
-  assert.deepEqual([none.lines()[1], none.buttons()], ["24 ways, all refused.", ["Close"]]);
+  assert.deepEqual([none.lines()[1], none.buttons()], ["24 ways, all refused.", ["Try again", "Close"]]);
 
   const refused = await dialog(() => found, () => ({ ok: false, text: async () => "shop.example.com is outside Scope." }));
   assert.equal(refused.lines()[1], "shop.example.com is outside Scope.");
@@ -111,11 +123,24 @@ test("nothing is offered where nothing got through, and an error is said", async
     signal.addEventListener("abort", () => failed(new Error("aborted")));
   }));
   await it.submit();
-  assert.equal(it.lines()[1], "Sending…");
-  it.button("Stop").listeners.click();
+  assert.equal(it.lines()[1], "0 of at most 50 requests");
+  it.close();
   await settle();
   assert.equal(it.signal.aborted, true);
-  assert.equal(it.lines()[1], "Sending…");
+  assert.equal(it.lines()[1], "0 of at most 50 requests");
+});
+
+test("Stop asks for what got through by then, and the window shows it", async () => {
+  let done;
+  const it = await dialog(() => new Promise((answer) => { done = answer; }));
+  const says = "Stopped after 43 requests. 2 got through.";
+  it.stopped = () => done({ ...found, says });
+  await it.submit();
+  it.button("Stop").listeners.click();
+  await settle();
+  assert.deepEqual(it.runs, [["POST", `/api/access/runs/${it.run}`]]);
+  assert.deepEqual([it.signal.aborted, it.closes, it.lines()[1]], [false, 0, says]);
+  assert.ok(it.button("Add finding…"));
 });
 
 test("the menu has it for the row it is opened on", () => {

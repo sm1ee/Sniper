@@ -35,10 +35,11 @@
     says.setAttribute("role", "status");
     ways.hidden = true;
     body.append(what, says, ways);
-    const send = button("primary-action", "Try"), cancel = button("secondary-action", "Cancel", () => close());
+    const send = button("primary-action", "Try"), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     send.disabled = true;
     footer.append(cancel, send);
+    let plan = null, run = null;
     const going = new AbortController();
     const dismiss = app.openDialog(backdrop, () => going.abort());
     const close = () => dismiss();
@@ -51,10 +52,11 @@
     // The answer, or nothing when it is said why there is none.
     async function ask(preview) {
       try {
-        const response = await app.request("/api/access/around", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: session, request: id, preview }), signal: going.signal,
-        });
+        const path = "/api/access/around", body = { session_id: session, request: id, preview };
+        if (!preview) run = root.SniperAtOnce.ask(app, { path, body, signal: going.signal, says, planned: plan.planned });
+        const response = await (run?.answer ?? app.request(path, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: going.signal,
+        }));
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send it. Try again.");
         return await response.json();
       } catch (error) {
@@ -86,18 +88,26 @@
       event.preventDefault();
       if (send.disabled) return;
       send.disabled = true;
+      send.className = "primary-action";
+      send.textContent = "Try";
+      ways.hidden = true;
+      footer.replaceChildren(cancel, send);
       cancel.textContent = "Stop";
-      say("Sending…");
       const result = await ask(false);
+      run = null;
       if (going.signal.aborted) return;
       cancel.textContent = "Close";
-      footer.replaceChildren(cancel);
+      send.disabled = false;
+      send.className = "secondary-action run-again";
+      send.textContent = "Try again";
+      footer.replaceChildren(send, cancel);
       cancel.focus();
       if (result) draw(result);
     });
     cancel.focus();
-    return ask(true).then((plan) => {
-      if (!plan) return;
+    return ask(true).then((counted) => {
+      if (!counted) return;
+      plan = counted;
       what.textContent = refusalLine(plan);
       say(sendsLine(plan));
       send.disabled = false;
