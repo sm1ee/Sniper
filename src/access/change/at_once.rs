@@ -183,7 +183,7 @@ fn with_moved(judged: Option<Judged>, moved: Vec<Moved>) -> Judged {
 }
 
 /// As `changeLine` in web/check-change.js.
-pub(super) fn line(change: &Seen) -> String {
+fn line(change: &Seen) -> String {
     let Seen { at, old, new, .. } = change;
     let at = if at.is_empty() { "body" } else { at };
     let short = |value: &str| match value.char_indices().nth(LONGEST_SAID) {
@@ -269,7 +269,7 @@ async fn go(sends: Vec<AtOnceRequest>, looking: &mut Looking) -> (Option<SentAtO
         .flat_map(|it| values_sent(&it.request))
         .collect();
     let wrote = sends.iter().flat_map(|it| forged::all_sent(&it.request));
-    let wrote = wrote.map(|it| it.1).collect::<Vec<_>>().join("\n");
+    let wrote = wrote.map(|it| it.1).collect();
     let by_agent = sender.agent.is_some();
     let sent = at_once::send(&sender.state, &sender.session, sends, by_agent).await;
     let went = sent.answers.iter().map(|kind| kind.transaction_ids.len());

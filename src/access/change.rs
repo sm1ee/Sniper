@@ -61,7 +61,7 @@ const MOST_OTHERS: usize = 50;
 /// The queries of GraphQL whose bodies are read to list each once.
 const MOST_QUERIES: usize = 200;
 /// Two looks, the write, and a look, and another where that shows no change, or
-/// one that has to be there still.
+/// one of another site, which has to be there still.
 const SENDS: usize = 5;
 /// A queue or a cache can take a moment after the server has said yes.
 const LATER: Duration = Duration::from_secs(2);
@@ -410,6 +410,9 @@ pub enum Outcome {
     Unclear,
     /// It stopped before the write.
     NotSent,
+    /// It went out as another site: `why` and the changes say what came of it, and
+    /// whether that is a bug is for who reads them.
+    Sent,
 }
 
 /// What the owner is given now in place of what it was.
@@ -444,8 +447,7 @@ struct Judged {
     /// The fields of `also` that took effect.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     set: Vec<String>,
-    /// What it says is held to a later look: this one can be an old page, or show
-    /// what another site did, which can be there once.
+    /// What it says is held to a later look: this one can be an old page.
     #[serde(skip)]
     may_come: bool,
 }
@@ -576,11 +578,21 @@ fn judge(
     write: &EditableRequest,
     has_others_token: bool,
 ) -> Judged {
+    let sent = values_sent(write);
+    let unchanged = || answered(answer, has_others_token, &sent, looks[1]);
+    looked(looks, &sent, unchanged)
+}
+
+/// What the looks say, or `unchanged` where they show no change.
+fn looked(
+    looks: [&TransactionRecord; 3],
+    sent: &[Leaf],
+    unchanged: impl FnOnce() -> Judged,
+) -> Judged {
     /// The write and two looks: each can be counted.
     const SENT_SINCE: f64 = 3.0;
-    let sent = values_sent(write);
-    let (judged, mut moved) = seen(looks, &sent);
-    let judged = judged.unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]));
+    let (judged, mut moved) = seen(looks, sent);
+    let judged = judged.unwrap_or_else(unchanged);
     moved.retain(|it| it.now.abs() > SENT_SINCE * it.by_itself.abs());
     if judged.verdict != Outcome::Unchanged || moved.is_empty() {
         return judged;
@@ -856,9 +868,10 @@ fn every_value(write: &EditableRequest) -> Vec<Leaf> {
             value.iter().for_each(|it| leaves(&name, it, &mut found));
         }
     } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
-        // Its text stands in no answer.
-        if body["query"].is_string() && body["variables"].is_object() {
-            body = body["variables"].take();
+        // Its text stands in no answer. A token can stand beside the variables.
+        let is_graphql = body["query"].is_string() && body["variables"].is_object();
+        if let Some(body) = body.as_object_mut().filter(|_| is_graphql) {
+            body.retain(|it, _| !matches!(&**it, "query" | "operationName" | "extensions"));
         }
         leaves("", &body, &mut found);
     } else if let Some(kind) = write.content_type() {
@@ -965,7 +978,7 @@ struct Looking {
     /// What to say of its sign-in, where that is a newer one.
     renewed: Option<String>,
     /// The values of the write, which are no secret to who typed them.
-    wrote: String,
+    wrote: Vec<String>,
     /// All that went out for the check.
     rows: Vec<Row>,
 }
@@ -1001,7 +1014,7 @@ impl Looking {
             asks,
             captured,
             renewed,
-            wrote: String::new(),
+            wrote: Vec::new(),
             rows: Vec::new(),
         })
     }
@@ -1130,9 +1143,9 @@ impl Looking {
         };
         // A key in a page or in a URL often has no name beside it.
         let is_made = |word: &str| {
-            !forged::may_know("", word)
+            forged::is_made_up(word)
                 && word.contains(|it: char| it.is_ascii_alphabetic())
-                && !self.wrote.contains(word)
+                && !self.wrote.iter().any(|it| it.contains(word))
         };
         for change in changes {
             let name = change.at.rsplit('.').next().unwrap_or_default();
@@ -1173,8 +1186,8 @@ impl CheckChange {
         }
         let answer = answer.ok();
         let is_as_written = self.account.is_none() && !self.signed_out;
-        let forged = plan.forged;
-        let (kept, rule) = match &forged {
+        let is_forged = plan.forged.is_some();
+        let (kept, rule) = match &plan.forged {
             Some(forged) => {
                 // A row without an answer has the request too.
                 let went = looking.rows.last().and_then(|it| it.request);
@@ -1192,22 +1205,15 @@ impl CheckChange {
         let is_own = is_same_account(&looking.asks.request.headers, &write.request.headers);
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
         let also = Arc::new(self.also.clone());
-        let owner = forged.map(|it| Arc::new((looking.asks.request.headers.clone(), it)));
         let wrote = forged::all_sent(&write).into_iter().map(|it| it.1);
-        looking.wrote = wrote.collect::<Vec<_>>().join("\n");
+        looking.wrote = wrote.collect();
         let judge = move |looks: [&TransactionRecord; 3], first: Option<&Judged>| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
-            let judged = match kept {
+            match kept {
+                false => Judged::unclear(rule),
+                true if is_forged => forged::judge(looks, &write, first),
                 true if also.is_empty() => judge(looks, answer, &write, has_token),
                 true => also::judge(looks, answer, &write, has_token, &also, is_own),
-                false => return Judged::unclear(rule),
-            };
-            match &owner {
-                Some(its) if shows_nothing(looks[2], looks[1]).is_none() || is_gone(looks[2]) => {
-                    forged::held(judged, first, looks, &its.0, answer, &write, &its.1)
-                }
-                // A look that failed has its own reason.
-                _ => judged,
             }
         };
         let again = judge.clone();
@@ -1216,6 +1222,8 @@ impl CheckChange {
             .await;
         let may_come = match judged.verdict {
             Outcome::Unchanged => true,
+            // The page of the person who sent it can show once what it refused.
+            Outcome::Changed => is_forged,
             Outcome::Unclear => is_accepted || judged.may_come,
             _ => judged.may_come,
         };
@@ -1290,18 +1298,20 @@ async fn checked(
     wait_for(state, session, headers, CHANGE_NOTE, |sender| async move {
         let look = plan.looks.first().ok_or(NO_LOOK)?;
         let mut looking = Looking::at(look, &plan.place, sender).await?;
-        let forged = plan.forged.clone();
-        let judged = asked.go(plan, &mut looking).await;
-        let mut answer = serde_json::json!(judged);
+        let (forged, look) = (plan.forged.clone(), look.clone());
+        let mut judged = asked.go(plan, &mut looking).await;
         let write = looking.rows.iter().find(|row| row.does == "write");
-        let write = write.and_then(|row| row.request);
-        if let (Some(forged), Some(write)) = (forged, write) {
-            if judged.verdict == Outcome::Changed {
-                let session = &looking.sender.session;
-                answer["finding"] = serde_json::json!(forged.list(session, write, &judged).await);
-                answer["severity"] = serde_json::json!(forged.severity);
-            }
-            answer["went"] = forged.went.into();
+        let write = write.and_then(|row| Some((row.request?, row.why.is_none())));
+        let mut went = None;
+        if let (Some(forged), Some((write, has_answer))) = (forged, write) {
+            let write = looking.sender.session.store.get(write).await;
+            let write = write.filter(|_| has_answer);
+            judged = forged.told(judged, write.as_ref(), &look);
+            went = Some(forged.went);
+        }
+        let mut answer = serde_json::json!(judged);
+        if let Some(went) = went {
+            answer["went"] = went.into();
         }
         if let Some(renewed) = looking.renewed.take() {
             answer["renewed"] = renewed.into();

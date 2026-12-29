@@ -14307,6 +14307,7 @@ mod tests {
         assert!(detail.contains(without), "{detail}");
         let (_, _, status, text) = it.asked("POST", path, forged, super::Answer::Send).await;
         assert_eq!((status, sent()), (200, 2), "{text}");
+        assert!(text.contains("\"verdict\":\"sent\""), "{text}");
 
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;

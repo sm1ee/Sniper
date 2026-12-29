@@ -1,8 +1,8 @@
 // Check change: the dialog of Replay for one write as another account or as
 // another site, with a GET, or a query of GraphQL, before and after it that tells
 // whether it took effect. The server sends them and judges (src/access/change.rs),
-// and lists by itself what another site can change. "Also send"
-// has the fields that the look shows and the write does not have.
+// and of another site it only says what came of it. "Also send" has the fields that
+// the look shows and the write does not have.
 (function (root) {
   "use strict";
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
@@ -36,15 +36,15 @@
   }
 
   // What a finding of it says, for the person to change.
-  function finding({ changes, more, sent, set }, summary, whom) {
+  function finding({ verdict, why, went, changes, more, sent, set }, summary, whom) {
     const numbers = (does) => sent.filter((row) => row.does === does && row.number).map((row) => `#${row.number}`).join(", ");
+    const all = [...changes.map(changeLine), ...(more ? [`${more} more`] : [])];
+    const rows = `Write: ${numbers("write")}. Looks: ${numbers("look")}.`;
+    if (verdict === "sent") return { title: "Any site can make this change", note: [why, ...all, went, rows].filter(Boolean).join("\n") };
     return {
       title: `${summary.split("?")[0]} ${set ? `sets ${set.join(", ")}` : "takes effect"}${whom}`,
       severity: "high",
-      note: [
-        ...changes.map(changeLine), ...(more ? [`${more} more`] : []),
-        `Write: ${numbers("write")}. Looks: ${numbers("look")}.`,
-      ].join("\n"),
+      note: [...all, rows].join("\n"),
     };
   }
 
@@ -253,14 +253,10 @@
       if (isDone) cancel.focus();
       if (error) return draw({ line: error.message, warns: true });
       draw({ line: resultLine(result), warns: result.verdict === "not_sent", result });
-      if (result.finding) footer.append(button("primary-action", "Open in Findings", () => {
-        close();
-        app.openFinding(result.finding);
-      }));
-      if (result.verdict !== "changed" || name.another_site) return;
+      if (!["changed", "sent"].includes(result.verdict)) return;
       const write = result.sent.find((row) => row.does === "write").request;
       const sender = name.as ? ` as ${name.as}` : name.signed_out ? " signed out" : "";
-      footer.append(button("primary-action", "Add finding…", () => {
+      footer.append(button(result.verdict === "sent" ? "secondary-action" : "primary-action", "Add finding…", () => {
         close();
         app.askForFinding(write, finding(result, summary, sender));
       }));

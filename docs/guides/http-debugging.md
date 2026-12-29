@@ -872,38 +872,35 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 
 #### As another site
 
-**Another site** in **Send as** tells whether a page of any site can have the person's
-browser make the same change (CSRF). It is there for a POST that a cookie signs in.
+**Another site** in **Send as** shows what happens when a page of any site has the person's
+browser send the write (CSRF). It is there for a POST that a cookie signs in.
 
 The write goes out once, as such a page can send it: with the cookies that a browser
 sends from there, an `Origin` of another site and no `Referer`. JSON goes as
-`text/plain`, with the same bytes. An `Authorization` of Basic, Digest, NTLM or Negotiate
-goes along, as a browser keeps it and sends it by itself with a form that opens the page. The
-query and the body go as you wrote them, with a token against forgery too: without a part
-of it, a delete can be one of all. Only the app's own headers stay behind. The dialog names
-them before the write goes out, and says that JSON goes as `text/plain`.
+`text/plain`, with the same bytes: a server that reads only JSON sees an empty body. An
+`Authorization` of Basic, Digest, NTLM or Negotiate goes along, as a browser keeps it and
+sends it by itself with a form that opens the page. The query and the body go as you wrote
+them, with a token against forgery too: without a part of it, a delete can be one of all.
+Only the app's own headers stay behind. The dialog says all this before the write goes out.
 
-Nothing goes out for a PUT, PATCH or DELETE or a body of another type, since a browser
-asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `Strict`.
+Nothing goes out for:
 
-**Changed** is a finding: High where HTTP has the cookie set with `SameSite=None`,
-Medium where it has no `Set-Cookie` of it or one without `SameSite`, which Chrome sends
-from another site only with a form, for two minutes after it was set. The change has to be
-there two seconds later too, since a page can show once what it refused, in its form or in a
-message. It has to have a whole value that was sent, such as the address in its field or a
-new comment, or the thing is gone, or a word such as "open" gave way to what the path or
-the body asks for. These are **Unclear**:
+- a PUT, PATCH or DELETE or a body of another type, since a browser asks the server first;
+- a cookie that HTTP has with `SameSite=Lax` or `Strict`;
+- a write with `Idempotency-Key`, `If-Match`, `If-Unmodified-Since` or a header that
+  changes the method. Such a page cannot send them, and without them the server can do more.
 
-- a change that has nothing of what was sent, as somebody else can have made it;
-- a longer text that quotes what was sent, as a log does with what was refused;
-- a change after an answer that says no;
-- no change, where a header or a cookie stayed behind or JSON went as `text/plain`;
-- the change of a write with a password, a code, a token or another value that looks made
-  up, and that no page shows. The result names them: another site can do the same only if
-  it can know or choose them. Take a token out of the request to see whether the server
-  asks for it.
+There is no verdict, and no finding by itself. The result says:
 
-**Retest** is not there for this finding: it would send the write again.
+- what the write was answered: `The write answers 302 to /account.`;
+- what changed, and is there two seconds later too: `email: ada@example.com →
+  eve@example.com`, or `Nothing changed in /account.`;
+- what such a page has to know or cannot send: `Another site has to know _token. It went
+  without x-team.` It names each value that is no plain word, short number, address or date.
+
+If any site can make the change, **Add finding…** starts a finding with all this, and you
+choose its severity. To see whether the server asks for a token, take it out of the request
+and send it again.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run

@@ -563,19 +563,33 @@ async fn the_write_of_a_tab_goes_out_as_another_site() {
     let lists = [&as_site[..], &["--dry-run"]].concat();
     let lists = fixture.command(&lists).await.unwrap();
     assert_eq!(data(&lists)["looks"][0]["number"], 1, "{lists}");
-    let goes = "It goes as text/plain, without authorization.";
+    let goes = "It goes without authorization, and as text/plain: a server that reads only JSON sees an empty body.";
     assert_eq!(data(&lists)["goes"], goes, "{lists}");
     assert_eq!(sent(), 0);
 
     let input = json!({ "tab_id": tab, "as_another_site": true }).to_string();
     let call = ["call", "access.change", "--input", &input];
-    let changed = fixture.command(&call).await.unwrap();
-    let changed = data(&changed);
-    assert_eq!((&changed["verdict"], sent()), (&json!("changed"), 1));
-    assert_eq!(changed["severity"], "medium", "{changed}");
-    let went = "It went as text/plain, without authorization. HTTP has no Set-Cookie of session, so whether a browser sends it from another site is not known.";
-    assert_eq!(changed["went"], went);
-    let id = changed["finding"].as_str().unwrap();
+    let told = fixture.command(&call).await.unwrap();
+    let told = data(&told);
+    assert_eq!((&told["verdict"], sent()), (&json!("sent"), 1));
+    assert_eq!(told["why"], "The write answers 200.", "{told}");
+    let change = json!([{ "at": "name", "old": "\"ada\"", "new": "\"eve\"" }]);
+    assert_eq!(told["changes"], change);
+    let went = "It went without authorization, and as text/plain. HTTP has no Set-Cookie of session, so whether a browser sends it from another site is not known.";
+    assert_eq!(told["went"], went);
+    let listed = fixture.command(&["findings", "count"]).await.unwrap();
+    assert_eq!(data(&listed)["count"], 0, "{listed}");
+
+    // One of the person, as those that older versions wrote, is never sent again.
+    let row = &told["sent"][2];
+    assert_eq!(row["does"], "write");
+    let finding = json!({ "session_id": told["session_id"], "record_id": row["request"], "title": "Any site can make this change", "severity": "low", "detail": "" });
+    let to = format!("{}/api/findings", fixture.api);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let added = client.post(to).json(&finding).send().await.unwrap();
+    assert!(added.status().is_success());
+    let listed = fixture.command(&["findings", "list"]).await.unwrap();
+    let id = data(&listed)[0]["id"].as_str().unwrap();
     let retest = fixture.command(&["findings", "retest", "--id", id]).await;
     let retest = retest.unwrap_err();
     assert!(retest.contains("no control request"), "{retest}");

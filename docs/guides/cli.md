@@ -214,8 +214,9 @@ or a WebSocket. `came` is `found`, `not_found` or `unclear`, and `says` is the r
 
 `access change --tab-id <tab-id> --as-another-site` is **Another site** in
 [Check change](http-debugging.md#as-another-site), for a POST that a cookie signs in.
-`goes` of `--dry-run` says how the write goes and what stays behind, `went` how it went,
-and `finding` is the one that it wrote.
+`goes` of `--dry-run` says how the write goes and what stays behind, and `went` how it
+went. `verdict` is `sent`, and `why` and `changes` say what came of it. It writes no
+finding.
 
 `access token --request <id or number>` is **Check token…** in the
 [same menu](http-debugging.md#checking-the-token-of-a-request), for a GET or HEAD that a
