@@ -250,6 +250,8 @@ struct Values {
     inputs: Vec<Input>,
     /// The names of those that are left out.
     left_out: Vec<String>,
+    /// And of those that get no sign as they stand where none is put.
+    as_they_are: Vec<String>,
     /// What a server counts the wrong ones of.
     secrets: Vec<Secret>,
     signs_in: bool,
@@ -284,12 +286,14 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         pairs(&query[1..], path.len() + 1, Part::Query, &mut found);
     }
     let body = &request.body;
-    if request.body_encoding != BodyEncoding::Utf8 || body.len() > LONGEST_BODY {
-    } else if request.has_form_body() {
-        pairs(body, 0, Part::Form, &mut found);
+    let is_text = request.body_encoding == BodyEncoding::Utf8 && body.len() <= LONGEST_BODY;
     // Into a `Value`: that parse ends at 128 levels, and `strings` calls itself
     // for each of them.
-    } else if request.has_json_body() && from_str::<Value>(body).is_ok() {
+    let is_json = is_text && from_str::<Value>(body).is_ok();
+    if !is_text {
+    } else if request.has_form_body() {
+        pairs(body, 0, Part::Form, &mut found);
+    } else if request.has_json_body() && is_json {
         strings(body, "", body.trim(), &mut found);
     } else {
         let raw = |it| Input {
@@ -327,14 +331,20 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let signs_in = (signs_in_on(path) || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
     let secrets = accounts.secrets(&request.headers, &found, signs_in);
-    let mut seen = HashSet::new();
     found.retain(|it| {
         // The text of an operation is no value of it.
         let name = it.name.to_ascii_lowercase();
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
-        let is_one = !name.is_empty() && !is_an_operation;
-        is_one && (it.part != Part::Raw || is_left_out(it)) && seen.insert(it.name.clone())
+        !name.is_empty() && !is_an_operation
     });
+    let is_known = |it: &Input| it.part != Part::Raw || is_left_out(it);
+    let (mut found, mut raw): (Vec<_>, Vec<_>) = found.into_iter().partition(is_known);
+    let mut seen = HashSet::new();
+    let mut is_new = |it: &Input| seen.insert(it.name.clone());
+    found.retain(&mut is_new);
+    // What stands in an element or in a part of a form: `encoding="UTF-8"` does not.
+    let is_a_value = |it: &Input| is_json || body[..it.at.start].ends_with(['>', '\n']);
+    raw.retain(|it| is_a_value(it) && is_new(it));
     let (found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
         !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
     });
@@ -346,6 +356,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         is_guarded: writes || has_user || !secrets.is_empty(),
         inputs: found.into_iter().map(shown).collect(),
         left_out: left_out.into_iter().map(|it| shown(it).name).collect(),
+        as_they_are: raw.into_iter().map(|it| shown(it).name).collect(),
         secrets,
         signs_in,
     }
@@ -520,7 +531,7 @@ fn names_the_user(name: &str) -> bool {
 /// `any` whatever else it is.
 fn read(text: &str, any: bool) -> Vec<Input> {
     static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        let text = r#"<(?:[\w-]+:)?([\w.-]+)(?:\s[^<>]*)?>([^<>]+)<|\bname="([^"]+)"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([^\r\n]+)|([\w.-]+)["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([\w.-]+))"#;
+        let text = r#"<(?:[\w-]+:)?([\w.-]+)(?:\s[^<>]*)?>([^<>]*[^<>\s][^<>]*)<|\bname="([^"]+)"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([^\r\n]+)|([\w.-]+)["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([\w.-]+))"#;
         Regex::new(text).expect("valid")
     });
     let mut found = Vec::new();
@@ -617,7 +628,8 @@ pub(crate) struct Plan {
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
     inputs: Vec<Input>,
-    /// The names of the values that a wrong one can sign out by or lock an account.
+    /// The names of the values that a wrong one can sign out by or lock an account, and of
+    /// those that stand where no sign is put.
     not_tried: Vec<String>,
     secrets: Vec<Secret>,
     signs_in: bool,
@@ -693,23 +705,30 @@ impl CheckInputs {
         let fields = password_fields(session, &captured).await;
         let Values {
             mut inputs,
-            left_out: not_tried,
+            left_out: mut not_tried,
+            as_they_are,
             secrets,
             signs_in,
             is_guarded,
         } = inputs(&request.request, is_graphql, &fields);
         if inputs.is_empty() {
-            let are = match not_tried.len() {
-                0 => return Err("This request has no value to check.".to_string()),
-                1 => "is",
-                _ => "are",
-            };
-            return Err(format!(
-                "This request has no value to check: {} {are} left out, as a wrong one can sign \
-                 out or lock an account.",
-                listed(&not_tried)
-            ));
+            let why = [
+                (
+                    &not_tried,
+                    "left out, as a wrong one can sign out or lock an account",
+                ),
+                (&as_they_are, "not tried"),
+            ];
+            let whys = why.into_iter().filter(|(names, _)| !names.is_empty());
+            let whys = whys.map(|(names, why)| {
+                let are = if names.len() == 1 { "is" } else { "are" };
+                format!("{} {are} {why}", listed(names))
+            });
+            let whys = whys.collect::<Vec<_>>().join(", and ");
+            let colon = if whys.is_empty() { "" } else { ": " };
+            return Err(format!("This request has no value to check{colon}{whys}."));
         }
+        not_tried.extend(as_they_are);
         refuses(&secrets, &captured)?;
         // The types of GraphQL let no object stand for a text.
         let operators = !is_graphql && Self::takes_operators(&request.request);

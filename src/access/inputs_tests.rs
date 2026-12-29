@@ -1335,6 +1335,55 @@ async fn no_check_locks_an_account() {
     }
 }
 
+// A number of JSON is where the ID stands in many an API, and "Nothing reacted" was all
+// that anybody read of it.
+#[tokio::test]
+async fn a_value_that_gets_no_sign_is_named() {
+    const FORM: &str = "multipart/form-data; boundary=x1";
+    let parts =
+        "--x1\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nRed shoe\r\n--x1\r\n\
+                 Content-Disposition: form-data; name=\"photo\"; filename=\"a.txt\"\r\n\
+                 Content-Type: text/plain\r\n\r\nA shoe: red\r\n--x1--\r\n";
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<order xmlns=\"http://example.com/order\">\n  \
+               <title>Red shoe</title>\n  <text lang=\"en\">Ring twice</text>\n</order>";
+    let graphql = |variables: Value| {
+        let query = "query Shoes($first: Int, $name: String) { shoes(first: $first, name: $name, \
+                     size: 42) { id } }";
+        json!({ "query": query, "variables": variables }).to_string()
+    };
+    let (json, xml_type, gql) = ("application/json", "text/xml", "application/graphql");
+    let app = serve(|q, _| results(q)).await;
+    for (kind, body, tried, says) in [
+        (json, r#"{"productId":3,"note":"blue"}"#, "note", "productId"),
+        (json, r#"{"items":[{"id":3},{"id":4}],"note":"blue","at":[1,2],"is_new":true}"#, "note", "items.id, at"),
+        // First what a wrong one can do harm by.
+        (json, r#"{"productId":3,"note":"blue","csrf":"ab12"}"#, "note", "csrf, productId"),
+        (json, &graphql(json!({ "first": 3, "name": "Ada" })), "variables.name", "variables.first"),
+        (json, r#"{"productId":3,"qty":2}"#, "", "productId, qty are not tried"),
+        (json, r#"{"qty":2}"#, "", "qty is not tried"),
+        (json, &graphql(json!({ "first": 3 })), "", "variables.first is not tried"),
+        (json, r#"{"password":"x","qty":2}"#, "", "password is left out, as a wrong one can sign out or lock an account, and qty is not tried"),
+        (FORM, parts, "", "title, photo are not tried"),
+        (xml_type, xml, "", "title, text are not tried"),
+        // The text of an operation is no value, and neither is a text of no kind.
+        (gql, "query Shoes { shoes(first: 3, name: \"Ada\") { id } }", "", ""),
+        ("text/plain", "Dear shop: a shoe = red", "", ""),
+    ] {
+        let id = post(&app, "PUT", kind, body).await;
+        let answer = run(&app, id, json!({ "preview": true })).await;
+        let expected = match (tried, says) {
+            ("", "") => Err("400 This request has no value to check.".to_string()),
+            ("", _) => Err(format!("400 This request has no value to check: {says}.")),
+            _ => Ok((json!([tried]), json!(format!("Not tried: {says}")))),
+        };
+        let told = answer.map(|it| {
+            let last = it["tries"].as_array().and_then(|it| it.last().cloned());
+            (it["values"].clone(), last.unwrap_or_default())
+        });
+        assert_eq!(told, expected, "{body}");
+    }
+}
+
 // The same wrong password again and again is what locks an account.
 #[tokio::test]
 async fn a_sign_in_that_was_refused_is_not_sent_again() {

@@ -1083,7 +1083,8 @@ most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens 
 out: a few wrong ones can lock an account. So is a field that a captured page has as
 `type=password` and, in a request that can change data, a number of four to eight digits
 under a name that does not say what it counts. Of a request that signs in, only the name
-of the user is tried. The dialog and the result name what is left out: `Not tried: pin`.
+of the user is tried. Numbers in JSON, XML and forms in parts are not tried either. The
+dialog and the result name what is left out: `Not tried: pin`.
 
 A password, a PIN or a code in the request goes out as it was captured, never another
 one. If it is wrong by now, the account can lock, so the dialog names it and says how
