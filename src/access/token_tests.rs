@@ -881,8 +881,8 @@ async fn it_tries_each_token_that_the_answer_needs() {
             "others of other apps, which end before it",
             |it| me(read(it.cookie("at"))),
             vec![cookie(&[("a", ends(4000000001)), ("b", ends(4000000002)), ("c", ends(4000000003)), ("at", adas())])],
-            "found",
-            BROKEN,
+            "unclear",
+            "Not sent without the token in the cookie c: the one in the cookie at may renew it.",
         ),
         (
             "a public page",
@@ -1123,6 +1123,19 @@ async fn nothing_goes_out_that_renews_the_token() {
             "unclear",
             format!("{none} Not tried: cookie refresh_token."),
         ),
+        // What signs in for months renews a session too, and an invitation is for one use.
+        (
+            "remember_me",
+            long(json!({ "sub": "1042", "exp": 4000000000u64 })),
+            "unclear",
+            format!("{none} Not tried: cookie remember_me."),
+        ),
+        (
+            "invitation",
+            long(json!({ "sub": "1042", "exp": 4000000000u64 })),
+            "unclear",
+            format!("{none} Not tried: cookie invitation."),
+        ),
         (
             "jid",
             long(json!({ "sub": "1042", "token_type": "refresh", "exp": 4000000000u64 })),
@@ -1173,11 +1186,12 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             KEY,
         )
     };
+    let endless = |name: &str| signed(json!({ "alg": "HS256" }), json!({ name: "1042" }), KEY);
     let none =
         "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
     let not_without = |others: &str| format!("The token does not sign in without {others}.");
     const RT: &str = "rt=rt-3f9a8b7c6d5e4f3a2b1c";
-    let table: [(&str, Shop, String, &str, String); 10] = [
+    let table: [(&str, Shop, String, &str, String); 12] = [
         (
             "the app wants its team",
             |it| match it.cookie("org") {
@@ -1276,7 +1290,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
                 )
             ),
             "unclear",
-            "The token in the cookie id_token does not sign in without the one in the cookie at."
+            "Not sent without the token in the cookie id_token: the one in the cookie at may renew it."
                 .to_string(),
         ),
         // What renews it is a token too, and does not say so.
@@ -1295,6 +1309,25 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             format!("at={}; jid={}; org=acme", adas(), later()),
             "unclear",
             format!("{none} Not tried: cookie jid."),
+        ),
+        (
+            "a later token that the app wants too",
+            |it| match it.cookie("jid").is_empty() {
+                true => (StatusCode::FOUND, [("location", "/login")]).into_response(),
+                false => me(read(it.cookie("at")).filter(|it| it.is_signed)),
+            },
+            format!("at={}; jid={}", adas(), later()),
+            "unclear",
+            "Not sent without the token in the cookie at: the one in the cookie jid may renew it."
+                .to_string(),
+        ),
+        (
+            "neither says when it ends",
+            |it| me(read(it.cookie("at")).filter(|it| it.is_signed)),
+            format!("jid={}; at={}", endless("jti"), endless("sub")),
+            "unclear",
+            "Not sent without the token in the cookie at: the one in the cookie jid may renew it."
+                .to_string(),
         ),
         (
             "a later token, a session and the team",
@@ -1333,7 +1366,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             let may_renew = ["rt", "remember-me", "hmac", "fgp"]
                 .iter()
                 .any(|name| has(name));
-            let is_good = sent.contains(&adas());
+            let is_good = sent.contains(&adas()) || sent.contains(&endless("sub"));
             if may_renew && sent != *cookie || has("jid") && !is_good {
                 wrong.push(format!(
                     "{name}: #{} went out without the rest",

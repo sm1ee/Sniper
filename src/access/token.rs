@@ -184,7 +184,7 @@ impl Token {
         let says = self.header.iter().chain(&self.claims);
         let mut says = says.filter(|(name, _)| KIND.contains(&&*plain(name)));
         let is_one = |it: &str| {
-            let words = ["refresh"];
+            let words = ["refresh", "remember", "invit"];
             words.iter().any(|word| plain(it).contains(word))
         };
         is_one(place) || says.any(|(_, it)| it.as_str().is_some_and(is_one))
@@ -200,6 +200,11 @@ impl Token {
     fn can_renew(&self, other: &Self) -> bool {
         let is_later = self.ends() > other.ends() || self.ends().is_infinite();
         is_later && ![self, other].iter().any(|it| it.is_of_the_app())
+    }
+
+    fn is_in(&self, request: &EditableRequest) -> bool {
+        let mut headers = request.headers.iter();
+        headers.any(|it| it.value.contains(&self.text))
     }
 
     /// Where it is, in a sentence.
@@ -1109,8 +1114,19 @@ impl Run {
         };
         let small = asked.request.clone();
         let (mut needed, mut others) = (Vec::new(), Vec::new());
-        // The one that ends last goes first, as it can be what renews another.
+        // The one that ends last goes first, as it can be what renews another. Where
+        // it is needed, none goes out without that one.
         for (token, ways) in self.plan.tokens.clone().into_iter().rev() {
+            let mut all = self.plan.tokens.iter().map(|it| &it.0);
+            let renews = |it: &&Token| it.text != token.text && it.can_renew(&token);
+            if let Some(other) = all.find(|it| renews(it) && it.is_in(&asked.request)) {
+                let says = format!(
+                    "Not sent without the token in the {}: the one in the {} may renew it.",
+                    token.place(),
+                    other.place()
+                );
+                return Ok(unclear(says, &asked.own[1]));
+            }
             let rest = without(&asked.request, &token);
             match self.is_enough(&mut asked, rest).await? {
                 Err((row, Given::Refused(how))) => needed.push(SignsIn {
@@ -1151,8 +1167,14 @@ impl Run {
                 return Ok(said);
             }
         }
-        // One that ends later may renew the first, and does not go out without it.
-        others.retain(|it| !it.0.can_renew(&first.token));
+        // One that may renew another does not go out without that.
+        others.retain(|(it, _)| {
+            !self
+                .plan
+                .tokens
+                .iter()
+                .any(|(other, _)| it.can_renew(other))
+        });
         let most = MOST_TOKENS.saturating_sub(needed.len());
         for (token, ways) in others.into_iter().take(most) {
             let of_others = self.plan.tokens.iter().map(|it| &it.0);
