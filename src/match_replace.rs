@@ -156,6 +156,16 @@ impl MatchReplaceRule {
         }
     }
 
+    /// What a message says of a rule that changed it. The editor asks for no
+    /// description.
+    fn applied_note(&self) -> String {
+        let note = format!("Replace rule applied to the {}", self.stage());
+        if self.description.is_empty() {
+            return note;
+        }
+        format!("{note}: {}", self.description)
+    }
+
     /// A rule for header names with nothing to find adds the header written as
     /// its replacement. Kept in the fields there are, so that an older Sniper
     /// reads the rule: to it the rule does nothing.
@@ -702,10 +712,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         }
 
         if matched {
-            notes.push(format!(
-                "Replace rule applied to the request: {}",
-                rule.description
-            ));
+            notes.push(rule.applied_note());
         }
     }
 
@@ -908,10 +915,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
         }
 
         if matched {
-            notes.push(format!(
-                "Replace rule applied to the response: {}",
-                rule.description
-            ));
+            notes.push(rule.applied_note());
         }
     }
 
@@ -1585,6 +1589,32 @@ mod tests {
             apply_response_header_rules(headers, &[rule(MatchReplaceScope::Response, "X-Test: 1")]);
         assert_eq!(applied.headers["x-test"], "1");
         assert_eq!(applied.headers["x-raw"].as_bytes(), b"\xff");
+    }
+
+    // The editor asks for no description, so each row that a rule of the window
+    // changed had a note that stopped at its colon.
+    #[test]
+    fn the_note_of_a_rule_without_a_description_ends_there() {
+        for (description, more) in [("", ""), ("Swap the body", ": Swap the body")] {
+            let rule = |scope| MatchReplaceRule {
+                description: description.into(),
+                ..replacing_rule(scope, "hello", "bye")
+            };
+            let request: EditableRequest = serde_json::from_value(serde_json::json!({
+                "scheme": "https", "host": "example.com", "method": "POST", "path": "/",
+                "headers": [], "body": "hello", "body_encoding": "utf8", "preview_truncated": false
+            }))
+            .unwrap();
+            let request = apply_request_rules(request, vec![rule(MatchReplaceScope::Request)]);
+            let response = apply_response_rules(
+                HeaderMap::new(),
+                Bytes::from_static(b"hello"),
+                vec![rule(MatchReplaceScope::Response)],
+            );
+            let said = |stage| [format!("Replace rule applied to the {stage}{more}")];
+            assert_eq!(request.notes, said("request"));
+            assert_eq!(response.notes, said("response"));
+        }
     }
 
     // Exact pre-feature fields: unknown action fields are discarded by old typed clients.
