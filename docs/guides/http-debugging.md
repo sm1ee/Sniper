@@ -1038,8 +1038,16 @@ host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
-out: a few wrong ones can lock an account. Of a request that signs in, only the name of
-the user is tried, and nothing goes out when the captured one was refused. For each value **Check** sends, one after the other:
+out: a few wrong ones can lock an account. So is a field that a captured page has as
+`type=password` and, beside a user in a request that can change data, a value such as
+`s3cret` under a name that Sniper does not know. Of a request that signs in, only the
+name of the user is tried.
+
+A request with a password, a code or a key goes out only when the server took it: not
+when the captured one was refused, by its status or by what the answer says, and the
+check ends with the first answer that refuses it as it is.
+
+For each value **Check** sends, one after the other:
 
 | What goes out | What it finds |
 | --- | --- |
@@ -1060,6 +1068,9 @@ each time. What comes back unescaped is seen in one answer. At the end the reque
 out as it is once more, up to eight times after a reaction, and once in between where three
 answers in a row are the same new one. Where it gets another answer by then, as from a
 server that blocks or signs out the check, the values since are unclear and the check ends.
+A value that is refused as a wrong password is gets no other sign, and is unclear. So is
+one where a 403 is another answer a second later, as from a limit that lets some requests
+pass.
 A value that reacted is then in
 **Findings**, and its line in the dialog opens it. Where the two answers have different
 statuses, **Retest** works too, and a later check that finds the fault again puts
@@ -1161,7 +1172,8 @@ A request for **Headers** has a random name in its address, so no cache keeps th
 for others. A 429 or 503 ends the run, and so do three requests in a row without an
 answer, but for those that find how long an address the server takes. It also ends when
 the request as it is gets another page than before, such as that of a filter in front:
-the result says how many names were asked for by then. **Stop** ends it too.
+the result says how many names were asked for by then. **Stop** ends it too. A request
+with a password or a key that the server refused does not go out, as in Check inputs.
 
 ```bash
 sniper-cli findings guess-parameters --request 12 --dry-run

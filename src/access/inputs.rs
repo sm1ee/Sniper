@@ -339,7 +339,7 @@ fn holds_a_session(name: &str) -> bool {
 
 fn is_a_password(name: &str) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        let text = "(?i)passw|passphrase|passord|pwd|pswd|contrase|mot_?de_?passe|kennwort|\
+        let text = "(?i)passw|passphrase|passord|pwd|pss?wd|contrase|mot_?de_?passe|kennwort|\
                     wachtwoord|mat_?khau|kata_?sandi|l[oö]senord|adgangskode|salasana|jelsz[oó]|\
                     has[lł]o$|[sş]ifre|пароль|비밀번호|비번|암호|패스워드|パスワード|暗証番号|密码|密碼|口令";
         Regex::new(text).expect("valid")
@@ -394,11 +394,11 @@ fn is_a_code_or_key(name: &str) -> bool {
                   backup|confirm[a-z]*|activation|(?:one|1)time|otp|[mt]fa|(?:^|[^n])cert[a-z]*";
         // `checkNo` is one of a bank.
         let of_a_code = "access|valid[a-z]*|unlock|check|mail|mobile|phone|pin|^v|^ver";
-        let key = "access|activation|api|app|auth|encryption|licen[cs]e|master|priv|private|\
+        let key = "access|activation|api|app|auth|encryption|licen[cs]e|login|master|priv|private|\
                    secret|service|signing|ssh|subscription|wallet";
         Regex::new(&format!(
             "(?:{of})(?:code|no|num|number|password)$|(?:{of_a_code})code$|(?:{key})key|\
-             ^pin(?:no|num|number)$|(?:challenge|secret|security)answer|\
+             ^pin(?:no|num|number)$|^cv(?:code|no|num)$|(?:challenge|secret|security)answer|\
              (?:backup|recovery|secret|seed)phrase|2fa|twofactor|\
              인증번호|인증코드|인증키|핀번호|보안코드|보안번호|확인코드"
         ))
