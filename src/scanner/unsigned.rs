@@ -1,8 +1,10 @@
-//! A JWT that nobody signed, in a request that got the very answer that an earlier
-//! one got with a signed token. Whether the server took it is told by what came
-//! back, and by what shows that the answer needs a token at all.
+//! A JWT that nobody signed, beside what the same request got earlier with a signed
+//! one and with none. Whether the server took it is told by what came back, and by
+//! what shows that the answer needs a token at all.
 
 use std::{borrow::Cow, collections::BTreeSet};
+
+use serde_json::{Map, Value};
 
 use super::{
     decode_jwt_part, jwt_alg_from_header, looks_like_jwt, make_finding,
@@ -12,6 +14,7 @@ use super::{
 use crate::{
     access::cache::out_of_a_cache,
     model::TransactionRecord,
+    recheck::is_like,
     response_changes::text,
     sign_ins::{looks_signed_out, who},
     store::TransactionStore,
@@ -19,6 +22,7 @@ use crate::{
 
 const ACCEPTED: &str = "JWT accepted without a signature";
 const SAME: &str = "JWT without a signature gets the same answer";
+const NOT_REFUSED: &str = "JWT without a signature is not refused";
 
 /// How far back the same request is looked for, and how many of them are read.
 const MOST_BACK: usize = 5_000;
@@ -55,11 +59,14 @@ pub(super) fn is_refused(record: &TransactionRecord) -> bool {
     matches!(record.status, Some(401 | 403)) || looks_signed_out(record)
 }
 
-/// The answer as the server gave it, whatever was made of it on its way.
-fn answer(record: &TransactionRecord) -> (Option<u16>, Option<Cow<'_, str>>) {
+/// The answer as the server gave it, whatever was made of it on its way. What is no
+/// text is compared as it is kept.
+fn answer(record: &TransactionRecord) -> (Option<u16>, Cow<'_, str>) {
     let response = record.original_response.as_ref();
+    let response = response.or(record.response.as_ref());
+    let kept = || Cow::Borrowed(response.map_or("", |it| &it.body_preview));
     let status = record.original_status.or(record.status);
-    (status, text(response.or(record.response.as_ref())))
+    (status, text(response).unwrap_or_else(kept))
 }
 
 /// Several of them are in memory at the same time.
@@ -77,6 +84,22 @@ pub(super) fn may_be_accepted(record: &TransactionRecord) -> bool {
         && is_small(record)
         && (record.response.as_ref()).is_some_and(|it| out_of_a_cache(it).is_none())
         && unsigned(signs_in(record)).is_some()
+}
+
+/// Whether an answer that is not the signed one's can be the data all the same, as
+/// with a clock in it. A page to sign in on and an error can come with 200 too.
+fn can_be_the_data(signed: &TransactionRecord, record: &TransactionRecord) -> bool {
+    let fields = |it| serde_json::from_str::<Map<String, Value>>(&answer(it).1).ok();
+    let has = |of: &Map<_, _>, name: &str| of.get(name).is_some_and(|it: &Value| !it.is_null());
+    is_like(signed, record)
+        && match (fields(signed), fields(record)) {
+            (Some(was), Some(is)) => {
+                let mut errors = ["error", "errors"].into_iter();
+                was.keys().all(|name| !has(&was, name) || has(&is, name))
+                    && errors.all(|name| !has(&is, name) || has(&was, name))
+            }
+            (was, is) => was.is_none() && is.is_none(),
+        }
 }
 
 /// What the same request with a signed token says of this one. Reads earlier rows
@@ -117,14 +140,15 @@ pub(super) fn finding(
     }
     rows.retain(|it| it.request.body_preview == record.request.body_preview);
     let own = answer(record);
-    let is_same = |it: &TransactionRecord| can_be_same(it) && own.1.is_some() && answer(it) == own;
-    // Whoever sends none gets it too.
-    if rows.iter().any(|it| is_same(it) && at_place(it).is_none()) {
-        return None;
-    }
-    // Newest first, so what comes in front of it was sent behind it.
-    let signed_at = rows.iter().position(|it| is_same(it) && is_signed(it))?;
-    let signed = rows[signed_at].sequence;
+    let is_same = |it: &TransactionRecord| can_be_same(it) && answer(it) == own;
+    let is_given = |it: &TransactionRecord| matches!(it.status, Some(200..=299));
+    // Without any token there. One that ended is refused by a server too that takes
+    // whoever it does not know for a guest.
+    let nobody = || {
+        rows.iter()
+            .enumerate()
+            .filter(|it| at_place(it.1).is_none())
+    };
     let beside = |it: &TransactionRecord| {
         let mut all = signs_in(it);
         all.retain(|(at, _)| *at != place);
@@ -140,37 +164,57 @@ pub(super) fn finding(
             is_the_place || it.request.header_value(name).is_some()
         })
     };
-    let refused = rows.iter().enumerate().find(|(at, it)| {
-        (looks_signed_out(it) || it.status == Some(403) && has_the_headers(it))
-            && (others.is_empty() || *at < signed_at && beside(it) == others)
-    });
-    let claims = token.split('.').nth(1).and_then(decode_jwt_part)?;
-    let claims: serde_json::Value = serde_json::from_str(&claims).ok()?;
-    let names_the_person = |claim: &&str| {
-        let value = claims[*claim].as_str().filter(|it| it.len() >= 8);
-        value.is_some_and(|it| {
-            let has = |text: &str| text.contains(&format!("\"{it}\""));
-            own.1.as_deref().is_some_and(has) && !record.path.contains(it)
-        })
+    // Newest first, so what comes in front of the signed one was sent behind it.
+    let refused = |signed_at: usize| {
+        let mut refused = nobody().filter(|(at, it)| {
+            (looks_signed_out(it) || it.status == Some(403) && has_the_headers(it))
+                && beside(it) == others
+                && (others.is_empty() || *at < signed_at)
+        });
+        refused.next().map(|(_, it)| it.sequence)
     };
-    let named = ["sub", "email"].into_iter().find(names_the_person);
-    let needs = match (refused, named.filter(|_| others.is_empty())) {
-        (Some((_, it)), _) => Some(format!("#{} was refused without it.", it.sequence)),
-        (None, Some(claim)) => Some(format!("The answer has the {claim} of the token.")),
-        (None, None) => None,
+    let tells = |signed: u64| match &*record.method {
+        "GET" | "HEAD" => format!(": Check token of #{signed} tells."),
+        _ => ".".to_string(),
     };
-    // Many answers are empty, and an image is the same for everybody.
-    let says_something = |it| served_a_page_or_data(record, it);
-    let (severity, title) = match needs {
-        Some(_) => (Severity::High, ACCEPTED),
-        None if record.response.as_ref().is_some_and(says_something) => (Severity::Medium, SAME),
-        None => return None,
+    let same_at = rows.iter().position(|it| is_same(it) && is_signed(it));
+    let (severity, title, says) = if let Some(at) = same_at {
+        // Whoever sends none gets it too.
+        if nobody().any(|(_, it)| is_same(it)) {
+            return None;
+        }
+        let signed = rows[at].sequence;
+        // Many answers are empty, and an image is the same for everybody.
+        let says_something = |it| served_a_page_or_data(record, it);
+        let (severity, title, needs) = match refused(at) {
+            Some(it) => (
+                Severity::High,
+                ACCEPTED,
+                format!("#{it} was refused without it."),
+            ),
+            None if record.response.as_ref().is_some_and(says_something) => {
+                let tells = tells(signed);
+                let needs = format!("Nothing captured shows that the answer needs a token{tells}");
+                (Severity::Low, SAME, needs)
+            }
+            None => return None,
+        };
+        let same = format!(", and the answer is the one that #{signed} got with a signed one.");
+        (severity, title, format!("{same} {needs}"))
+    } else {
+        let at = (rows.iter()).position(|it| is_given(it) && is_signed(it))?;
+        let refused = refused(at).filter(|_| !nobody().any(|(_, it)| is_given(it)))?;
+        let signed = rows[at].sequence;
+        if !can_be_the_data(&store.whole(&rows[at]), record) {
+            return None;
+        }
+        let tells = tells(signed);
+        let says = format!(
+            ". #{refused} was refused without it, and this answer is not the one that #{signed} \
+             got with a signed one{tells}"
+        );
+        (Severity::Medium, NOT_REFUSED, says)
     };
-    let needs = needs.unwrap_or_else(|| {
-        format!(
-            "Nothing captured shows that the answer needs a token: Check token of #{signed} tells."
-        )
-    });
     let place = match place.starts_with("cookie ") {
         true => place,
         false => format!("{place} header"),
@@ -180,10 +224,7 @@ pub(super) fn finding(
         severity,
         "jwt",
         title,
-        format!(
-            "Nobody signed the token in the {place}, and the answer is the one that #{signed} \
-             got with a signed one. {needs}"
-        ),
+        format!("Nobody signed the token in the {place}{says}"),
         truncate_evidence(&token, 120),
     ))
 }
@@ -193,13 +234,18 @@ mod tests {
     use super::*;
     use crate::scanner::{Rescan, ScannerConfig};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use serde_json::{json, Value};
+    use serde_json::json;
     use std::sync::Arc;
 
     const SUB: &str = "auth|7f1c9a52e04b";
     const ORDERS: &str = r#"{"orders":[{"id":501,"total":30}]}"#;
     const ME: &str = r#"{"id":"auth|7f1c9a52e04b","plan":"pro"}"#;
     const LOGIN: &str = "<html><form action=/login></form></html>";
+    /// Each answer has another number.
+    const CLOCK: [&str; 2] = [
+        r#"{"plan":"pro","request_id":7101}"#,
+        r#"{"plan":"pro","request_id":7102}"#,
+    ];
 
     fn token(alg: &str, signature: &str) -> String {
         let part = |it: Value| URL_SAFE_NO_PAD.encode(it.to_string());
@@ -225,6 +271,11 @@ mod tests {
             Some(b'{') => "application/json",
             Some(b'<') => "text/html",
             _ => "image/png",
+        };
+        let encoding = if kind == "image/png" {
+            "base64"
+        } else {
+            "utf8"
         };
         let headers: Vec<_> = headers
             .iter()
@@ -252,7 +303,7 @@ mod tests {
             Some(
                 serde_json::from_value(json!({
                     "headers": given, "body_preview": body, "body_size": body.len(),
-                    "content_type": kind,
+                    "content_type": kind, "body_encoding": encoding,
                 }))
                 .unwrap(),
             ),
@@ -262,7 +313,7 @@ mod tests {
         )
     }
 
-    fn found(rows: &[Row]) -> Vec<String> {
+    fn scanned(rows: &[Row]) -> Vec<ScannerFinding> {
         let store = Arc::new(TransactionStore::new());
         let rows: Vec<_> = rows.iter().map(row).collect();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -273,6 +324,11 @@ mod tests {
         rows.iter().for_each(|row| rescan.scan(row));
         let (found, _) = rescan.finish();
         let found = found.into_iter().filter(|it| it.category == "jwt");
+        found.collect()
+    }
+
+    fn found(rows: &[Row]) -> Vec<String> {
+        let found = scanned(rows).into_iter();
         found
             .map(|it| format!("{:?} {}", it.severity, it.title))
             .collect()
@@ -283,6 +339,7 @@ mod tests {
         const GET: &str = "GET /api/orders";
         let signed = token("HS256", "Zm9vYmFyYmF6cXV4");
         let (none, empty) = (token("none", ""), token("HS256", ""));
+        let ended = token("HS256", "Qm9vYmFyYmF6cXV4");
         let bearer = |token: &str| vec![("Authorization", format!("Bearer {token}"))];
         let cookie = |token: &str| vec![("Cookie", format!("theme=dark; jwt={token}"))];
         let own = |token: &str| vec![("X-Access-Token", token.to_string())];
@@ -297,9 +354,10 @@ mod tests {
         };
         let nobody = Vec::new;
         let accepted = Some(format!("High {ACCEPTED}"));
-        let same = Some(format!("Medium {SAME}"));
+        let same = Some(format!("Low {SAME}"));
         let told = Some("Low JWT with alg:none".to_string());
-        let [accepted, same, told] = [&accepted, &same, &told].map(Option::as_deref);
+        let other = Some(format!("Medium {NOT_REFUSED}"));
+        let [accepted, same, told, other] = [&accepted, &same, &told, &other].map(Option::as_deref);
         let search = |long: usize| format!("POST /graphql {{\"q\":\"{}\"}}", "a".repeat(long));
         let searches: Vec<_> = (1..27).map(search).collect();
         let mut others = vec![
@@ -356,10 +414,11 @@ mod tests {
                 accepted,
             ),
             (
-                "the answer says who the token is of",
+                "a picture of the person's own",
                 vec![
-                    ("GET /api/me", bearer(&signed), 200, ME),
-                    ("GET /api/me", bearer(&none), 200, ME),
+                    (GET, nobody(), 401, "{}"),
+                    (GET, cookie(&signed), 200, "UE5H"),
+                    (GET, cookie(&none), 200, "UE5H"),
                 ],
                 accepted,
             ),
@@ -371,6 +430,75 @@ mod tests {
                     (GET, beside(&none), 200, ORDERS),
                 ],
                 accepted,
+            ),
+            // Another answer, where the server refuses whoever has no token.
+            (
+                "a request id in it",
+                vec![
+                    (GET, nobody(), 401, "{}"),
+                    (GET, bearer(&signed), 200, CLOCK[0]),
+                    (GET, bearer(&none), 200, CLOCK[1]),
+                ],
+                other,
+            ),
+            (
+                "whoever has no token gets one like it",
+                vec![
+                    (GET, nobody(), 200, CLOCK[1]),
+                    (GET, nobody(), 401, "{}"),
+                    (GET, bearer(&signed), 200, CLOCK[0]),
+                    (GET, bearer(&none), 200, CLOCK[1]),
+                ],
+                told,
+            ),
+            (
+                "nobody asked without one, and a request id in it",
+                vec![
+                    (GET, bearer(&signed), 200, CLOCK[0]),
+                    (GET, bearer(&none), 200, CLOCK[1]),
+                ],
+                told,
+            ),
+            (
+                "the signed one was refused too",
+                vec![
+                    (GET, nobody(), 401, "{}"),
+                    (GET, bearer(&signed), 401, "{}"),
+                    (GET, bearer(&none), 200, CLOCK[1]),
+                ],
+                told,
+            ),
+            (
+                "a page to sign in on beside a refusal",
+                vec![
+                    (GET, nobody(), 302, "/login"),
+                    (GET, cookie(&signed), 200, "<html>Hello</html>"),
+                    (GET, cookie(&none), 200, "<input type=password>"),
+                ],
+                told,
+            ),
+            (
+                "an error that says 200",
+                vec![
+                    (GET, nobody(), 401, "{}"),
+                    (GET, bearer(&signed), 200, r#"{"code":0,"data":{"id":501}}"#),
+                    (GET, bearer(&none), 200, r#"{"code":401,"msg":"sign in"}"#),
+                ],
+                told,
+            ),
+            (
+                "an error of GraphQL",
+                vec![
+                    (GET, nobody(), 401, "{}"),
+                    (GET, bearer(&signed), 200, r#"{"data":{"me":{"id":1}}}"#),
+                    (
+                        GET,
+                        bearer(&none),
+                        200,
+                        r#"{"data":{"me":null},"errors":[{"message":"sign in"}]}"#,
+                    ),
+                ],
+                told,
             ),
             // The same answer, and nothing shows that it needs a token.
             (
@@ -408,10 +536,29 @@ mod tests {
                 same,
             ),
             (
-                "whose page it is stands in the address",
+                "a public list with a post of the person",
                 vec![
-                    ("GET /u/auth|7f1c9a52e04b", bearer(&signed), 200, ME),
-                    ("GET /u/auth|7f1c9a52e04b", bearer(&none), 200, ME),
+                    ("GET /api/posts", bearer(&signed), 200, ME),
+                    ("GET /api/posts", bearer(&none), 200, ME),
+                ],
+                same,
+            ),
+            // A server that takes whoever it does not know for a guest renews these.
+            (
+                "refused with a token that had ended",
+                vec![
+                    (GET, bearer(&ended), 401, "{}"),
+                    (GET, bearer(&signed), 200, ORDERS),
+                    (GET, bearer(&none), 200, ORDERS),
+                ],
+                same,
+            ),
+            (
+                "refused with one that had ended in another place",
+                vec![
+                    (GET, cookie(&ended), 401, "{}"),
+                    (GET, bearer(&signed), 200, ORDERS),
+                    (GET, bearer(&none), 200, ORDERS),
                 ],
                 same,
             ),
@@ -527,8 +674,8 @@ mod tests {
             (
                 "an image",
                 vec![
-                    (GET, cookie(&signed), 200, "PNG"),
-                    (GET, cookie(&none), 200, "PNG"),
+                    (GET, cookie(&signed), 200, "UE5H"),
+                    (GET, cookie(&none), 200, "UE5H"),
                 ],
                 told,
             ),
@@ -568,6 +715,53 @@ mod tests {
             ("behind 25 others to its address", others, accepted),
         ] {
             assert_eq!(found(&rows), Vec::from_iter(expected), "{why}");
+        }
+    }
+
+    /// A finding leads to the request that Check token can send again.
+    #[test]
+    fn a_finding_names_the_rows_that_it_goes_by() {
+        let bearer = |token: String| vec![("Authorization", format!("Bearer {token}"))];
+        let signed = || bearer(token("HS256", "Zm9vYmFyYmF6cXV4"));
+        let none = || bearer(token("none", ""));
+        let detail = |rows: &[Row]| scanned(rows)[0].detail.clone();
+        const GET: &str = "GET /api/me";
+        const POST: &str = "POST /graphql {}";
+        for (rows, says) in [
+            (
+                vec![
+                    (GET, vec![], 401, "{}"),
+                    (GET, signed(), 200, ORDERS),
+                    (GET, none(), 200, ORDERS),
+                ],
+                "Nobody signed the token in the authorization header, and the answer is the one \
+                 that #2 got with a signed one. #1 was refused without it.",
+            ),
+            (
+                vec![(GET, signed(), 200, ORDERS), (GET, none(), 200, ORDERS)],
+                "Nobody signed the token in the authorization header, and the answer is the one \
+                 that #1 got with a signed one. Nothing captured shows that the answer needs a \
+                 token: Check token of #1 tells.",
+            ),
+            (
+                vec![
+                    (GET, vec![], 401, "{}"),
+                    (GET, signed(), 200, CLOCK[0]),
+                    (GET, none(), 200, CLOCK[1]),
+                ],
+                "Nobody signed the token in the authorization header. #1 was refused without \
+                 it, and this answer is not the one that #2 got with a signed one: Check token \
+                 of #2 tells.",
+            ),
+            // It is for a GET or HEAD.
+            (
+                vec![(POST, signed(), 200, ORDERS), (POST, none(), 200, ORDERS)],
+                "Nobody signed the token in the authorization header, and the answer is the one \
+                 that #1 got with a signed one. Nothing captured shows that the answer needs a \
+                 token.",
+            ),
+        ] {
+            assert_eq!(detail(&rows), says);
         }
     }
 }

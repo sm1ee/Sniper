@@ -97,12 +97,13 @@ the response counts, since a token in them can be one you signed.
 A request with a JWT that nobody signed (`alg: none`, or an empty signature) is
 compared with the earlier ones like it, yours from Replay too:
 
-- **High**: it got the very answer that the signed token got, and either the same
-  request was refused without the token or the answer names the person of the token.
-- **Medium**: it got that answer, and nothing captured shows that it needs a token.
-  **Check token…** on the signed request tells.
-- **Low**: nothing to compare it with, or another answer. One that was refused is not
-  listed, nor is an empty signature that has nothing to compare with.
+- **High**: it got the very answer that the signed token got, and the same request was
+  refused without any token.
+- **Medium**: the same request was refused without any token, and this one got data that
+  is not the same, as with a clock in it. **Check token…** on the signed request tells.
+- **Low**: it got the very answer and nothing captured shows that this one needs a token,
+  or it got another answer, or there is nothing to compare it with. One that was refused
+  is not listed, nor is an empty signature that has nothing to compare with.
 
 `alg: none` in a token that the server itself gives out is **High**.
 
