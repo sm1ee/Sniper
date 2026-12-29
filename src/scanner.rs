@@ -3902,7 +3902,12 @@ fn password_response_matches(
     };
     let legacy_matches = legacy.captures_iter(body).filter_map(|captures| {
         let m = captures.get(0)?;
-        if !password_candidate_looks_like_secret(&captures, script)
+        // `DB_PASSWORD=` has none, and the next line is another setting.
+        let is_of_the_next_line = captures.get(3).is_some_and(|value| {
+            body[m.start()..value.start()].contains('\n') && value.as_str().contains(['=', ':'])
+        });
+        if is_of_the_next_line
+            || !password_candidate_looks_like_secret(&captures, script)
             || is_embedded_in_base64(body, &m)
             || password_key_names_a_package(body, m.start())
         {
@@ -7096,6 +7101,7 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
             // A page about a project quotes these files in its code blocks; the
             // files themselves are served as text.
             if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv")
+                || detection.product_id == "dotenv" && !has_settings(record, head)
                 || detection.product_id == "spring_actuator"
                     && (record.status != Some(200) || !actuator_index_says_more(head))
             {
@@ -7124,6 +7130,19 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
             push(&detection, evidence, false);
         }
     }
+}
+
+/// Whether variables of an app have a value there. `.env.example` is what a
+/// person fills in, and what stands in it was made up.
+fn has_settings(record: &TransactionRecord, body: &str) -> bool {
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^\w*(?:KEY|PASSWORD|SECRET|URL)=["']?[^\s"'#]"#).expect("valid setting")
+    });
+    let path = record.path.split(['?', '#']).next().unwrap_or("");
+    let is_an_example = [".dist", ".example", ".sample", ".template"]
+        .iter()
+        .any(|end| path.ends_with(end));
+    !is_an_example && VALUE.is_match(body)
 }
 
 /// Spring Boot Actuator's endpoints by how their answers begin, how much each
@@ -12559,6 +12578,9 @@ mod tests {
             ("text/plain", "  admin_password = module.db.admin_pw\n"),
             ("text/plain", "password: values.smtp.secret\n"),
             ("text/plain", "DB_PASSWORD=$DB_PASS_PROD\n"),
+            // A template of the settings, and none of a value.
+            ("text/plain", "DB_PASSWORD=\nMAIL_FROM=shop@example.com\n"),
+            ("text/plain", "SMTP_PASSWORD: \nSMTP_FROM: shop@example.com\n"),
             ("text/plain", "password: !vault_or_env\n"),
             ("text/plain", "password: ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)\n"),
             ("text/plain", "password=${DB_PW:-secret-word}\n"),
@@ -12588,6 +12610,7 @@ mod tests {
         for (kind, body) in [
             ("text/plain", "db_password = \"Tr0ub4dor&3\"\n"),
             ("text/plain", "password: made-up-word\n"),
+            ("text/plain", "Your password:\n  Tr0ub4dor&3\n"),
             ("text/plain", "DB_PASSWORD=s3cret.word\n"),
             ("text/plain", "DB_PASSWORD=pa$$w0rd77\n"),
             (
@@ -14031,6 +14054,24 @@ mod tests {
             !findings.iter().any(|finding| finding.category == "cookie"),
             "the map names this cookie as Adobe Advertising's"
         );
+    }
+
+    #[test]
+    fn the_settings_of_an_app_without_a_value_are_a_template() {
+        for (path, body, counts) in [
+            ("/.env", "APP_KEY=\nDB_PASSWORD=\n", false),
+            ("/.env", "APP_KEY=\nDB_PASSWORD=\"\"\n", false),
+            ("/.env.example", "APP_KEY=\nDB_PASSWORD=secret\n", false),
+            ("/shop/env.txt", "APP_KEY=\nDB_PASSWORD='x'\n", true),
+        ] {
+            let mut record = make_record(vec![], vec![("content-type", "text/plain")], body, 200);
+            record.path = path.into();
+            let found = scan_transaction(&record, &ScannerConfig::default());
+            let listed = found
+                .iter()
+                .any(|it| it.title == ".env file exposed" && it.severity == Severity::High);
+            assert_eq!(listed, counts, "{path} {body}");
+        }
     }
 
     // The finding said only that something was there.

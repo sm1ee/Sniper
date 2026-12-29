@@ -92,9 +92,13 @@ const OF_OTHERS: &[&str] = &[
     "cooked",
     "example",
     "examples",
+    "options",
     "readme",
     "sample",
     "samples",
+    "translatedtext",
+    "translation",
+    "translations",
 ];
 const FOUND: &[&str] = &["_raw", "_source", "hits"];
 
@@ -166,9 +170,16 @@ const OF_AN_ERROR: &[&str] = &[
 const OF_AN_ANSWER: &[&str] = &["code", "headers", "status", "status_code", "statuscode"];
 
 /// What an object with one of these keeps: errors that somebody counts, the
-/// traffic of a browser, the cell of a notebook, and a test.
+/// traffic of a browser, the cell of a notebook, a test, a job of a queue and
+/// the steps of a request.
 const KEPT: &[&str] = &[
+    "attempts",
+    "attemptsmade",
+    "breadcrumbs",
+    "culprit",
     "evalue",
+    "failed_at",
+    "failedreason",
     "failuremessages",
     "first_seen",
     "firstseen",
@@ -176,8 +187,38 @@ const KEPT: &[&str] = &[
     "last_seen",
     "lastseen",
     "occurrences",
+    "rawstacktrace",
+    "spans",
     "starteddatetime",
     "total_occurrences",
+];
+/// What a check or a hook of many got from another server.
+const GOT: &[&str] = &["response_body", "responsebody"];
+/// Whoever has a program run by a judge or a playground names its language.
+const PROGRAMS: &[&str] = &[
+    "bash",
+    "c++",
+    "clojure",
+    "cpp",
+    "csharp",
+    "dart",
+    "elixir",
+    "erlang",
+    "golang",
+    "haskell",
+    "java",
+    "julia",
+    "kotlin",
+    "lua",
+    "node",
+    "perl",
+    "php",
+    "python",
+    "ruby",
+    "rust",
+    "scala",
+    "swift",
+    "typescript",
 ];
 /// The time of one line in many, and what else a log says of each.
 const TIMES: &[&str] = &[
@@ -255,6 +296,7 @@ impl<'a> Answer<'a> {
         if head.starts_with("%PDF-")
             || head.contains("<rss")
             || head.contains("<feed")
+            || head.starts_with("BEGIN:V")
             || head.contains("schema.getpostman.com/")
             || is_api_description(body)
             // A report of tests: of JUnit, NUnit, Visual Studio, xUnit, TestNG.
@@ -361,7 +403,14 @@ impl<'a> Answer<'a> {
             if body.trim_start().starts_with(['{', '[']) {
                 return in_json(body);
             }
-            if response_mime_essence(self.response).ends_with("csv") {
+            let essence = response_mime_essence(self.response);
+            if essence == "text/tab-separated-values" {
+                return Quoted {
+                    data: in_columns(body),
+                    ..Quoted::default()
+                };
+            }
+            if essence.ends_with("csv") {
                 return Quoted {
                     data: in_a_table(body),
                     ..Quoted::default()
@@ -541,6 +590,29 @@ fn in_a_table(body: &str) -> Vec<Range<usize>> {
         at += 1;
     }
     spans
+}
+
+/// The lines of a table with a tab between two fields. A frame of Java begins
+/// with one.
+fn in_columns(body: &str) -> Vec<Range<usize>> {
+    let start = body.as_ptr() as usize;
+    let rows = body.lines().filter(|line| line.trim_start().contains('\t'));
+    rows.map(|line| {
+        let from = line.as_ptr() as usize - start;
+        from..from + line.len()
+    })
+    .collect()
+}
+
+/// Whether a text begins with a day and an hour, as each line of a log does.
+fn is_a_log(text: &str) -> bool {
+    let day = text.trim_start_matches(['[', ' ']).as_bytes();
+    day.len() > 12
+        && day[..13].iter().enumerate().all(|(at, byte)| match at {
+            4 | 7 => *byte == b'-',
+            10 => matches!(byte, b'T' | b' '),
+            _ => byte.is_ascii_digit(),
+        })
 }
 
 /// What of an answer others wrote: texts for a reader, and data that it keeps.
@@ -730,10 +802,19 @@ fn in_json(body: &str) -> Quoted {
                     level.key = string;
                 } else if level.text || is(&level.key, OF_OTHERS) {
                     quoted.texts.push(string);
-                } else if level.found || is(&level.key, FOUND) {
+                } else if level.found
+                    || is(&level.key, FOUND)
+                    || level.of_many && is(&level.key, GOT)
+                {
                     quoted.data.push(string);
                 } else {
                     level.kept |= is(&string, &["stdout", "stderr"])
+                        || (is(&level.key, &["lang", "language"])
+                            && PROGRAMS.iter().any(|it| {
+                                let name = &body.as_bytes()[string.clone()];
+                                name.get(..it.len())
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(it.as_bytes()))
+                            }))
                         || (is(&level.key, &["type", "_type", "nodetype"])
                             && (is(&string, PARTS_OF_A_TEXT)
                                 || body[string.clone()].starts_with("rich_text_")));
@@ -749,7 +830,8 @@ fn in_json(body: &str) -> Quoted {
                     }
                     // No error is shorter.
                     if string.len() > 17 {
-                        strings.push((string, false));
+                        let logged = is_a_log(&body[string.clone()]);
+                        strings.push((string, logged));
                     }
                 }
             }
@@ -963,12 +1045,23 @@ mod tests {
             ("/groups", json, json!([{ "title": "KeyError: 7", "count": 12, "firstSeen": ago, "lastSeen": ago, "stacktrace": PYTHON }]).to_string()),
             ("/kb/oracle.json", json, json!({ "codes": [{ "code": "ORA-01722", "title": "ORA-01722: invalid number", "text": "It was no number." }] }).to_string()),
             ("/group/7", json, json!({ "error": "NullPointerException", "occurrences": 12, "last_seen": ago, "sample": { "trace": JAVA } }).to_string()),
+            ("/event/7", json, json!({ "id": "a", "platform": "python", "entries": [{ "values": [{ "stacktrace": { "frames": [] }, "rawStacktrace": PYTHON }] }] }).to_string()),
+            ("/event/8", json, json!({ "culprit": "pay", "breadcrumbs": [], "exception": { "values": [JAVA] } }).to_string()),
+            ("/checks/7", json, json!({ "results": [{ "statusCode": 500, "ok": false, "responseBody": PYTHON }] }).to_string()),
             ("/shop.har", json, json!({ "log": { "version": "1.2", "entries": [{ "startedDateTime": ago, "response": { "status": 500, "content": { "text": JAVA } } }] } }).to_string()),
             // The run of a visitor's program, and of a notebook.
             ("/execute", json, json!({ "language": "python", "run": { "stdout": "", "stderr": PYTHON, "code": 1, "signal": null } }).to_string()),
             ("/submissions/7", json, json!({ "stdout": null, "stderr": JAVA, "message": "Exited with error code 1", "status": { "id": 11 } }).to_string()),
             ("/run", json, json!({ "exitCode": 255, "output": "PHP Fatal error:  Uncaught Error: x in /srv/a.php:7\nStack trace:\n#0 {main}\n" }).to_string()),
             ("/compile", json, json!({ "Errors": "", "Events": [{ "Message": NODE, "Kind": "stderr", "Delay": 0 }], "Status": 2 }).to_string()),
+            ("/jobs/7", json, json!({ "job": { "id": "7", "attemptsMade": 3, "failedReason": "x", "stacktrace": [NODE] } }).to_string()),
+            ("/task/7/log", json, json!({ "content": format!("[2026-12-28T10:15:30.001+0000] {{pay.py:7}} INFO - starts\n{PYTHON}") }).to_string()),
+            ("/trace/7", json, json!({ "trace": { "spans": [{ "resource": "POST /pay", "meta": { "error.stack": PYTHON } }] } }).to_string()),
+            ("/translate", json, json!({ "source": "en", "translatedText": JAVA }).to_string()),
+            ("/quiz/7", json, json!({ "code": "pay(7)", "options": ["7", PYTHON] }).to_string()),
+            ("/errors.tsv", "text/tab-separated-values", "time\terror\n7\tORA-00942: table or view does not exist\n".into()),
+            ("/a.ics", "text/calendar", "BEGIN:VCALENDAR\nSUMMARY:ORA-00942: table or view does not exist\n".into()),
+            ("/judge/7", json, json!({ "status_code": 15, "lang": "python3", "run_success": false, "full_runtime_error": PYTHON }).to_string()),
             ("/a.ipynb", json, json!({ "cells": [{ "outputs": [{ "output_type": "error", "ename": "KeyError", "evalue": "7", "traceback": [PYTHON] }] }] }).to_string()),
             // The messages of an app, in a language.
             ("/i18n/ko.json", json, json!({ "errors": { "ORA-00942": "ORA-00942: table or view does not exist: x",
@@ -1001,6 +1094,10 @@ mod tests {
         for (kind, body) in [
             (json, json!({ "content": text(PYTHON), "isError": true }).to_string()),
             (json, json!({ "timestamp": ago, "message": JAVA }).to_string()),
+            (json, json!({ "lang": "en", "message": PYTHON }).to_string()),
+            (json, json!({ "error": format!("2026-12-28 10:15:30 ERROR {PYTHON}") }).to_string()),
+            ("text/tab-separated-values", format!("time\terror\n7\tx\n{JAVA}")),
+            (json, json!({ "error": "The shop behind it failed", "responseBody": PYTHON }).to_string()),
             // A file with one object in each line is a log that is served.
             ("text/plain", format!("{}\n{}\n", json!({ "message": "starts" }), json!({ "message": JAVA }))),
             (json, json!([{ "timestamp": ago, "status": 500, "trace": JAVA }]).to_string()),

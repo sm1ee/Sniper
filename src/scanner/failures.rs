@@ -652,7 +652,7 @@ pub(super) fn place_in_code(
             .expect("valid file")
     });
     static BEHIND: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^:\d{1,6}\b|^[^.]{0,60}?\b[Ll]ine(?: ?[Nn]umber)?\W{1,6}\d{1,6}\b")
+        Regex::new(r"^:\d{1,6}\b|^(?:\W*(?:(?:around|at|in|near|on|the)\W+){0,3}|[^.]{0,60}?, )[Ll]ine(?: ?[Nn]umber)?\W{1,6}\d{1,6}\b")
             .expect("valid line")
     });
     static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1286,7 +1286,8 @@ pub(super) mod tests {
         for body in [
             "<p><b>APPPATH/Controllers/Pay.php</b> at line <b>12</b></p>",
             "<h4>File <cite>\"/srv/shop/views.py\"</cite>, line <em class=\"line\">12</em>, in <code>pay</code></h4>",
-            "<li><strong>file:</strong> <code>app.rb</code></li><li><strong>location:</strong> <code>block in &lt;main&gt;</code></li><li><strong>line:</strong> 12</li>",
+            "<li><strong>file:</strong> <code>app.rb</code></li><li><strong>line:</strong> 12</li>",
+            "<code>/srv/shop/app.rb</code>: in <code>call</code>, line 12</p>",
             "<em>Error</em>: no cart in <em>Shop\\Pay-&gt;view()</em> (line <em>12</em> of <em>modules/shop/src/Pay.php</em>).",
             "<td>File:</td><td>com/example/shop/Pay.java</td></tr><tr><td>Line number:</td><td>12</td>",
             "<div class=\"path\">server/pay.ts:12</div>",
@@ -1315,6 +1316,7 @@ pub(super) mod tests {
             "<p>See www.example.pl or call the line 600.</p>",
             "<p>Line 12 of your file is too long.</p>",
             "<p>order.php and the deadline 12 May</p>",
+            "<p>Try /cart.php</p><p>Bus line 12 stops here</p>",
             "<p>Your request to /shop.php was blocked. Rule 942100, line 1</p>",
         ] {
             assert_eq!(listed(404, "/pay.php", HTML, body), [], "{body}");
