@@ -454,6 +454,20 @@ fn given(
     })
 }
 
+/// The same for a request of Check inputs, which has asked for such a file and has a
+/// control beside it: whatever the type of the answer is, and with the tags of a
+/// page between two lines.
+pub(crate) fn given_to(record: &TransactionRecord) -> Option<ScannerFinding> {
+    static TAGS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:\s*<[^<>]+>\s*)+").expect("valid"));
+    let response = record.response.as_ref()?;
+    let (body, answer) = (response.text_or_bytes(), Answer::new(record, response));
+    let asked = [(Some(String::new()), "/etc/passwd".to_string())];
+    let look = |body: &str| given(record, &asked, &answer, body);
+    // JSON with tags in its texts can be read only as it is.
+    look(&body).or_else(|| look(&TAGS.replace_all(&body, "\n")))
+}
+
 /// A line that a class of Java, Kotlin or Scala has.
 const A_CLASS: &str = r"^(?:package|import) \w+\.\w|^\s*(?:public |private |final |data |abstract |case )*(?:class|enum|interface|object) \w";
 

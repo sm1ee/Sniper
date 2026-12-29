@@ -38,7 +38,7 @@ mod signed;
 mod source_code;
 
 use quoted::Answer;
-pub(crate) use source_code::secrets as secrets_of_a_file;
+pub(crate) use source_code::{given_to, secrets as secrets_of_a_file};
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.

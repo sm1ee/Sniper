@@ -7,11 +7,7 @@
 use url::{Position, Url};
 
 use super::*;
-use crate::{
-    recon_sources::entity_decode,
-    scanner::{scan_transaction, ScannerConfig},
-    sign_ins::signs_in_on,
-};
+use crate::{recon_sources::entity_decode, scanner::given_to, sign_ins::signs_in_on};
 
 /// The words in a name that say that its value names a file.
 const FILE_WORDS: [&str; 32] = [
@@ -446,7 +442,7 @@ impl Run {
     }
 
     /// The answer to a request and what in it is of a file of the system, by the
-    /// rule of the scanner.
+    /// patterns of the scanner.
     async fn system_file(
         &mut self,
         asks: &AtOnceRequest,
@@ -455,15 +451,7 @@ impl Run {
             return Ok(None);
         };
         let its = Arc::clone(&answer);
-        let look = move || {
-            let mut config = ScannerConfig::default();
-            config
-                .rules
-                .iter_mut()
-                .for_each(|(it, on)| *on = it == "info");
-            let mut found = scan_transaction(&its, &config).into_iter();
-            found.find(|it| FILES.contains(&&*it.title))
-        };
+        let look = move || given_to(&its).filter(|it| FILES.contains(&&*it.title));
         let found = tokio::task::spawn_blocking(look).await.ok().flatten();
         Ok(found.map(|it| (answer, it.evidence)))
     }

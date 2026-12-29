@@ -50,6 +50,24 @@ fn below(name: &str) -> String {
     format!("{FILES}/{name}")
 }
 
+/// The file at an address, as this type.
+fn typed(kind: &'static str, address: &str) -> Response {
+    let mut file = open(address, false);
+    let kind = axum::http::HeaderValue::from_static(kind);
+    file.headers_mut().insert("content-type", kind);
+    file
+}
+
+/// The file of the system at an address in a page that writes it so.
+fn shown(address: &str, page_of: fn(&str) -> String) -> Response {
+    match open(address, false) {
+        it if it.headers()["content-type"] == "text/plain; charset=utf-8" && it.status() == 200 => {
+            page(page_of(ACCOUNTS))
+        }
+        it => it,
+    }
+}
+
 /// Checks the finding again, as the button in the window does.
 async fn retest(app: &App, id: Uuid) -> String {
     let router = recheck::routes().with_state(Arc::clone(&app.state));
@@ -110,7 +128,7 @@ fn the_values_that_can_name_a_file() {
 
 #[tokio::test]
 async fn a_file_of_the_server_that_a_value_opens_is_told() {
-    let cases: [(&str, &str, Page, &str); 9] = [
+    let cases: [(&str, &str, Page, &str); 14] = [
         // As `path.join` and PHP read it.
         (
             "it tidies up the path",
@@ -183,14 +201,47 @@ async fn a_file_of_the_server_that_a_value_opens_is_told() {
         (
             "in a page",
             "/file?q=mail/welcome",
-            |q, _| match open(&below(q), false) {
-                it if it.headers()["content-type"] == "text/plain; charset=utf-8"
-                    && it.status() == 200 =>
-                {
-                    page(format!("<pre>{ACCOUNTS}</pre>"))
-                }
-                it => it,
+            |q, _| shown(&below(q), |it| format!("<pre>{it}</pre>")),
+            "../",
+        ),
+        // `q` can name a search, and here it is asked for the file.
+        (
+            "in a page, by a path from the root",
+            "/file?q=mail/welcome",
+            |q, _| match q.contains("..") {
+                true => status(400, "no"),
+                false if q.starts_with('/') => shown(q, |it| format!("<pre>{it}</pre>")),
+                false => open(&below(q), false),
             },
+            "/etc/passwd",
+        ),
+        (
+            "in a page with a tag behind each line",
+            "/file?q=mail/welcome",
+            |q, _| shown(&below(q), |it| it.replace('\n', "<br />\n")),
+            "../",
+        ),
+        (
+            "in a page with each line in a tag",
+            "/file?q=mail/welcome",
+            |q, _| {
+                shown(&below(q), |it| {
+                    let line = |it| format!("<li class=\"line\"><code>{it}</code></li>");
+                    it.lines().map(line).collect()
+                })
+            },
+            "../",
+        ),
+        (
+            "as a style",
+            "/theme.css?q=invoice.pdf",
+            |q, _| typed("text/css", &below(q)),
+            "../",
+        ),
+        (
+            "as a script",
+            "/file?q=invoice.pdf",
+            |q, _| typed("application/javascript", &below(q)),
             "../",
         ),
     ];
