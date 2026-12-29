@@ -511,9 +511,19 @@ fn judge(
     write: &EditableRequest,
     has_others_token: bool,
 ) -> Judged {
+    /// The write and two looks: each can be counted.
+    const SENT_SINCE: f64 = 3.0;
     let sent = values_sent(write);
-    let (judged, _) = seen(looks, &sent);
-    judged.unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]))
+    let (judged, mut moved) = seen(looks, &sent);
+    let judged = judged.unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]));
+    moved.retain(|it| it.now.abs() > SENT_SINCE * it.by_itself.abs());
+    if judged.verdict != Outcome::Unchanged || moved.is_empty() {
+        return judged;
+    }
+    Judged {
+        changes: moved.into_iter().map(|it| it.seen).collect(),
+        ..Judged::unclear(OWN_DIFFER)
+    }
 }
 
 /// What the answer to the write says where the looks show no change.

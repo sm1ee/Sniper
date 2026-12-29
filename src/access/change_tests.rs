@@ -719,6 +719,22 @@ fn a_change_is_told_from_what_changes_by_itself() {
             None,
             vec!["line 2"],
         ),
+        // The write, or what else goes out, is counted too.
+        (
+            [r#"{"v":1}"#, r#"{"v":2}"#, r#"{"v":5}"#],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
+        // That is more than it changes by itself.
+        (
+            [r#"{"left":498}"#, r#"{"left":497}"#, r#"{"left":96}"#],
+            &nothing,
+            Unclear,
+            Some("The owner's own answers differ"),
+            vec!["left"],
+        ),
         // No amount.
         (
             [
