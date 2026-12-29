@@ -176,7 +176,7 @@
     // Another look keeps what was ticked, where it has the field too.
     function drawFields(shown = []) {
       const ticked = new Map(fields.filter((it) => it.box.checked).map((it) => [it.name, it.input.value]));
-      fields = shown.map(({ name, value }) => {
+      fields = shown.map(({ name, value, at = name }) => {
         const box = element("input"), input = element("input"), label = element("label", "recon-check");
         const was = typeof value === "string" ? value : JSON.stringify(value);
         box.type = "checkbox";
@@ -184,9 +184,9 @@
         input.type = "text";
         input.spellcheck = false;
         input.value = ticked.get(name) ?? was;
-        input.setAttribute("aria-label", `Value of ${name}`);
+        input.setAttribute("aria-label", `Value of ${at}`);
         input.addEventListener("input", () => { box.checked = true; });
-        label.append(box, element("span", "", name));
+        label.append(box, element("span", "", at));
         return { name, value, was, box, input, label };
       });
       also.replaceChildren(...fields.flatMap(({ label, input }) => [label, input]));

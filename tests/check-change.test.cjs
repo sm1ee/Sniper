@@ -230,6 +230,16 @@ test("fields that the look shows go with the write where they are ticked and hav
   assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 sets role as user B");
 });
 
+test("a field is shown with the place where it goes, and is sent by its name", async () => {
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields: [{ name: "role", value: "member", at: "user.role" }] }));
+  const [label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
+  assert.equal(label.all("span")[0].textContent, "user.role");
+  input.value = "admin";
+  input.listeners.input();
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1)[1].also, { role: "admin" });
+});
+
 test("a typed value keeps the kind of the one that is shown", () => {
   for (const [text, was, value] of [
     ["admin", "member", "admin"], ["7", "3", "7"], ["true", false, true], ["0.01", 10, 0.01],

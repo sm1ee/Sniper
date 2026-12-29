@@ -35,6 +35,7 @@ fn page(path: &str) -> Value {
         "/me/no-roles" => json!({ "id": 7, "name": "Ada", "roles": [] }),
         "/me/drifts" => json!({ "id": 7, "name": "Ada", "credit": 1 }),
         "/me/deep" => json!({ "data": { "user": ada } }),
+        "/me/wrapped" | "/me/rails" => json!({ "user": ada }),
         "/me/float" => json!({ "id": 7, "name": "Ada", "balance": 100.0 }),
         "/me/decimal" | "/me/same" => json!({ "id": 7, "name": "Ada", "balance": "100.00" }),
         "/members/8" => {
@@ -139,6 +140,27 @@ async fn site(
             now["events"].as_array_mut().unwrap().push(done);
         }
         "/me/deep" => take(&mut now["data"]["user"], &[]),
+        "/me/wrapped" => {
+            for (name, value) in sent["user"].as_object().unwrap() {
+                now["user"][name] = value.clone();
+            }
+        }
+        "/me/rails" => {
+            for (name, value) in sent.as_object().unwrap() {
+                let name = name
+                    .strip_prefix("user[")
+                    .and_then(|it| it.strip_suffix(']'));
+                if let Some(name) = name {
+                    now["user"][name] = value.clone();
+                }
+            }
+        }
+        "/me/patch" => {
+            for step in sent.as_array().unwrap() {
+                let name = step["path"].as_str().unwrap().trim_start_matches('/');
+                now[name] = step["value"].clone();
+            }
+        }
         "/me/two" => {
             if is_ada {
                 take(&mut now, &[]);
@@ -409,6 +431,25 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             json!({ "owner_id": 8 }),
             r#"unclear: What is new has another owner_id; [0] - > {"id":2,"kind":"note","owner_id":7,"text":"for bob"}"#,
         ),
+        // The thing is in another object, and the field belongs beside its others.
+        (
+            "/me/wrapped",
+            r#"{"user":{"name":"Ada L"}}"#,
+            role.clone(),
+            r#"changed; user.role "member" > "admin"; user.name "Ada" > "Ada L""#,
+        ),
+        (
+            "/me/rails",
+            "utf8=1&user%5Bname%5D=Ada+L",
+            role.clone(),
+            r#"changed; user.role "member" > "admin"; user.name "Ada" > "Ada L""#,
+        ),
+        (
+            "/me/patch",
+            r#"[{"op":"replace","path":"/name","value":"Ada L"}]"#,
+            role.clone(),
+            r#"changed; role "member" > "admin"; name "Ada" > "Ada L""#,
+        ),
         // It took both, and the look is an old page.
         (
             "/me/cached",
@@ -585,10 +626,28 @@ async fn the_fields_are_those_of_the_thing_that_the_write_is_about() {
         let fields = preview(path, body, members).await;
         assert!(fields.starts_with(r#"role="member""#), "{fields}");
     }
+    // A value that the write has too is no sign beside an id.
+    let fields = preview("/members/8", r#"{"role":"admin"}"#, members).await;
+    assert_eq!(fields, r#"id=8 name="Cy""#);
     // Nothing in common, or no fields to add to.
     for body in [r#"{"code":"A"}"#, r#"["name"]"#, "{}", ""] {
         assert_eq!(preview("/me", body, me).await, "", "{body}");
     }
+    assert!(site.lock().unwrap().sent.is_empty());
+
+    // A dry run says where a field goes.
+    let deep = open(&app, "/me/deep").await;
+    let mut asked = asks(
+        &app,
+        "/me/deep",
+        r#"{"user":{"name":"A"}}"#,
+        json!({ "role": "admin" }),
+    );
+    asked["preview"] = true.into();
+    asked["look"] = deep.to_string().into();
+    let answer = run(&app, asked).await.unwrap();
+    assert_eq!(answer["also_at"], json!({ "role": "user.role" }));
+    assert_eq!(answer["fields"][1]["at"], "user.role");
     assert!(site.lock().unwrap().sent.is_empty());
 
     let refused = async |body: &str, also: Value| {
@@ -672,6 +731,162 @@ fn a_field_goes_beside_the_others_and_the_rest_stays_as_it_was_typed() {
         assert_eq!(asked.body, expected);
         assert_eq!(asked.headers[1].value, expected.len().to_string());
     }
+    // It goes where the thing is that the look has it in.
+    let ada = r#"{"id":7,"name":"Ada","role":"member","address":{"city":"A","zip":"1"}}"#;
+    let user = format!(r#"{{"user":{ada},"plan":"free"}}"#);
+    let user = &*user;
+    let api = r#"{"data":{"type":"users","id":"7","attributes":{"name":"Ada","role":"member"}}}"#;
+    let cart = r#"{"items":[{"id":1,"count":1},{"id":2,"count":1,"price":5}]}"#;
+    let pro = json!({ "role": "admin", "plan": "pro" });
+    let cases = [
+        (
+            JSON,
+            r#"{"user":{"name":"Ada L"}}"#,
+            user,
+            pro,
+            r#"{"user":{"name":"Ada L","role":"admin"},"plan":"pro"}"#,
+            "plan user.role",
+        ),
+        (
+            JSON,
+            r#"{"address":{"city":"B"}}"#,
+            ada,
+            json!({ "role": "admin", "zip": "2" }),
+            r#"{"address":{"city":"B","zip":"2"},"role":"admin"}"#,
+            "role address.zip",
+        ),
+        // Nobody shows such a field: into the thing itself.
+        (
+            JSON,
+            r#"{"address":{"city":"B"}}"#,
+            ada,
+            json!({ "beta": true }),
+            r#"{"address":{"city":"B"},"beta":true}"#,
+            "beta",
+        ),
+        (
+            JSON,
+            r#"{"user":{"nickname":"A"}}"#,
+            user,
+            json!({ "beta": true }),
+            r#"{"user":{"nickname":"A","beta":true}}"#,
+            "user.beta",
+        ),
+        (
+            JSON,
+            r#"{"user":{"nickname":"A"}}"#,
+            "<p>Ada</p>",
+            role.clone(),
+            r#"{"user":{"nickname":"A","role":"admin"}}"#,
+            "user.role",
+        ),
+        (
+            JSON,
+            r#"{"data":{"type":"users","id":"7","attributes":{"name":"A"}}}"#,
+            api,
+            role.clone(),
+            r#"{"data":{"type":"users","id":"7","attributes":{"name":"A","role":"admin"}}}"#,
+            "data.attributes.role",
+        ),
+        (
+            JSON,
+            r#"{"items":[{"id":1,"count":2},{"id":2,"count":2}]}"#,
+            cart,
+            json!({ "price": 0.01 }),
+            r#"{"items":[{"id":1,"count":2},{"id":2,"count":2,"price":0.01}]}"#,
+            "items[1].price",
+        ),
+        (
+            FORM,
+            "utf8=1&user%5Bname%5D=A&user%5Btags%5D%5B%5D=x",
+            user,
+            role.clone(),
+            "utf8=1&user%5Bname%5D=A&user%5Btags%5D%5B%5D=x&user%5Brole%5D=admin",
+            "user[role]",
+        ),
+        (
+            FORM,
+            "user[address][city]=B",
+            user,
+            json!({ "zip": "2" }),
+            "user[address][city]=B&user%5Baddress%5D%5Bzip%5D=2",
+            "user[address][zip]",
+        ),
+        // Typed as the form has them.
+        (
+            FORM,
+            "user[name]=A",
+            user,
+            json!({ "user[role]": "admin" }),
+            "user[name]=A&user%5Brole%5D=admin",
+            "user[role]",
+        ),
+        (
+            FORM,
+            "ids%5B%5D=1&name=A",
+            ada,
+            role.clone(),
+            "ids%5B%5D=1&name=A&role=admin",
+            "role",
+        ),
+        (
+            FORM,
+            "name=A",
+            ada,
+            json!({ "roles[]": "admin", "user[role]": "admin" }),
+            "name=A&roles%5B%5D=admin&user%5Brole%5D=admin",
+            "roles[] user[role]",
+        ),
+        // A step of its own for each: "replace" fails where nothing stands.
+        (
+            JSON,
+            r#"[ {"op":"replace","path":"/name","value":"A"} ]"#,
+            ada,
+            json!({ "beta": true, "role": "admin" }),
+            r#"[ {"op":"replace","path":"/name","value":"A"},{"op":"add","path":"/beta","value":true},{"op":"replace","path":"/role","value":"admin"} ]"#,
+            "/beta /role",
+        ),
+        (
+            JSON,
+            r#"[{"op":"remove","path":"/address/city"}]"#,
+            ada,
+            json!({ "a/b~": 1, "zip": "2" }),
+            r#"[{"op":"remove","path":"/address/city"},{"op":"add","path":"/address/a~1b~0","value":1},{"op":"replace","path":"/address/zip","value":"2"}]"#,
+            "/address/a~1b~0 /address/zip",
+        ),
+    ];
+    for (kind, body, look, also, expected, places) in cases {
+        let mut asked = write(kind, "/me", body);
+        let also: Also = serde_json::from_value(also).unwrap();
+        let at = add(&mut asked, &also, Some(&shows(look))).unwrap();
+        assert_eq!(asked.body, expected);
+        let at = at.values().map(|it| it.as_str().unwrap());
+        assert_eq!(at.collect::<Vec<_>>().join(" "), places, "{expected}");
+    }
+    let mut asked = write(FORM, "/me", "user[role]=member");
+    let also: Also = serde_json::from_value(json!({ "user[role]": "admin" })).unwrap();
+    let there = "user[role] is in the request already. Change it there.";
+    assert_eq!(add(&mut asked, &also, None), Err(there.to_string()));
+    // The window has each field once, with the place where it goes.
+    let offered = fields(
+        &write(JSON, "/me", r#"{"user":{"name":"A","address":{}}}"#),
+        &shows(user),
+    );
+    let offered: Vec<_> = offered
+        .iter()
+        .map(|it| it.at.as_deref().unwrap_or(&it.name))
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            "user.role",
+            "plan",
+            "user.id",
+            "user.address.city",
+            "user.address.zip"
+        ]
+    );
+
     // No object is in it that a field could go to.
     let mut asked = write(JSON, "/graphql", r#"{"query":"{a}","variables":{"id":7}}"#);
     let also: Also = serde_json::from_value(role).unwrap();

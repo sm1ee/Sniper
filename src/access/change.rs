@@ -133,6 +133,8 @@ pub(crate) struct Plan {
     others: Vec<Look>,
     /// Why there is none. Only a preview goes on without.
     no_look: Option<String>,
+    /// Where each field of `also` went.
+    also_at: also::Also,
 }
 
 impl Plan {
@@ -201,10 +203,11 @@ impl CheckChange {
             }
             _ => Vec::new(),
         };
+        let mut also_at = also::Also::new();
         if !self.also.is_empty() {
             let look = looks.first().map(|it| it.request);
             let shown = session.store.get(look.unwrap_or_default()).await;
-            also::add(&mut write.request, &self.also, shown.as_ref())?;
+            also_at = also::add(&mut write.request, &self.also, shown.as_ref())?;
         }
         Ok(Plan {
             place,
@@ -213,6 +216,7 @@ impl CheckChange {
             looks,
             others,
             no_look,
+            also_at,
         })
     }
 }
@@ -780,7 +784,13 @@ fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     let mut found = Vec::new();
     if is_form(write) {
         let pairs = url::form_urlencoded::parse(&body);
-        found.extend(pairs.map(|(name, value)| (name.to_string(), value.to_string())));
+        let named = |name: &str| also::in_form(name).1.to_string();
+        found.extend(pairs.map(|(name, value)| (named(&name), value.to_string())));
+    } else if let Some(steps) = also::steps(&write.body) {
+        for (_, name, value) in steps {
+            let value = serde_json::from_str(value).ok();
+            value.iter().for_each(|it| leaves(&name, it, &mut found));
+        }
     } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
         // Its text stands in no answer.
         if body["query"].is_string() && body["variables"].is_object() {
@@ -1118,6 +1128,7 @@ async fn checked(
             "others": plan.others,
             "no_look": plan.no_look,
             "fields": fields.unwrap_or_default(),
+            "also_at": plan.also_at,
             "planned": SENDS,
         }));
     }

@@ -1,10 +1,11 @@
 //! What Check change sends beside the write as it is written: fields that the
-//! look shows and the write does not have. Some servers store whatever comes,
+//! look shows and the write does not have, beside those of the same thing. Some
+//! servers store whatever comes,
 //! also a role. A field counts as set only where the look has the very value that
 //! was sent in place of another one: some change it, some log what they were
 //! sent, and a new thing can have the same value by default.
 
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use regex::Regex;
 
@@ -32,14 +33,83 @@ const NOTHING_SHOWN: &str = "The look shows nothing else of what was sent";
 pub(super) struct Field {
     name: String,
     value: Value,
+    /// Where it goes, if that is not beside all the rest: `user.role`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
 }
 
-/// An object in a body, or the whole of a form, as its text has it.
+/// An object in a body, as its text has it. A form has one for each name in
+/// front of its brackets, and JSON Patch one for each object that it changes.
 struct Object<'a> {
     text: &'a str,
     members: Vec<(String, &'a str)>,
+    /// Where it stands, in the words of the body: `user.address`,
+    /// `user[address]`, or `/user/address`.
+    at: String,
     /// It is one of a list, or in one.
     is_listed: bool,
+}
+
+/// How a body says where a value goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Json,
+    Form,
+    /// A list of steps: `[{"op":"replace","path":"/name","value":"Ada"}]`.
+    Patch,
+}
+
+impl Shape {
+    fn of(write: &EditableRequest) -> Self {
+        match is_form(write) {
+            true => Self::Form,
+            false if steps(&write.body).is_some() => Self::Patch,
+            false => Self::Json,
+        }
+    }
+
+    /// The place of a field in the object at `at`.
+    fn place(self, at: &str, name: &str) -> String {
+        match self {
+            Self::Patch => format!("{at}/{}", name.replace('~', "~0").replace('/', "~1")),
+            _ if at.is_empty() => name.to_string(),
+            Self::Form => format!("{at}[{name}]"),
+            Self::Json => format!("{at}.{name}"),
+        }
+    }
+}
+
+/// The steps of JSON Patch: the object that each changes, the field, and the
+/// value as it is typed.
+pub(super) fn steps(body: &str) -> Option<Vec<(String, String, &str)>> {
+    let body = body.trim();
+    if !body.starts_with('[') || serde_json::from_str::<Value>(body).is_err() {
+        return None;
+    }
+    let step = |(_, step)| {
+        let own = members(step);
+        let find = |name: &str| own.iter().find(|it| it.0 .0 == name).map(|it| it.1);
+        let text = |name: &str| serde_json::from_str::<String>(find(name)?).ok();
+        let (_, path) = (text("op")?, text("path")?);
+        let (at, name) = path.rsplit_once('/')?;
+        let name = name.replace("~1", "/").replace("~0", "~");
+        Some((at.to_string(), name, find("value").unwrap_or_default()))
+    };
+    let steps: Option<Vec<_>> = members(body).into_iter().map(step).collect();
+    steps.filter(|it| !it.is_empty())
+}
+
+/// `user[address][city]` is `city` in `user[address]`, and `user[tags][]` is
+/// `tags` in `user`.
+pub(super) fn in_form(name: &str) -> (&str, &str) {
+    let (at, last) = match name.strip_suffix(']').and_then(|it| it.rsplit_once('[')) {
+        Some((at, last)) if !at.is_empty() => (at, last),
+        _ => return ("", name),
+    };
+    match last.bytes().all(|it| it.is_ascii_digit()) {
+        true => in_form(at),
+        false => (at, last),
+    }
 }
 
 impl<'a> Object<'a> {
@@ -47,9 +117,29 @@ impl<'a> Object<'a> {
         self.members.iter().any(|it| plain(&it.0) == plain(name))
     }
 
+    fn id(&self) -> Option<&'a str> {
+        let mut members = self.members.iter();
+        members
+            .find(|it| matches!(&*plain(&it.0), "id" | "uuid"))
+            .map(|it| it.1)
+    }
+
+    /// Whether it only stands around others, as `{"user": {…}}` does.
+    fn is_around(&self) -> bool {
+        let mut members = self.members.iter();
+        !self.members.is_empty() && members.all(|it| it.1.starts_with('{'))
+    }
+
+    /// The name that it has itself, not its place in a list.
+    fn key(&self) -> Option<String> {
+        let mut parts = self.at.rsplit(['.', '/', '[', ']']);
+        let key = parts.find(|it| !it.bytes().all(|it| it.is_ascii_digit()));
+        key.map(plain)
+    }
+
     /// The objects of a JSON body, each before those in it. A request of GraphQL
     /// is no data, and what stands beside its variables is one of them.
-    fn all(text: &'a str, is_listed: bool, found: &mut Vec<Self>) {
+    fn all(text: &'a str, at: &str, is_listed: bool, found: &mut Vec<Self>) {
         let is_list = text.starts_with('[');
         let named = |((name, _), value)| (name, value);
         let own: Vec<_> = members(text).into_iter().map(named).collect();
@@ -60,23 +150,30 @@ impl<'a> Object<'a> {
         let is_graphql = !is_list
             && has("variables", '{')
             && (has("query", '"') || has("operationName", '"') || has("extensions", '{'));
-        let within: Vec<&str> = if is_graphql {
+        let within: Vec<_> = if is_graphql {
             let variables = own.iter().filter(|(name, _)| name == "variables");
             let each = variables.flat_map(|(_, value)| members(value));
-            each.map(|(_, value)| value).collect()
+            each.map(|((name, _), value)| (name, value)).collect()
+        } else if is_list {
+            let each = own.iter().enumerate();
+            each.map(|(index, (_, value))| (format!("{at}[{index}]"), *value))
+                .collect()
         } else {
-            own.iter().map(|(_, value)| *value).collect()
+            let each = own.iter();
+            each.map(|(name, value)| (Shape::Json.place(at, name), *value))
+                .collect()
         };
         if !is_list && !is_graphql {
             found.push(Self {
                 text,
                 members: own,
+                at: at.to_string(),
                 is_listed,
             });
         }
-        for value in within {
+        for (at, value) in within {
             if value.starts_with(['{', '[']) {
-                Self::all(value, is_listed || is_list, found);
+                Self::all(value, &at, is_listed || is_list, found);
             }
         }
     }
@@ -85,7 +182,7 @@ impl<'a> Object<'a> {
         let text = text.trim();
         let mut found = Vec::new();
         if text.starts_with(['{', '[']) && serde_json::from_str::<Value>(text).is_ok() {
-            Self::all(text, false, &mut found);
+            Self::all(text, "", false, &mut found);
         }
         found
     }
@@ -94,49 +191,110 @@ impl<'a> Object<'a> {
         if write.body_encoding != BodyEncoding::Utf8 {
             return Vec::new();
         }
-        if !is_form(write) {
-            return Self::of_json(&write.body);
+        let values: Vec<(String, String, &str)> = match Shape::of(write) {
+            Shape::Json => return Self::of_json(&write.body),
+            Shape::Patch => steps(&write.body).unwrap_or_default(),
+            Shape::Form => {
+                let pairs = write.body.split('&').filter(|it| !it.is_empty());
+                let pairs = pairs.map(|pair| {
+                    let (_, value) = pair.split_once('=').unwrap_or((pair, ""));
+                    let name = url::form_urlencoded::parse(pair.as_bytes()).next();
+                    let name = name.map(|it| it.0).unwrap_or_default();
+                    let (at, name) = in_form(&name);
+                    (at.to_string(), name.to_string(), value)
+                });
+                pairs.collect()
+            }
+        };
+        let mut found: Vec<Self> = Vec::new();
+        for (at, name, value) in values {
+            match found.iter_mut().find(|it| it.at == at) {
+                Some(object) => object.members.push((name, value)),
+                None => found.push(Self {
+                    text: &write.body,
+                    members: vec![(name, value)],
+                    at,
+                    is_listed: false,
+                }),
+            }
         }
-        let pairs = write.body.split('&').filter(|it| !it.is_empty());
-        let pairs = pairs.map(|pair| {
-            let (_, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let name = url::form_urlencoded::parse(pair.as_bytes()).next();
-            (name.map(|it| it.0.into_owned()).unwrap_or_default(), value)
-        });
-        vec![Self {
-            text: &write.body,
-            members: pairs.collect(),
-            is_listed: false,
-        }]
+        if found.is_empty() {
+            found.push(Self {
+                text: &write.body,
+                members: Vec::new(),
+                at: String::new(),
+                is_listed: false,
+            });
+        }
+        found
     }
 }
 
-/// The object that the write is about, in the write and in the look: the two
-/// with the most names in common. Of a list it is the one whose id, or another
-/// value, the write has.
-fn pair<'a, 'b>(
+/// An object of the write and the one of the look that has the same thing.
+struct Pair<'a, 'b> {
+    one: &'a Object<'a>,
+    other: &'b Object<'b>,
+}
+
+/// The objects that the write and the look both have, the thing itself first,
+/// and by how many names they have in common. Of a list it is the one whose id, or
+/// another value, the write has.
+fn pairs<'a, 'b>(
     write: &'a EditableRequest,
     objects: &'a [Object<'a>],
     look: &'b [Object<'b>],
-) -> Option<(&'a Object<'a>, &'b Object<'b>)> {
+) -> Vec<Pair<'a, 'b>> {
     let of_body = objects.iter().flat_map(|it| &it.members);
     let sent = of_body.map(|(_, value)| unquoted(value));
     let sent = sent.chain(write.path.split(['/', '?', '&', '=']));
     let sent: HashSet<&str> = sent.filter(|value| !is_word(value)).collect();
-    let (mut most, mut best) = ((0, 0), None);
+    let mut found = Vec::new();
     for one in objects.iter().take(MOST_OBJECTS) {
         let names: HashSet<String> = one.members.iter().map(|it| plain(&it.0)).collect();
+        let (mut most, mut best) = (None, None);
         for other in look {
             let shared = other.members.iter();
             let shared = shared.filter(|it| names.contains(&plain(&it.0))).count();
+            // What the two have in common is then in the objects within.
+            let shared = if other.is_around() { 0 } else { shared };
             let same = other.members.iter();
             let same = same.filter(|it| sent.contains(unquoted(it.1))).count();
-            if shared > 0 && (shared, same) > most {
-                (most, best) = ((shared, same), Some((one, other)));
+            let is_it = other.id().is_some_and(|id| match one.id() {
+                Some(own) => is_same(own, id),
+                None => sent.contains(unquoted(id)),
+            });
+            let has_key = one.key().is_some() && one.key() == other.key();
+            let score = Some((shared, is_it, same, other.id().is_some()));
+            if (shared > 0 || has_key) && score > most {
+                (most, best) = (score, Some(other));
             }
         }
+        // What has an id is a thing, and an address in it is none.
+        found.extend(best.map(|other| ((other.id().is_some(), most), Pair { one, other })));
     }
-    best
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().map(|(_, pair)| pair).collect()
+}
+
+/// The object that a field goes into: the one whose counterpart in the look has
+/// it, or else the first.
+fn goes_to<'a>(
+    shape: Shape,
+    objects: &'a [Object<'a>],
+    pairs: &[Pair<'a, '_>],
+    name: &str,
+) -> Option<&'a Object<'a>> {
+    let has_it = pairs.iter().find(|it| it.other.has(name));
+    if let Some(pair) = has_it.or(pairs.first()) {
+        return Some(pair.one);
+    }
+    // What stands around the thing, or beside it in a form, is of no thing.
+    let is_the_thing = |it: &&Object| match shape {
+        Shape::Json => !it.is_around(),
+        Shape::Form => !it.at.is_empty(),
+        Shape::Patch => true,
+    };
+    objects.iter().find(is_the_thing).or(objects.first())
 }
 
 fn body_of(look: &TransactionRecord) -> Option<std::borrow::Cow<'_, str>> {
@@ -148,22 +306,25 @@ fn body_of(look: &TransactionRecord) -> Option<std::borrow::Cow<'_, str>> {
 pub(super) fn fields(write: &EditableRequest, look: &TransactionRecord) -> Vec<Field> {
     let shown = body_of(look).unwrap_or_default();
     let (objects, shown) = (Object::of_write(write), Object::of_json(&shown));
-    let Some((one, other)) = pair(write, &objects, &shown) else {
-        return Vec::new();
-    };
+    let shape = Shape::of(write);
     let mut seen = HashSet::new();
-    let fields = other.members.iter().filter(|(name, value)| {
-        !one.has(name)
-            && !is_secret(name, unquoted(value))
-            && value.chars().count() <= LONGEST_VALUE
-            && seen.insert(name)
-    });
-    let field = |(name, value): &(String, &str)| {
-        let value = serde_json::from_str(value).ok()?;
-        let name = name.clone();
-        Some(Field { name, value })
-    };
-    let mut fields: Vec<_> = fields.filter_map(field).collect();
+    let mut fields = Vec::new();
+    for Pair { one, other } in pairs(write, &objects, &shown) {
+        for (name, value) in &other.members {
+            let is_offered = !one.has(name)
+                && !is_secret(name, unquoted(value))
+                && value.chars().count() <= LONGEST_VALUE
+                && seen.insert(name.clone());
+            if let Some(value) = serde_json::from_str(value).ok().filter(|_| is_offered) {
+                let at = Some(shape.place(&one.at, name)).filter(|it| it != name);
+                fields.push(Field {
+                    name: name.clone(),
+                    value,
+                    at,
+                });
+            }
+        }
+    }
     fields.sort_by_key(|field| !is_sought(&field.name));
     fields.truncate(MOST_FIELDS);
     fields
@@ -196,50 +357,91 @@ fn is_sought(name: &str) -> bool {
 }
 
 /// Puts the fields into the write: beside those of the object that `look` shows
-/// too, and the rest of the body stays as it was typed.
+/// too, and the rest of the body stays as it was typed. Says where each went.
 pub(super) fn add(
     write: &mut EditableRequest,
     also: &Also,
     look: Option<&TransactionRecord>,
-) -> Result<(), String> {
+) -> Result<Also, String> {
+    let mut places = Also::new();
     if also.is_empty() {
-        return Ok(());
+        return Ok(places);
     }
     let shown = look.and_then(body_of).unwrap_or_default();
+    let shape = Shape::of(write);
     let (objects, shown) = (Object::of_write(write), Object::of_json(&shown));
-    let object = pair(write, &objects, &shown).map(|it| it.0);
-    let object = object.or(objects.first()).ok_or(NO_PLACE)?;
-    if let Some((name, _)) = also.iter().find(|(name, _)| object.has(name)) {
-        return Err(format!(
-            "{name} is in the request already. Change it there."
-        ));
-    }
-    let is_form = is_form(write);
-    let mut added = String::new();
-    for (name, value) in also {
-        let is_first = object.members.is_empty() && added.is_empty();
-        if is_form {
-            let kept = |it: u8| it.is_ascii_alphanumeric() || b"-._~".contains(&it);
-            let value = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_string);
-            let [name, value] = [name, &value].map(|it| percent_encode(it, kept));
-            added += &format!("{}{name}={value}", if is_first { "" } else { "&" });
-        } else {
-            let name = Value::from(&**name);
-            added += &format!("{}{name}:{value}", if is_first { "" } else { "," });
+    let pairs = pairs(write, &objects, &shown);
+    let start = write.body.as_ptr() as usize;
+    // By the place in the body.
+    let mut added: BTreeMap<usize, String> = BTreeMap::new();
+    for (typed, value) in also {
+        let (group, name) = named_in(shape, typed);
+        // A form can have the place in the name, and then it is the typed one.
+        let object = match name == typed {
+            true => goes_to(shape, &objects, &pairs, name),
+            false => objects.iter().find(|it| it.at == group),
+        };
+        if object.is_some_and(|it| it.has(name)) {
+            return Err(format!(
+                "{typed} is in the request already. Change it there."
+            ));
         }
+        let object = object.or(objects.first()).ok_or(NO_PLACE)?;
+        let place = match name == typed {
+            true => shape.place(&object.at, name),
+            false => typed.clone(),
+        };
+        let end = match object.members.last() {
+            _ if shape == Shape::Form => write.body.len(),
+            _ if shape == Shape::Patch => write
+                .body
+                .trim_end_matches([']', ' ', '\n', '\r', '\t'])
+                .len(),
+            Some((_, value)) => value.as_ptr() as usize + value.len() - start,
+            None => object.text.as_ptr() as usize + 1 - start,
+        };
+        let new = match shape {
+            Shape::Form => {
+                let kept = |it: u8| it.is_ascii_alphanumeric() || b"-._~".contains(&it);
+                let value = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string);
+                let [name, value] = [&place, &value].map(|it| percent_encode(it, kept));
+                format!("{name}={value}")
+            }
+            Shape::Json => format!("{}:{value}", Value::from(name)),
+            Shape::Patch => {
+                let mut stands = pairs.iter().filter(|it| it.one.at == object.at);
+                let does = match stands.any(|it| it.other.has(name)) {
+                    true => "replace",
+                    false => "add",
+                };
+                let path = Value::from(&*place);
+                format!(r#"{{"op":"{does}","path":{path},"value":{value}}}"#)
+            }
+        };
+        let text = added.entry(end).or_default();
+        if !(object.members.is_empty() && text.is_empty()) {
+            text.push(if shape == Shape::Form { '&' } else { ',' });
+        }
+        *text += &new;
+        places.insert(typed.clone(), place.into());
     }
-    let end = match object.members.last() {
-        _ if is_form => write.body.len(),
-        Some((_, value)) => value.as_ptr() as usize + value.len() - write.body.as_ptr() as usize,
-        None => object.text.as_ptr() as usize + 1 - write.body.as_ptr() as usize,
-    };
     let mut body = write.body.clone();
-    body.insert_str(end, &added);
+    for (end, text) in added.into_iter().rev() {
+        body.insert_str(end, &text);
+    }
     write.body = body;
     write.normalize_content_length();
-    Ok(())
+    Ok(places)
+}
+
+/// A field as it was typed: a form can have its place in the name.
+fn named_in(shape: Shape, name: &str) -> (&str, &str) {
+    match shape {
+        Shape::Form => in_form(name),
+        _ => ("", name),
+    }
 }
 
 static IN_LIST: LazyLock<Regex> =
@@ -352,10 +554,7 @@ fn is_page_of(
     let (above, id) = sent_to.rsplit_once('/').unwrap_or_default();
     let body = body_of(look).unwrap_or_default();
     let is_it = |object: &Object| {
-        let mut members = object.members.iter();
-        let has_id = members.any(|(name, value)| {
-            matches!(&*plain(name), "id" | "uuid") && unquoted(value) == id && !id.is_empty()
-        });
+        let has_id = object.id().is_some_and(|it| unquoted(it) == id) && !id.is_empty();
         let has_all = !others.is_empty() && others.iter().all(|it| is_there(object, it));
         is_at_it && !object.is_listed || has_id && (is_at_it || above == shown_at || has_all)
     };
@@ -429,6 +628,10 @@ pub(super) fn judge(
     is_own: bool,
 ) -> Judged {
     let [_, before, after] = looks;
+    let shape = Shape::of(write);
+    let also = also.iter();
+    let also = also.map(|(name, value)| (named_in(shape, name).1.to_string(), value.clone()));
+    let also: &Also = &also.collect();
     if let Some(why) = shows_nothing(after, before) {
         return Judged::unclear(format!("The last look failed: {why}"));
     }
