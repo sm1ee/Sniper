@@ -119,7 +119,7 @@ const HISTORY_COLUMNS_THAT_GO = ["tls", "edited", "mime", "notes", "started_at",
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
   ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"], ["Sent by Guess parameters.", "Guess parameters"],
-  ["Sent by Try ways around.", "Ways around"], ["Sent by Check change.", "Check change"], ["Sent by Send at once, to look.", "Send at once"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Get scripts for a source map.", "Source map"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent by Try ways around.", "Ways around"], ["Sent by Try as another site.", "Another site"], ["Sent by Check change.", "Check change"], ["Sent by Send at once, to look.", "Send at once"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Get scripts for a source map.", "Source map"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -1020,7 +1020,7 @@ for (const id of `
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
-  findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
+  findingsDetailDesc findingsDetailJump findingsDetailOtherSite findingsDetailRetest findingsDetailCheck
   findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
@@ -1093,7 +1093,7 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton guessParametersButton askSchemaButton wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton guessParametersButton askSchemaButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
@@ -13622,7 +13622,7 @@ const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
 // The word for a finding's category in the row, the detail and the filter. One
 // from a rule of the person is as it was written.
-const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", params: "Guessed parameters", nuclei: "Nuclei", you: "You" }));
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", params: "Guessed parameters", other_site: "Another site", nuclei: "Nuclei", you: "You" }));
 
 function findingCategoryName(category) {
   return FINDING_CATEGORY_NAMES.get(category) || category;
@@ -14618,6 +14618,8 @@ function showFindingDetail(finding, record) {
   // Jump button — store record_id, which the keys and the panes' menu read too
   if (cleared) delete els.findingsDetailJump.dataset.recordId;
   else els.findingsDetailJump.dataset.recordId = finding.record_id;
+  // The passive scan saw one origin, and this tells about the others.
+  if (els.findingsDetailOtherSite) els.findingsDetailOtherSite.hidden = cleared || finding.category !== "cors" || !SniperOtherSite.fits(record);
 
   // Render request/response with highlight
   const evidence = finding.evidence || "";
@@ -16380,6 +16382,9 @@ function bindFindingsEvents() {
   applyFindingsColumnWidths();
   bindFindingsColumnResizers();
   onClickWithProgress(els.findingsDetailRetest, retestFinding);
+  els.findingsDetailOtherSite?.addEventListener("click", () => {
+    SniperOtherSite.open({ ...replayDialogHost(), openFinding }, els.findingsDetailJump.dataset.recordId);
+  });
   els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
   els.findingsHiddenButton?.addEventListener("click", () => showHiddenFindings(true));
   els.findingsHiddenPill?.addEventListener("click", () => showHiddenFindings(false));
@@ -38714,6 +38719,7 @@ function openContextMenu(x, y, transactionId, answered = getHistoryItem(transact
   const item = getHistoryItem(transactionId);
   const currentColor = item?.color_tag || "";
   els.tryAroundButton?.classList.toggle("hidden", !SniperAround.fits(answered));
+  els.tryOtherSiteButton?.classList.toggle("hidden", !SniperOtherSite.fits(item ?? answered));
   els.guessParametersButton?.classList.toggle("hidden", !SniperInputs.guesses(answered));
   els.askSchemaButton?.classList.toggle("hidden", !(item ?? answered)?.operation);
 
@@ -39906,6 +39912,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       accessController?.ask(targetId);
     } else if (action === "try-around") {
       SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
+    } else if (action === "try-other-site") {
+      SniperOtherSite.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "check-inputs") {
       SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "guess-parameters") {

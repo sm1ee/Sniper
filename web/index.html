@@ -817,6 +817,7 @@
                       <summary class="secondary-action findings-jump-btn" aria-label="More">⋯</summary>
                       <div class="context-menu more-menu-list" role="menu">
                         <button class="context-menu-item" id="findingsDetailJump" type="button" role="menuitem">Show in HTTP</button>
+                        <button class="context-menu-item" id="findingsDetailOtherSite" type="button" role="menuitem" hidden>Try as another site…</button>
                         <button class="context-menu-item" id="findingsDetailSendFuzzer" type="button" role="menuitem" data-shortcut="mod+i">Send to Fuzzer</button>
                         <button class="context-menu-item" id="findingsDetailHide" type="button" role="menuitem">Hide</button>
                       </div>
@@ -2475,6 +2476,7 @@
         <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
         <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
         <button class="context-menu-item hidden" id="tryAroundButton" data-action="try-around" type="button">Try ways around…</button>
+        <button class="context-menu-item hidden" id="tryOtherSiteButton" data-action="try-other-site" type="button">Try as another site…</button>
         <button class="context-menu-item" data-action="check-inputs" type="button">Check inputs…</button>
         <button class="context-menu-item hidden" id="guessParametersButton" data-action="guess-parameters" type="button">Guess parameters…</button>
         <button class="context-menu-item hidden" id="askSchemaButton" data-action="ask-schema" type="button">Ask for the schema</button>
@@ -2625,6 +2627,7 @@
     <script src="/at-once.js" defer></script>
     <script src="/check-change.js" defer></script>
     <script src="/around.js" defer></script>
+    <script src="/other-site.js" defer></script>
     <script src="/inputs.js" defer></script>
     <script src="/app.js" defer></script>
   </body>

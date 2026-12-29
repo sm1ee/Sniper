@@ -98,6 +98,10 @@ works.
 - `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
   with its path written in other ways, and so does a path that does not exist: only
   where the two get something else is it a way through.
+- `src/access/other_site.rs`, `web/other-site.js`: Try as another site. A signed-in
+  request goes out as the page of another site would send it. The origin that the answer
+  allows, the `Set-Cookie` of the cookie and the answer signed out tell together
+  whether such a page gets the data.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
   text answers the first in another way than the second. Where a value is read as a

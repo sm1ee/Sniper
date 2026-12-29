@@ -481,6 +481,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/at-once.js", script!("at-once.js"))
         .route("/check-change.js", script!("check-change.js"))
         .route("/around.js", script!("around.js"))
+        .route("/other-site.js", script!("other-site.js"))
         .route("/inputs.js", script!("inputs.js"))
         .route("/fuzzer-workflow.js", script!("fuzzer-workflow.js"))
         .route("/grpc-envelope.js", script!("grpc-envelope.js"))
@@ -559,6 +560,10 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             post(crate::access::change::at_once::check),
         )
         .route("/api/access/around", post(crate::access::around::check))
+        .route(
+            "/api/access/other-site",
+            post(crate::access::other_site::check),
+        )
         .route("/api/access/inputs", post(crate::access::inputs::check))
         .route("/api/access/params", post(crate::access::params::guess))
         .route(
@@ -5943,7 +5948,8 @@ async fn rescan_findings(
             .into_response();
     }
     let _mutation_guard = session.mutation_guard().await;
-    let (rescanned, scanned) = rescan.finish();
+    let (mut rescanned, scanned) = rescan.finish();
+    crate::access::other_site::without_its_own(&session, &mut rescanned).await;
     let previous = session
         .scanner
         .snapshot(Some(state.config.max_entries))
@@ -14357,6 +14363,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_as_another_site_has_one_card() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-other-site").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&seen);
+        let shop = axum::Router::new().fallback(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "{\"stores\":[\"Leeds\"]}" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        let mut record = test_replay_response_record("/me", 200);
+        (record.scheme, record.host) = ("http".to_string(), host.clone());
+        record.request.headers = vec![HeaderRecord {
+            name: "Cookie".to_string(),
+            value: "sid=3f9a8b7c6d5e4f3a2b1c".to_string(),
+        }];
+        session.store.insert(record).await;
+        let path = "/api/access/other-site";
+        let asked = serde_json::json!({ "session_id": it.session, "request": "1" });
+
+        let mut counts = asked.clone();
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert!(
+            status == 200 && text.contains("\"planned\":7"),
+            "{status} {text}"
+        );
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let (title, detail, status, _) = it
+                .asked("POST", path, asked.clone(), super::Answer::Skip)
+                .await;
+            assert_eq!(status, 403);
+            let expected = format!("Try a request at http://{host} as another site?");
+            assert_eq!(title, expected);
+            let expected = format!("GET http://{host}/me\nAt most 7 requests, one after the other");
+            assert_eq!(detail, expected);
+        }
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent(), 0);
+        let (_, _, status, text) = it.asked("POST", path, asked, super::Answer::Send).await;
+        assert_eq!((status, sent()), (200, 2), "{text}");
+        assert!(
+            text.contains("The answer is the same signed out."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_check_of_inputs_has_one_card_and_changes_nothing() {
         let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let it = AgentActs::new("sniper-route-agent-inputs").await;
@@ -14796,6 +14854,7 @@ mod tests {
             ("/api/access/around", "/admin/users", 403),
             ("/api/access/inputs", "/search?q=shoe", 200),
             ("/api/access/params", "/search?q=shoe", 200),
+            ("/api/access/other-site", "/me", 200),
         ]
         .into_iter()
         .enumerate()

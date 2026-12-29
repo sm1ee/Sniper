@@ -898,6 +898,43 @@ sniper-cli access around --request 12 --dry-run
 sniper-cli access around --request 12 --yes
 ```
 
+### Trying a request as another site
+
+A page of any site can make a browser send a request with the person's cookies. To see
+whether such a page can read the answer too, right-click a signed-in GET in HTTP history
+and choose **Try as another site…**. The dialog says how many requests go out at most.
+
+**Try** sends the request as it is, signed out, and as a page of another site would send
+it: without the headers that the app adds, and with one of these origins at a time.
+
+| Origin | For a site at `https://app.example.com` |
+| --- | --- |
+| Any other site | `https://<random>.example.net` |
+| A frame in a sandbox | `null` |
+| Begins as the site | `https://app.example.com.<random>.example.net` |
+| Ends as the site | `https://<random>example.com` |
+| Any letter for a dot | `https://appxexample.com` |
+| Another subdomain | `https://<random>.example.com` |
+| Without TLS | `http://app.example.com` |
+
+It is found when the answer allows that origin and credentials, is the person's own, and
+is not given to who is signed out. The finding can be retested. A subdomain and a page
+over http are Low.
+
+A browser has to send the cookie, too. Sniper reads that from its `Set-Cookie` in HTTP
+history: with `SameSite=Lax`, `Strict` or none, or `Partitioned`, a browser does not send
+it from another site, and at most a subdomain is left. When HTTP history has no
+`Set-Cookie` of it, the result says so, and the finding is Medium.
+
+A request that signs in by a header such as `Authorization` alone is not sent: a browser
+adds none by itself. A 429 or 503 ends the check. The **⋯** menu of a CORS finding has
+**Try as another site…** as well.
+
+```bash
+sniper-cli access other-site --request 12 --dry-run
+sniper-cli access other-site --request 12 --yes
+```
+
 ### Checking the values of a request
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its

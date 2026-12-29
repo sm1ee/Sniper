@@ -27,10 +27,19 @@
     };
   }
 
-  // For the refused request with this id.
-  function open(app, id) {
+  // What the dialog shows below the words of a result: a line for each request
+  // that is worth a look, and what to do next.
+  const AROUND = {
+    title: "Try ways around", path: "/api/access/around", line: refusalLine,
+    lines: (result, app) => through(result).map((it) => [wayLine(it, app.formatSize), it.request]),
+    next: (result, app) => through(result).slice(0, 1).map((it) => (
+      ["Add finding…", () => app.askForFinding(it.request, finding(result, app.formatSize))])),
+  };
+
+  // For the request with this id. Try as another site is the same dialog.
+  function open(app, id, kind = AROUND) {
     const session = app.sessionId();
-    const { backdrop, form, body, footer, element, button } = root.SniperAtOnce.frame(app.document, "Try ways around");
+    const { backdrop, form, body, footer, element, button } = root.SniperAtOnce.frame(app.document, kind.title);
     const what = element("p", "recon-help at-once-what"), says = element("p", "recon-help"), ways = element("div", "at-once-answers around-ways");
     says.setAttribute("role", "status");
     ways.hidden = true;
@@ -52,7 +61,7 @@
     // The answer, or nothing when it is said why there is none.
     async function ask(preview) {
       try {
-        const path = "/api/access/around", body = { session_id: session, request: id, preview };
+        const { path } = kind, body = { session_id: session, request: id, preview };
         if (!preview) run = root.SniperAtOnce.ask(app, { path, body, signal: going.signal, says, planned: plan.planned });
         const response = await (run?.answer ?? app.request(path, {
           method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: going.signal,
@@ -66,22 +75,21 @@
     }
 
     function draw(result) {
-      const found = through(result);
+      const found = kind.lines(result, app);
       say(result.says);
-      ways.replaceChildren(...found.map((it) => {
-        const node = button("secondary-action", wayLine(it, app.formatSize), () => {
+      ways.replaceChildren(...found.map(([line, request]) => {
+        const node = button("secondary-action", line, () => {
           close();
-          app.openRow(it.request);
+          app.openRow(request);
         });
         node.title = "Open in HTTP";
         return node;
       }));
       ways.hidden = !found.length;
-      if (!found.length) return;
-      footer.append(button("primary-action", "Add finding…", () => {
+      footer.append(...kind.next(result, app).map(([label, run]) => button("primary-action", label, () => {
         close();
-        app.askForFinding(found[0].request, finding(result, app.formatSize));
-      }));
+        run();
+      })));
     }
 
     form.addEventListener("submit", async (event) => {
@@ -108,7 +116,7 @@
     return ask(true).then((counted) => {
       if (!counted) return;
       plan = counted;
-      what.textContent = refusalLine(plan);
+      what.textContent = kind.line(plan);
       say(sendsLine(plan));
       send.disabled = false;
       send.focus();

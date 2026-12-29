@@ -19,6 +19,7 @@ use crate::{
         around::TryAround,
         change::{at_once::LookAtOnce, CheckChange, NO_LOOK},
         inputs::CheckInputs,
+        other_site::TryOtherSite,
         params::{GuessParameters, Part},
         StartCheck,
     },
@@ -1380,6 +1381,36 @@ async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Res
     Ok(act)
 }
 
+/// One card for all that goes out as the page of another site.
+async fn other_site(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: TryOtherSite = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Try a request at {} as another site?", plan.place),
+        "Send",
+        format!("Tried {} as another site", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\nAt most {}, one after the other",
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
 /// One card for all that a check of the values of a request sends.
 async fn check_inputs(
     state: &AppState,
@@ -2607,6 +2638,7 @@ pub async fn read_act(
         ("POST", ["access", "change"]) => change(state, session, body).await?,
         ("POST", ["access", "at-once"]) => look_at_once(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
+        ("POST", ["access", "other-site"]) => other_site(state, session, body).await?,
         ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
         ("POST", ["access", "params"]) => guess_parameters(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {

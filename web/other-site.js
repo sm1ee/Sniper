@@ -1,0 +1,25 @@
+// Try as another site: the dialog of Try ways around for a signed-in request,
+// which goes out as the page of another site would send it. The server sends it,
+// judges and lists what it found (src/access/other_site.rs).
+(function (root) {
+  "use strict";
+
+  // Such an answer is nobody's own.
+  const isPublic = (type) => /^(image|font|audio|video)\/|^text\/css/i.test(type || "");
+  const fits = (row) => row?.method === "GET" && row.status >= 200 && row.status < 300 && !isPublic(row.content_type);
+
+  const KIND = {
+    title: "Try as another site", path: "/api/access/other-site",
+    line: ({ method, path }) => `${method} ${path}`,
+    lines: () => [],
+    next({ finding, shown_by: row }, app) {
+      if (finding) return [["Open in Findings", () => app.openFinding(finding)]];
+      return row ? [["Open in HTTP", () => app.openRow(row)]] : [];
+    },
+  };
+
+  const open = (app, id) => root.SniperAround.open(app, id, KIND);
+  const api = { fits, open };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  root.SniperOtherSite = api;
+})(typeof window !== "undefined" ? window : globalThis);

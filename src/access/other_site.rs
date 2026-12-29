@@ -1,0 +1,917 @@
+//! Try as another site. A page of any site can make a browser send a request
+//! with the person's cookies, and the server says by the origin that it allows
+//! whether that page reads the answer. So a signed-in GET goes out as such a page
+//! would send it, with the origins that a check of them often lets through. One
+//! that is allowed counts only where a browser sends the cookie from there, and
+//! where the answer has what nobody gets who is signed out.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+use uuid::Uuid;
+
+use super::{
+    around::RULE,
+    credentials, ended_early,
+    inputs::to_send_again,
+    is_kept, random_name, session_load_error,
+    verdict::{judge, Verdict, CUT_OFF},
+    wait_for, with_why, AccessAnswer, Sender, Sent,
+};
+use crate::{
+    agent::acts::{is_as_allowed, Allowed},
+    at_once::AtOnceRequest,
+    model::{EditableRequest, HeaderRecord, TransactionRecord, OTHER_SITE_NOTE},
+    recheck::{self, is_cut, FindingCheck, Shows},
+    response_changes::is_random,
+    scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
+    service_map_auth::{credentials as scheme_of, has_key_in_url, signs_in},
+    session::SessionContext,
+    sign_ins::{self, is_against_forgery, may_sign_in, place_of, who},
+    state::AppState,
+};
+
+/// The category of what it found, and the end of its rule.
+const OTHER_SITE: &str = "other_site";
+
+// ── The origins ──
+
+/// Whose page an origin is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+    Anybody,
+    /// Of a name that anybody can register, since it looks like the site's own.
+    Lookalike,
+    /// Of the site, on a host that somebody else may write to.
+    Subdomain,
+    /// Of whoever is on the network of the person.
+    Http,
+}
+
+impl Whose {
+    fn page(self) -> &'static str {
+        match self {
+            Self::Anybody => "Any site",
+            Self::Lookalike => "Another site",
+            Self::Subdomain => "A page on another subdomain",
+            Self::Http => "A page over http",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Origin {
+    whose: Whose,
+    value: String,
+    /// Whether a browser sends cookies with SameSite from there.
+    is_same_site: bool,
+}
+
+/// The part of a host that somebody registers.
+fn site_of(host: &str) -> &str {
+    let ends = host.rmatch_indices('.').map(|(dot, _)| &host[dot + 1..]);
+    let is_site = |end: &&str| origin_is_same_site(&format!("https://{end}"), "https", host);
+    ends.chain([host]).find(is_site).unwrap_or(host)
+}
+
+/// The origins that go out, the worst first. `own` is the one that the pages of
+/// the site have, and `to` is where the request goes.
+fn origins(own: &Url, to: &Url) -> Vec<Origin> {
+    let (scheme, host) = (own.scheme(), own.host_str().unwrap_or_default());
+    let mut all = vec![
+        (
+            Whose::Anybody,
+            format!("{scheme}://{}.example.net", random_name()),
+        ),
+        // What a frame in a sandbox has, on any page.
+        (Whose::Anybody, "null".to_string()),
+    ];
+    if !host.starts_with('[') {
+        let begins = format!("{scheme}://{host}.{}.example.net", random_name());
+        all.push((Whose::Lookalike, begins));
+    }
+    let site = site_of(host);
+    if site.contains('.') && host.parse::<std::net::Ipv4Addr>().is_err() {
+        // Behind more letters of the app's own host it would be a subdomain.
+        all.push((
+            Whose::Lookalike,
+            format!("{scheme}://{}{site}", random_name()),
+        ));
+        let front = host.strip_suffix(site).and_then(|it| it.strip_suffix('.'));
+        // The dot of a pattern that is any letter.
+        all.extend(front.map(|front| (Whose::Lookalike, format!("{scheme}://{front}x{site}"))));
+        let below = format!("{scheme}://{}.{site}", random_name());
+        all.push((Whose::Subdomain, below));
+    }
+    if scheme == "https" {
+        all.push((Whose::Http, format!("http://{host}")));
+    }
+    let to_host = to.host_str().unwrap_or_default();
+    let origin = |(whose, value): (Whose, String)| Origin {
+        whose,
+        is_same_site: origin_is_same_site(&value, to.scheme(), to_host),
+        value,
+    };
+    all.into_iter().map(origin).collect()
+}
+
+/// Whether a browser lets a page of this origin read the answer that came with
+/// the person's cookies. `*` does not, and neither does a header that is there
+/// twice.
+fn allows(answer: &TransactionRecord, origin: &str) -> bool {
+    let headers = answer.response.iter().flat_map(|it| &it.headers);
+    let says = |name: &str, value: &str| {
+        let mut all = headers
+            .clone()
+            .filter(|it| it.name.eq_ignore_ascii_case(name));
+        let is_it = all
+            .next()
+            .is_some_and(|it| it.value.trim_matches([' ', '\t']) == value);
+        is_it && all.next().is_none()
+    };
+    says("access-control-allow-origin", origin) && says("access-control-allow-credentials", "true")
+}
+
+// ── The cookies ──
+
+/// What a browser does with a cookie when a page of another site asks.
+#[derive(Clone, Debug, PartialEq)]
+enum Goes {
+    Along,
+    /// Not along, and why, behind the name of the cookie.
+    Held(&'static str),
+    /// Nothing in HTTP says how it was set.
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+struct Cookie {
+    name: String,
+    signs_in: bool,
+    goes: Goes,
+}
+
+impl Cookie {
+    /// What is left to say of it, where it does not simply go along.
+    fn says(&self) -> Option<String> {
+        let name = &self.name;
+        match self.goes {
+            Goes::Along => None,
+            Goes::Held(why) => Some(format!(
+                " The cookie {name} {why}, so a browser does not send it from another site."
+            )),
+            Goes::Unknown => Some(format!(
+                " HTTP has no Set-Cookie of {name}, so whether a browser sends it from another site is not known."
+            )),
+        }
+    }
+}
+
+fn goes(set_cookie: &str) -> Goes {
+    let attributes = set_cookie.split(';').skip(1).map(|it| {
+        let (name, value) = it.split_once('=').unwrap_or((it, ""));
+        (
+            name.trim().to_ascii_lowercase(),
+            value.trim().to_ascii_lowercase(),
+        )
+    });
+    // The last one counts.
+    let attributes: BTreeMap<_, _> = attributes.collect();
+    match attributes.get("samesite").map(String::as_str) {
+        Some("lax") => Goes::Held("is SameSite=Lax"),
+        Some("strict") => Goes::Held("is SameSite=Strict"),
+        Some("none") if attributes.contains_key("partitioned") => Goes::Held("is Partitioned"),
+        Some("none") => Goes::Along,
+        _ => Goes::Held("has no SameSite, which Chrome takes as Lax"),
+    }
+}
+
+fn without_port(host: &str) -> &str {
+    let port = |it: &(&str, &str)| it.1.bytes().all(|it| it.is_ascii_digit());
+    host.rsplit_once(':').filter(port).map_or(host, |it| it.0)
+}
+
+/// The cookies of a request, each as HTTP says that it was set: with the value
+/// that it has, or else last.
+async fn cookies(session: &SessionContext, request: &EditableRequest) -> Vec<Cookie> {
+    let headers = request.headers.iter();
+    let sent = headers.filter(|it| it.name.trim().eq_ignore_ascii_case("cookie"));
+    let pairs = sent
+        .flat_map(|it| it.value.split(';'))
+        .filter_map(|it| it.split_once('='));
+    let pairs: Vec<(String, String)> = pairs
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    let host = without_port(&request.host).to_ascii_lowercase();
+    let read = |record: &TransactionRecord| {
+        let from = without_port(&record.host).to_ascii_lowercase();
+        let answer = record
+            .original_response
+            .as_ref()
+            .or(record.response.as_ref())?;
+        let headers = answer.headers.iter();
+        let set = headers.filter(|it| it.name.eq_ignore_ascii_case("set-cookie"));
+        let ours = set.filter_map(|it| {
+            let (name, value) = it.value.split(';').next()?.split_once('=')?;
+            let at = pairs.iter().position(|(ours, _)| ours == name.trim())?;
+            let domain = it.value.split(';').skip(1).find_map(|it| {
+                let (name, value) = it.split_once('=')?;
+                let is_it = name.trim().eq_ignore_ascii_case("domain");
+                is_it.then(|| value.trim().trim_start_matches('.').to_ascii_lowercase())
+            });
+            let is_ours = match domain.filter(|it| !it.is_empty()) {
+                Some(domain) => host == domain || host.ends_with(&format!(".{domain}")),
+                None => host == from,
+            };
+            // One without a value takes the cookie away.
+            let is_set = is_ours && !value.trim().is_empty();
+            is_set.then(|| (at, value.trim() == pairs[at].1, goes(&it.value)))
+        });
+        Some(ours.collect::<Vec<_>>()).filter(|it| !it.is_empty())
+    };
+    let ids: Vec<_> = session
+        .store
+        .ids()
+        .await
+        .into_iter()
+        .rev()
+        .map(Some)
+        .collect();
+    let set = session.store.read_without_bodies(&ids, read).await;
+    let set: Vec<_> = set.into_iter().flatten().flatten().collect();
+    let known = who(&request.headers);
+    let is_known = |name: &str| {
+        known
+            .iter()
+            .any(|it| it.0.strip_prefix("cookie ") == Some(name))
+    };
+    let any_known = pairs.iter().any(|(name, _)| is_known(name));
+    let cookie = |(at, (name, value)): (usize, &(String, String))| {
+        let mut its = set.iter().filter(|it| it.0 == at);
+        let first = its.clone().next();
+        let alone = [HeaderRecord {
+            name: "cookie".to_string(),
+            value: format!("{name}={value}"),
+        }];
+        Cookie {
+            name: name.clone(),
+            signs_in: if any_known {
+                is_known(name)
+            } else {
+                may_sign_in(&alone)
+            },
+            goes: its
+                .find(|it| it.1)
+                .or(first)
+                .map_or(Goes::Unknown, |it| it.2.clone()),
+        }
+    };
+    pairs.iter().enumerate().map(cookie).collect()
+}
+
+// ── What a page of another site sends ──
+
+/// What a browser puts on such a request by itself, or lets any page say.
+const OF_A_BROWSER: [&str; 13] = [
+    "host",
+    "connection",
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "user-agent",
+    "cookie",
+    "cache-control",
+    "pragma",
+    "priority",
+    "dnt",
+    "sec-gpc",
+    "save-data",
+];
+
+/// What a request of the site's own page has besides, or one of any page in
+/// another way. All else is the app's own.
+const OF_ITS_KIND: [&str; 7] = [
+    "origin",
+    "referer",
+    "range",
+    "content-type",
+    "content-length",
+    "upgrade-insecure-requests",
+    "alt-used",
+];
+
+/// Whether a parameter has what a page of another site does not know.
+fn is_secret(name: &str, value: &str) -> bool {
+    is_against_forgery(name)
+        || has_key_in_url(&format!("/?{name}={value}"))
+        || is_random(value) && Uuid::parse_str(value).is_err()
+}
+
+/// The request as a page of another site makes a browser send it, with the
+/// cookies that `has` lets through, and what it has to do without.
+fn sent_from(
+    asks: &EditableRequest,
+    origin: &Origin,
+    has: impl Fn(&str) -> bool,
+) -> (EditableRequest, Vec<String>) {
+    let mut request = asks.clone();
+    let mut without = Vec::new();
+    let named = |header: &HeaderRecord| header.name.trim().to_ascii_lowercase();
+    let is_told = asks.scheme == "https"
+        || asks
+            .headers
+            .iter()
+            .any(|it| named(it).starts_with("sec-fetch-"));
+    request.headers.retain(|header| {
+        let name = named(header);
+        let is_browsers = OF_A_BROWSER.contains(&&*name) || name.starts_with("sec-ch-");
+        let is_known = is_browsers || OF_ITS_KIND.contains(&&*name) || name.starts_with("sec-");
+        without.extend((!is_known).then(|| header.name.trim().to_string()));
+        is_browsers
+    });
+    for header in &mut request.headers {
+        if named(header) == "cookie" {
+            let pairs = header.value.split(';').map(str::trim);
+            let pairs = pairs.filter(|it| has(it.split('=').next().unwrap_or_default().trim()));
+            header.value = pairs.collect::<Vec<_>>().join("; ");
+        }
+    }
+    request
+        .headers
+        .retain(|it| named(it) != "cookie" || !it.value.is_empty());
+    let mut add = |name: &str, value: String| {
+        let name = name.to_string();
+        request.headers.push(HeaderRecord { name, value });
+    };
+    add("Origin", origin.value.clone());
+    if origin.value != "null" {
+        add("Referer", format!("{}/", origin.value));
+    }
+    if is_told {
+        let site = if origin.is_same_site {
+            "same-site"
+        } else {
+            "cross-site"
+        };
+        add("Sec-Fetch-Site", site.to_string());
+        add("Sec-Fetch-Mode", "cors".to_string());
+        add("Sec-Fetch-Dest", "empty".to_string());
+    }
+    if let Some((path, query)) = asks.path.split_once('?') {
+        let pairs = query.split('&').filter(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let secret = is_secret(name, value);
+            without.extend(secret.then(|| name.to_string()));
+            !secret
+        });
+        let query = pairs.collect::<Vec<_>>().join("&");
+        let mark = if query.is_empty() { "" } else { "?" };
+        request.path = format!("{path}{mark}{query}");
+    }
+    (request, without)
+}
+
+// ── The plan ──
+
+// A misspelled `preview` would send all of it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TryOtherSite {
+    pub session_id: Uuid,
+    /// The request of History, by its id or its number.
+    pub request: String,
+    /// Says what would go out, and sends nothing.
+    #[serde(default)]
+    pub preview: bool,
+}
+
+/// What a check sends.
+pub(crate) struct Plan {
+    pub place: String,
+    pub request: AtOnceRequest,
+    number: u64,
+    /// The saved sign-in that it carries.
+    sign_in: Option<String>,
+    origins: Vec<Origin>,
+    cookies: Vec<Cookie>,
+}
+
+/// Why a request is of no use to a page of another site: a browser sends
+/// nothing with it that signs in.
+fn has_no_cookie(headers: &[HeaderRecord]) -> Option<String> {
+    let is_cookie = |it: &&HeaderRecord| it.name.trim().eq_ignore_ascii_case("cookie");
+    let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(is_cookie);
+    if may_sign_in(&cookies.into_iter().cloned().collect::<Vec<_>>()) {
+        return None;
+    }
+    let by = others.into_iter().find(|it| signs_in(&it.name, &it.value));
+    let Some(by) = by else {
+        return Some("This request has no cookie that signs in.".to_string());
+    };
+    let name = by.name.trim();
+    Some(match scheme_of(&by.value).0 {
+        // A browser keeps those and sends them by itself.
+        Some(scheme)
+            if ["basic", "digest", "ntlm", "negotiate"]
+                .contains(&&*scheme.to_ascii_lowercase()) =>
+        {
+            format!("This request signs in by {scheme}, which this check does not try.")
+        }
+        _ => format!(
+            "This request signs in by its {name} header, which a browser does not send by itself."
+        ),
+    })
+}
+
+impl TryOtherSite {
+    /// The error is a sentence for whoever asked.
+    pub(crate) async fn plan(
+        &self,
+        session: &SessionContext,
+        state: &AppState,
+    ) -> Result<Plan, String> {
+        let (captured, place, sign_in, request) =
+            to_send_again(session, state, &self.request).await?;
+        if captured.method != "GET" || !matches!(captured.status, Some(200..=299)) {
+            return Err("This is for a GET that got its answer.".to_string());
+        }
+        if let Some(why) = has_no_cookie(&request.request.headers) {
+            return Err(why);
+        }
+        let to = Url::parse(&place).map_err(|_| "This request has no host.".to_string())?;
+        // The page of the site can be on another host than its API. What Sniper
+        // sent can have any origin.
+        let own = captured.request.header_value("origin");
+        let own = own.filter(|_| !captured.is_sent_by_sniper());
+        let own = own.and_then(|it| Url::parse(it).ok());
+        let own = own.filter(|it| matches!(it.scheme(), "http" | "https"));
+        Ok(Plan {
+            origins: origins(own.as_ref().unwrap_or(&to), &to),
+            cookies: cookies(session, &request.request).await,
+            number: captured.sequence,
+            place,
+            request,
+            sign_in,
+        })
+    }
+}
+
+impl Plan {
+    /// The request that is tried, and whose sign-in it gets: the values can be
+    /// newer by the time it goes out.
+    pub(crate) fn reads(&self) -> Value {
+        serde_json::json!((self.request.source_transaction_id, &self.sign_in))
+    }
+
+    /// The most requests that go out: it as it is first and last, once signed
+    /// out, one for each origin, and one more without the cookies that a browser
+    /// holds back.
+    pub(crate) fn sends(&self) -> usize {
+        self.origins.len() + 4
+    }
+}
+
+// ── The run ──
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Came {
+    Found,
+    /// No page of another site gets it.
+    NotFound,
+    /// Nothing can be said. In doubt it is this one.
+    Unclear,
+}
+
+/// What one check came to.
+#[derive(Debug, Serialize)]
+struct Outcome {
+    came: Came,
+    /// The result in the words that everybody reads.
+    says: String,
+    /// The requests that went out.
+    sent: usize,
+    /// The row of History that shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shown_by: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<Severity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finding: Option<Uuid>,
+}
+
+/// What it says, and the row that shows it.
+struct Said {
+    came: Came,
+    says: String,
+    shown_by: Option<Uuid>,
+    found: Option<Found>,
+}
+
+impl Said {
+    fn new(came: Came, says: impl Into<String>) -> Self {
+        Self {
+            came,
+            says: says.into(),
+            shown_by: None,
+            found: None,
+        }
+    }
+
+    fn by(mut self, row: &TransactionRecord) -> Self {
+        self.shown_by = Some(row.id);
+        self
+    }
+}
+
+struct Found {
+    finding: ScannerFinding,
+    row: Row,
+    control: Uuid,
+    shows: Vec<Shows>,
+}
+
+type Row = Arc<TransactionRecord>;
+
+/// Why a check ends before it can say anything.
+type Ended = String;
+
+struct Run {
+    sender: Sender,
+    plan: Plan,
+    sent: usize,
+}
+
+/// `judge`, for bodies that take a while to read.
+async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<String>) {
+    let ([first, again], other) = (own.map(Arc::clone), Arc::clone(other));
+    let judged = tokio::task::spawn_blocking(move || judge(&first, &again, &other, nobody));
+    judged.await.unwrap_or((Verdict::Unclear, None))
+}
+
+impl Run {
+    /// Sends one request, once.
+    async fn send(&mut self, request: EditableRequest) -> Result<Row, Ended> {
+        let asks = AtOnceRequest {
+            request,
+            ..self.plan.request.clone()
+        };
+        let Sent { answer, record } = self.sender.send(&asks).await;
+        self.sent += usize::from(answer.request.is_some());
+        let Some(record) = record else {
+            return Err(answer.why.unwrap_or_default());
+        };
+        if let Some(status @ (429 | 503)) = record.status {
+            return Err(format!("the server answers {status}"));
+        }
+        let origin = |headers: &[HeaderRecord]| {
+            let mut all = headers.iter();
+            let origin = all.find(|it| it.name.eq_ignore_ascii_case("origin"));
+            origin.map(|it| it.value.clone())
+        };
+        let (went, asked) = (&record.request.headers, &asks.request.headers);
+        let is_as_sent = record.path == asks.request.path
+            && credentials(went) == credentials(asked)
+            && origin(went) == origin(asked);
+        if !is_as_sent {
+            return Err(RULE.to_string());
+        }
+        Ok(Arc::new(record))
+    }
+
+    /// The request as it is, whose answer has to be the person's own.
+    async fn send_as_it_is(&mut self) -> Result<Result<Row, Said>, Ended> {
+        let row = self.send(self.plan.request.request.clone()).await?;
+        let sent = Sent {
+            answer: AccessAnswer::default(),
+            record: Some((*row).clone()),
+        };
+        let cut = is_cut(&row).then(|| CUT_OFF.to_string());
+        Ok(match sent.no_measure().or(cut) {
+            Some(why) => Err(Said::new(Came::Unclear, format!("{why}.")).by(&row)),
+            None => Ok(row),
+        })
+    }
+
+    async fn send_from(
+        &mut self,
+        origin: &Origin,
+        has: impl Fn(&str) -> bool,
+    ) -> Result<(Row, Vec<String>), Ended> {
+        let (request, without) = sent_from(&self.plan.request.request, origin, has);
+        Ok((self.send(request).await?, without))
+    }
+
+    async fn look(&mut self) -> Result<Said, Ended> {
+        const SAME: &str = "The answer is the same signed out.";
+        let first = match self.send_as_it_is().await? {
+            Ok(first) => first,
+            Err(said) => return Ok(said),
+        };
+        let mut nobody = self.plan.request.request.clone();
+        let (state, session) = (&self.sender.state, &self.sender.session);
+        sign_ins::put_as(state, session, &mut nobody, None, &self.plan.place).await?;
+        let nobody = self.send(nobody).await?;
+        if judged([&first, &first], &nobody, true).await.0 == Verdict::Same {
+            return Ok(Said::new(Came::NotFound, SAME).by(&nobody));
+        }
+        let origins = self.plan.origins.clone();
+        let mut allowed = None;
+        for origin in &origins {
+            let (row, without) = self.send_from(origin, |_| true).await?;
+            if allows(&row, &origin.value) {
+                allowed = Some((origin, row, without));
+                break;
+            }
+        }
+        let Some((mut origin, mut row, mut without)) = allowed else {
+            let says = format!(
+                "None of {} origins of another site is allowed.",
+                origins.len()
+            );
+            return Ok(Said::new(Came::NotFound, says));
+        };
+        let signs_in = self.plan.cookies.iter().filter(|it| it.signs_in);
+        let signs_in: Vec<Cookie> = signs_in.cloned().collect();
+        let mut left: Vec<&Cookie> = signs_in.iter().collect();
+        if origin.is_same_site {
+            // They all go along from there.
+            left.clear();
+        }
+        let held = left.iter().find(|it| matches!(it.goes, Goes::Held(_)));
+        if let Some(held) = held.copied() {
+            let all = self.plan.cookies.iter();
+            let kept = all.filter(|it| matches!(it.goes, Goes::Held(_)));
+            let kept: HashSet<String> = kept.map(|it| it.name.clone()).collect();
+            left.retain(|it| !kept.contains(&it.name));
+            let mut is_enough = false;
+            if !left.is_empty() {
+                let (its, _) = self.send_from(origin, |name| !kept.contains(name)).await?;
+                let is_same = judged([&first, &first], &its, false).await.0 == Verdict::Same;
+                is_enough = is_same && allows(&its, &origin.value);
+                row = if is_enough { its } else { row };
+            }
+            if !is_enough {
+                let says = held.says().unwrap_or_default();
+                let says = format!("It allows {} with credentials.{says}", origin.value);
+                let said = Said::new(Came::NotFound, says).by(&row);
+                let below = origins.iter().find(|it| it.is_same_site);
+                // The ones before it were all refused where a page over http is
+                // the first that is allowed.
+                let Some(below) = below.filter(|_| origin.whose != Whose::Http) else {
+                    return Ok(said);
+                };
+                (row, without) = self.send_from(below, |_| true).await?;
+                if !allows(&row, &below.value) {
+                    return Ok(said);
+                }
+                (origin, left) = (below, vec![held]);
+            }
+        }
+        let last = match self.send_as_it_is().await? {
+            Ok(last) => last,
+            Err(said) => return Ok(said),
+        };
+        let own = [&first, &last];
+        let (verdict, why) = judged(own, &nobody, true).await;
+        let is_kept = is_kept(&AccessAnswer {
+            verdict: Some(verdict),
+            status: nobody.status,
+            ..AccessAnswer::default()
+        });
+        let allows = format!("It allows {} with credentials", origin.value);
+        if !is_kept {
+            let says = match (verdict, why) {
+                (Verdict::Same, _) => SAME.to_string(),
+                (_, Some(why)) => format!("{allows}. Signed out: {why}."),
+                (_, None) => format!("{allows}. Signed out the answer is {}.", status(&nobody)),
+            };
+            let came = match verdict {
+                Verdict::Same => Came::NotFound,
+                _ => Came::Unclear,
+            };
+            return Ok(Said::new(came, says).by(&row));
+        }
+        let (verdict, why) = judged(own, &row, false).await;
+        if verdict != Verdict::Same {
+            let answers = match row.status == first.status {
+                true => "gives another answer".to_string(),
+                false => format!("answers {}", status(&row)),
+            };
+            let why = why.map_or(String::new(), |why| format!(": {why}"));
+            let mut says = format!("{allows}, and {answers} there{why}.");
+            if !without.is_empty() {
+                let without = without.join(", ");
+                says += &format!(" It went without {without}, which a page of another site does not send by itself.");
+            }
+            return Ok(Said::new(Came::Unclear, says).by(&row));
+        }
+        let page = origin.whose.page();
+        let open = left.iter().find(|it| it.goes != Goes::Along);
+        let severity = match (origin.whose, open) {
+            (Whose::Subdomain | Whose::Http, _) => Severity::Low,
+            (_, Some(_)) => Severity::Medium,
+            (_, None) => Severity::High,
+        };
+        let says = format!(
+            "{page} can read this answer with the person's cookies: it allows {} with credentials.{}",
+            origin.value,
+            open.and_then(|it| it.says()).unwrap_or_default(),
+        );
+        let header = |name: &str, value: &str| Shows::Header {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let shows = vec![
+            Shows::Status(row.status.unwrap_or_default()),
+            header("Access-Control-Allow-Origin", &origin.value),
+            header("Access-Control-Allow-Credentials", "true"),
+        ];
+        let evidence = format!("Access-Control-Allow-Origin: {}", origin.value);
+        let title = format!("{page} can read this answer");
+        let mut said = Said::new(Came::Found, says.clone()).by(&row);
+        said.found = Some(Found {
+            finding: self.finding(title, severity, says, evidence, &row),
+            control: first.id,
+            shows,
+            row,
+        });
+        Ok(said)
+    }
+
+    fn finding(
+        &self,
+        title: String,
+        severity: Severity,
+        detail: String,
+        evidence: String,
+        row: &TransactionRecord,
+    ) -> ScannerFinding {
+        ScannerFinding {
+            id: Uuid::new_v4(),
+            record_id: row.id,
+            found_at: Utc::now(),
+            rule_id: format!("{AGENT_RULE_PREFIX}{OTHER_SITE}"),
+            severity,
+            category: OTHER_SITE.to_string(),
+            title,
+            detail,
+            evidence,
+            scheme: row.scheme.clone(),
+            host: row.host.clone(),
+            path: self.plan.request.request.path.clone(),
+            location: None,
+            check: None,
+            hidden: false,
+            also_at: Vec::new(),
+        }
+    }
+
+    /// Lists a finding, and gives its id or that of the listed one.
+    async fn write(&self, found: Found) -> Option<Uuid> {
+        let (state, session) = (&self.sender.state, &self.sender.session);
+        let Found {
+            mut finding,
+            row,
+            control,
+            shows,
+        } = found;
+        let check = FindingCheck::new(state, session, &row, Some(control), Some(shows));
+        finding.check = check.await.ok().flatten();
+        let generation = session.scanner.clear_generation();
+        let mut id = session.list_finding(finding.clone(), generation).await;
+        if id.is_none() {
+            id = session.scanner.listed_as(&finding).await;
+            // A retest can have said "Gone" of it since.
+            if let Some(listed) = session.scanner.get(id?).await {
+                let sign_in = place_of(&row)
+                    .ok()
+                    .and_then(|place| state.sign_ins.carried(&row.request.headers, &place));
+                let again = recheck::Checked::found_again(row.id, Some(control), sign_in);
+                session.scanner.set_checked(&listed, again).await;
+            }
+        }
+        session.schedule_state_persist();
+        id
+    }
+
+    async fn go(mut self) -> Result<Outcome, String> {
+        let said = match self.look().await {
+            Ok(said) => said,
+            Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
+            Err(why) => {
+                let why = ended_early("", &why, self.sent);
+                Said::new(Came::Unclear, format!("{why}."))
+            }
+        };
+        let severity = said.found.as_ref().map(|it| it.finding.severity.clone());
+        let finding = match said.found {
+            Some(found) => self.write(found).await,
+            None => None,
+        };
+        Ok(Outcome {
+            came: said.came,
+            says: said.says,
+            sent: self.sent,
+            shown_by: said.shown_by,
+            severity,
+            finding,
+        })
+    }
+}
+
+fn status(record: &TransactionRecord) -> String {
+    record
+        .status
+        .map_or("nothing".to_string(), |it| it.to_string())
+}
+
+/// Takes out what the passive scan says of the origins that this check sent: the
+/// check says it, and each run has other ones.
+pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec<ScannerFinding>) {
+    let is_of_one = |it: &ScannerFinding| it.category == "cors" && it.rule_id.is_empty();
+    let ids = findings.iter().filter(|it| is_of_one(it));
+    let ids: Vec<_> = ids.map(|it| Some(it.record_id)).collect();
+    let ours = |record: &TransactionRecord| {
+        let is_ours = record.notes.iter().any(|it| it == OTHER_SITE_NOTE);
+        is_ours.then_some(record.id)
+    };
+    let ours = session.store.read_without_bodies(&ids, ours).await;
+    let ours: HashSet<Uuid> = ours.into_iter().flatten().collect();
+    findings.retain(|it| !(is_of_one(it) && ours.contains(&it.record_id)));
+}
+
+/// Says what a check would send, or runs it and comes back with what it found.
+pub async fn check(
+    State(state): State<Arc<AppState>>,
+    allowed: Allowed,
+    headers: HeaderMap,
+    Json(asked): Json<TryOtherSite>,
+) -> Response {
+    match checked(state, &allowed, &headers, asked).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn checked(
+    state: Arc<AppState>,
+    allowed: &Allowed,
+    headers: &HeaderMap,
+    asked: TryOtherSite,
+) -> Result<Value, Response> {
+    let session = state.session_context_for_id(asked.session_id).await;
+    let session = session.map_err(|error| session_load_error(error).into_response())?;
+    let plan = asked.plan(&session, &state).await;
+    let plan = plan.map_err(|why| (StatusCode::BAD_REQUEST, why).into_response())?;
+    let request = &plan.request.request;
+    let mut answer = serde_json::json!({
+        "session_id": session.id(),
+        "number": plan.number,
+        "method": request.method,
+        "host": plan.place,
+        "path": request.path,
+    });
+    if asked.preview {
+        answer["preview"] = true.into();
+        answer["planned"] = plan.sends().into();
+        return Ok(answer);
+    }
+    let changed = |why| (StatusCode::CONFLICT, why).into_response();
+    is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
+    wait_for(
+        state,
+        session,
+        headers,
+        OTHER_SITE_NOTE,
+        |sender| async move {
+            let run = Run {
+                sender,
+                plan,
+                sent: 0,
+            };
+            let outcome = serde_json::json!(run.go().await?);
+            for (name, value) in outcome.as_object().into_iter().flatten() {
+                answer[name] = value.clone();
+            }
+            Ok(answer)
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+#[path = "other_site_tests.rs"]
+mod tests;

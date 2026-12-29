@@ -543,6 +543,42 @@ async fn ways_around_a_refusal_are_counted_and_tried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_goes_out_as_another_site() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Allows whoever asks.
+    let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let origin = headers.get("origin").cloned();
+        let mut allows = axum::http::HeaderMap::new();
+        if let Some(origin) = origin {
+            allows.insert("access-control-allow-origin", origin);
+            let yes = axum::http::HeaderValue::from_static("true");
+            allows.insert("access-control-allow-credentials", yes);
+        }
+        match headers.contains_key("cookie") {
+            true => (axum::http::StatusCode::OK, allows, "{\"name\":\"ada\"}"),
+            false => (axum::http::StatusCode::UNAUTHORIZED, allows, ""),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    let id = fixture.capture(&host, COOKIE).await.to_string();
+    let counts = ["access", "other-site", "--request", "1", "--dry-run"];
+    let counts = fixture.command(&counts).await.unwrap();
+    assert_eq!(data(&counts)["planned"], 7, "{counts}");
+    let tried = ["access", "other-site", "--request", &id];
+    let tried = fixture.command(&tried).await.unwrap();
+    let tried = data(&tried);
+    assert_eq!(
+        (&tried["came"], &tried["severity"], &tried["sent"]),
+        (&json!("found"), &json!("medium"), &json!(4)),
+        "{tried}"
+    );
+    assert!(tried["finding"].is_string(), "{tried}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_inputs_of_a_request_are_counted_and_checked() {
     let fixture = Fixture::start().await;
     let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

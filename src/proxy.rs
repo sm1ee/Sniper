@@ -7847,6 +7847,7 @@ fn scan_record_for_session(
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
         }
+        crate::access::other_site::without_its_own(&scan_session, &mut findings).await;
         let mut accepted_findings = false;
         for finding in findings {
             accepted_findings |= scan_session

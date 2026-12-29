@@ -711,12 +711,13 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
-/// The same for what Check inputs, Guess parameters, Try ways around and Check
-/// change sent.
+/// The same for what Check inputs, Guess parameters, Try ways around, Check
+/// change and Try as another site sent.
 pub const INPUTS_NOTE: &str = "Sent by Check inputs.";
 pub const PARAMS_NOTE: &str = "Sent by Guess parameters.";
 pub const AROUND_NOTE: &str = "Sent by Try ways around.";
 pub const CHANGE_NOTE: &str = "Sent by Check change.";
+pub const OTHER_SITE_NOTE: &str = "Sent by Try as another site.";
 
 /// The note a row carries of a script that Sniper got because another one names
 /// it.
@@ -755,6 +756,7 @@ impl TransactionRecord {
                 AROUND_NOTE,
                 CHANGE_NOTE,
                 AT_ONCE_LOOK_NOTE,
+                OTHER_SITE_NOTE,
                 SOURCE_MAP_NOTE,
             ]
             .contains(&note.as_str())
@@ -808,6 +810,7 @@ impl TransactionRecord {
                 AROUND_NOTE,
                 CHANGE_NOTE,
                 AT_ONCE_LOOK_NOTE,
+                OTHER_SITE_NOTE,
                 SCRIPT_NOTE,
                 SOURCE_MAP_NOTE,
                 AGENT_NOTE,

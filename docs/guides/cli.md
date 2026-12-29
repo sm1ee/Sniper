@@ -206,6 +206,11 @@ address that the answer may lead to, or with a line break and a header.
 guesses headers. `values` has the names that did something, and `came` is `changes`,
 `comes_back` or `unclear`. `finding` is the one that lists them.
 
+`access other-site --request <id or number>` is **Try as another site…** in the
+[same menu](http-debugging.md#trying-a-request-as-another-site), for a signed-in GET.
+`came` is `found`, `not_found` or `unclear`, and `says` is the result. `shown_by` is the
+request that shows it, and `finding` the one that it wrote.
+
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.
 
