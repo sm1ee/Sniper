@@ -1949,7 +1949,7 @@
     }
   }
   const referenceOrigin = (id) => ({ origin: id, captured: false, in_scope: false, endpoints: [], technology_clues: [], technology_observations: [], technology_observations_present: false, redirects: [], header_links: [], references: [], referencesOmitted: 0 });
-  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, newId = () => "", document: doc = root.document }) {
+  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, goOnHere = () => {}, newId = () => "", document: doc = root.document }) {
     // Request kinds whose links are not drawn. The app keeps them in UI
     // settings; without it they live for this controller only.
     let localHiddenLinkKinds = [...DEFAULT_HIDDEN_LINK_KINDS];
@@ -4666,6 +4666,8 @@
         }
         selectOrigin(data.serviceOrigin, Number(data.serviceEndpoint));
         if (state.view === "apis") { state.view = "service-map"; onViewChange?.("service-map"); render(); }
+        // The row that was pressed went with its list.
+        goOnHere(els.detail.querySelector?.('[role="tab"][aria-selected="true"]'));
       } else if (data.serviceOrigin) selectOrigin(data.serviceOrigin);
       else if (data.serviceSite) selectSite(data.serviceSite);
       else if (data.serviceClient) selectClient(data.serviceClient);

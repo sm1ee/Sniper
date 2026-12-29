@@ -154,6 +154,24 @@ test("Undo puts a deleted step back in its place, in its own sequence only", () 
   assert.equal(f.state.sequenceDirty, true);
 });
 
+// It went with the button that was pressed, and the next Tab began at the top.
+test("after a step is deleted the focus is on the × of the next one, or on Add step", () => {
+  const step = (id) => ({ id, label: id, request: {}, request_text: `GET /${id} HTTP/1.1`, extractions: [] });
+  const definition = { id: "seq-1", name: "Login", steps: ["a", "b", "c"].map(step) };
+  const f = fixture([definition], definition), went = [];
+  f.c.goOnHere = (to) => went.push(to);
+  const container = f.el("sequenceStepsContainer"), drawn = container.querySelectorAll;
+  container.querySelectorAll = (what) => what === ".step-remove"
+    ? f.state.editingSequence.steps.map((one) => ({ name: one.id, addEventListener() {} })) : drawn(what);
+  for (const [index, next] of [[1, "c"], [1, "a"]]) {
+    f.c.removeSequenceStep(index);
+    assert.equal(went.at(-1)?.name, next);
+  }
+  f.c.removeSequenceStep(0);
+  assert.equal(went.at(-1), f.el("addSequenceStepButton"));
+  assert.equal(went.length, 3);
+});
+
 test("nonempty drafts retain escaped request and extraction markup with unchanged Run availability", () => {
   const definition = { id: "seq-1", name: "Saved sequence", steps: [{
     id: "step-1", label: 'First <step> & "label"', request: {},

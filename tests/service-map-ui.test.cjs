@@ -927,6 +927,20 @@ test('a current empty snapshot clears anchor mode and its count notices', async 
   assert.doesNotMatch(boundsText(f), /known direct neighbors/);
 });
 
+// The row that was pressed went with its list, and the focus with it.
+test('Enter on an endpoint puts the focus on Details, in the list of a site and in that of all', async () => {
+  const went = [], f = fixture({ goOnHere: to => went.push(to) }), selected = { name: 'Details' };
+  f.els.detail.querySelector = what => what === '[role="tab"][aria-selected="true"]' ? selected : null;
+  await f.load(snapshot([origin(originA)]));
+  for (const view of ['service-map', 'apis']) {
+    f.controller.setVisible(true, view);
+    const button = { dataset: { serviceOrigin: originA, serviceEndpoint: '0' } };
+    f.els.panel.dispatch('click', { target: { closest: () => button } });
+    assert.equal(f.state.detailTab, 'evidence');
+    assert.deepEqual(went.splice(0), [selected], view);
+  }
+});
+
 test('standalone APIs remain query-filtered across pinning, including unrelated origins', async () => {
   const f = fixture(), app = origin(originA), unrelated = origin('https://unrelated.example.com');
   app.redirects = [redirect(originB)];

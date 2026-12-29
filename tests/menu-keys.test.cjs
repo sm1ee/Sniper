@@ -80,6 +80,21 @@ test("the focus goes back to where it was after a name was given or left", () =>
   assert.deepEqual(press("Enter", "Alice", "button"), ["field"], "its click saves");
 });
 
+// By the mouse nothing had it before the menu, in WebKit at least.
+test("after a name was given with the focus on nothing, it goes to what the screen is for", () => {
+  const document = { body: { focus() {} } }, went = [];
+  document.activeElement = document.body;
+  const field = () => ({ value: "Alice", select() {}, focus() { document.activeElement = this; }, addEventListener(_, handler) { this.press = handler; } });
+  const parts = { div: field(), input: field(), button: field() };
+  const c = loadFunctions(["askReplayGroupName", "normalizeReplayTabCustomLabel", "escapeHtml"], {
+    document, sessionContextMenuEl: { querySelector: (part) => parts[part] }, closeSessionContextMenu() { document.activeElement = document.body; },
+    goOnHere: (from) => went.push(from),
+  });
+  c.askReplayGroupName(null, "", () => went.push("saved"));
+  parts.button.press({});
+  assert.deepEqual(went, [undefined, "saved"]);
+});
+
 // The ⋯ menus are <details>: Esc left them open, and in Settings it closed the
 // dialog around them instead.
 test("Esc closes an open ⋯ menu alone, before the dialog around it", () => {

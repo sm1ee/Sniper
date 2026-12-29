@@ -21845,6 +21845,7 @@ function initializeTargetWorkspace() {
       apiDocs: document.getElementById("serviceMapApiDocs"),
     },
     getSessionId: currentSessionId,
+    goOnHere,
     formatTime: (at) => formatTimestamp(at),
     methodTone: (method) => methodTone(method),
     getEventStreamReady: () => targetServiceMapEventStreamReady(),
@@ -25929,6 +25930,8 @@ function removeSequenceStep(index) {
   const [step] = state.editingSequence.steps.splice(index, 1);
   markSequenceDraftDirty();
   renderSequencePanel();
+  const left = document.getElementById("sequenceStepsContainer").querySelectorAll(".step-remove");
+  goOnHere(left[Math.min(index, left.length - 1)] || document.getElementById("addSequenceStepButton"));
   showActionToast("Step deleted", "Undo", () => {
     const editing = state.editingSequence;
     if (editing?.id !== sequenceId) throw new Error("The step was not restored: its sequence is no longer open.");
@@ -29099,6 +29102,8 @@ function askReplayGroupName(click, name, save, label = "Group name") {
   const leave = (next) => {
     closeSessionContextMenu();
     from?.focus({ preventScroll: true });
+    // By the mouse nothing had it before the menu.
+    goOnHere();
     if (next) save(next);
   };
   const take = () => {
