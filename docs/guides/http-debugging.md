@@ -1112,6 +1112,9 @@ For each value **Check** sends, one after the other:
 | A line break and a header behind it | The header comes back as one of the answer |
 | An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
 
+An app that answers a failed query as it answers no result shows no difference, so
+`Nothing reacted` does not say that a value is safe.
+
 A value that reacts is asked again with other signs, and has to react in the same way
 each time. What comes back unescaped is seen in one answer. At the end the request goes
 out as it is once more, up to eight times after a reaction, and once in between where three
