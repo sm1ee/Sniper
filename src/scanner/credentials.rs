@@ -709,12 +709,18 @@ fn secret_fields(text: &str) -> Vec<Range<usize>> {
 /// setting, an element or a cell. A name says more than a value, so in doubt it
 /// is more than the secrets.
 pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
+    const NAME: &str = r"(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|(?-u:\b)psk|pw(?-u:\b)|api_?key|[_-]key|(?-i:[a-z]Key)|(?-u:\b)auth(?-u:\b))[\w.-]*";
+    static BESIDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r#"(?i)"(?:key|id|(?-u:\w){{0,20}}name)"\s*:\s*"[\w.-]*{NAME}""#
+        ))
+        .expect("valid name")
+    });
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-        let name = r"(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|(?-u:\b)psk|pw(?-u:\b)|api_?key|[_-]key|(?-i:[a-z]Key)|(?-u:\b)auth(?-u:\b))[\w.-]*";
         let quoted = r#"\\"((?:[^"\\]|\\[^"])*)|"((?:[^"\\]|\\.)*)|'((?:[^'\\]|\\.)*)|`([^`]*)"#;
         let of_a_line = r#"(?m:^)[ \t]*(?:export |- )?[\w.-]*"#;
         Regex::new(&format!(
-            r#"(?i)(?:{name}|{others})(?:\\?["']?\]?\s{{0,4}}(?:=>|[:=]|&quot;:)\s{{0,4}}(?:{quoted}|(\d{{4,}}))|\s*</(?:t[dh]|dt)>\s*<(?:td|dd)[^<>]*>(?:\s*<[^<>]*>)*([^<]+))|{of_a_line}{name}[ \t]*[:=][ \t]*([^\s"'`{{\[(<$=][^\n]*)"#,
+            r#"(?i)(?:{NAME}|{others})(?:\\?["']?\]?\s{{0,4}}(?:=>|[:=]|&quot;:)\s{{0,4}}(?:{quoted}|(\d{{4,}}))|\s*</(?:t[dh]|dt)>\s*<(?:td|dd)[^<>]*>(?:\s*<[^<>]*>)*([^<]+))|{of_a_line}{NAME}[ \t]*[:=][ \t]*([^\s"'`{{\[(<$=][^\n]*)"#,
             others = PASSWORDS.join("|"),
         ))
         .expect("valid names")
@@ -722,6 +728,8 @@ pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
     let values = VALUE.captures_iter(text);
     let values = values.filter_map(|it| Some(it.iter().skip(1).flatten().next()?.range()));
     let mut found: Vec<_> = values.collect();
+    let beside = BESIDE.find_iter(text);
+    found.extend(beside.filter_map(|name| value_beside(text, name.range())));
     found.extend(secret_fields(text));
     found.extend(secret_cells(text));
     found

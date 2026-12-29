@@ -1045,6 +1045,7 @@ Check the owner.
             "<add key=\"ApiSecret\" value=\"«made-up»\" />\n<machineKey validationKey=\"«made-up»\" />",
             "id,name,password\n1,Ann,«made-up-7Q»\n2,Bob,«sunshine»\n3,\"Carl, C\",\"«a,\"\"b»\"\n4,Dan,«1»\n5,Eve,\n6,Finn",
             "login;pwd_hash;role\nann;«made up»;admin",
+            r#"[{"name":"DB_HOST","value":"db01"},{"name":"DB_PASS","value":"«kettle»"},{"value":"«a \"b»","type":"plain","key":"JWT_SECRET"},{"id":"token","value":""}]"#,
             "The password is wrong.\nThe token: see below\nA key and a secret",
         ] {
             let mut parts = page.split(['«', '»']).enumerate();
