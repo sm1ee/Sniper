@@ -122,7 +122,7 @@ test("a press on a row of a ⋯ menu closes it and leaves the focus on the ⋯, 
 
 // The menu key, or Shift+F10, had a menu in the Fuzzer's results alone.
 test("the menu key opens the menu of the chosen row of the list on screen", () => {
-  const marks = { websocketFramesBody: "tr.frame-selected", fuzzerResultsBody: "tr.fuzzer-result-selected", accessRows: "tr.recon-selected" };
+  const marks = { websocketFramesBody: "tr.frame-selected", fuzzerResultsBody: "tr.fuzzer-result-selected", accessRows: "tr.recon-selected", eventLogList: ".event-log-row.selected" };
   const list = (name, { chosen = true, drawn = true } = {}) => {
     const row = { name, getClientRects: () => (drawn ? [1] : []), getBoundingClientRect: () => ({ left: 10, bottom: 40 }),
       dispatchEvent(event) { opened.push([name, event.type, event.clientX, event.clientY]); } };
@@ -141,7 +141,7 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     c.onRowMenuKey(event);
     return [opened, event.taken];
   };
-  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows"]) {
+  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows", "interceptTableBody", "eventLogList"]) {
     assert.deepEqual(press({ [name]: list(name) }), [[[name, "contextmenu", 26, 40]], true]);
   }
   const http = { historyTableBody: list("http") };

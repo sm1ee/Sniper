@@ -39453,8 +39453,9 @@ function onRowMenuKey(event) {
   let row = event.target.closest?.(".session-sidebar-row, .session-sidebar-group-toggle");
   if (!row) {
     if (isEditableTarget(event.target)) return;
-    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows]
-      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected"))
+    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows,
+      els.interceptTableBody, els.eventLogList]
+      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected, .event-log-row.selected"))
       .find((chosen) => chosen?.getClientRects().length);
   }
   if (!row) return;
