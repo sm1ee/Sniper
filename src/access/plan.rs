@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::{cache::Caches, has_random_name};
 use crate::{
     graphql::{self, Kind},
-    model::{EditableRequest, TrafficKind, TransactionRecord},
+    model::{EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE},
     scanner::percent_decode,
     scope::is_host_in_scope,
     service_map::{path_group, request_kind},
@@ -347,8 +347,11 @@ impl Candidate {
         names.dedup();
         let group = path_group(path).unwrap_or_else(|| path.to_string());
         let good = matches!(record.status, Some(200..=299 | 304));
-        // At a name that a check made up a 200 is the page before it, once more.
-        if record.is_a_guess() && !is_chosen && (!good || has_random_name(&record.path)) {
+        // At a name that a check made up a 200 is the page before it, once more. So
+        // is what Check inputs gets, as it writes a value of that page in other ways.
+        let is_made_up =
+            has_random_name(&record.path) || record.notes.iter().any(|note| note == INPUTS_NOTE);
+        if record.is_a_guess() && !is_chosen && (!good || is_made_up) {
             return Err(LeftOut::Guess);
         }
         Ok(Self {
@@ -568,6 +571,12 @@ mod tests {
             assert_eq!(why(&record), Some(LeftOut::Guess), "{path}");
             record.notes.clear();
             assert_eq!(why(&record), None, "{path}");
+        }
+        // Check inputs writes a value anew: `k4014/../1003` is the order 1003.
+        for path in ["/orders/k4014%2F..%2F1003", "/orders/1004-1"] {
+            let mut record = row("GET", path, &[SESSION], &[]);
+            record.notes = vec![INPUTS_NOTE.to_string()];
+            assert_eq!(why(&record), Some(LeftOut::Guess), "{path}");
         }
         // Somebody chose what Replay sent, and what a browser asked for is no guess.
         assert_eq!(words(REPLAY_NOTE, Some(403)), None);
