@@ -134,21 +134,21 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
     }
     if filters
         .status
-        .is_some_and(|status| !(100..=599).contains(&status))
+        .is_some_and(|status| !(100..=999).contains(&status))
     {
-        return Err("status must be between 100 and 599".to_string());
+        return Err("status must be between 100 and 999".to_string());
     }
     if let Some(range) = filters.status_range.as_deref() {
         let valid = match parse_status_range(range) {
             Some(StatusPredicate::Class(_)) => true,
             Some(StatusPredicate::Range(lo, hi)) => {
-                (100..=599).contains(&lo) && (100..=599).contains(&hi)
+                (100..=999).contains(&lo) && (100..=999).contains(&hi)
             }
             _ => false,
         };
         if !valid {
             return Err(
-                "status_range must be a class such as 4xx or an ordered range within 100-599"
+                "status_range must be a class such as 4xx or an ordered range within 100-999"
                     .to_string(),
             );
         }
@@ -10800,7 +10800,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             ListFilters {
-                status: Some(600),
+                status: Some(1000),
                 ..Default::default()
             },
             ListFilters {
@@ -10856,7 +10856,7 @@ pub(crate) mod tests {
     #[test]
     fn deletion_filters_reject_malformed_ranges_and_overflowing_times() {
         for range in [
-            "garbage", "299-200", "99-199", "500-600", "0xx", "6xx", "200-", "200",
+            "garbage", "299-200", "99-199", "500-1000", "0xx", "6xx", "200-", "200",
         ] {
             let filters = ListFilters {
                 status_range: Some(range.into()),
@@ -10881,7 +10881,7 @@ pub(crate) mod tests {
             };
             assert!(validate_delete_filters(&filters).is_err(), "{since}");
         }
-        for range in ["4xx", "200-299", "100-599"] {
+        for range in ["4xx", "200-299", "100-599", "600-999"] {
             assert!(validate_delete_filters(&ListFilters {
                 status_range: Some(range.into()),
                 ..Default::default()

@@ -414,7 +414,7 @@ fn sanitize_sequence_step_result(mut result: StepResult) -> Option<StepResult> {
         }
     }
     if let Some(status) = result.status {
-        if !(100..=599).contains(&status) {
+        if !(100..=999).contains(&status) {
             return None;
         }
     }
@@ -1964,7 +1964,8 @@ mod tests {
             planned_steps: None,
         };
         restored_run.step_results[0].label = "x".repeat(MAX_SEQUENCE_RESTORED_RUN_FIELD_BYTES + 1);
-        restored_run.step_results[1].status = Some(700);
+        restored_run.step_results[1].status = Some(1000);
+        restored_run.step_results[3].status = Some(999);
         restored_run.step_results[2].extracted = HashMap::from([(
             "token".to_string(),
             "x".repeat(MAX_SEQUENCE_VARIABLE_VALUE_BYTES + 1),
@@ -1984,7 +1985,7 @@ mod tests {
             result.label.len() <= MAX_SEQUENCE_RESTORED_RUN_FIELD_BYTES
                 && result
                     .status
-                    .is_some_and(|status| (100..=599).contains(&status))
+                    .is_some_and(|status| (100..=999).contains(&status))
         }));
         assert!(runs[0].step_results.iter().all(|result| result
             .extracted

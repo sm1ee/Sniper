@@ -1413,7 +1413,7 @@ where
 
 fn invalid_status_filter(value: &dyn std::fmt::Display) -> String {
     format!(
-        "invalid status filter: {value} (expected one code from 100 to 599, such as 403; a class such as 4xx or a range such as 200-299 goes in status_range)"
+        "invalid status filter: {value} (expected one code from 100 to 999, such as 403; a class such as 4xx or a range such as 200-299 goes in status_range)"
     )
 }
 
@@ -1777,7 +1777,8 @@ fn normalize_sort_direction(direction: Option<&str>) -> Option<String> {
 }
 
 fn validate_status_code(status: u16) -> Option<()> {
-    (100..=599).contains(&status).then_some(())
+    // Any code of three digits: some sites refuse a client with 999.
+    (100..=999).contains(&status).then_some(())
 }
 
 fn validate_optional_limit(limit: Option<usize>) -> std::result::Result<(), String> {
@@ -1796,7 +1797,7 @@ fn validate_status_range(input: &str) -> Option<()> {
     let (low, high) = trimmed.split_once('-')?;
     let low = low.trim().parse::<u16>().ok()?;
     let high = high.trim().parse::<u16>().ok()?;
-    (low <= high && (100..=599).contains(&low) && (100..=599).contains(&high)).then_some(())
+    (low <= high && (100..=999).contains(&low) && (100..=999).contains(&high)).then_some(())
 }
 
 fn validate_since(input: &str) -> Option<()> {
@@ -17829,7 +17830,11 @@ mod tests {
         assert!(validate_status_range("0-999").is_none());
         assert!(validate_status_range("599-100").is_none());
         assert!(validate_status_code(200).is_some());
-        assert!(validate_status_code(999).is_none());
+        // Some sites refuse a client with 999. No client takes in a longer one.
+        assert!(validate_status_code(999).is_some());
+        assert!(validate_status_code(1000).is_none());
+        assert!(validate_status_range("600-999").is_some());
+        assert!(validate_status_range("600-1000").is_none());
         assert!(validate_since("1h").is_some());
         assert!(validate_since("-1h").is_none());
         assert!(validate_since("0m").is_none());

@@ -195,8 +195,8 @@ async fn a_filter_value_that_does_not_exist_is_refused_with_those_that_do() {
     let colors = "red, orange, yellow, green, blue, purple";
     for (field, wrong, takes, right) in [
         ("status", "40O", "such as 403", "403"),
-        ("status", "forbidden", "4xx", "599"),
-        ("status", "99", "100 to 599", "100"),
+        ("status", "forbidden", "4xx", "999"),
+        ("status", "99", "100 to 999", "100"),
         ("status_range", "forbidden", "4xx", "4xx"),
         ("status_range", "403", "200-299", "200-299"),
         ("status_classes", "success,4xx", classes, classes),

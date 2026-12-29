@@ -3008,7 +3008,7 @@ struct HistoryFilterArgs {
     /// its ports, `example.com:8443`, or `*.example.com` for it and its subdomains.
     #[arg(long)]
     host: Option<String>,
-    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=599))]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=999))]
     status: Option<u16>,
     #[arg(long)]
     status_range: Option<String>,
@@ -3091,7 +3091,7 @@ struct HistoryListArgs {
     #[arg(long)]
     host: Option<String>,
     /// Filter by exact HTTP status code
-    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=599))]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=999))]
     status: Option<u16>,
     /// Filter by status range, e.g. "4xx" or "200-299"
     #[arg(long)]
@@ -3144,7 +3144,7 @@ struct HistorySearchArgs {
     #[arg(long)]
     host: Option<String>,
     /// Filter by exact HTTP status code
-    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=599))]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(100..=999))]
     status: Option<u16>,
     /// Filter by status range, e.g. "4xx" or "200-299"
     #[arg(long)]
@@ -7671,7 +7671,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "query":{"type":"string","minLength":1,"description":"With the other filters, chooses every request that has all of them, as in capture.http.select."},
             "method":{"type":"string","minLength":1},
             "host":{"type":"string","minLength":1,"description":"The whole host: `example.com` for any of its ports, `example.com:8443`, or `*.example.com` for it and its subdomains."},
-            "status":{"type":"integer","minimum":100,"maximum":599},
+            "status":{"type":"integer","minimum":100,"maximum":999},
             "status_range":{"type":"string","minLength":1},
             "since":{"type":"string","minLength":1},
             "mime":{"type":"string","minLength":1},
@@ -8465,7 +8465,7 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             ),
             (
                 "status",
-                json!({"type":"integer","minimum":100,"maximum":599}),
+                json!({"type":"integer","minimum":100,"maximum":999}),
             ),
             (
                 "selection_token",
@@ -11619,8 +11619,8 @@ fn call_history_search_sides(operation: &str, input: &Value) -> Result<Vec<Strin
 fn call_optional_http_status(operation: &str, input: &Value, field: &str) -> Result<Option<u16>> {
     let value = call_optional::<u16>(operation, input, field)?;
     if let Some(status) = value {
-        if !(100..=599).contains(&status) {
-            bail!("field `{field}` for `{operation}` must be between 100 and 599");
+        if !(100..=999).contains(&status) {
+            bail!("field `{field}` for `{operation}` must be between 100 and 999");
         }
     }
     Ok(value)
@@ -23490,6 +23490,24 @@ mod tests {
             Some(&serde_json::json!("11111111-1111-1111-1111-111111111111"))
         );
         assert_eq!(update.get("oast_enabled"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn a_status_filter_goes_up_to_999() {
+        for (status, taken) in [("999", true), ("99", false), ("1000", false)] {
+            for command in [
+                "capture http list",
+                "capture http search --value token",
+                "capture http select --session-id 00000000-0000-0000-0000-000000000001",
+            ] {
+                let line = format!("sniper-cli {command} --status {status}");
+                let parsed = Cli::try_parse_from(line.split(' '));
+                assert_eq!(parsed.is_ok(), taken, "{line}");
+            }
+            let input = json!({"status": status.parse::<u16>().unwrap()});
+            let read = super::call_optional_http_status("capture.http.list", &input, "status");
+            assert_eq!(read.is_ok(), taken, "{status}");
+        }
     }
 
     // The dry run of `oast configure` showed a note where the request goes.
