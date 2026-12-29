@@ -54,9 +54,11 @@ use crate::{
 
 mod addresses;
 mod moves;
+mod operators;
 mod reaches;
 
 use moves::Moves;
+use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
 
 const MOST_VALUES: usize = 10;
@@ -131,12 +133,7 @@ impl Input {
 
     /// Those of its name: `imageUrl` has two.
     fn words(&self) -> impl Iterator<Item = String> {
-        static HUMP: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").expect("valid"));
-        let name = self.name.rsplit('.').next().unwrap_or_default();
-        let name = HUMP.replace_all(name, "$1 $2").to_ascii_lowercase();
-        let words = name.split(|it: char| !it.is_ascii_alphabetic());
-        words.map(str::to_string).collect::<Vec<_>>().into_iter()
+        words(self.name.rsplit('.').next().unwrap_or_default()).into_iter()
     }
 
     /// Whether it is a code for one time, a PIN or a key: a few wrong ones use the code
@@ -202,6 +199,14 @@ impl Input {
     fn usual(&self) -> usize {
         6 + usize::from(self.is_id()) + usize::from(self.part != Part::Path)
     }
+}
+
+fn words(text: &str) -> Vec<String> {
+    static HUMP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").expect("valid"));
+    let text = HUMP.replace_all(text, "$1 $2").to_ascii_lowercase();
+    let words = text.split(|it: char| !it.is_ascii_alphabetic());
+    words.map(str::to_string).collect()
 }
 
 /// The values that are worth a check, each name once.
@@ -310,6 +315,8 @@ pub(crate) struct Plan {
     inputs: Vec<Input>,
     /// What else is tried in each of them.
     reaches: Vec<Vec<Reach>>,
+    /// Whether an operator of a database is tried in them.
+    operators: bool,
     /// How many values are more than one check takes.
     left_out: usize,
     /// The captured answer was one to somebody signed out.
@@ -363,10 +370,13 @@ impl CheckInputs {
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
             to_send_again(session, state, &self.request).await?;
-        let mut inputs = inputs(&request.request, captured.graphql.is_some());
+        let is_graphql = captured.graphql.is_some();
+        let mut inputs = inputs(&request.request, is_graphql);
         if inputs.is_empty() {
             return Err("This request has no value to check.".to_string());
         }
+        // The types of GraphQL let no object stand for a text.
+        let operators = !is_graphql && Self::takes_operators(&request.request, &inputs);
         let left_out = inputs.len().saturating_sub(MOST_VALUES);
         inputs.truncate(MOST_VALUES);
         Ok(Plan {
@@ -376,6 +386,7 @@ impl CheckInputs {
             sign_in,
             reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
             inputs,
+            operators,
             left_out,
             is_signed_out: looks_signed_out(&captured),
             oast: session.oast.payload_domain().await,
@@ -403,12 +414,20 @@ impl Plan {
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
         let signs = MOST_FOR_A_VALUE * self.inputs.len();
+        let signs = signs + MOST_FOR_AN_OPERATOR * self.operators();
         AS_IT_IS + IF_IT_MOVES + signs + self.reach_sends() + self.address_sends()
+    }
+
+    /// How many values get an operator.
+    fn operators(&self) -> usize {
+        let is_one = |it: &&Input| self.operators && it.part != Part::Path;
+        self.inputs.iter().filter(is_one).count()
     }
 
     /// How many go out where nothing reacts.
     fn usual(&self) -> usize {
-        let signs = self.inputs.iter().map(Input::usual).sum::<usize>();
+        // An operator has a wrong value beside it.
+        let signs = self.inputs.iter().map(Input::usual).sum::<usize>() + 2 * self.operators();
         AS_IT_IS + signs + self.usual_reach_sends() + self.address_sends()
     }
 
@@ -1022,6 +1041,11 @@ impl Run {
         if let Some(judged) = self.templates(asked).await? {
             return Ok(Some(judged));
         }
+        if self.plan.operators && input.part != Part::Path {
+            if let Some(judged) = self.operator(asked).await? {
+                return Ok(Some(judged));
+            }
+        }
         match input.part {
             // The rule that judges a page knows no value of a path.
             Part::Path => Ok(None),
@@ -1121,17 +1145,22 @@ impl Run {
         if !plain {
             return Ok(true);
         }
-        if asked.plain.is_none() {
-            let asks = asked.input.put(&self.plan.request, "", &asked.word);
-            asked.plain = self.asker.send(&asks).await?;
-        }
-        Ok(match &asked.plain {
+        Ok(match self.plain(asked).await? {
             Some(plain) => {
-                let like = self.asker.alike_but(plain, answer, echo, with_word);
+                let like = self.asker.alike_but(&plain, answer, echo, with_word);
                 like.await == Some(false)
             }
             None => false,
         })
+    }
+
+    /// The answer to the value with letters behind it.
+    async fn plain(&mut self, asked: &mut Asked) -> Result<Option<Answer>, Ended> {
+        if asked.plain.is_none() {
+            let asks = asked.input.put(&self.plan.request, "", &asked.word);
+            asked.plain = self.asker.send(&asks).await?;
+        }
+        Ok(asked.plain.clone())
     }
 
     async fn is_closed(
@@ -1287,6 +1316,9 @@ impl Run {
         let (its, other) = (status(&answer), status(&control));
         let says = match its == other {
             true => format!("{title}: {sent} gives another answer than {harmless}"),
+            false if harmless == WRONG => {
+                format!("{title}: {sent} gives {its}, {harmless} {other}")
+            }
             false => format!("{title}: {sent} gives {its}, {harmless} gives {other}"),
         };
         let (one, two) = (Arc::clone(&control), Arc::clone(&answer));

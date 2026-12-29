@@ -952,7 +952,7 @@ sniper-cli access other-site --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, or six where the page changes by itself, at most 16 for each
+many requests go out: three, or six where the page changes by itself, at most 20 for each
 value, and more for a value that is tried as a path, as an address or in a header. The
 host has to be in Scope.
 
@@ -968,6 +968,7 @@ other:
 | `/*x*/` and `/x*/` behind any other value | The server steps over a comment, as in `ORDER BY` |
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
+| `{"$ne":""}` in place of a text in JSON, `email[$ne]=` in a query or a form | A document database such as MongoDB reads it as an operator: it finds what a wrong value does not |
 | `<`, `"` and `'` | They come back in the page unescaped |
 | `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
 | An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
@@ -981,6 +982,12 @@ out as it is once more, up to eight times after a reaction. Then the value is in
 statuses, **Retest** works too, and a later check that finds the fault again puts
 **Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
 written.
+
+An operator counts only where `$zz`, which no database knows, gets another answer, and
+`$eq` with a wrong value the same as that value. In a sign-in it is a High finding, since
+nobody has to know the value there, and elsewhere a Medium one. As it means each row but
+one, it does not go out in a PUT, PATCH or DELETE, in GraphQL, or where the path or a value
+is a word such as `delete`, `update` or `send`.
 
 A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
 says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up

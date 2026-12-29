@@ -76,7 +76,11 @@ async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
         let (its, here) = (its.clone(), Arc::clone(&here));
         async move {
             let query = uri.query().unwrap_or_default().as_bytes();
-            let values = form_urlencoded::parse(query).into_owned().collect();
+            let mut values: HashMap<_, _> = form_urlencoded::parse(query).into_owned().collect();
+            // `url[$ne]` is another name to it.
+            for name in ["url", "q", "page", "host", "image"] {
+                values.entry(name.to_string()).or_default();
+            }
             let (calls, answer) = shop(&values, &headers);
             for (protocol, address) in calls {
                 let called = its.call(protocol, &address);

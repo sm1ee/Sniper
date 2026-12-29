@@ -638,7 +638,7 @@ async fn a_path_in_a_body_is_tried_after_a_yes() {
 async fn the_whole_file_is_asked_for_and_not_the_part_that_was_captured() {
     let router = axum::Router::new().fallback(|uri: Uri, headers: HeaderMap| async move {
         let q = uri.query().and_then(|it| it.strip_prefix("q="));
-        let mut file = open(&below(&percent_decode(q.unwrap())), false);
+        let mut file = open(&below(&percent_decode(q.unwrap_or_default())), false);
         if headers.contains_key("range") && file.status() == 200 {
             let all = std::mem::take(file.body_mut());
             let all = axum::body::to_bytes(all, 4096).await.unwrap();
@@ -846,9 +846,9 @@ async fn what_reaches_nothing_costs_nothing_more() {
         "q: also with a line break and a header behind it",
     ]);
     let all = [
-        (json!(22), Value::Null),
-        (json!(38), file),
-        (json!(36), both),
+        (json!(26), Value::Null),
+        (json!(42), file),
+        (json!(40), both),
     ];
     assert_eq!(counts, all);
 }

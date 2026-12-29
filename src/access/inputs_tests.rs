@@ -140,7 +140,8 @@ pub(super) async fn serve(page: Page) -> App {
             (Some(query), _) => query.to_string(),
             (_, true) => {
                 let body: Value = serde_json::from_str(&body).unwrap();
-                let q = body["filter"]["q"].as_str().unwrap().to_string();
+                // An app that wants a text there.
+                let q = body["filter"]["q"].as_str().unwrap_or_default().to_string();
                 form_urlencoded::Serializer::new(String::new())
                     .append_pair("q", &q)
                     .finish()
@@ -1154,7 +1155,7 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(
         (told, counts["values"].as_array().unwrap().len()),
-        ([2, 73, 166], 10)
+        ([2, 93, 206], 10)
     );
 
     let id = app.walk("/search?q=shoe", &[]).await;

@@ -116,7 +116,7 @@ const FLAGS: [&str; 32] = [
 const ON: [&str; 2] = ["1", "true"];
 
 /// Words of names that make some old apps do it, whatever the value is.
-const ACTS: [&str; 48] = [
+pub(super) const ACTS: [&str; 48] = [
     "add",
     "approve",
     "buy",
