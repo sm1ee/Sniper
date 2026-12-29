@@ -674,7 +674,7 @@ async fn retested(
     if !is_shown {
         let why = "The captured answer does not show this any more, so a retest says nothing. \
                    Nothing was sent.";
-        return Err(refuse(why.to_string()));
+        return Err(not_sent(why.to_string()));
     }
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {

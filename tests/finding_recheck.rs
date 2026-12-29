@@ -784,7 +784,7 @@ async fn a_condition_that_the_captured_answer_no_longer_shows_is_not_retested() 
     assert!(fixture.seen().is_empty());
     assert_eq!(fixture.says(id).await, "Still there");
     let error = fixture.retest_by_cli(id).await;
-    assert_eq!(error["details"]["status"], 409, "{error}");
+    assert_eq!(error["details"]["status"], 422, "{error}");
 }
 
 // The limit of History takes the oldest rows, which are these.
