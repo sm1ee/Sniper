@@ -143,7 +143,7 @@ function typing() {
   f.document.addEventListener = listen;
   let anchorNode = null;
   const c = loadFunctions(["letGoOfKeys", "leaveCaret", "caretEditor"], {
-    document: f.document, AbortController, Node: { ELEMENT_NODE: 1 }, isSelectableTextTarget: (item) => !!item?.types,
+    state: {}, document: f.document, AbortController, isSelectableTextTarget: (item) => !!item?.types,
     window: { getSelection: () => ({ anchorNode, removeAllRanges() { anchorNode = null; } }), addEventListener: (type, act, options) => listen(`${type} after all`, act, options) },
   });
   const tell = (type, event) => { for (const listener of [...listeners]) if (listener.type === type) listener.act(event); };
@@ -264,6 +264,27 @@ test("what the agent shows by itself takes no focus along, and a press of its st
   }
 });
 
+// It pressed the first button of the page, which sorted the list with the next Space.
+test("the list of sessions takes the focus from who opens it, and not when the agent shows it", async () => {
+  for (const byItself of [true, false]) {
+    let went = 0;
+    const body = {}, state = { activeTool: "replay", activeProxyTab: "intercept" };
+    const c = loadFunctions(["openAgentScreen", "toggleSessionPage", "setActiveTool", "goOnWhereLed", "letGoOfKeys", "leaveCaret", "caretEditor"], {
+      state, goOnHere: () => { went += 1; }, mainTabs: [], AbortController, isSelectableTextTarget: () => false,
+      document: { body, activeElement: body, addEventListener() {} }, window: { getSelection: () => ({}), addEventListener() {} },
+      sanitizeActiveTool: (tool) => tool, closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
+      renderToolPanels: () => c.goOnWhereLed(), loadSessions: async () => {}, handleWorkspaceActionError: assert.fail, setSessionPageView() {},
+    });
+    c.openAgentScreen("sessions", null, byItself);
+    await null;
+    await null;
+    assert.deepEqual([state.activeTool, went], ["dashboard", byItself ? 0 : 1]);
+    c.goOnWhereLed();
+    await null;
+    assert.equal(went, byItself ? 0 : 1, "nor with the next drawing");
+  }
+});
+
 test("a rule that is deleted elsewhere leaves the keys to no other rule", async () => {
   let lost = 0;
   const editor = {}, rules = [{ id: "b" }];
@@ -284,7 +305,7 @@ test("a tab that is pressed leaves no caret in the editor that goes out of view"
   const document = { body: {} }, editor = {}, text = { nodeType: 3 };
   let at, gone = 0;
   const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "leaveCaret", "caretEditor"], {
-    state: { activeTool: "replay", activeProxyTab: "http-history" }, document, Node: { ELEMENT_NODE: 1 },
+    state: { activeTool: "replay", activeProxyTab: "http-history" }, document,
     window: { getSelection: () => ({ anchorNode: at, removeAllRanges() { gone += 1; } }) },
     sanitizeActiveTool: (tool) => tool, sanitizeActiveProxyTab: (tab) => tab,
     closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},

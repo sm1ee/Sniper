@@ -366,6 +366,7 @@ function leaveCaret() {
 // came, until they go on somewhere. A focus outside `places` that is still in view
 // stays: one in a field with all its keys, a button's with its own Enter.
 function letGoOfKeys(...places) {
+  state.ledToScreen = false;
   const inView = (item) => item?.getClientRects().length, isHere = !places.length || places.some(inView);
   const focused = document.activeElement, now = focused && focused !== document.body ? focused : caretEditor();
   const types = isSelectableTextTarget(now), stays = now && inView(now) && !places.some((place) => place?.contains(now));
@@ -392,11 +393,14 @@ function letGoOfReplayKeys() {
   letGoOfKeys(els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel);
 }
 
-// Once the screen is drawn that an act led to.
+// Once the screen is drawn that an act led to: `letGoOfKeys` says before then that
+// it came by itself.
 function goOnWhereLed() {
-  if (!state.ledToScreen) return;
-  state.ledToScreen = false;
-  Promise.resolve().then(() => goOnHere());
+  Promise.resolve().then(() => {
+    if (!state.ledToScreen) return;
+    state.ledToScreen = false;
+    goOnHere();
+  });
 }
 
 // An error says why, which takes longer to read than "Saved".
