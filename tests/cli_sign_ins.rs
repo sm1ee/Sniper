@@ -501,6 +501,87 @@ async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_of_a_tab_goes_out_as_another_site() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    let port = host.rsplit_once(':').unwrap().1.to_string();
+    // Takes it from any site, as often as it comes.
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (read, write) = (Arc::clone(&writes), Arc::clone(&writes));
+    let me = axum::routing::get(move || {
+        let name = match read.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => "ada",
+            _ => "eve",
+        };
+        async move { format!("{{\"name\":\"{name}\"}}") }
+    })
+    .post(move |headers: HeaderMap| {
+        let is_right = headers["content-type"] == "text/plain"
+            && headers.contains_key("cookie")
+            && !headers.contains_key("authorization");
+        write.fetch_add(usize::from(is_right), std::sync::atomic::Ordering::SeqCst);
+        async {}
+    });
+    let app = axum::Router::new().route("/me", me);
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    fixture.capture(&host, COOKIE).await;
+    let save = ["sign-in", "save", "--request", "1", "--name", "user A"];
+    fixture.command(&save).await.unwrap();
+    let file = fixture.dir.join("request.txt");
+    let request = format!(
+        "POST /me HTTP/1.1\nHost: {host}\nContent-Type: application/json\n\n{{\"name\":\"eve\"}}"
+    );
+    std::fs::write(&file, request).unwrap();
+    let open = [
+        "replay",
+        "open",
+        "--request-file",
+        file.to_str().unwrap(),
+        "--scheme",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--sign-in",
+        "user A",
+    ];
+    let opened = fixture.command(&open).await.unwrap();
+    let tab = data(&opened)["id"].as_str().unwrap().to_string();
+    let as_site = ["access", "change", "--tab-id", &tab, "--as-another-site"];
+    let sent = || writes.load(std::sync::atomic::Ordering::SeqCst);
+
+    for with in [
+        &["--as", "user A"][..],
+        &["--signed-out"],
+        &["--also", "a=1"],
+    ] {
+        let both = fixture.command(&[&as_site[..], with].concat()).await;
+        assert!(both.unwrap_err().contains("cannot be used with"));
+    }
+    let lists = [&as_site[..], &["--dry-run"]].concat();
+    let lists = fixture.command(&lists).await.unwrap();
+    assert_eq!(data(&lists)["looks"][0]["number"], 1, "{lists}");
+    assert_eq!(sent(), 0);
+
+    let input = json!({ "tab_id": tab, "as_another_site": true }).to_string();
+    let call = ["call", "access.change", "--input", &input];
+    let changed = fixture.command(&call).await.unwrap();
+    let changed = data(&changed);
+    assert_eq!((&changed["verdict"], sent()), (&json!("changed"), 1));
+    assert_eq!(changed["severity"], "medium", "{changed}");
+    let went = "It went as text/plain, without authorization. HTTP has no Set-Cookie of session, so whether a browser sends it from another site is not known.";
+    assert_eq!(changed["went"], went);
+    let id = changed["finding"].as_str().unwrap();
+    let retest = fixture.command(&["findings", "retest", "--id", id]).await;
+    let retest = retest.unwrap_err();
+    assert!(retest.contains("no control request"), "{retest}");
+    assert_eq!(sent(), 1);
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ways_around_a_refusal_are_counted_and_tried() {
     let fixture = Fixture::start().await;
     let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

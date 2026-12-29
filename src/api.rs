@@ -14282,6 +14282,18 @@ mod tests {
         assert!(text.contains("\"verdict\":\"changed\""), "{text}");
         assert_eq!(it.last_step().1.as_deref(), Some("replay"));
 
+        // As a page of another site it is another write, so it has a card too.
+        let mut forged = asked.clone();
+        forged.as_object_mut().unwrap().remove("as");
+        forged["another_site"] = true.into();
+        forged["request"]["method"] = "POST".into();
+        forged["request"]["headers"] = serde_json::json!([{ "name": "Cookie", "value": ada }]);
+        let (title, detail, status, _) = it.asked("POST", path, forged, super::Answer::Skip).await;
+        assert_eq!((status, sent()), (403, 1));
+        let to = format!("Change data at http://{host} as a page of another site?");
+        assert_eq!(title, to);
+        assert!(detail.contains("Origin: http://127.0.0.1.k"), "{detail}");
+
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;
         elsewhere["request"]["host"] = "other.example.com".into();

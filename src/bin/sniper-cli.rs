@@ -1249,6 +1249,11 @@ struct AccessChangeArgs {
     /// Send it without a sign-in
     #[arg(long)]
     signed_out: bool,
+    /// Send it as a page of another site can have a browser send it, with the
+    /// person's cookies. That it took effect is written as a finding
+    #[arg(long, conflicts_with_all = ["account", "signed_out", "also"])]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    as_another_site: bool,
     /// Add a field to the body, such as role=admin or is_admin=true, and tell
     /// whether it took effect. Repeat for several; --dry-run lists those that the
     /// look shows. The value is JSON, or else a text
@@ -1452,9 +1457,12 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
                 "as": args.account, "signed_out": args.signed_out, "look": args.look,
                 "preview": args.dry_run,
             });
-            // An older app refuses it, and must not without a reason.
+            // An older app refuses them, and must not without a reason.
             if !also.is_empty() {
                 body["also"] = also.into();
+            }
+            if args.as_another_site {
+                body["another_site"] = true.into();
             }
             // A person answers the card later, when a page that loads its data
             // again has a newer one.
@@ -5661,7 +5669,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET, or a query of GraphQL, that shows the data. It goes out as its owner twice, then the write once, then the look again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the looks and the accounts that fit, and sends nothing. Where no address fits, `looks` is empty and `others` has the host's other requests: give as `look` the one that shows the change. For mass assignment, `also` adds fields to the JSON body or the form, such as {\"role\":\"admin\"}: `fields` of dry_run has those that the look shows and the body lacks. The verdict is then about these fields alone: `changed` only where the look has the very value that was sent in place of another one, with their names in `set`.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118}), json!({"tab_id":"tab-1","look":118,"also":{"role":"admin"}})]);
+        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET, or a query of GraphQL, that shows the data. It goes out as its owner twice, then the write once, then the look again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the looks and the accounts that fit, and sends nothing. Where no address fits, `looks` is empty and `others` has the host's other requests: give as `look` the one that shows the change. For mass assignment, `also` adds fields to the JSON body or the form, such as {\"role\":\"admin\"}: `fields` of dry_run has those that the look shows and the body lacks. The verdict is then about these fields alone: `changed` only where the look has the very value that was sent in place of another one, with their names in `set`. With as_another_site the write goes out as a page of another site can have the person's browser send it (CSRF): a POST that a cookie signs in, with only the cookies that a browser sends from there and without tokens. A write that such a page cannot send is refused, with the reason. `went` says what the write did without, and `finding` is what `changed` wrote in Findings.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118}), json!({"tab_id":"tab-1","look":118,"also":{"role":"admin"}}), json!({"tab_id":"tab-1","look":118,"as_another_site":true})]);
         ("access.around", "access around --request <id or number>", "Send a GET or HEAD that was answered with 401 or 403 again in up to 24 other ways, and tell which of them get past the refusal: a proxy in front often makes it by the letters of the path, and the app behind reads them in its own way. The ways are other spellings of the path, X-Original-URL, X-Rewrite-URL and the headers of the client address. The method, the host and the account stay. A 200 alone is no way through: a path that does not exist goes out in the same way and has to get something else. `says` is the result in words. answers has each way that was not refused, with came: `same_as` (what another sign-in was given, `same_as` is its number), `got_through`, `any_path` (a path that does not exist gets the same) or `unclear`. At most 52 requests, one after the other; a 429 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
         ("access.other_site", "access other-site --request <id or number>", "Tell whether a page of another site can read the answer to a signed-in GET, or open a WebSocket, with the person's cookies. The request goes out as it is, signed out, and as such a page would send it: with the Origin of another site, null, names that look like the site's own, another subdomain and http in place of https. An answer that is a script, such as JSONP or var user = {...}, goes out as a page would run it too. Of a WebSocket, the row with status 101, only the handshake goes out, and the connection ends before any frame. It is found only where the server allows that origin with credentials, or the script is one that such a page can run, or the WebSocket opens, the answer is the person's own, and signed out it is not. HTTP says by Set-Cookie whether a browser sends the cookie from another site: SameSite=Lax, Strict or none is told in `says`, and leaves a subdomain at most. `came` is found, not_found or unclear, `says` is the result in words, shown_by is the request that shows it, and finding is what it wrote in Findings. A request that signs in by a header such as Authorization alone is refused: no browser sends that by itself. At most 12 requests, one after the other; a 429 or 503 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
         ("access.token", "access token --request <id or number>", "Tell whether the server looks at the signature of the JWT that signs a GET or HEAD in, in a header or a cookie. The request goes out as it is, without the token, and then with tokens that nobody signed: one bit of the signature changed, no signature, alg none, None, NONE and nOnE, a changed payload beside the old signature, and an RS, PS or ES token signed as HS256 with the public key, where HTTP has the JWKS or the certificate of its issuer. Where a cookie or a header beside the token may sign in too, the token goes out alone, and it is tried only if the answer is not given without it. It is found only where a forged token gives the same as the signed one, twice, and a broken one or none does not. A gate that takes any token before an answer that is the same for all is `unclear`. `came` is found, not_found or unclear, `says` is the result in words, shown_by is the request that shows it, and finding is what it wrote in Findings. No answer has the value of a token. At most 25 requests, one after the other; a 429 or 503 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
@@ -7725,6 +7733,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "look":{"type":["string","integer","null"],"description":"The captured GET, or query of GraphQL, that shows the data, by its number in HTTP history or its ID. Omitted or null is the first that dry_run lists: the newest of the same path, then of the path above it."},
             "as":{"type":["string","null"],"minLength":1,"description":"The saved sign-in to send the request as, from sign_in.list. Omitted or null sends it as the tab has it."},
             "signed_out":{"type":"boolean","description":"Send the request without a sign-in. Not with as."},
+            "as_another_site":{"type":"boolean","description":"Send the request as a page of another site. Not with as, signed_out or also."},
             "also":{"type":["object","null"],"description":"Fields to add to the body, by name, with the value of each: {\"role\":\"admin\"}. dry_run lists those that the look shows and the body does not have, in fields."},
             "dry_run":{"type":"boolean","description":"Give the requests to look at, the accounts that fit and the fields that could go with it, and send nothing."}
         }),
@@ -8645,7 +8654,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
         "access.check" => "session_id requests query method host status status_range since mime as signed_out through_cache delay dry_run",
-        "access.change" => "tab_id look as signed_out also session_id dry_run",
+        "access.change" => "tab_id look as signed_out as_another_site also session_id dry_run",
         "access.around" | "access.other_site" | "access.token" => "request session_id dry_run",
         "access.list" => "session_id",
         "access.show" | "access.stop" => "id session_id",
@@ -10457,6 +10466,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 look: call_id_or_number(operation, input, "look")?,
                 account: call_optional(operation, input, "as")?,
                 signed_out: call_bool(operation, input, "signed_out")?,
+                as_another_site: call_bool(operation, input, "as_another_site")?,
                 also: call_optional::<serde_json::Map<String, Value>>(operation, input, "also")?
                     .unwrap_or_default()
                     .iter()
