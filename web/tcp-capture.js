@@ -286,7 +286,7 @@
         : blocked || (!running.length && !receiving() && all.some(listener => listener.enabled) ? "Not receiving" : ""));
       el("tcpAddListener").disabled = unavailable || all.length >= MAX_LISTENERS;
       text("tcpOpenSettings", running.length === 1 ? listenerRoute(running[0])
-        : running.length ? running.length + " listeners" : "Listener off");
+        : running.length ? running.length + " listeners" : all.length ? "Listener off" : "Add listener");
       const warning = status?.persistence_error ? "TCP history is not saved. Restore storage, then stop and retry saving."
         : storageError ? "TCP history storage is unavailable."
         : full ? "History is full. New connections are relayed but not recorded; clear history to record them." : "";

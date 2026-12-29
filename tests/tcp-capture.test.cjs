@@ -509,6 +509,8 @@ test("a row click edits a listener; Save keeps it on or off; Remove deletes it",
 });
 test("the toolbar names one listener, counts several, or says off", async () => {
   const f = fixture();
+  await pollStatus(f, {...status, listeners:[]});
+  assert.equal(f.get("tcpOpenSettings").textContent, "Add listener", "there is none that could be off");
   await pollStatus(f, runningStatus);
   assert.equal(f.get("tcpOpenSettings").textContent, "127.0.0.1:9000 → 127.0.0.1:9100");
   await pollStatus(f, {...status, enabled:true, listeners:[listener("l1", 9000), listener("l2", 9001)]});
