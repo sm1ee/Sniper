@@ -88,8 +88,8 @@ impl Reach {
     /// The most requests that it takes.
     fn most(self) -> usize {
         match self {
-            // Whether it is a path, and one, the control and the second time.
-            Self::File => 4 + WAYS.len() + 2,
+            // Whether it is a path, both files, and the control and the second time.
+            Self::File => 4 + 2 * WAYS.len() + 2,
             Self::Redirect => MOST_ADDRESSES + 1,
             Self::Header => BREAKS.len() + 1,
         }
@@ -248,17 +248,19 @@ impl Run {
         }
         // A system goes through no folder that is not there, so this tells less.
         let back = self.same_file(asked, &format!("{aside}/../")).await?;
-        let (file, disk, known_as) = match self.same_file(asked, ".\\").await? {
-            Some(_) => ("Windows/win.ini", "C:/", "win.ini"),
-            None => ("etc/passwd", "/", "/etc/passwd"),
-        };
+        let windows = self.same_file(asked, ".\\").await?;
+        // An app on Linux can read a backslash as a slash too.
+        let windows = windows.map(|_| ("Windows/win.ini", "C:/", "win.ini"));
+        let files = windows
+            .into_iter()
+            .chain([("etc/passwd", "/", "/etc/passwd")]);
         let (folder, end) = asked.input.folder_and_name();
-        let written = |way: &str, file: &str| match way {
-            "/" => format!("{disk}{file}"),
-            "file://" => format!("file:///{}{file}", disk.trim_start_matches('/')),
-            up => format!("{folder}{}{file}", up.repeat(UP)),
-        };
-        for way in WAYS {
+        for ((file, disk, known_as), way) in files.flat_map(|it| WAYS.map(|way| (it, way))) {
+            let written = |way: &str, file: &str| match way {
+                "/" => format!("{disk}{file}"),
+                "file://" => format!("file:///{}{file}", disk.trim_start_matches('/')),
+                up => format!("{folder}{}{file}", up.repeat(UP)),
+            };
             // What drops such a request would end the check with the third.
             if self.asker.silent > 1 {
                 break;

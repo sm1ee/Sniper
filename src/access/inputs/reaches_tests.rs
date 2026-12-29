@@ -110,7 +110,7 @@ fn the_values_that_can_name_a_file() {
 
 #[tokio::test]
 async fn a_file_of_the_server_that_a_value_opens_is_told() {
-    let cases: [(&str, &str, Page, &str); 8] = [
+    let cases: [(&str, &str, Page, &str); 9] = [
         // As `path.join` and PHP read it.
         (
             "it tidies up the path",
@@ -172,6 +172,13 @@ async fn a_file_of_the_server_that_a_value_opens_is_told() {
                 None => open(&below(q), false),
             },
             "file://",
+        ),
+        // Spring does so too, on whatever system it runs.
+        (
+            "it reads a backslash as a slash",
+            "/file?q=invoice.pdf",
+            |q, _| open(&below(&q.replace('\\', "/")), false),
+            "../",
         ),
         (
             "in a page",
@@ -692,7 +699,7 @@ async fn what_reaches_nothing_costs_nothing_more() {
     ]);
     let all = [
         (json!(19), Value::Null),
-        (json!(30), file),
+        (json!(35), file),
         (json!(33), both),
     ];
     assert_eq!(counts, all);

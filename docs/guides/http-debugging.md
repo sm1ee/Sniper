@@ -983,9 +983,9 @@ written.
 A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
 says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up
 folder go in front of the name. Only where the server reads the value as a path does the
-check ask for `/etc/passwd`, or for `win.ini` where a backslash parts folders too: with
-`../`, from the root, with `....//`, with `../` encoded once more, and with `file://`.
-That is at most 11 requests. The text of the file in an answer is a High finding, unless a
+check ask for `/etc/passwd`, and first for `win.ini` where a backslash parts folders too:
+with `../`, from the root, with `....//`, with `../` encoded once more, and with `file://`.
+That is at most 16 requests. The text of the file in an answer is a High finding, unless a
 folder that does not exist gives it too. Without the file, the dialog says that the value
 is read as a path, and nothing is written.
 
