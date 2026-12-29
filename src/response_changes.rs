@@ -933,10 +933,20 @@ fn random(old: &str, new: &str) -> bool {
             .filter(|token| token.len() >= 3)
             .any(|token| tokens(new).any(|other| other == token))
     };
+    // Between two marks of a token a digit or three letters of one case are chance.
+    let are_tokens = is_a_token(old) && is_a_token(new);
     let plain_in_both = || {
-        let ends = tokens(old).rev().zip(tokens(new).rev());
-        let mut pairs = tokens(old).zip(tokens(new)).chain(ends);
-        pairs.any(|(old, new)| plain(old) && plain(new))
+        let is_long = |it: &str| match it.as_bytes()[0].is_ascii_digit() {
+            true => it.len() >= 2,
+            false => it.len() >= 4,
+        };
+        let is_one = |(at, (old, new)): (usize, (&str, &str))| {
+            let counts = at == 0 || !are_tokens || is_long(old) && is_long(new);
+            counts && plain(old) && plain(new)
+        };
+        let ends = tokens(old).rev().zip(tokens(new).rev()).enumerate();
+        let mut pairs = tokens(old).zip(tokens(new)).enumerate().chain(ends);
+        pairs.any(is_one)
     };
     let same = || {
         let same = |pair: &(u8, u8)| pair.0 == pair.1;
@@ -946,7 +956,35 @@ fn random(old: &str, new: &str) -> bool {
         let shorter = old.len().min(new.len()) + front;
         (front + ends.take_while(same).count()) * 2 > shorter
     };
-    is_random(old) && is_random(new) && !kept() && !plain_in_both() && !same()
+    // One of a hundred tokens has a word in it, and hardly ever both of them.
+    let looks = [old, new].map(is_random);
+    let looks = looks == [true; 2] || are_tokens && looks.contains(&true);
+    looks && !kept() && !plain_in_both() && !same()
+}
+
+/// Whether a value has the form of a token in the Base64 of an address: 20 signs or more,
+/// with letters of both cases and digits all through.
+fn is_a_token(value: &str) -> bool {
+    let of = |is_one: fn(&u8) -> bool| value.bytes().any(|it| is_one(&it));
+    value.len() >= 20
+        && (value.bytes()).all(|it| it.is_ascii_alphanumeric() || matches!(it, b'-' | b'_'))
+        && of(u8::is_ascii_uppercase)
+        && of(u8::is_ascii_lowercase)
+        && of(u8::is_ascii_digit)
+        && switches(value) * 5 > value.len()
+        && !is_written_text(value)
+}
+
+/// How often another kind of sign follows. In a name of words, as `iPhone15ProMax`,
+/// letters of one case stand together.
+fn switches(value: &str) -> usize {
+    let only = || value.bytes().filter(u8::is_ascii_alphanumeric);
+    let switch = |(a, b): &(u8, u8)| {
+        let begins_word = a.is_ascii_uppercase() && b.is_ascii_lowercase();
+        a.is_ascii_digit() != b.is_ascii_digit()
+            || a.is_ascii_uppercase() != b.is_ascii_uppercase() && !begins_word
+    };
+    only().zip(only().skip(1)).filter(switch).count()
 }
 
 /// Whether a value is long and random: 20 letters and digits or more, mixed all
@@ -961,15 +999,9 @@ pub fn is_random(value: &str) -> bool {
     if !value.is_ascii() || count < 20 || tokens(value).any(stands) {
         return false;
     }
-    // In a name of words, as `iPhone15ProMax`, letters of one case stand together.
     let mixed = only().any(|byte| byte.is_ascii_uppercase())
         && only().any(|byte| byte.is_ascii_lowercase());
-    let switch = |(a, b): &(u8, u8)| {
-        let begins_word = a.is_ascii_uppercase() && b.is_ascii_lowercase();
-        a.is_ascii_digit() != b.is_ascii_digit()
-            || a.is_ascii_uppercase() != b.is_ascii_uppercase() && !begins_word
-    };
-    let switches = only().zip(only().skip(1)).filter(switch).count();
+    let switches = switches(value);
     let through = if mixed {
         switches * 4 > count
     } else {
@@ -1328,6 +1360,12 @@ mod tests {
             ),
             ("65a1b2c3d4e5f60718293a4b", "65a1b2c3d4e5f60718293a4c"),
             ("iPhone15ProMax256GBBlack", "iPhone16ProMax512GBWhite"),
+            (
+                "Galaxy-S24-Ultra-512GB-TitaniumGray",
+                "Galaxy-S25-Ultra-256GB-CobaltViolet",
+            ),
+            ("7-kX9v2Lq8Rw4TzB7nYc3M", "8-Zt3Wm7Np1Vx5CyA9bRq2"),
+            ("kX9v2Lq8-1002-Rw4TzB7nYc3M", "Zt3Wm7Np-1003-Vx5CyA9bRq2L"),
             ("alice", HEX[0]),
             (HEX[0], "0e5b8a6c-2f43-4c1e-9d7a-111111111111"),
             ("true", "false"),
@@ -1371,6 +1409,24 @@ mod tests {
         assert!(told[0].starts_with("a: "), "{told:?}");
         // One that came has not changed by itself.
         assert_eq!(in_json("{}", &format!(r#"{{"a":"{a}"}}"#)).len(), 1);
+    }
+
+    // A sign-in can have two of them, and a check compares some ten of its answers.
+    #[test]
+    fn a_token_is_one_random_value_wherever_its_marks_are() {
+        use rand::{Rng, SeedableRng};
+        const MANY: usize = 4000;
+        let mut any = rand::rngs::StdRng::seed_from_u64(7);
+        let mut token = || {
+            let bytes: [u8; 32] = any.gen();
+            base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(bytes)
+        };
+        let is_told = |_: &usize| {
+            let [a, b] = [token(), token()].map(|it| json(&format!(r#"{{"a":"{it}"}}"#)));
+            between(&a, &b).real > 0
+        };
+        let told = (0..MANY).filter(is_told).count();
+        assert!(told * 200 < MANY, "{told} of {MANY}");
     }
 
     #[test]
