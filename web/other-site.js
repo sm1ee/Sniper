@@ -6,7 +6,8 @@
 
   // Such an answer is nobody's own.
   const isPublic = (type) => /^(image|font|audio|video)\/|^text\/css/i.test(type || "");
-  const fits = (row) => row?.method === "GET" && row.status >= 200 && row.status < 300 && !isPublic(row.content_type);
+  const isAnswer = ({ status }) => status === 101 || status >= 200 && status < 300;
+  const fits = (row) => row?.method === "GET" && isAnswer(row) && !isPublic(row.content_type);
 
   const KIND = {
     title: "Try as another site", path: "/api/access/other-site",

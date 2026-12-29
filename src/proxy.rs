@@ -11069,9 +11069,98 @@ fn header_values_contain_token(headers: &HeaderMap, name: HeaderName, token: &st
         })
 }
 
-fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
+pub(crate) fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
     let headers = header_map_from_records(&request.headers);
     is_websocket_upgrade_headers(&headers)
+}
+
+/// Sends the handshake of a WebSocket as Replay sends a request, with the same
+/// guards, and hangs up before any frame. Its row has what the server answered.
+pub(crate) async fn send_handshake(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    request: EditableRequest,
+    sent_from: SentFrom,
+    note: &str,
+) -> std::result::Result<TransactionRecord, ReplaySendError> {
+    let refused = ReplaySendError::without_record;
+    let (started_at, started) = (Utc::now(), Instant::now());
+    let preview = state.config.body_preview_bytes;
+    let asked = destination(&request);
+    let (request, mut notes, original, color) =
+        apply_request_match_replace(session, request, None, preview).await;
+    if destination(&request) != asked {
+        return Err(refused(anyhow!(NAMED_BY_A_RULE)));
+    }
+    let mut by = WrittenBy::Person;
+    if sent_from.is_bound() {
+        by = WrittenBy::Agent;
+        let going = (&request, None);
+        let checked = check_agent_target(state, session, true, going, &request).await;
+        checked.map_err(refused)?;
+    }
+    let proxy = session.runtime.upstream_proxy().await;
+    let host = crate::scope::host_without_port(&request.host);
+    check_scope(&proxy, host, None, &request).map_err(|refusal| refused(refusal.into()))?;
+    let read = check_read_one_way(&proxy, &request, None, by, true).await;
+    read.map_err(refused)?;
+    let url = websocket_url(&request).and_then(|url| Ok(url.parse::<Uri>()?));
+    let url = url.map_err(refused)?;
+
+    notes.push(note.to_string());
+    let mut handshake = request.headers.clone();
+    // A key is for one connection.
+    handshake.retain(|it| !(it.name.trim()).eq_ignore_ascii_case("sec-websocket-key"));
+    notes.extend(as_written::settle_upgrade(&mut handshake, &request.host));
+    let sent = header_map_from_records(&handshake);
+    let mut sent = MessageRecord::from_headers_and_body(&sent, &[], preview);
+    sent.headers.clone_from(&handshake);
+    let path = normalize_request_path(&request.path);
+    let version = Some(Version::HTTP_11);
+    let meta =
+        ExchangeMeta::from_request(&request, path, started_at, started, sent, original, version);
+    let opened = open_upstream_websocket(
+        &url,
+        (&handshake, &[]),
+        &HeaderMap::new(),
+        session.runtime.upstream_insecure().await,
+        &proxy,
+        websocket_name_at_address(&url, &handshake).as_deref(),
+    )
+    .await;
+    if !matches!(opened, Err(UpstreamWebSocketConnectError::Other(_))) {
+        notes.extend(led_tunnel_note(session, &request.scheme, &request.host).await);
+    }
+    let (status, headers, body, is_whole) = match opened {
+        Ok(it) => (
+            StatusCode::SWITCHING_PROTOCOLS,
+            it.upstream_headers,
+            Bytes::new(),
+            true,
+        ),
+        Err(UpstreamWebSocketConnectError::Http {
+            status,
+            headers,
+            body,
+            cut,
+            ..
+        }) => (status, headers, body, cut.is_none()),
+        Err(error) => {
+            let why = format!("WebSocket connect failed: {}", error.why(true));
+            notes.push(why.clone());
+            let status = StatusCode::BAD_GATEWAY;
+            let (_, mut record, _, _) =
+                meta.into_synthetic_error(state, status, why.clone(), notes, None, None);
+            store_sent_record(state, session, &mut record).await;
+            return Err(ReplaySendError::with_record(why, record));
+        }
+    };
+    let (answer, flaw) = MessageRecord::from_answer(&headers, &body, body.len(), preview, is_whole);
+    notes.extend(flaw);
+    let record = meta.into_record(status, Some(answer), notes, None, Version::HTTP_11, None);
+    let mut record = with_auto_color(record, color);
+    store_sent_record(state, session, &mut record).await;
+    Ok(record)
 }
 
 fn websocket_upgrade_transaction_note(capture_enabled: bool) -> &'static str {

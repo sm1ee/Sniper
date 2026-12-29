@@ -26,7 +26,7 @@ use crate::{
         agent_token, begin_session_proxy_operation, guard_session_write_operation,
         resolve_session_for_optional_id, validate_runnable_editable_request, version_to_send_again,
     },
-    model::{EditableRequest, TransactionRecord},
+    model::{EditableRequest, TransactionRecord, AGENT_NOTE, REPLAY_NOTE},
     proxy::{self, SentFrom},
     scanner::{ScannerFinding, INPUTS, MAX_SCANNER_FIELD_BYTES},
     session::SessionContext,
@@ -436,17 +436,23 @@ async fn check(
                 return Err("The program or window that started the check went away.".to_string());
             }
             let (state, session) = (state.clone(), session.clone());
-            let sent = proxy::try_send_replay_request_for_session(
-                state.clone(),
-                session.clone(),
-                request,
-                None,
-                Some(source),
-                version,
-                from,
-                &[],
-            );
-            let record = sent.await.map_err(|error| error.to_string())?;
+            let sent = if proxy::is_websocket_upgrade_editable(&request) {
+                let note = agent.map_or(REPLAY_NOTE, |_| AGENT_NOTE);
+                proxy::send_handshake(&state, &session, request, from, note).await
+            } else {
+                let sent = proxy::try_send_replay_request_for_session(
+                    state.clone(),
+                    session.clone(),
+                    request,
+                    None,
+                    Some(source),
+                    version,
+                    from,
+                    &[],
+                );
+                sent.await
+            };
+            let record = sent.map_err(|error| error.to_string())?;
             let shows = holds(&state, &session, &known.shows, &record).await;
             let reads_body = known.shows.iter().any(|it| matches!(it, Shows::Text(_)));
             if !shows && reads_body && is_cut(&record) {

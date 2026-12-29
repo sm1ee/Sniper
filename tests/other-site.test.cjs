@@ -12,7 +12,7 @@ test("it is offered for a GET that got an answer of its own", () => {
   for (const [row, is] of [
     [{ method: "GET", status: 200, content_type: "application/json" }, true], [{ method: "GET", status: 204 }, true],
     [{ method: "GET", status: 200, content_type: "image/svg+xml" }, false], [{ method: "GET", status: 200, content_type: "text/css" }, false],
-    [{ method: "GET", status: 302 }, false], [{ method: "HEAD", status: 200 }, false], [{ method: "POST", status: 200 }, false],
+    [{ method: "GET", status: 101 }, true], [{ method: "GET", status: 302 }, false], [{ method: "HEAD", status: 200 }, false], [{ method: "POST", status: 200 }, false],
     [{ method: "GET" }, false], [null, false],
   ]) assert.equal(fits(row), is, JSON.stringify(row));
 });

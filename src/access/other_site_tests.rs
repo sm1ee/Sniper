@@ -135,7 +135,7 @@ impl Site {
             "http".to_string(),
             HOST.to_string(),
             path.to_string(),
-            Some(200),
+            Some(if answer.status == 101 { 101 } else { 200 }),
             1,
             message(&sent, &[]),
             Some(message(&answer.headers, &body)),
@@ -428,7 +428,7 @@ async fn it_finds_nothing_where_no_other_site_can() {
     const COUNT: &str = "None of 6 origins of another site is allowed.";
     const SAME: &str = "The answer is the same signed out.";
     const OWN: &str = "http://app.example.com";
-    let table: [(&str, Shop, Option<&str>, &str, &str); 25] = [
+    let table: [(&str, Shop, Option<&str>, &str, &str); 26] = [
         ("nothing is allowed", |it| me(it, false), Some(NONE), "not_found", COUNT),
         (
             "anybody, without credentials",
@@ -575,6 +575,16 @@ async fn it_finds_nothing_where_no_other_site_can() {
             "Looks signed out.",
         ),
         (
+            "it ends before an origin is tried",
+            |it| match it.count {
+                0..=1 => me(it, true),
+                _ => StatusCode::UNAUTHORIZED.into_response(),
+            },
+            Some(NONE),
+            "unclear",
+            "Looks signed out.",
+        ),
+        (
             "the session ends meanwhile",
             |it| match it.count {
                 0..=2 => me(it, true),
@@ -714,7 +724,7 @@ async fn it_is_for_a_request_that_a_browser_signs_in() {
             (Uuid::new_v4(), method.to_string(), Some(status));
         let id = record.id;
         session.store.insert(record).await;
-        let why = "This is for a GET that got its answer.".to_string();
+        let why = "This is for a GET or a WebSocket that got its answer.".to_string();
         assert_eq!(site.asked(id, false).await, Err(why), "{method} {status}");
     }
     let update = RuntimeSettingsUpdate {
@@ -1143,4 +1153,205 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
     let again = site.asked(id, false).await.unwrap();
     assert_eq!(again["finding"], first["finding"]);
     assert_eq!(site.findings().await.len(), 1);
+}
+
+/// Opens a WebSocket, for who may.
+fn socket(asked: &Asked, is_let_in: bool) -> Response {
+    use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+    if !is_let_in {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let accept = derive_accept_key(asked.header("sec-websocket-key").as_bytes());
+    let answer = [
+        ("connection", "Upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-accept", &*accept),
+    ];
+    (StatusCode::SWITCHING_PROTOCOLS, headers(&answer)).into_response()
+}
+
+const HANDSHAKE: [(&str, &str); 7] = [
+    ("host", HOST),
+    ("connection", "Upgrade"),
+    ("upgrade", "websocket"),
+    ("sec-websocket-version", "13"),
+    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ("origin", "http://app.example.com"),
+    ("cookie", ADA),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_websocket_that_another_site_can_open() {
+    const COUNT: &str = "None of 6 origins of another site opens it.";
+    const PUBLIC: &str = "It opens without cookies too: it is public, or it signs in by its address or its first message.";
+    const ANY: &str = "Any site can open this WebSocket with the person's cookies: it opens for http://{random}.example.net, and signed out it answers 401.";
+    fn is_own(asked: &Asked) -> bool {
+        asked.origin() == "http://app.example.com"
+    }
+    let table: [(&str, Shop, &str, &str, Option<&str>, &str); 12] = [
+        ("any", |it| socket(it, it.is_in()), "/live", NONE, Some("high"), ANY),
+        (
+            "begins as its own",
+            |it| socket(it, it.is_in() && it.origin().starts_with("http://app.example.com")),
+            "/live",
+            NONE,
+            Some("high"),
+            "Another site can open this WebSocket with the person's cookies: it opens for http://app.example.com.{random}.example.net, and signed out it answers 401.",
+        ),
+        (
+            "a cookie that stays",
+            |it| socket(it, it.is_in()),
+            "/live",
+            LAX,
+            Some("low"),
+            "A page on another subdomain can open this WebSocket with the person's cookies: it opens for http://{random}.example.com, and signed out it answers 401. The cookie sid is SameSite=Lax, so a browser does not send it from another site.",
+        ),
+        // The ways to be wrong.
+        ("its own origin alone", |it| socket(it, it.is_in() && is_own(it)), "/live", NONE, None, COUNT),
+        (
+            "it hangs up on another origin",
+            |it| match is_own(it) {
+                true => socket(it, it.is_in()),
+                false => panic!("the server of the test hangs up"),
+            },
+            "/live",
+            NONE,
+            None,
+            COUNT,
+        ),
+        ("public", |it| socket(it, true), "/live", NONE, None, PUBLIC),
+        (
+            "a ticket in the address",
+            |it| socket(it, it.path.contains("ticket=")),
+            "/live?ticket=k3f9a8b7c6d5e4f3a2b1c0d9e8",
+            NONE,
+            None,
+            PUBLIC,
+        ),
+        (
+            "a ticket beside the cookie",
+            |it| socket(it, it.is_in() && it.path.contains("ticket=")),
+            "/live?ticket=k3f9a8b7c6d5e4f3a2b1c0d9e8",
+            NONE,
+            None,
+            COUNT,
+        ),
+        (
+            "a handshake that is refused now",
+            |it| socket(it, it.header("sec-websocket-key") == HANDSHAKE[4].1),
+            "/live",
+            NONE,
+            None,
+            "The handshake gets 401 now.",
+        ),
+        (
+            "it fails signed out",
+            |it| match it.is_in() {
+                true => socket(it, true),
+                false => StatusCode::BAD_GATEWAY.into_response(),
+            },
+            "/live",
+            NONE,
+            None,
+            "It opens for http://{random}.example.net. Signed out the answer is 502.",
+        ),
+        (
+            "it is down after a while",
+            |it| match it.count {
+                0..=1 => socket(it, it.is_in()),
+                _ => StatusCode::BAD_GATEWAY.into_response(),
+            },
+            "/live",
+            NONE,
+            None,
+            "The handshake gets 502 now.",
+        ),
+        (
+            "a page and no WebSocket",
+            |it| match it.header("sec-websocket-key") == HANDSHAKE[4].1 {
+                true => socket(it, true),
+                false => "Hello".into_response(),
+            },
+            "/live",
+            NONE,
+            None,
+            "The handshake gets 200 now.",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, shop, path, set, severity, says) in table {
+        let site = Site::with(shop).await;
+        let answer = site.tried(path, &HANDSHAKE, Some(set)).await;
+        let said = answer["says"].as_str().unwrap();
+        if !matches(said, says) || answer["severity"].as_str() != severity {
+            wrong.push(format!("{name}: {}: {said}", answer["severity"]));
+        }
+        for finding in site.findings().await {
+            let check = finding.check.expect("Retest can check it");
+            assert_eq!(check.shows, [Shows::Status(101)], "{name}");
+            let checked = site.retested(finding.id).await;
+            assert_eq!(checked["result"], "still_there", "{name}: {checked}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The handshake alone goes out, as a browser makes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_frame_goes_out() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = Site::with(|it| socket(it, true)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry = ConnectElsewhere {
+        host: "*.example.com".to_string(),
+        server: listener.local_addr().unwrap().to_string(),
+    };
+    let update = RuntimeSettingsUpdate {
+        connect_elsewhere: Some(vec![entry]),
+        ..Default::default()
+    };
+    site.app.session.runtime.update(update).await.unwrap();
+    let got = tokio::spawn(async move {
+        let mut got = Vec::new();
+        // Refuses who is signed out, and opens for any origin.
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut read = Vec::new();
+            while !read.ends_with(b"\r\n\r\n") {
+                read.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(read).unwrap();
+            let line = |name: &str| {
+                let line = head.lines().find(|it| it.to_lowercase().starts_with(name));
+                line.map(|it| it.split_once(": ").unwrap().1.to_string())
+            };
+            let answer = match line("cookie") {
+                Some(_) => {
+                    let key = line("sec-websocket-key").unwrap();
+                    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                        key.as_bytes(),
+                    );
+                    format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
+                }
+                None => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string(),
+            };
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "{} bytes behind the handshake", rest.len());
+            got.push((line("origin"), line("cookie").is_some(), line("referer")));
+        }
+        got
+    });
+    let answer = site.tried("/live", &HANDSHAKE, Some(NONE)).await;
+    assert_eq!(
+        (&answer["came"], &answer["sent"]),
+        (&json!("found"), &json!(4)),
+        "{answer}"
+    );
+    let got = got.await.unwrap();
+    let own = Some("http://app.example.com".to_string());
+    assert_eq!([&got[0], &got[3]], [&(own.clone(), true, None); 2]);
+    assert_eq!(got[1], (own, false, None));
+    assert!(matches(got[2].0.as_ref().unwrap(), "http://{random}.example.net") && got[2].1);
 }

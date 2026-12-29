@@ -4,7 +4,8 @@
 //! would send it, with the origins that a check of them often lets through. One
 //! that is allowed counts only where a browser sends the cookie from there, and
 //! where the answer has what nobody gets who is signed out. An answer that is a
-//! script needs no such word: any page runs it.
+//! script needs no such word: any page runs it. Neither does a WebSocket, whose
+//! server has to look at the origin itself: only its handshake goes out.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -246,15 +247,22 @@ enum How {
     Reads,
     /// It runs it, and nobody has to allow that.
     Runs,
+    /// It opens the WebSocket, and the server has to refuse that itself.
+    Opens,
+}
+
+fn is_open(answer: &TransactionRecord) -> bool {
+    answer.status == Some(101)
 }
 
 /// What a page of this origin gets by an answer, in words behind "can read this
-/// answer with the person's cookies: ".
+/// answer with the person's cookies: " or the same of a WebSocket.
 fn gets(how: How, answer: &TransactionRecord, origin: &Origin) -> Option<String> {
     match how {
         How::Reads => allows(answer, &origin.value)
             .then(|| format!("it allows {} with credentials", origin.value)),
         How::Runs => Script::in_answer(answer, origin.is_same_site).map(|it| it.says()),
+        How::Opens => is_open(answer).then(|| format!("it opens for {}", origin.value)),
     }
 }
 
@@ -449,6 +457,7 @@ fn sent_from(
     let mut request = asks.clone();
     let mut without = Vec::new();
     let named = |header: &HeaderRecord| header.name.trim().to_ascii_lowercase();
+    let is_socket = how == How::Opens;
     let is_told = asks.scheme == "https"
         || asks
             .headers
@@ -456,7 +465,14 @@ fn sent_from(
             .any(|it| named(it).starts_with("sec-fetch-"));
     request.headers.retain(|header| {
         let name = named(header);
-        let is_browsers = OF_A_BROWSER.contains(&&*name) || name.starts_with("sec-ch-");
+        // A page that has no header for it can put a token there.
+        let is_token = name == "sec-websocket-protocol"
+            && header.value.split(',').any(|it| is_secret("", it.trim()));
+        without.extend(is_token.then(|| header.name.trim().to_string()));
+        let is_of_a_socket = name == "upgrade" || name.starts_with("sec-websocket-") && !is_token;
+        let is_browsers = OF_A_BROWSER.contains(&&*name)
+            || name.starts_with("sec-ch-")
+            || is_socket && is_of_a_socket;
         let is_known = is_browsers || OF_ITS_KIND.contains(&&*name) || name.starts_with("sec-");
         without.extend((!is_known).then(|| header.name.trim().to_string()));
         is_browsers
@@ -475,10 +491,10 @@ fn sent_from(
         let name = name.to_string();
         request.headers.push(HeaderRecord { name, value });
     };
-    if how == How::Reads {
+    if how != How::Runs {
         add("Origin", origin.value.clone());
     }
-    if origin.value != "null" {
+    if origin.value != "null" && !is_socket {
         add("Referer", format!("{}/", origin.value));
     }
     if is_told {
@@ -491,6 +507,7 @@ fn sent_from(
         let (mode, dest) = match how {
             How::Reads => ("cors", "empty"),
             How::Runs => ("no-cors", "script"),
+            How::Opens => ("websocket", "websocket"),
         };
         add("Sec-Fetch-Mode", mode.to_string());
         add("Sec-Fetch-Dest", dest.to_string());
@@ -534,6 +551,8 @@ pub(crate) struct Plan {
     cookies: Vec<Cookie>,
     /// Whether the captured answer is a script that any page can run.
     is_script: bool,
+    /// Whether it is the handshake of a WebSocket.
+    pub is_socket: bool,
 }
 
 /// Why a request is of no use to a page of another site: a browser sends
@@ -572,8 +591,9 @@ impl TryOtherSite {
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
             to_send_again(session, state, &self.request).await?;
-        if captured.method != "GET" || !matches!(captured.status, Some(200..=299)) {
-            return Err("This is for a GET that got its answer.".to_string());
+        let is_socket = is_open(&captured);
+        if captured.method != "GET" || !(is_socket || matches!(captured.status, Some(200..=299))) {
+            return Err("This is for a GET or a WebSocket that got its answer.".to_string());
         }
         if let Some(why) = has_no_cookie(&request.request.headers) {
             return Err(why);
@@ -588,6 +608,7 @@ impl TryOtherSite {
         Ok(Plan {
             origins: origins(own.as_ref().unwrap_or(&to), &to),
             cookies: cookies(session, &request.request).await,
+            is_socket,
             is_script: Script::in_answer(&captured, false).is_some(),
             number: captured.sequence,
             place,
@@ -683,8 +704,17 @@ struct Run {
     sent: usize,
 }
 
-/// `judge`, for bodies that take a while to read.
+/// `judge`, for bodies that take a while to read. A handshake has its status
+/// alone.
 async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<String>) {
+    if is_open(own[0]) {
+        let verdict = match other.status {
+            Some(101) => Verdict::Same,
+            Some(300..=499) => Verdict::Refused,
+            _ => Verdict::Unclear,
+        };
+        return (verdict, None);
+    }
     let ([first, again], other) = (own.map(Arc::clone), Arc::clone(other));
     let judged = tokio::task::spawn_blocking(move || judge(&first, &again, &other, nobody));
     judged.await.unwrap_or((Verdict::Unclear, None))
@@ -699,6 +729,11 @@ impl Run {
         };
         let Sent { answer, record } = self.sender.send(&asks).await;
         self.sent += usize::from(answer.request.is_some());
+        let mut record = record;
+        // A server can hang up on an origin that it does not know.
+        if let (None, true, Some(id)) = (&record, self.plan.is_socket, answer.request) {
+            record = self.sender.session.store.get(id).await;
+        }
         let Some(record) = record else {
             return Err(answer.why.unwrap_or_default());
         };
@@ -727,8 +762,12 @@ impl Run {
             answer: AccessAnswer::default(),
             record: Some((*row).clone()),
         };
-        let cut = is_cut(&row).then(|| CUT_OFF.to_string());
-        Ok(match sent.no_measure().or(cut) {
+        let cut = || is_cut(&row).then(|| CUT_OFF.to_string());
+        let why = match self.plan.is_socket {
+            true => (!is_open(&row)).then(|| format!("The handshake gets {} now", status(&row))),
+            false => sent.no_measure().or_else(cut),
+        };
+        Ok(match why {
             Some(why) => Err(Said::new(Came::Unclear, format!("{why}.")).by(&row)),
             None => Ok(row),
         })
@@ -745,7 +784,11 @@ impl Run {
     }
 
     async fn look(&mut self) -> Result<Said, Ended> {
-        const SAME: &str = "The answer is the same signed out.";
+        let is_socket = self.plan.is_socket;
+        let same = match is_socket {
+            true => "It opens without cookies too: it is public, or it signs in by its address or its first message.",
+            false => "The answer is the same signed out.",
+        };
         let first = match self.send_as_it_is().await? {
             Ok(first) => first,
             Err(said) => return Ok(said),
@@ -755,12 +798,13 @@ impl Run {
         sign_ins::put_as(state, session, &mut nobody, None, &self.plan.place).await?;
         let nobody = self.send(nobody).await?;
         if judged([&first, &first], &nobody, true).await.0 == Verdict::Same {
-            return Ok(Said::new(Came::NotFound, SAME).by(&nobody));
+            return Ok(Said::new(Came::NotFound, same).by(&nobody));
         }
         let origins = self.plan.origins.clone();
         let script = origins.iter().take(usize::from(self.plan.is_script));
         let script = script.map(|origin| (How::Runs, origin));
-        let tries = script.chain(origins.iter().map(|origin| (How::Reads, origin)));
+        let asks = if is_socket { How::Opens } else { How::Reads };
+        let tries = script.chain(origins.iter().map(|origin| (asks, origin)));
         let mut found = None;
         for (how, origin) in tries {
             let (row, without) = self.send_from(how, origin, |_| true).await?;
@@ -776,8 +820,13 @@ impl Run {
             }
         }
         let Some((how, mut origin, mut row, mut without, mut got)) = found else {
+            // An ended session and a server that is down allow nothing either.
+            if let Err(said) = self.send_as_it_is().await? {
+                return Ok(said);
+            }
             let count = origins.len();
-            let says = format!("None of {count} origins of another site is allowed.");
+            let what = if is_socket { "opens it" } else { "is allowed" };
+            let says = format!("None of {count} origins of another site {what}.");
             return Ok(Said::new(Came::NotFound, says));
         };
         let signs_in = self.plan.cookies.iter().filter(|it| it.signs_in);
@@ -832,7 +881,7 @@ impl Run {
         let gets = capital(&got);
         if !is_kept {
             let says = match (verdict, why) {
-                (Verdict::Same, _) => SAME.to_string(),
+                (Verdict::Same, _) => same.to_string(),
                 (_, Some(why)) => format!("{gets}. Signed out: {why}."),
                 (_, None) => format!("{gets}. Signed out the answer is {}.", status(&nobody)),
             };
@@ -857,6 +906,13 @@ impl Run {
             return Ok(Said::new(Came::Unclear, says).by(&row));
         }
         let page = origin.whose.page();
+        let (does, beside) = match is_socket {
+            true => {
+                let beside = format!(", and signed out it answers {}", status(&nobody));
+                ("open this WebSocket", beside)
+            }
+            false => ("read this answer", String::new()),
+        };
         let open = left.iter().find(|it| it.goes != Goes::Along);
         let severity = match (origin.whose, open) {
             (Whose::Subdomain | Whose::Http, _) => Severity::Low,
@@ -864,7 +920,7 @@ impl Run {
             (_, None) => Severity::High,
         };
         let says = format!(
-            "{page} can read this answer with the person's cookies: {got}.{}",
+            "{page} can {does} with the person's cookies: {got}{beside}.{}",
             open.and_then(|it| it.says()).unwrap_or_default(),
         );
         let (control, shows, evidence) = match how {
@@ -885,8 +941,12 @@ impl Run {
                 let text = only_in(&row, &nobody).unwrap_or_default();
                 (nobody.id, vec![Shows::Text(text.clone())], text)
             }
+            How::Opens => {
+                let evidence = format!("Origin: {}", origin.value);
+                (nobody.id, vec![Shows::Status(101)], evidence)
+            }
         };
-        let title = format!("{page} can read this answer");
+        let title = format!("{page} can {does}");
         let mut said = Said::new(Came::Found, says.clone()).by(&row);
         said.found = Some(Found {
             finding: self.finding(title, severity, says, evidence, &row),

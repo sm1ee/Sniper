@@ -927,6 +927,11 @@ a script too. It counts for nothing where a browser would not run it: with
 `X-Content-Type-Options: nosniff` and a type such as JSON, or with
 `Cross-Origin-Resource-Policy`.
 
+A WebSocket is a row with status 101. Its server has to look at the origin itself: it is
+found when the handshake opens for another site, and signed out it does not. Only the
+handshake goes out, and the connection ends before any frame. One that opens signed out
+as well is public, or it signs in by its address or its first message.
+
 A browser has to send the cookie, too. Sniper reads that from its `Set-Cookie` in HTTP
 history: with `SameSite=Lax`, `Strict` or none, or `Partitioned`, a browser does not send
 it from another site, and at most a subdomain is left. When HTTP history has no
