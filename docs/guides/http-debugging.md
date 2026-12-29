@@ -1022,15 +1022,19 @@ issuer of the token or from the site itself. Of a JWKS it is the key with the `k
 the token.
 
 It is a High finding when such a token gives the same as the signed one, twice, and a
-broken one, or none, does not. Where a cookie or a header beside the token may sign in
-too, the token goes out alone. The result is unclear when the token does not sign in
-without that one, when a token that names nobody gives the same, and when the signed
-token is refused at the end. A 429 or 503 ends the check.
+broken one, or none, does not. The result is unclear when a token that names nobody gives
+the same, and when the signed token is refused at the end. A 429 or 503 ends the check.
 
-Of several tokens, each that the answer needs is tried, three at most. The result says
-where they are, and is unclear when another one may sign in too. The check does not start
-when the token has ended and something beside it may renew it, or when it stands in the
-address too.
+A cookie or a header beside the token that may sign in too, or renew it, goes out in the
+request as it is and never beside a forged token. When the token does not sign in without
+it, or without another token, the result is unclear and no forged token goes out.
+
+Of several tokens, the check tries the one that the answer needs, and then each other one
+that gets the answer by itself, three at most. One that ends after the first may renew it
+and is not tried. The result names each that was not, and is unclear then.
+
+The check does not start when a token has ended and something beside it may renew it, or
+when the token stands in the address too.
 
 When the token is signed with a known secret, such as a published example, the result
 says so, and nothing is sent for that. The finding names the header or the cookie and the

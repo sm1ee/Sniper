@@ -439,7 +439,7 @@ pub(super) async fn cookies(session: &SessionContext, request: &EditableRequest)
 // ── What a page of another site sends ──
 
 /// What a browser puts on such a request by itself, or lets any page say.
-const OF_A_BROWSER: [&str; 13] = [
+pub(super) const OF_A_BROWSER: [&str; 13] = [
     "host",
     "connection",
     "accept",
@@ -457,7 +457,7 @@ const OF_A_BROWSER: [&str; 13] = [
 
 /// What a request of the site's own page has besides, or one of any page in
 /// another way. All else is the app's own.
-const OF_ITS_KIND: [&str; 7] = [
+pub(super) const OF_ITS_KIND: [&str; 7] = [
     "origin",
     "referer",
     "range",

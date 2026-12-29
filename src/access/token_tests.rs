@@ -315,6 +315,27 @@ async fn it_finds_a_token_that_nobody_signed() {
             NONE,
             format!("{HEADER}alg none"),
         ),
+        // A short word signs nobody in, and the answer is not given without it.
+        (
+            "beside the cookie that names the team",
+            |it| match it.cookie("org") {
+                "acme" => me(it.if_signed_or(takes_none)),
+                _ => (StatusCode::FOUND, [("location", "/choose-org")]).into_response(),
+            },
+            [in_header.clone(), vec![("cookie", format!("{SID}; org=acme; _ga=GA1.2.3.4"))]].concat(),
+            NONE,
+            format!("{HEADER}alg none"),
+        ),
+        (
+            "beside a header that the app wants",
+            |it| match it.header("x-tenant-token").is_empty() {
+                true => StatusCode::BAD_REQUEST.into_response(),
+                false => me(it.if_signed_or(takes_none)),
+            },
+            [in_header.clone(), vec![("x-tenant-token", "acme".to_string())]].concat(),
+            NONE,
+            format!("{HEADER}alg none"),
+        ),
         // The key of the app is the same for all, and nothing goes without it.
         (
             "beside the key of the app",
@@ -429,7 +450,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
     let with_session = [token[0], ("cookie", SID)];
     let own = adas();
     let twice = [token[0], ("x-trace", &*own)];
-    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 24] = [
+    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 23] = [
         (
             "it checks the signature",
             |it| me(it.if_signed_or(|_| false)),
@@ -451,8 +472,8 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
                 false => data(),
             },
             &with_session,
-            "not_found",
-            "The answer is the same without the token, with cookie sid.",
+            "unclear",
+            "The token does not sign in without cookie sid.",
         ),
         (
             "a public page beside a session",
@@ -525,7 +546,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             },
             &with_session,
             "unclear",
-            "A broken signature gives the same, but the token does not sign in without cookie sid.",
+            "The token does not sign in without cookie sid.",
         ),
         (
             "it wants the session and a token that can be without a signature",
@@ -535,18 +556,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             },
             &with_session,
             "unclear",
-            "Alg none gives the same, but the token does not sign in without cookie sid.",
-        ),
-        // Its name and its value say nothing, and it says who it is.
-        (
-            "a short cookie says who it is",
-            |it| match it.cookie("u") {
-                "17" => me(it.token()),
-                _ => refused(),
-            },
-            &[token[0], ("cookie", "u=17")],
-            "unclear",
-            "A broken signature gives the same, but the token does not sign in without cookie u.",
+            "The token does not sign in without cookie sid.",
         ),
         (
             "it says another thing each time",
@@ -756,6 +766,14 @@ async fn it_tries_each_token_that_the_answer_needs() {
             "found",
             BROKEN,
         ),
+        // It ends last, and nobody renews anything by it.
+        (
+            "a key of the app that nobody reads",
+            |it| me(it.if_signed_or(|_| false)),
+            vec![("apikey", anon()), bearer.clone()],
+            "not_found",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+        ),
         (
             "a gate checks one, and the app reads another without its signature",
             |it| match it.token().is_some_and(|it| it.is_signed) {
@@ -764,7 +782,7 @@ async fn it_tries_each_token_that_the_answer_needs() {
             },
             vec![("authorization", format!("Bearer {}", access())), cookie(&[("id_token", adas())])],
             "unclear",
-            "Cookie id_token: A broken signature gives the same, but the token does not sign in without authorization.",
+            "The token in the authorization header does not sign in without the one in the cookie id_token.",
         ),
         (
             "the same with the other one in a header",
@@ -774,7 +792,7 @@ async fn it_tries_each_token_that_the_answer_needs() {
             },
             vec![("authorization", format!("Bearer {}", access())), ("x-id-token", adas())],
             "unclear",
-            "X-id-token header: A broken signature gives the same, but the token does not sign in without authorization.",
+            "The token in the authorization header does not sign in without the one in the x-id-token header.",
         ),
         (
             "both are checked",
@@ -786,8 +804,43 @@ async fn it_tries_each_token_that_the_answer_needs() {
                 false => refused(),
             },
             vec![("authorization", format!("Bearer {}", access())), cookie(&[("id_token", adas())])],
+            "unclear",
+            "The token in the authorization header does not sign in without the one in the cookie id_token.",
+        ),
+        // They end at one moment, so none renews the other, and each goes out alone.
+        (
+            "either signs in, and nobody looks at the signature of one",
+            |it| match it.token().is_some_and(|it| it.is_signed) {
+                true => data(),
+                false => me(read(it.cookie("id_token"))),
+            },
+            vec![bearer.clone(), cookie(&[("id_token", signed(json!({ "alg": "HS256" }), claims(), b"of the identity provider"))])],
+            "found",
+            BROKEN,
+        ),
+        (
+            "either signs in, and both are checked",
+            |it| match it.token().is_some_and(|it| it.is_signed) {
+                true => data(),
+                false => me(read(it.cookie("id_token")).filter(|it| it.is_signed)),
+            },
+            vec![bearer.clone(), cookie(&[("id_token", access())])],
             "not_found",
-            "None of 14 forged tokens in the authorization header and cookie id_token is accepted: a broken signature gives 401 or 403.",
+            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+        ),
+        (
+            "either signs in, the app wants its team, and nobody looks at the signature of the first",
+            |it| match (it.cookie("org"), it.token().is_some_and(|it| it.is_signed || takes_none(&it))) {
+                ("acme", true) => data(),
+                ("acme", false) => me(read(it.cookie("jid")).filter(|it| it.is_signed)),
+                _ => (StatusCode::FOUND, [("location", "/choose-org")]).into_response(),
+            },
+            vec![
+                bearer.clone(),
+                cookie(&[("jid", signed(json!({ "alg": "HS256" }), json!({ "sub": "1042", "exp": 4200000000u64 }), KEY)), ("org", "acme".to_string())]),
+            ],
+            "found",
+            "Accepted without a signature: alg none gives the same as the signed token, a broken one gives 401.",
         ),
         // Alone it may be what renews the other one, and nobody knows.
         (
@@ -804,11 +857,11 @@ async fn it_tries_each_token_that_the_answer_needs() {
             "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie jid.",
         ),
         (
-            "more of them than are tried",
+            "others of other apps, which end before it",
             |it| me(read(it.cookie("at"))),
             vec![cookie(&[("a", ends(4000000001)), ("b", ends(4000000002)), ("c", ends(4000000003)), ("at", adas())])],
-            "unclear",
-            "The answer is the same without the tokens, with cookie at. Not tried: cookie at.",
+            "found",
+            BROKEN,
         ),
         (
             "a public page",
@@ -817,8 +870,19 @@ async fn it_tries_each_token_that_the_answer_needs() {
             "not_found",
             "The answer is the same without the tokens.",
         ),
+        // The word can say who it is, and then nobody has asked for the tokens.
         (
-            "a public page, and more of them than are tried",
+            "a page that is public in one language",
+            |it| match it.cookie("lang") {
+                "ko" => data(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            },
+            vec![bearer.clone(), cookie(&[("lang", "ko".to_string())])],
+            "unclear",
+            "The answer is the same without the token, with cookie lang.",
+        ),
+        (
+            "a public page, and many of them",
             |_| data(),
             vec![cookie(&[
                 ("a", ends(4000000001)),
@@ -1070,6 +1134,162 @@ async fn nothing_goes_out_that_renews_the_token() {
     }
 }
 
+/// A server counts what it is given. All that may sign in beside a token goes out
+/// in the person's own request alone, and never beside a forged one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
+    fn renews(it: &Asked, access: &str) -> Response {
+        match read(it.cookie(access)).is_some_and(|it| it.is_signed) || !it.cookie("rt").is_empty()
+        {
+            true => data(),
+            false => refused(),
+        }
+    }
+    let later = || {
+        signed(
+            json!({ "alg": "HS256" }),
+            json!({ "sub": "1042", "exp": 4200000000u64 }),
+            KEY,
+        )
+    };
+    let none =
+        "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
+    let not_without = |others: &str| format!("The token does not sign in without {others}.");
+    const RT: &str = "rt=rt-3f9a8b7c6d5e4f3a2b1c";
+    let table: [(&str, Shop, String, &str, String); 7] = [
+        (
+            "the app wants its team",
+            |it| match it.cookie("org") {
+                "acme" => renews(it, "at"),
+                _ => (StatusCode::FOUND, [("location", "/choose-org")]).into_response(),
+            },
+            format!("at={}; {RT}; org=acme", adas()),
+            "not_found",
+            none.to_string(),
+        ),
+        (
+            "one that is not random, and has what signs in",
+            |it| match it.cookie("tenant") {
+                "acme" => match read(it.cookie("at")).is_some_and(|it| it.is_signed)
+                    || !it.cookie("remember-me").is_empty()
+                {
+                    true => data(),
+                    false => refused(),
+                },
+                _ => StatusCode::BAD_REQUEST.into_response(),
+            },
+            format!("at={}; remember-me=c2VyaWVz:dG9rZW4x; tenant=acme", adas()),
+            "not_found",
+            none.to_string(),
+        ),
+        // As the filter of a proxy has them: where one is missing, the rest is wrong.
+        (
+            "a signature over all of them",
+            |it| {
+                let is_whole = ["at", "id", "rt", "hmac"]
+                    .iter()
+                    .all(|name| !it.cookie(name).is_empty());
+                match is_whole && read(it.cookie("at")).is_some_and(|it| it.is_signed)
+                    || !it.cookie("rt").is_empty()
+                {
+                    true if is_whole => data(),
+                    true => json_of(json!({ "renewed": true })),
+                    false => refused(),
+                }
+            },
+            format!(
+                "hmac=Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1; at={}; id={}; {RT}; expires=4102444800",
+                adas(),
+                early_anon()
+            ),
+            "unclear",
+            "The tokens do not sign in without cookie hmac, cookie rt.".to_string(),
+        ),
+        (
+            "two tokens that are both checked",
+            |it| match read(it.cookie("id_token")).is_some_and(|it| it.is_signed) {
+                true => renews(it, "at"),
+                false => refused(),
+            },
+            format!(
+                "at={}; id_token={}; {RT}",
+                adas(),
+                signed(
+                    json!({ "alg": "HS256" }),
+                    json!({ "aud": "web", "exp": 4100000000u64 }),
+                    KEY
+                )
+            ),
+            "unclear",
+            "The token in the cookie id_token does not sign in without the one in the cookie at."
+                .to_string(),
+        ),
+        // What renews it is a token too, and does not say so.
+        (
+            "a later token, and the app wants its team",
+            |it| match (
+                it.cookie("org"),
+                ["at", "jid"]
+                    .iter()
+                    .any(|name| read(it.cookie(name)).is_some_and(|it| it.is_signed)),
+            ) {
+                ("acme", true) => data(),
+                ("acme", false) => refused(),
+                _ => (StatusCode::FOUND, [("location", "/choose-org")]).into_response(),
+            },
+            format!("at={}; jid={}; org=acme", adas(), later()),
+            "unclear",
+            format!("{none} Not tried: cookie jid."),
+        ),
+        (
+            "a later token, a session and the team",
+            |it| match it.cookie("org") {
+                "acme" => renews(it, "at"),
+                _ => (StatusCode::FOUND, [("location", "/choose-org")]).into_response(),
+            },
+            format!("at={}; jid={}; {RT}; org=acme", adas(), later()),
+            "unclear",
+            format!("{none} Not tried: cookie jid."),
+        ),
+        (
+            "the token is bound to another cookie",
+            |it| match it.cookie("fgp").is_empty() {
+                true => refused(),
+                false => me(read(it.cookie("at")).filter(|it| it.is_signed)),
+            },
+            format!("at={}; fgp=5f0b7c1d9e3a4b6c8d2e", adas()),
+            "unclear",
+            not_without("cookie fgp"),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, shop, cookie, came, says) in &table {
+        let site = Site::with(*shop).await;
+        let answer = site.tried(&Method::GET, &[("cookie", cookie)]).await;
+        if answer["came"] != *came || answer["says"] != *says {
+            wrong.push(format!("{name}: {}: {}", answer["came"], answer["says"]));
+        }
+        for (row, _) in site.app.sent().await {
+            let sent = row.request.header_value("cookie").unwrap_or_default();
+            let has = |name: &str| {
+                sent.split("; ")
+                    .any(|it| it.starts_with(&format!("{name}=")))
+            };
+            let may_renew = ["rt", "remember-me", "hmac", "fgp"]
+                .iter()
+                .any(|name| has(name));
+            let is_good = sent.contains(&adas());
+            if may_renew && sent != *cookie || has("jid") && !is_good {
+                wrong.push(format!(
+                    "{name}: #{} went out without the rest",
+                    row.sequence
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A refusal can come as 200, and say more to a bad token than to none. Only a
 /// whole value of the person's own is a part of their answer.
 #[tokio::test(flavor = "multi_thread")]
@@ -1180,8 +1400,47 @@ async fn a_refusal_with_status_200_is_one() {
 /// that to a forged one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_part_of_the_answer_is_another_answer() {
+    fn is_whole(it: &Asked) -> bool {
+        !it.cookie("sid").is_empty() && it.token().is_some_and(|it| it.is_signed)
+    }
+    let with_session = || {
+        vec![
+            ("authorization", format!("Bearer {}", adas())),
+            ("cookie", SID.to_string()),
+        ]
+    };
     let bearer = || vec![("authorization", format!("Bearer {}", adas()))];
+    const ALONE: &str = "The token does not sign in without cookie sid.";
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        // Without the session it says who it was, by the token as it stands.
+        (
+            "it asks to sign in again",
+            |it| match (is_whole(it), it.token()) {
+                (true, _) => json_of(
+                    json!({ "status": "ok", "user": { "name": "Ada", "email": "ada@example.com" }, "orders": ["A-1", "A-7"] }),
+                ),
+                (false, Some(token)) => json_of(
+                    json!({ "status": "reauth", "user": { "name": "Ada", "email": token.claims["email"] }, "next": "/reauth" }),
+                ),
+                _ => refused(),
+            },
+            with_session(),
+            "unclear",
+            ALONE,
+        ),
+        (
+            "welcome back",
+            |it| {
+                match (is_whole(it), it.token()) {
+                (true, _) => axum::response::Html("<h1>Ada Archer</h1><p>ada@example.com</p><ul><li>A-1<li>A-7</ul><p>Card ending 4242</p>").into_response(),
+                (false, Some(_)) => axum::response::Html("<h1>Welcome back, Ada Archer</h1><p>ada@example.com</p><a href=/start>Continue</a>").into_response(),
+                _ => (StatusCode::FOUND, [("location", "/login")]).into_response(),
+            }
+            },
+            with_session(),
+            "unclear",
+            ALONE,
+        ),
         // What shows the refusal is a field that changes by itself.
         (
             "it says when it has checked the token",
