@@ -24801,6 +24801,11 @@ function initFuzzerSetupControls() {
     fuzzerSetupNode("fuzzerRangeEnd")?.value,
     fuzzerSetupNode("fuzzerRangeStep")?.value,
   )));
+  for (const id of ["fuzzerRangeStart", "fuzzerRangeEnd", "fuzzerRangeStep"]) {
+    fuzzerSetupNode(id)?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.repeat && !event.isComposing) fuzzerSetupNode("fuzzerGenerateRangeButton")?.click();
+    });
+  }
 }
 
 // Keeps beside a new draft the name of the saved sign-in that it has, so that an

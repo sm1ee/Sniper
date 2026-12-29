@@ -863,7 +863,7 @@ test('setup repaints preserve local helper disclosure state and focused range co
   assert.equal(payloadDisclosure.open, true);
 });
 
-for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 'replace']) {
+for (const action of ['file', 'preset', 'range', 'Enter in Through']) for (const mode of ['append', 'replace']) {
   test(`the answer to the question, ${mode}, governs ${action}`, async () => {
     const f = fixture(), nodes = setupNodes(f);
     let asked = '';
@@ -878,7 +878,7 @@ for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 
     f.c.fuzzerSetupError = error => { throw error; };
     f.c.showConfirmDialog = (message, replace, { onOther }) => { asked = message; (mode === 'replace' ? replace : onOther)(); };
     f.c.initFuzzerSetupControls();
-    const incoming = action === 'preset' ? [...workflow.presets[0].payloads] : action === 'range' ? ['1', '2'] : ['file-a', 'file-b'];
+    const incoming = action === 'preset' ? [...workflow.presets[0].payloads] : action === 'file' ? ['file-a', 'file-b'] : ['1', '2'];
     if (action === 'file') {
       const bytes = new TextEncoder().encode(incoming.join('\n'));
       nodes.fuzzerPayloadFile.files = [{ name: 'list.txt', size: bytes.length, arrayBuffer: async () => bytes }];
@@ -888,6 +888,12 @@ for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 
       nodes.fuzzerPayloadFile.listeners.change({ target: nodes.fuzzerPayloadFile });
       await pendingImport;
       assert.equal(nodes.fuzzerPayloadFile.value, '');
+    } else if (action === 'Enter in Through') {
+      const generate = nodes.fuzzerGenerateRangeButton;
+      generate.click = () => generate.listeners.click();
+      nodes.fuzzerRangeEnd.listeners.keydown({ key: 'Enter' });
+      nodes.fuzzerRangeEnd.listeners.keydown({ key: 'Enter', repeat: true });
+      nodes.fuzzerRangeEnd.listeners.keydown({ key: '3' });
     } else nodes[action === 'preset' ? 'fuzzerApplyPresetButton' : 'fuzzerGenerateRangeButton'].listeners.click();
     assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), mode === 'replace' ? incoming : ['x', ...incoming]);
     assert.match(asked, /^Add .+, or replace the 1 in the list\?$/);
