@@ -63,7 +63,7 @@ mod reaches;
 use accounts::{came_again, password_fields, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns, Secret};
 pub(crate) use accounts::{hide, is_of_an_account, secrets_to_hide, without};
-use moves::Moves;
+use moves::{leads_to, Moves};
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
 pub(crate) use reaches::{leads_to_made_up_site, site_led_to};
@@ -841,6 +841,23 @@ fn counted(captured: &TransactionRecord) -> &'static Regex {
     }
 }
 
+/// Whether the two sides of a change are the same but for these numbers. They go out of the
+/// change and not out of the page: `compare` knows no token without its digits.
+fn is_a_count(change: &Change, counts: &Regex) -> bool {
+    match (&change.old, &change.new) {
+        (Some(old), Some(new)) => without_sent(old, counts) == without_sent(new, counts),
+        _ => false,
+    }
+}
+
+/// Whether an answer is the captured one but for what its page counts.
+fn is_as_counted(captured: &TransactionRecord, answer: &TransactionRecord) -> bool {
+    let counts = counted(captured);
+    let says_nothing = |it: &Change| it.noise || is_time_spent(&it.at) || is_a_count(it, counts);
+    let found = compare(captured.into(), answer.into());
+    leads_to(captured, counts) == leads_to(answer, counts) && in_body(&found).all(says_nothing)
+}
+
 /// What was sent, in each form that a page can write it in. It stands in the
 /// answer to it alone, and says nothing.
 fn echo(texts: &[&str]) -> Regex {
@@ -1464,9 +1481,18 @@ impl Asker {
             }
         }
         // It is the measure of what is accepted.
-        if let (Some(captured), None) = (self.captured.clone(), self.by_status) {
-            let since = counted(&captured);
-            if !self.can_lock && self.alike(&captured, &base, since).await == Some(false) {
+        if let (Some(captured), None, false) =
+            (self.captured.clone(), self.by_status, self.can_lock)
+        {
+            let mut came = self.alike(&captured, &base, &NOTHING).await != Some(false);
+            if !came && self.moves.is_some() {
+                came = self.alike(&captured, &base, counted(&captured)).await != Some(false);
+            } else if !came {
+                let answer = Arc::clone(&base);
+                let look = move || is_as_counted(&captured, &answer);
+                came = tokio::task::spawn_blocking(look).await.unwrap_or(false);
+            }
+            if !came {
                 return Err(ANOTHER.to_string());
             }
         }

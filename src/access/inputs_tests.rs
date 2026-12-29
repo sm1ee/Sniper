@@ -1366,7 +1366,18 @@ async fn a_sign_in_that_was_refused_is_not_sent_again() {
 // It was accepted once, and nothing that is said of it now is of its values.
 #[tokio::test]
 async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
-    let cases: [(&str, Page, &str, usize); 7] = [
+    /// Each answer has a token of its own and a count of the day beside its words.
+    fn with_token(at: usize, was: &str, is: &str) -> Response {
+        let (count, says) = if at == CAPTURED { (9, was) } else { (12, is) };
+        let token = [(); 2]
+            .map(|_| Uuid::new_v4().simple().to_string())
+            .concat();
+        let token = format!("<meta name=\"csrf-token\" content=\"{token}\">");
+        page(format!(
+            "{token}<h1>{says}</h1><p>{count} people are here</p>"
+        ))
+    }
+    let cases: [(&str, Page, &str, usize); 11] = [
         (
             "an invitation that was used",
             |_, at| match at {
@@ -1405,6 +1416,30 @@ async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
             |_, at| status(200, &i32::from(at == CAPTURED).to_string()),
             "Stopped: the request as it is gets another answer now.",
             2,
+        ),
+        (
+            "a page that refuses, with a token",
+            |_, at| with_token(at, "Your orders", "You may not see this"),
+            "Stopped: the request as it is gets another answer now.",
+            2,
+        ),
+        (
+            "a link that was used, with a token",
+            |_, at| with_token(at, "Your address is confirmed", "This link was used"),
+            "Stopped: the request as it is gets another answer now.",
+            2,
+        ),
+        (
+            "a session that ended, with a token",
+            |_, at| with_token(at, "Your orders", "Your session has ended"),
+            "Stopped: the request as it is gets another answer now.",
+            2,
+        ),
+        (
+            "a new token in each answer",
+            |_, at| with_token(at, "Your orders", "Your orders"),
+            "Nothing reacted.",
+            0,
         ),
         // What a page counts has changed since.
         (

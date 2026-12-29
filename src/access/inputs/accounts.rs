@@ -5,7 +5,7 @@
 
 use url::{Position, Url};
 
-use super::{moves::leads_to, operators::chooses, reaches::address, *};
+use super::{operators::chooses, reaches::address, *};
 use crate::{model::HeaderRecord, recheck::asks_password};
 
 /// How many earlier pages with a field for a password are read at an address.
@@ -425,7 +425,7 @@ pub(super) fn came_again(captured: &TransactionRecord, answer: &TransactionRecor
     };
     // A page counts and shows its time. One that refuses can say how many tries are left.
     // shortcut: beside the name of a password only words in English tell that one refuses.
-    // In another language a count up to ten does, as `is_a_count` has it: add words where a
+    // In another language a count up to ten does, as `can_be_tries` has it: add words where a
     // page has more tries.
     let refuses = |it: &String| {
         let word = "attempt attempts tries failed invalid incorrect wrong denied locked";
@@ -439,20 +439,18 @@ pub(super) fn came_again(captured: &TransactionRecord, answer: &TransactionRecor
         true => &NOTHING,
         false => counted(captured),
     };
-    let is_a_count = |it: &Change| {
-        let (Some(old), Some(new)) = (it.old.as_deref(), it.new.as_deref()) else {
-            return false;
-        };
+    let can_be_tries = |it: &Change| {
+        let [old, new] = [&it.old, &it.new].map(|it| it.as_deref().unwrap_or_default());
         let is_low = |it: &str| !it.starts_with('0') && it.parse::<u64>().is_ok_and(|it| it <= 10);
         let mut numbers = counts.find_iter(old).zip(counts.find_iter(new));
-        let can_be_tries = numbers.any(|(was, is)| {
+        numbers.any(|(was, is)| {
             was.as_str() != is.as_str() && is_low(was.as_str()) && is_low(is.as_str())
-        });
-        !can_be_tries && without_sent(old, counts) == without_sent(new, counts)
+        })
     };
     let is_its_own = |it: &Change| {
         let both = is_a_token(&it.at, &it.old) && is_a_token(&it.at, &it.new);
-        it.noise || is_time_spent(&it.at) || both || is_a_count(it)
+        let is_a_count = is_a_count(it, counts) && !can_be_tries(it);
+        it.noise || is_time_spent(&it.at) || both || is_a_count
     };
     let found = compare(captured.into(), answer.into());
     captured.status == answer.status

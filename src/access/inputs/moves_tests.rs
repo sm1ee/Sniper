@@ -116,6 +116,9 @@ fn shown(q: &str, reads: bool, own: &str) -> Response {
     ))
 }
 
+/// The captured answer is that to this request in a row, and to those after it.
+const CAPTURED: usize = 200;
+
 /// What a check of `q=shoe` comes to, without a server.
 async fn ran(
     app: &App,
@@ -148,7 +151,7 @@ async fn ran(
         false,
         plan.sends(),
     );
-    asker.stands_in = Some(Box::new(move |asks, at| {
+    let answers = move |asks: &AtOnceRequest, at: usize| {
         let query = asks.request.path.split_once('?').unwrap().1;
         let mut pairs = url::form_urlencoded::parse(query.as_bytes());
         let q = pairs.next().unwrap().1;
@@ -158,12 +161,14 @@ async fn ran(
         record.path = asks.request.path.clone();
         (record.status, record.response) = (Some(status), Some(answer));
         record
-    }));
+    };
+    asker.captured = Some(Arc::new(answers(&plan.request, CAPTURED)));
+    asker.stands_in = Some(Box::new(answers));
     Run { asker, plan }.go().await.unwrap()
 }
 
 /// How many of so many runs, each with other chances, say that the value reacts, that it
-/// is unclear, and that nothing does.
+/// is unclear, and that nothing does. One that ends before its first value is unclear.
 async fn over(
     seeds: u64,
     answer: impl Fn(&mut StdRng, &str, usize) -> Response + Copy + Send + Sync + 'static,
@@ -183,7 +188,8 @@ async fn over(
             (parts.status.as_u16(), parts.headers, body)
         };
         let ran = ran(&app, id, page).await;
-        came[ran.values.iter().map(|it| it.came).min().unwrap() as usize] += 1;
+        let its = ran.values.iter().map(|it| it.came).min();
+        came[its.unwrap_or(Came::Unclear) as usize] += 1;
     }
     came
 }
@@ -210,6 +216,76 @@ async fn what_changes_by_itself_is_no_value_that_reacts() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A token of so many of these letters.
+fn token(any: &mut StdRng, letters: &str, length: usize) -> String {
+    let letters = letters.as_bytes();
+    let one = |_| char::from(letters[any.gen_range(0..letters.len())]);
+    (0..length).map(one).collect()
+}
+
+const SMALL: &str = "abcdefghijklmnopqrstuvwxyz";
+const DIGITS: &str = "0123456789";
+
+/// The only thing that is another one in each answer of a page.
+const TOKENS: [(&str, fn(&mut StdRng) -> String); 9] = [
+    ("32 hex digits", |any| format!("{:032x}", any.gen::<u128>())),
+    ("40 hex digits", |any| token(any, "0123456789abcdef", 40)),
+    ("64 hex digits", |any| token(any, "0123456789abcdef", 64)),
+    ("a UUID", |any| {
+        let id = uuid::Builder::from_random_bytes(any.gen());
+        id.into_uuid().to_string()
+    }),
+    ("Base64", |any| {
+        base64::Engine::encode(
+            &base64::prelude::BASE64_STANDARD,
+            any.gen::<[[u8; 32]; 2]>().concat(),
+        )
+    }),
+    ("Base64 of an address", |any| {
+        let bytes = any.gen::<[[u8; 32]; 2]>().concat();
+        base64::Engine::encode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, bytes)
+    }),
+    ("letters", |any| token(any, SMALL, 40)),
+    ("digits", |any| token(any, DIGITS, 20)),
+    ("a nonce of a CSP", |any| {
+        base64::Engine::encode(&base64::prelude::BASE64_STANDARD, any.gen::<[u8; 16]>())
+    }),
+];
+
+/// A page with such a token, and with a number beside it that is another one since it was
+/// captured.
+fn with_token(token: &str, count: usize, q: &str) -> Response {
+    let own =
+        format!("<meta name=\"csrf-token\" content=\"{token}\"><p>{count} people look at this</p>");
+    shown(q, true, &own)
+}
+
+// "The request as it is gets another answer now", of each page of Rails and ASP.NET.
+#[tokio::test]
+async fn a_new_token_in_each_answer_is_no_other_answer() {
+    let (mut wrong, seeds) = (Vec::new(), SEEDS as usize);
+    for (what, own) in TOKENS {
+        for counts in [false, true] {
+            let all = over(SEEDS, move |any, q, at| {
+                let count = if counts && at >= CAPTURED { 9 } else { 12 };
+                with_token(&own(any), count, q)
+            })
+            .await;
+            eprintln!("{what}, {counts}: {all:?}");
+            // By chance `compare` takes two of these for no tokens.
+            let least = match what {
+                "Base64" => seeds * 9 / 10,
+                "a nonce of a CSP" => seeds / 3,
+                _ => seeds,
+            };
+            if all[0] < least {
+                wrong.push(format!("{what}, {counts}: {all:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 // Each was "unclear: the page changes by itself".
