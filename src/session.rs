@@ -162,6 +162,8 @@ pub struct SessionActivity {
     pub running: Vec<&'static str>,
     /// Requests, responses and TCP reads Intercept holds for a decision.
     pub held: usize,
+    /// How many of these are TCP reads, which wait in the TCP tab.
+    pub held_tcp: usize,
     /// Questions of the session's agent that wait for the person.
     pub agent_waits: usize,
     /// The proxy port the session keeps for itself until it is deleted.
@@ -1907,8 +1909,9 @@ impl SessionContext {
         }
     }
 
-    /// The jobs running in this session, and how much Intercept holds in it.
-    pub async fn activity(&self) -> (Vec<&'static str>, usize) {
+    /// The jobs running in this session, how much Intercept holds in it, and how
+    /// much of that is TCP.
+    pub async fn activity(&self) -> (Vec<&'static str>, usize, usize) {
         let running = [
             ("fuzzer", self.fuzzer.is_running()),
             ("scan", self.template_scans.is_running()),
@@ -1918,10 +1921,9 @@ impl SessionContext {
         .into_iter()
         .filter_map(|(kind, running)| running.then_some(kind))
         .collect();
-        let held = self.intercepts.held().await
-            + self.response_intercepts.held().await
-            + self.tcp_capture.policy().paused_count;
-        (running, held)
+        let tcp = self.tcp_capture.policy().paused_count;
+        let held = self.intercepts.held().await + self.response_intercepts.held().await + tcp;
+        (running, held, tcp)
     }
 
     /// This session's overview from its live state. Only the parts it names are

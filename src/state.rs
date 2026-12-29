@@ -1279,7 +1279,7 @@ impl AppState {
         for row in &mut activity {
             let port = self.session_ports.status(row.id);
             if let Some(session) = loaded.get(&row.id) {
-                (row.running, row.held) = session.activity().await;
+                (row.running, row.held, row.held_tcp) = session.activity().await;
                 if row.active || port.open {
                     row.tcp = session_tcp_listeners(session).await;
                 }

@@ -983,7 +983,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
-  interceptTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  interceptTab tcpTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -12470,6 +12470,7 @@ function applySessionActivity(entries) {
       name: entry.name,
       running: Array.isArray(entry.running) ? entry.running.filter((kind) => typeof kind === "string") : [],
       held: Number.isSafeInteger(entry.held) && entry.held > 0 ? entry.held : 0,
+      heldTcp: Number.isSafeInteger(entry.held_tcp) && entry.held_tcp > 0 ? entry.held_tcp : 0,
       agentWaits: Number.isSafeInteger(entry.agent_waits) && entry.agent_waits > 0 ? entry.agent_waits : 0,
       // Where the session's traffic comes from.
       active: entry.active === true,
@@ -16406,10 +16407,12 @@ function sessionProxyAddress(sessionId) {
 // loses them. So the window says it for as long as it lasts.
 function renderUnsavedCapture() {
   const activity = state.sessionActivity?.get(currentSessionId());
-  // What is held hangs until somebody looks: the Intercept tab has a dot.
-  if (els.interceptTab) {
-    els.interceptTab.classList.toggle("is-warning", activity?.held > 0);
-    els.interceptTab.title = activity?.held ? `${activity.held.toLocaleString()} held` : "";
+  // What is held hangs until somebody looks: the tab that has it gets a dot.
+  const tcp = activity?.heldTcp || 0;
+  for (const [tab, held] of [[els.interceptTab, (activity?.held || 0) - tcp], [els.tcpTab, tcp]]) {
+    if (!tab) continue;
+    tab.classList.toggle("is-warning", held > 0);
+    tab.title = held > 0 ? `${held.toLocaleString()} held` : "";
   }
   if (!els.captureUnsaved) return;
   const reason = activity?.unsaved;
