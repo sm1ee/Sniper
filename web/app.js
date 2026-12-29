@@ -6375,6 +6375,10 @@ async function cleanupWsReplayTabsBeforeStateReset(options = {}) {
 // when the session is back on screen.
 const unsavedEdits = new Map();
 
+// The search of HTTP and that of WebSocket, by session. With the text of the
+// session before it, one that is shown for the first time looked empty.
+const sessionSearches = new Map();
+
 // Those of the session on screen.
 function currentUnsavedEdits() {
   // A load that failed has not put the last ones back yet.
@@ -6396,6 +6400,17 @@ function keepUnsavedEdits() {
   const sessionId = currentSessionId();
   const kept = currentUnsavedEdits();
   if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+  // The last key of a search reaches the state a moment after it is typed.
+  if (sessionId) sessionSearches.set(sessionId, [els.searchInput.value, els.websocketSearchInput.value]);
+}
+
+function showSearches(sessionId) {
+  const [http, websocket] = sessionSearches.get(sessionId) || ["", ""];
+  els.searchInput.value = http;
+  els.websocketSearchInput.value = websocket;
+  state.query = http.trim();
+  state.websocketQuery = websocket.trim();
+  scheduleUiSettingsSave();
 }
 
 // Those of each session that is there still, by its id.
@@ -6664,6 +6679,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   if (cleanupBeforeReset) {
     await cleanupWsReplayTabsBeforeStateReset();
   }
+  const left = currentSessionId();
   keepUnsavedEdits();
   resetSessionScopedUiState();
   // A newer reset owns subsequent reads; an old retry must never relabel it.
@@ -6673,6 +6689,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await loadSessions({ isCurrent });
       if (!isCurrent()) return false;
+      if (currentSessionId() !== left) showSearches(currentSessionId());
       // The window names this session from here on, so what is typed to the agent
       // is for it.
       if (typeof agentController !== "undefined") agentController?.show(currentSessionId());

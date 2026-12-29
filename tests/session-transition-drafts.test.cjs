@@ -28,6 +28,7 @@ function setup({ rendered = true } = {}) {
   vm.runInContext(appSource.match(/^class WorkspaceSessionMismatchError[^]*?^\}/m)[0], f.context);
   f.context.flushSequenceDraft = async () => { f.log.push('flushSequenceDraft'); return true; };
   f.context.proxySettingsDirty = () => false; f.context.unsavedEdits = new Map();
+  f.context.sessionSearches = new Map(); f.context.showSearches = () => {}; f.els.searchInput = { value: '' }; f.els.websocketSearchInput = { value: '' };
   for (const name of ['flushAllPendingAnnotations', 'cleanupWsReplayTabsBeforeStateReset']) {
     f.context[name] = async () => { f.log.push(name); };
   }

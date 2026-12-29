@@ -453,7 +453,7 @@ test("Revert drops what was typed, and typing during a save is not part of it", 
 // They were thrown away without a word when the window showed another session.
 test("settings that were not saved are unsaved on the way back to their session, and in no other", () => {
   const f = fixture();
-  f.c.unsavedEdits = new Map();
+  f.c.unsavedEdits = new Map(); f.c.sessionSearches = new Map();
   for (const name of ["currentUnsavedEdits", "keepUnsavedEdits", "restoreUnsavedEdits"]) vm.runInContext(appSource.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"))[0], f.c);
   const show = (id) => {
     f.c.keepUnsavedEdits();

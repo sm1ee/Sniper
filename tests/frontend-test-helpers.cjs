@@ -54,6 +54,7 @@ function loadFunctions(names, globals = {}) {
   // fixture that says nothing of it has none.
   if (names.includes("reloadSessionWorkspace") && !names.includes("keepUnsavedEdits")) {
     context.keepUnsavedEdits ??= () => {};
+    context.showSearches ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
   // A quit and an update ask about the same edits.

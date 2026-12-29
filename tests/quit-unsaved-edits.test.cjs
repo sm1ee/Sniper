@@ -116,3 +116,32 @@ test("a browser tab asks before it closes over unsaved edits, and its connection
   assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }, { ipc: {} }), [false, 0], "the desktop app asks by itself");
   assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }, { type: "pagehide" }), [false, 1]);
 });
+
+// A session that was shown for the first time looked empty: it had the search of
+// the one before it.
+test("each session has the search that was typed in it", async () => {
+  const state = { activeSession: { id: "a" }, sessions: [], matchReplaceRules: [], query: "kettle", websocketQuery: "chat" };
+  const els = { searchInput: { value: "kettle " }, websocketSearchInput: { value: "chat" } };
+  let next = "a", listed;
+  const nothing = ["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadWebsockets", "loadEventLog", "loadMatchReplaceRules",
+    "loadSequences", "loadTargetSiteMap", "refreshScannerQuickToggle", "loadSettings", "loadWorkspaceState", "connectEvents", "renderToolPanels",
+    "resetSessionScopedUiState", "scheduleUiSettingsSave", "proxySettingsDirty"];
+  const context = loadFunctions(["reloadSessionWorkspace", "keepUnsavedEdits", "currentUnsavedEdits", "showSearches", "restoreUnsavedEdits"], {
+    state, els, unsavedEdits: new Map(), sessionSearches: new Map(), workspaceStateGeneration: 1, currentSessionId: () => state.activeSession.id,
+    loadSessions: async () => { state.activeSession = { id: next }; },
+    loadTransactions: async () => { listed = [state.query, state.websocketQuery]; },
+    ...Object.fromEntries(nothing.map((name) => [name, () => {}])),
+  });
+  const show = async (id) => {
+    next = id;
+    await context.reloadSessionWorkspace({ cleanupBeforeReset: false });
+    return [els.searchInput.value, ...listed];
+  };
+  assert.deepEqual(await show("b"), ["", "", ""]);
+  els.searchInput.value = "tray";
+  assert.deepEqual(await show("a"), ["kettle ", "kettle", "chat"]);
+  assert.deepEqual(await show("b"), ["tray", "tray", ""]);
+  // The session on screen is only read again: what is typed meanwhile stays.
+  context.loadSettings = () => { els.searchInput.value = "trays"; };
+  assert.equal((await show("b"))[0], "trays");
+});
