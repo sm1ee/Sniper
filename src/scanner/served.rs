@@ -408,11 +408,15 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         r"\A(?s-u:PK\x03\x04|.{257}ustar)",
         Severity::High,
         ARCHIVE,
-        "This archive has the app as it stands on the server. By the names in it, its settings are there with their passwords, or a dump of its database.",
+        OF_A_SERVER,
     ),
     (
-        // A word and a day. `backup-1.0.3.tgz` is a library of that name.
+        // A word and a day, and with a day whatever a tool adds: the name of
+        // the site, `-others`. `backup-1.0.3.tgz` is a library of that name.
         concat!(
+            r"(?:(?:www|public_html|web_?root|website|database|db-?dump|dump)[-_.]?|back-?ups?(?:[-_.][^/]*)?[-_.])",
+            r"(?:\d{4}-\d\d-\d\d|\d\d\.\d\d\.\d{4}|\d{8,14})(?:[-_.][^/]+)?",
+            r"\.(?:zip|tar|tgz|7z|rar|(?:tar\.)?(?:gz|bz2|xz))|",
             r"(?:www|wwwroot|htdocs|httpdocs|public_html|web_?root|website|back-?ups?|bak|database|db-?dump|dump)",
             r"(?:[-_.]?\d{4,14}(?:[-_.T]\d{1,6})*|[-_.](?:backup|bak|db|dump|files|full|latest|old|prod|production|site))*",
             r"\.(?:zip|tar|tgz|7z|rar|(?:tar\.)?(?:gz|bz2|xz))|[^/]*\.sql\.(?:zip|gz|bz2|xz)",
@@ -421,6 +425,13 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         Severity::Medium,
         ARCHIVE,
         "By its name, this archive has the files of the site or its database as they stand on the server: the source code, the settings with their passwords, the rows of each table.",
+    ),
+    (
+        r"[^/]*\.(?:zip|tar)",
+        r"\A(?s-u:PK\x03\x04|.{257}ustar)",
+        Severity::Medium,
+        ARCHIVE,
+        WITH_AN_ENV,
     ),
     (
         r"[^/]*\.class",
@@ -742,6 +753,8 @@ const FOR_DEVELOPERS: &[(&str, &str, Severity, &str, &str)] = &[
     ),
 ];
 const ARCHIVE: &str = "Archive of the app exposed";
+const OF_A_SERVER: &str = "This archive has the app as it stands on the server. By the names in it, its settings are there with their passwords, or a dump of its database.";
+const WITH_AN_ENV: &str = "This archive has a file .env. One from a server has its settings there, a starter kit has an example of them.";
 pub(super) const DEVICE: &str = "Settings of a network device exposed";
 const DEVICE_IS: &str = "This file sets up a firewall, a router or a switch. It has the addresses and the rules of the network, the names of its administrators with their passwords, and the keys of its VPN. Most of these are only encoded, or are hashes that can be guessed offline.";
 const DEBUGGER: &str = "Debugger exposed";
@@ -858,35 +871,58 @@ fn names_in_an_archive(head: &[u8]) -> Vec<Cow<'_, str>> {
 /// they count below the folder that a server gives out, or by a name that no
 /// release has.
 fn has_the_app(file: &str, head: &[u8]) -> bool {
-    static OF_A_SERVER: LazyLock<Regex> = LazyLock::new(|| {
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?:^|/)(?:wp-config\.php|\.htpasswd|\.git/(?:HEAD|config|index)|id_(?:rsa|ed25519|ecdsa)|",
+            // Rails, Magento and Drupal.
+            r"config/master\.key|app/etc/env\.php|sites/[\w.-]+/settings\.php|",
             r"[\w-]*(?:backup|dump)\.sql|[\w-]*\d{4}[-_]?\d\d[-_]?\d\d[\w-]*\.sql|",
             r"(?:www|wwwroot|htdocs|httpdocs|public_html)/(?:.*/)?(?:web\.config|settings\.py|",
             r"(?:config|configuration)\.(?:inc|php)|(?:config|conf|settings)/[^/]+\.(?:inc|php|py|rb|ya?ml)|[\w-]+\.sql))$",
         ))
         .expect("valid names")
     });
+    let names = names_in_an_archive(head);
+    let has = |it: &str| names.iter().any(|name| name.contains(it));
+    let has_joomla = || {
+        let mut folders = names
+            .iter()
+            .filter_map(|it| it.strip_suffix("configuration.php"));
+        folders.any(|it| has(&format!("{it}administrator/")))
+    };
+    names.iter().any(|it| NAMES.is_match(it) && !is_of_a_sample(it))
+        || has_joomla()
+        || has("appsettings.Production.json") && has("web.config")
+        // What a server has beside its settings.
+        || has_an_env(file, &names)
+            && ["vendor/", "node_modules/", "storage/logs/", ".sql"].iter().any(|it| has(it))
+}
+
+/// Whether an archive that is no release has a file `.env`.
+fn has_an_env(file: &str, names: &[Cow<'_, str>]) -> bool {
     static OF_A_RELEASE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[-_.]v?\d+\.\d+[^/]*$").expect("valid version"));
+    static OF_A_DAY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\d{4}\.\d\d\.\d\d|\d\d\.\d\d\.\d{4}").expect("valid day"));
     const SETTINGS: &[&str] = &[".env", ".env.local", ".env.prod", ".env.production"];
-    let is_a_release = OF_A_RELEASE.is_match(file);
-    names_in_an_archive(head).iter().any(|name| {
-        let is_a_sample = name.split('/').any(|it| {
-            [
-                "example",
-                "examples",
-                "fixtures",
-                "node_modules",
-                "sample",
-                "samples",
-                "test",
-                "tests",
-            ]
-            .contains(&it)
-        });
-        let last = name.rsplit('/').next().unwrap_or("");
-        !is_a_sample && (OF_A_SERVER.is_match(name) || !is_a_release && SETTINGS.contains(&last))
+    let is_one = |name: &str| SETTINGS.contains(&name.rsplit('/').next().unwrap_or(""));
+    !(OF_A_RELEASE.is_match(file) && !OF_A_DAY.is_match(file))
+        && names.iter().any(|it| is_one(it) && !is_of_a_sample(it))
+}
+
+fn is_of_a_sample(name: &str) -> bool {
+    name.split('/').any(|it| {
+        [
+            "example",
+            "examples",
+            "fixtures",
+            "node_modules",
+            "sample",
+            "samples",
+            "test",
+            "tests",
+        ]
+        .contains(&it)
     })
 }
 
@@ -919,15 +955,19 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
         let row = rows.find(|row| {
             !A_PAGE.is_match(&head)
                 && texts[*row].is_match(&head)
-                && (FILES[*row].3 != ARCHIVE
-                    || FILES[*row].2 != Severity::High
-                    || has_the_app(&file, &head))
+                && match FILES[*row].4 {
+                    OF_A_SERVER => has_the_app(&file, &head),
+                    WITH_AN_ENV => has_an_env(&file, &names_in_an_archive(&head)),
+                    _ => true,
+                }
         })?;
         Some((row, name, file))
     })?;
     let (_, _, severity, title, detail) = &FILES[row];
     if (title.starts_with("Database ") || *title == ARCHIVE)
-        && is_a_sample_of_data(record, &response.body_preview)
+        && (is_a_sample_of_data(record, &response.body_preview)
+            // The files of a repository, as its host packs them.
+            || record.path.contains("/archive/refs/"))
     {
         return None;
     }
@@ -2164,6 +2204,16 @@ mod tests {
             ),
             ("/downloads/website-templates.zip", zip, &["one/index.html"]),
             ("/samples/northwind.sql.gz", packed, &[]),
+            (
+                "/archive/refs/heads/main.zip",
+                zip,
+                &["shop-main/.env", "shop-main/README.md"],
+            ),
+            (
+                "/downloads/com_shop.zip",
+                zip,
+                &["administrator/com_shop/configuration.php", "site/shop.php"],
+            ),
         ];
         for (path, pack, names) in nothing {
             let body = &pack(names);
@@ -2179,13 +2229,79 @@ mod tests {
         }
         for (path, pack, names, severity) in [
             ("/site.zip", zip, &["index.php", "wp-config.php"][..], High),
-            ("/files/1.zip", zip, &["shop/index.php", "shop/.env"], High),
+            // A starter kit has an `.env` too, and not what stands beside it here.
+            (
+                "/files/1.zip",
+                zip,
+                &["shop/index.php", "shop/.env"],
+                Medium,
+            ),
             (
                 "/files/1.tar",
                 tar,
                 &["a/index.js", "a/.env.production"],
+                Medium,
+            ),
+            (
+                "/files/1.zip",
+                zip,
+                &["shop/.env", "shop/vendor/autoload.php"],
                 High,
             ),
+            (
+                "/files/1.tar",
+                tar,
+                &["a/.env", "a/storage/logs/a.log"],
+                High,
+            ),
+            // A day is no version.
+            (
+                "/shop-2026.12.29.zip",
+                zip,
+                &["shop/.env", "shop/node_modules/a/b.js"],
+                High,
+            ),
+            ("/shop_29.12.2026.zip", zip, &["shop/.env"], Medium),
+            (
+                "/site.zip",
+                zip,
+                &["administrator/index.php", "configuration.php"],
+                High,
+            ),
+            (
+                "/a.zip",
+                zip,
+                &["config/database.yml", "config/master.key"],
+                High,
+            ),
+            ("/a.zip", zip, &["app/etc/env.php", "index.php"], High),
+            ("/a.zip", zip, &["sites/default/settings.php"], High),
+            (
+                "/a.zip",
+                zip,
+                &["Shop.dll", "web.config", "appsettings.Production.json"],
+                High,
+            ),
+            // As cPanel, UpdraftPlus and Plesk call them.
+            (
+                "/backup-12.29.2026_03-10-00_shopuser.tar.gz",
+                packed,
+                &[],
+                Medium,
+            ),
+            (
+                "/wp-content/updraft/backup_2026-12-29-0310_My_Shop_1a2b3c4d5e6f-db.gz",
+                packed,
+                &[],
+                Medium,
+            ),
+            (
+                "/wp-content/updraft/backup_2026-12-29-0310_My_Shop_1a2b3c4d5e6f-others.zip",
+                zip,
+                &["index.php"],
+                Medium,
+            ),
+            ("/backup_example.com_2612290310.tar.gz", packed, &[], Medium),
             ("/old.zip", zip, &["shop/.git/HEAD", "shop/index.php"], High),
             ("/a.zip", zip, &["public_html/includes/config.php"], High),
             (
