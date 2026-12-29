@@ -183,6 +183,7 @@ const customjwt = {
 
   // Takes the token, or its decoded text as it was edited.
   sign: (token, key) => {
+    if (!key) return "";
     try {
       const parts = splitToken(token.includes("{") ? customjwt.encode(token) : token);
       const bits = /^HS(256|384|512)$/.exec(parseJsonSegment(parts.header).alg)[1];
