@@ -703,6 +703,9 @@ impl Plan {
 
 // ── The run ──
 
+const ANOTHER: &str = "another answer";
+const PART: &str = "Only a part is the same";
+
 /// What an answer is, beside those that the request gets as it is.
 enum Given {
     Same,
@@ -717,8 +720,6 @@ enum Given {
 /// answer is no refusal while it has a whole value of the person's that none of
 /// those has that are `refused`, if there are any to tell by.
 async fn given(own: &[Row; 2], other: &Row, refused: &[Row]) -> Given {
-    const ANOTHER: &str = "another answer";
-    const PART: &str = "Only a part is the same";
     let now = status(other);
     match other.status {
         Some(200..=299) => {}
@@ -1208,6 +1209,7 @@ impl Run {
     async fn look_at(&mut self, asked: &Asked, it: &SignsIn) -> Result<Option<Said>, Ended> {
         let mut nobody = vec![Arc::clone(&it.nobody.0)];
         let (broken, given) = self.send_with(asked, it, &Way::Broken, &nobody).await?;
+        let mut left = None;
         let refused = match given {
             Given::Refused(how) => how,
             Given::Same => {
@@ -1216,10 +1218,17 @@ impl Run {
                     .await
                     .map(Some)
             }
-            Given::Unclear(why) => return Ok(Some(not_told(&Way::Broken.name(), &broken, &why))),
+            Given::Unclear(why) => {
+                let said = not_told(&Way::Broken.name(), &broken, &why);
+                // It is another answer, and only one that gets all of it is taken.
+                if why != PART {
+                    return Ok(Some(said));
+                }
+                left = Some(said);
+                ANOTHER.to_string()
+            }
         };
         nobody.push(Arc::clone(&broken));
-        let mut left = None;
         for way in &it.ways {
             let (row, given) = self.send_with(asked, it, way, &nobody).await?;
             match given {

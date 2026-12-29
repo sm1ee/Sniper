@@ -1325,6 +1325,13 @@ async fn a_refusal_with_status_200_is_one() {
             None => refused(),
         }
     }
+    // Without a token it leads to the sign-in, and each page has the menu.
+    fn leads(it: &Asked, taken: fn(&Read) -> bool) -> Response {
+        match it.token() {
+            Some(_) => page(it, taken),
+            None => (StatusCode::FOUND, [("location", "/login")]).into_response(),
+        }
+    }
     // It quotes the token that it refuses.
     fn quotes(it: &Asked, taken: fn(&Read) -> bool) -> Response {
         json_of(match (it.if_signed_or(taken), it.token()) {
@@ -1391,6 +1398,20 @@ async fn a_refusal_with_status_200_is_one() {
             sent(),
             "not_found",
             CHECKED,
+        ),
+        (
+            "each page has the menu",
+            |it| leads(it, takes_none),
+            sent(),
+            "found",
+            NONE,
+        ),
+        (
+            "each page has the menu, checked",
+            |it| leads(it, |_| false),
+            sent(),
+            "unclear",
+            "A broken signature gives 200. Only a part is the same.",
         ),
     ];
     hold(&Method::GET, &quoted).await;
