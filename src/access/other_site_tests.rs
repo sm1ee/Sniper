@@ -2056,6 +2056,18 @@ async fn what_a_retest_says_after_a_change() {
             "signed_out",
             "Signed out",
         ),
+        row(
+            "a short 200 for whoever is not signed in",
+            |it| {
+                let is_in = it.is_in() && !it.later;
+                let nobody = r#"{"ok":false,"code":"NEED_LOGIN"}"#;
+                let body = r#"{"ok":true,"data":{"id":1042,"email":"ada@example.com"}}"#;
+                let body = if is_in { body } else { nobody };
+                (allowed(it.origin(), "true"), body).into_response()
+            },
+            "signed_out",
+            "Signed out",
+        ),
         socket_row(
             "a WebSocket that answers nobody 403",
             |it| match it.is_in() && !it.later {
@@ -2224,6 +2236,20 @@ async fn what_a_retest_says_after_a_change() {
             },
             "",
             "The WebSocket closes at once with 1013 now, which says nothing of the finding.",
+        ),
+        row(
+            "nobody gets anything any more, in other words than before",
+            |it| {
+                let mine = r#"{"ok":true,"data":{"id":1042,"email":"ada@example.com"}}"#;
+                let body = match (it.is_in(), it.later) {
+                    (_, true) => r#"{"ok":false,"code":"CLOSED"}"#,
+                    (true, _) => mine,
+                    (false, _) => r#"{"ok":false,"code":"NEED_LOGIN"}"#,
+                };
+                (allowed(it.origin(), "true"), body).into_response()
+            },
+            "",
+            "Signed out the answer is 200, which says nothing of the finding.",
         ),
         row(
             "it is for all now",

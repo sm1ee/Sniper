@@ -939,6 +939,11 @@ pub(crate) async fn read_again(
     if let Some(why) = own.iter().find_map(|it| no_measure_of(it, is_socket)) {
         return Err(nothing(why));
     }
+    // Short answers to the letter, where `judge` has too little to tell.
+    let is_nobodys = |it: &Row| is_alike(it, nobody);
+    if !is_socket && is_nobodys(was) && own.into_iter().all(is_nobodys) {
+        return Ok(true);
+    }
     let (is_kept, verdict, _) = is_kept_from(nobody, own).await;
     if !is_kept && verdict != Verdict::Same {
         let status = status(nobody);
