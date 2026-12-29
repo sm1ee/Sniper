@@ -3075,6 +3075,9 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     let script = javascript_or_css_response(record, response);
     let essence = response_mime_essence(response);
     let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
+    let answer = Answer::new(record, response);
+    // A file for the browser is code, whatever a fence looks like in it.
+    let is_for_a_reader = |at: usize| !script && answer.is_for_a_reader(at);
 
     let (patterns, compiled) = secret_patterns();
     // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
@@ -3373,9 +3376,26 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             );
             if label == "Password" {
                 for span in password_response_matches(body, script, re, &connections) {
+                    let text = &body[span.clone()];
+                    // `"password":` of a user, and no setting in a string.
+                    let is_a_field = text.split_once('"').is_some_and(|(key, after)| {
+                        !key.contains([':', '=', '\\']) && after.trim_start().starts_with(':')
+                    });
                     // Most are samples, but a manual inside has real ones.
                     let shown = is_api_description(body)
-                        || (page && stands_in_a_code_sample(body, span.start));
+                        || ((page || !is_a_field) && is_for_a_reader(span.start));
+                    let value = text.split_once([':', '=']).map_or(text, |it| it.1);
+                    let value = value.trim_matches([' ', '\t', '"', '\'', '\\']);
+                    let value = value.split('\\').next().unwrap_or(value);
+                    // An assistant streams what it writes, and nobody shows a
+                    // reader a word that is in use.
+                    if !is_a_field && answer.is_a_stream()
+                        || shown
+                            && (reads_as_words(value)
+                                || value.bytes().all(|it| it.is_ascii_lowercase()))
+                    {
+                        continue;
+                    }
                     let (severity, detail) = match shown {
                         true => (
                             &Severity::Low,
@@ -3496,6 +3516,8 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 // A 404 that names the path it could not find repeats `/.svn`.
                 if label == "Sensitive file path"
                     && (sensitive_file_path_match_is_template(body, &m)
+                        || !leads_to_a_file(body, m.start())
+                        || (record.status.unwrap_or(0) < 400 && is_for_a_reader(m.start()))
                         || without_target
                             .get_or_insert_with(|| {
                                 without_request_target(record, body.to_ascii_lowercase())
@@ -3613,15 +3635,6 @@ fn stands_in_for_a_secret(value: &str) -> bool {
     plain.contains("xxxxxxxxxx")
         || plain.ends_with("0123456789abcdef")
         || PRINTED.iter().any(|sample| value.ends_with(sample))
-}
-
-/// Whether a place of a page is in a piece of code that the page shows.
-fn stands_in_a_code_sample(body: &str, at: usize) -> bool {
-    let before = &body[previous_char_boundary(body, at.saturating_sub(4096))..at];
-    ["pre", "code"].iter().any(|tag| {
-        let open = before.rfind(&format!("<{tag}"));
-        open.is_some_and(|open| !before[open..].contains(&format!("</{tag}")))
-    })
 }
 
 /// Whether a body describes an API: OpenAPI and Swagger say so first.
@@ -4033,6 +4046,18 @@ fn is_minified_code(value: &str) -> bool {
     CODE.is_match(value)
 }
 
+/// Whether a setting says where its value is: a variable of the shell, or a
+/// reference such as Terraform's `data.vault_secret.db.data["pw"]`.
+fn names_the_place_of_a_value(value: &str) -> bool {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:\$[A-Z][A-Z0-9_]+$|(?:config|data|env|local|params|process|secrets|self|settings|values|var|vars)\.[A-Za-z_]|(?:[A-Za-z_]\w*\.){2,}[A-Za-z_]\w*(?:\[|$))",
+        )
+        .expect("valid reference")
+    });
+    PLACE.is_match(value)
+}
+
 fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> bool {
     let value = value.trim();
     if value.len() < 8 {
@@ -4044,6 +4069,7 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     if value.starts_with('+')
         || (!quoted
             && (script
+                || names_the_place_of_a_value(value)
                 || value.starts_with(['!', '='])
                 || value.contains('(')
                 || is_minified_code(value)))
@@ -4474,6 +4500,18 @@ fn sensitive_file_path_match_is_template(body: &str, m: &regex::Match<'_>) -> bo
     [".example", ".sample", ".template", ".dist"]
         .iter()
         .any(|template_suffix| suffix.starts_with(template_suffix))
+}
+
+/// Whether a path has a folder or a host before it, or is that of a link. The
+/// rule of a firewall and a sentence name `/.env` alone.
+fn leads_to_a_file(body: &str, at: usize) -> bool {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:href|src|action)\s{0,3}=\s{0,3}["']?$"#).expect("valid link")
+    });
+    let before = &body[previous_char_boundary(body, at.saturating_sub(20))..at];
+    let folder = before.trim_end_matches('\\');
+    folder.ends_with(|it: char| it.is_alphanumeric() || matches!(it, '_' | '-' | '.' | '~'))
+        || LINK.is_match(before)
 }
 
 /// Whether a word about cards stands near the number, as a word of its own:
@@ -12408,6 +12446,121 @@ mod tests {
     fn rules_do_not_read_the_url_a_not_found_page_repeats() {
         for path in [
             "/error_mysql",
+    /// A rule of a firewall, a sentence and the example of a configuration name
+    /// these files too, and none of them is on this server.
+    #[test]
+    fn a_path_is_listed_where_it_leads_to_a_file_of_the_server() {
+        let titles = |kind: &str, body: &str| {
+            let mut titles = scan_titles("/a", kind, body, 200);
+            titles.retain(|title| title.starts_with("Sensitive file path"));
+            titles.len()
+        };
+        for (kind, body) in [
+            (
+                "application/json",
+                r#"{"rules":[{"id":7,"samples":["/etc/passwd","/.git/config","/.env"]}]}"#,
+            ),
+            ("application/json", r#"{"blocked":["/.git","/.svn"]}"#),
+            (
+                "application/json",
+                r#"{"id":7,"body":"Somebody asks for https://example.com/shop/.env each hour."}"#,
+            ),
+            (
+                "text/html",
+                "<p>Keep /.env and /.git/ out of the web root.</p>",
+            ),
+            (
+                "text/html",
+                "<pre><code>auth_basic_user_file /etc/nginx/.htpasswd;</code></pre>",
+            ),
+            ("text/plain", "User-agent: *\nDisallow: /.git/\n"),
+        ] {
+            assert_eq!(titles(kind, body), 0, "{body}");
+        }
+        for (kind, body) in [
+            ("text/html", r#"<a href="/.git/config">config</a>"#),
+            ("text/html", "<li><a href='/.env'>.env</a>"),
+            ("text/plain", "open /srv/shop/.env: permission denied"),
+            ("application/json", r#"{"config":"/var/www/shop/.env"}"#),
+            ("application/json", r#"{"loaded":"C:\\shop/.env"}"#),
+            (
+                "application/json",
+                r#"{"repository":"https://example.com/shop/.git"}"#,
+            ),
+        ] {
+            assert_eq!(titles(kind, body), 1, "{body}");
+        }
+    }
+
+    /// A stream of an assistant, a guide and a policy have passwords that were
+    /// made up, and a setting can name the place of its value.
+    #[test]
+    fn a_password_that_a_text_shows_is_not_one_that_the_answer_gives() {
+        let listed = |path: &str, kind: &str, body: &str| -> Vec<Severity> {
+            let mut record = make_record(vec![], vec![("content-type", kind)], body, 200);
+            record.path = path.into();
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|it| it.title.contains("Password") || it.title.contains("assword in"))
+                .map(|it| it.severity)
+                .collect()
+        };
+        for (kind, body) in [
+            // The place of a value.
+            ("text/plain", "# db_password = data.vault_secret.db.data[\"pw\"]"),
+            ("text/plain", "  admin_password = module.db.admin_pw\n"),
+            ("text/plain", "password: values.smtp.secret\n"),
+            ("text/plain", "DB_PASSWORD=$DB_PASS_PROD\n"),
+            ("text/plain", "password: !vault_or_env\n"),
+            ("text/plain", "password: ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)\n"),
+            ("text/plain", "password=${DB_PW:-secret-word}\n"),
+            ("text/plain", "password: op://shop/db/pw\n"),
+            // What an assistant writes a few letters at a time.
+            ("text/event-stream", "data: {\"delta\":{\"content\":\"MYSQL_PASSWORD=made-up-\"}}\n\ndata: {\"delta\":{\"content\":\"7\\n\"}}\n"),
+            ("application/x-ndjson", "{\"response\":\"POSTGRES_PASSWORD: Tr0ub4dor\"}\n{\"response\":\"\\n\"}\n"),
+            // Words that a rule shows as bad.
+            ("text/html", "<h1>Rules</h1><p>Never so:</p><pre>password = made-up-word</pre>"),
+            ("text/html", "<code>export DB_PASSWORD='correct-horse'</code>"),
+            ("application/json", r#"{"id":7,"body":"Set it:\n\n```\nDB_PASSWORD = made-up-word\n```"}"#),
+        ] {
+            assert_eq!(listed("/a", kind, body), [], "{body}");
+        }
+        // A sample can hold a real one all the same.
+        for (kind, body) in [
+            ("text/html", "<pre>password = Tr0ub4dor&3</pre>"),
+            (
+                "application/json",
+                r#"{"id":7,"body":"Set it:\n\n```\nDB_PASSWORD = Tr0ub4dor&3\n```"}"#,
+            ),
+        ] {
+            assert_eq!(listed("/a", kind, body), [Severity::Low], "{body}");
+        }
+        for (kind, body) in [
+            ("text/plain", "db_password = \"Tr0ub4dor&3\"\n"),
+            ("text/plain", "password: made-up-word\n"),
+            ("text/plain", "DB_PASSWORD=s3cret.word\n"),
+            ("text/plain", "DB_PASSWORD=pa$$w0rd77\n"),
+            (
+                "application/json",
+                r#"{"user":"ann","password":"Tr0ub4dor&3"}"#,
+            ),
+            (
+                "application/json",
+                r#"{"hits":[{"user":"ann","password":"Tr0ub4dor&3"}]}"#,
+            ),
+            (
+                "text/event-stream",
+                "event: user\ndata: {\"user\":\"ann\",\"password\":\"Tr0ub4dor&3\"}\n\n",
+            ),
+            (
+                "text/html",
+                "<script>var a = {password: \"Tr0ub4dor&3\"};</script>",
+            ),
+        ] {
+            assert_eq!(listed("/a", kind, body), [Severity::High], "{body}");
+        }
+    }
+
             "/database.sqlite",
             "/.svn/entries",
             "/.DS_Store",
@@ -13916,7 +14069,7 @@ mod tests {
             assert!(!evidence.is_empty(), "{endpoint}");
             assert!(body.contains(evidence.trim_end_matches("...")), "{evidence}");
         }
-        let index = r#"{"_links":{"self":{"href":"https://example.com/shop/manage","templated":false},"health-path":{"href":"https://example.com/shop/manage/health/{*path}","templated":true}}}"#;
+        let index = r#"{"_links":{"self":{"href":"https://example.com/shop/manage","templated":false},"health-path":{"href":"https://example.com/shop/manage/health/{*path}","templated":true},"info":{"href":"https://example.com/shop/manage/info","templated":false},"loggers":{"href":"https://example.com/shop/manage/loggers","templated":false}}}"#;
         let found = scan(200, json, index);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, "Spring Boot Actuator exposed");

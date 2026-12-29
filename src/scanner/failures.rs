@@ -361,7 +361,7 @@ pub(super) fn finding(
     let written = !failed && odd.is_none();
     let quoted = |m: &aho_corasick::Match| match written {
         true => answer.is_quoted(m.range()) || answer.is_behind_words(m.start()),
-        false => answer.was_sent(&body[m.range()]),
+        false => answer.was_sent(&body[m.range()]) || answer.is_in_a_link(m.start()),
     };
     let mut error: Option<aho_corasick::Match> = None;
     // Two forms can have one text near: the first of them stands for it.
@@ -766,6 +766,31 @@ pub(super) mod tests {
 
     // A feed, an answer of an assistant and a question of a forum quote what
     // a database says. Nothing had failed there.
+    #[test]
+    fn a_link_to_an_article_about_an_error_is_none() {
+        let links = [
+            "SQLSTATE[HY000] [2002] Connection refused",
+            "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version",
+            "ORA-00933: SQL command not properly ended",
+        ];
+        for text in links {
+            for page in [
+                format!("<h1>Not here</h1><ul><li><a href=\"/kb/7\">{text}</a></li><li><a href=\"/kb/8\">Refunds</a></li></ul>"),
+                format!("<nav><ul><li>{text}</li></ul></nav><p>Not here</p>"),
+            ] {
+                assert_eq!(listed(404, "/kb/old", HTML, &page), [], "{page}");
+            }
+            // Beside one it is the page's own.
+            let page = format!("<h1>Error</h1><pre>{text}</pre><a href=\"/\">Back</a>");
+            assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
+            let page = format!(
+                "<a name=\"top\"><h1>Error</h1>{}<pre>{text}</pre><a href=\"/\">Back</a>",
+                "<p>It failed.</p>".repeat(40)
+            );
+            assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
+        }
+    }
+
     #[test]
     fn a_text_that_quotes_an_error_is_none() {
         let mysql = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version";

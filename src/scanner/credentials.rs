@@ -13,10 +13,10 @@ use serde_json::Value;
 
 use super::{
     contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
-    is_binary_body, make_finding, next_char_boundary, previous_char_boundary, request_names,
-    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder, signed,
-    stands_in_a_code_sample, stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity,
-    MOST_SEARCHED,
+    is_binary_body, make_finding, next_char_boundary, previous_char_boundary, quoted::Answer,
+    request_names, response_mime_essence, secret_candidate_is_masked,
+    secret_candidate_is_placeholder, signed, stands_in_for_a_secret, truncate_evidence,
+    ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 
@@ -151,7 +151,8 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     let any = |range: Range<usize>| seen[range].contains(&true);
     let from = findings.len();
     // What a manual shows is made up.
-    let shown = |at: usize| page && stands_in_a_code_sample(body, at);
+    let answer = Answer::new(record, response);
+    let shown = |at: usize| page && answer.is_in_a_sample(at);
     if json && is_api_description(body) {
         return;
     }
