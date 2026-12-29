@@ -4391,7 +4391,8 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
         || [r"\n", r"\r", r"\t"].iter().any(|escape| value.starts_with(escape))
         || wrapped("%", "%")
         || wrapped("{{", "}}")
-        || wrapped("${", "}")
+        // Where a vault or an app has it.
+        || ["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
         || wrapped("<", ">")
         || wrapped("[", "]")
         || value.starts_with('/')
@@ -14338,6 +14339,47 @@ mod tests {
                 .any(|it| body[it.clone()].contains("b2C3"));
             assert_eq!(is_hidden, !before.contains("sq0id"), "{body}");
         }
+    }
+
+    // One rule knew the ARN of a secret, and the other one said that it is a password.
+    #[test]
+    fn the_place_where_a_password_is_kept_is_none() {
+        for place in [
+            "arn:aws:secretsmanager:eu-central-1:111122223333:secret:prod/shop/db-AbCdEf",
+            "arn:aws:ssm:eu-central-1:111122223333:parameter/prod/shop/db",
+            "vault:secret/data/shop#db",
+            "projects/shop/secrets/db/versions/1",
+            "@string/db_pw_of_the_shop",
+            "${DB_PW:-from-the-vault-7}",
+        ] {
+            for (kind, body) in [
+                (
+                    "application/json",
+                    format!(r#"{{"user":"shop","password":"{place}"}}"#),
+                ),
+                (
+                    "text/yaml",
+                    format!("db:\n  user: shop\n  password: {place}\n"),
+                ),
+            ] {
+                let titles = scan_titles("/api/settings", kind, &body, 200);
+                assert!(
+                    !titles.iter().any(|it| it.starts_with("Password ")),
+                    "{body}"
+                );
+            }
+        }
+        let body = r#"{"user":"shop","password":"Varn:aws4us"}"#;
+        assert_eq!(findings_for_rule(&json_of(body), "disclosure").len(), 1);
+    }
+
+    fn json_of(body: &str) -> TransactionRecord {
+        make_record(
+            vec![],
+            vec![("content-type", "application/json")],
+            body,
+            200,
+        )
     }
 
     fn password_match_for_test(body: &str, script: bool, corrected: bool) -> Option<String> {

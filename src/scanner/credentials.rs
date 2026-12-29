@@ -337,8 +337,7 @@ fn is_a_password(value: &str) -> bool {
         && !value.trim_start_matches(|it: char| it.is_ascii_uppercase())
             .strip_prefix('-')
             .is_some_and(|it| it.len() > 5 && it.chars().all(|it| it.is_ascii_digit() || it == '-'))
-        // Where a vault or an app has it, and a label.
-        && !["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
+        // A label.
         && !value.ends_with(':')
         // `Passwort/PIN-Nr`
         && (value.contains(|it: char| it.is_ascii_digit())
