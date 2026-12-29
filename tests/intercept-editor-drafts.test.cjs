@@ -156,6 +156,26 @@ function fixture(mode, cm) {
 for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
   const label = `${mode} ${cm ? "CodeMirror" : "fallback"}`;
 
+  test(`${label}: the keys go to no other message when the one on screen leaves by itself`, async () => {
+    const f = fixture(mode, cm), lost = [];
+    f.els.interceptDetailPanel = { classList: { toggle() {} } };
+    f.context.letGoOfKeys = place => lost.push(place);
+    await f.load();
+    assert.equal(f.state[f.config.selected], "held-a");
+    assert.equal(lost.length, 0, "the first one took no other's place");
+    f.edit(f.draft);
+    f.server[mode].shift();
+    await f.load();
+    assert.equal(f.state[f.config.selected], "held-b");
+    assert.deepEqual(lost, [f.els.interceptDetailPanel]);
+    f.blur();
+    f.server[mode].push(record("held-c"));
+    await f.load();
+    await f.context[f.config.forward]();
+    assert.equal(f.state[f.config.selected], "held-c");
+    assert.equal(lost.length, 1, "who sends one on goes on with the next");
+  });
+
   test(`${label}: repeated same-ID polling preserves a draft after focus moves to search`, async () => {
     const f = fixture(mode, cm);
     await f.load();

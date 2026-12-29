@@ -136,10 +136,10 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
     pointed: () => app.pointedAt,
     hasTraffic: () => !!app.traffic,
-    openRecord: (id) => calls.push("record " + id),
+    openRecord: (id, byItself) => calls.push("record " + id + (byItself ? " by itself" : "")),
     openNumber: async (number) => { calls.push("number " + number); },
-    openTab: (id) => calls.push("tab " + id),
-    openScreen: (name, sequence) => calls.push(["screen", name, sequence].filter(Boolean).join(" ")),
+    openTab: (id, byItself) => calls.push("tab " + id + (byItself ? " by itself" : "")),
+    openScreen: (name, sequence, byItself) => calls.push(["screen", name, sequence, byItself && "by itself"].filter(Boolean).join(" ")),
     changed: (screen) => calls.push("changed " + screen),
     tab: (id) => app.tabs[id] || null,
     signedInAs: async (id) => app.tabs[id].carries,
@@ -786,7 +786,7 @@ test("the window goes where the agent takes it, once, and reads what it changed"
   f.say(before);
   assert.deepEqual(f.calls, [], "what was done before moves nothing");
   f.say([...before, step(3, { screen: "scope" }), step(4, { screen: "map", show: true }), step(5, { record_id: "r1", show: true }), step(6, { tab_id: "t1", show: true }), step(7, { record_id: "r2" })]);
-  assert.deepEqual(f.calls, ["changed scope", "screen map", "record r1", "tab t1"]);
+  assert.deepEqual(f.calls, ["changed scope", "screen map by itself", "record r1 by itself", "tab t1 by itself"]);
   f.say([step(4, { screen: "map", show: true })]);
   assert.equal(f.calls.length, 4);
   f.press("Step 3");

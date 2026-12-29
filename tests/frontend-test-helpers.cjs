@@ -81,6 +81,9 @@ function loadFunctions(names, globals = {}) {
     context.goOnHere ??= (from) => { if (context.document?.activeElement === context.document?.body) from?.focus?.({ preventScroll: true }); };
   }
   if (!names.includes("goOnWhereLed")) context.goOnWhereLed ??= () => {};
+  if (!names.includes("leaveCaret")) context.leaveCaret ??= () => {};
+  if (!names.includes("letGoOfKeys")) context.letGoOfKeys ??= () => {};
+  if (!names.includes("letGoOfReplayKeys")) context.letGoOfReplayKeys ??= () => {};
   // A quit and an update ask about the same edits.
   if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
     context.askAboutUnsavedEdits ??= () => false;

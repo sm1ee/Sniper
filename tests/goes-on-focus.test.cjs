@@ -130,3 +130,98 @@ test("what a screen is for is marked, one time where a screen has one", () => {
   // In a list whose rows have buttons it is that of the chosen row.
   for (const name of ["match-replace-edit-rule", "seq-select"]) assert.match(appSource, new RegExp(`class="${name}"[^\\n]*\\$\\{\\w+ && " data-goes-on"\\}>`), name);
 });
+
+// What a person typed in Replay went on in the Fuzzer's request when the agent
+// showed that, and a Space or an Enter pressed what had the focus there.
+test("a screen that changes by itself takes the keys of who types there", () => {
+  const f = screen(), listeners = new Set();
+  let carets = 1;
+  f.document.addEventListener = (type, act, { signal }) => {
+    const listener = { type, act };
+    listeners.add(listener);
+    signal.addEventListener("abort", () => listeners.delete(listener));
+  };
+  const { letGoOfKeys } = loadFunctions(["letGoOfKeys", "leaveCaret"], { document: f.document, AbortController, window: { getSelection: () => ({ removeAllRanges() { carets = 0; } }) } });
+  const press = (key) => {
+    const event = { key, preventDefault() { event.held = true; }, stopImmediatePropagation() { event.stopped = true; } };
+    for (const { type, act } of [...listeners]) if (type === "keydown") act(event);
+    return !!(event.held && event.stopped);
+  };
+  const pane = f.make("pane", f.main), field = f.make("field", pane);
+  field.blur = () => { f.document.activeElement = f.document.body; };
+  field.contains = pane.contains = (other) => other === field;
+  f.document.activeElement = field;
+  letGoOfKeys();
+  assert.deepEqual([f.document.activeElement.name, carets, listeners.size], ["field", 1, 0], "in view, and what it is in stayed");
+  letGoOfKeys(pane);
+  assert.deepEqual([f.document.activeElement.name, carets], ["body", 0], "in view, and something else is in it");
+  assert.deepEqual(["Enter", "Delete", "Backspace", "a", "Tab", "Escape"].map(press), [true, true, true, false, false, false]);
+  for (const { type, act } of [...listeners]) if (type === "focusin") act();
+  assert.deepEqual([press("Enter"), listeners.size], [false, 0], "who goes on somewhere has the keys back");
+
+  f.document.activeElement = field;
+  field.gone = true;
+  letGoOfKeys();
+  assert.deepEqual([f.document.activeElement.name, press("Enter")], ["body", true]);
+  for (const { type, act } of [...listeners]) if (type === "pointerdown") act();
+  letGoOfKeys(f.main);
+  assert.equal(listeners.size, 0, "nobody had the focus");
+});
+
+test("what the agent shows by itself takes no focus along, and a press of its step does", async () => {
+  for (const byItself of [true, false]) {
+    const did = [], state = { activeTool: "fuzzer", activeProxyTab: "intercept", activeReplayTabId: "a", selectedSequenceId: "q1", sequenceDefinitions: [{ id: "q2" }] };
+    const card = { name: "sequence" };
+    const tab = (dataset) => ({ dataset, click: () => did.push("click") });
+    const c = loadFunctions(["openAgentScreen", "openAgentTab", "openAgentSequence", "openReplayTab", "jumpToTransaction", "setActiveTool", "setActiveProxyTab", "goOnWhereLed"], {
+      state, els: {}, workspaceStateGeneration: 0, mainTabs: [tab({ tool: "sequence" })], AGENT_SCREENS: { sequence: ["sequence"] }, accessController: null,
+      document: { querySelector: () => card }, handleSequenceActionError: assert.fail,
+      sanitizeActiveTool: (tool) => tool, sanitizeActiveProxyTab: (name) => name, closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
+      replayTabById: (id) => ({ id }), getActiveReplayTab: () => null, preserveActiveHttpReplayDraftBeforeNavigation: () => true, scheduleWorkspaceStateSave() {}, renderReplay() {},
+      currentSessionId: () => "s", scheduleHistoryDetailLoading() {}, loadTransactionDetail: async () => null,
+      renderToolPanels: () => c.goOnWhereLed(),
+      selectSequence: async () => { did.push("sequence"); },
+      goOnHere: () => did.push("goes on"), letGoOfKeys: (place) => did.push(place ? `lets go of ${place.name}` : "lets go"), letGoOfReplayKeys: () => did.push("lets go of Replay"),
+    });
+    const after = async (act) => { did.length = 0; await act(); await null; await null; return did.join(", "); };
+    assert.equal(await after(() => c.openAgentTab("b", byItself)), byItself ? "lets go of Replay, lets go" : "goes on");
+    assert.equal(await after(() => c.jumpToTransaction("r1", byItself)), byItself ? "lets go" : "goes on");
+    assert.equal(await after(() => c.openAgentScreen("sequence", "q2", byItself)), byItself ? "click, lets go, lets go of sequence, sequence" : "click, goes on, sequence");
+  }
+});
+
+test("a rule that is deleted elsewhere leaves the keys to no other rule", async () => {
+  let lost = 0;
+  const editor = {}, rules = [{ id: "b" }];
+  const state = { matchReplaceRules: [], selectedMatchReplaceRuleId: "a", activeTool: "proxy" };
+  const { loadMatchReplaceRules } = loadFunctions(["loadMatchReplaceRules", "readMatchReplaceRules", "jsonArray"], {
+    state, workspaceStateGeneration: 0, currentSessionId: () => "s", getMatchReplaceSaveOwner: () => ({}), sessionQueryPath: (path) => path,
+    fetch: async () => ({ ok: true, json: async () => rules }), requireOkResponse: async () => {}, renderMatchReplaceRules() {},
+    document: { getElementById: () => ({ parentElement: editor }) },
+    letGoOfKeys: (place) => { assert.equal(place, editor); assert.equal(state.selectedMatchReplaceRuleId, "a"); lost += 1; },
+  });
+  await loadMatchReplaceRules();
+  assert.deepEqual([state.selectedMatchReplaceRuleId, lost], ["b", 1]);
+  await loadMatchReplaceRules();
+  assert.equal(lost, 1, "it is still there");
+});
+
+test("a tab that is pressed leaves no caret in the editor that goes out of view", () => {
+  const body = {}, document = { body };
+  let gone = 0;
+  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "leaveCaret"], {
+    state: { activeTool: "replay", activeProxyTab: "http-history" }, document, window: { getSelection: () => ({ removeAllRanges() { gone += 1; } }) },
+    sanitizeActiveTool: (tool) => tool, sanitizeActiveProxyTab: (tab) => tab,
+    closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
+  });
+  // A press by mouse leaves the focus on nothing, a shortcut in the editor.
+  for (const [at, left] of [[body, 1], [{ isContentEditable: true }, 1], [{ name: "the field of the agent" }, 0]]) {
+    document.activeElement = at;
+    for (const [set, to, back] of [["setActiveTool", "fuzzer", "replay"], ["setActiveProxyTab", "intercept", "http-history"]]) {
+      gone = 0;
+      c[set](to, { byTab: true });
+      assert.equal(gone, left);
+      c[set](back, { byTab: true });
+    }
+  }
+});

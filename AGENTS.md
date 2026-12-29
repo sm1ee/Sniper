@@ -149,6 +149,10 @@ Changes that must land in more than one place:
   (`src/bin/sniper-cli/actions.rs`) and in `AGENT_SCREENS` (`web/app.js`), so
   that the agent can go there, and `data-goes-on` on what it is for: `goOnHere`
   puts the focus there when something leads to it.
+- **A screen that changes without an act of the person** (the agent shows it, a
+  session or a rule is deleted elsewhere, a held message leaves by itself) calls
+  `letGoOfKeys` (`web/app.js`), or what somebody types goes on in the field that
+  took the place of theirs.
 - **Scope semantics** are shared by the history filter, intercept, and the site
   map. Change `src/scope.rs` and all three follow.
 - **A new way for a session to send** must go through

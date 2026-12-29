@@ -348,6 +348,37 @@ function goOnHere(from) {
   next?.focus({ preventScroll: true });
 }
 
+// WebKit types on where the caret of an editor is, backwards, also with that editor
+// out of view and the focus gone from it.
+function leaveCaret() {
+  const now = document.activeElement;
+  if (!now || now === document.body || now.isContentEditable) window.getSelection().removeAllRanges();
+}
+
+// What is on screen changes, and not by an act of the person: what they go on
+// typing goes into no other field, and their Enter or Delete does nothing to what
+// came, until they go on somewhere. A focus outside `places` that is still in view
+// stays.
+function letGoOfKeys(...places) {
+  const now = document.activeElement;
+  if (!now || now === document.body) return;
+  if (now.getClientRects().length && !places.some((place) => place?.contains(now))) return;
+  now.blur();
+  leaveCaret();
+  const over = new AbortController(), until = { capture: true, signal: over.signal };
+  const press = (event) => {
+    if (!["Enter", "Backspace", "Delete"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  document.addEventListener("keydown", press, until);
+  for (const type of ["focusin", "pointerdown"]) document.addEventListener(type, () => over.abort(), until);
+}
+
+function letGoOfReplayKeys() {
+  letGoOfKeys(els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel);
+}
+
 // Once the screen is drawn that an act led to.
 function goOnWhereLed() {
   if (!state.ledToScreen) return;
@@ -1371,6 +1402,7 @@ function setActiveTool(tool, options = {}) {
   state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeTool = next;
+  leaveCaret();
   state.ledToScreen = !options.byTab;
   if (options.persist === false) return next;
   if (state.pendingView) {
@@ -1389,6 +1421,7 @@ function setActiveProxyTab(tab, options = {}) {
   invalidateFindingNavigation();
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeProxyTab = next;
+  leaveCaret();
   state.ledToScreen = !options.byTab;
   if (options.persist === false) return next;
   if (state.pendingView) {
@@ -4532,9 +4565,7 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   state.replayTabs = [...state.replayTabs.filter((tab) => !removed.has(tab.id)), ...added];
   if (removed.has(previousActiveId)) {
     // What is typed next must not reach the tab that takes its place.
-    const focused = document.activeElement;
-    const fields = [els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel];
-    if (fields.some((it) => it?.contains(focused))) focused.blur();
+    letGoOfReplayKeys();
     showToast(`"${replayTabStripLabel(local.get(previousActiveId))}" was closed elsewhere.`, "info", 6000);
     const index = visualIds.indexOf(previousActiveId);
     state.activeReplayTabId = visualIds.slice(0, index).reverse().find((id) => !removed.has(id))
@@ -7034,6 +7065,7 @@ async function refreshSessionFeeds() {
 async function showDefaultSessionAfterDelete(deletedId) {
   if (deletedId !== currentSessionId()) return;
   state.viewedSessionId = null;
+  letGoOfKeys(document.querySelector("main.workspace"), document.getElementById("agentPanel"));
   showToast("The session on screen was deleted. Showing the session the proxy records into.", "info", 6000);
   await reloadSessionWorkspace({ cleanupBeforeReset: false });
 }
@@ -7930,6 +7962,8 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
     keepInterceptDraft(q.kind);
+    // It was taken out elsewhere, or its client gave up.
+    if (state[q.selectedIdKey] && state.interceptQueueTab === q.kind) letGoOfKeys(els.interceptDetailPanel);
     state[q.draftKey] = null;
     state[q.selectedIdKey] = heldMessageAfter(preserveSelection ? shown : [], state[q.selectedIdKey], visible);
     state[q.detailReadKey] = null;
@@ -9696,6 +9730,7 @@ async function loadMatchReplaceRules() {
   state.matchReplaceRules = rules;
   state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
   if (!state.matchReplaceRules.some((rule) => rule.id === state.selectedMatchReplaceRuleId)) {
+    letGoOfKeys(document.getElementById("matchReplaceEditorHeader").parentElement);
     state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   }
   state.matchReplaceDirty = false;
@@ -13183,19 +13218,22 @@ const AGENT_SCREENS = {
   access: ["templates", "access"],
 };
 
-function openAgentScreen(name, itemId) {
+// `byItself` in these: the agent shows it, and nobody pressed anything.
+function openAgentScreen(name, itemId, byItself = false) {
   if (name === "sessions") {
     if (state.activeTool !== "dashboard") toggleSessionPage();
     setSessionPageView("all");
+    if (byItself) letGoOfKeys();
     return;
   }
   const [tool, inside] = AGENT_SCREENS[name] || [];
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
-  goOnHere();
+  if (byItself) letGoOfKeys();
+  else goOnHere();
   if (itemId && name === "access") accessController?.openCheck(itemId);
-  else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
+  else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId, byItself).catch(handleSequenceActionError);
 }
 
 // Its results, beside the request the person has there.
@@ -13207,17 +13245,18 @@ async function openAgentAttack(id) {
   await readFuzzerSavedRun("view");
 }
 
-async function openAgentSequence(id) {
+async function openAgentSequence(id, byItself = false) {
   const isHere = () => state.sequenceDefinitions.some((sequence) => sequence.id === id);
   if (!isHere()) await refreshSequences();
+  if (byItself && id !== state.selectedSequenceId) letGoOfKeys(document.querySelector(".sequence-editor-card"));
   if (isHere()) await selectSequence(id);
   else showToast("This sequence is deleted.", "info");
 }
 
 // One it has just made may still be on its way to this window.
-async function openAgentTab(id) {
+async function openAgentTab(id, byItself = false) {
   if (!replayTabById(id)) await adoptExternalWorkspace().catch((error) => console.error(error));
-  openReplayTab(id);
+  openReplayTab(id, byItself);
 }
 
 // What the agent changed, where no event of its own says so. Edits under way
@@ -13235,20 +13274,22 @@ async function reloadForAgent(screen) {
   }
 }
 
-function openReplayTab(id) {
+function openReplayTab(id, byItself = false) {
   if (!replayTabById(id)) {
     showToast("This Replay tab is closed.", "info");
     return;
   }
   if (id !== state.activeReplayTabId) {
     if (!preserveActiveHttpReplayDraftBeforeNavigation(getActiveReplayTab(), "switching tabs")) return;
+    if (byItself) letGoOfReplayKeys();
     state.activeReplayTabId = id;
     state.replayRenamingTabId = null;
     scheduleWorkspaceStateSave();
   }
-  setActiveTool("replay");
+  setActiveTool("replay", { byTab: byItself });
   renderToolPanels();
   renderReplay({ forceToolbarSync: true });
+  if (byItself) letGoOfKeys();
 }
 
 function closeSessionContextMenu() {
@@ -15103,7 +15144,7 @@ function showNotCalledEndpoints() {
   targetServiceMapController?.showNotCalled();
 }
 
-function jumpToTransaction(recordId) {
+function jumpToTransaction(recordId, byItself = false) {
   state._historySelectionGeneration = (state._historySelectionGeneration || 0) + 1;
   const selectionGeneration = state._historySelectionGeneration;
   const sessionId = currentSessionId();
@@ -15111,14 +15152,15 @@ function jumpToTransaction(recordId) {
   const isCurrent = () => selectionGeneration === state._historySelectionGeneration
     && sessionId === currentSessionId() && workspaceGeneration === workspaceStateGeneration
     && state.selectedId === recordId;
-  setActiveTool("proxy");
-  setActiveProxyTab("http-history");
+  setActiveTool("proxy", { byTab: byItself });
+  setActiveProxyTab("http-history", { byTab: byItself });
   const hadRenderedDetail = Boolean(state.selectedRecord?.id);
   state.selectedId = recordId;
   state.selectedRecord = null;
   // Called from other tools too (Templates' scan results), so the main panel
   // switches as well, not only Capture's tabs.
   renderToolPanels();
+  if (byItself) letGoOfKeys();
   scheduleHistoryDetailLoading(recordId, "Loading the request…", {
     immediate: !hadRenderedDetail,
   });
