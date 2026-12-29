@@ -376,7 +376,8 @@ pub struct MessageRecord {
 
 impl MessageRecord {
     pub fn from_headers_and_body(headers: &HeaderMap, body: &[u8], max_preview: usize) -> Self {
-        Self::from_headers_and_body_inner(headers, body, max_preview, true)
+        let decoded = decode_content_encoding(headers, body);
+        Self::from_opened_body(headers, body, max_preview, decoded, true)
     }
 
     /// Build a record from a truncated wire prefix of a streamed body without
@@ -387,28 +388,41 @@ impl MessageRecord {
         body_size: usize,
         max_preview: usize,
     ) -> Self {
-        let mut record = Self::from_headers_and_body_inner(headers, preview, max_preview, false);
+        let mut record = Self::from_opened_body(headers, preview, max_preview, None, false);
         record.body_size = body_size;
-        record.preview_truncated = true;
         record
     }
 
-    fn from_headers_and_body_inner(
+    /// An answer for its row: `body` is what there is of its `body_size` bytes.
+    /// One that is compressed is opened as far as it goes, and the text says what
+    /// is wrong with a `whole` one. A request stays as it came then: Replay sends
+    /// it again.
+    pub(crate) fn from_answer(
+        headers: &HeaderMap,
+        body: &[u8],
+        body_size: usize,
+        max_preview: usize,
+        whole: bool,
+    ) -> (Self, Option<String>) {
+        let (decoded, flaw) = open_content_encoding(headers, body, MAX_DECODED_CONTENT_BYTES)
+            .map_or((None, None), |(decoded, flaw)| (Some(decoded), flaw));
+        let all = whole && flaw.is_none();
+        let mut record = Self::from_opened_body(headers, body, max_preview, decoded, all);
+        record.body_size = body_size;
+        (record, flaw.filter(|_| whole))
+    }
+
+    fn from_opened_body(
         headers: &HeaderMap,
         body: &[u8],
         max_preview: usize,
-        allow_decode: bool,
+        decoded_body: Option<Vec<u8>>,
+        whole: bool,
     ) -> Self {
         let content_type = headers
             .get(http::header::CONTENT_TYPE)
             .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
 
-        // Decompress body based on Content-Encoding header
-        let decoded_body = if allow_decode {
-            decode_content_encoding(headers, body)
-        } else {
-            None
-        };
         let content_decoded = decoded_body.is_some();
         let body_ref = decoded_body.as_deref().unwrap_or(body);
         let original_size = body.len();
@@ -416,7 +430,7 @@ impl MessageRecord {
 
         let preview_len = max_preview.min(body_ref.len());
         let preview_bytes = &body_ref[..preview_len];
-        let preview_truncated = !allow_decode || body_ref.len() > max_preview;
+        let preview_truncated = !whole || body_ref.len() > max_preview;
         let textual =
             is_textual_body_preview(content_type.as_deref(), preview_bytes, preview_truncated);
         let preview_bytes = if textual {
@@ -1278,11 +1292,26 @@ pub(crate) fn decode_content_encoding(headers: &HeaderMap, body: &[u8]) -> Optio
     decode_content_encoding_limited(headers, body, MAX_DECODED_CONTENT_BYTES)
 }
 
+/// A body that is not good to its end is not decoded.
 pub(crate) fn decode_content_encoding_limited(
     headers: &HeaderMap,
     body: &[u8],
     max_decoded_bytes: usize,
 ) -> Option<Vec<u8>> {
+    let (decoded, flaw) = open_content_encoding(headers, body, max_decoded_bytes)?;
+    flaw.is_none().then_some(decoded)
+}
+
+/// What a compressed body gives, and what is wrong with it.
+type OpenedBody = (Vec<u8>, Option<String>);
+
+/// Opens a compressed body as far as it goes. None if nothing comes of it, or
+/// more than the limit.
+fn open_content_encoding(
+    headers: &HeaderMap,
+    body: &[u8],
+    max_decoded_bytes: usize,
+) -> Option<OpenedBody> {
     if body.is_empty() {
         return None;
     }
@@ -1300,91 +1329,143 @@ pub(crate) fn decode_content_encoding_limited(
         return None;
     }
 
-    let mut decoded = body.to_vec();
+    let (mut decoded, mut flaw) = (body.to_vec(), None);
     for encoding in encodings.iter().rev() {
         if encoding == "identity" {
             continue;
         }
-        decoded = decode_single_content_encoding(encoding, &decoded, max_decoded_bytes)?;
+        let (opened, why) = open_single_encoding(encoding, &decoded, max_decoded_bytes)?;
+        decoded = opened;
+        flaw = flaw.or(why);
     }
 
-    Some(decoded)
+    (flaw.is_none() || !decoded.is_empty()).then_some((decoded, flaw))
 }
 
-fn decode_single_content_encoding(
-    encoding: &str,
-    body: &[u8],
-    max_decoded_bytes: usize,
-) -> Option<Vec<u8>> {
+fn ends_early() -> Option<String> {
+    let note = "The response is compressed and ends early or is damaged: this is what came of it.";
+    Some(note.to_string())
+}
+
+fn goes_on(bytes: usize) -> Option<String> {
+    let (bytes, come) = match bytes {
+        0 => return None,
+        1 => ("1 byte".to_string(), "comes"),
+        _ => (format!("{bytes} bytes"), "come"),
+    };
+    Some(format!(
+        "{bytes} {come} after the end of the compressed response."
+    ))
+}
+
+fn open_single_encoding(encoding: &str, body: &[u8], limit: usize) -> Option<OpenedBody> {
     match encoding {
-        "gzip" | "x-gzip" => {
-            // A valid first member is not a complete entity: later members must
-            // also decode and share the same output limit before publishing it.
-            let mut decoder = flate2::read::MultiGzDecoder::new(body);
-            read_limited_to_end(&mut decoder, max_decoded_bytes)
-        }
+        "gzip" | "x-gzip" => open_members(
+            body,
+            limit,
+            |member| Ok(flate2::bufread::GzDecoder::new(member)),
+            flate2::bufread::GzDecoder::into_inner,
+        ),
+        "zstd" | "zstandard" => open_members(
+            body,
+            limit,
+            |frame| Ok(zstd::stream::read::Decoder::with_buffer(frame)?.single_frame()),
+            zstd::stream::read::Decoder::finish,
+        ),
         "deflate" => {
-            let mut zlib_decoder = flate2::read::ZlibDecoder::new(body);
-            if let Some(out) = read_limited_to_end(&mut zlib_decoder, max_decoded_bytes) {
-                return Some(out);
+            // Some servers leave out its zlib head.
+            let zlib = inflate(true, body, limit);
+            if matches!(zlib, Some((_, None))) {
+                return zlib;
             }
-            let mut raw_decoder = flate2::read::DeflateDecoder::new(body);
-            read_limited_to_end(&mut raw_decoder, max_decoded_bytes)
+            let raw = inflate(false, body, limit);
+            match &zlib {
+                Some((out, _)) if !out.is_empty() && !matches!(raw, Some((_, None))) => zlib,
+                _ => raw,
+            }
         }
-        "br" => {
-            let mut writer = LimitedVecWriter::new(max_decoded_bytes);
-            brotli::BrotliDecompress(&mut std::io::Cursor::new(body), &mut writer).ok()?;
-            Some(writer.into_inner())
-        }
-        "zstd" | "zstandard" => {
-            let mut decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body)).ok()?;
-            read_limited_to_end(&mut decoder, max_decoded_bytes)
-        }
+        "br" => open_brotli(body, limit),
         _ => None,
     }
 }
 
-fn read_limited_to_end<R: std::io::Read>(reader: &mut R, limit: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    reader
-        .take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut out)
-        .ok()?;
-    (out.len() <= limit).then_some(out)
-}
-
-struct LimitedVecWriter {
-    out: Vec<u8>,
+/// Reads one member after the other: the first alone is not all of a body, and
+/// they share the limit.
+fn open_members<'a, R: std::io::Read>(
+    body: &'a [u8],
     limit: usize,
-}
-
-impl LimitedVecWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            out: Vec::new(),
-            limit,
+    open: impl Fn(&'a [u8]) -> std::io::Result<R>,
+    rest: impl Fn(R) -> &'a [u8],
+) -> Option<OpenedBody> {
+    let (mut out, mut left) = (Vec::new(), body);
+    loop {
+        let before = out.len();
+        let mut member = open(left).ok()?;
+        let room = (limit - before).saturating_add(1) as u64;
+        let read = std::io::Read::take(&mut member, room).read_to_end(&mut out);
+        if out.len() > limit {
+            return None;
+        }
+        if read.is_err() {
+            // What does not begin as the first member did is none.
+            let is_none = left.len() < body.len() && !left.starts_with(&body[..2]);
+            let flaw = (is_none.then(|| goes_on(left.len()))).unwrap_or_else(ends_early);
+            return Some((out, flaw));
+        }
+        left = rest(member);
+        if left.is_empty() {
+            return Some((out, None));
         }
     }
+}
 
-    fn into_inner(self) -> Vec<u8> {
-        self.out
+fn inflate(zlib: bool, body: &[u8], limit: usize) -> Option<OpenedBody> {
+    let mut stream = flate2::Decompress::new(zlib);
+    let mut out = Vec::new();
+    loop {
+        out.reserve(body.len().max(4096));
+        let (at, before) = (stream.total_in() as usize, out.len());
+        let status = stream.decompress_vec(&body[at..], &mut out, flate2::FlushDecompress::None);
+        let read = stream.total_in() as usize;
+        if out.len() > limit {
+            return None;
+        }
+        match status {
+            Ok(flate2::Status::StreamEnd) => return Some((out, goes_on(body.len() - read))),
+            Ok(_) if read > at || out.len() > before => {}
+            _ => return Some((out, ends_early())),
+        }
     }
 }
 
-impl std::io::Write for LimitedVecWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.out.len().saturating_add(buf.len()) > self.limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decoded content exceeds limit",
-            ));
+fn open_brotli(body: &[u8], limit: usize) -> Option<OpenedBody> {
+    let alloc = brotli::enc::StandardAlloc::default;
+    let mut stream = brotli::BrotliState::new(alloc(), alloc(), alloc());
+    let (mut left, mut at) = (body.len(), 0);
+    let (mut out, mut part) = (Vec::new(), vec![0; 32 * 1024]);
+    loop {
+        let (mut room, mut written) = (part.len(), 0);
+        let result = brotli::BrotliDecompressStream(
+            &mut left,
+            &mut at,
+            body,
+            &mut room,
+            &mut written,
+            &mut part,
+            &mut 0,
+            &mut stream,
+        );
+        out.extend_from_slice(&part[..written]);
+        if out.len() > limit {
+            return None;
         }
-        self.out.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        match result {
+            brotli::BrotliResult::NeedsMoreOutput => {}
+            // It can hold more of what came than `part` took.
+            brotli::BrotliResult::NeedsMoreInput if room == 0 => {}
+            brotli::BrotliResult::ResultSuccess => return Some((out, goes_on(left))),
+            _ => return Some((out, ends_early())),
+        }
     }
 }
 
@@ -2060,6 +2141,88 @@ mod tests {
                             && header.value == compressed.len().to_string()
                     }));
                 }
+            }
+        }
+
+        // The row of such an answer had nothing but its compressed bytes.
+        #[test]
+        fn an_answer_is_opened_as_far_as_it_goes() {
+            use std::io::Write;
+            // Zstandard gives a block of 128 KiB or nothing.
+            let text: String = (0..20_000)
+                .map(|at| format!("{at}: {:x}\n", at * 7919))
+                .collect();
+            let raw = text.as_bytes();
+            let written = |mut to: Box<dyn Write + '_>| to.write_all(raw).unwrap();
+            let (mut zlib, mut deflate) = (Vec::new(), Vec::new());
+            let level = flate2::Compression::default();
+            written(Box::new(flate2::write::ZlibEncoder::new(&mut zlib, level)));
+            written(Box::new(flate2::write::DeflateEncoder::new(
+                &mut deflate,
+                level,
+            )));
+            let mut brotli = Vec::new();
+            written(Box::new(brotli::CompressorWriter::new(
+                &mut brotli,
+                4096,
+                5,
+                18,
+            )));
+            let zstd = zstd::stream::encode_all(raw, 3).unwrap();
+            let half = raw.len() / 2;
+            let two_frames = [&raw[..half], &raw[half..]]
+                .map(|part| zstd::stream::encode_all(part, 3).unwrap())
+                .concat();
+            let twice = gzip(&gzip(raw));
+            for (encoding, body) in [
+                ("gzip", gzip(raw)),
+                ("gzip", members(&[&raw[..half], &raw[half..]])),
+                ("gzip, gzip", twice),
+                ("deflate", zlib),
+                ("deflate", deflate),
+                ("br", brotli),
+                ("zstd", zstd),
+                ("zstd", two_frames),
+            ] {
+                let mut headers = compressed_headers(body.len());
+                headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
+                let opened = |body: &[u8], whole| {
+                    MessageRecord::from_answer(&headers, body, body.len(), 1 << 20, whole)
+                };
+                let (good, note) = opened(&body, true);
+                assert_eq!((good.body_preview.as_str(), note), (text.as_str(), None));
+                assert!(
+                    !good.preview_truncated && good.content_decoded,
+                    "{encoding}"
+                );
+
+                let cut = &body[..body.len() * 3 / 4];
+                let (part, note) = opened(cut, true);
+                assert!(note.expect(encoding).contains("ends early"));
+                let shown = part.body_preview.len();
+                assert!(
+                    shown > text.len() / 4,
+                    "{encoding}: {shown} of {}",
+                    text.len()
+                );
+                assert!(text.starts_with(&part.body_preview), "{encoding}");
+                assert!(part.preview_truncated && part.content_decoded);
+                assert_eq!(part.body_size, cut.len());
+                // The row says already that the connection broke off.
+                assert_eq!(opened(cut, false).1, None);
+                assert!(decode_content_encoding(&headers, cut).is_none());
+
+                let more = [&body[..], b"\0rest"].concat();
+                let (all, note) = opened(&more, true);
+                assert_eq!(all.body_preview, text, "{encoding}");
+                assert!(note.expect(encoding).starts_with("5 bytes come after"));
+                assert!(all.preview_truncated);
+                assert!(decode_content_encoding(&headers, &more).is_none());
+
+                // What is not compressed at all stays as it came.
+                let (none, note) = opened(b"not compressed", true);
+                assert_eq!((none.body_preview.as_str(), note), ("not compressed", None));
+                assert!(!none.content_decoded && !none.preview_truncated);
             }
         }
 

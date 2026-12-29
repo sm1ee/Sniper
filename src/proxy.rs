@@ -1059,11 +1059,11 @@ pub(crate) async fn send_replay_at_once(
     // The beginning of a map is of no use: webpack puts the sources at its end.
     if let (SentFrom::SourceMap, Ok(response)) = (sent_from, &exchange.response) {
         if (record.response.as_ref()).is_some_and(|it| it.preview_truncated) {
-            record.response = Some(MessageRecord::from_headers_and_body(
-                &response.headers,
-                &response.body,
-                MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES,
-            ));
+            let most = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
+            let (body, whole) = (&response.body, !response.cut_off);
+            let (all, _) =
+                MessageRecord::from_answer(&response.headers, body, body.len(), most, whole);
+            record.response = Some(all);
         }
     }
     if let Some(sent_to) = sent_to {
@@ -6933,13 +6933,16 @@ async fn forward_websocket_request(
                     )
                     .await;
             };
+            let (response_capture, flaw) = MessageRecord::from_answer(
+                &headers,
+                &body,
+                body.len(),
+                state.config.body_preview_bytes,
+                cut.is_none(),
+            );
             let mut notes = vec![format!("Upstream WebSocket handshake returned HTTP {line}")];
             notes.extend(cut.map(|cut| format!("The response body is incomplete: {cut:#}")));
-            let response_capture = MessageRecord::from_headers_and_body(
-                &headers,
-                body.as_ref(),
-                state.config.body_preview_bytes,
-            );
+            notes.extend(flaw);
             let record = ws_meta.into_record(
                 status,
                 Some(response_capture),
@@ -9195,7 +9198,7 @@ fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &Transac
     }
 }
 
-/// A message whose body passed as it came: `preview` is how it began.
+/// A request whose body passed as it came: `preview` is how it began.
 fn capture_streamed(
     headers: &HeaderMap,
     preview: &[u8],
@@ -9260,7 +9263,7 @@ impl StreamedRecordContext {
         }
         let mut notes = self.notes.clone();
         notes.push(crate::session::STREAMING_NOTE.to_string());
-        let record = self.build_record(&[], 0, notes);
+        let record = self.build_record(&[], 0, notes, true);
         self.record_id = Some(record.id);
         let (insert_outcome, protection) = self
             .session
@@ -9287,12 +9290,7 @@ impl StreamedRecordContext {
                 (heard.first.clone(), heard.size)
             };
             let capture = |headers: &HeaderMap| {
-                MessageRecord::from_headers_and_body_truncated_wire(
-                    headers,
-                    &first,
-                    size,
-                    max_preview,
-                )
+                MessageRecord::from_answer(headers, &first, size, max_preview, false).0
             };
             row.duration_ms = started.elapsed().as_millis() as u64;
             row.response = Some(capture(&headers));
@@ -9330,14 +9328,8 @@ impl StreamedRecordContext {
             response_must_not_include_body(self.status, &self.method),
         );
         notes.extend(annotations.notes);
-        let mut record = self.build_record(preview, body_size, notes);
+        let mut record = self.build_record(preview, body_size, notes, complete);
         record.color_tag = annotations.color.or(record.color_tag);
-        for response in [&mut record.response, &mut record.original_response]
-            .into_iter()
-            .flatten()
-        {
-            response.preview_truncated |= !complete;
-        }
         if let Some(record_id) = self.record_id {
             if update_transaction_record_quiet(
                 &self.state,
@@ -9375,10 +9367,17 @@ impl StreamedRecordContext {
         &self,
         preview: &[u8],
         body_size: usize,
-        notes: Vec<String>,
+        mut notes: Vec<String>,
+        complete: bool,
     ) -> TransactionRecord {
-        let capture =
-            |headers: &HeaderMap| capture_streamed(headers, preview, body_size, self.max_preview);
+        let whole = complete && body_size <= preview.len();
+        let capture = |headers: &HeaderMap| {
+            MessageRecord::from_answer(headers, preview, body_size, self.max_preview, whole)
+        };
+        let (response, flaw) = capture(&self.response_headers);
+        let original = self.original_response_headers.as_ref().map(capture);
+        // A rule can have taken away the header that says how it is compressed.
+        notes.extend(original.as_ref().map_or(flaw, |(_, flaw)| flaw.clone()));
         let request_capture = match &self.live_request {
             Some((headers, heard)) => {
                 capture_heard(&self.request_capture, headers, heard, self.max_preview)
@@ -9403,10 +9402,10 @@ impl StreamedRecordContext {
                     Some(self.status.as_u16()),
                     self.started.elapsed().as_millis() as u64,
                     request_capture,
-                    Some(capture(&self.response_headers)),
+                    Some(response),
                     notes,
                     original_request,
-                    self.original_response_headers.as_ref().map(capture),
+                    original.map(|(original, _)| original),
                 ),
                 self.request_version,
                 Some(self.response_version),
@@ -9923,13 +9922,13 @@ async fn finish_buffered_http_exchange(
                     )
                     .await;
             }
-            let mut original_response_capture = MessageRecord::from_headers_and_body(
-                &response_headers,
-                response_bytes.as_ref(),
-                state.config.body_preview_bytes,
-            );
             // A part is no whole body for what compares, searches or scans it.
-            original_response_capture.preview_truncated |= cut.is_some();
+            let capture = |headers: &HeaderMap, body: &[u8]| {
+                let most = state.config.body_preview_bytes;
+                MessageRecord::from_answer(headers, body, body.len(), most, cut.is_none())
+            };
+            let (original_response_capture, flaw) = capture(&response_headers, &response_bytes);
+            notes.extend(flaw);
             let applied_response = match_replace::apply_response_rules_with_bodyless(
                 response_headers,
                 response_bytes,
@@ -9953,12 +9952,7 @@ async fn finish_buffered_http_exchange(
             }
             notes.extend(applied_response.notes.clone());
             notes.extend(applied_response.annotations.notes.clone());
-            let mut response_capture = MessageRecord::from_headers_and_body(
-                &applied_response.headers,
-                applied_response.body.as_ref(),
-                state.config.body_preview_bytes,
-            );
-            response_capture.preview_truncated |= cut.is_some();
+            let (response_capture, _) = capture(&applied_response.headers, &applied_response.body);
             ExecutedExchange {
                 record: with_auto_color(
                     meta.into_record(

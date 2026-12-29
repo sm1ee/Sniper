@@ -961,14 +961,16 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
 }
 
 /// Answers each request at once and reads on to its end.
-async fn answers_early(answer: &'static str) -> SocketAddr {
+async fn answers_early(answer: impl Into<Vec<u8>>) -> SocketAddr {
+    let answer = answer.into();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            let answer = answer.clone();
             tokio::spawn(async move {
                 read_head(&mut socket).await;
-                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.write_all(&answer).await;
                 let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
             });
         }
@@ -1130,5 +1132,44 @@ async fn an_http_1_0_client_sees_that_an_answer_was_cut_off() {
         assert!(answer.ends_with("only this"), "{answer}");
         let length = header(&answer, "content-length");
         assert_eq!(length, Some("1000"), "{answer}");
+    }
+}
+
+// The row had the compressed bytes, and nothing said what was wrong with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compressed_answer_without_a_good_end_is_shown_up_to_there() {
+    let proxy = Proxy::start("bad-gzip").await;
+    let text: String = (0..60).map(|line| format!("line {line}\n")).collect();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    std::io::Write::write_all(&mut gzip, text.as_bytes()).unwrap();
+    let whole = gzip.finish().unwrap();
+    let cut = whole[..whole.len() - 30].to_vec();
+    let more = [&whole[..], b"no gzip"].concat();
+    let early = "The response is compressed and ends early or is damaged: this is what came of it.";
+    let after = "7 bytes come after the end of the compressed response.";
+    for (body, note, all) in [(cut, early, false), (more, after, true)] {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let site = answers_early([head.as_bytes(), &body].concat()).await;
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}/{all} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        read_head(&mut client).await;
+        let mut passed = vec![0; body.len()];
+        client.read_exact(&mut passed).await.unwrap();
+        assert_eq!(passed, body, "the client gets what the server sent");
+
+        let relayed = (proxy.row(&format!("/{all}"), |row| row.response.is_some())).await;
+        for row in [relayed, proxy.replay("http", site).await] {
+            let response = row.response.unwrap();
+            let shown = &response.body_preview;
+            assert!(shown.starts_with("line 0\nline 1\n"), "{shown:.40}");
+            assert!(text.starts_with(shown.as_str()) && (*shown == text) == all);
+            assert!(response.preview_truncated, "a part is no whole body");
+            assert_eq!(response.body_size, body.len());
+            assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+        }
     }
 }
