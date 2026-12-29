@@ -6,32 +6,30 @@
 
 use std::{collections::HashSet, sync::LazyLock};
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use regex::{bytes, Regex};
 use url::Url;
 
 use super::{
     super::{
         around,
-        inputs::is_an_id,
         other_site::{
-            cookies, finding, has_no_cookie, is_secret, origins, sent_from, Cookie, Goes, How,
-            Whose, NO_SAME_SITE, OTHER_SITE, PARTITIONED,
+            cookies, finding, has_no_cookie, origins, sent_from, Cookie, Goes, How, Whose,
+            NO_SAME_SITE, OTHER_SITE, PARTITIONED,
         },
     },
     at_once::line,
     *,
 };
 use crate::{
-    model::{BodyEncoding, HeaderRecord},
-    response_changes::members,
+    model::HeaderRecord,
+    recon_sources::entity_decode,
     scanner::{ScannerFinding, Severity},
     service_map_auth::credentials as scheme_of,
     service_map_parameters::{body_parameter_location, header_parameter},
     sign_ins::who,
 };
 
-/// The pages whose hidden fields are read, the newest.
+/// The pages that are read for the ids that they show, the newest.
 const MOST_PAGES: usize = 200;
 const NOT_ITS: &str = "What changed has nothing of what was sent";
 const QUOTED: &str = "What changed only quotes what was sent";
@@ -114,21 +112,14 @@ pub(super) async fn forge(
     });
     let origin = origin.unwrap_or(&origins[0]);
 
-    let known = Known::of(session, write).await;
-    let mut asks = write.clone();
-    let query = asks.path.split_once('?');
-    let query = query.map(|(path, query)| (path.to_string(), query.to_string()));
-    if let Some((path, _)) = &query {
-        asks.path.clone_from(path);
-    }
     let has = |name: &str| all.iter().any(|it| it.name == name && goes(it));
+    // The query and the body go as they are: without the note that it names, a
+    // delete can be one of all, and a token has any name.
+    let mut asks = write.clone();
+    asks.path
+        .truncate(asks.path.find('?').unwrap_or(asks.path.len()));
     let (mut request, mut without) = sent_from(&asks, How::Reads, origin, has);
-    if let Some((path, query)) = query {
-        let query = known.without_in_pairs(&query, &mut without);
-        let mark = if query.is_empty() { "" } else { "?" };
-        request.path = format!("{path}{mark}{query}");
-    }
-    known.without_in_body(&mut request, kind.as_deref(), &mut without);
+    request.path.clone_from(&write.path);
     if let Some(header) = &by_itself {
         without.retain(|it| !it.eq_ignore_ascii_case(&header.name));
         request.headers.push(header.clone());
@@ -156,9 +147,7 @@ pub(super) async fn forge(
             value.map(|value| HeaderRecord { name, value })
         }));
     *write = request;
-    let unsure = all_sent(write).into_iter();
-    let unsure = unsure.filter(|(name, value)| known.is_unsure(name, unquoted(value)));
-    let unsure = distinct(unsure.map(|it| it.0));
+    let unsure = unsure(session, write).await;
 
     let mut went = Vec::new();
     went.extend((kind != was).then(|| format!("as {TEXT}")));
@@ -219,235 +208,130 @@ fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
 
 /// The values of the query and of the body, with their names.
 fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
+    static TEXT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""((?:[^"\\]|\\.)*)""#).expect("a valid pattern"));
     let query = write.path.split_once('?').map_or("", |it| it.1);
     let query = url::form_urlencoded::parse(query.as_bytes());
     let query = query.map(|(name, value)| (name.into_owned(), value.into_owned()));
-    query.chain(values_sent(write)).collect()
+    let mut all: Vec<Leaf> = query.collect();
+    let (own, body) = (every_value(write), write.body_bytes());
+    if own.is_empty() && !body.is_empty() {
+        let body = String::from_utf8_lossy(&body).into_owned();
+        all.push(("the body".to_string(), body));
+    }
+    for (name, value) in own {
+        let value = plainly(&value);
+        // The values of a mutation stand in its text.
+        if name == "query" && value.trim_start().starts_with("mutation") {
+            let texts = TEXT.captures_iter(&value);
+            all.extend(texts.map(|it| (name.clone(), it[1].to_string())));
+        } else {
+            all.push((name, value));
+        }
+    }
+    all
 }
 
-// ── What a page of another site does not know ──
-
-/// Where the values of the request stand besides in HTTP.
-struct Known {
-    /// Under a name against forgery.
-    against: HashSet<String>,
-    cookies: HashSet<String>,
-    /// In the hidden fields and the meta tags of the pages before it.
-    hidden: HashSet<String>,
+/// A value as it reads, without the quotes that it has in JSON.
+fn plainly(value: &str) -> String {
+    serde_json::from_str(value).unwrap_or_else(|_| value.to_string())
 }
 
-/// What Laravel and Symfony, WordPress, Moodle and Jira call such a token in their
-/// pages. A plain `token` is there for a share or an invitation too.
-const IN_A_PAGE: [&str; 4] = ["_token", "_wpnonce", "sesskey", "atl_token"];
+// ── What a page of another site may not know ──
 
-/// Whether it is something that only the person knows. A new password is what
-/// somebody else chooses.
-fn is_the_persons(name: &str, value: &str) -> bool {
+/// Whether only the person knows it, where its name says so. A new password is
+/// what somebody else chooses.
+fn is_the_persons(name: &str, value: &str) -> Option<bool> {
     let has = |words: &[&str]| words.iter().any(|it| name.contains(it));
     let is_code = (4..=8).contains(&value.len()) && value.bytes().all(|it| it.is_ascii_digit());
-    has(&["passw", "passphrase", "passcode", "pwd"]) && !has(&["new", "confirm", "repeat"])
-        || is_code && has(&["otp", "mfa", "2fa", "sms", "verif"])
+    if has(&["passw", "passphrase", "passcode", "pwd"]) {
+        return Some(!has(&["new", "confirm", "repeat"]));
+    }
+    (is_code && has(&["otp", "mfa", "2fa", "sms", "verif"])).then_some(true)
 }
 
-/// `_token` of `profile[_token]`.
-fn last_name(name: &str) -> String {
-    also::in_form(name).1.to_ascii_lowercase()
-}
-
-/// The fields and the meta tags of a page that have a value: the name, the value,
-/// and whether the page does not show it.
-fn given(page: &str) -> impl Iterator<Item = (&str, &str, bool)> {
-    static TAG: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?is)<(?:input|meta)\b[^>]*>").expect("a valid pattern"));
-    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
-        let attribute = r#"(?is)[\s"'](name|value|content|type)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)"#;
-        Regex::new(attribute).expect("a valid pattern")
+/// Whether such a page can know a value or choose it. A token has any name, so a
+/// value has to look harmless: short, an address, a URL, or made of words and short
+/// numbers, as a date and a phone number are.
+fn may_know(name: &str, value: &str) -> bool {
+    static HARMLESS: LazyLock<Regex> = LazyLock::new(|| {
+        let part = r"(?:[A-Za-z][a-z]{0,19}|[A-Z]{1,20}|\d{1,7})";
+        let time = r"\d{4}-\d\d-\d\dT[\d:.Z+-]+";
+        let all = format!(
+            r"^(?:.{{0,7}}|\w+://.*|\S+@[\w-]+(?:\.[\w-]+)+|{time}|[\W_]*{part}(?:[\W_]+{part})*[\W_]*)$"
+        );
+        Regex::new(&all).expect("a valid pattern")
     });
-    TAG.find_iter(page).filter_map(|tag| {
-        let mut its = HashMap::new();
-        for it in ATTRIBUTE.captures_iter(tag.as_str()) {
-            let [name, value] = [1, 2].map(|at| it.get(at).map_or("", |it| it.as_str()));
-            let value = value.trim_matches(['"', '\'']);
-            its.entry(name.to_ascii_lowercase()).or_insert(value);
-        }
-        let of = |name: &str| its.get(name).copied();
-        let is_hidden = of("content").is_some()
-            || of("type").is_some_and(|it| it.eq_ignore_ascii_case("hidden"));
-        Some((of("name")?, of("value").or(of("content"))?, is_hidden))
-    })
+    if let Some(is_it) = is_the_persons(&plain(name), value) {
+        return !is_it;
+    }
+    let has = |text: &str, is_one: fn(&u8) -> bool| text.bytes().any(|it| is_one(&it));
+    let is_text = value.trim().contains(char::is_whitespace);
+    // Joomla has the token as the name of a field.
+    let is_token = name.len() >= 32 && name.bytes().all(|it| it.is_ascii_hexdigit());
+    !is_token
+        && value.split_whitespace().all(|part| {
+            let is_made = has(part, u8::is_ascii_digit) && has(part, u8::is_ascii_alphabetic);
+            !part.is_ascii() || HARMLESS.is_match(part) || is_text && !is_made
+        })
 }
 
-/// Long, with letters and digits in one word.
-fn is_made(value: &str, least: usize) -> bool {
-    let is_part = |it: u8| it.is_ascii_alphanumeric() || b"-_+/=.".contains(&it);
-    value.len() >= least
-        && value.bytes().all(is_part)
-        && value.bytes().any(|it| it.is_ascii_digit())
-        && value.bytes().any(|it| it.is_ascii_alphabetic())
+/// The names of what the write has that such a page may not know. An id that a
+/// page shows, or an address has, is what the write is about.
+async fn unsure(session: &SessionContext, write: &EditableRequest) -> Vec<String> {
+    let mut all = all_sent(write);
+    all.retain(|(name, value)| !may_know(name, value));
+    let values = all.iter().map(|(_, value)| value.clone());
+    let values: HashSet<String> = values.filter(|it| it.len() >= 8).collect();
+    if values.is_empty() {
+        return distinct(all.into_iter().map(|it| it.0));
+    }
+    let of = |record: &TransactionRecord| {
+        let kind = record
+            .response
+            .as_ref()
+            .and_then(|it| it.content_type.as_deref());
+        let is_page = kind.is_some_and(|it| it.contains("html"));
+        let path = record.path.split('?').next().unwrap_or_default();
+        let named = values.iter().filter(|it| has_word(path, it)).cloned();
+        let named: Vec<_> = named.collect();
+        (record.host == write.host).then(|| (is_page.then_some(record.id), named))
+    };
+    let ids = session.store.ids().await.into_iter().rev().map(Some);
+    let ids: Vec<_> = ids.collect();
+    let rows = session.store.read_without_bodies(&ids, of).await;
+    let (pages, named): (Vec<_>, Vec<_>) = rows.into_iter().flatten().unzip();
+    let pages = pages.into_iter().flatten().take(MOST_PAGES).collect();
+    let read = {
+        let values = values.clone();
+        move |shown: &mut HashSet<String>, page: &TransactionRecord| {
+            let page = text(page.response.as_ref()).unwrap_or_default();
+            let mut its = values.iter().filter(|it| page.contains(&***it)).peekable();
+            let texts = its.peek().map(|_| texts(&page)).unwrap_or_default();
+            shown.extend(
+                its.filter(|it| texts.iter().any(|text| has_word(text, it)))
+                    .cloned(),
+            );
+        }
+    };
+    let shown = session.store.visit_these(pages, HashSet::new(), read);
+    let mut shown = shown.await.unwrap_or_default().0;
+    shown.extend(named.into_iter().flatten());
+    let is_the_persons = |name: &str, value: &str| is_the_persons(&plain(name), value).is_some();
+    all.retain(|(name, value)| is_the_persons(name, value) || !shown.contains(value));
+    distinct(all.into_iter().map(|it| it.0))
 }
 
-impl Known {
-    async fn of(session: &SessionContext, write: &EditableRequest) -> Self {
-        let decoded = |value: &str| {
-            let value = value.replace('+', "%2B");
-            let mut pairs = url::form_urlencoded::parse(value.as_bytes());
-            pairs.next().map_or(String::new(), |it| it.0.into_owned())
-        };
-        let (mut against, mut cookies) = (HashSet::new(), HashSet::new());
-        for header in &write.headers {
-            if is_against_forgery(&header.name) {
-                against.insert(header.value.trim().to_string());
-            }
-            if !header.name.eq_ignore_ascii_case("cookie") {
-                continue;
-            }
-            let pairs = header.value.split(';').filter_map(|it| it.split_once('='));
-            for (name, value) in pairs {
-                let both = [value.trim().to_string(), decoded(value.trim())];
-                if is_against_forgery(name) {
-                    against.extend(both.clone());
-                }
-                cookies.extend(both);
-            }
-        }
-
-        let values = all_sent(write).into_iter();
-        let values = values.map(|it| unquoted(&it.1).to_string());
-        let values: HashSet<String> = values.filter(|it| is_made(it, 8)).collect();
-        let mut hidden = HashSet::new();
-        if !values.is_empty() {
-            let host = write.host.clone();
-            let is_page = |record: &TransactionRecord| {
-                let kind = record.response.as_ref()?.content_type.as_deref()?;
-                (record.host == host && kind.contains("html")).then_some(record.id)
-            };
-            let ids = session.store.ids().await.into_iter().rev().map(Some);
-            let ids: Vec<_> = ids.collect();
-            let pages = session.store.read_without_bodies(&ids, is_page).await;
-            let pages = pages.into_iter().flatten().take(MOST_PAGES).collect();
-            let read = move |found: &mut [HashSet<String>; 2], page: &TransactionRecord| {
-                let page = text(page.response.as_ref()).unwrap_or_default();
-                for (name, value, is_hidden) in given(&page) {
-                    if !values.contains(value) {
-                        continue;
-                    }
-                    let is_token = is_hidden && IN_A_PAGE.contains(&&*last_name(name));
-                    if is_token || is_against_forgery(name) {
-                        found[0].insert(value.to_string());
-                    } else if is_hidden {
-                        found[1].insert(value.to_string());
-                    }
-                }
-            };
-            let read = session.store.visit_these(pages, Default::default(), read);
-            let [shown, others] = read.await.unwrap_or_default().0;
-            against.extend(shown);
-            hidden = others;
-        }
-        Self {
-            against,
-            cookies,
-            hidden,
-        }
-    }
-
-    /// Whether HTTP shows that it is there against forgery, so that the write goes
-    /// out without it. All else stays: without the note that it names, or the
-    /// share whose token it is, a delete can be one of all.
-    fn is_token(&self, name: &str, value: &str) -> bool {
-        is_against_forgery(name) || is_made(value, 8) && self.against.contains(value)
-    }
-
-    /// Whether a page of another site may not know it: a password, a code, or what
-    /// looks made up. It can be a token too, or what such a page would choose itself.
-    fn is_unsure(&self, name: &str, value: &str) -> bool {
-        let short = plain(&last_name(name));
-        let is_named = short.ends_with("token")
-            || short.ends_with("nonce")
-            || matches!(&*short, "state" | "formkey" | "sesskey");
-        // An id is what the write is about, however it looks.
-        let is_id = short.trim_end_matches('s').ends_with("id");
-        let is_made_up = is_secret(name, value) && !is_an_id(value)
-            || is_made(value, 16) && self.hidden.contains(value);
-        is_the_persons(&short, value)
-            || is_named && is_made(value, 8)
-            || is_made(value, 16) && self.cookies.contains(value)
-            || !is_id && is_made_up
-    }
-
-    /// A query, or the body of a form.
-    fn without_in_pairs(&self, pairs: &str, without: &mut Vec<String>) -> String {
-        let kept = pairs.split('&').filter(|pair| {
-            let mut pairs = url::form_urlencoded::parse(pair.as_bytes());
-            let is_one = pairs
-                .next()
-                .filter(|(name, value)| self.is_token(name, value));
-            without.extend(is_one.iter().map(|it| it.0.to_string()));
-            is_one.is_none()
-        });
-        kept.collect::<Vec<_>>().join("&")
-    }
-
-    /// A text of JSON. What stays is as it was written.
-    fn without_in_json(&self, name: &str, json: &str, without: &mut Vec<String>) -> String {
-        let members = members(json);
-        let Some((_, last)) = members.last() else {
-            return json.to_string();
-        };
-        let at = |part: &str| part.as_ptr() as usize - json.as_ptr() as usize;
-        let end = at(last) + last.len();
-        let begin = json.len() - json.trim_start().len() + 1;
-        let (mut from, mut kept) = (begin, Vec::new());
-        for ((key, _), value) in &members {
-            let head = &json[from..at(value)];
-            let head = head.trim_start().strip_prefix(',').unwrap_or(head);
-            from = at(value) + value.len();
-            let name = if key.is_empty() { name } else { key };
-            if !value.starts_with(['{', '[']) && self.is_token(name, unquoted(value)) {
-                without.push(name.to_string());
-                continue;
-            }
-            kept.push(format!(
-                "{head}{}",
-                self.without_in_json(name, value, without)
-            ));
-        }
-        format!("{}{}{}", &json[..begin], kept.join(","), &json[end..])
-    }
-
-    fn without_in_body(
-        &self,
-        request: &mut EditableRequest,
-        kind: Option<&str>,
-        without: &mut Vec<String>,
-    ) {
-        let body = request.body_bytes();
-        let kind = kind.unwrap_or_default();
-        let text = std::str::from_utf8(&body);
-        let kept = match (body_parameter_location(kind), text) {
-            (Some("form"), Ok(text)) => self.without_in_pairs(text, without).into_bytes(),
-            (Some("multipart"), _) => {
-                let mut kept = body.clone();
-                for (at, name, value) in parts(&body, kind).into_iter().rev() {
-                    if self.is_token(&name, &value) {
-                        kept.drain(at);
-                        without.push(name);
-                    }
-                }
-                kept
-            }
-            (_, Ok(text)) if serde_json::from_str::<Value>(text).is_ok() => {
-                self.without_in_json("", text, without).into_bytes()
-            }
-            _ => return,
-        };
-        if kept != body {
-            request.body = match request.body_encoding {
-                BodyEncoding::Utf8 => String::from_utf8_lossy(&kept).into_owned(),
-                BodyEncoding::Base64 => STANDARD.encode(&kept),
-            };
-        }
-    }
+/// The texts that a page shows, each between two tags.
+fn texts(page: &str) -> Vec<String> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        let unseen = r"<script\b.*?</script\s*>|<style\b.*?</style\s*>|<!--.*?-->";
+        let tag = r#"</?[a-z!](?:"[^"]*"|'[^']*'|[^>"'])*>"#;
+        Regex::new(&format!("(?is){unseen}|{tag}")).expect("a valid pattern")
+    });
+    let texts = TAG.split(page).map(entity_decode);
+    let texts = texts.map(|it| it.split_whitespace().collect::<Vec<_>>().join(" "));
+    texts.filter(|it| !it.is_empty()).collect()
 }
 
 /// The fields of a form with parts: where each stands, its name and its value.
@@ -672,9 +556,14 @@ pub(super) fn held(
         let mut judged = match forged.unsure.is_empty() {
             true => judged,
             false => {
+                let them = if forged.unsure.len() > 1 {
+                    "them"
+                } else {
+                    "it"
+                };
                 let unsure = forged.unsure.join(", ");
                 let why = format!(
-                    "It took effect. Another site can do the same if it can know or choose {unsure}"
+                    "It took effect. Another site can do the same if it can know or choose {unsure}. Take {them} out of the request to see whether the server asks for {them}"
                 );
                 unclear(&why, judged)
             }

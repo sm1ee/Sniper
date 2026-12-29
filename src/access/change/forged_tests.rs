@@ -43,8 +43,6 @@ struct Me {
 /// What a server gets, and what it has.
 struct Asked<'a> {
     headers: &'a HeaderMap,
-    /// With its query.
-    path: &'a str,
     body: &'a str,
     me: &'a mut Me,
 }
@@ -141,7 +139,6 @@ impl Site {
                 };
                 let answer = shop(&mut Asked {
                     headers: &headers,
-                    path,
                     body: &body,
                     me: &mut its.lock().unwrap(),
                 });
@@ -299,14 +296,13 @@ async fn a_write_that_any_site_can_send() {
         (
             "a token that is looked at where it is",
             |it| {
-                let is_right = !it.body.contains("_token") || it.body.contains(TOKEN);
                 let its = it.header("x-csrf-token").to_string();
-                it.does(is_right && (its.is_empty() || its == TOKEN))
+                it.does(its.is_empty() || its == TOKEN)
             },
-            also(form("name=eve&_token=9f8e7d6c5b4b&_token=9f8e7d6c5b4b"), "x-csrf-token", "9f8e7d6c5b4b"),
+            also(form(NAME), "x-csrf-token", "9f8e7d6c5b4b"),
             Some(NONE),
             "high",
-            "It went without x-csrf-token, _token.",
+            "It went without x-csrf-token.",
             took_name,
         ),
         (
@@ -347,24 +343,6 @@ async fn a_write_that_any_site_can_send() {
             took_name,
         ),
         (
-            "a token in the JSON, and one in the address",
-            |it| {
-                let is_right = it.body == r#"{"user":{"name":"eve"},"n":12345678901234567890}"#;
-                it.does(is_right && it.path == "/me?of=7")
-            },
-            to(
-                typed(
-                    "application/json",
-                    r#"{"user":{"name":"eve","csrfToken":"x"},"n":12345678901234567890}"#,
-                ),
-                "/me?_csrf=9f8e7d6c5b4a&of=7",
-            ),
-            Some(NONE),
-            "high",
-            "It went as text/plain, without _csrf, csrfToken.",
-            took_name,
-        ),
-        (
             "a mutation of GraphQL",
             does,
             typed(
@@ -380,8 +358,7 @@ async fn a_write_that_any_site_can_send() {
             "a form with parts",
             |it| {
                 let is_right = it.header("content-type").ends_with("boundary=x1");
-                let has = it.body == "--x1\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\neve\r\n--x1--\r\n";
-                it.does(is_right && has)
+                it.does(is_right && it.body.contains("\r\n\r\nabc\r\n"))
             },
             typed(
                 "multipart/form-data; boundary=x1",
@@ -389,7 +366,7 @@ async fn a_write_that_any_site_can_send() {
             ),
             Some(NONE),
             "high",
-            "It went without csrf.",
+            "",
             took_name,
         ),
         // The cookie is enough, and the header is one that nobody asks for.
@@ -527,7 +504,12 @@ async fn a_write_that_any_site_can_send() {
 async fn a_write_that_no_other_site_can_send() {
     let shows: Shop = |it| it.shows();
     let does: Shop = |it| it.does(true);
-    let without = "It went without _token.";
+    let can_do = "It took effect. Another site can do the same if it can know or choose";
+    let take_out = "Take it out of the request to see whether the server asks for it";
+    let token = &*format!("{can_do} _token. {take_out}");
+    let key = &*format!("{can_do} page_key. {take_out}");
+    let take_out = "Take them out of the request to see whether the server asks for them";
+    let password = &*format!("{can_do} current_password, mfa_code. {take_out}");
     let twice = "sid=3f9a8b7c6d5e4f3a2b1c; guard=9f8e7d6c-5b4a-4f3a-8b1c-0d9e8f7a6b5c";
     let table: Vec<(&str, Shop, Shop, Write, &str, &str, &str)> = vec![
         (
@@ -538,21 +520,9 @@ async fn a_write_that_no_other_site_can_send() {
             },
             shows,
             form(WITH_TOKEN),
-            "refused",
-            "",
-            without,
-        ),
-        (
-            "a token that is asked for with another status",
-            |it| match it.body.contains(TOKEN) {
-                true => it.does(true),
-                false => StatusCode::BAD_REQUEST.into_response(),
-            },
-            shows,
-            form(WITH_TOKEN),
             "unclear",
-            "The write answers 400",
-            without,
+            token,
+            "",
         ),
         (
             "the Origin is looked at",
@@ -592,7 +562,7 @@ async fn a_write_that_no_other_site_can_send() {
                 write
             },
             "unclear",
-            "It took effect. Another site can do the same if it can know or choose page_key",
+            key,
             "HTTP has no Set-Cookie of guard, so whether a browser sends it from another site is not known.",
         ),
         // The page before it has it in a hidden field.
@@ -605,7 +575,7 @@ async fn a_write_that_no_other_site_can_send() {
             shows,
             form("name=eve&page_key=4f3a8b1c0d9e8f7a"),
             "unclear",
-            "It took effect. Another site can do the same if it can know or choose page_key",
+            key,
             "",
         ),
         (
@@ -617,7 +587,7 @@ async fn a_write_that_no_other_site_can_send() {
             shows,
             form("name=eve&current_password=hunter2&mfa_code=123456"),
             "unclear",
-            "It took effect. Another site can do the same if it can know or choose current_password, mfa_code",
+            password,
             "",
         ),
         (
@@ -786,7 +756,7 @@ async fn what_is_shown_once_or_only_quoted_is_no_finding() {
             },
             form("page_key=4f3a8b1c0d9e8f7a"),
             "unclear",
-            "It took effect. Another site can do the same if it can know or choose page_key",
+            "It took effect. Another site can do the same if it can know or choose page_key. Take it out of the request to see whether the server asks for it",
         ),
         // As Laravel does it with `back()->withInput()`, and Flask.
         (
@@ -1104,11 +1074,11 @@ async fn only_the_cookies_that_a_browser_sends_go_along() {
     write.headers[0].1 =
         "remember=5c4b3a29f8e7d6c5b4a3; sid=3f9a8b7c6d5e4f3a2b1c; team=blue; lang=en";
     let before = goes(site.asked(&write, true).await.unwrap());
-    let without = "It goes without x-team, _csrf, the cookie team, the cookie remember.";
+    let without = "It goes without x-team, the cookie team, the cookie remember.";
     assert_eq!(before.as_deref(), Some(without));
     assert!(site.app.sent().await.is_empty());
     let answer = site.asked(&write, false).await.unwrap();
-    let went = "It went without x-team, _csrf, the cookie team. The cookie remember is SameSite=Strict, so a browser does not send it from another site. HTTP has no Set-Cookie of lang";
+    let went = "It went without x-team, the cookie team. The cookie remember is SameSite=Strict, so a browser does not send it from another site. HTTP has no Set-Cookie of lang";
     assert_eq!(answer["verdict"], "changed", "{answer}");
     assert_eq!(answer["severity"], "high", "{answer}");
     let says = answer["went"].as_str().unwrap();
@@ -1118,7 +1088,7 @@ async fn only_the_cookies_that_a_browser_sends_go_along() {
     assert_eq!(headers["cookie"], "sid=3f9a8b7c6d5e4f3a2b1c; lang=en");
     assert!(headers.get("referer").is_none());
     assert_eq!(headers["sec-fetch-site"], "cross-site");
-    assert_eq!(headers["content-length"], "8");
+    assert_eq!(headers["content-length"], "16");
 }
 
 /// A server can keep a shop for each value of what stays behind: the write went to
@@ -1262,234 +1232,157 @@ async fn a_stopped_forgery_goes_out_no_second_time() {
 }
 
 /// A server that takes a field that is not there for all, as Prisma does with
-/// `id: undefined`, deleted every note for one. So only what HTTP has under a
-/// name against forgery stays behind.
+/// `id: undefined`, deleted every note for one, and one that saves a box that is not
+/// ticked turned its own check off. So nothing stays behind, also not a token.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_goes_out_with_what_it_is_about() {
+async fn a_write_goes_out_with_all_that_it_has() {
     let json = "application/json";
-    let share = "token=7d1f0a9c3b5e2864";
-    let row = r#"<form action="/shares/delete"><input type="hidden" name="token" value="7d1f0a9c3b5e2864"></form>"#;
-    let given = r#"<input type="hidden" name="_token" value="9f8e7d6c5b4a">"#;
-    let given_twice = r#"<input name='profile[_token]' type=hidden value='9f8e7d6c5b4a'>"#;
-    let meta = r#"<meta name="csrf-token" content="7d1f0a9c3b5e2864">"#;
-    let about = r#"<input type="hidden" name="_csrf" data-value="7d1f0a9c3b5e2864" value="1">"#;
-    let member = r#"<input type="hidden" name="member" value="cm5a1b2c30001qz8xk3f7d9e2">
-        <input type="hidden" name="member" value="4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c">"#;
-    // What the page has, what the request has beside its cookie, and the body
-    // with what goes out of it.
-    let table: Vec<(&str, Option<(&str, &str)>, &str, &str, &str)> = vec![
-        ("", None, FORM, "note=cm5a1b2c30001qz8xk3f7d9e2", ""),
+    let table = [
         (
-            given,
-            None,
+            "/me?_csrf=9f8e7d6c5b4a&of=7",
             FORM,
             "note=cm5a1b2c30001qz8xk3f7d9e2&_token=9f8e7d6c5b4a",
-            "&_token=9f8e7d6c5b4a",
+        ),
+        ("/me", FORM, "session=9f8e7d6c5b4a"),
+        (
+            "/me",
+            FORM,
+            "timeout=60&csrf_protection=1&csrf_trusted_origins=https%3A%2F%2Fa.example.com",
         ),
         (
-            "",
-            None,
+            "/me",
             json,
-            r#"{"notes":["507f1f77bcf86cd799439011"],"state":"deleted"}"#,
-            "",
+            r#"{"csrf_protection": true, "csrf_trusted_origins": ["https://a.example.com"], "csrfToken":"x","n":12345678901234567890}"#,
         ),
         (
-            member,
-            None,
-            FORM,
-            "member=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c",
-            "",
-        ),
-        (
-            "",
-            None,
-            FORM,
-            "target=https%3A%2F%2Fhooks.example.org%2Fa1B2c3D4e5F6g7H8i9J0k1",
-            "",
-        ),
-        (
-            "",
-            None,
-            FORM,
-            "user%5Bpassword%5D=Evil12345&user%5Bpassword_confirmation%5D=Evil12345",
-            "",
-        ),
-        // A token that is what the write is about: of a share, an invitation, an
-        // app, the sign-in of another device, a cart.
-        ("", None, FORM, share, ""),
-        (row, None, FORM, share, ""),
-        (about, None, FORM, share, ""),
-        (
-            given,
-            None,
-            json,
-            r#"{"inviteToken":"7d1f0a9c3b5e2864"}"#,
-            "",
-        ),
-        (given, None, FORM, "_token=7d1f0a9c3b5e2864", ""),
-        (
-            "",
-            Some((
-                "cookie",
-                "sid=3f9a8b7c6d5e4f3a2b1c; cart_token=7d1f0a9c3b5e2864",
-            )),
-            FORM,
-            "cart_token=7d1f0a9c3b5e2864",
-            "",
-        ),
-        (
-            "",
-            Some((
-                "cookie",
-                "sid=3f9a8b7c6d5e4f3a2b1c; cart=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c",
-            )),
-            FORM,
-            "cart=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c",
-            "",
-        ),
-        ("", None, FORM, "session=3f9a8b7c6d5e4f3a2b1c", ""),
-        (
-            "",
-            Some(("x-cart-token", "7d1f0a9c3b5e2864")),
-            FORM,
-            share,
-            "",
-        ),
-        // The same beside one that is against forgery, or as one.
-        (
-            given,
-            None,
-            FORM,
-            "_token=9f8e7d6c5b4a&token=7d1f0a9c3b5e2864",
-            "_token=9f8e7d6c5b4a&",
-        ),
-        (
-            given_twice,
-            None,
-            FORM,
-            "profile%5Bname%5D=eve&profile%5B_token%5D=9f8e7d6c5b4a",
-            "&profile%5B_token%5D=9f8e7d6c5b4a",
-        ),
-        (
-            meta,
-            None,
-            FORM,
-            "name=eve&token=7d1f0a9c3b5e2864",
-            "&token=7d1f0a9c3b5e2864",
-        ),
-        (
-            "",
-            Some(("x-csrf-token", "7d1f0a9c3b5e2864")),
-            FORM,
-            "name=eve&token=7d1f0a9c3b5e2864",
-            "&token=7d1f0a9c3b5e2864",
-        ),
-        (
-            "",
-            Some((
-                "cookie",
-                "sid=3f9a8b7c6d5e4f3a2b1c; XSRF-TOKEN=7d1f0a9c%2F3b5e2864",
-            )),
-            FORM,
-            "name=eve&token=7d1f0a9c/3b5e2864",
-            "&token=7d1f0a9c/3b5e2864",
+            "/me",
+            "multipart/form-data; boundary=x1",
+            "--x1\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\nabc\r\n--x1--\r\n",
         ),
     ];
-    let all = table
-        .into_iter()
-        .map(|(page, has, kind, body, out)| async move {
-            let site = Site::with(|it| it.does(true), |it| it.shows()).await;
-            let html = [("content-type", "text/html")];
-            site.captured("/team", &[("cookie", ADA)], &html, page)
-                .await;
-            site.captured("/login", &[], &[("set-cookie", NONE)], "")
-                .await;
-            site.captured("/me", &[("cookie", ADA)], &[], "").await;
-            let mut write = typed(kind, body);
-            match has {
-                Some(("cookie", cookie)) => write.headers[0].1 = cookie,
-                Some((name, value)) => write = also(write, name, value),
-                None => {}
-            }
-            let answer = site.asked(&write, false).await.unwrap();
-            let writes = site.writes();
-            assert_eq!(writes.len(), 1, "{body}: {answer}");
-            let went = body.replace(out, "");
-            (writes[0].2 != went).then(|| format!("{body}\n  went {}: {answer}", writes[0].2))
-        });
-    let wrong = futures_util::future::join_all(all).await;
-    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let all = table.map(|(path, kind, body)| async move {
+        let site = Site::with(|it| it.does(true), |it| it.shows()).await;
+        site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+            .await;
+        // The session is what the app has against forgery too.
+        let write = to(
+            also(typed(kind, body), "x-csrf-token", "9f8e7d6c5b4a"),
+            path,
+        );
+        let answer = site.asked(&write, false).await.unwrap();
+        let writes = site.writes();
+        let went = writes.iter().map(|it| (&*it.1, &*it.2));
+        assert_eq!(went.collect::<Vec<_>>(), [(path, body)], "{answer}");
+        let without = "without x-csrf-token.";
+        assert!(answer["went"].as_str().unwrap().ends_with(without));
+    });
+    futures_util::future::join_all(all).await;
 }
 
+/// The value that is there against forgery has any name and any form, so what is
+/// not known to be harmless leaves a doubt.
 #[test]
-fn what_is_a_token_and_what_is_not() {
-    #[derive(Debug, PartialEq)]
-    enum Way {
-        Out,
-        Unsure,
-        Stays,
-    }
-    use Way::*;
-    let known = Known {
-        against: ["9f8e7d6c5b4a"].map(String::from).into(),
-        cookies: ["7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", "ada"]
-            .map(String::from)
-            .into(),
-        hidden: ["4f3a8b1c0d9e8f7a"].map(String::from).into(),
-    };
-    let random = "aB3dE5fG7hJ9kL2mN4pQ6rS8";
-    for (name, value, expected) in [
-        ("csrf", "1", Out),
-        ("csrf_id", "1", Out),
-        ("__RequestVerificationToken", "x", Out),
-        ("authenticity_token", "x", Out),
-        ("_token", "9f8e7d6c5b4a", Out),
-        ("profile[_token]", "9f8e7d6c5b4a", Out),
-        // HTTP does not have it under such a name: it can be of a share.
-        ("token", "7d1f0a9c3b5e", Unsure),
-        ("profile[_token]", "7d1f0a9c3b5e", Unsure),
-        ("inviteToken", "7d1f0a9c3b5e", Unsure),
-        ("_wpnonce", "a1b2c3d4e5", Unsure),
-        ("state", "7d1f0a9c3b5e", Unsure),
-        // Words, and what the write is about.
-        ("state", "cancelled", Stays),
-        ("state", "in transit 2", Stays),
-        ("token", "12", Stays),
-        ("name", "eve", Stays),
-        ("email", "eve2026@example.com", Stays),
-        ("user_id", "7a6b5c4d1e2f4a3b8c9d0e1f", Stays),
-        ("item", "0f8e7d6c-5b4a-4f3a-8b1c-0d9e8f7a6b5c", Stays),
-        ("at", "2026-12-29T10:15:00Z", Stays),
-        // Random, or given with the page or in a cookie.
-        ("guard", random, Unsure),
-        ("guard", "4f3a8b1c0d9e8f7a", Unsure),
-        ("order_id", "4f3a8b1c0d9e8f7a", Stays),
-        ("session_id", "7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", Unsure),
-        ("name", "ada", Stays),
-        // The names of things in a database, and a place that anybody can choose.
-        ("order", "507f1f77bcf86cd799439011", Stays),
-        ("note", "cm5a1b2c30001qz8xk3f7d9e2", Unsure),
+fn what_a_page_of_another_site_may_not_know() {
+    let hex = "5f4dcc3b5aa765d61d8327deb882cf99";
+    for (name, value) in [
+        // Of Joomla, WooCommerce, JSF, Liferay, Jenkins, SharePoint, Moodle, Magento,
+        // Yahoo and TYPO3, and one that has digits alone.
+        (hex, "1"),
+        ("security", "a1b2c3d4e5"),
         (
-            "target",
-            "https://hooks.example.org/a1B2c3D4e5F6g7H8i9J0k1",
-            Unsure,
+            "javax.faces.ViewState",
+            "-4861297398127389421:7738412093847120934",
         ),
-        // What only the person knows, and a new one that anybody can choose.
-        ("password", "hunter2", Unsure),
-        ("old_pwd", "hunter2", Unsure),
-        ("new_password", "hunter2", Stays),
-        ("passwordConfirm", "hunter2", Stays),
-        ("otp", "123456", Unsure),
-        ("smsCode", "1234", Unsure),
-        ("enable_2fa", "false", Stays),
-        ("zipcode", "12345", Stays),
+        ("p_auth", "x7RkQ2bV"),
+        ("Jenkins-Crumb", hex),
+        (
+            "__REQUESTDIGEST",
+            "0x4B1D3C9A7E5F,29 Dec 2026 10:00:00 -0000",
+        ),
+        ("sesskey", "KjHgTrEwQz"),
+        ("form_key", "KqWmZtYbNcRdSfGh"),
+        (".crumb", "LpF9xTq2WzB"),
+        ("__trustedProperties", r#"{"name":1}d0b5a1c2e3f4a5b6c7d8"#),
+        ("authkey", "847362910482"),
+        ("atl_token", "B7ZQ-JUNR-9XPN-4XTC|e57f5a2b9c1d4e6f|lin"),
+        ("ccm_token", "1798550000:0cc175b9c0f1b6a831c399e269772661"),
+        ("__VIEWSTATE", "/wEPDwUKMTY1NDU2MTA1MmRkQ3J5cHRv"),
+        ("ticket", "ST-48213-hGc2Kq9"),
+        ("note", "cm5a1b2c30001qz8xk3f7d9e2"),
+        ("item", "0f8e7d6c-5b4a-4f3a-8b1c-0d9e8f7a6b5c"),
+        ("order", "10000001"),
+        // What only the person knows.
+        ("password", "hunter2"),
+        ("old_pwd", "Hunter 2"),
+        ("otp", "123456"),
+        ("smsCode", "1234"),
     ] {
-        let came = match known.is_token(name, value) {
-            true => Out,
-            false if known.is_unsure(name, value) => Unsure,
-            false => Stays,
-        };
-        assert_eq!(came, expected, "{name}={value}");
+        assert!(!may_know(name, value), "{name}={value}");
     }
+    for (name, value) in [
+        ("csrf", "1"),
+        ("name", "eve"),
+        ("name", "Lovelace"),
+        ("name", "이브 러브레이스2026"),
+        ("email", "eve2026@example.com"),
+        ("state", "cancelled"),
+        ("state", "IN_PROGRESS"),
+        ("theme", "dark-mode/high-contrast"),
+        ("bio", "I like JavaScript, and long walks (since 1998)!"),
+        ("address", "14 Main Street, Springfield"),
+        ("phone", "+82 10-1234-9999"),
+        ("phone", "010-1234-9999"),
+        ("price", "-12500.99"),
+        ("on", "2026-12-29"),
+        ("at", "2026-12-29T10:15:00.123+09:00"),
+        ("url", "https://hooks.example.org/a1B2c3D4e5F6g7H8i9J0k1"),
+        ("server", "192.168.100.200"),
+        ("roles", r#"["member","admin"]"#),
+        ("new_password", "Evil12345"),
+        ("passwordConfirm", "Evil12345"),
+        ("enable_2fa", "false"),
+        ("zipcode", "12345"),
+    ] {
+        assert!(may_know(name, value), "{name}={value}");
+    }
+}
+
+/// What the page shows, or the address has, is what the write is about. A token
+/// stands where nobody sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_that_is_shown_leaves_no_doubt() {
+    let id = "cm5a1b2c30001qz8xk3f7d9e2";
+    let shown = [
+        ("/team", format!("<li>Eve ({id})</li>")),
+        (&*format!("/teams/{id}/edit?x=1"), String::new()),
+    ];
+    let hidden = [
+        (
+            "/team",
+            format!(r#"<input type="hidden" name="k" value="{id}">"#),
+        ),
+        (
+            "/team",
+            format!(r#"<a title="a > b" data-k="{id}">Eve</a>"#),
+        ),
+        (
+            "/team",
+            format!(r#"<script>k = "<b>{id}</b>"</script><!-- <b>{id}</b> -->"#),
+        ),
+        ("/team", format!("<li>{id}9</li>")),
+        (&*format!("/team?k={id}"), String::new()),
+    ];
+    let shown = shown.iter().map(|it| (it, "changed"));
+    let all = shown.chain(hidden.iter().map(|it| (it, "unclear")));
+    let all = all.map(|((path, page), verdict)| async move {
+        let site = Site::with(|it| it.does(true), |it| it.shows()).await;
+        let html = [("content-type", "text/html")];
+        site.captured(path, &[("cookie", ADA)], &html, page).await;
+        site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+            .await;
+        let write = form("name=eve&member=cm5a1b2c30001qz8xk3f7d9e2");
+        let answer = site.asked(&write, false).await.unwrap();
+        assert_eq!(answer["verdict"], verdict, "{path} {page}: {answer}");
+    });
+    futures_util::future::join_all(all).await;
 }

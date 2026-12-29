@@ -841,7 +841,7 @@ fn is_time(value: &str) -> bool {
 // shortcut: JSON, forms and the variables of GraphQL, add what stands in the text
 // of a mutation when somebody meets one that says "Unchanged" for a value that
 // stood there.
-fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
+fn every_value(write: &EditableRequest) -> Vec<Leaf> {
     let body = write.body_bytes();
     let mut found = Vec::new();
     if is_form(write) {
@@ -863,6 +863,12 @@ fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
         let fields = forged::parts(&body, &kind).into_iter();
         found.extend(fields.map(|(_, name, value)| (name, value)));
     }
+    found
+}
+
+/// Those that a look can show.
+fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
+    let mut found = every_value(write);
     found.retain(|(name, _)| name != "_method" && !is_against_forgery(name));
     found
 }
