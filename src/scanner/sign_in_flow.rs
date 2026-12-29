@@ -7,11 +7,13 @@ use url::Url;
 
 use super::{
     host_is_loopback, location_for_line, make_finding, origin_is_same_site,
-    response_is_snipers_own, session_token_value_looks_sensitive, truncate_evidence,
-    ScannerFinding, Severity,
+    response_is_snipers_own, session_token_value_has_enough_signal,
+    session_token_value_looks_sensitive, truncate_evidence, ScannerFinding, Severity,
 };
 use crate::{
-    model::TransactionRecord, scope::is_host_in_scope, service_map::path_group,
+    model::TransactionRecord,
+    scope::{host_without_port, is_host_in_scope},
+    service_map::path_group,
     store::TransactionStore,
 };
 
@@ -100,9 +102,10 @@ pub(super) fn code_sent(
     (include, exclude): (&[String], &[String]),
 ) -> Option<ScannerFinding> {
     let sent = query_of(&record.path);
-    let state = sent.get("state")?;
-    if !session_token_value_looks_sensitive("code", sent.get("code")?)
-        || !session_token_value_looks_sensitive("state", state)
+    let (code, state) = (sent.get("code")?, sent.get("state")?);
+    if !session_token_value_looks_sensitive("code", code)
+        // It can be JSON, and has to be one that no other sign-in shares.
+        || !session_token_value_has_enough_signal(state)
         || host_is_loopback(&record.host)
         || !include.is_empty() && is_host_in_scope(&record.host, include, exclude)
     {
@@ -125,6 +128,16 @@ pub(super) fn code_sent(
     let (asked, back) = (asked.first()?, backs.first()?);
     let host = back.host_str()?;
     if !is_host_in_scope(host, include, exclude) {
+        return None;
+    }
+    // A back end that signed in can send the browser on with a code of its own.
+    let came_back = |it: &TransactionRecord| {
+        host_without_port(&it.host).eq_ignore_ascii_case(host) && it.path.contains("code=") && {
+            let sent = query_of(&it.path);
+            sent.get("code") == Some(code) && sent.get("state") == Some(state)
+        }
+    };
+    if store.earlier(record, 5_000, 1, came_back).is_empty() {
         return None;
     }
     let path = path_group(back.path()).unwrap_or_else(|| back.path().to_string());
@@ -265,41 +278,68 @@ mod tests {
         let sign_in = || asked(IDP, BACK, STATE);
         let accept = |kind| ("Accept", kind);
         let page = accept("text/html,application/xhtml+xml");
+        let came_back = || get("shop.example.com", TAKEN, PAGE);
+        const JSON: &str = "%7B%22csrf%22%3A%22Zk29vQmX7pLr%22%2C%22next%22%3A%22%2Fhome%22%7D";
+        let with_json = TAKEN.replace(STATE, JSON);
         for (why, rows, count) in [
             (
                 "a redirect took it on",
-                vec![sign_in(), get(OTHER, TAKEN, PAGE)],
+                vec![sign_in(), came_back(), get(OTHER, TAKEN, PAGE)],
                 1,
             ),
             (
                 "a browser that says less",
-                vec![sign_in(), get(OTHER, TAKEN, page)],
+                vec![sign_in(), came_back(), get(OTHER, TAKEN, page)],
                 1,
             ),
             (
-                "past where it belongs",
+                "a state in JSON",
                 vec![
-                    sign_in(),
-                    get("shop.example.com", TAKEN, PAGE),
-                    get(OTHER, TAKEN, PAGE),
+                    asked(IDP, BACK, JSON),
+                    get("shop.example.com", &with_json, PAGE),
+                    get(OTHER, &with_json, PAGE),
                 ],
                 1,
             ),
-            // Where it was asked to go, or a page of the same site.
+            // The back end that signed in made a code of its own.
             (
-                "its own site",
-                vec![sign_in(), get("shop.example.com", TAKEN, PAGE)],
+                "another code came back",
+                vec![
+                    sign_in(),
+                    get("shop.example.com", &TAKEN.replace("4a7d", "b91c"), PAGE),
+                    get(OTHER, TAKEN, PAGE),
+                ],
                 0,
             ),
             (
+                "nothing came back",
+                vec![sign_in(), get(OTHER, TAKEN, PAGE)],
+                0,
+            ),
+            (
+                "it came back with another state",
+                vec![
+                    sign_in(),
+                    get("shop.example.com", &TAKEN.replace("Zk29", "Hd81"), PAGE),
+                    get(OTHER, TAKEN, PAGE),
+                ],
+                0,
+            ),
+            // Where it was asked to go, or a page of the same site.
+            ("its own site", vec![sign_in(), came_back()], 0),
+            (
                 "a host beside it",
-                vec![sign_in(), get("www.example.com:8443", TAKEN, PAGE)],
+                vec![
+                    sign_in(),
+                    came_back(),
+                    get("www.example.com:8443", TAKEN, PAGE),
+                ],
                 0,
             ),
             // Who made the code has it.
             (
                 "the identity provider",
-                vec![sign_in(), get("sso.example.org", TAKEN, PAGE)],
+                vec![sign_in(), came_back(), get("sso.example.org", TAKEN, PAGE)],
                 0,
             ),
             (
@@ -307,6 +347,7 @@ mod tests {
                 vec![
                     asked(IDP, "https://files.example.net/in", STATE),
                     sign_in(),
+                    came_back(),
                     get(OTHER, TAKEN, PAGE),
                 ],
                 0,
@@ -320,26 +361,34 @@ mod tests {
                 0,
             ),
             // No captured sign-in says where it belongs.
-            ("no sign-in", vec![get(OTHER, TAKEN, PAGE)], 0),
+            ("no sign-in", vec![came_back(), get(OTHER, TAKEN, PAGE)], 0),
             (
                 "one of another state",
-                vec![asked(IDP, BACK, "Hd81kWnB5tYc"), get(OTHER, TAKEN, PAGE)],
+                vec![
+                    asked(IDP, BACK, "Hd81kWnB5tYc"),
+                    came_back(),
+                    get(OTHER, TAKEN, PAGE),
+                ],
                 0,
             ),
             (
                 "one that came later",
-                vec![get(OTHER, TAKEN, PAGE), sign_in()],
+                vec![came_back(), get(OTHER, TAKEN, PAGE), sign_in()],
                 0,
             ),
             // A script of the app hands the code to the API that takes it.
             (
                 "a fetch",
-                vec![sign_in(), get(OTHER, TAKEN, ("Sec-Fetch-Mode", "cors"))],
+                vec![
+                    sign_in(),
+                    came_back(),
+                    get(OTHER, TAKEN, ("Sec-Fetch-Mode", "cors")),
+                ],
                 0,
             ),
             (
                 "what does not say",
-                vec![sign_in(), get(OTHER, TAKEN, accept("*/*"))],
+                vec![sign_in(), came_back(), get(OTHER, TAKEN, accept("*/*"))],
                 0,
             ),
             // No code of a sign-in.
@@ -347,6 +396,7 @@ mod tests {
                 "a coupon",
                 vec![
                     sign_in(),
+                    get("shop.example.com", "/go?code=1042&state=Zk29vQmX7pLr", PAGE),
                     get(OTHER, "/go?code=1042&state=Zk29vQmX7pLr", PAGE),
                 ],
                 0,
@@ -355,25 +405,31 @@ mod tests {
                 "a state that others have too",
                 vec![
                     asked(IDP, BACK, "1"),
+                    get(
+                        "shop.example.com",
+                        "/go?code=4a7d1ed414474e40&state=1",
+                        PAGE,
+                    ),
                     get(OTHER, "/go?code=4a7d1ed414474e40&state=1", PAGE),
                 ],
                 0,
             ),
             (
                 "an app on this computer",
-                vec![sign_in(), get("127.0.0.1:4000", TAKEN, PAGE)],
+                vec![sign_in(), came_back(), get("127.0.0.1:4000", TAKEN, PAGE)],
                 0,
             ),
             // The person says that it is a part of the same target, or that the app is none.
             (
                 "in Scope as well",
-                vec![sign_in(), get("cdn.example.edu", TAKEN, PAGE)],
+                vec![sign_in(), came_back(), get("cdn.example.edu", TAKEN, PAGE)],
                 0,
             ),
             (
                 "an app outside Scope",
                 vec![
                     asked(IDP, "https://blog.example.net/back", STATE),
+                    get("blog.example.net", TAKEN, PAGE),
                     get("a.example.edu", TAKEN, PAGE),
                 ],
                 0,
@@ -384,7 +440,7 @@ mod tests {
         let mut by_hand = get(OTHER, TAKEN, PAGE);
         by_hand.notes = vec![crate::model::REPLAY_NOTE.into()];
         assert!(
-            codes_sent(&[sign_in(), by_hand]).is_empty(),
+            codes_sent(&[sign_in(), came_back(), by_hand]).is_empty(),
             "the person sent it"
         );
     }
@@ -397,8 +453,11 @@ mod tests {
             STATE,
         );
         let next = TAKEN.replace("4a7d1ed4", "91c0be37");
+        let came_back = |taken| get("shop.example.com", taken, PAGE);
         let found = codes_sent(&[
             sign_in,
+            came_back(TAKEN),
+            came_back(&next),
             get("files.example.net", TAKEN, PAGE),
             get("files.example.net", &next, PAGE),
             get("a.example.edu", &next, PAGE),
@@ -416,7 +475,8 @@ mod tests {
         // The code alone signs nobody in there.
         let mut sign_in = asked("login.example.org", "https://shop.example.com/", STATE);
         sign_in.path += "&code_challenge=9pQ2";
-        let found = codes_sent(&[sign_in, get("files.example.net", TAKEN, PAGE)]);
+        let there = get("files.example.net", TAKEN, PAGE);
+        let found = codes_sent(&[sign_in, came_back(TAKEN), there]);
         assert_eq!(found[0].severity, Severity::Low);
     }
 }

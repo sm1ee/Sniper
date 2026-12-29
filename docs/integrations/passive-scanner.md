@@ -247,10 +247,10 @@ its subprotocol is not listed, nor is one that Sniper sent.
 The `auth` rule also reads the first request of an OAuth sign-in: one without `state`, PKCE
 or `nonce`, one that goes back over HTTP, and one that returns the token in the
 address. `Sign-in code sent to another site` is **Medium**, or **Low** with PKCE: a
-browser took the `code` to another site than the `redirect_uri` of the captured
-sign-in with the same `state`. A script that hands the code on does not count, nor do
-the identity provider and hosts in a Scope that you set. Requests you send from Sniper
-do not count.
+browser took the `code` that had come back to the `redirect_uri` of a captured sign-in
+to another site, with the same `state`. A script that hands the code on does not count,
+nor do the identity provider and hosts in a Scope that you set. Requests you send from
+Sniper do not count.
 
 ## `call` operations
 
