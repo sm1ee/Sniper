@@ -134,11 +134,11 @@ fn says(sent: &SentAtOnce, seen: &Judged, look: &Look) -> String {
 
 fn what_changed(seen: &Judged, look: &Look) -> String {
     match seen.verdict {
-        Outcome::Changed => {}
-        Outcome::Unchanged => {
+        Outcome::Unchanged if seen.changes.is_empty() => {
             let at = look.operation.as_ref().unwrap_or(&look.path);
             return format!("{at} shows no change");
         }
+        Outcome::Changed | Outcome::Unchanged => {}
         _ => return format!("Unclear: {}", seen.why.as_deref().unwrap_or_default()),
     }
     // A number that went up or down says more than a line that came.
@@ -146,8 +146,11 @@ fn what_changed(seen: &Judged, look: &Look) -> String {
         |value: &Option<String>| value.as_ref().is_some_and(|it| it.parse::<f64>().is_ok());
     let mut changes: Vec<_> = seen.changes.iter().collect();
     changes.sort_by_key(|it| match (&it.old, &it.new) {
-        (Some(_), Some(_)) => !(is_number(&it.old) && is_number(&it.new)) as u8,
-        _ => 2,
+        (Some(_), Some(_)) if is_number(&it.old) && is_number(&it.new) => {
+            it.by_itself.is_some() as u8
+        }
+        (Some(_), Some(_)) => 2,
+        _ => 3,
     });
     let said = changes.iter().take(MOST_SAID).map(|it| line(it));
     let said = said.collect::<Vec<_>>().join(", ");
@@ -157,15 +160,43 @@ fn what_changed(seen: &Judged, look: &Look) -> String {
     }
 }
 
+/// Adds the numbers that change by themselves too: one that went further than it
+/// does by itself has the requests in it, and any other is told where nothing
+/// else is, as no change would be wrong.
+fn with_moved(judged: Option<Judged>, moved: Vec<Moved>) -> Judged {
+    // Two steps of 0.1 are not the same in a float.
+    let went = |it: &Moved| (it.now - it.by_itself).abs() > 1e-6;
+    let (further, steady): (Vec<_>, Vec<_>) = moved.into_iter().partition(went);
+    let numbers = |these: Vec<Moved>| these.into_iter().map(|it| it.seen).collect::<Vec<_>>();
+    match judged {
+        Some(judged) if further.is_empty() || judged.verdict == Outcome::Changed => {
+            let mut judged = judged;
+            judged.changes.extend(numbers(further));
+            judged
+        }
+        None if further.is_empty() => Judged {
+            verdict: Outcome::Unchanged,
+            ..Judged::changed(numbers(steady))
+        },
+        _ => Judged::changed(numbers(further)),
+    }
+}
+
 /// As `changeLine` in web/check-change.js.
-pub(super) fn line(Seen { at, old, new }: &Seen) -> String {
+pub(super) fn line(change: &Seen) -> String {
+    let Seen { at, old, new, .. } = change;
     let at = if at.is_empty() { "body" } else { at };
     let short = |value: &str| match value.char_indices().nth(LONGEST_SAID) {
         Some((end, _)) => format!("{}…", &value[..end]),
         None => value.to_string(),
     };
     match (old.as_deref(), new.as_deref()) {
-        (Some(old), Some(new)) => format!("{at}: {} → {}", short(old), short(new)),
+        (Some(old), Some(new)) => {
+            let by_itself = change.by_itself.iter();
+            let by_itself = by_itself.map(|it| format!(", by itself {it} each time"));
+            let by_itself: String = by_itself.collect();
+            format!("{at}: {} → {}{by_itself}", short(old), short(new))
+        }
         (Some(old), None) => format!("{at}: {} is gone", short(old)),
         (_, new) => format!("{at}: {} is new", short(new.unwrap_or_default())),
     }
@@ -246,7 +277,8 @@ async fn go(sends: Vec<AtOnceRequest>, looking: &mut Looking) -> (Option<SentAtO
     // what tells.
     tokio::time::sleep(LATER).await;
     let judge = move |looks: [&TransactionRecord; 3]| {
-        seen(looks, &values).unwrap_or_else(|| Judged::new(Outcome::Unchanged, None))
+        let (judged, moved) = seen(looks, &values);
+        with_moved(judged, moved)
     };
     let seen = looking.after(&before, judge).await;
     (Some(sent), seen)

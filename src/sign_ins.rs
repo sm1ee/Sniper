@@ -1432,6 +1432,11 @@ fn subject(pair: &Pair) -> Option<serde_json::Value> {
     claims(pair)?.remove("sub")
 }
 
+/// Whom the tokens of a request name.
+pub(crate) fn subjects_of(headers: &[HeaderRecord]) -> BTreeSet<String> {
+    subjects(&identity(headers))
+}
+
 fn subjects(pairs: &BTreeSet<Pair>) -> BTreeSet<String> {
     let subjects = pairs.iter().filter_map(subject);
     subjects.map(|it| it.to_string()).collect()

@@ -55,6 +55,7 @@ async fn shop(
         let (does, answer) = match &*of {
             "/orders/asks" => (false, refused(StatusCode::FORBIDDEN)),
             "/orders/says" => (false, done()),
+            "/orders/cached-too" => (false, refused(StatusCode::FORBIDDEN)),
             "/graphql" => (is_admin, done()),
             "/orders/queue" => (true, queued()),
             "/orders/never" => (false, queued()),
@@ -68,13 +69,22 @@ async fn shop(
         return answer;
     }
     let mut is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
-    if is_changed && matches!(&*path, "/orders/later" | "/orders/queue") {
+    if is_changed
+        && matches!(
+            &*path,
+            "/orders/later" | "/orders/queue" | "/orders/expires"
+        )
+    {
         is_changed = std::mem::replace(&mut shop.is_seen, true);
     }
     let order = |status: &str| {
         let now = Utc::now().to_rfc3339();
         Json(json!({ "id": 7, "owner": "ada", "status": status, "views": at, "now": now }))
             .into_response()
+    };
+    let old = |name: &'static str, value: &'static str| {
+        let old = json!({ "id": 7, "status": "open" });
+        ([(name, value)], Json(old)).into_response()
     };
     match &*path {
         _ if cookie != Some(ADA) => refused(StatusCode::UNAUTHORIZED),
@@ -86,6 +96,15 @@ async fn shop(
             let login = json!({ "access_token": "7d1f0a9c3b5e2864" });
             Json(json!({ "id": 7, "status": "cancelled", "by": BOB, "login": login }))
                 .into_response()
+        }
+        // What stands in front of the app has kept the page, and says so or not.
+        "/orders/cached" | "/orders/cached-too" => old("x-cache", "Hit from cache"),
+        "/orders/kept" => old("cache-control", "public, max-age=60"),
+        // The next look finds it gone from there.
+        "/orders/expires" if !is_changed => old("age", "1"),
+        "/orders/expires" => {
+            let new = json!({ "id": 7, "status": "cancelled" });
+            ([("x-cache", "MISS")], Json(new)).into_response()
         }
         _ if is_changed => order("cancelled"),
         _ => order("open"),
@@ -205,6 +224,39 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             Some(accepted),
             json!([]),
         ),
+        // An old page shows no change whatever the write did.
+        (
+            "PUT",
+            "cached",
+            "cancelled",
+            "unclear",
+            Some("The look came from a cache"),
+            json!([]),
+        ),
+        (
+            "PUT",
+            "cached-too",
+            "cancelled",
+            "unclear",
+            Some("The look came from a cache"),
+            json!([]),
+        ),
+        (
+            "PUT",
+            "kept",
+            "cancelled",
+            "unclear",
+            Some("The look can come from a cache"),
+            json!([]),
+        ),
+        (
+            "PUT",
+            "expires",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
         ("PUT", "says", "open", "unclear", Some(stood), json!([])),
         ("PATCH", "asks", "open", "unclear", Some(stood), json!([])),
         (
@@ -241,7 +293,8 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
         let rows = app.sent().await;
         let all = match (verdict, name) {
             ("not_sent", _) => 1,
-            ("unchanged", _) | (_, "later" | "queue" | "never") => 5,
+            ("unchanged", _) | (_, "later" | "queue" | "never" | "expires") => 5,
+            (_, "cached" | "cached-too" | "kept") => 5,
             _ => 4,
         };
         assert_eq!(rows.len() - sent, all, "{path}: {answer}");
@@ -666,6 +719,34 @@ fn a_change_is_told_from_what_changes_by_itself() {
             None,
             vec!["line 2"],
         ),
+        // The write, or what else goes out, is counted too.
+        (
+            [r#"{"v":1}"#, r#"{"v":2}"#, r#"{"v":5}"#],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
+        // That is more than it changes by itself.
+        (
+            [r#"{"left":498}"#, r#"{"left":497}"#, r#"{"left":96}"#],
+            &nothing,
+            Unclear,
+            Some("The owner's own answers differ"),
+            vec!["left"],
+        ),
+        // No amount.
+        (
+            [
+                r#"{"id":7,"trace_id":5}"#,
+                r#"{"id":7,"trace_id":9}"#,
+                r#"{"id":7,"trace_id":310}"#,
+            ],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
         // A time alone, as a text and as a number.
         (
             [
@@ -842,11 +923,31 @@ fn a_time_that_is_sent_is_not_how_long_the_answer_took() {
 }
 
 #[test]
+fn a_number_is_the_same_however_it_is_written() {
+    for (one, other, same) in [
+        ("1000", "1000.0", true),
+        ("1000", "\"1000.00\"", true),
+        ("-0.50", "-0.5", true),
+        ("0", "0.00", true),
+        ("100", "1", false),
+        ("1.5", "1.05", false),
+        // A script reads both as one number, and they are two accounts.
+        ("9007199254740993", "9007199254740992.0", false),
+        ("\"v1.0\"", "\"v1\"", false),
+        ("\"1.0.0\"", "\"1.0\"", false),
+        ("true", "1", false),
+    ] {
+        assert_eq!(is_same(one, other), same, "{one} {other}");
+        assert_eq!(is_same(other, one), same, "{other} {one}");
+    }
+}
+
+#[test]
 fn a_value_that_stood_there_shows_no_write() {
     let look = answered(
         200,
         "application/json",
-        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"]}"#,
+        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"],"price":"10.00"}"#,
     );
     let mut form = sends(&Value::Null);
     form.headers.push(crate::model::HeaderRecord {
@@ -859,6 +960,7 @@ fn a_value_that_stood_there_shows_no_write() {
         (json!({ "status": "open" }), true),
         (json!({ "order": { "status": "open", "id": 7 } }), true),
         (json!({ "status": "open", "tags": ["old"] }), false),
+        (json!({ "price": 10 }), true),
         // By another name.
         (json!({ "state": "open" }), true),
         (json!({ "is_admin": true }), false),

@@ -16,10 +16,11 @@
     return more ? `${line.replace(/\.$/, "")}. ${more}` : line;
   }
 
-  function changeLine({ at, old, new: now }) {
+  function changeLine({ at, old, new: now, by_itself }) {
     const what = at || "body";
     if (old === undefined) return `${what}: ${now} is new`;
-    return now === undefined ? `${what}: ${old} is gone` : `${what}: ${old} → ${now}`;
+    if (now === undefined) return `${what}: ${old} is gone`;
+    return `${what}: ${old} → ${now}${by_itself ? `, by itself ${by_itself} each time` : ""}`;
   }
 
   // The rows as they went: "Look 1 · 200", "Look 2 · 200", "Write · 403".
@@ -28,7 +29,7 @@
     return sent.map(({ does, status }) => `${does === "look" ? `Look ${looks += 1}` : "Write"} · ${status ?? "no answer"}`);
   }
 
-  // A text is typed as it is, and anything else as JSON.
+  // A text is typed as it is, and anything else as JSON, also where no value is known.
   function typed(text, was) {
     if (typeof was === "string") return text;
     try { return JSON.parse(text); } catch { return text; }
@@ -71,10 +72,13 @@
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, run = null, plan = null, isDone = false, fields = [];
+    let going = null, run = null, plan = null, isDone = false, usual = "", ours = "", fields = [];
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
-    const offered = () => [...(plan?.looks || []), ...(plan?.others || [])];
+    const offered = () => {
+      const all = [...(plan?.looks || []), ...(plan?.others || [])], own = plan?.also_look;
+      return own && !all.some((it) => it.request === own.request) ? [...all, own] : all;
+    };
 
     function lock() {
       as.disabled = look.disabled = !!going || isDone;
@@ -161,13 +165,29 @@
         // What that account was shown itself is no look at somebody else's.
         if (other !== undefined) return preview();
       }
-      const before = look.value, all = offered(), { fields: shown } = plan;
+      const before = isChosen() && look.value, all = offered(), { fields: shown } = plan;
       // One that does not show the change would say that there was none.
       look.replaceChildren(...(plan.looks.length ? [] : [option("", "Choose…")]), ...all.map((it) => option(it.request, lookLabel(it))));
-      look.value = all.some((it) => it.request === before) ? before : plan.looks[0]?.request ?? "";
-      if (look.value !== plan.looks[0]?.request) return offerFields();
+      if (before && all.some((it) => it.request === before)) {
+        look.value = before;
+        return offerFields();
+      }
+      // One of before is still right: it is not of who sends the write now.
+      if (!all.some((it) => it.request === usual)) usual = plan.looks[0]?.request ?? "";
+      look.value = ours = usual;
+      if (!plan.also_look && usual !== (plan.looks[0]?.request ?? "")) return offerFields();
       drawFields(shown);
+      chooseLook();
       ready();
+    }
+
+    // What a field sets shows on the own page of who sends it, and what is done
+    // to somebody else's on theirs.
+    const isChosen = () => look.value !== ours;
+    function chooseLook() {
+      if (isChosen() || !plan) return;
+      const own = fields.some((it) => it.box.checked) && plan.also_look;
+      look.value = ours = own ? own.request : usual;
     }
 
     async function offerFields() {
@@ -180,17 +200,22 @@
     // Another look keeps what was ticked, where it has the field too.
     function drawFields(shown = []) {
       const ticked = new Map(fields.filter((it) => it.box.checked).map((it) => [it.name, it.input.value]));
-      fields = shown.map(({ name, value }) => {
+      fields = shown.map(({ name, value, at = name }) => {
         const box = element("input"), input = element("input"), label = element("label", "recon-check");
-        const was = typeof value === "string" ? value : JSON.stringify(value);
+        // Several of a list can be the thing, and each has another value.
+        const was = typeof value === "string" ? value : JSON.stringify(value) ?? "";
         box.type = "checkbox";
         box.checked = ticked.has(name);
         input.type = "text";
         input.spellcheck = false;
         input.value = ticked.get(name) ?? was;
-        input.setAttribute("aria-label", `Value of ${name}`);
-        input.addEventListener("input", () => { box.checked = true; });
-        label.append(box, element("span", "", name));
+        input.setAttribute("aria-label", `Value of ${at}`);
+        input.addEventListener("input", () => {
+          box.checked = true;
+          chooseLook();
+        });
+        box.addEventListener("change", chooseLook);
+        label.append(box, element("span", "", at));
         return { name, value, was, box, input, label };
       });
       also.replaceChildren(...fields.flatMap(({ label, input }) => [label, input]));

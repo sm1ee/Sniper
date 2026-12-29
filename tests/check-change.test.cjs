@@ -31,6 +31,7 @@ test("the result names the old value and the new one, and each row", () => {
   assert.equal(resultLine({ verdict: "refused", went }), `Refused. ${went}`);
   assert.equal(resultLine({ verdict: "changed", went, renewed }), `Changed. ${went} ${renewed}`);
   assert.equal(changeLine(changed.changes[0]), 'status: "open" → "cancelled"');
+  assert.equal(changeLine({ at: "stock", old: "497", new: "96", by_itself: "-1" }), "stock: 497 → 96, by itself -1 each time");
   assert.equal(changeLine({ at: "orders[0]", new: "{}" }), "orders[0]: {} is new");
   assert.equal(changeLine({ at: "", old: "[]" }), "body: [] is gone");
   assert.deepEqual(rowLabels(sent), ["Look 1 · 200", "Look 2 · 200", "Write · 404", "Look 3 · 200"]);
@@ -266,10 +267,69 @@ test("fields that the look shows go with the write where they are ticked and hav
   assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 sets role as user B");
 });
 
+test("a field is shown with the place where it goes, and is sent by its name", async () => {
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields: [{ name: "role", value: "member", at: "user.role" }] }));
+  const [label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
+  assert.equal(label.all("span")[0].textContent, "user.role");
+  input.value = "admin";
+  input.listeners.input();
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1)[1].also, { role: "admin" });
+});
+
+test("a ticked field is looked for on the own page of who sends it, unless another was chosen", async () => {
+  const own = { request: "r5", number: 5, path: "/orders/7", owner: "user B" };
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields, also_look: own }));
+  const [, , label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
+  const box = label.all("input")[0];
+  const tick = (on) => { box.checked = on; box.listeners.change(); };
+  assert.equal(it.look.value, "r8");
+  tick(true);
+  assert.equal(it.look.value, "r5");
+  assert.ok(it.look.children.some((one) => one.value === "r5"));
+  tick(false);
+  assert.equal(it.look.value, "r8");
+  input.value = "admin";
+  input.listeners.input();
+  assert.equal(it.look.value, "r5");
+  // What the person chose stays.
+  it.look.value = "r7";
+  await it.look.listeners.change();
+  tick(false);
+  tick(true);
+  assert.equal(it.look.value, "r7");
+});
+
+test("a look that was chosen by itself stays while it is listed", async () => {
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields }));
+  assert.equal(it.look.value, "r8");
+  // The newest is a page of user B, and this goes out as user A.
+  it.as.value = "written";
+  await it.as.listeners.change();
+  assert.equal(it.look.value, "r8");
+  assert.equal(it.asked.at(-1)[1].look, "r8", "the fields are of that look");
+  it.as.value = "as:user A";
+  await it.as.listeners.change();
+  assert.equal(it.look.value, "r9");
+});
+
+test("a field without a value starts empty, and takes whatever is typed", async () => {
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields: [{ name: "role" }] }));
+  const [label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
+  assert.equal(input.value, "");
+  label.all("input")[0].checked = true;
+  await it.submit();
+  assert.equal(it.says().textContent, "Type another value for role.");
+  input.value = "admin";
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1)[1].also, { role: "admin" });
+});
+
 test("a typed value keeps the kind of the one that is shown", () => {
   for (const [text, was, value] of [
     ["admin", "member", "admin"], ["7", "3", "7"], ["true", false, true], ["0.01", 10, 0.01],
     ['["a"]', [], ["a"]], ["pro", null, "pro"], ["", 7, ""],
+    ["admin", undefined, "admin"], ["7", undefined, 7],
   ]) assert.deepEqual(typed(text, was), value);
 });
 

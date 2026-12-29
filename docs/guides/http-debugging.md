@@ -680,7 +680,8 @@ The answers do not tell a race: twenty 200s are right for a like that counts onc
 **Look at** is a GET that shows what the requests do, such as the balance, or a query
 of GraphQL. It goes out twice before them and once two seconds after, and the result
 begins with what it shows: `10 of 10 gave 200. balance: 100 → -500.` What differs
-between the first two looks, such as a view counter, is left out. Sniper gives no
+between the first two looks is left out, but for a number: `stock: 497 → 96, by itself
+-1 each time`. A page that came from a cache is **Unclear**. Sniper gives no
 verdict, as it does not know how often is right. Chosen by itself is the newest GET of
 the same path, or of the path above, from the account that sends the requests. With
 **None** they go out alone. When the first look fails, none of them goes out.
@@ -832,24 +833,29 @@ signed in again goes out with the sign-in saved now, and the result says so.
 | **Changed** | The owner is given something else now, such as `status: "open" → "cancelled"`, or a 404 or 410. What the write answered does not count |
 | **Unchanged** | The write got a 2xx, and the owner is given the same |
 | **Refused** | The write got 401, 403, 404, 405, a sign-in page or a GraphQL error, and the owner is given the same |
-| **Unclear** | Nothing can be said, with the reason: only times differ, a list has another order, the last look failed, the write got a 202, so the server may do it later, or every value sent stood there before, also when the write was refused |
+| **Unclear** | Nothing can be said, with the reason: only times differ, a list has another order, the last look failed or came from a cache, the write got a 202, so the server may do it later, or every value sent stood there before, also when the write was refused |
 
-What differs between the first two looks, such as a view counter, is not counted.
+What differs between the first two looks, such as a view counter, is not counted. A
+number that then went much further is **Unclear**: `stock: 497 → 96, by itself -1 each
+time`.
 Changed names the old value, but Sniper does not put it back. **Add finding…** starts a
 finding with it. A value that signs somebody in is not shown. The requests are in HTTP
 history.
 
 Some servers store whatever they are sent, also a role that no form of the app has.
 **Also send** lists the fields that the look shows of the same thing and the write does
-not have, such as `role` or `price`. Type another value for one, and the write goes out
-once with it added to its JSON object, the input of its GraphQL mutation or its form.
-The verdict is then about these fields alone:
+not have, such as `role` or `price`, or `user.role` where it goes into an object of the
+body. Type another value for one, and the write goes out once with it added beside the
+fields of the same thing: in its JSON, the input of its GraphQL mutation, its form (as
+`user[role]` beside `user[name]`), or as a step of its own in JSON Patch. **Look at** goes
+to a page of the account that sends the write, if HTTP has one: another account's shows
+nothing of what the sender got. The verdict is then about these fields alone:
 
 | Verdict | What it means |
 | --- | --- |
 | **Changed** | The look has the very value you typed, in place of another one: `role: "member" → "admin"` |
-| **Unchanged** | The field has the value it had, whatever else of the write took effect |
-| **Unclear** | The look does not show the field, the server made another value of it, the value stood there before, or only something new shows it, as a new order can be `open` by itself |
+| **Unchanged** | The field has the value it had, and the look shows another value of the write, or is the sender's own page of the thing |
+| **Unclear** | The look does not show the field or nothing else of the write, the server made another value of it, the value stood there before, or only something new shows it, as a new order can be `open` by itself |
 
 To add a field to a request of your own account choose **As written** in **Send as**.
 
@@ -859,7 +865,8 @@ sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 ```
 
-`--dry-run` lists the requests to look at. Without `--look` it is the first of them.
+`--dry-run` lists the requests to look at. Without `--look` it is the first of them. With
+`--also` it says where each field goes.
 
 #### As another site
 

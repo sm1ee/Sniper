@@ -25,6 +25,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
+    cache::out_of_a_cache,
     credentials, ended_early, is_conditional, named, session_load_error,
     verdict::{
         graphql_error, holds, in_body, is_of_a_form, is_time_spent, may_be_the_token, plain,
@@ -131,11 +132,16 @@ pub(crate) struct Plan {
     has_others_token: bool,
     /// The one that was asked for, or all that fit.
     pub looks: Vec<Look>,
+    /// The first of those for a field that is added: what it sets is shown to
+    /// the account that sends it.
+    also_look: Option<Look>,
     /// What else of the host reads anything, where none fits. Which of them
     /// shows the change is for the person to say: another one would show none.
     others: Vec<Look>,
     /// Why there is none. Only a preview goes on without.
     no_look: Option<String>,
+    /// Where each field of `also` went.
+    also_at: also::Also,
     /// Of a write that goes out as another site.
     forged: Option<forged::Forged>,
 }
@@ -156,6 +162,7 @@ impl CheckChange {
         &self,
         session: &SessionContext,
         state: &AppState,
+        by_agent: bool,
     ) -> Result<Plan, String> {
         let method = &*self.request.method;
         if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -193,10 +200,34 @@ impl CheckChange {
             let wanted = not_of(sender);
             looks(session, &state.sign_ins, &place, Some(path), wanted)
         };
-        let looks = match &self.look {
+        let mut looks = match &self.look {
             Some(look) => vec![Look::named(session, state, &place, look).await?],
             None => looks_of(name).await,
         };
+        let mut also_look = None;
+        // An own page beside what the agent typed would tell it whose that is.
+        let is_known = !(is_as_written && by_agent);
+        if self.look.is_none() && is_known && (self.preview || !self.also.is_empty()) {
+            let sender = match name {
+                Some(name) => Some(name.to_string()),
+                None => state.sign_ins.owner(&write.request.headers, &place),
+            };
+            let is_own = |record: &TransactionRecord, look: &Look| {
+                look.owner.is_some() && look.owner == sender
+                    || is_same_account(&record.request.headers, &write.request.headers)
+            };
+            let mut own = self::looks(session, &state.sign_ins, &place, Some(path), is_own).await;
+            let rest = looks
+                .iter()
+                .filter(|it| own.iter().all(|own| own.request != it.request));
+            let rest: Vec<_> = rest.cloned().collect();
+            own.extend(rest);
+            own.sort_by_key(|it| address(&it.path).0 != address(path).0);
+            also_look = own.first().filter(|_| !looks.is_empty()).cloned();
+            if !self.also.is_empty() {
+                looks = own;
+            }
+        }
         let no_look = if !looks.is_empty() {
             None
         } else if name.is_some() && !looks_of(None).await.is_empty() {
@@ -216,18 +247,21 @@ impl CheckChange {
             }
             _ => Vec::new(),
         };
+        let mut also_at = also::Also::new();
         if !self.also.is_empty() {
             let look = looks.first().map(|it| it.request);
             let shown = session.store.get(look.unwrap_or_default()).await;
-            also::add(&mut write.request, &self.also, shown.as_ref())?;
+            also_at = also::add(&mut write.request, &self.also, shown.as_ref())?;
         }
         Ok(Plan {
             place,
             write,
             has_others_token,
             looks,
+            also_look,
             others,
             no_look,
+            also_at,
             forged,
         })
     }
@@ -284,6 +318,13 @@ impl Look {
     }
 }
 
+/// A path without the slash at its end, and its query.
+fn address(path: &str) -> (&str, &str) {
+    let path = path.split('#').next().unwrap_or_default();
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    (path.trim_end_matches('/'), query)
+}
+
 /// The GETs of the path itself and the queries of its GraphQL, then the GETs of
 /// the path above it, the newest first, or without a path all but files.
 async fn looks(
@@ -293,10 +334,7 @@ async fn looks(
     path: Option<&str>,
     wanted: impl Fn(&TransactionRecord, &Look) -> bool,
 ) -> Vec<Look> {
-    let without_query = |path: &str| {
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        path.trim_end_matches('/').to_string()
-    };
+    let without_query = |path: &str| address(path).0.to_string();
     let most = path.map_or(MOST_OTHERS, |_| MOST_LOOKS);
     let path = path.map(without_query);
     let of = |record: &TransactionRecord| {
@@ -373,6 +411,17 @@ pub struct Seen {
     pub old: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new: Option<String>,
+    /// `-1`: how far a number went between the two looks before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_itself: Option<String>,
+}
+
+/// A number that changes without a write too, such as a stock that others buy
+/// from. It has the write in it where it went further than that.
+struct Moved {
+    seen: Seen,
+    by_itself: f64,
+    now: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -386,6 +435,9 @@ struct Judged {
     /// The fields of `also` that took effect.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     set: Vec<String>,
+    /// The look shows nothing of the write yet, and a later one can.
+    #[serde(skip)]
+    may_come: bool,
 }
 
 impl Judged {
@@ -396,6 +448,7 @@ impl Judged {
             changes: Vec::new(),
             more: 0,
             set: Vec::new(),
+            may_come: false,
         }
     }
 
@@ -474,26 +527,30 @@ fn json(record: &TransactionRecord) -> Option<Value> {
     serde_json::from_str(&text(record.response.as_ref())?).ok()
 }
 
-/// What the looks say, whatever was answered to what went out between them.
-/// None when nothing changed.
-fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> Option<Judged> {
+/// What the looks say, whatever was answered to what went out between them:
+/// None when nothing changed. Beside it are the numbers that change by themselves.
+fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> (Option<Judged>, Vec<Moved>) {
     let [_, before, after] = looks;
     if matches!(after.status, Some(404 | 410)) {
         let status = |record: &TransactionRecord| record.status.map(|it| it.to_string());
-        return Some(Judged::changed(vec![Seen {
+        let gone = Judged::changed(vec![Seen {
             at: "HTTP status".to_string(),
             old: status(before),
             new: status(after),
-        }]));
+            by_itself: None,
+        }]);
+        return (Some(gone), Vec::new());
     }
     if let Some(why) = shows_nothing(after, before) {
-        return Some(Judged::unclear(format!("The last look failed: {why}")));
+        let failed = Judged::unclear(format!("The last look failed: {why}"));
+        return (Some(failed), Vec::new());
     }
-    let (changes, doubt) = changes(looks, sent);
-    match changes.is_empty() {
+    let (changes, doubt, moved) = changes(looks, sent);
+    let judged = match changes.is_empty() {
         true => doubt.map(Judged::unclear),
         false => Some(Judged::changed(changes)),
-    }
+    };
+    (judged, moved)
 }
 
 /// What came of the write, by what its owner is given before and after it.
@@ -504,8 +561,19 @@ fn judge(
     write: &EditableRequest,
     has_others_token: bool,
 ) -> Judged {
+    /// The write and two looks: each can be counted.
+    const SENT_SINCE: f64 = 3.0;
     let sent = values_sent(write);
-    seen(looks, &sent).unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]))
+    let (judged, mut moved) = seen(looks, &sent);
+    let judged = judged.unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]));
+    moved.retain(|it| it.now.abs() > SENT_SINCE * it.by_itself.abs());
+    if judged.verdict != Outcome::Unchanged || moved.is_empty() {
+        return judged;
+    }
+    Judged {
+        changes: moved.into_iter().map(|it| it.seen).collect(),
+        ..Judged::unclear(OWN_DIFFER)
+    }
 }
 
 /// What the answer to the write says where the looks show no change.
@@ -543,17 +611,17 @@ fn answered(
 }
 
 /// What the last look has in place of what the second one had, without what
-/// changes by itself, and what leaves a doubt.
+/// changes by itself, what leaves a doubt, and the numbers among the former.
 fn changes(
     [first, second, last]: [&TransactionRecord; 3],
     sent: &[Leaf],
-) -> (Vec<Seen>, Option<&'static str>) {
+) -> (Vec<Seen>, Option<&'static str>, Vec<Moved>) {
     // The second look is the later side of both, so that the places of the
     // changes are places in one text.
     let own = compare(first.into(), second.into());
     let this = compare(last.into(), second.into());
     if own.stopped == Some(Stopped::ManyChanges) {
-        return (Vec::new(), Some(OWN_DIFFER));
+        return (Vec::new(), Some(OWN_DIFFER), Vec::new());
     }
     let bodies = [first, second, last].map(json);
     let lists = match &bodies {
@@ -574,7 +642,7 @@ fn changes(
 
     // One that is sent is what the write is about.
     let sends_a_time = sent.iter().any(|(name, _)| is_time_spent(name));
-    let (mut changes, mut doubt) = (Vec::new(), None);
+    let (mut changes, mut doubt, mut moved) = (Vec::new(), None, Vec::new());
     for change in in_body(&this) {
         let is_by_itself = match &change.range {
             Some(range) => {
@@ -592,11 +660,12 @@ fn changes(
                 this.has_other(change, |name, it| own.contains(name) || is_time(it))
             });
             doubt = doubt.or(hides.then_some(OWN_DIFFER));
+            moved.extend(Moved::of(change, &own, &units));
             continue;
         }
         // The sides are the other way round here.
         let (old, new) = (&change.new, &change.old);
-        let is_sent = |new: &String| sent.iter().any(|(_, it)| unquoted(it) == unquoted(new));
+        let is_sent = |new: &String| sent.iter().any(|(_, it)| is_same(it, new));
         let is_a_time = |value: &Option<String>| value.as_deref().is_some_and(is_time);
         let changes_alone = change.noise || is_a_time(old) && is_a_time(new);
         if lists.is_some_and(|(own, this)| this.only_moved(change, &own.names())) {
@@ -608,10 +677,66 @@ fn changes(
                 at: change.at.clone(),
                 old: old.clone(),
                 new: new.clone(),
+                by_itself: None,
             });
         }
     }
-    (changes, doubt)
+    (changes, doubt, moved)
+}
+
+impl Moved {
+    /// `own` is what changed between the first look and the second, whose text
+    /// is `body`.
+    fn of(change: &Change, own: &[&Change], body: &[u16]) -> Option<Self> {
+        // A script counts no further, and neither does a float.
+        const MOST: f64 = 9_007_199_254_740_992.0;
+        let is_id = |at: &str| plain(at).ends_with("id");
+        let parent = |at: &str| at.rsplit_once('.').map(|it| it.0.to_string());
+        let mut others = own.iter().filter(|it| parent(&it.at) == parent(&change.at));
+        // Another item stands in this place of the list each time.
+        let is_another = change.at.contains('[') && others.any(|it| is_id(&it.at));
+        let range = change.range.as_ref()?;
+        if is_another || is_id(&change.at) || is_time_spent(&change.at) || is_in_number(body, range)
+        {
+            return None;
+        }
+        let before = own.iter().find(|it| it.range.as_ref() == Some(range))?;
+        let values = [&before.old, &change.new, &change.old].map(|it| it.as_deref());
+        let [Some(first), Some(second), Some(last)] = values else {
+            return None;
+        };
+        if is_time(second) {
+            return None;
+        }
+        let number = |value| {
+            let (whole, part) = digits(unquoted(value))?;
+            let number: f64 = format!("{whole}.{part}").parse().ok()?;
+            (number.abs() < MOST).then_some((number, part.len()))
+        };
+        let [first, second, last] = [number(first)?, number(second)?, number(last)?];
+        let by_itself = second.0 - first.0;
+        let places = first.1.max(second.1);
+        Some(Self {
+            seen: Seen {
+                at: change.at.clone(),
+                old: change.new.clone(),
+                new: change.old.clone(),
+                by_itself: Some(format!("{by_itself:+.places$}")),
+            },
+            by_itself,
+            now: last.0 - second.0,
+        })
+    }
+}
+
+/// Whether a part of a text is one of a longer number, as 5 is in 10.5.
+fn is_in_number(body: &[u16], part: &Range<usize>) -> bool {
+    let unit = |at: Option<usize>| char::from_u32(u32::from(*body.get(at?)?));
+    let joins = |mark: Option<usize>, digit: Option<usize>| {
+        matches!(unit(mark), Some('.' | ',')) && unit(digit).is_some_and(|it| it.is_ascii_digit())
+    };
+    joins(part.start.checked_sub(1), part.start.checked_sub(2))
+        || joins(Some(part.end), Some(part.end + 1))
 }
 
 /// A value in a JSON body, as it is written there, with the name of its field.
@@ -705,7 +830,13 @@ fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     let mut found = Vec::new();
     if is_form(write) {
         let pairs = url::form_urlencoded::parse(&body);
-        found.extend(pairs.map(|(name, value)| (name.to_string(), value.to_string())));
+        let named = |name: &str| also::in_form(name).1.to_string();
+        found.extend(pairs.map(|(name, value)| (named(&name), value.to_string())));
+    } else if let Some(steps) = also::steps(&write.body) {
+        for (_, name, value) in steps {
+            let value = serde_json::from_str(value).ok();
+            value.iter().for_each(|it| leaves(&name, it, &mut found));
+        }
     } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
         // Its text stands in no answer.
         if body["query"].is_string() && body["variables"].is_object() {
@@ -731,6 +862,29 @@ fn unquoted(value: &str) -> &str {
     value.trim_matches('"')
 }
 
+/// Whether two values are one, as 1000, 1000.0 and "1000.00" are. By their
+/// digits: as floats two long ids would be one too.
+fn is_same(one: &str, other: &str) -> bool {
+    fn shortest(value: &str) -> &str {
+        let value = unquoted(value);
+        match digits(value) {
+            Some((_, part)) if !part.is_empty() => {
+                value.trim_end_matches('0').trim_end_matches('.')
+            }
+            _ => value,
+        }
+    }
+    shortest(one) == shortest(other)
+}
+
+/// The two parts of a number that is written in digits, as `-10` and `50`.
+fn digits(value: &str) -> Option<(&str, &str)> {
+    let is_digits = |it: &str| !it.is_empty() && it.bytes().all(|it| it.is_ascii_digit());
+    let (whole, part) = value.split_once('.').unwrap_or((value, ""));
+    let is_number = is_digits(whole.strip_prefix('-').unwrap_or(whole));
+    (is_number && (is_digits(part) || !value.contains('.'))).then_some((whole, part))
+}
+
 /// Whether the look had every value that is sent, so that it cannot show the
 /// write: by the names of the fields where it has them.
 fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
@@ -744,7 +898,7 @@ fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
         let Some(body) = &body else {
             return page.contains(unquoted(value));
         };
-        let is_it = |leaf: &&Leaf| unquoted(&leaf.1) == unquoted(value);
+        let is_it = |leaf: &&Leaf| is_same(&leaf.1, value);
         let mut named = body
             .iter()
             .filter(|(it, _)| plain(it) == plain(name))
@@ -883,12 +1037,21 @@ impl Looking {
             }
             Err(why) => return Judged::unclear(format!("The last look failed: {why}")),
         };
+        let old = last.response.as_ref().and_then(out_of_a_cache);
         let [first, second] = before.clone();
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || judge([&first, &second, &last]));
         // The write is out: its row must be said whatever happens here.
         let failed = |_| Judged::unclear("The answers could not be compared");
         let mut judged = judging.await.unwrap_or_else(failed);
+        // An old page shows no change, whatever came of the write.
+        let is_told = matches!(judged.verdict, Outcome::Unchanged | Outcome::Refused);
+        if let Some(why) = old.filter(|_| is_told && judged.changes.is_empty()) {
+            judged = Judged {
+                may_come: true,
+                ..Judged::unclear(why)
+            };
+        }
         self.hide(&mut judged.changes).await;
         judged
     }
@@ -980,7 +1143,7 @@ impl CheckChange {
         let judged = looking.after(&before, judge.clone()).await;
         let may_come = match judged.verdict {
             Outcome::Unchanged => true,
-            Outcome::Unclear => is_accepted,
+            Outcome::Unclear => is_accepted || judged.may_come,
             _ => false,
         };
         if !may_come {
@@ -1013,17 +1176,23 @@ async fn checked(
     let refused = |why: String| (StatusCode::BAD_REQUEST, why).into_response();
     let session = state.session_context_for_id(asked.session_id).await;
     let session = session.map_err(|error| session_load_error(error).into_response())?;
-    let plan = asked.plan(&session, &state).await.map_err(refused)?;
+    let by_agent = agent_token(headers).is_some();
+    let plan = asked.plan(&session, &state, by_agent).await;
+    let plan = plan.map_err(refused)?;
     if asked.preview {
         // Of what the agent typed, a name would tell it that its guess is right.
-        let owner = match agent_token(headers) {
-            Some(_) => None,
-            None => state.sign_ins.carried(&asked.request.headers, &plan.place),
+        let owner = match by_agent {
+            true => None,
+            false => state.sign_ins.carried(&asked.request.headers, &plan.place),
         };
-        let shown = plan.looks.first().map(|it| it.request);
+        let shown = plan.also_look.as_ref().or(plan.looks.first());
+        let shown = shown.map(|it| it.request);
         let shown = session.store.get(shown.unwrap_or_default()).await;
         let shown = shown.filter(|_| !asked.another_site);
-        let fields = shown.map(|look| also::fields(&asked.request, &look));
+        // As it is typed, and from whom it goes out.
+        let mut write = asked.request.clone();
+        write.headers = plan.write.request.headers.clone();
+        let fields = shown.map(|look| also::fields(&write, &look));
         return Ok(serde_json::json!({
             "preview": true,
             "session_id": session.id(),
@@ -1032,9 +1201,11 @@ async fn checked(
             "carries": owner,
             "another_site": forged::type_of(&asked.request).is_ok(),
             "looks": plan.looks,
+            "also_look": plan.also_look,
             "others": plan.others,
             "no_look": plan.no_look,
             "fields": fields.unwrap_or_default(),
+            "also_at": plan.also_at,
             "planned": SENDS,
         }));
     }
