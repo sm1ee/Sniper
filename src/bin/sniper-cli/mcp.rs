@@ -25,6 +25,7 @@ use sniper::{
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth, sign_ins,
+    source_maps::{self, SourceMap},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -54,6 +55,8 @@ const BODY_PART: usize = 12_000;
 /// Bytes of one binary body in one answer, and of all that are in it.
 const BYTES_PART: usize = 256;
 const BYTES_ANSWER: usize = 2_048;
+/// Files of a source map in one answer.
+const FILES: usize = 400;
 /// Characters of one answer. Claude Code writes one of 50,000 to a file, which
 /// this agent has no tool to open.
 const ANSWER: usize = 45_000;
@@ -205,7 +208,8 @@ fn tool_list() -> Vec<Value> {
                 "id": text("Its id, where another tool gave that instead."),
                 "tab": number("A Replay tab, instead of a captured request."),
                 "request_body_from": number("Read on in the request body from this character, or byte of a binary one."),
-                "response_body_from": number("Read on in the response body from this character, or byte of a binary one."),
+                "response_body_from": number("Read on in the response body, or in the file of `source`, from this character, or byte of a binary one."),
+                "source": text("The original source, where the response is a source map or a script with its map inside: the name of a file gives its text, a part of a name lists the files with it, and \"\" those of the app."),
             }),
             &[],
         ),
@@ -721,6 +725,7 @@ struct RequestRead {
     compared_to: Option<u64>,
     request_body_from: Option<usize>,
     response_body_from: Option<usize>,
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1161,6 +1166,10 @@ impl Tools {
         if read.compared_to.is_some() && part {
             bail!("`compared_to` goes with `request` or `id` alone");
         }
+        let other = read.tab.or(from_request).is_some() || read.compared_to.is_some();
+        if read.source.is_some() && other {
+            bail!("`source` goes with `request` or `id`, and `response_body_from`");
+        }
         let record = match (read.request, read.id, read.tab) {
             (Some(number), None, None) => self.record(number).await?,
             (None, Some(id), None) => self.by_id(id).await?,
@@ -1195,6 +1204,10 @@ impl Tools {
             return Ok((self.compared(&before, &record).await?, None));
         }
         read_at(sign_ins::place_of(&record));
+        if let Some(name) = &read.source {
+            let text = self.source_text(&record, name, from_response.unwrap_or(0));
+            return Ok((text.await?, None));
+        }
         let record = as_text(record);
         let number = record.sequence;
         let request = record.editable_request();
@@ -1359,6 +1372,15 @@ impl Tools {
         for header in &response.headers {
             text += &self.header_text(header);
         }
+        let map = source_maps::of(response).filter(|map| from == 0 && !map.files.is_empty());
+        if let Some(map) = &map {
+            text += &format!("\nSource map: {}. ", files_text(map));
+            text += "request_read with `source` \"\" lists them.\n";
+        }
+        // The rest of one is of no use, and can be 60 MB.
+        if map.is_some() && source_maps::is_map(response) {
+            return Ok(text);
+        }
         let body = self
             .body_text(
                 &response.body_preview,
@@ -1380,6 +1402,50 @@ impl Tools {
             text += &self.header_text(trailer);
         }
         Ok(text)
+    }
+
+    /// The files of the source map that a response has, or the text of one.
+    async fn source_text(
+        &self,
+        record: &TransactionRecord,
+        name: &str,
+        from: usize,
+    ) -> Result<String> {
+        let map = record.response.as_ref().and_then(source_maps::of);
+        let map = map.context("this response has no source map")?;
+        let of = format!("#{} {}", record.sequence, cut(&record.path, 300));
+        if let Some(file) = map.files.iter().find(|file| file.name == name) {
+            self.step(&format!("Read {}", cut(name, 300)), Some(record.id), None)
+                .await;
+            let (utf8, field) = (BodyEncoding::Utf8, "response_body_from");
+            let text = file.text.as_deref().unwrap_or_default();
+            let text = self.body_text(text, &utf8, false, from, field).await?;
+            return Ok(format!("{name}, in the source map of {of}\n\n{text}"));
+        }
+        let read = format!("Read the files of {}", cut(&record.path, 300));
+        self.step(&read, Some(record.id), None).await;
+        let listed = map
+            .files
+            .iter()
+            .filter(|it| !name.is_empty() || !it.library);
+        let listed = listed.map(|file| format!("{} ({})\n", file.name, file.size));
+        // Looked through as the agent sees them, like all that it searches.
+        let listed = self.hide(&listed.collect::<String>()).await?;
+        let part = name.to_lowercase();
+        let listed = listed
+            .lines()
+            .filter(|it| it.to_lowercase().contains(&part));
+        let listed: Vec<_> = listed.collect();
+        let mut text = format!("Source map of {of}: {}.\n", files_text(&map));
+        text += &match listed.len() {
+            0 if !name.is_empty() => format!("No file has “{name}” in its name.\n"),
+            count if count > FILES => {
+                format!("{FILES} of {count} are here: more of a name in `source` gives the rest.\n")
+            }
+            _ => String::new(),
+        };
+        let shown = &listed[..listed.len().min(FILES)];
+        Ok(format!("{text}\nName (bytes)\n{}", shown.join("\n")))
     }
 
     /// One part of a body, which says how to read on.
@@ -2646,6 +2712,20 @@ fn not_loaded_text(list: &NotCalledList) -> String {
                 _ => format!(", {guessed} of them a guess"),
             }
         );
+    }
+    text
+}
+
+/// What a source map has, in a few words.
+fn files_text(map: &SourceMap) -> String {
+    let libraries = map.files.iter().filter(|file| file.library).count();
+    let own = map.files.len() - libraries;
+    let mut text = format!("files of the app: {own}, of libraries: {libraries}");
+    if map.without_text > 0 {
+        text += &format!(", without their text: {}", map.without_text);
+    }
+    if map.partial {
+        text += ", and its end is missing";
     }
     text
 }

@@ -420,6 +420,24 @@ rather than a partial result. `body_size` stays the wire size; a decoded body
 adds `decoded_body_size` and `content_decoded`. What a version before
 0.3.3 captured keeps its preview; capture the traffic again to see the rest.
 
+## Reading the original source
+
+A source map with the app's own code in it, or a script with such a map inside, has a
+**Sources** tab beside Pretty and Raw in HTTP. It lists the files of the app and shows the one
+you choose; libraries are behind a switch. `↑` and `↓` go through the list, and the search under
+the pane looks in the file that is open. Of a body over 10 MB, Pretty, Raw and Hex show the first
+10 MB. From the CLI, `--sources` lists the files, and `--source` prints one:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --sources
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http get --id <transaction-id> --source src/api/orders.ts
+```
+
+A browser asks for a source map only while its developer tools are open. **Map ▸ APIs ▸ Not
+called ▸ Get them**, or `scope service-map get-scripts`, gets those of the captured scripts.
+
 ## Comparing two responses
 
 To see what differs between the responses of two transactions, name the earlier

@@ -475,6 +475,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/agent.js", script!("agent.js"))
         .route("/agent-code.js", script!("agent-code.js"))
         .route("/replay-changes.js", script!("replay-changes.js"))
+        .route("/sources.js", script!("sources.js"))
         .route("/sign-ins.js", script!("sign-ins.js"))
         .route("/access.js", script!("access.js"))
         .route("/at-once.js", script!("at-once.js"))
@@ -728,6 +729,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/transactions-page", get(list_transactions_page))
         .route("/api/transactions-search", get(search_transactions))
         .route("/api/transactions/:id", get(get_transaction))
+        .route("/api/transactions/:id/source-map", get(get_source_map))
         .route(
             "/api/transactions/:id/annotations",
             patch(update_transaction_annotations),
@@ -1427,6 +1429,12 @@ struct TransactionSearchQuery {
 #[derive(Debug, Deserialize)]
 struct TransactionGetQuery {
     session_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourceMapQuery {
+    session_id: Option<Uuid>,
+    file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8623,6 +8631,31 @@ async fn get_transaction(
     match session.store.get(id).await {
         Some(record) => Json(record.with_answered_connect()).into_response(),
         None => there_is_no("request", id),
+    }
+}
+
+/// The files of the source map that a response is, or the text of one of them.
+async fn get_source_map(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<SourceMapQuery>,
+) -> Response {
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    let Some(record) = session.store.get(id).await else {
+        return there_is_no("request", id);
+    };
+    // One of 60 MB takes a while.
+    let read = tokio::task::spawn_blocking(move || {
+        let map = record.response.as_ref().and_then(crate::source_maps::of);
+        let map = map.ok_or("This response has no source map.")?;
+        map.only(query.file.as_deref())
+    });
+    match read.await {
+        Ok(Ok(map)) => Json(map).into_response(),
+        Ok(Err(why)) => (StatusCode::NOT_FOUND, why).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

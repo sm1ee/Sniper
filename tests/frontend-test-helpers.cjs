@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, agentController: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  const context = vm.createContext({ console, agentController: null, _historySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
@@ -35,6 +35,12 @@ function loadFunctions(names, globals = {}) {
     if (!names.includes("sanitizeHistoryHiddenColumns")) context.sanitizeHistoryHiddenColumns ??= (value) => value || [];
     if (globals.state) globals.state.historyHiddenColumns ??= [], globals.state._historyColumnsGone ??= [];
     context.HISTORY_COLUMNS_THAT_GO ??= [];
+  }
+  // The response pane of HTTP also shows the files of a source map, and the
+  // start of a body that the editor cannot take whole.
+  if (names.some(name => ["renderMessagePanes", "renderViewTabs", "buildMessagePresentation", "shownHistoryResponseView"].includes(name))) {
+    names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources"].filter(name => !(name in globals))])];
+    context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {

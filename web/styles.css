@@ -9727,6 +9727,106 @@ button.utility-button.replay-tab-add {
   grid-column: 1 / -1;
 }
 
+/* The files of a source map, beside the one that the editor has. */
+.editor-shell.has-source-files {
+  grid-template: minmax(0, 1fr) / minmax(150px, 32%) minmax(0, 1fr);
+}
+
+.source-files {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  font-size: var(--font-xs);
+}
+
+.source-files [hidden] {
+  display: none;
+}
+
+.source-files-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.source-files-head > .pane-search {
+  flex-basis: 110px;
+}
+
+.source-libraries {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-h);
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.source-list {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+}
+
+.source-list:focus {
+  outline: none;
+}
+
+.source-list:focus-visible .source-file[aria-selected="true"] {
+  outline: 2px solid var(--point);
+  outline-offset: -2px;
+}
+
+.source-rows {
+  position: relative;
+}
+
+.source-file {
+  position: absolute;
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.source-file:hover {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.source-file[aria-selected="true"] {
+  background: var(--point-soft);
+}
+
+.source-file > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-file > :first-child {
+  flex-shrink: 0;
+  max-width: 75%;
+}
+
+.source-folder,
+.source-none {
+  color: var(--text-dim);
+}
+
+.source-none {
+  margin: 0;
+  padding: 10px;
+}
+
 /* Fuzzer payload placeholder highlight */
 .hl-payload-placeholder {
   background: rgba(255, 180, 50, 0.25);

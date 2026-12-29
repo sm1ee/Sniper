@@ -2804,6 +2804,98 @@ fn word(number: u32) -> String {
     format!("part{}", (0..3).filter_map(letter).collect::<String>())
 }
 
+// The value that signs in is hidden in a source as in every other text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_the_original_source_out_of_a_source_map() {
+    let fixture = Fixture::start().await;
+    let message = |name: &'static str, value: &str, body: &str| {
+        let headers = [(http::HeaderName::from_static(name), value.parse().unwrap())];
+        MessageRecord::from_headers_and_body(
+            &HeaderMap::from_iter(headers),
+            body.as_bytes(),
+            1 << 20,
+        )
+    };
+    let long = format!("// {}\nconst last = 1;", "x".repeat(12_000));
+    let mut sources = vec![
+        "webpack://shop/./src/api.ts?4c1f",
+        "webpack://shop/./src/long.ts",
+    ];
+    let mut texts = vec![format!("// for staging\nconst key = '{TOKEN}';"), long];
+    let packages: Vec<_> = (0..500)
+        .map(|at| format!("webpack://shop/./node_modules/react/{at}.js"))
+        .collect();
+    sources.extend(packages.iter().map(String::as_str));
+    texts.resize(sources.len(), "a()".to_string());
+    let map = json!({ "version": 3, "mappings": "AAAA;BBBB", "sources": sources, "sourcesContent": texts });
+    let captured = |path: &str, kind: &str, body: &str| {
+        TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            path.into(),
+            Some(200),
+            1,
+            message("authorization", &format!("Bearer {TOKEN}"), ""),
+            Some(message("content-type", kind, body)),
+            vec![],
+            None,
+            None,
+        )
+    };
+    let session = fixture.state.session().await;
+    let map = captured("/app.js.map", "application/json", &map.to_string());
+    session.store.insert(map).await;
+    let page = captured("/", "text/html", "<p>Hello</p>");
+    session.store.insert(page).await;
+
+    let (tools, _messages) = fixture.agent();
+    let read = |args: Value| tools.call("request_read", args);
+    let has = "files of the app: 2, of libraries: 500";
+    let whole = read(json!({ "request": 1 })).await.unwrap();
+    assert!(whole.contains(has) && !whole.contains("BBBB"), "{whole}");
+    let body = json!({ "request": 1, "response_body_from": 0 });
+    assert!(read(body).await.unwrap().contains("BBBB"));
+
+    let own = read(json!({ "request": 1, "source": "" })).await.unwrap();
+    assert!(own.contains(has), "{own}");
+    assert!(
+        own.contains("\nsrc/api.ts (") && own.contains("\nsrc/long.ts ("),
+        "{own}"
+    );
+    assert!(!own.contains("react"), "{own}");
+    let packages = read(json!({ "request": 1, "source": "React/" }))
+        .await
+        .unwrap();
+    assert!(packages.contains("400 of 500 are here"), "{packages}");
+    assert_eq!(packages.matches("node_modules/react/").count(), 400);
+    let none = read(json!({ "request": 1, "source": "vue" }))
+        .await
+        .unwrap();
+    assert!(none.contains("No file has “vue” in its name."), "{none}");
+
+    let source = read(json!({ "request": 1, "source": "src/api.ts" }))
+        .await
+        .unwrap();
+    assert!(source.contains("// for staging\nconst key = '"), "{source}");
+    assert!(
+        source.contains(HIDDEN) && !source.contains(TOKEN),
+        "{source}"
+    );
+    let long = json!({ "request": 1, "source": "src/long.ts" });
+    let long = read(long).await.unwrap();
+    assert!(
+        long.contains("`response_body_from`: 12000 goes on."),
+        "{long}"
+    );
+    let rest = json!({ "request": 1, "source": "src/long.ts", "response_body_from": 12_000 });
+    assert!(read(rest).await.unwrap().ends_with("const last = 1;"));
+
+    let page = read(json!({ "request": 2, "source": "" })).await;
+    assert!(page.unwrap_err().contains("no source map"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
     let fixture = Fixture::start().await;

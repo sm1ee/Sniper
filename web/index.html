@@ -302,6 +302,7 @@
                   <button class="view-tab active" data-target="response" data-view="pretty">Pretty</button>
                   <button class="view-tab" data-target="response" data-view="raw">Raw</button>
                   <button class="view-tab" data-target="response" data-view="hex">Hex</button>
+                  <button class="view-tab" data-target="response" data-view="sources" title="The code as it was written, from the source map" hidden>Sources</button>
                   <button class="view-tab" data-target="response" data-view="render" title="Without scripts or network">Render</button>
                 </div>
               </header>
@@ -2580,6 +2581,7 @@
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
+        <button class="context-menu-item hidden" id="paneCopyFile" data-pane-action="copy-file">Copy file</button>
         <button class="context-menu-item" data-pane-action="copy-response-headers">Copy response headers</button>
         <button class="context-menu-item" data-pane-action="copy-response-body">Copy response body</button>
         <button class="context-menu-item" data-pane-action="copy-response-raw">Copy response raw</button>
@@ -2611,6 +2613,7 @@
     <script src="/agent-code.js" defer></script>
     <script src="/agent.js" defer></script>
     <script src="/replay-changes.js" defer></script>
+    <script src="/sources.js" defer></script>
     <script src="/sign-ins.js" defer></script>
     <script src="/access.js" defer></script>
     <script src="/at-once.js" defer></script>

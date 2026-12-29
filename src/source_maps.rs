@@ -1,19 +1,82 @@
 //! Source maps: the code of an app as it was written, with its names and its
 //! comments. A browser asks for one only while its developer tools are open.
+//! Nothing else reads one: the page, `sniper-cli`, the agent and the scanner
+//! have it from here.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{
+    de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    Serialize,
+};
 use url::Url;
 
 use crate::{
     match_replace::header_map,
     model::{decode_content_encoding_limited, MessageRecord},
+    scanner::percent_decode,
 };
 
 /// Of one that came compressed and is too long to be kept inflated.
 const MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Files of one map. The largest apps have a third of it.
+const MAX_FILES: usize = 50_000;
+const NO_NAME: &str = "(no name)";
 /// Of the name of a map in a script.
 const MAX_ADDRESS: usize = 4 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SourceMap {
+    /// Those of the app, then the libraries, each part by name.
+    pub files: Vec<File>,
+    /// The body ends before the map does, so files can be missing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// Files that it names and has no text of.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub without_text: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct File {
+    /// Its path in the app. No two of a map have the same.
+    pub name: String,
+    /// What the map calls it: `webpack://shop/./src/pay.ts?4c1f`.
+    pub source: String,
+    /// In bytes.
+    pub size: usize,
+    /// It is of a package or of the bundler.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
+    /// A list leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl SourceMap {
+    /// The map with the text of the file `name` alone, or of none of them.
+    pub fn only(mut self, name: Option<&str>) -> Result<Self, String> {
+        let Some(name) = name else {
+            self.files.iter_mut().for_each(|file| file.text = None);
+            return Ok(self);
+        };
+        self.files.retain(|file| file.name == name);
+        match self.files.is_empty() {
+            true => Err(format!("The source map has no file {name}.")),
+            false => Ok(self),
+        }
+    }
+}
 
 /// Whether an address is that of a map, by its name.
 pub fn is_map_path(path: &str) -> bool {
@@ -67,8 +130,26 @@ fn comment(script: &str) -> Option<&str> {
 }
 
 /// Whether a response is a map, and not what a server has for any address.
-pub(crate) fn is_map(response: &MessageRecord) -> bool {
+pub fn is_map(response: &MessageRecord) -> bool {
     text_of(response).is_some_and(|text| json_of(&text).is_some())
+}
+
+/// The files of the map that a response is, or that the script in it has inside.
+pub fn of(response: &MessageRecord) -> Option<SourceMap> {
+    let text = text_of(response)?;
+    let mut map = match json_of(&text) {
+        Some(json) => read(json),
+        None => {
+            let (kind, data) = comment(&text)?.strip_prefix("data:")?.split_once(',')?;
+            let map = match kind.ends_with(";base64") {
+                true => String::from_utf8(STANDARD.decode(data).ok()?).ok()?,
+                false => percent_decode(data),
+            };
+            read(json_of(&map)?)
+        }
+    };
+    map.partial |= response.preview_truncated;
+    Some(map)
 }
 
 /// The body as text, whatever its type says.
@@ -92,6 +173,193 @@ fn json_of(text: &str) -> Option<&str> {
     let has = |key: &&str| json.contains(key);
     let is_map = ["\"mappings\"", "\"sections\"", "\"sourcesContent\""];
     (json.starts_with('{') && is_map.iter().any(has)).then_some(json)
+}
+
+/// One map, or one of the `sections` of a map.
+#[derive(Default)]
+struct Part {
+    root: Option<String>,
+    sources: Vec<Option<String>>,
+    texts: Vec<Option<String>>,
+}
+
+fn read(json: &str) -> SourceMap {
+    let mut parts = Vec::new();
+    // What was read of one that is cut off stays in `parts`.
+    let whole = Read(&mut parts).deserialize(&mut serde_json::Deserializer::from_str(json));
+    let mut map = SourceMap {
+        partial: whole.is_err(),
+        ..Default::default()
+    };
+    let (mut names, mut seen) = (HashSet::new(), HashSet::new());
+    let mut counts = HashMap::<String, usize>::new();
+    for part in parts {
+        let mut texts = part.texts.into_iter();
+        for source in part.sources {
+            let Some(text) = texts.next().flatten() else {
+                map.without_text += 1;
+                continue;
+            };
+            let source = joined(part.root.as_deref(), source.unwrap_or_default());
+            let mut name = name_of(&source);
+            let library = is_library(&source, &name);
+            // A module of webpack can be there many times: the parts of a Vue
+            // file differ, and two builds of one do not.
+            let mut hasher = DefaultHasher::new();
+            text.hash(&mut hasher);
+            if !seen.insert((name.clone(), hasher.finish())) {
+                continue;
+            }
+            let first = name.clone();
+            let count = counts.entry(name.clone()).or_insert(1);
+            while !names.insert(name.clone()) {
+                *count += 1;
+                name = format!("{first} ({count})");
+            }
+            map.files.push(File {
+                name,
+                source,
+                size: text.len(),
+                library,
+                text: Some(text),
+            });
+        }
+    }
+    map.files
+        .sort_by(|a, b| (a.library, &a.name).cmp(&(b.library, &b.name)));
+    map
+}
+
+fn joined(root: Option<&str>, source: String) -> String {
+    match root.map(|root| root.trim_end_matches('/')) {
+        Some(root) if !root.is_empty() && !source.starts_with('/') && !source.contains("://") => {
+            format!("{root}/{source}")
+        }
+        _ => source,
+    }
+}
+
+/// The path that a person knows the file by.
+fn name_of(source: &str) -> String {
+    // The name of a package can have a slash in it: `webpack://@acme/shop/./src`.
+    let path = match source.split_once("://") {
+        Some((_, rest)) => {
+            let starts = ["/./", "/../"].iter().filter_map(|dots| rest.find(dots));
+            &rest[starts.min().or(rest.find('/')).unwrap_or(0)..]
+        }
+        None => source,
+    };
+    let path = path.split('?').next().unwrap_or(path);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." | "[project]" => {}
+            ".." => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let name = parts.join("/").replace(char::is_control, "");
+    match name.is_empty() {
+        true => NO_NAME.to_string(),
+        false => name,
+    }
+}
+
+fn is_library(source: &str, name: &str) -> bool {
+    let is_a_part = |folder: &str| name.split('/').any(|part| part == folder);
+    // Up to webpack 3 a package was in `./~/react/`.
+    ["node_modules", "bower_components", "~"].map(is_a_part) != [false; 3]
+        || ["webpack/", "(webpack)", "external ", "ignored|", "vite/", "[turbopack]"]
+            .iter()
+            .any(|start| name.starts_with(start))
+        // What a plugin of Rollup adds, and a module that webpack makes itself.
+        || source.contains('\0')
+        || name == NO_NAME && source.contains("://")
+}
+
+/// Reads a map into `Part`s as it goes along.
+struct Read<'a>(&'a mut Vec<Part>);
+
+impl<'de> DeserializeSeed<'de> for Read<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Read<'_> {
+    type Value = ();
+
+    fn expecting(&self, to: &mut fmt::Formatter) -> fmt::Result {
+        to.write_str("a source map")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sections: A) -> Result<(), A::Error> {
+        while sections.next_element_seed(Read(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut part = Part::default();
+        let read = loop {
+            let key = match map.next_key::<Cow<str>>() {
+                Ok(Some(key)) => key,
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
+            };
+            let read = match &*key {
+                "sources" => map.next_value_seed(Texts(&mut part.sources)),
+                "sourcesContent" => map.next_value_seed(Texts(&mut part.texts)),
+                "sourceRoot" => map.next_value().map(|root| part.root = root),
+                "sections" | "map" => map.next_value_seed(Read(self.0)),
+                _ => map.next_value::<IgnoredAny>().map(drop),
+            };
+            if read.is_err() {
+                break read;
+            }
+        };
+        if !part.sources.is_empty() {
+            self.0.push(part);
+        }
+        read
+    }
+}
+
+struct Texts<'a>(&'a mut Vec<Option<String>>);
+
+impl<'de> DeserializeSeed<'de> for Texts<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<(), D::Error> {
+        from.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Texts<'_> {
+    type Value = ();
+
+    fn expecting(&self, to: &mut fmt::Formatter) -> fmt::Result {
+        to.write_str("a list of texts")
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut texts: A) -> Result<(), A::Error> {
+        while let Some(text) = texts.next_element()? {
+            if self.0.len() >= MAX_FILES {
+                return Err(serde::de::Error::custom("too many files"));
+            }
+            self.0.push(text);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +502,141 @@ mod tests {
             ("nothing", &[], Vec::new(), false),
         ] {
             assert_eq!(is_map(&message(headers, &body)), expected, "{why}");
+        }
+    }
+
+    // Each as its tool writes it, with the mappings where they stand there. The
+    // files of the app are before the bar, the libraries after it.
+    #[test]
+    fn the_files_of_a_map_have_the_names_that_the_app_knows() {
+        for (why, map, expected) in [
+            (
+                "webpack 5",
+                r#"{"version":3,"file":"static/js/main.4c1f0a2b.js","mappings":"mBACA,MAAMA","sources":["webpack://shop/./node_modules/react/index.js","webpack://shop/./src/api/orders.ts?9d1c","webpack://shop/external var \"React\"","webpack://shop/webpack/bootstrap","webpack://shop/webpack/runtime/load script"],"sourcesContent":["a","b","c","d","e"],"names":["orders"],"sourceRoot":""}"#,
+                "src/api/orders.ts=b | external var \"React\"=c node_modules/react/index.js=a webpack/bootstrap=d webpack/runtime/load script=e",
+            ),
+            (
+                "a name with a scope, and a package beside the app",
+                r#"{"version":3,"mappings":"","sources":["webpack://@acme/shop/./src/a.ts","webpack://@acme/shop/../../packages/ui/src/Button.tsx","webpack://shop/src/app/app.component.ts"],"sourcesContent":["a","b","c"]}"#,
+                "packages/ui/src/Button.tsx=b src/a.ts=a src/app/app.component.ts=c |",
+            ),
+            (
+                "the parts of a Vue file, one of them twice",
+                r#"{"version":3,"mappings":"","sources":["webpack://shop/./src/App.vue?3dfd","webpack://shop/./src/App.vue","webpack://shop/src/App.vue","webpack://shop/./src/App.vue?vue&type=script&lang=js"],"sourcesContent":["a","b","b","c"]}"#,
+                "src/App.vue=a src/App.vue (2)=b src/App.vue (3)=c |",
+            ),
+            (
+                "webpack 3",
+                r#"{"version":3,"sources":["webpack:///webpack/bootstrap d1f94c1f","webpack:///./~/react/react.js","webpack:///./src/index.js"],"names":[],"mappings":"AAAA","file":"main.js","sourcesContent":["a","b","c"],"sourceRoot":""}"#,
+                "src/index.js=c | webpack/bootstrap d1f94c1f=a ~/react/react.js=b",
+            ),
+            (
+                "Create React App",
+                r#"{"version":3,"sources":["../node_modules/ms/index.js","../webpack/bootstrap","api/orders.js"],"names":[],"mappings":"AAAA","sourceRoot":"","sourcesContent":["a","b","c"]}"#,
+                "api/orders.js=c | node_modules/ms/index.js=a webpack/bootstrap=b",
+            ),
+            (
+                "Vite",
+                r#"{"version":3,"file":"index-DZbzHO6D.js","sources":["../../vite/modulepreload-polyfill","../../\u0000vite/preload-helper.js","../../node_modules/.pnpm/react@18.3.1/node_modules/react/index.js","../../src/pages/Orders.tsx"],"sourcesContent":["a","b","c","d"],"names":["o"],"mappings":"0BAAA"}"#,
+                "src/pages/Orders.tsx=d | node_modules/.pnpm/react@18.3.1/node_modules/react/index.js=c vite/modulepreload-polyfill=a vite/preload-helper.js=b",
+            ),
+            (
+                "Next.js, whose first module is of webpack",
+                r#"{"version":3,"file":"static/chunks/pages/orders-1f2e.js","mappings":"","sources":["webpack://_N_E/?d3f4","webpack://_N_E/./pages/orders/[id].tsx?ab12","webpack://_N_E/./node_modules/next/dist/client/link.js"],"sourcesContent":["a","b","c"],"names":[],"sourceRoot":""}"#,
+                "pages/orders/[id].tsx=b | (no name)=a node_modules/next/dist/client/link.js=c",
+            ),
+            (
+                "Next.js with Turbopack, in sections",
+                r#"{"version":3,"sources":[],"sections":[{"offset":{"line":2,"column":0},"map":{"version":3,"sources":["turbopack:///[project]/app/orders/page.tsx"],"sourcesContent":["a"],"names":[],"mappings":""}},{"offset":{"line":9,"column":0},"map":{"version":3,"sources":["turbopack:///[turbopack]/browser/runtime/base/runtime-base.ts"],"sourcesContent":["b"],"names":[],"mappings":""}},{"offset":{"line":12,"column":0},"map":null}]}"#,
+                "app/orders/page.tsx=a | [turbopack]/browser/runtime/base/runtime-base.ts=b",
+            ),
+            (
+                "esbuild",
+                "{\n  \"version\": 3,\n  \"sources\": [\"../src/api.ts\", \"../node_modules/ms/index.js\", \"<stdin>\"],\n  \"sourcesContent\": [\"a\", \"b\", \"c\"],\n  \"mappings\": \";AAAA\",\n  \"names\": []\n}\n",
+                "<stdin>=c src/api.ts=a | node_modules/ms/index.js=b",
+            ),
+            (
+                "tsc, with a root",
+                r#"{"version":3,"file":"a.js","sourceRoot":"https://shop.example.com/src/","sources":["a.ts","/b.ts"],"sourcesContent":["a","b"],"names":[],"mappings":""}"#,
+                "b.ts=b src/a.ts=a |",
+            ),
+            (
+                "files without a name or without a text",
+                r#"{"version":3,"sources":[null,"a.ts","b.ts","c.ts","a\nb.ts"],"sourcesContent":["a",null,"b"],"mappings":""}"#,
+                "(no name)=a b.ts=b | 3 without text",
+            ),
+            (
+                "no text at all",
+                r#"{"version":3,"sources":["a.ts"],"names":[],"mappings":""}"#,
+                "| 1 without text",
+            ),
+            (
+                "a line against scripts",
+                ")]}'\n{\"version\":3,\"sources\":[\"a.ts\"],\"sourcesContent\":[\"a\"],\"mappings\":\"\"}",
+                "a.ts=a |",
+            ),
+            (
+                "cut off in a text",
+                r#"{"version":3,"mappings":"AAAA","sources":["a.ts","b.ts"],"sourcesContent":["a","the first li"#,
+                "a.ts=a | 1 without text, cut off",
+            ),
+            (
+                "cut off in the second section",
+                r#"{"version":3,"sections":[{"map":{"sources":["a.ts"],"sourcesContent":["a"],"mappings":""}},{"map":{"sources":["b.ts"],"sourc"#,
+                "a.ts=a | 1 without text, cut off",
+            ),
+            (
+                "cut off in its mappings",
+                r#"{"version":3,"mappings":"AAAA;AAAA"#,
+                "| cut off",
+            ),
+        ] {
+            let map = of(&message(&[], map.as_bytes())).expect(why);
+            let named = |library: bool| {
+                let files = map.files.iter().filter(|file| file.library == library);
+                let of_file = |file: &File| {
+                    assert_eq!(file.size, file.text.as_ref().unwrap().len());
+                    format!("{}={}", file.name, file.text.as_ref().unwrap())
+                };
+                files.map(of_file).collect::<Vec<_>>().join(" ")
+            };
+            let mut said = Vec::new();
+            if map.without_text > 0 {
+                said.push(format!("{} without text", map.without_text));
+            }
+            said.extend(map.partial.then(|| "cut off".to_string()));
+            let parts = [&named(false), "|", &named(true), &said.join(", ")];
+            let parts: Vec<_> = parts.into_iter().filter(|it| !it.is_empty()).collect();
+            assert_eq!(parts.join(" "), expected, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_script_has_its_map_inside() {
+        let map = r#"{"version":3,"sources":["src/a.ts"],"sourcesContent":["a"],"mappings":""}"#;
+        let coded = url::form_urlencoded::byte_serialize(map.as_bytes()).collect::<String>();
+        for named in [
+            format!(
+                "application/json;charset=utf-8;base64,{}",
+                STANDARD.encode(map)
+            ),
+            format!("application/json,{coded}"),
+        ] {
+            let script = format!("a();\n//# sourceMappingURL=data:{named}\n");
+            let map = of(&message(&[], script.as_bytes())).expect(&script);
+            assert_eq!(map.files[0].name, "src/a.ts");
+            assert_eq!(map.clone().only(None).unwrap().files[0].text, None);
+            let file = map.clone().only(Some("src/a.ts")).unwrap();
+            assert_eq!(file.files[0].text.as_deref(), Some("a"));
+            assert!(map.only(Some("a.ts")).is_err());
+        }
+        for other in [
+            "a()",
+            "a()\n//# sourceMappingURL=a.js.map",
+            "{\"items\":[]}",
+            "",
+        ] {
+            assert_eq!(of(&message(&[], other.as_bytes())), None, "{other}");
         }
     }
 }

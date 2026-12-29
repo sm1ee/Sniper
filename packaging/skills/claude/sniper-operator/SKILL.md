@@ -269,6 +269,7 @@ sniper-cli --output compact manifest
 sniper-cli session switch --id <uuid> --dry-run
 sniper-cli --output compact capture http list --limit 20
 sniper-cli --output compact capture http get --id <uuid>
+sniper-cli --output compact capture http get --id <uuid> --sources
 sniper-cli --output compact capture http compare <before-uuid> <after-uuid>
 sniper-cli --output compact capture http search --value <text> --side response-body
 sniper-cli --output compact capture http unread
@@ -358,6 +359,7 @@ On every launch the desktop app overwrites this skill in the default skill folde
 
 - If `sniper-cli` is missing from `PATH`, say so briefly. Do not fall back to scraping the GUI.
 - Do not switch sessions silently before changing scope, Replay state or queued-request decisions.
+- A row with a source map (`.js.map`, or a script with one inside) has the app's original code. `capture http get --id <uuid> --sources` lists its files (`library` marks those that are not the app's own), and `--source <file>` prints one. Read those before the minified script.
 - Read `capture http get`, `replay list` or `capture web-socket get` before you assume anything about stored request state. `replay list` prints the whole workspace, each tab with its request and answers: find the tab with `--summary`, one short row for each.
 - `capture web-socket get` gives the newest 1,000 frames. When `older_before_index` is in the answer there are older ones: pass it as `--before-index` before you say that a message is not there.
 - Give a match-replace rule a `host_pattern` (as in Scope) and a `path_pattern` (a part of the path) when it is for one place; without them it changes every site. Such a rule is listed with `enabled: false`, for older versions: `conditional_enabled` is whether it is on.

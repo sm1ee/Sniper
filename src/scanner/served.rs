@@ -204,53 +204,30 @@ fn backup(
 
 /// A source map that holds the sources, and not only of libraries.
 fn source_map(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
-    static NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""((?:[^"\\]|\\.)*)"\s*([,\]])"#).expect("valid"));
     let body = &response.body_preview;
     if !beginning(body).contains("\"version\"") || !body.contains("\"sourcesContent\"") {
         return None;
     }
-    let (_, names) = body.split_once("\"sources\"")?;
-    let names = names
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .strip_prefix('[')?;
-    let (mut own, mut first) = (0, None);
-    for name in NAME.captures_iter(names) {
-        let source = name.get(1)?.as_str();
-        if ![
-            "node_modules",
-            "webpack/",
-            "(webpack)",
-            "\\u0000",
-            "external ",
-        ]
-        .iter()
-        .any(|library| source.contains(library))
-            // Styles hold no code worth a look.
-            && ![".css", ".scss", ".sass", ".less"]
-                .iter()
-                .any(|end| source.ends_with(end))
-        {
-            own += 1;
-            first.get_or_insert(source);
-        }
-        if &name[2] == "]" {
-            break;
-        }
-    }
-    let files = if own == 1 { "file" } else { "files" };
+    let mut files = crate::source_maps::of(response)?.files;
+    // Styles hold no code worth a look.
+    let is_style = |name: &str| {
+        [".css", ".scss", ".sass", ".less"]
+            .iter()
+            .any(|end| name.ends_with(end))
+    };
+    files.retain(|file| !file.library && !is_style(&file.name));
+    let own = files.len();
+    let count = if own == 1 { "file" } else { "files" };
     Some(make_finding(
         record,
         Severity::Low,
         "info",
         "Source map with the original source",
         format!(
-            "This source map has the code of {own} {files} of the app as it was written, with \
+            "This source map has the code of {own} {count} of the app as it was written, with \
              its comments and the endpoints it knows."
         ),
-        truncate_evidence(first?, 120),
+        truncate_evidence(&files.first()?.source, 120),
     ))
 }
 

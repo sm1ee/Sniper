@@ -24,6 +24,7 @@ Open a new terminal afterwards.
 sniper-cli session list
 sniper-cli --output compact capture http list --limit 10
 sniper-cli --output compact capture http search --value access_token
+sniper-cli --output compact capture http get --id <id> --source src/api/orders.ts
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run

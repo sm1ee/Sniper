@@ -40,13 +40,13 @@ function setup() {
     showOriginal: { request: false, response: false },
   });
   Object.assign(f.context, {
-    historyPacketViewer: null,
+    historyPacketViewer: null, _historySources: null,
     // Presentation is supplied text; this task does not exercise parsing or render resources.
     buildMessagePresentation: (side, value) => value[side].body_preview,
     recordPageUrl: () => "https://example.com/",
     renderResponsePreview() {},
   });
-  for (const name of ["shownResponseView", "responseRenders", "createPacketViewerController", "getHistoryPacketViewer", "renderMessagePanes"])
+  for (const name of ["shownHistoryResponseView", "historyHasSources", "shownResponseView", "responseRenders", "createPacketViewerController", "getHistoryPacketViewer", "renderMessagePanes"])
     vm.runInContext(source(name), f.context);
   f.captureView = side => f.context.getCMView(side);
   f.name = side => f.captureView(side).view.contentDOM.getAttribute("aria-label");

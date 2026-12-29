@@ -2384,6 +2384,11 @@ function bindEvents() {
       paneCtx.querySelector?.("#paneCompareItems")?.classList.toggle("hidden", !target.compares);
       paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
       target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
+      // The text in the pane is a file of a source map, and not the response.
+      const file = _historySources?.file();
+      target.file = file && els.responseViewCM.contains(event.target) ? file : null;
+      if (target.file) target.place = null;
+      paneCtx.querySelector?.("#paneCopyFile")?.classList.toggle("hidden", !target.file);
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
       // A value of one result, for a column of all of them.
       paneCtx.querySelector?.("#paneShowValue")?.classList.toggle("hidden", !(target.place?.selected.trim()
@@ -2497,6 +2502,7 @@ function bindEvents() {
       else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "report-finding") copyFindingsReport(target);
+      else if (action === "copy-file") copyTextToClipboard(target.file.text).then(() => showToast("File copied.", "success"), handleClipboardActionError);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
@@ -17613,11 +17619,12 @@ function createPacketViewerController({ panes, bindControls = true, onMode, onVa
     if (onMenu) listen(pane.column, "contextmenu", event => { if (!destroyed && isCurrent()) onMenu(event, side); });
   }
   return {
-    update(side, text, { mode = "raw", query = "", owner, changedRanges = [], evidenceRanges = [], renderSubject = null, notice = "" } = {}) {
+    update(side, text, { mode = "raw", query = "", owner, changedRanges = [], evidenceRanges = [], source = null, renderSubject = null, notice = "" } = {}) {
       if (destroyed || !isCurrent()) return null;
       const pane = panes[side];
-      const cmMode = mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
-      const result = pane.cm ? updateCodePaneCM(pane.key, pane.cm, text, { mode: cmMode, search: query, owner, changedRanges, evidenceRanges })
+      const cmMode = source ? "source" : mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
+      // Each file has an editor of its own, which begins at the first line.
+      const result = pane.cm ? updateCodePaneCM(pane.key, pane.cm, text, { mode: cmMode, search: query, owner: source?.name ?? owner, changedRanges, evidenceRanges })
         : pane.legacy && pane.lines ? updateCodePane(pane.legacy, pane.lines, text, mode, side) : null;
       if (pane.search && pane.search.value !== query) pane.search.value = query;
       if (pane.meta) pane.meta.innerHTML = buildSearchMeta(result?.lineCount || 0, result?.matchCount || 0);
@@ -17745,12 +17752,15 @@ function renderMessagePanes() {
   const requestText = requestRecord
     ? buildMessagePresentation("request", requestRecord)
     : (state.historyDetailError || (detailLoading ? "Loading the request…" : ""));
-  const responseText = responseRecord
-    ? buildMessagePresentation("response", responseRecord)
-    : (state.historyDetailError || (detailLoading ? "Loading response details." : ""));
 
   const reqMode = state.messageViews.request;
-  const resMode = shownResponseView(state.messageViews.response, responseRecord?.response);
+  const resMode = shownHistoryResponseView(responseRecord);
+  // The list of the files stands beside the editor, which has the one that is chosen.
+  const source = resMode === "sources" ? historySources().show(record) : null;
+  if (!source) _historySources?.hide();
+  const responseText = source ? source.text : responseRecord
+    ? buildMessagePresentation("response", responseRecord)
+    : (state.historyDetailError || (detailLoading ? "Loading response details." : ""));
   // Map view mode to CM highlight mode: pretty/raw → http, hex → hex, diff → diff
   const cmMode = (m) => (m === "hex" ? "hex" : m === "diff" ? "diff" : "http");
 
@@ -17776,13 +17786,13 @@ function renderMessagePanes() {
   const findings = record && state._historyFindings?.has(record.id);
   state._historyFindingSignature = findings ? historyFindingSignature(record.id) : "";
   const requestEvidence = findings ? historyFindingEvidenceRanges(record.id, "request", requestText, reqMode) : [];
-  const responseEvidence = findings ? historyFindingEvidenceRanges(record.id, "response", responseText, resMode) : [];
+  const responseEvidence = findings && !source ? historyFindingEvidenceRanges(record.id, "response", responseText, resMode) : [];
 
   const viewer = getHistoryPacketViewer();
   viewer.update("request", requestText, { mode: reqMode, query: state.messageSearch.request, changedRanges: requestChanged,
     evidenceRanges: requestEvidence });
   viewer.update("response", responseText, { mode: resMode, query: state.messageSearch.response, changedRanges: responseChanged,
-    evidenceRanges: responseEvidence,
+    evidenceRanges: responseEvidence, source,
     renderSubject: responseRecord ? { response: responseRecord.response || null,
       key: `${responseRecord.id}:${state.showOriginal.response}`, url: recordPageUrl(responseRecord) }
       : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "") } });
@@ -17900,6 +17910,32 @@ function responseRenders(response) {
   const mime = String(response?.content_type || "").split(";")[0].trim().toLowerCase();
   return Boolean(response?.body_preview) && (mime === "text/html" || mime === "application/xhtml+xml"
     || /^image\/[\w.+-]+$/.test(mime) || response.body_encoding === "base64");
+}
+
+// Sources stays chosen in the same way. What the server sent before an edit has none.
+function shownHistoryResponseView(record) {
+  const mode = state.messageViews.response;
+  if (mode !== "sources") return shownResponseView(mode, record?.response);
+  return historyHasSources(record) ? mode : "pretty";
+}
+
+function historyHasSources(record) {
+  if (state.showOriginal?.response && record?.original_response) return false;
+  return Boolean(globalThis.SniperSources?.hasSources(record?.response, record?.path));
+}
+
+let _historySources = null;
+function historySources() {
+  return _historySources ??= SniperSources.createController({
+    shell: els.responseViewCM.closest(".editor-shell"),
+    async load(id, file) {
+      const query = new URLSearchParams({ session_id: currentSessionId(), ...(file && { file }) });
+      const answer = await fetch(`/api/transactions/${encodeURIComponent(id)}/source-map?${query}`);
+      await requireOkResponse(answer, "Could not read the source map.");
+      return answer.json();
+    },
+    changed: renderMessagePanes,
+  });
 }
 
 function shownResponseView(mode, response) {
@@ -18280,9 +18316,9 @@ function renderViewTabs() {
   const hasResponseDiff = Boolean(record?.original_response);
   viewTabs.forEach((tab) => {
     const target = tab.dataset.target;
-    const shown = target === "response"
-      ? shownResponseView(state.messageViews.response, record?.response) : state.messageViews[target];
+    const shown = target === "response" ? shownHistoryResponseView(record) : state.messageViews[target];
     tab.classList.toggle("active", shown === tab.dataset.view);
+    if (tab.dataset.view === "sources") tab.hidden = !historyHasSources(record);
     if (tab.dataset.view === "render") tab.hidden = !responseRenders(record?.response);
   });
   els.requestMrToggle.classList.toggle("hidden", !hasRequestDiff);
@@ -33117,9 +33153,17 @@ async function openCertificateFolder() {
   }
 }
 
+// As much as Sniper keeps of a body unless it is told otherwise. A source map
+// that Get scripts got is kept whole, and the editor fails on a line of 16 MB.
+const LONGEST_SHOWN_BODY = 10 * 1024 * 1024;
+
 function buildMessagePresentation(target, record) {
-  const mode = target === "response"
-    ? shownResponseView(state.messageViews.response, record?.response) : state.messageViews[target];
+  const message = record[target];
+  if (message?.body_encoding !== "base64" && message?.body_preview?.length > LONGEST_SHOWN_BODY) {
+    const first = { ...message, body_preview: message.body_preview.slice(0, LONGEST_SHOWN_BODY) };
+    return `${buildMessagePresentation(target, { ...record, [target]: first })}\n\n[first ${formatSize(LONGEST_SHOWN_BODY)} of ${formatSize(message.body_preview.length)} shown]`;
+  }
+  const mode = target === "response" ? shownHistoryResponseView(record) : state.messageViews[target];
   const text = target === "request" ? buildRawRequest(record) : buildRawResponse(record);
 
   if (mode === "hex") {
@@ -35370,7 +35414,7 @@ function resolveActiveSearchInput(target) {
     if (els.requestView?.contains(node) || els.requestViewCM?.contains(node)) {
       if (isVisibleInput(els.requestSearchInput)) return els.requestSearchInput;
     }
-    if (els.responseView?.contains(node) || els.responseViewCM?.contains(node)) {
+    if (els.responseView?.contains(node) || els.responseViewCM?.parentElement?.contains(node)) {
       if (isVisibleInput(els.responseSearchInput)) return els.responseSearchInput;
     }
     if (els.replayRequestEditor?.contains(node) || els.replayRequestHighlight?.contains(node)
@@ -41523,6 +41567,37 @@ const httpDecoPlugin = CM.ViewPlugin.fromClass(
   { decorations: (v) => v.decorations },
 );
 
+/** Colours a file of code. What a line begins in, such as a comment, the lines before it say. */
+function sourceDecoPlugin(name) {
+  const language = globalThis.SniperAgentCode?.fileLanguage(name, { line: codeLineTokens });
+  return CM.ViewPlugin.fromClass(class {
+    constructor(view) {
+      this.decorations = CM.Decoration.none;
+      this.update({ view, docChanged: true });
+    }
+    update({ view, docChanged, viewportChanged }) {
+      // What is open before each line that was read.
+      if (docChanged) this.open = [null];
+      if (language && (docChanged || viewportChanged)) this.colour(view, view.state.doc);
+    }
+    colour(view, doc) {
+      const marks = [];
+      let number = 0;
+      for (const { from, to } of view.visibleRanges) {
+        const last = doc.lineAt(to).number;
+        for (number = Math.max(number, doc.lineAt(from).number); number <= last; number += 1) {
+          const line = doc.line(number);
+          while (this.open.length < number) this.open.push(language.read(doc.line(this.open.length).text, this.open.at(-1)).open);
+          for (const token of language.read(line.text, this.open[number - 1]).tokens) {
+            marks.push(CM.Decoration.mark({ class: token.cls }).range(line.from + token.from, line.from + token.to));
+          }
+        }
+      }
+      this.decorations = CM.Decoration.set(marks);
+    }
+  }, { decorations: (plugin) => plugin.decorations });
+}
+
 /** Build decorations for the lines of a hex dump that are drawn (offset / bytes / ascii columns). */
 function buildHexDecorations(view) {
   const { doc } = view.state;
@@ -42118,6 +42193,7 @@ function createBaseExtensions(options = {}) {
     exts.push(CM.placeholder(options.placeholder));
   }
   if (options.httpHighlight) exts.push(httpDecoPlugin, encodedPreviewPlugin);
+  if (options.sourceName) exts.push(sourceDecoPlugin(options.sourceName), encodedPreviewPlugin);
   if (options.hexHighlight) {
     exts.push(hexDecoPlugin);
     // Match non-CM hex font exactly
@@ -42515,6 +42591,7 @@ function updateCodePaneCM(key, container, text, options = {}) {
     if (mode === "http") cmOpts.httpHighlight = true;
     else if (mode === "hex") cmOpts.hexHighlight = true;
     else if (mode === "diff") cmOpts.diffHighlight = true;
+    else if (mode === "source") cmOpts.sourceName = options.owner;
     if (options.placeholder) cmOpts.placeholder = options.placeholder;
     if (options.payloadHighlight) cmOpts.payloadHighlight = true;
     _cmViews[key] = new SniperCodeView(container, cmOpts, restoreState ? suspendedEditableState.state : null);

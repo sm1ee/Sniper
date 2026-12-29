@@ -51,7 +51,7 @@ use sniper::{
     service_map_peer_matches::ServiceMapSocketPeerMatches,
     service_map_technology::CatalogVersion,
     session::{validate_session_creation_name, SessionSummary},
-    skills,
+    skills, source_maps,
     unread::UnreadHosts,
     upstream_proxy::ConnectElsewhere,
     workspace::{
@@ -161,6 +161,21 @@ const GUESS_PARAMETERS: &str = "/api/access/params";
 /// How `Plan::refuses` in src/recheck.rs ends for a person.
 const RETEST_ASKS: &str = "Confirm that it goes out once more.";
 const RETEST_ONCE: &str = "Add --once to send it once.";
+
+#[derive(Debug, Clone, Args, Serialize)]
+struct HistoryGetArgs {
+    #[arg(long)]
+    id: Uuid,
+    /// List the files of the source map that the response is, or that the script
+    /// in it has inside.
+    #[arg(long, conflicts_with = "source")]
+    sources: bool,
+    /// Print the text of one of those files.
+    #[arg(long, value_name = "NAME")]
+    source: Option<String>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct HistoryCompareArgs {
@@ -2828,7 +2843,7 @@ enum HistoryCommand {
         command: HistoryRetentionCommand,
     },
     List(HistoryListArgs),
-    Get(SessionItemIdArgs),
+    Get(HistoryGetArgs),
     /// Tell what differs between the responses of two records: the status, the
     /// headers by name, the body by field, by word or by size, and the headers
     /// that came after it.
@@ -5600,7 +5615,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.auto.set", "templates auto set --enabled <true|false>", "Turn the session's auto scan on or off, or change its host list (patterns as Scope takes them) and pace. While on, each new origin the proxy captures in a non-empty Scope or on the list, and not excluded by Scope, gets the templates turned on for it once, one host at a time; templates with risk tags are left out and a scan you start comes first. Turning it off stops its running job and drops the hosts waiting.", Write, true, &["enabled"], vec![json!({"enabled":true,"hosts":["*.example.com"],"rate":5}), json!({"enabled":false})]);
         ("templates.auto.set_templates", "templates auto set-templates --enabled <true|false>", "Turn templates on or off for the auto scan, by ids or by a filter. Only templates that must send their own requests count; one that can judge captured traffic is turned on with templates passive set-enabled instead.", Write, true, &["enabled"], vec![json!({"ids":["git-config"],"enabled":true}), json!({"tag":"cve","severity":"critical","enabled":true})]);
         ("capture.http.list", "capture http list", "List captured HTTP transactions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
-        ("capture.http.get", "capture http get --id <uuid>", "Get one captured HTTP transaction.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.get", "capture http get --id <uuid> [--sources | --source <name>]", "Get one captured HTTP transaction. With `sources`, the files of the source map that its response is, or that the script in it has inside: `library` is what is not of the app itself. With the name of one in `source`, its text.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"}), json!({"id":"00000000-0000-0000-0000-000000000000","source":"src/api/orders.ts"})]);
         ("capture.http.compare", "capture http compare <before-uuid> <after-uuid>", "Tell what differs between the responses of two captured HTTP transactions: status, headers by name, and the body by field for JSON, by word for text, by size for bytes. `real` counts the changes; what changes by itself (moments, UUIDs, long random values, Date and request-id headers) is in the list with `noise`. `stopped` says why there may be more.", Read, false, &["before","after"], vec![json!({"before":"00000000-0000-0000-0000-000000000001","after":"00000000-0000-0000-0000-000000000002"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
         ("capture.http.unread", "capture http unread [--session-id <uuid>]", "List the hosts whose HTTPS connections were to be read and were not, newest first: how many connections, when the last was, and the reason (certificate_refused, closed, silent, no_request, handshake_failed). Look here when an app fails behind Sniper or a host is missing in capture.http.list. likely_cause is there only when the connections show it: ca_not_trusted (the device does not trust Sniper's root CA) or pinned (the app takes only its own certificate).", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
@@ -8552,7 +8567,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "capture.browser.open" => "browser url fresh agent session_id",
         "capture.browser.prefer" => "browser",
         "capture.browser.set_share_sign_ins" => "enabled",
-        "capture.http.get" => "id session_id",
+        "capture.http.get" => "id sources source session_id",
         "capture.http.compare" => "before after session_id",
         "capture.http.search" => "value session_id side case_sensitive max_matches byte_budget context query method host status status_range since mime before_sequence",
         "capture.http.replay" | "capture.http.fuzzer" => "id session_id scheme host port sign_in signed_out",
@@ -10183,7 +10198,12 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 },
             }
         }
-        "capture.http.get" => cap_http(HistoryCommand::Get(call_session_item(operation, input)?)),
+        "capture.http.get" => cap_http(HistoryCommand::Get(HistoryGetArgs {
+            id: call_required(operation, input, "id")?,
+            sources: call_bool(operation, input, "sources")?,
+            source: call_optional(operation, input, "source")?,
+            session_id: call_optional(operation, input, "session_id")?,
+        })),
         "capture.http.compare" => cap_http(HistoryCommand::Compare(HistoryCompareArgs {
             before: call_required(operation, input, "before")?,
             after: call_required(operation, input, "after")?,
@@ -13216,7 +13236,13 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             let record: TransactionRecord = api
                 .get_json(&transaction_detail_path(args.id, session_id))
                 .await?;
-            print_json(&record)
+            if !args.sources && args.source.is_none() {
+                return print_json(&record);
+            }
+            let map = record.response.as_ref().and_then(source_maps::of);
+            let map = map.context("this response has no source map")?;
+            let map = map.only(args.source.as_deref());
+            print_json(&map.map_err(|error| anyhow!(error))?)
         }
         HistoryCommand::Compare(args) => {
             let session_id = match args.session_id {

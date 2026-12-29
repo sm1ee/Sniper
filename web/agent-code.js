@@ -67,6 +67,12 @@
     words: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
   });
   const JAVA = language({ comment: "\\/\\/", open: ["/*"], more: [["token-method", "@\\w+"]], words: C_WORDS + JAVA_WORDS });
+  // A file as it was written, whose comments and templates go over many lines.
+  const SCRIPT = language({
+    comment: "\\/\\/", open: ["/*", "`"], string: `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'`,
+    more: [["regex", "\\/(?:\\\\.|\\[(?:\\\\.|[^\\]\\\\])*\\]|[^/\\\\[*])(?:\\\\.|\\[(?:\\\\.|[^\\]\\\\])*\\]|[^/\\\\[])*\\/[a-z]*"]],
+    words: "as async await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface keyof let new null private protected public readonly return static super switch this throw true try typeof undefined var void while with yield",
+  });
   const C = language({
     comment: "\\/\\/", open: ["/*"], more: [["token-js-keyword", "#\\s*\\w+"]],
     words: C_WORDS + " auto bool class delete extern inline namespace new nullptr private protected public signed sizeof struct template this typedef typename union unsigned using virtual volatile",
@@ -98,7 +104,11 @@
       const kind = of.kinds[match.findIndex((part, place) => place && part !== undefined) - 1];
       if (kind === "open") pattern.lastIndex = goOn(text, at, to);
       else if (of.apart && [COMMENT, STRING, "token-method"].includes(kind) && /[^\s(;|&`]/.test(line[at - 1] || " ")) pattern.lastIndex = at + 1;
-      else if (kind !== "word") add(kind, at, kind ? to : at);
+      // Elsewhere a slash divides, or ends a tag.
+      else if (kind === "regex") {
+        if (/(?:^|[(,=:[!&|?{;]|=>|\breturn)\s*$/.test(line.slice(0, at))) add(STRING, at, to);
+        else pattern.lastIndex = at + 1;
+      } else if (kind !== "word") add(kind, at, kind ? to : at);
       else if (/^\d+$/.test(text)) add("token-json-number", at, to);
       else if (of.words.has(of.folds ? text.toLowerCase() : text)) add("token-js-keyword", at, to);
     }
@@ -146,7 +156,14 @@
     };
   }
 
-  const api = { codeLanguage };
+  // The same for a file, by the end of its name.
+  function fileLanguage(name, body) {
+    const end = name.replace(/ \(\d+\)$/, "").split(".").pop().toLowerCase();
+    if (/^(?:[cm]?[jt]sx?|vue|svelte|astro)$/.test(end)) return { read: (line, open) => (line.length > LONGEST_LINE ? { tokens: [], open } : read(line, SCRIPT, open)) };
+    return codeLanguage({ scss: "css", less: "css", sass: "css", htm: "html" }[end] || end, body);
+  }
+
+  const api = { codeLanguage, fileLanguage };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAgentCode = api;
 })(typeof window === "undefined" ? globalThis : window);
