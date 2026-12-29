@@ -415,7 +415,7 @@ function loadFunctions(names, globals = {}) {
   context.paneMenuPlace ??= () => null;
   context.hidePortNotes ??= () => {};
   context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
-  context.HISTORY_ONLY_TUNNELS = appSource.match(/const HISTORY_ONLY_TUNNELS = "([^"]+)"/)[1];
+  context.HISTORY_ONLY_TUNNELS = appSource.match(/const HISTORY_ONLY_TUNNELS = "([^"]+)"/)?.[1];
   context.HISTORY_BODY_HITS_MAX = 5000;
   // Forward and the queue's menu read a held message from its editor, and
   // whatever changes the selection keeps an edit that is there.
