@@ -11,8 +11,8 @@ use regex::Regex;
 
 use super::{
     blanked, debug_pages, evidence_window, find_ascii_ci, is_binary_body, is_html_page_response,
-    location_for_line, make_finding, next_char_boundary, quoted::Answer, returned_input::values,
-    stack_trace, truncate_evidence, ScannerFinding, Severity,
+    location_for_line, make_finding, next_char_boundary, previous_char_boundary, quoted::Answer,
+    returned_input::values, stack_trace, truncate_evidence, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -32,6 +32,7 @@ struct Print {
     one: bool,
 }
 
+const PLACE: &str = "Source file and line in response";
 const REFUSED: &str = "A database could not run a query, and the answer has its error.";
 const TRACE: Severity = Severity::Medium;
 /// A message with the path of a file, or none.
@@ -61,7 +62,8 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
     const SHELL: &str = r#"(?:^|[\n>"]|\\n)(?:/[\w.+-]+)+\.(?:sh|cgi|bash): (?:line )?\d+: \S"#;
     const JAVA_CLASS: &str = r"(?:[a-z][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error)";
     let java_field = format!(r#""(?:exception|cause0)":\s*"{JAVA_CLASS}\b"#);
-    let java_page = format!(r"<h2>HTTP ERROR \d+ {JAVA_CLASS}: ");
+    let java_fault = format!("<faultstring>{JAVA_CLASS}\\b");
+    let java_page = format!(r"<h2>HTTP ERROR \d+ {JAVA_CLASS}(?:: |<)");
     let two = |title, near, form: &str| (title, TRACE, near, form.to_string(), false);
     let one = |title, near, form: &str| (title, TRACE, near, form.to_string(), true);
     let message = |title, near, form: &str| (title, MESSAGE, near, form.to_string(), true);
@@ -102,6 +104,7 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         one(DATABASE, "line 1:", r"line 1:\d+: (?:Column|mismatched input|Schema|Table) "),
         one(DATABASE, "Msg ", r"\bMsg \d+, Level \d+, State \d+"),
         one(DATABASE, "DBD::", r"\bDBD::\w+::\w+ \w+ failed: "),
+        one(DATABASE, "\"exec_status\":", r#""exec_status":\s*"\w"#),
         // The objects of the drivers for PostgreSQL and MySQL.
         one(
             DATABASE,
@@ -109,6 +112,22 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             r#""file":\s*"\w+\.c",\s*"line":\s*"\d+",\s*"routine":\s*"\w"#,
         ),
         one(DATABASE, "\"ER_", r#""code":\s*"ER_[A-Z_]+",\s*"errno":\s*\d"#),
+        one(
+            "Julia stack trace in response",
+            "Stacktrace:",
+            r"Stacktrace:(?:\n|\\n)\s*\[1\] ",
+        ),
+        one(
+            "Nim stack trace in response",
+            "Error: unhandled exception: ",
+            r#"(?:\A|[\n>"]|\\n)Error: unhandled exception: [^\n]{1,300} \[\w+\]"#,
+        ),
+        one("Zig panic in response", " panic: ", r"(?:^|\n)thread \d+ panic: "),
+        one(
+            "WebAssembly trap in response",
+            "wasm backtrace:",
+            r"wasm backtrace:(?:\n|\\n)\s*0: ",
+        ),
         two(
             "Deno stack trace in response",
             "(ext:",
@@ -245,6 +264,7 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         message(JAVA_MESSAGE, "\"exception\":", &java_field),
         message(JAVA_MESSAGE, "\"cause0\":", &java_field),
         message(JAVA_MESSAGE, "<h2>HTTP ERROR ", &java_page),
+        message(JAVA_MESSAGE, "<faultstring>", &java_fault),
         message(
             JAVA_MESSAGE,
             "Exception: ",
@@ -254,6 +274,21 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             ".NET exception in response",
             "Exception: ",
             r"\b(?:Microsoft|System)(?:\.\w+)*\.\w+Exception: \S",
+        ),
+        message(
+            "Java error message in response",
+            "RESTEASY",
+            r"\bRESTEASY\d{6}: \S",
+        ),
+        message(
+            "ABAP error message in response",
+            "RABAX_STATE",
+            r"\(termination: RABAX_STATE\)",
+        ),
+        message(
+            "CICS error message in response",
+            " abend ",
+            r"\bDFH[A-Z]{2}\d{4}\b[^\n]{0,200}? abend [A-Z0-9]{4}\b",
         ),
         // A value that a class of the app does not take.
         message(JAVA_NAME, "instance of `", &instance),
@@ -601,6 +636,69 @@ pub(super) fn finding(
          and values that only the server should know.{path}"
     );
     shown(&severity, print.title, detail, m.start(), m.len())
+}
+
+/// A file of the server's code with a line of it, whatever a page writes
+/// between the two: `Pay.php</b> at line <b>12`, `line 12 of src/pay.py`. Data
+/// has to name it from the root on, or it can be a file of the person. It says
+/// the least of all, so it is asked last.
+pub(super) fn place_in_code(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    answer: &Answer,
+) -> Option<ScannerFinding> {
+    static FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\\?/|(?-u:\b)[A-Za-z]:\\{1,2})?[A-Za-z0-9_][A-Za-z0-9_./\\@+-]*\.(?:asp|cf[cm]|cr|cs|cshtml|erb|erl|exs?|fs|go|groovy|hs|java|jl|jsp|kt|lua|nim|php|phtml|pl|pm|py|rb|rs|scala|swift|ts|twig|vb|zig)(?-u:\b)")
+            .expect("valid file")
+    });
+    static BEHIND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^:\d{1,6}\b|^[^.]{0,60}?\b[Ll]ine(?: ?[Nn]umber)?\W{1,6}\d{1,6}\b")
+            .expect("valid line")
+    });
+    static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[Ll]ine\W{1,4}\d{1,6}\W{1,3}(?:in|of)\W{1,4}(?:file\W{1,3})?$")
+            .expect("valid line")
+    });
+    // What a reader sees of it.
+    static MARKUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<[^<>]*>|&#?\w{1,8};|\s+").expect("valid markup"));
+    let body = &response.body_preview;
+    let page = is_html_page_response(response);
+    if answer.is_of_others() || !page && !body.trim_start().starts_with(['{', '[']) {
+        return None;
+    }
+    let near = |from: usize, to: usize| {
+        let from = previous_char_boundary(body, from);
+        let to = next_char_boundary(body, to.min(body.len()));
+        MARKUP.replace_all(&body[from..to], " ")
+    };
+    let file = FILE.find_iter(body).take(50).find(|file| {
+        let name = file.as_str();
+        let is_of_a_host =
+            || name.starts_with("www.") || body[..file.start()].ends_with(['/', '@']);
+        let counts = match page {
+            true => !is_of_a_host(),
+            false => {
+                let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
+                is_whole && !answer.is_quoted_or_data(file.range())
+            }
+        };
+        counts
+            && (BEHIND.is_match(&near(file.end(), file.end() + 400))
+                || BEFORE.is_match(&near(file.start().saturating_sub(200), file.start())))
+            && !answer.was_sent(name.trim_start_matches(['/', '\\']))
+            && !answer.is_in_a_link(file.start())
+    })?;
+    let detail = format!(
+        "HTTP {} names a file of the server's code and the line that failed.",
+        record.status.unwrap_or(0)
+    );
+    let evidence = evidence_window(body, file.start(), file.len(), 0, 80);
+    let evidence = truncate_evidence(evidence.lines().next().unwrap_or(""), 160);
+    let mut finding = make_finding(record, MESSAGE, "error", PLACE, detail, evidence);
+    let line = body[..file.start()].matches('\n').count() + response.headers.len() + 3;
+    finding.location = Some(location_for_line(record, "response", line));
+    Some(finding)
 }
 
 /// Whether the server says that it could not open a file, and the name of it is
@@ -1182,6 +1280,56 @@ pub(super) mod tests {
         assert_eq!(listed(200, "/posts/7", JSON, &post), []);
     }
 
+    // Whatever the framework: its page names the file that failed.
+    #[test]
+    fn a_page_of_an_error_that_names_a_file_and_its_line_is_told_by_them() {
+        for body in [
+            "<p><b>APPPATH/Controllers/Pay.php</b> at line <b>12</b></p>",
+            "<h4>File <cite>\"/srv/shop/views.py\"</cite>, line <em class=\"line\">12</em>, in <code>pay</code></h4>",
+            "<li><strong>file:</strong> <code>app.rb</code></li><li><strong>location:</strong> <code>block in &lt;main&gt;</code></li><li><strong>line:</strong> 12</li>",
+            "<em>Error</em>: no cart in <em>Shop\\Pay-&gt;view()</em> (line <em>12</em> of <em>modules/shop/src/Pay.php</em>).",
+            "<td>File:</td><td>com/example/shop/Pay.java</td></tr><tr><td>Line number:</td><td>12</td>",
+            "<div class=\"path\">server/pay.ts:12</div>",
+            "<p>src/pay.zig:12:10: no cart</p>",
+        ] {
+            let page = format!("<!DOCTYPE html><html><h1>It failed</h1>{body}</html>");
+            let found = listed(500, "/pay", HTML, &page);
+            assert_eq!(found, [("Source file and line in response".to_string(), Severity::Low)], "{body}");
+            assert_eq!(listed(200, "/pay", HTML, &page), [], "{body}");
+            let link = format!("<h1>Not here</h1><a href=\"/kb/7\">{body}</a>");
+            assert_eq!(listed(404, "/old", HTML, &link), [], "{link}");
+        }
+        for body in [
+            r#"{"error":{"message":"x","file":"/srv/shop/src/Pay.php","line":12}}"#,
+            r#"{"error":"x","file":"\/srv\/shop\/src\/pay.py","line":12}"#,
+            r#"{"error":"x at C:\\shop\\Pay.vb, line 12"}"#,
+        ] {
+            assert_eq!(
+                listed(500, "/pay", JSON, body),
+                [("Source file and line in response".into(), Severity::Low)],
+                "{body}"
+            );
+        }
+        for body in [
+            "<p>The page /pay.php was not found. Our help line: 12345</p>",
+            "<p>See www.example.pl or call the line 600.</p>",
+            "<p>Line 12 of your file is too long.</p>",
+            "<p>order.php and the deadline 12 May</p>",
+            "<p>Your request to /shop.php was blocked. Rule 942100, line 1</p>",
+        ] {
+            assert_eq!(listed(404, "/pay.php", HTML, body), [], "{body}");
+        }
+        let post =
+            r#"{"title":"Nim","post":"I get Error: unhandled exception: no key [KeyError]"}"#;
+        assert_eq!(listed(200, "/t/7", JSON, post), [], "{post}");
+        for body in [
+            r#"{"error":"syntax error","file":"pay.py","line":12}"#,
+            r#"{"error":"line 12 of your file is too long"}"#,
+        ] {
+            assert_eq!(listed(422, "/check", JSON, body), [], "{body}");
+        }
+    }
+
     // It was printed before the page began, or where the page broke off.
     #[test]
     fn an_error_around_a_page_is_none_of_an_article() {
@@ -1492,6 +1640,8 @@ pub(super) mod tests {
         (200, "text/plain", "x\n\tat shop.orders$pay.invoke(orders.clj:31)\n\tat orders.run(orders.groovy:6)", "Java stack trace"),
         (200, "text/plain", "x\n\tat com.example.Shop.pay(Unknown Source)\n\tat com.example.Shop.main(Unknown Source)", "Java stack trace"),
         (200, "text/plain", "x\n   at Shop.Orders.Pay(String id)\n   at Shop.Program.Main(String[] args)", ".NET stack trace"),
+        (200, JSON, r#"{"StackTrace":"   at Shop.Orders.Pay(String id)"}"#, ".NET stack trace"),
+        (200, "text/xml", "<a:StackTrace>   at Shop.Orders.Pay(String id)&#xD;\n   at SyncInvokePay(Object , Object[] )</a:StackTrace>", ".NET stack trace"),
         (200, "text/plain", "x\n   위치: Shop.Orders.Pay(String id) 파일 C:\\src\\Orders.cs:줄 16", ".NET stack trace"),
         (500, "text/plain", "#0      List.[] (dart:core-patch/growable_array.dart:254:60)\n#1      pay (file:///srv/bin/orders.dart:12:47)", "Dart stack trace"),
         (500, "text/plain", "x (IndexError)\n  from cr1.cr:2:3 in 'pay'\n  from cr1.cr:4:1 in '__crystal_main'", "Crystal stack trace"),
@@ -1525,6 +1675,16 @@ pub(super) mod tests {
         (400, "text/plain", "Failed: java.util.concurrent.TimeoutException: 30 s", "Java exception"),
         (500, JSON, r#"{"Message":"System.InvalidOperationException: Sequence contains no elements"}"#, ".NET exception"),
         (500, HTML, "<p>Microsoft.Data.Sql.OldException: x", ".NET exception"),
+        (500, HTML, "<h2>HTTP ERROR 500 java.lang.NullPointerException</h2>", "Java exception"),
+        (500, "text/xml", "<faultstring>java.lang.NullPointerException</faultstring>", "Java exception"),
+        (200, JSON, r#"{"errors":[{"extensions":{"internal":{"error":{"exec_status":"FatalError"}}}}]}"#, "SQL error message"),
+        (500, "text/plain", "ERROR: KeyError: key \"id\" not found\nStacktrace:\n [1] pay(id::Int64)\n   @ Main /srv/shop/pay.jl:12\n", "Julia stack trace"),
+        (500, "text/plain", "/srv/shop/pay.nim(7) pay\nError: unhandled exception: key not found: id [KeyError]\n", "Nim stack trace"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig panic"),
+        (500, "text/plain", "error while executing at wasm backtrace:\n    0:  0x1a2b - shop.wasm!shop::pay\n", "WebAssembly trap"),
+        (500, HTML, "<h1>500 SAP Internal Server Error</h1>x (termination: RABAX_STATE)", "ABAP error message"),
+        (500, HTML, "<body>DFHAC2206 10:15:30 Transaction PAY1 failed with abend AEI0.", "CICS error message"),
+        (404, "text/plain", "RESTEASY003210: Could not find resource for full path: https://www.example.com/none", "Java error message"),
         (500, HTML, "<h2>HTTP ERROR 500 java.lang.IllegalStateException: no cart</h2>", "Java exception"),
         (200, HTML, "<br />\n<b>Notice</b>:  Undefined index: id in <b>/srv/shop/orders.inc</b> on line <b>12</b><br />", "PHP error message"),
         (200, HTML, "<br />\n<b>Warning</b>:  Undefined variable $a in <b>/srv/view.php(44) : eval()'d code</b> on line <b>3</b><br />", "PHP error message"),

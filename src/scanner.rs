@@ -5155,7 +5155,11 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         }
     }
     let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
-    findings.extend(shown.or_else(|| php_error(record, response, shows)));
+    findings.extend(
+        shown
+            .or_else(|| php_error(record, response, shows))
+            .or_else(|| failures::place_in_code(record, response, &answer)),
+    );
 }
 
 /// An error that PHP prints into an answer: in its own markup, or as text at
@@ -5257,6 +5261,11 @@ static DOTNET_BARE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+// In the field for it one frame is enough: the rest can be of .NET itself.
+static DOTNET_TRACE_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)stack_?trace(?:"\s*:\s*"|>)\s*at [\w`+<>\[\]|]+(?:\.[\w`+<>\[\],|]+)+\([^)\n]{0,300}\)"#)
+        .unwrap()
+});
 static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"Traceback \(most recent call last\):(?:\\n|[\s|]|",|")+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
@@ -5308,7 +5317,10 @@ fn dotnet_frame(body: &str, shows: impl Fn(&regex::Match) -> bool) -> Option<reg
     let has_a_line = [":line ", ".cs:", ".vb:", ".fs:", ".cshtml:"];
     let with_its_line = (has_a_line.iter().any(|text| body.contains(text)))
         .then(|| DOTNET_STACK_FRAME.find_iter(body).find(|m| shows(m)));
-    let bare = || first_of_two(&DOTNET_BARE_FRAME, body, &shows);
+    let bare = || {
+        let field = DOTNET_TRACE_FIELD.find_iter(body).find(|m| shows(m));
+        field.or_else(|| first_of_two(&DOTNET_BARE_FRAME, body, &shows))
+    };
     (with_its_line.flatten()).or_else(|| body.contains("   at ").then(bare)?)
 }
 
