@@ -951,7 +951,7 @@ over http are Low.
 
 Any page can run a script, whoever allows its origin. An answer that calls a function,
 as JSONP does, or that sets a variable, as in `var user = {…}`, is therefore asked for as
-a script too. It counts for nothing where a browser would not run it: with
+a script too, with a `Referer` of another site and without one. It counts for nothing where a browser would not run it: with
 `X-Content-Type-Options: nosniff` and a type such as JSON, or with
 `Cross-Origin-Resource-Policy`.
 

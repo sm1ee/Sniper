@@ -676,10 +676,10 @@ impl Plan {
 
     /// The most requests that go out: it as it is first and last, and once more
     /// where the answer changes by itself, once signed out, one for each origin
-    /// and one as a script, and those without the cookies that may stay.
+    /// and two as a script, and those without the cookies that may stay.
     pub(crate) fn sends(&self) -> usize {
         let [held, unsure] = may_stay(&self.cookies).map(|it| usize::from(!it.is_empty()));
-        self.origins.len() + usize::from(self.is_script) + 4 + held + unsure
+        self.origins.len() + 2 * usize::from(self.is_script) + 4 + held + unsure
     }
 }
 
@@ -991,7 +991,8 @@ impl Run {
             return Ok(Said::new(Came::NotFound, same).by(&nobody));
         }
         let origins = self.plan.origins.clone();
-        let script = origins.iter().take(usize::from(self.plan.is_script));
+        // The second is `null`, which has no Referer: a page can leave it out.
+        let script = origins.iter().take(2 * usize::from(self.plan.is_script));
         let script = script.map(|origin| (How::Runs, origin));
         let asks = if is_socket { How::Opens } else { How::Reads };
         let tries = script.chain(origins.iter().map(|origin| (asks, origin)));

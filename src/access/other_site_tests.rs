@@ -971,7 +971,7 @@ async fn a_script_with_the_data_of_the_person() {
         "Any site can read this answer with the person's cookies: as a script it calls onSession.";
     let lax = " The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
     let below = calls.replace("Any site", "A page on another subdomain") + lax;
-    let table: [(&str, Shop, &str, Option<&str>, &str); 13] = [
+    let table: [(&str, Shop, &str, Option<&str>, &str); 14] = [
         (
             "it calls a function",
             |it| session(it, JS, &[]),
@@ -1015,6 +1015,17 @@ async fn a_script_with_the_data_of_the_person() {
             Some("high"),
             "Any site can read this answer with the person's cookies: as a script it sets user.",
         ),
+        // A page can say that its requests have no Referer.
+        (
+            "it lets one through that does not say where it comes from",
+            |it| match it.header("referer") {
+                "" | "http://app.example.com/" => session(it, JS, &[]),
+                _ => StatusCode::FORBIDDEN.into_response(),
+            },
+            NONE,
+            Some("high"),
+            calls,
+        ),
         // The ways to be wrong.
         (
             "a script that all may see",
@@ -1053,7 +1064,7 @@ async fn a_script_with_the_data_of_the_person() {
         (
             "it looks where a request comes from",
             |it| match it.header("referer") {
-                "" | "http://app.example.com/" => session(it, JS, &[]),
+                "http://app.example.com/" => session(it, JS, &[]),
                 _ => StatusCode::FORBIDDEN.into_response(),
             },
             NONE,
@@ -1062,8 +1073,7 @@ async fn a_script_with_the_data_of_the_person() {
         ),
         (
             "another site gets what nobody gets",
-            |it| match it.is_in() && matches!(it.header("referer"), "" | "http://app.example.com/")
-            {
+            |it| match it.is_in() && it.header("referer") == "http://app.example.com/" {
                 true => "var user = {\"email\":\"ada@example.com\"};".into_response(),
                 false => "var user = {\"email\":\"\"};".into_response(),
             },
@@ -1074,7 +1084,7 @@ async fn a_script_with_the_data_of_the_person() {
         (
             "another site gets somebody else",
             |it| match it.header("referer") {
-                "" | "http://app.example.com/" => session(it, JS, &[]),
+                "http://app.example.com/" => session(it, JS, &[]),
                 _ => "onSession({\"id\":0,\"email\":\"\"})".into_response(),
             },
             NONE,
@@ -1087,7 +1097,7 @@ async fn a_script_with_the_data_of_the_person() {
     let mut wrong = Vec::new();
     for (name, shop, set, severity, says) in table {
         let site = Site::with(shop).await;
-        let sent = [("cookie", ADA)];
+        let sent = [("cookie", ADA), ("referer", "http://app.example.com/")];
         let answer = site
             .tried("/session.js?callback=onSession", &sent, Some(set))
             .await;
