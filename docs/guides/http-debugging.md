@@ -875,7 +875,7 @@ sniper-cli access around --request 12 --yes
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
 many requests go out: three, at most 16 for each value, and more for a value that is tried
-as a path. The host has to be in Scope.
+as a path or as an address. The host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords and tokens against forgery are left out. For each
@@ -890,6 +890,7 @@ value **Check** sends, one after the other:
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
 | `<`, `"` and `'` | They come back in the page unescaped |
 | `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
+| An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
 | An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
 
 A value that reacts is asked again with other signs, and has to react in the same way
@@ -908,6 +909,14 @@ check ask for `/etc/passwd`, or for `win.ini` where a backslash parts folders to
 That is at most 11 requests. The text of the file in an answer is a High finding, unless a
 folder that does not exist gives it too. Without the file, the dialog says that the value
 is read as a path, and nothing is written.
+
+A value is tried as an address elsewhere where the answer in HTTP sends the browser to it:
+in the `Location` of a redirect, in `Refresh`, or in a meta refresh. The address has a
+made-up name under `example.com`, plain and in up to nine forms that get past a check,
+such as `//`, `/\`, `https:` without slashes, and the allowed site in front of `@`.
+Sniper reads the answer as a browser does and does not open the address. A redirect to
+another site is a Low finding, or a Medium one where people sign in. An address that only
+stands in the query of the redirect is none.
 
 An address goes out in place of a value that is a URL or a host name, or whose name
 says so, such as `url`, `imageUrl` or `webhook`. That is one request, or two where the

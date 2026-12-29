@@ -350,7 +350,7 @@ impl CheckInputs {
             request,
             number: captured.sequence,
             sign_in,
-            reaches: inputs.iter().map(Input::reaches).collect(),
+            reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
             inputs,
             left_out,
             is_signed_out: looks_signed_out(&captured),

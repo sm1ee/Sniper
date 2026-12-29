@@ -1,9 +1,16 @@
-//! What a value reaches that is more than data: a file of the server. It is
-//! tried only where the value looks like a path, and the proof is the file, so no
-//! page has to keep still for it.
+//! What a value reaches that is more than data: a file of the server, and the
+//! place that a browser is sent to. Each is tried only where the value looks like
+//! a path, or where the captured answer leads to it. The proof is the file, or the
+//! address that a browser would open, so no page has to keep still for it.
+
+use url::{Position, Url};
 
 use super::*;
-use crate::scanner::{scan_transaction, ScannerConfig};
+use crate::{
+    recon_sources::entity_decode,
+    scanner::{scan_transaction, ScannerConfig},
+    sign_ins::signs_in_on,
+};
 
 /// The words in a name that say that its value names a file.
 const FILE_WORDS: [&str; 32] = [
@@ -47,19 +54,25 @@ const UP: usize = 10;
 const FILES: [&str; 2] = ["/etc/passwd in response", "win.ini in response"];
 /// How a file outside its folder is named, as a finding says it.
 const WAYS: [&str; 5] = ["../", "/", "....//", "%2e%2e%2f", "file://"];
+/// Those of `elsewhere`.
+const MOST_ADDRESSES: usize = 10;
 
 /// What else is tried in a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reach {
     File,
+    Redirect,
 }
 
 impl Reach {
+    const ALL: [Self; 2] = [Self::File, Self::Redirect];
+
     /// The most requests that it takes.
     fn most(self) -> usize {
         match self {
             // Whether it is a path, and one, the control and the second time.
             Self::File => 4 + WAYS.len() + 2,
+            Self::Redirect => MOST_ADDRESSES + 1,
         }
     }
 
@@ -67,20 +80,49 @@ impl Reach {
     fn usual(self) -> usize {
         match self {
             Self::File => 2,
+            Self::Redirect => MOST_ADDRESSES,
         }
     }
 
     fn says(self) -> &'static str {
         match self {
             Self::File => "also as a path, up to /etc/passwd or win.ini",
+            Self::Redirect => "also as an address at example.com, which Sniper does not open",
         }
     }
 }
 
 impl Input {
-    pub(super) fn reaches(&self) -> Vec<Reach> {
-        let file = self.can_name_a_file().then_some(Reach::File);
-        file.into_iter().collect()
+    /// What the captured answer does with the value says the rest.
+    pub(super) fn reaches(&self, captured: &TransactionRecord) -> Vec<Reach> {
+        let is_tried = |reach: &Reach| match reach {
+            Reach::File => self.can_name_a_file(),
+            Reach::Redirect => self.is_where_it_leads(captured),
+        };
+        Reach::ALL.into_iter().filter(is_tried).collect()
+    }
+
+    /// Whether the answer sends a browser to the value. Not where that stands in
+    /// the query of the address.
+    fn is_where_it_leads(&self, answer: &TransactionRecord) -> bool {
+        let value = self.value.trim();
+        let Some((from, Leads { to, .. })) = address(answer).zip(leads_to(answer)) else {
+            return false;
+        };
+        // The host of a path is the one that the server puts in front.
+        let has_host = value.contains("//") || Url::parse(value).is_ok();
+        let told = |url: &Url| match has_host {
+            true => percent_decode(url.as_str()),
+            false => percent_decode(&url[Position::BeforePath..]),
+        };
+        let to = told(&to);
+        let forms = [value.to_string(), format!("/{value}")];
+        let mut forms = forms.iter().filter_map(|it| from.join(it).ok());
+        !value.is_empty()
+            && forms.any(|its| {
+                let rest = to.strip_prefix(&told(&its));
+                rest.is_some_and(|it| it.is_empty() || it.starts_with(['?', '#', '&', '/']))
+            })
     }
 
     /// Whether it looks like a path or the name of a file, or has the name of one.
@@ -127,7 +169,7 @@ impl Plan {
             let names: Vec<_> = names.map(|(it, _)| &*it.name).collect();
             (!names.is_empty()).then(|| format!("{}: {}", names.join(", "), reach.says()))
         };
-        [Reach::File].into_iter().filter_map(line).collect()
+        Reach::ALL.into_iter().filter_map(line).collect()
     }
 }
 
@@ -143,6 +185,7 @@ impl Run {
             self.asker.doubt = None;
             let judged = match reach {
                 Reach::File => self.file(asked).await?,
+                Reach::Redirect => self.redirect(asked).await?,
             };
             found.extend(judged.or_else(|| self.asker.doubt.take().map(Judged::Unclear)));
         }
@@ -215,6 +258,86 @@ impl Run {
         }))
     }
 
+    /// Whether a browser goes to whatever host the value names. That is one that
+    /// nobody has, and Sniper follows no redirect.
+    async fn redirect(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
+        let (input, request) = (&asked.input, self.plan.request.clone());
+        let Some((from, own)) = address(&asked.base).zip(leads_to(&asked.base)) else {
+            return Ok(None);
+        };
+        // Its own address can stand in front of a path.
+        let is_glued = own.text.starts_with("http") && input.value.starts_with('/');
+        let host = || format!("{}.example.com", random_name());
+        for at in 0..elsewhere(&host(), &from, &own.to, is_glued).len() {
+            if self.asker.silent > 1 {
+                break;
+            }
+            let mut shown = None;
+            // Each time another one, or it can be an answer out of a cache.
+            for round in 0..2 {
+                let host = host();
+                let value = elsewhere(&host, &from, &own.to, is_glued).swap_remove(at);
+                let answer = self.asker.send(&input.only(&request, &value)).await?;
+                let leads = answer.as_ref().and_then(|it| leads_to(it));
+                let is_there = |to: &Url| {
+                    // `shop://open` is an app, whatever host stands in it.
+                    let its = to.host_str().filter(|_| to.scheme().starts_with("http"));
+                    let before = its.and_then(|it| it.strip_suffix(&*host));
+                    before.is_some_and(|it| it.is_empty() || it.ends_with('.'))
+                };
+                match answer.zip(leads.filter(|it| is_there(&it.to))) {
+                    Some((answer, leads)) => shown = Some((answer, leads, value)),
+                    None if round == 0 => break,
+                    None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
+                }
+            }
+            let Some((answer, leads, value)) = shown else {
+                continue;
+            };
+            let title = format!("{} leads to another site", input.name);
+            // Without what the server puts behind it: that can be the code of a sign-in.
+            let site = &leads.to[..Position::AfterPath];
+            let says = format!(
+                "{title}: {} sends a browser to {site}",
+                value.replace('\t', "\\t")
+            );
+            let parts = [&*value, site];
+            let part = parts.into_iter().find(|it| leads.text.contains(it));
+            let part = part.or(leads.to.host_str()).unwrap_or_default();
+            let part = part.to_string();
+            let path = request.request.path.split('?').next().unwrap_or_default();
+            let signs_in = signs_in_on(path) || input.words().collect::<String>() == "redirecturi";
+            let (severity, why) = match signs_in {
+                true => (
+                    Severity::Medium,
+                    "Whoever signs in by a link of somebody else ends at their page, and what the \
+                     sign-in puts in the address goes there too.",
+                ),
+                false => (
+                    Severity::Low,
+                    "A link to this site can end at the page of somebody else.",
+                ),
+            };
+            let (evidence, shows) = match leads.header {
+                Some(name) => (
+                    format!("{name}: {part}"),
+                    Shows::Header {
+                        name: name.to_string(),
+                        value: part,
+                    },
+                ),
+                None => (leads.text.clone(), Shows::Text(leads.text)),
+            };
+            return Ok(Some(Judged::Reacts(Box::new(Found {
+                finding: self.finding(title, severity, &says, why, &evidence, &answer),
+                says,
+                shown_by: answer,
+                control: Some((asked.base.id, shows)),
+            }))));
+        }
+        Ok(None)
+    }
+
     /// The answer to the value with these folders in front of its last part, where
     /// it is that to the value itself. What stands before can have to begin so.
     async fn same_file(&mut self, asked: &Asked, more: &str) -> Result<Option<Answer>, Ended> {
@@ -251,6 +374,91 @@ impl Run {
         let found = tokio::task::spawn_blocking(look).await.ok().flatten();
         Ok(found.map(|it| (answer, it.evidence)))
     }
+}
+
+/// Where an answer sends a browser by itself.
+struct Leads {
+    to: Url,
+    /// None where the page says it.
+    header: Option<&'static str>,
+    text: String,
+}
+
+fn address(record: &TransactionRecord) -> Option<Url> {
+    Url::parse(&format!("{}{}", place_of(record).ok()?, record.path)).ok()
+}
+
+// shortcut: a script that goes elsewhere is not read. The scanner has a rule for
+// an address of the query in one.
+fn leads_to(record: &TransactionRecord) -> Option<Leads> {
+    static AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        let text = r#"(?is)^\s*[\d.]+\s*[;,\s]\s*(?:url\s*=\s*)?(?:"([^"]*)|'([^']*)|([^"'].*))"#;
+        Regex::new(text).expect("valid")
+    });
+    // What a browser that runs scripts does not read as a tag.
+    static NO_TAG: LazyLock<Regex> = LazyLock::new(|| {
+        let names = "script|style|title|textarea|noscript|template";
+        let text = format!(r"(?is)<!--.*?(?:-->|$)|<(?:{names})\b.*?(?:</(?:{names})\s*>|$)");
+        Regex::new(&text).expect("valid")
+    });
+    static META: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*>"#).expect("valid"));
+    static IS_REFRESH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)\bhttp-equiv\s*=\s*["']?refresh\b"#).expect("valid"));
+    static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
+        let text = r#"(?i)\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#;
+        Regex::new(text).expect("valid")
+    });
+    let one = |found: regex::Captures| {
+        let its = (1..4).find_map(|at| found.get(at));
+        its.map(|it| it.as_str().to_string())
+    };
+    let (from, response) = (address(record)?, record.response.as_ref()?);
+    let after = |text: &str| from.join(&AFTER.captures(text).and_then(one)?).ok();
+    if matches!(record.status, Some(301 | 302 | 303 | 307 | 308)) {
+        let text = response.header_value("location")?.to_string();
+        let (to, header) = (from.join(&text).ok()?, Some("Location"));
+        return Some(Leads { to, header, text });
+    }
+    if let Some(text) = response.header_value("refresh") {
+        let (to, header, text) = (after(text)?, Some("Refresh"), text.to_string());
+        return Some(Leads { to, header, text });
+    }
+    let kind = response.content_type.as_deref().unwrap_or_default();
+    let page = response.text().filter(|_| kind.starts_with("text/html"))?;
+    let page = NO_TAG.replace_all(&page, "");
+    let mut tags = META.find_iter(&page).map(|it| it.as_str());
+    let tag = tags.find(|it| IS_REFRESH.is_match(it))?;
+    let text = CONTENT.captures(tag).and_then(one)?;
+    let (to, header) = (after(&entity_decode(&text))?, None);
+    Some(Leads { to, header, text })
+}
+
+/// An address at this host as it gets past a check: plain, without what the check
+/// looks for, and beside the address `own` that the server leads to.
+fn elsewhere(host: &str, from: &Url, own: &Url, is_glued: bool) -> Vec<String> {
+    // Without slashes only another scheme is followed by a host.
+    let other = if from.scheme() == "https" {
+        "http"
+    } else {
+        "https"
+    };
+    let origin = &own[..Position::BeforePath];
+    let name = own.host_str().unwrap_or_default();
+    let mut ways = vec![
+        format!("https://{host}/"),
+        format!("//{host}/"),
+        format!("/\\{host}/"),
+        format!("{other}:{host}/"),
+        format!("{origin}@{host}/"),
+        format!("{}://{name}.{host}/", own.scheme()),
+        format!("https://{host}/?{origin}"),
+        format!("https://{host}#{origin}"),
+        // A browser takes the tab out.
+        format!("/\t/{host}/"),
+    ];
+    ways.extend(is_glued.then(|| format!("@{host}/")));
+    ways
 }
 
 #[cfg(test)]

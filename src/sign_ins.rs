@@ -1168,7 +1168,7 @@ fn path_of(target: &str) -> &str {
 
 /// Whether a path is of a page to sign in on. Whole apps live below `/auth` or
 /// `/sso`, so such a word counts at the end alone.
-fn signs_in_on(path: &str) -> bool {
+pub(crate) fn signs_in_on(path: &str) -> bool {
     let end = path.split('/').rfind(|word| !word.is_empty());
     !is_way_back(path) && (path.split('/').any(says_login) || end.is_some_and(is_login_word))
 }

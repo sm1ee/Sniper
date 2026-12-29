@@ -2,10 +2,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
 
+use crate::model::MessageRecord;
+
 use super::{
     super::{
         super::tests::App,
-        tests::{browsed, listed, page, post, run, says_of, serve, status, Page, ACCOUNTS},
+        tests::{
+            browsed, escaped, leads, listed, page, post, run, says_of, serve, status, Page,
+            ACCOUNTS,
+        },
     },
     *,
 };
@@ -60,17 +65,18 @@ async fn retest(app: &App, id: Uuid) -> String {
     checked["says"].as_str().unwrap().to_string()
 }
 
+fn input(name: &str, value: &str) -> Input {
+    Input {
+        name: name.to_string(),
+        part: Part::Query,
+        at: 0..0,
+        value: value.to_string(),
+    }
+}
+
 #[test]
 fn the_values_that_can_name_a_file() {
-    let can = |name: &str, value: &str| {
-        let input = Input {
-            name: name.to_string(),
-            part: Part::Query,
-            at: 0..0,
-            value: value.to_string(),
-        };
-        input.can_name_a_file()
-    };
+    let can = |name: &str, value: &str| input(name, value).can_name_a_file();
     for (name, value) in [
         ("q", "invoice.pdf"),
         ("q", "mail/welcome"),
@@ -266,6 +272,227 @@ async fn a_value_that_is_a_path_and_reaches_no_other_folder_is_no_finding() {
 }
 
 #[tokio::test]
+async fn a_redirect_to_another_site_is_told_as_a_browser_reads_it() {
+    fn on_the_list(q: &str) -> bool {
+        q.starts_with("https://partner.example.com")
+    }
+    const PARTNER: &str = "/go?q=https://partner.example.com/a";
+    let cases: [(&str, &str, Page, &str, Severity); 14] = [
+        (
+            "no check",
+            "/go?q=/account",
+            |q, _| leads(q),
+            "https://HOST/",
+            Severity::Low,
+        ),
+        (
+            "where it signs in",
+            "/login?q=/account",
+            |q, _| leads(&format!("{q}?welcome=1")),
+            "https://HOST/",
+            Severity::Medium,
+        ),
+        (
+            "it has to begin with a slash",
+            "/go?q=/account",
+            |q, _| leads(if q.starts_with('/') { q } else { "/" }),
+            "//HOST/",
+            Severity::Low,
+        ),
+        (
+            "and not with two",
+            "/go?q=/account",
+            |q, _| {
+                leads(if q.starts_with('/') && !q.starts_with("//") {
+                    q
+                } else {
+                    "/"
+                })
+            },
+            "/\\HOST/",
+            Severity::Low,
+        ),
+        (
+            "nor may a backslash be in it",
+            "/go?q=/account",
+            |q, _| match q.starts_with('/') && !q.starts_with("//") && !q.contains('\\') {
+                true => leads(q),
+                false => leads("/"),
+            },
+            "/\\t/HOST/",
+            Severity::Low,
+        ),
+        (
+            "two slashes may be nowhere",
+            "/go?q=/account",
+            |q, _| {
+                leads(if q.contains("//") || q.contains('\\') {
+                    "/"
+                } else {
+                    q
+                })
+            },
+            "https:HOST/",
+            Severity::Low,
+        ),
+        (
+            "it has to begin with the address of a partner",
+            PARTNER,
+            |q, _| leads(if on_the_list(q) { q } else { "/" }),
+            "https://partner.example.com@HOST/",
+            Severity::Low,
+        ),
+        (
+            "and without a name to sign in with",
+            PARTNER,
+            |q, _| {
+                leads(if on_the_list(q) && !q.contains('@') {
+                    q
+                } else {
+                    "/"
+                })
+            },
+            "https://partner.example.com.HOST/",
+            Severity::Low,
+        ),
+        (
+            "the partner is somewhere in it",
+            PARTNER,
+            |q, _| match q.contains("https://partner.example.com") && !on_the_list(q) {
+                true => leads(q),
+                false => leads(if q.ends_with("/a") { q } else { "/" }),
+            },
+            "https://HOST/?https://partner.example.com",
+            Severity::Low,
+        ),
+        (
+            "and it has no query",
+            PARTNER,
+            |q, _| match q.ends_with("partner.example.com") && !q.contains('?') {
+                true => leads(q),
+                false => leads(if q.ends_with("/a") { q } else { "/" }),
+            },
+            "https://HOST#https://partner.example.com",
+            Severity::Low,
+        ),
+        (
+            "its own address stands in front",
+            "/go?q=/account",
+            |q, _| leads(&format!("https://shop.example.com{}", q.replace('\t', ""))),
+            "@HOST/",
+            Severity::Low,
+        ),
+        (
+            "Refresh",
+            "/go?q=/account",
+            |q, _| ([("refresh", format!("0; url='{q}'"))], "Wait").into_response(),
+            "https://HOST/",
+            Severity::Low,
+        ),
+        (
+            "in the page",
+            "/go?q=/account",
+            |q, _| {
+                let q = escaped(q).replace('/', "&#x2F;");
+                page(format!(
+                    "<META content=\"3;URL={q}\" http-equiv='Refresh'>Wait"
+                ))
+            },
+            "https://HOST/",
+            Severity::Low,
+        ),
+        // Each code is another one.
+        (
+            "with a code",
+            "/oauth/authorize?q=https://partner.example.com/a",
+            |q, _| leads(&format!("{q}?code={}", Uuid::new_v4().simple())),
+            "https://HOST/",
+            Severity::Medium,
+        ),
+    ];
+    for (what, path, shop, way, severity) in cases {
+        let app = serve(shop).await;
+        let id = browsed(&app, path, shop).await;
+        let (told, reacted) = says_of(&app, id).await;
+        assert_eq!(reacted.len(), 1, "{what}: {told}");
+        let host = Regex::new(r"k[0-9a-f]{15}\.example\.com").unwrap();
+        let says = host.replace_all(&reacted[0], "HOST");
+        let start = format!("q leads to another site: {way} sends a browser to http");
+        assert!(says.starts_with(&start), "{what}: {says}");
+        let found = listed(&app).await;
+        assert_eq!(found.len(), 1, "{what}: {found:?}");
+        let found = &found[0];
+        assert_eq!((&found.severity, &*found.path), (&severity, path), "{what}");
+        assert!(!found.evidence.contains("code="), "{found:?}");
+        assert_eq!(retest(&app, found.id).await, "Still there", "{what}");
+        // Nothing goes to where it leads.
+        for (row, _) in app.sent().await {
+            assert_eq!(row.host, app.shop.to_string());
+        }
+    }
+}
+
+#[test]
+fn a_value_is_a_way_out_only_where_the_answer_leads_to_it() {
+    let leads = |value: &str, to: &str| {
+        let headers = [(axum::http::header::LOCATION, to.parse().unwrap())];
+        let message = |headers: HeaderMap| MessageRecord::from_headers_and_body(&headers, &[], 0);
+        let record = TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            "https".to_string(),
+            "shop.example.com".to_string(),
+            "/a/go?q=1".to_string(),
+            Some(302),
+            1,
+            message(HeaderMap::new()),
+            Some(message(headers.into_iter().collect())),
+            Vec::new(),
+            None,
+            None,
+        );
+        input("q", value).is_where_it_leads(&record)
+    };
+    for (value, to) in [
+        ("/account", "/account"),
+        ("/account", "https://shop.example.com/account?ref=1"),
+        ("/account", "https://www.example.com/account"),
+        ("account", "/account"),
+        ("account", "account"),
+        ("/", "/"),
+        ("/a b", "/a%20b"),
+        (
+            "https://partner.example.com",
+            "https://partner.example.com/",
+        ),
+        (
+            "https://partner.example.com/cb",
+            "https://partner.example.com/cb?code=1",
+        ),
+        ("//partner.example.com/cb", "https://partner.example.com/cb"),
+    ] {
+        assert!(leads(value, to), "{value} {to}");
+    }
+    for (value, to) in [
+        ("", "/"),
+        ("/", "/login"),
+        ("/account", "/login?next=/account"),
+        ("/account", "/accounts"),
+        ("en", "/en-us/home"),
+        (
+            "https://partner.example.com/cb",
+            "https://other.example.com/cb",
+        ),
+        (
+            "https://partner.example.com/cb",
+            "/leaving?to=https://partner.example.com/cb",
+        ),
+    ] {
+        assert!(!leads(value, to), "{value} {to}");
+    }
+}
+
+#[tokio::test]
 async fn a_path_in_a_body_is_tried_after_a_yes() {
     let app = serve(|q, _| open(&below(q), false)).await;
     let body = r#"{"filter": {"q": "invoice.pdf"}}"#;
@@ -281,29 +508,55 @@ async fn a_path_in_a_body_is_tried_after_a_yes() {
 #[tokio::test]
 async fn what_was_repaired_is_told_as_gone() {
     static REPAIRED: AtomicBool = AtomicBool::new(false);
-    let shop: Page = |q, _| match REPAIRED.load(Ordering::SeqCst) && q.contains("..") {
-        true => status(400, "no"),
-        false => open(&below(q), false),
-    };
-    let app = serve(shop).await;
-    let id = browsed(&app, "/file?q=invoice.pdf", shop).await;
-    says_of(&app, id).await;
-    let found = listed(&app).await.remove(0);
-    assert_eq!(retest(&app, found.id).await, "Still there");
-    REPAIRED.store(true, Ordering::SeqCst);
-    assert_eq!(retest(&app, found.id).await, "Gone (400)");
+    fn is_kept_out(q: &str) -> bool {
+        REPAIRED.load(Ordering::SeqCst) && (q.contains("..") || q.contains("example"))
+    }
+    let cases: [(&str, Page, &str); 2] = [
+        (
+            "/file?q=invoice.pdf",
+            |q, _| match is_kept_out(q) {
+                true => status(400, "no"),
+                false => open(&below(q), false),
+            },
+            "Gone (400)",
+        ),
+        (
+            "/go?q=/account",
+            |q, _| leads(if is_kept_out(q) { "/" } else { q }),
+            "Gone (302)",
+        ),
+    ];
+    for (path, shop, gone) in cases {
+        REPAIRED.store(false, Ordering::SeqCst);
+        let app = serve(shop).await;
+        let id = browsed(&app, path, shop).await;
+        says_of(&app, id).await;
+        let found = listed(&app).await.remove(0);
+        assert_eq!(retest(&app, found.id).await, "Still there", "{path}");
+        REPAIRED.store(true, Ordering::SeqCst);
+        assert_eq!(retest(&app, found.id).await, gone, "{path}");
+    }
 }
 
 #[tokio::test]
-async fn what_looks_like_no_path_costs_nothing_more() {
-    let shop: Page = |_, _| page("Hello".to_string());
+async fn what_reaches_nothing_costs_nothing_more() {
+    let shop: Page = |q, _| match q.starts_with('/') {
+        true => leads(q),
+        false => page("Hello".to_string()),
+    };
     let app = serve(shop).await;
     let mut counts = Vec::new();
-    for path in ["/a?q=shoe", "/a?q=shoe.pdf"] {
+    for path in ["/a?q=shoe", "/a?q=shoe.pdf", "/a?q=/account"] {
         let id = browsed(&app, path, shop).await;
         let asked = run(&app, id, json!({ "preview": true })).await.unwrap();
         counts.push((asked["planned"].clone(), asked["tries"].clone()));
     }
-    let tries = json!(["q: also as a path, up to /etc/passwd or win.ini"]);
-    assert_eq!(counts, [(json!(19), Value::Null), (json!(30), tries)]);
+    let file = json!(["q: also as a path, up to /etc/passwd or win.ini"]);
+    let elsewhere = json!(["q: also as an address at example.com, which Sniper does not open"]);
+    let all = [
+        (json!(19), Value::Null),
+        (json!(30), file),
+        (json!(30), elsewhere),
+    ];
+    assert_eq!(counts, all);
 }

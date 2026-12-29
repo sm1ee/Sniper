@@ -7,7 +7,7 @@ use axum::{
     response::Html,
 };
 use serde_json::json;
-use url::form_urlencoded;
+use url::{form_urlencoded, Url};
 
 use super::{
     super::{
@@ -61,6 +61,10 @@ fn between_quotes(text: &str, quote: char) -> Option<String> {
 
 pub(super) const ACCOUNTS: &str =
     "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n";
+
+pub(super) fn leads(to: &str) -> Response {
+    (StatusCode::FOUND, [("location", to)]).into_response()
+}
 
 fn sql_error() -> Response {
     status(
@@ -491,7 +495,7 @@ async fn nothing_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let moves = "1 value unclear: the page changes by itself.";
-    let cases: [(&str, &str, Page, &str); 27] = [
+    let cases: [(&str, &str, Page, &str); 36] = [
         (
             "a search that echoes",
             "/search?q=shoe",
@@ -723,6 +727,92 @@ async fn nothing_is_written_in_doubt() {
             "/file?q=invoice.pdf",
             |_, at| page(clock(at)),
             moves,
+        ),
+        (
+            "it leads to a page to sign in on, which has the address",
+            "/cart?q=/account",
+            |q, _| leads(&format!("/login?next={q}")),
+            nothing,
+        ),
+        (
+            "a list of hosts that it may lead to",
+            "/go?q=https://partner.example.com/a",
+            |q, _| match Url::parse("http://127.0.0.1/go").unwrap().join(q) {
+                Ok(it) if it.host_str() == Some("partner.example.com") => leads(q),
+                _ => leads("/"),
+            },
+            nothing,
+        ),
+        (
+            "it leads to pages of its own alone",
+            "/go?q=/account",
+            |q, _| leads(&format!("/{}", q.trim_matches(['/', '\\', '\t']))),
+            nothing,
+        ),
+        (
+            "a page that says goodbye",
+            "/go?q=/account",
+            |q, _| {
+                match q {
+                "/account" => leads(q),
+                _ => page(format!(
+                    "You are leaving us: <a href=\"{0}\">{0}</a><!-- <meta http-equiv=refresh content=\"0;url={0}\"> -->",
+                    escaped(q)
+                )),
+            }
+            },
+            nothing,
+        ),
+        (
+            "an address of its own that has the other one in its query",
+            "/go?q=/account",
+            |q, _| match q {
+                "/account" => leads(q),
+                _ => leads(&format!("/leaving?to={q}")),
+            },
+            nothing,
+        ),
+        (
+            "the slashes are written in numbers",
+            "/go?q=/account",
+            |q, _| {
+                leads(&format!(
+                    "/{}",
+                    percent_encode(q.trim_start_matches('/'), |it| it != b'/' && it != b'\\')
+                ))
+            },
+            nothing,
+        ),
+        (
+            "an answer that is no redirect",
+            "/go?q=/account",
+            |q, _| {
+                (
+                    StatusCode::CREATED,
+                    [("location", q.replace(char::is_control, ""))],
+                )
+                    .into_response()
+            },
+            nothing,
+        ),
+        (
+            "an app of the phone, whatever stands behind its name",
+            "/go?q=shop://open",
+            |q, _| leads(if q.starts_with("shop:") { q } else { "/" }),
+            nothing,
+        ),
+        // Whoever asks next gets what the one before was sent to.
+        (
+            "a cache that keeps one answer for all",
+            "/go?q=/account",
+            |q, at| {
+                static KEPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                match q.contains(".example.com") && at != CAPTURED {
+                    true => leads(KEPT.get_or_init(|| q.to_string())),
+                    false => leads("/account"),
+                }
+            },
+            "1 value unclear: its answers do not agree.",
         ),
     ];
     for (what, path, page, expected) in cases {
