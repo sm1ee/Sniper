@@ -68,6 +68,8 @@ pub(super) fn type_of(request: &EditableRequest) -> Result<Option<String>, Strin
 }
 
 const TEXT: &str = "text/plain";
+/// Before the name of a cookie, among those of what stays behind.
+const COOKIE: &str = "the cookie ";
 
 /// Makes the write one of another site. The error says why nothing goes out.
 pub(super) async fn forge(
@@ -164,7 +166,7 @@ pub(super) async fn forge(
         let held = all
             .iter()
             .filter(move |it| it.signs_in == signs_in && !goes(it));
-        held.map(|it| format!("the cookie {}", it.name))
+        held.map(|it| format!("{COOKIE}{}", it.name))
     };
     without.extend(held(false));
     let without = distinct(without);
@@ -629,6 +631,28 @@ pub(super) fn held(
                 "The write looks signed out: its sign-in may have ended",
                 judged,
             );
+        }
+        // A server can keep another shop for each team.
+        Outcome::Unchanged if first.is_some() => {
+            let has = |it: &&String| match it.strip_prefix(COOKIE) {
+                Some(name) => {
+                    let own = owner.iter();
+                    let own = own.filter(|it| it.name.eq_ignore_ascii_case("cookie"));
+                    let mut own = own.flat_map(|it| it.value.split(';'));
+                    own.any(|it| it.split('=').next().unwrap_or_default().trim() == name)
+                }
+                None => {
+                    let mut own = owner.iter();
+                    !is_against_forgery(it) && own.any(|own| own.name.eq_ignore_ascii_case(it))
+                }
+            };
+            return match forged.without.iter().find(has) {
+                Some(it) => {
+                    let why = format!("The look has {it}, and the write went without it");
+                    unclear(&why, judged)
+                }
+                None => judged,
+            };
         }
         _ => return judged,
     }

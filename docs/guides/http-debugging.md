@@ -893,11 +893,16 @@ asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `
 Medium where it has no `Set-Cookie` of it or one without `SameSite`, which Chrome sends
 from another site only with a form, for two minutes after it was set. The change has to be
 there two seconds later too, since a page can show once what it refused, in its form or in a
-message. A change that has nothing of what was sent is **Unclear**, as somebody else can have
-made it, and so is a text that quotes what was sent where the write was refused. So is one of a
-write with a password, a code, a `token` or another value that looks made up: the result
-names them, and another site can do the same only if it can know or choose them. **Retest** is
-not there for this finding: it would send the write again.
+message. These are **Unclear**:
+
+- a change that has nothing of what was sent, as somebody else can have made it;
+- a text that quotes what was sent, where the write was refused;
+- no change, where the look has a header or a cookie that the write went without;
+- the change of a write with a password, a code, a `token` or another value that looks made
+  up. The result names them, and another site can do the same only if it can know or choose
+  them.
+
+**Retest** is not there for this finding: it would send the write again.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run

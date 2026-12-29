@@ -1121,6 +1121,65 @@ async fn only_the_cookies_that_a_browser_sends_go_along() {
     assert_eq!(headers["content-length"], "8");
 }
 
+/// A server can keep a shop for each value of what stays behind: the write went to
+/// another one than the look shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_with_what_the_write_goes_without_does_not_say_unchanged() {
+    const TEAM: &str = "sid=3f9a8b7c6d5e4f3a2b1c; team=blue";
+    let why = |it: &str| format!("The look has {it}, and the write went without it");
+    let table = [
+        (
+            TEAM,
+            ("x-team", "blue"),
+            TEAM,
+            ("x-team", "blue"),
+            "unclear",
+            why("x-team"),
+        ),
+        (
+            TEAM,
+            ("accept", "*/*"),
+            TEAM,
+            ("accept", "*/*"),
+            "unclear",
+            why("the cookie team"),
+        ),
+        (
+            ADA,
+            ("X-Team", "blue"),
+            ADA,
+            ("accept", "*/*"),
+            "unchanged",
+            String::new(),
+        ),
+        (
+            ADA,
+            ("x-csrf-token", "x"),
+            ADA,
+            ("x-csrf-token", "x"),
+            "unchanged",
+            String::new(),
+        ),
+    ];
+    let all = table.map(
+        |(cookie, header, looks_as, look, verdict, why)| async move {
+            let site = Site::with(|_| StatusCode::OK.into_response(), |it| it.shows()).await;
+            let set = [("set-cookie", "team=blue; SameSite=Lax")];
+            site.captured("/login", &[], &set, "").await;
+            let set = [("set-cookie", NONE)];
+            site.captured("/me", &[("cookie", looks_as), look], &set, "")
+                .await;
+            let mut write = also(form(NAME), header.0, header.1);
+            write.headers[0].1 = cookie;
+            let answer = site.asked(&write, false).await.unwrap();
+            assert_eq!(answer["verdict"], verdict, "{answer}");
+            assert_eq!(answer["why"].as_str().unwrap_or_default(), why, "{answer}");
+            assert_eq!(answer["sent"].as_array().unwrap().len(), 5, "{answer}");
+        },
+    );
+    futures_util::future::join_all(all).await;
+}
+
 /// Each run makes up another origin, and the finding has said it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_origin_that_it_made_up_is_no_finding_of_its_own() {
