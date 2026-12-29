@@ -7972,6 +7972,9 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   if (!record || record.id !== state[q.selectedIdKey]) return;
   const sessionId = currentSessionId();
   const id = record.id;
+  // The buttons go off until the next message is there, and WebKit takes the
+  // focus from the one that was pressed.
+  const from = document.activeElement;
 
   // The server can refuse an edit, and the text exists nowhere but in the
   // editor: an edited message leaves the screen once the server has taken it.
@@ -8008,6 +8011,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     showToast(e?.message || errorMessage, "error");
     await q.loadList(edited).catch(console.error);
   }
+  if (document.activeElement === document.body) from?.focus({ preventScroll: true });
 }
 
 async function loadIntercepts(preserveSelection = true, options = {}) {

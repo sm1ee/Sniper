@@ -508,3 +508,28 @@ test('Inactive intercept rules dim summary text, not editable fields or native a
   assert.ok(rule, 'Inactive summary styling remains available');
   assert.deepEqual(rule[1].trim().split(/,\s*/), ['scope', 'methods', 'host', 'path'].map(name => `.intercept-rule-row.disabled > .intercept-rule-${name}`));
 });
+
+// Forward and Drop go off until the next message is there, and WebKit takes the
+// focus from a button that goes off: each of six held requests began at the top
+// of the page again.
+test("Forward has the focus again when the next held message is there", async () => {
+  const { loadFunctions } = require("./frontend-test-helpers.cjs");
+  const forward = async ({ meanwhile, refused = false } = {}) => {
+    const body = { name: "body" }, document = { activeElement: null, body };
+    const button = { name: "Forward", isOff: false, focus() { if (!this.isOff) document.activeElement = this; } };
+    document.activeElement = button;
+    const goesOff = () => { button.isOff = true; document.activeElement = body; };
+    const loadList = async () => { if (meanwhile) document.activeElement = meanwhile; button.isOff = false; };
+    const c = loadFunctions(["performSelectedInterceptAction"], {
+      document, console: { error() {} }, state: { held: { id: "a" }, selected: "a", interceptEditSending: new Set() },
+      interceptQueueSpec: () => ({ recordKey: "held", selectedIdKey: "selected", noun: "request", basePath: "/api/intercepts", loadList }),
+      currentSessionId: () => "s", takeHeldMessageOffScreen: goesOff, sessionWritePath: (path) => path, showToast() {}, scheduleRefresh() {},
+      fetch: async () => ({}), requireOkResponse: async () => { if (refused) throw new Error("gone"); },
+    });
+    await c.performSelectedInterceptAction("request", "forward");
+    return document.activeElement.name;
+  };
+  assert.equal(await forward(), "Forward");
+  assert.equal(await forward({ refused: true }), "Forward");
+  assert.equal(await forward({ meanwhile: { name: "Search" } }), "Search");
+});
