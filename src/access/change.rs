@@ -51,6 +51,7 @@ use crate::{
 
 mod also;
 pub(crate) mod at_once;
+mod forged;
 
 const MOST_LOOKS: usize = 10;
 /// Of those that no address tells, for the person to choose from.
@@ -90,6 +91,9 @@ pub struct CheckChange {
     pub account: Option<String>,
     #[serde(default)]
     pub signed_out: bool,
+    /// As a page of another site can have a browser send it.
+    #[serde(default)]
+    pub another_site: bool,
     /// The GET of History to look at, by its id or its number: the first that a
     /// preview lists, unless it is given.
     #[serde(default)]
@@ -132,6 +136,8 @@ pub(crate) struct Plan {
     others: Vec<Look>,
     /// Why there is none. Only a preview goes on without.
     no_look: Option<String>,
+    /// Of a write that goes out as another site.
+    forged: Option<forged::Forged>,
 }
 
 impl Plan {
@@ -169,6 +175,16 @@ impl CheckChange {
         }
         let place = sign_ins::place(&write.request, write.target.as_ref())?;
         let is_as_written = name.is_none() && !self.signed_out;
+        if self.another_site && !(is_as_written && self.also.is_empty()) {
+            return Err(
+                "As another site it goes out with the person's cookies and the body it has."
+                    .to_string(),
+            );
+        }
+        let forged = match self.another_site {
+            true => Some(forged::forge(session, state, &mut write.request, &place).await?),
+            false => None,
+        };
         let has_others_token =
             !is_as_written && put_as(state, session, &mut write.request, name, &place).await?;
         let path = &write.request.path;
@@ -212,6 +228,7 @@ impl CheckChange {
             looks,
             others,
             no_look,
+            forged,
         })
     }
 }
@@ -680,9 +697,9 @@ fn is_time(value: &str) -> bool {
     }
 }
 
-// shortcut: JSON, plain forms and the variables of GraphQL, add multipart, or what
-// stands in the text of a mutation, when somebody meets one that says "Unchanged"
-// for a value that stood there.
+// shortcut: JSON, forms and the variables of GraphQL, add what stands in the text
+// of a mutation when somebody meets one that says "Unchanged" for a value that
+// stood there.
 fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     let body = write.body_bytes();
     let mut found = Vec::new();
@@ -695,6 +712,9 @@ fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
             body = body["variables"].take();
         }
         leaves("", &body, &mut found);
+    } else if let Some(kind) = write.content_type() {
+        let fields = forged::parts(&body, &kind).into_iter();
+        found.extend(fields.map(|(_, name, value)| (name, value)));
     }
     found.retain(|(name, _)| name != "_method" && !is_against_forgery(name));
     found
@@ -925,17 +945,36 @@ impl CheckChange {
         }
         let answer = answer.ok();
         let is_as_written = self.account.is_none() && !self.signed_out;
-        let kept = is_as_written || answer.as_ref().is_none_or(|it| is_as(&write, it));
+        let forged = plan.forged;
+        let (kept, rule) = match &forged {
+            Some(forged) => {
+                // A row without an answer has the request too.
+                let went = looking.rows.last().and_then(|it| it.request);
+                let went = looking.sender.session.store.get(went.unwrap_or_default());
+                let went = went.await;
+                let kept = went.is_some_and(|it| forged.is_as_made(&write.request, &it));
+                (kept, forged::RULE)
+            }
+            None => {
+                let kept = is_as_written || answer.as_ref().is_none_or(|it| is_as(&write, it));
+                (kept, RULE)
+            }
+        };
         let is_accepted = answer.as_ref().is_some_and(|it| it.status == Some(202));
         let is_own = is_same_account(&looking.asks.request.headers, &write.request.headers);
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
         let also = Arc::new(self.also.clone());
+        let owner = forged.map(|_| Arc::new(looking.asks.request.headers.clone()));
         let judge = move |looks: [&TransactionRecord; 3]| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
-            match kept {
+            let judged = match kept {
                 true if also.is_empty() => judge(looks, answer, &write, has_token),
                 true => also::judge(looks, answer, &write, has_token, &also, is_own),
-                false => Judged::unclear(RULE),
+                false => return Judged::unclear(rule),
+            };
+            match &owner {
+                Some(owner) => forged::held(judged, looks[2], owner, answer, &write),
+                None => judged,
             }
         };
         let judged = looking.after(&before, judge.clone()).await;
@@ -983,6 +1022,7 @@ async fn checked(
         };
         let shown = plan.looks.first().map(|it| it.request);
         let shown = session.store.get(shown.unwrap_or_default()).await;
+        let shown = shown.filter(|_| !asked.another_site);
         let fields = shown.map(|look| also::fields(&asked.request, &look));
         return Ok(serde_json::json!({
             "preview": true,
@@ -990,6 +1030,7 @@ async fn checked(
             "host": plan.place,
             "accounts": state.sign_ins.names_for(&plan.place),
             "carries": owner,
+            "another_site": forged::type_of(&asked.request).is_ok(),
             "looks": plan.looks,
             "others": plan.others,
             "no_look": plan.no_look,
@@ -1002,7 +1043,19 @@ async fn checked(
     wait_for(state, session, headers, CHANGE_NOTE, |sender| async move {
         let look = plan.looks.first().ok_or(NO_LOOK)?;
         let mut looking = Looking::at(look, &plan.place, sender).await?;
-        let mut answer = serde_json::json!(asked.go(plan, &mut looking).await);
+        let forged = plan.forged.clone();
+        let judged = asked.go(plan, &mut looking).await;
+        let mut answer = serde_json::json!(judged);
+        let write = looking.rows.iter().find(|row| row.does == "write");
+        let write = write.and_then(|row| row.request);
+        if let (Some(forged), Some(write)) = (forged, write) {
+            if judged.verdict == Outcome::Changed {
+                let session = &looking.sender.session;
+                answer["finding"] = serde_json::json!(forged.list(session, write, &judged).await);
+                answer["severity"] = serde_json::json!(forged.severity);
+            }
+            answer["went"] = forged.went.into();
+        }
         if let Some(renewed) = looking.renewed.take() {
             answer["renewed"] = renewed.into();
         }

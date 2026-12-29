@@ -570,7 +570,7 @@ pub(crate) fn body_parameter_location(content_type: &str) -> Option<&'static str
 
 // Split parameters at their syntax boundaries, not semicolons inside quoted
 // filenames. Reject incomplete/ambiguous headers rather than invent a name.
-fn header_parameter(value: &str, wanted: &str) -> Option<String> {
+pub(crate) fn header_parameter(value: &str, wanted: &str) -> Option<String> {
     let (_, mut rest) = value.split_once(';')?;
     let mut found = None;
     loop {

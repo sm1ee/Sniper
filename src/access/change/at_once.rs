@@ -158,7 +158,7 @@ fn what_changed(seen: &Judged, look: &Look) -> String {
 }
 
 /// As `changeLine` in web/check-change.js.
-fn line(Seen { at, old, new }: &Seen) -> String {
+pub(super) fn line(Seen { at, old, new }: &Seen) -> String {
     let at = if at.is_empty() { "body" } else { at };
     let short = |value: &str| match value.char_indices().nth(LONGEST_SAID) {
         Some((end, _)) => format!("{}…", &value[..end]),

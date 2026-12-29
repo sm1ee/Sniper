@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    credentials, ended_early,
+    credentials, ended_early, has_random_name,
     inputs::to_send_again,
     is_kept, random_name, session_load_error,
     verdict::{judge, Verdict, CUT_OFF},
@@ -36,7 +36,7 @@ use super::{
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
-    model::{EditableRequest, HeaderRecord, TransactionRecord, OTHER_SITE_NOTE},
+    model::{EditableRequest, HeaderRecord, TransactionRecord, CHANGE_NOTE, OTHER_SITE_NOTE},
     recheck::{self, is_cut, FindingCheck, Shows},
     response_changes::{is_random, text},
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
@@ -47,7 +47,7 @@ use crate::{
 };
 
 /// The category of what it found, and the end of its rule.
-const OTHER_SITE: &str = "other_site";
+pub(super) const OTHER_SITE: &str = "other_site";
 /// How the finding of an origin that is allowed says which.
 const ALLOWS: &str = "Access-Control-Allow-Origin: ";
 
@@ -55,7 +55,7 @@ const ALLOWS: &str = "Access-Control-Allow-Origin: ";
 
 /// Whose page an origin is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Whose {
+pub(super) enum Whose {
     Anybody,
     /// Of a name that anybody can register, since it looks like the site's own.
     Lookalike,
@@ -77,9 +77,9 @@ impl Whose {
 }
 
 #[derive(Clone, Debug)]
-struct Origin {
-    whose: Whose,
-    value: String,
+pub(super) struct Origin {
+    pub whose: Whose,
+    pub value: String,
     /// Whether a browser sends cookies with SameSite from there.
     is_same_site: bool,
 }
@@ -93,7 +93,7 @@ fn site_of(host: &str) -> &str {
 
 /// The origins that go out, the worst first. `own` is the one that the pages of
 /// the site have, and `to` is where the request goes.
-fn origins(own: &Url, to: &Url) -> Vec<Origin> {
+pub(super) fn origins(own: &Url, to: &Url) -> Vec<Origin> {
     let (scheme, host) = (own.scheme(), own.host_str().unwrap_or_default());
     let mut all = vec![
         (
@@ -253,7 +253,7 @@ pub(super) fn only_in(
 
 /// How a page of another site gets at the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum How {
+pub(super) enum How {
     /// It asks for it, and the server has to allow its origin.
     Reads,
     /// It runs it, and nobody has to allow that.
@@ -281,7 +281,7 @@ fn gets(how: How, answer: &TransactionRecord, origin: &Origin) -> Option<String>
 
 /// What a browser does with a cookie when a page of another site asks.
 #[derive(Clone, Debug, PartialEq)]
-enum Goes {
+pub(super) enum Goes {
     Along,
     /// Not along, and why, behind the name of the cookie.
     Held(&'static str),
@@ -290,15 +290,19 @@ enum Goes {
 }
 
 #[derive(Clone, Debug)]
-struct Cookie {
-    name: String,
-    signs_in: bool,
-    goes: Goes,
+pub(super) struct Cookie {
+    pub name: String,
+    pub signs_in: bool,
+    pub goes: Goes,
 }
+
+/// Why a cookie is held back that a form takes along all the same.
+pub(super) const NO_SAME_SITE: &str = "has no SameSite, which Chrome takes as Lax";
+pub(super) const PARTITIONED: &str = "is Partitioned";
 
 impl Cookie {
     /// What is left to say of it, where it does not simply go along.
-    fn says(&self) -> Option<String> {
+    pub(super) fn says(&self) -> Option<String> {
         let name = &self.name;
         match self.goes {
             Goes::Along => None,
@@ -325,9 +329,9 @@ fn goes(set_cookie: &str) -> Goes {
     match attributes.get("samesite").map(String::as_str) {
         Some("lax") => Goes::Held("is SameSite=Lax"),
         Some("strict") => Goes::Held("is SameSite=Strict"),
-        Some("none") if attributes.contains_key("partitioned") => Goes::Held("is Partitioned"),
+        Some("none") if attributes.contains_key("partitioned") => Goes::Held(PARTITIONED),
         Some("none") => Goes::Along,
-        _ => Goes::Held("has no SameSite, which Chrome takes as Lax"),
+        _ => Goes::Held(NO_SAME_SITE),
     }
 }
 
@@ -338,7 +342,7 @@ fn without_port(host: &str) -> &str {
 
 /// The cookies of a request, each as HTTP says that it was set: with the value
 /// that it has, or else last.
-async fn cookies(session: &SessionContext, request: &EditableRequest) -> Vec<Cookie> {
+pub(super) async fn cookies(session: &SessionContext, request: &EditableRequest) -> Vec<Cookie> {
     let headers = request.headers.iter();
     let sent = headers.filter(|it| it.name.trim().eq_ignore_ascii_case("cookie"));
     let pairs = sent
@@ -447,7 +451,7 @@ const OF_ITS_KIND: [&str; 7] = [
 
 /// Whether a parameter has what a page of another site does not know. What a
 /// page calls its function is its own word.
-fn is_secret(name: &str, value: &str) -> bool {
+pub(super) fn is_secret(name: &str, value: &str) -> bool {
     let is_callback = name.to_ascii_lowercase().contains("callback") || name == "jsonp";
     if is_callback {
         return false;
@@ -459,7 +463,7 @@ fn is_secret(name: &str, value: &str) -> bool {
 
 /// The request as a page of another site makes a browser send it, with the
 /// cookies that `has` lets through, and what it has to do without.
-fn sent_from(
+pub(super) fn sent_from(
     asks: &EditableRequest,
     how: How,
     origin: &Origin,
@@ -568,7 +572,7 @@ pub(crate) struct Plan {
 
 /// Why a request is of no use to a page of another site: a browser sends
 /// nothing with it that signs in.
-fn has_no_cookie(headers: &[HeaderRecord]) -> Option<String> {
+pub(super) fn has_no_cookie(headers: &[HeaderRecord]) -> Option<String> {
     let is_cookie = |it: &&HeaderRecord| it.name.trim().eq_ignore_ascii_case("cookie");
     let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(is_cookie);
     if may_sign_in(&cookies.into_iter().cloned().collect::<Vec<_>>()) {
@@ -1074,7 +1078,8 @@ pub(super) fn status(record: &TransactionRecord) -> String {
 }
 
 /// Takes out what the passive scan says of the origins that this check sent, by
-/// itself or in a Retest: the check says it, and each run has other ones.
+/// itself or in a Retest, and Check change as another site: the check says it,
+/// and each run has other ones.
 pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec<ScannerFinding>) {
     let is_of_one = |it: &ScannerFinding| it.category == "cors" && it.rule_id.is_empty();
     let ids = findings.iter().filter(|it| is_of_one(it));
@@ -1083,7 +1088,10 @@ pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec
         return;
     }
     let ours = |record: &TransactionRecord| {
-        let is_ours = record.notes.iter().any(|it| it == OTHER_SITE_NOTE);
+        let has = |note: &str| record.notes.iter().any(|it| it == note);
+        let is_made_up = |it: &str| it == "null" || has_random_name(it);
+        let origin = record.request.header_value("origin");
+        let is_ours = has(OTHER_SITE_NOTE) || has(CHANGE_NOTE) && origin.is_some_and(is_made_up);
         is_ours.then_some(record.id)
     };
     let ours = session.store.read_without_bodies(&ids, ours).await;
