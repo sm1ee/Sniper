@@ -959,7 +959,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("info", served::REPOSITORY | served::PACKAGES) => String::new(),
         // One host signs people in to many apps.
         ("auth", title) if sign_in_flow::TITLES.contains(&title) => finding.evidence.clone(),
-        ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),
+        ("auth", served::COUNTED | served::SHARED_CACHE | served::AS_A_SCRIPT) => endpoint(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         // One script stands in every page of an app.
@@ -1420,7 +1420,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         signed::check(record, &mut findings);
     }
     if config.is_rule_enabled("cors") {
-        check_cors(record, &mut findings);
+        check_cors(record, &json, &mut findings);
     }
     if config.is_rule_enabled("server") {
         check_server_disclosure(record, &mut findings);
@@ -4634,7 +4634,7 @@ fn card_number_is_known_test(candidate: &str) -> bool {
 
 // ── Rule 5: CORS ──
 
-fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_cors(record: &TransactionRecord, json: &AnswerAsJson, findings: &mut Vec<ScannerFinding>) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -4671,6 +4671,28 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     } else if origin != "*" && is_serialized_cors_origin(origin) {
         let req_origin = cors_single_header_value(&record.request, "origin").unwrap_or("");
         if origin == req_origin && !origin_is_same_site(origin, &record.scheme, &record.host) {
+            // An app that has its API at another site sends its own Origin. A
+            // browser says so in these too, and nobody changed them.
+            let is_its_page = match record.request.header_value("referer") {
+                Some(from) => from
+                    .strip_prefix(origin)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+                None => record.request.header_value("sec-fetch-site") == Some("cross-site"),
+            };
+            let personal = (!is_its_page && request_has_auth_cookie(record))
+                .then(|| served::personal_in(response, json))
+                .flatten();
+            if let Some(has) = personal {
+                findings.push(make_finding(
+                    record,
+                    Severity::Medium,
+                    "cors",
+                    "CORS: another site may read personal data",
+                    format!("The answer has {has}, and it lets {origin} read it with credentials. The request did not come from a page of that site, so the server seems to allow any Origin. A browser sends the cookies where their SameSite lets it."),
+                    format!("ACAO: {origin}, ACAC: true"),
+                ));
+                return;
+            }
             // One answer cannot show reflection: an allowlist answers its
             // own origins the same way. A site trusting its own hosts is
             // the usual setup and is left out above.
@@ -4683,7 +4705,7 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
                 },
                 "cors",
                 "CORS: another site allowed with credentials",
-                format!("{origin} may read this answer with credentials, if the browser agrees. Not tested from another site, and it may be allowed on purpose."),
+                format!("{origin}, the Origin of the request, may read this answer with credentials, if the browser agrees. It may be allowed on purpose: a made-up Origin shows whether any is."),
                 format!("ACAO: {origin}, ACAC: true"),
             ));
         }
@@ -11107,6 +11129,50 @@ mod tests {
             .find(|finding| finding.title == "CORS: another site allowed with credentials")
     }
 
+    // The page of a partner sends the same Origin, and is let in on purpose.
+    #[test]
+    fn an_origin_that_was_put_in_counts_more_where_the_answer_has_personal_data() {
+        let listed = |cookie: &str, more: &[(&str, &str)], body: &str| {
+            let origin = "https://evil.example";
+            let mut request = vec![("origin", origin), ("cookie", cookie)];
+            request.extend(more);
+            let response = vec![
+                ("content-type", "application/json"),
+                ("access-control-allow-origin", origin),
+                ("access-control-allow-credentials", "true"),
+            ];
+            let record = make_record(request, response, body, 200);
+            let found = findings_for_rule(&record, "cors").remove(0);
+            (found.title, found.severity)
+        };
+        let session = "session=Ab19Cd28Ef37Gh46";
+        let person = r#"{"id":7,"email":"ann@corp.test"}"#;
+        let own = ("referer", "https://example.com/me");
+        let partner = ("referer", "https://evil.example/");
+        let (cross, same) = (
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-origin"),
+        );
+        let more = (
+            "CORS: another site may read personal data",
+            Severity::Medium,
+        );
+        for request in [&[own, same][..], &[own], &[same], &[], &[own, cross]] {
+            let (title, severity) = listed(session, request, person);
+            assert_eq!((title.as_str(), severity), more, "{request:?}");
+        }
+        let less = "CORS: another site allowed with credentials";
+        for (cookie, request, body, severity) in [
+            (session, &[partner, cross][..], person, Severity::Low),
+            (session, &[cross], person, Severity::Low),
+            (session, &[own, same], r#"{"items":[]}"#, Severity::Low),
+            ("theme=dark", &[own, same], person, Severity::Info),
+        ] {
+            let found = listed(cookie, request, body);
+            assert_eq!(found, (less.to_string(), severity), "{request:?} {body}");
+        }
+    }
+
     #[test]
     fn cors_credentials_for_the_same_site_are_ignored() {
         for origin in ["https://example.com", "https://app.example.com"] {
@@ -15644,7 +15710,7 @@ mod tests {
             "CORS: another site allowed with credentials"
         );
         assert_eq!(found[0].severity, Severity::Low);
-        assert!(found[0].detail.contains("Not tested from another site"));
+        assert!(!found[0].detail.contains("Not tested"));
         assert!(found[0].detail.contains("allowed on purpose"));
         assert!(!found[0].detail.contains("read it with credentials"));
     }

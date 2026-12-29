@@ -10,10 +10,11 @@ use regex::{bytes, Regex, RegexSet};
 use serde_json::Value;
 
 use super::{
-    answer_as_json, is_binary_body, is_html_page_response, json_key_has_email_context,
+    answer_as_json, credentials, is_binary_body, is_html_page_response, json_key_has_email_context,
     make_finding, next_char_boundary,
     quoted::is_kept_for_others,
-    request_has_auth_cookie, response_sets_auth_cookie, should_ignore_structured_email,
+    request_has_auth_cookie, response_mime_essence, response_sets_auth_cookie,
+    should_ignore_structured_email,
     source_code::{brought_by, file_name, files_asked},
     truncate_evidence, AnswerAsJson, ScannerFinding, Severity,
 };
@@ -25,6 +26,7 @@ use crate::{
 pub(super) const REPOSITORY: &str = "Git repository exposed";
 pub(super) const SHARED_CACHE: &str = "Answer for one person from a shared cache";
 pub(super) const COUNTED: &str = "Personal data behind a number that can be counted up";
+pub(super) const AS_A_SCRIPT: &str = "Personal data in a script that another site can load";
 /// An answer about one person, and an error, are small.
 const MAX_JSON_BYTES: usize = 128 * 1024;
 
@@ -1169,6 +1171,57 @@ fn personal(json: &Value) -> Option<&'static str> {
     None
 }
 
+pub(super) fn personal_in(response: &MessageRecord, json: &AnswerAsJson) -> Option<&'static str> {
+    let body = response.body_preview.trim_start();
+    let may_be = body.len() <= MAX_JSON_BYTES
+        && body.starts_with(['{', '['])
+        && !is_binary_body(response)
+        && may_be_personal(body);
+    may_be
+        .then(|| answer_as_json(json, body))?
+        .and_then(personal)
+}
+
+/// JSONP: an answer in JSON as the call of a function that the address names.
+/// Any site can load a script, and its own function gets the answer.
+fn as_a_script(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^\s*(?:/\*\*/\s*)?(?-u:typeof [\w.$\[\]]{1,128} ?===? ?["']function["'] ?&& ?)?((?-u:[\w.$\[\]]){1,128})\("#)
+            .expect("valid call")
+    });
+    let body = &response.body_preview;
+    if body.len() > MAX_JSON_BYTES
+        || !response_mime_essence(response).ends_with("javascript")
+        || is_binary_body(response)
+        || !request_has_auth_cookie(record)
+    {
+        return None;
+    }
+    let call = CALL.captures(body)?;
+    let (_, query) = record.path.split_once('?')?;
+    if !url::form_urlencoded::parse(query.as_bytes()).any(|(_, value)| value == call[1]) {
+        return None;
+    }
+    let sent = &body[call.get(0)?.end()..body.rfind(')')?.max(call.get(0)?.end())];
+    if !may_be_personal(sent) {
+        return None;
+    }
+    let has = personal(&serde_json::from_str(sent).ok()?)?;
+    Some(make_finding(
+        record,
+        Severity::Medium,
+        "auth",
+        AS_A_SCRIPT,
+        format!(
+            "The answer has {has}, and it is a script that calls {}, a name from the address. A \
+             page of any site can load it and read what it has of whoever opens that page, where \
+             the browser sends the cookies.",
+            &call[1]
+        ),
+        &call[0],
+    ))
+}
+
 /// The number in the path of an endpoint, as `42` in `/users/42/orders`.
 fn number_in(path: &str) -> Option<&str> {
     path.split('/').find(|part| {
@@ -1198,17 +1251,10 @@ pub(super) fn check_who_gets_it(
     let path = record.path.split(['?', '#']).next().unwrap_or("");
     let number = number_in(path);
     let sets_session = cached.is_some() && response_sets_auth_cookie(response, record.started_at);
-    let body = response.body_preview.trim_start();
-    let has = if (cached.is_none() && number.is_none())
-        || body.len() > MAX_JSON_BYTES
-        || !body.starts_with(['{', '['])
-        || is_binary_body(response)
-        || !may_be_personal(body)
-    {
-        None
-    } else {
-        answer_as_json(json, body).and_then(personal)
-    };
+    let has = (cached.is_some() || number.is_some())
+        .then(|| personal_in(response, json))
+        .flatten();
+    findings.extend(as_a_script(record, response));
     if let Some((evidence, has)) = cached.zip(if sets_session {
         Some("the cookie of a session")
     } else {
@@ -2381,6 +2427,68 @@ mod tests {
                     request,
                     response,
                     body,
+                    ..ASKED
+                },
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_with_an_answer_about_a_person_can_be_loaded_by_another_site() {
+        const SIGNED: &[(&str, &str)] = &[("cookie", "session=Ab19Cd28Ef37Gh46")];
+        let person = r#"{"id":7,"email":"alice@corp.test"}"#;
+        let script = "application/javascript; charset=utf-8";
+        let call = format!("onSession({person});");
+        let guarded = format!("/**/ typeof onSession === 'function' && onSession({person});\n");
+        let found = || Some((AS_A_SCRIPT, Severity::Medium));
+        for (path, request, kind, body, expected) in [
+            (
+                "/session.js?callback=onSession",
+                SIGNED,
+                script,
+                call.as_str(),
+                found(),
+            ),
+            (
+                "/session?v=2&cb=onSession",
+                SIGNED,
+                "text/javascript",
+                &guarded,
+                found(),
+            ),
+            // The site's own name, nobody signed in, no person, and an answer
+            // that no page can load as a script.
+            ("/session.js?v=2", SIGNED, script, &call, None),
+            ("/session.js?callback=onSession", &[], script, &call, None),
+            (
+                "/session.js?callback=onSession",
+                SIGNED,
+                script,
+                "onSession(null);",
+                None,
+            ),
+            (
+                "/session.js?callback=onSession",
+                SIGNED,
+                script,
+                r#"onSession({"items":["a@b"]});"#,
+                None,
+            ),
+            (
+                "/session.js?callback=onSession",
+                SIGNED,
+                "application/json",
+                &call,
+                None,
+            ),
+        ] {
+            check(
+                Asked {
+                    path,
+                    request,
+                    response: &[("content-type", kind)],
+                    body: body.as_bytes(),
                     ..ASKED
                 },
                 expected,
