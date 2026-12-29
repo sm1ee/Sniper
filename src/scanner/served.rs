@@ -2,7 +2,7 @@
 //! sources of the app, a database or a bucket that is open, an answer for one
 //! person out of a cache that all share, and a host whose service is gone.
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, cell::LazyCell, collections::HashSet, sync::LazyLock};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::{bytes, Regex, RegexSet};
@@ -494,17 +494,23 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
     // A login that is only shown as an example.
     static COMMENT: LazyLock<bytes::Regex> =
         LazyLock::new(|| bytes::Regex::new(r"(?s)<!--.*?-->").expect("valid"));
+    if is_kept_for_others(record) {
+        return None;
+    }
     let (names, texts) = &*FILE_RULES;
+    let head = LazyCell::new(|| {
+        let head = head(response);
+        COMMENT.replace_all(&head, b"").into_owned()
+    });
+    // A request can name a thousand files, and a row says the same of them all.
+    let mut tried = HashSet::new();
     let (row, name, file) = files_asked(record).into_iter().find_map(|(name, file)| {
         let rows = names.matches(&file_name(&file));
-        if !rows.matched_any() || is_kept_for_others(record) {
+        if !rows.matched_any() {
             return None;
         }
-        let head = head(response);
-        let head = COMMENT.replace_all(&head, b"");
-        let row = rows
-            .iter()
-            .find(|row| !A_PAGE.is_match(&head) && texts[*row].is_match(&head))?;
+        let mut rows = rows.iter().filter(|row| tried.insert(*row));
+        let row = rows.find(|row| !A_PAGE.is_match(&head) && texts[*row].is_match(&head))?;
         Some((row, name, file))
     })?;
     let (_, _, severity, title, detail) = &FILES[row];

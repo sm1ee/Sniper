@@ -3,7 +3,7 @@
 //! And the files of the system, or the output of a command, that a request got
 //! out of it.
 
-use std::{borrow::Cow, ops::Range, sync::LazyLock};
+use std::{borrow::Cow, cell::LazyCell, collections::HashSet, ops::Range, sync::LazyLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -402,24 +402,30 @@ fn named_source(
     // a page is long, and its samples stand in strings.
     let head = &body[..previous_char_boundary(body, body.len().min(64 * 1024))];
     let start = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    let strings = LazyCell::new(|| match start.starts_with(['{', '[']) {
+        true => files_in_json(body),
+        false => vec![],
+    });
+    // A request can name a thousand files, and a row says the same of them all.
+    let mut tried = HashSet::new();
     files.iter().find_map(|(name, file)| {
         let rows = names.matches(&file_name(file));
         if !rows.matched_any() || (name.is_none() && EXAMPLES.is_match(file)) {
             return None;
         }
-        let strings = match name.is_some() && start.starts_with(['{', '[']) {
-            true => files_in_json(body),
-            false => vec![],
-        };
         rows.iter().find_map(|row| {
+            if !tried.insert((row, name.is_some())) {
+                return None;
+            }
             let (language, _, _, in_a_page) = BY_NAME[row];
             if start.starts_with('<') && !in_a_page {
                 return None;
             }
             let sign = &lines[row];
-            let in_a_string = strings
-                .iter()
-                .find_map(|text| Some((code_at(text, sign.find(text)?.range()), 0)));
+            let in_a_string = name.as_ref().and_then(|_| {
+                let mut strings = strings.iter();
+                strings.find_map(|text| Some((code_at(text, sign.find(text)?.range()), 0)))
+            });
             let (shown, line) = in_a_string.or_else(|| {
                 let mut signs = sign.find_iter(head);
                 let sign = signs.find(|it| !answer.is_quoted(it.range()))?;
@@ -453,8 +459,8 @@ fn files_in_json(body: &str) -> Vec<String> {
 /// A piece of code as a finding shows it: from its sign on, without what a
 /// password or a key stands in.
 fn code_at(text: &str, sign: Range<usize>) -> String {
-    let end = next_char_boundary(text, (sign.end + 200).min(text.len()));
-    let text = &text[sign.start..end];
+    let end = (sign.end + 200).min(sign.start + 1000).min(text.len());
+    let text = &text[sign.start..next_char_boundary(text, end)];
     let mut secrets = secrets(text, " source code in response");
     secrets.sort_by_key(|it| it.start);
     let (mut shown, mut from) = (String::new(), 0);
@@ -484,7 +490,7 @@ pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
 
 fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:\b|_)|secret|token|salt|credential|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|\b_?auth(?:orization)?\b").expect("valid")
+        Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|(?-u:\b)_?auth(?:orization)?(?-u:\b)").expect("valid")
     });
     // What stands between a name and its value. `highlight_file` has tags
     // there, and `phpinfo()` cells.
@@ -498,10 +504,10 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
     // Each has the secret in its group.
     static OTHERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         let others = [
-            r#"(?i)\b(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^)\n]*,[^)\n]*["'][^)\n]*)"#,
+            r#"(?i)(?-u:\b)(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^,)\n]*,[^"')\n]*["'][^)\n]*)"#,
             r#"\w://[^\s:/@"'<]*:([^\s@/"'<]+)@"#,
-            r"\bmysql\w*\b[^\n]*?\s-p(\S+)",
-            r"\bsshpass\s+-p\s*(\S+)",
+            r"(?-u:\b)mysql\w*(?-u:\b)[^\n]*?\s-p(\S+)",
+            r"(?-u:\b)sshpass\s+-p\s*(\S+)",
             r#"\s(?:-u|--user)[ =]["']?[^\s:"']+:([^\s"']+)"#,
             r#"(\$(?:2[aby]|argon2\w+|[156y]|apr1)\$[^\s:'",<]{8,})"#,
         ];
@@ -525,14 +531,29 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         return vec![];
     }
     let mut found = Vec::new();
+    // Each place is read once, or a line of a megabyte takes minutes. `ended`
+    // is where the last value without quotes ended, and `is_marked` says of the
+    // line up to `read` whether it has a quote or a tag.
+    let (mut ended, mut read, mut is_marked) = (0, 0, false);
     for name in NAME.find_iter(text) {
+        let before = &text[read..name.start()];
+        let line = before.rsplit('\n').next().unwrap_or("");
+        is_marked &= line.len() == before.len();
+        is_marked |= line.contains(['"', '\'', '<']);
+        read = name.start();
+
         let rest = &text[name.end()..];
         let next = rest.trim_start_matches([' ', '\t']);
-        let is_an_attribute = next.split(' ').next().is_some_and(|it| it.contains("=\""));
-        let from = match BETWEEN.find(rest) {
+        // Tags can have names in them, so it looks no further than two tags go.
+        let near = &rest[..previous_char_boundary(rest, rest.len().min(300))];
+        let from = match BETWEEN.find(near) {
             Some(between) => name.end() + between.end(),
             // `SetEnv PASSWORD word`, but no `<machineKey validationKey="..."`.
-            None if !is_code && next.len() < rest.len() && !is_an_attribute => {
+            None if !is_code && next.len() < rest.len() => {
+                let word = next.split(char::is_whitespace).next().unwrap_or("");
+                if word.contains("=\"") {
+                    continue;
+                }
                 text.len() - next.len()
             }
             None => continue,
@@ -540,7 +561,7 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         let value = &text[from..];
         let escaped = usize::from(value.starts_with('\\'));
         let quote = value[escaped..].chars().next();
-        found.push(if let Some(quote @ ('"' | '\'')) = quote {
+        if let Some(quote @ ('"' | '\'')) = quote {
             let inside = from + escaped + 1;
             let mut is_one = false;
             let end = text[inside..].find(|it: char| {
@@ -548,20 +569,22 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
                 is_one = is_plain && escaped == 0 && it == '\\';
                 is_plain && (it == quote || it == '\n')
             });
-            let value = &text[inside..end.map_or(text.len(), |it| inside + it)];
-            inside..inside + value.len() - usize::from(escaped == 1 && value.ends_with('\\'))
+            let end = end.map_or(text.len(), |it| inside + it);
+            let is_escaped = escaped == 1 && text[inside..end].ends_with('\\');
+            found.push(inside..end - usize::from(is_escaped));
         } else {
             // In code such a value is a name or a call.
-            if (is_code && !title.starts_with("Shell")) || value.starts_with(['{', '[', '<', '=']) {
+            let is_none = is_code && !title.starts_with("Shell");
+            if is_none || from < ended || value.starts_with(['{', '[', '<', '=']) {
                 continue;
             }
-            let line = &text[text[..name.start()].rfind('\n').map_or(0, |it| it + 1)..name.start()];
-            let end = match line.contains(['"', '\'', '<']) {
+            let end = match is_marked {
                 true => ENDS.find(value).map(|it| it.start()),
                 false => value.find('\n'),
             };
-            from..from + value[..end.unwrap_or(value.len())].trim_end().len()
-        });
+            ended = from + end.unwrap_or(value.len());
+            found.push(from..from + text[from..ended].trim_end().len());
+        }
     }
     let mut add = |sign: &Regex, start: usize| {
         let signs = sign.captures_iter(&text[start..]);
@@ -1447,6 +1470,38 @@ mod tests {
                 ("/a", "application/json", &json, ""),
             ]);
         }
+    }
+
+    /// Whoever reads a place again for each name on a line, or an answer for
+    /// each file that a request names, takes minutes for these.
+    #[test]
+    fn an_answer_made_to_be_slow_is_read_once() {
+        let begun = std::time::Instant::now();
+        let fill = |text: &str| text.repeat(128 * 1024 / text.len());
+        for unit in [
+            "pass=",
+            "sshpass ",
+            "<span pass=>",
+            "mysql ",
+            "connect(,'",
+            "<?cuc pass ",
+        ] {
+            secrets(&fill(unit), "Shell source code in response");
+        }
+        let many = |file: &str| format!("/a?{}", vec![file; 3000].join("&"));
+        let json = serde_json::json!([fill("import a\n")]).to_string();
+        listed(&record(
+            &many("a=x.py"),
+            "application/json",
+            json.as_bytes(),
+        ));
+        let text = fill("INSERT <!-- a\n");
+        listed(&record(
+            &many("a=.env&a=a.sql"),
+            "text/plain",
+            text.as_bytes(),
+        ));
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
     }
 
     #[test]
