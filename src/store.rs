@@ -6226,11 +6226,13 @@ fn quick_finds(text: &str, value: &str) -> bool {
         _ => value,
     };
     let (method, address) = value.split_once(' ').unwrap_or(("", value));
-    let address = ["https://", "http://"]
-        .iter()
-        .find_map(|scheme| address.strip_prefix(scheme))
-        .unwrap_or(address);
+    let (scheme, address) = address
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "https" | "http"))
+        .unwrap_or(("", address));
     let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+    // The row leaves out the port that its scheme implies.
+    let host = host_without_default_port(host, scheme);
     // The ID and the number, then the method, the host and the path.
     let mut words = text.splitn(5, ' ').skip(2);
     let (Some(its_method), Some(its_host), Some(rest)) = (words.next(), words.next(), words.next())
@@ -6851,6 +6853,11 @@ pub(crate) mod tests {
             ("/api/orders HTTP/1.1", 2),
             ("GET /api/orders HTTP/1.1", 0),
             ("POST /api/orders HTTP/x", 0),
+            ("https://shop.example.com:443/api/orders", 1),
+            ("POST https://shop.example.com:443/api/orders HTTP/1.1", 1),
+            ("https://shop.example.com:443", 1),
+            ("https://example.com:8443/api", 1),
+            ("http://shop.example.com:443/api", 0),
         ] {
             let filters = ListFilters {
                 query: Some(query.into()),
