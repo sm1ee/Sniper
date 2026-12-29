@@ -1178,30 +1178,62 @@ async fn a_compressed_answer_without_a_good_end_is_shown_up_to_there() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_answer_with_a_refused_transfer_encoding_is_in_the_row() {
     let proxy = Proxy::start("refused-coding").await;
-    for (at, (framing, body)) in [
+    let long = "z".repeat(40_000);
+    for (at, (framing, body, shown_of_it, whole)) in [
         (
             "Transfer-Encoding: identity\r\nContent-Length: 5",
             "hello and more",
+            "hello",
+            true,
         ),
         (
             "Transfer-Encoding: gzip, chunked",
             "5\r\nhello\r\n0\r\n\r\n",
+            "hello",
+            true,
+        ),
+        // One that goes on, and one that is long.
+        (
+            "Transfer-Encoding: gzip, chunked",
+            "5\r\nhello\r\n",
+            "hello",
+            false,
+        ),
+        (
+            "Transfer-Encoding: identity\r\nContent-Length: 40000",
+            &long,
+            &long[..16 * 1024],
+            false,
+        ),
+        // Line feeds alone end a head too.
+        (
+            "Transfer-Encoding: identity\nContent-Length: 14",
+            "hello\r\n\r\nmore!",
+            "hello\r\n\r\nmore!",
+            true,
         ),
     ]
     .into_iter()
     .enumerate()
     {
-        let head = format!("HTTP/1.1 203 Fine\r\nX-Site: one\r\n{framing}\r\n\r\n");
+        let mut head = format!("HTTP/1.1 203 Fine\r\nX-Site: one\r\n{framing}\r\n\r\n");
+        if !framing.contains('\r') && framing.contains('\n') {
+            head = head.replace('\r', "");
+        }
+        let (body, shown_of_it) = (body.to_string(), shown_of_it.to_string());
         let sent = head.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let site = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let head = head.clone();
+                let (head, body) = (head.clone(), body.clone());
                 tokio::spawn(async move {
                     read_head(&mut socket).await;
                     socket.write_all(head.as_bytes()).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    // With line feeds alone its body comes along with the head.
+                    if head.contains('\r') {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     let _ = socket.write_all(body.as_bytes()).await;
                     let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
                 });
@@ -1220,12 +1252,14 @@ async fn an_answer_with_a_refused_transfer_encoding_is_in_the_row() {
         let relayed = proxy.row(&path, |row| row.status.is_some()).await;
         for row in [relayed, proxy.replay("http", site).await] {
             assert_eq!(row.status, Some(502));
-            let shown = row.response.unwrap().body_preview;
+            let response = row.response.unwrap();
+            assert_eq!(response.preview_truncated, !whole, "{framing}");
+            let shown = response.body_preview;
             let (own, came) = shown
                 .split_once("\n\nThe server sent:\n\n")
                 .unwrap_or((&shown, ""));
             assert!(own.contains("unsupported Transfer-Encoding"), "{own}");
-            assert_eq!(came, format!("{sent}hello"));
+            assert_eq!(came, format!("{sent}{shown_of_it}"));
         }
     }
 }
@@ -1256,8 +1290,16 @@ async fn a_1xx_that_goes_no_further_is_in_a_note() {
         assert_eq!(row.response.unwrap().body_preview, "ok");
         assert_eq!(row.notes, notes);
     }
-    let row = proxy.replay("http", answers_early(answer).await).await;
+    let row = proxy
+        .replay("http", answers_early(answer.clone()).await)
+        .await;
     assert!([early, on, busy]
         .iter()
         .all(|note| row.notes.iter().any(|it| it == note)));
+
+    // With line feeds alone, the links of the answer were in the note as well.
+    let answer = answer.replace("OK\r\n", "OK\r\nLink: </real>\r\n");
+    let site = answers_early(answer.replace('\r', "")).await;
+    let row = proxy.replay("http", site).await;
+    assert!(row.notes.iter().any(|it| it == early), "{:?}", row.notes);
 }

@@ -9268,7 +9268,8 @@ impl StreamedRecordContext {
         }
         let mut notes = self.notes.clone();
         notes.push(crate::session::STREAMING_NOTE.to_string());
-        let record = self.build_record(&[], 0, notes, true);
+        // A search says that it did not read all of it.
+        let record = self.build_record(&[], 0, notes, false);
         self.record_id = Some(record.id);
         let (insert_outcome, protection) = self
             .session
@@ -10820,16 +10821,20 @@ fn synthetic_error_response_for_method(
 /// server sent. What stands before it is Sniper's own.
 pub(crate) const WHAT_CAME: &str = "\n\nThe server sent:\n\n";
 
+/// What a server sent, and whether that is all of it.
+type Came = (Vec<u8>, bool);
+
 /// What a server sent, where no answer could be made of it.
 fn what_came(
     sent: &std::result::Result<reqwest::Response, reqwest::Error>,
     as_written: Option<&AsWritten>,
-) -> Option<Vec<u8>> {
+) -> Option<Came> {
     let error = sent.as_ref().err()?;
-    match as_written {
+    let came = match as_written {
         Some(as_written) => as_written.answer_began(),
         None => error.answer_began(),
-    }
+    };
+    Some((came?, false))
 }
 
 /// How an answer began, as it came: the 1xx before it, its head, and what came
@@ -10858,8 +10863,13 @@ fn interim_heads(began: &[u8]) -> (Vec<&[u8]>, usize) {
     let (mut heads, mut at) = (Vec::new(), 0);
     loop {
         let rest = &began[at..];
-        let blank = rest.windows(4).position(|part| part == b"\r\n\r\n");
-        let head = &rest[..blank.map_or(rest.len(), |blank| blank + 4)];
+        // Line feeds alone end one too.
+        let blank = |at: usize| {
+            let ends = [&b"\n\n"[..], b"\n\r\n"];
+            let end = ends.iter().find(|end| rest[at..].starts_with(end))?;
+            Some(at + end.len())
+        };
+        let head = &rest[..(0..rest.len()).find_map(blank).unwrap_or(rest.len())];
         at += head.len();
         // A 101 is an answer.
         let code = head.get(9..12).unwrap_or_default();
@@ -10904,7 +10914,7 @@ fn interim_notes(response: &reqwest::Response, request: &MessageRecord) -> Vec<S
 
 /// What the server sent of an answer that Sniper refuses: its head, and of its
 /// body what comes within a moment. `read` was read before.
-async fn what_was_refused(mut response: reqwest::Response, read: Bytes) -> Option<Vec<u8>> {
+async fn what_was_refused(mut response: reqwest::Response, read: Bytes) -> Option<Came> {
     let Began(mut came) = response.extensions_mut().remove()?;
     let head = interim_heads(&came).1;
     came.truncate(head);
@@ -10913,27 +10923,30 @@ async fn what_was_refused(mut response: reqwest::Response, read: Bytes) -> Optio
     let length = response.headers().get(CONTENT_LENGTH);
     let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
     let end = head + length.unwrap_or(usize::MAX).min(16 * 1024);
+    let mut ended = false;
     let rest = async {
         while came.len() < end {
-            let Ok(Some(part)) = response.chunk().await else {
-                break;
-            };
+            let part = response.chunk().await;
+            ended = matches!(part, Ok(None));
+            let Ok(Some(part)) = part else { break };
             came.extend(part);
         }
     };
     // The client waits for its 502, and the body may have no end.
     let _ = tokio::time::timeout(Duration::from_millis(500), rest).await;
+    let whole = ended || length.is_some_and(|length| came.len() - head >= length);
     came.truncate(end);
-    Some(came)
+    Some((came, whole))
 }
 
 /// Puts what the server sent under Sniper's own answer, in the row alone. The
 /// client does not get it: a page could read a cookie there that is kept from
 /// scripts.
-fn add_what_came(record: &mut TransactionRecord, came: Option<Vec<u8>>) {
-    if let (Some(response), Some(came)) = (&mut record.response, came) {
+fn add_what_came(record: &mut TransactionRecord, came: Option<Came>) {
+    if let (Some(response), Some((came, whole))) = (&mut record.response, came) {
         response.body_preview += &[WHAT_CAME, &String::from_utf8_lossy(&came)].concat();
         response.body_size = response.body_preview.len();
+        response.preview_truncated |= !whole;
     }
 }
 
@@ -14013,6 +14026,18 @@ mod tests {
             assert_eq!(shown().await, (text.to_string(), size, true));
         }
         assert_eq!(shown().await.1, 22);
+        // The text is on screen, and a search of the bodies does not read it.
+        let search = crate::store::BodySearchRequest {
+            value: "data: one".into(),
+            sides: Default::default(),
+            case_sensitive: false,
+            max_matches: 50,
+            byte_budget: 10_000_000,
+            context_bytes: 48,
+        };
+        let filters = Default::default();
+        let found = session.store.search_bodies(&filters, &search).await;
+        assert_eq!((found.partly_searched, found.complete), (1, false));
         // Nothing is written or kept for an event: it is all said at the end.
         assert_eq!((kept().await, written()), (at_first, saved_at_first));
 
@@ -14030,6 +14055,8 @@ mod tests {
             shown().await,
             ("data: one\n\ndata: caf\u{e9}".into(), 22, false)
         );
+        let found = session.store.search_bodies(&filters, &search).await;
+        assert_eq!((found.match_count, found.complete), (1, true));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
