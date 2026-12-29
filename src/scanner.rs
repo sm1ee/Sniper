@@ -5172,7 +5172,7 @@ fn php_error(
             .expect("valid form of PHP's errors")
     });
     static TEXT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?:^|[\n>"]|\\n)(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
+        Regex::new(r#"(?:^|[\n>"]|\\n)(?:PHP )?(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
             .expect("valid form of PHP's errors")
     });
     let body = &response.body_preview;
@@ -5189,9 +5189,17 @@ fn php_error(
     let text = || {
         let has_one = body.contains(" on line ") || body.contains("Stack trace:");
         has_one.then(|| {
+            let around = page.then(|| failures::around_the_page(response)).flatten();
+            let is_around = |m: &regex::Match| {
+                (around.as_ref()).is_some_and(|text| !text[m.range()].trim().is_empty())
+            };
             TEXT.captures_iter(body).take(100).find(|captures| {
                 let m = captures.get(0).expect("whole match");
-                (!page || begins(&m)) && shows(&m)
+                // The command line of PHP puts its name first: it can have run
+                // the code of a visitor.
+                let by_itself =
+                    !body[..captures.get(1).map_or(0, |it| it.start())].ends_with("PHP ");
+                (!page && by_itself || begins(&m) || is_around(&m)) && shows(&m)
             })
         })
     };
@@ -5251,7 +5259,7 @@ static DOTNET_BARE_FRAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PYTHON_TRACEBACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"Traceback \(most recent call last\):(?:\\n|[\s|])+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
+        r#"Traceback \(most recent call last\):(?:\\n|[\s|]|",|")+File (?:\\?"|&quot;|&#34;)[^"\n]{1,300}?(?:\\?"|&quot;|&#34;), line \d+"#,
     )
     .unwrap()
 });
@@ -5342,9 +5350,14 @@ fn check_success_error_signatures(
         findings.push(error);
         return;
     }
+    let mut around = None;
     if is_html_page_response(response) {
-        return;
+        around = failures::around_the_page(response);
+        if around.is_none() {
+            return;
+        }
     }
+    let body = around.as_ref().unwrap_or(body);
     let java = JAVA_FILES.iter().any(|file| body.contains(file));
     let trace = match java.then(|| first_of_two(&JAVA_STACK_FRAME, body, shows)) {
         Some(Some(first)) => Some(("Java stack trace", first)),

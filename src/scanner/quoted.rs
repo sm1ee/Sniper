@@ -240,9 +240,11 @@ impl<'a> Answer<'a> {
     /// API, the log of a build, or a file of a host that keeps them.
     pub(super) fn is_of_others(&self) -> bool {
         let (record, body) = (self.record, self.response.body_preview.as_str());
+        // The page of an error is the host's own.
+        let failed = record.status.unwrap_or(0) >= 400;
         if self.is_a_stream()
             || javascript_or_css_response(record, self.response)
-            || self.is_a_document()
+            || !failed && self.is_a_document()
         {
             return true;
         }
@@ -275,8 +277,7 @@ impl<'a> Answer<'a> {
         {
             return true;
         }
-        // The page of an error is the host's own.
-        if record.status.unwrap_or(0) >= 400 {
+        if failed {
             return false;
         }
         is_kept_for_others(record)
@@ -575,6 +576,8 @@ struct Level {
     took: bool,
     ended: bool,
     outputs: u8,
+    /// Sentences with a place to fill in, as `Hello {name}`.
+    forms: u8,
     command: bool,
     kept: bool,
     /// The field under which it stands, and the one that was read last.
@@ -584,6 +587,19 @@ struct Level {
     prose: Vec<(Range<usize>, bool)>,
     /// Where the strings in it begin among all.
     first: usize,
+}
+
+/// `Hello {name}`, and no address such as `/orders/{id}`.
+fn has_a_place_to_fill(text: &str) -> bool {
+    let name = |it: &str| {
+        let name = it.split('}').next().unwrap_or("");
+        name.len() < it.len()
+            && matches!(name.len(), 1..=30)
+            && name
+                .bytes()
+                .all(|it| it.is_ascii_alphanumeric() || it == b'_')
+    };
+    text.contains('{') && text.contains(' ') && text.split('{').skip(1).any(name)
 }
 
 /// The strings of JSON that others wrote, and the samples in the rest. It is no
@@ -602,6 +618,8 @@ fn in_json(body: &str) -> Quoted {
         let logged = level.of_many && level.timed;
         let kept = level.kept
             || level.outputs == 3 && !level.command
+            // The messages of an app, in a language.
+            || level.forms > 1
             || level.of_many && level.took && level.ended
             || logged && level.level && !level.failed;
         if kept {
@@ -609,7 +627,7 @@ fn in_json(body: &str) -> Quoted {
         }
         if kept || level.failed || level.error {
             strings.truncate(level.first);
-        } else if level.answer {
+        } else if level.answer && !level.of_many {
             let its_own = strings.split_off(level.first).into_iter();
             strings.extend(its_own.filter(|(_, is_data)| *is_data));
         } else if !level.list && (level.of_many || level.written || level.id && level.named) {
@@ -720,6 +738,9 @@ fn in_json(body: &str) -> Quoted {
                             && (is(&string, PARTS_OF_A_TEXT)
                                 || body[string.clone()].starts_with("rich_text_")));
                     level.ended |= is(&string, ENDS);
+                    level.forms = level
+                        .forms
+                        .saturating_add(has_a_place_to_fill(&body[string.clone()]).into());
                     in_samples(body, string.clone(), &mut quoted.texts);
                     if is(&level.key, PROSE) {
                         level.prose.push((string.clone(), false));
@@ -940,13 +961,21 @@ mod tests {
             ("/pods/a/log", json, format!("{}\n{}\n", json!({ "result": { "content": "starts" } }), json!({ "result": { "content": PYTHON } }))),
             // Errors that a tracker counts, and the traffic that somebody kept.
             ("/groups", json, json!([{ "title": "KeyError: 7", "count": 12, "firstSeen": ago, "lastSeen": ago, "stacktrace": PYTHON }]).to_string()),
+            ("/kb/oracle.json", json, json!({ "codes": [{ "code": "ORA-01722", "title": "ORA-01722: invalid number", "text": "It was no number." }] }).to_string()),
             ("/group/7", json, json!({ "error": "NullPointerException", "occurrences": 12, "last_seen": ago, "sample": { "trace": JAVA } }).to_string()),
             ("/shop.har", json, json!({ "log": { "version": "1.2", "entries": [{ "startedDateTime": ago, "response": { "status": 500, "content": { "text": JAVA } } }] } }).to_string()),
             // The run of a visitor's program, and of a notebook.
             ("/execute", json, json!({ "language": "python", "run": { "stdout": "", "stderr": PYTHON, "code": 1, "signal": null } }).to_string()),
             ("/submissions/7", json, json!({ "stdout": null, "stderr": JAVA, "message": "Exited with error code 1", "status": { "id": 11 } }).to_string()),
+            ("/run", json, json!({ "exitCode": 255, "output": "PHP Fatal error:  Uncaught Error: x in /srv/a.php:7\nStack trace:\n#0 {main}\n" }).to_string()),
             ("/compile", json, json!({ "Errors": "", "Events": [{ "Message": NODE, "Kind": "stderr", "Delay": 0 }], "Status": 2 }).to_string()),
             ("/a.ipynb", json, json!({ "cells": [{ "outputs": [{ "output_type": "error", "ename": "KeyError", "evalue": "7", "traceback": [PYTHON] }] }] }).to_string()),
+            // The messages of an app, in a language.
+            ("/i18n/ko.json", json, json!({ "errors": { "ORA-00942": "ORA-00942: table or view does not exist: x",
+                "42P01": "relation \"{table}\" is not there", "28P01": "Wrong password for {user}" } }).to_string()),
+            ("/locale/fr", json, json!({ "db": { "greeting": "Bonjour %{name}", "gone": "SQLSTATE[HY000]: General error: 1",
+                "wait": "Encore %{count} minutes" } }).to_string()),
+            ("/messages", json, json!({ "a": "Hello {{name}}, hi", "b": "{{count}} left", "sql": MYSQL }).to_string()),
             // Reports of tests.
             ("/junit.xml", "text/xml", format!("<?xml version=\"1.0\"?>\n<testsuites><testsuite name=\"a\"><testcase name=\"pays\"><failure>{JAVA}</failure></testcase></testsuite></testsuites>")),
             ("/a.trx", "application/xml", format!("<?xml version=\"1.0\"?>\n<TestRun id=\"7\"><Results><StackTrace>{JAVA}</StackTrace></Results></TestRun>")),
