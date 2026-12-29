@@ -14692,7 +14692,10 @@ mod tests {
         let body = serde_json::Value::Null;
         let allowed = look(path.clone(), body.clone()).await;
         sign_ins.save(it.session, "user A", &order).await.unwrap();
-        is_refused(it.let_through(&allowed, &path, &body).await, 0);
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        // A 409 of this one says that something went out.
+        assert_eq!((status, sent()), (422, 0), "{why}");
+        assert!(why.contains("Ask again"), "{why}");
         let allowed = look(path.clone(), body.clone()).await;
         let (status, why) = it.let_through(&allowed, &path, &body).await;
         assert_eq!((status, sent()), (200, 4), "{why}");

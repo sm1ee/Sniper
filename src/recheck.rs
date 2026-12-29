@@ -546,6 +546,8 @@ async fn retested(
     query: Retest,
 ) -> Result<Checked, Response> {
     let refuse = |why: String| (StatusCode::CONFLICT, why).into_response();
+    // Before anything goes out. `sniper-cli` tells the two by the status.
+    let not_sent = |why: String| (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
     let session = resolve_session_for_optional_id(state, query.session_id).await?;
     let session_owner = begin_session_proxy_operation(state, &session, None, None).await?;
     // It can have ended while the session was waited for. Without its run a call
@@ -553,16 +555,16 @@ async fn retested(
     let agent = match agent_token(headers) {
         Some(token) => {
             let run = state.agents.run_of(token);
-            let (_, kind) = run.ok_or_else(|| refuse("This agent run has ended.".into()))?;
+            let (_, kind) = run.ok_or_else(|| not_sent("This agent run has ended.".into()))?;
             Some((token.to_string(), kind.name()))
         }
         None => None,
     };
-    let plan = Plan::of(state, &session, id).await.map_err(refuse)?;
-    is_as_allowed(allowed, || plan.reads()).map_err(refuse)?;
+    let plan = Plan::of(state, &session, id).await.map_err(not_sent)?;
+    is_as_allowed(allowed, || plan.reads()).map_err(not_sent)?;
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
-        return Err(refuse(why));
+        return Err(not_sent(why));
     }
     // It outlives its caller, as a run of a sequence does: a request that the
     // server has got would otherwise be written down nowhere, and be sent again.

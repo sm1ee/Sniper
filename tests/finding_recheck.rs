@@ -706,6 +706,12 @@ async fn a_request_that_can_change_something_goes_once_and_only_for_the_person()
     let message = error["message"].as_str().unwrap();
     assert!(message.ends_with("once more. Add --once to send it once."));
     assert_eq!(error["hint"], Value::Null, "{error}");
+    let error = fixture.retest_by_cli(Uuid::new_v4()).await;
+    assert_eq!(
+        error["message"].as_str().unwrap().split(": ").last(),
+        Some("There is no such finding.")
+    );
+    assert_eq!(error["hint"], Value::Null, "{error}");
     assert_eq!(fixture.seen().len(), 0);
 
     let told = fixture.retest(None, id, "&once=true").await.unwrap();
@@ -1056,7 +1062,7 @@ async fn the_control_tells_a_repair_from_a_server_that_fails() {
             Err(why) => why,
         };
         assert_eq!(told, says, "{cookie} {captured:?} {now:?}");
-        // The same status as a refusal, but the requests went out.
+        // Not the status of a refusal: the requests went out.
         if says.starts_with("The server answered") {
             let error = fixture.retest_by_cli(id).await;
             assert_eq!(error["details"]["status"], 409, "{error}");

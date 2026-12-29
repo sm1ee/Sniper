@@ -22100,11 +22100,11 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
     };
 
     // The server says these before it changes or sends anything. A retest says
-    // 409 too when what it sent told it nothing.
-    let refused = matches!(
-        payload.details["status"].as_u64(),
-        Some(400 | 404 | 409 | 422)
-    ) && (operation != "findings.retest" || payload.message.ends_with(RETEST_ONCE));
+    // 409 when what it sent told it nothing.
+    let refused = match payload.details["status"].as_u64() {
+        Some(409) => operation != "findings.retest",
+        status => matches!(status, Some(400 | 404 | 422)),
+    };
     let write_may_have_been_sent = payload.code == "HTTP_STATUS_ERROR"
         || (payload.code == "CLI_ERROR"
             && (payload.message.contains("failed to POST")
