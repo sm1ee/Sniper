@@ -225,9 +225,14 @@ impl Script {
     }
 }
 
-/// A text of an answer that the one signed out lacks, to know it by: the name of
-/// a field before a value of the person's.
-fn only_in(answer: &TransactionRecord, nobody: &TransactionRecord) -> Option<String> {
+/// A text to know an answer by, that the one signed out lacks: the name of a
+/// field before a value of the person's. The person's `own` answers have it too,
+/// or it is of that moment, and a Retest would say "Gone".
+fn only_in(
+    answer: &TransactionRecord,
+    own: [&Row; 2],
+    nobody: &TransactionRecord,
+) -> Option<String> {
     static NAMES: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"["']?[A-Za-z_]\w*["']?\s*:"#).expect("a valid pattern"));
     static WORDS: LazyLock<Regex> =
@@ -237,8 +242,12 @@ fn only_in(answer: &TransactionRecord, nobody: &TransactionRecord) -> Option<Str
         text(nobody.response.as_ref()),
     );
     let lacks = lacks.unwrap_or_default();
+    let own = own.map(|it| text(it.response.as_ref()).unwrap_or_default());
     let mut all = NAMES.find_iter(&has).chain(WORDS.find_iter(&has));
-    let one = all.find(|it| !lacks.contains(it.as_str()))?;
+    let one = all.find(|it| {
+        let it = it.as_str();
+        !lacks.contains(it) && own.iter().all(|own| own.contains(it))
+    })?;
     Some(one.as_str().to_string())
 }
 
@@ -940,7 +949,7 @@ impl Run {
                 (first.id, shows, evidence)
             }
             How::Runs => {
-                let text = only_in(&row, &nobody).unwrap_or_default();
+                let text = only_in(&row, own, &nobody).unwrap_or_default();
                 (nobody.id, vec![Shows::Text(text.clone())], text)
             }
             How::Opens => {

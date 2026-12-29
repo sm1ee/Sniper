@@ -912,7 +912,7 @@ async fn a_script_with_the_data_of_the_person() {
         "Any site can read this answer with the person's cookies: as a script it calls onSession.";
     let lax = " The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
     let below = calls.replace("Any site", "A page on another subdomain") + lax;
-    let table: [(&str, Shop, &str, Option<&str>, &str); 12] = [
+    let table: [(&str, Shop, &str, Option<&str>, &str); 13] = [
         (
             "it calls a function",
             |it| session(it, JS, &[]),
@@ -940,6 +940,17 @@ async fn a_script_with_the_data_of_the_person() {
             |it| match it.is_in() {
                 true => "var user = {\"email\":\"ada@example.com\"};".into_response(),
                 false => "var user = {\"email\":\"\"};".into_response(),
+            },
+            NONE,
+            Some("high"),
+            "Any site can read this answer with the person's cookies: as a script it sets user.",
+        ),
+        (
+            "a number of the moment before the data",
+            |it| {
+                let mail = if it.is_in() { "ada@example.com" } else { "" };
+                let (at, count) = ("var user = {\"at\":", 7001 + it.count);
+                format!("{at}{count},\"email\":\"{mail}\"}};").into_response()
             },
             NONE,
             Some("high"),
