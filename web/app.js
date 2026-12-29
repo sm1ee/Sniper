@@ -904,6 +904,8 @@ const state = {
   selectedFrameIdx: null,
   wsKeyboardFocus: "sessions",
   websocketFrameQuery: "",
+  // The session whose searches the fields hold.
+  searchSessionId: "",
   replayTabs: [],
   workspaceRevision: 0,
   activeReplayTabId: null,
@@ -1286,6 +1288,10 @@ async function init() {
     hydrateDisplaySettingsForm();
   }
   await loadSessions();
+  // The saved searches are of the session that was on screen. This one can be
+  // another: it is the one the proxy records into.
+  keepUnsavedEdits();
+  if (currentSessionId() !== state.searchSessionId) showSearches(currentSessionId());
   await loadSettings();
   // Traffic goes into another session than the one that was left active.
   if (state.settings?.start_refusal) showToast(state.settings.start_refusal, "error", 12000);
@@ -6465,17 +6471,25 @@ function keepUnsavedEdits() {
   const sessionId = currentSessionId();
   const kept = currentUnsavedEdits();
   if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+  // Settings of an older version do not say whose searches they are.
+  state.searchSessionId ||= sessionId;
   // The last key of a search reaches the state a moment after it is typed.
-  if (sessionId) sessionSearches.set(sessionId, [els.searchInput.value, els.websocketSearchInput.value, state.websocketFrameQuery]);
+  if (state.searchSessionId) {
+    sessionSearches.set(state.searchSessionId, [els.searchInput.value, els.websocketSearchInput.value, state.websocketFrameQuery]);
+  }
 }
 
 function showSearches(sessionId) {
-  const [http, websocket, frames] = sessionSearches.get(sessionId) || ["", "", ""];
-  els.searchInput.value = http;
-  els.websocketSearchInput.value = websocket;
-  els.websocketFrameSearch.value = state.websocketFrameQuery = frames;
-  state.query = http.trim();
-  state.websocketQuery = websocket.trim();
+  const of = (id) => sessionSearches.get(id) || ["", "", ""];
+  const left = of(state.searchSessionId), own = of(sessionId);
+  state.searchSessionId = sessionId;
+  [els.searchInput, els.websocketSearchInput, els.websocketFrameSearch].forEach((field, i) => {
+    // What was typed while the session loaded is newer.
+    if (field.value.trim() === left[i].trim()) field.value = own[i];
+  });
+  state.query = els.searchInput.value.trim();
+  state.websocketQuery = els.websocketSearchInput.value.trim();
+  state.websocketFrameQuery = els.websocketFrameSearch.value.trim();
   scheduleUiSettingsSave();
 }
 
@@ -6745,7 +6759,6 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   if (cleanupBeforeReset) {
     await cleanupWsReplayTabsBeforeStateReset();
   }
-  const left = currentSessionId();
   keepUnsavedEdits();
   resetSessionScopedUiState();
   // A newer reset owns subsequent reads; an old retry must never relabel it.
@@ -6755,7 +6768,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await loadSessions({ isCurrent });
       if (!isCurrent()) return false;
-      if (currentSessionId() !== left) showSearches(currentSessionId());
+      if (currentSessionId() !== state.searchSessionId) showSearches(currentSessionId());
       // The window names this session from here on, so what is typed to the agent
       // is for it.
       if (typeof agentController !== "undefined") agentController?.show(currentSessionId());
@@ -32666,6 +32679,7 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
   state.historyHiddenColumns = sanitizeHistoryHiddenColumns(snapshot?.history_hidden_columns);
   state.query = sanitizeHttpQuery(snapshot?.http_query);
+  state.searchSessionId = snapshot?.search_session_id || "";
   state.method = sanitizeHttpMethod(snapshot?.http_method);
   state.sortKey = sanitizeHttpSortKey(snapshot?.http_sort_key);
   state.sortDirection = sanitizeHttpSortDirection(snapshot?.http_sort_direction);
@@ -32784,6 +32798,7 @@ function snapshotUiSettings() {
     history_hidden_columns: [...state.historyHiddenColumns],
     ws_column_widths: { ...state.wsColumnWidths },
     http_query: sanitizeHttpQuery(state.query),
+    search_session_id: state.searchSessionId || "",
     http_method: sanitizeHttpMethod(state.method),
     http_sort_key: sanitizeHttpSortKey(state.sortKey),
     http_sort_direction: sanitizeHttpSortDirection(state.sortDirection),

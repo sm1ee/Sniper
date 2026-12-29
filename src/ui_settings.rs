@@ -431,6 +431,9 @@ pub struct AppUiSettingsSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_hidden_columns: Vec<String>,
     pub http_query: String,
+    /// The session that `http_query` and `websocket_query` were typed in. Empty
+    /// from a version that did not say.
+    pub search_session_id: String,
     pub http_method: String,
     pub http_sort_key: String,
     pub http_sort_direction: String,
@@ -527,6 +530,7 @@ impl Default for AppUiSettingsSnapshot {
             history_column_order: Vec::new(),
             history_hidden_columns: Vec::new(),
             http_query: String::new(),
+            search_session_id: String::new(),
             http_method: String::new(),
             http_sort_key: "index".to_string(),
             http_sort_direction: "desc".to_string(),
@@ -586,6 +590,9 @@ impl AppUiSettingsSnapshot {
             ACTIVE_PROXY_TAB_OPTIONS,
         );
         sanitized.http_query = trim_to_char_limit(self.http_query.trim(), HTTP_QUERY_MAX_CHARS);
+        sanitized.search_session_id = sanitize_session_ids(vec![self.search_session_id])
+            .pop()
+            .unwrap_or_default();
         sanitized.http_method = sanitize_option(
             self.http_method.trim().to_ascii_uppercase(),
             "",
@@ -2052,6 +2059,7 @@ mod tests {
             .ws_column_widths
             .insert("frame_count".to_string(), 123);
         snapshot.http_query = "login".to_string();
+        snapshot.search_session_id = "6f1c1e0a-3b7e-4c57-9a43-0f6f0d1b2c3d".to_string();
         snapshot.http_method = "post".to_string();
         snapshot.http_sort_key = "status".to_string();
         snapshot.http_sort_direction = "asc".to_string();
@@ -2126,6 +2134,10 @@ mod tests {
         assert_eq!(persisted.history_column_widths.get("host"), Some(&444));
         assert_eq!(persisted.ws_column_widths.get("frame_count"), Some(&123));
         assert_eq!(persisted.http_query, "login");
+        assert_eq!(
+            persisted.search_session_id,
+            "6f1c1e0a-3b7e-4c57-9a43-0f6f0d1b2c3d"
+        );
         assert_eq!(persisted.http_method, "POST");
         assert_eq!(persisted.http_sort_key, "status");
         assert_eq!(persisted.http_sort_direction, "asc");
@@ -2494,6 +2506,7 @@ mod tests {
         snapshot.active_tool = "missing-tool".to_string();
         snapshot.active_proxy_tab = "missing-tab".to_string();
         snapshot.http_query = format!("  {}  ", "q".repeat(super::HTTP_QUERY_MAX_CHARS + 8));
+        snapshot.search_session_id = "no session".to_string();
         snapshot.http_method = "TRACE".to_string();
         snapshot.http_sort_key = "missing-sort".to_string();
         snapshot.http_sort_direction = "sideways".to_string();
@@ -2545,6 +2558,7 @@ mod tests {
             persisted.http_query.chars().count(),
             super::HTTP_QUERY_MAX_CHARS
         );
+        assert_eq!(persisted.search_session_id, "");
         assert_eq!(persisted.http_method, "");
         assert_eq!(persisted.http_sort_key, "index");
         assert_eq!(persisted.http_sort_direction, "desc");
@@ -2617,6 +2631,7 @@ mod tests {
         assert_eq!(snapshot.display_settings.findings_color, "severity");
         assert!(snapshot.http_show_findings);
         assert!(snapshot.auto_content_length);
+        assert_eq!(snapshot.search_session_id, "");
         assert_eq!(snapshot.history_column_widths.get("host"), Some(&320));
         assert_eq!(snapshot.ws_column_widths.get("host"), Some(&260));
         assert_eq!(snapshot.history_column_order, vec!["host".to_string()]);

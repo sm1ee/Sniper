@@ -224,7 +224,7 @@ function loadFunctions(names, globals = {}) {
   }
   // The preview goes where the engine does with a Host that names no server.
   if (names.includes("fuzzerSetupPreflight") && !names.includes("namesARequestHost")) names = [...names, "namesARequestHost"];
-  if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
+  if (names.includes("init")) for (const name of ["takeOverAutoContentLength", "keepUnsavedEdits", "currentSessionId", "showSearches"]) context[name] ??= () => {};
   // What reads HTTP history reads the hosts that were not read too.
   for (const name of ["loadUnreadHosts", "scheduleUnreadHosts", "renderUnreadHosts", "renderHistoryFirst"]) context[name] ??= () => {};
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
