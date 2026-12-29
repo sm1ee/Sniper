@@ -1,5 +1,7 @@
 // Synthetic paging and filter fixtures only: no app startup, capture, or network.
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
 const test = require("node:test");
 const { loadFunctions, toggleButton } = require("./frontend-test-helpers.cjs");
 
@@ -283,6 +285,26 @@ test("a search of the bodies asks with the list's filters and lists what it foun
   assert.equal(f.c.summaryMatchesActiveHistoryFilters({ ...http, method: "POST", sequence: 8 }), false);
   f.state.query = "access_tokens";
   assert.equal(page().get("body_hits"), null, "another text was not searched for");
+});
+
+// The button goes when the rows come, and the focus went with it: the next Tab
+// began at the top of the page.
+test("the list has the focus after a button of the empty list was pressed", () => {
+  const source = readFileSync(join(__dirname, "../web/app.js"), "utf8").replaceAll("\r\n", "\n");
+  const start = source.lastIndexOf('  els.historyTableBody.addEventListener("click"', source.indexOf("const bodies = event.target"));
+  const handler = source.slice(start, source.indexOf("\n  });\n", start) + 7);
+  for (const [button, runs] of [["search-bodies", "search"], ["show-extension", "extension"]]) {
+    const did = [];
+    let press;
+    new Function("els", "withButtonProgress", "searchHistoryBodies", "showHiddenExtension", "handleWorkspaceActionError", handler)(
+      { historyTableBody: { addEventListener: (_, listener) => { press = listener; } }, trafficRegion: { focus() { did.push("focus"); } } },
+      (_, work) => Promise.resolve(work()), () => did.push("search"), () => did.push("extension"), assert.fail,
+    );
+    press({ target: { closest: (selector) => (selector.includes(`[data-${button}]`) ? {} : null) } });
+    assert.deepEqual(did, ["focus", runs]);
+    press({ target: { closest: () => null } });
+    assert.equal(did.length, 2);
+  }
 });
 
 test("a search of the bodies that finds nothing says what it looked at", async () => {

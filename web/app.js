@@ -2101,6 +2101,8 @@ function bindEvents() {
   });
   // The same two, beside the browser button of an empty history.
   els.historyTableBody.addEventListener("click", (event) => {
+    // These two go when the rows come.
+    if (event.target.closest?.("[data-search-bodies], [data-show-extension]")) els.trafficRegion.focus({ preventScroll: true });
     const bodies = event.target.closest?.("[data-search-bodies]");
     if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
     if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
