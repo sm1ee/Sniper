@@ -6321,7 +6321,15 @@ fn check_info_disclosure(
             Regex::new(r"(?m)(?://[#@]|/\*[#@])\s*sourceMappingURL\s*=\s*[^\s*]+\.map\s*(?:\*/)?")
                 .unwrap()
         });
-        if let Some(m) = SOURCE_MAP.find(body) {
+        // That it stands beside the script says nothing: every build names it.
+        let file = record.path.split(['?', '#']).next().unwrap_or("");
+        let file = percent_decode(file.rsplit('/').next().unwrap_or(""));
+        let named = SOURCE_MAP.find(body).filter(|m| {
+            let map = m.as_str().split('=').nth(1).unwrap_or("").trim();
+            let map = map.trim_end_matches("*/").trim();
+            percent_decode(map).strip_suffix(".map") != Some(file.as_str())
+        });
+        if let Some(m) = named {
             findings.push(make_finding(
                 record,
                 Severity::Info,
@@ -13353,6 +13361,25 @@ mod tests {
         assert!(findings
             .iter()
             .any(|finding| finding.title == "JavaScript source map reference"));
+    }
+
+    // Every build names the map beside its script.
+    #[test]
+    fn a_source_map_beside_its_script_is_no_finding() {
+        let is_listed = |path: &str, map: &str| {
+            let body = format!("f();\n//# sourceMappingURL={map}\n");
+            scan_titles(path, "application/javascript", &body, 200)
+                .contains(&"JavaScript source map reference".to_string())
+        };
+        for (path, map) in [
+            ("/js/shop~pay.4c81.js", "shop~pay.4c81.js.map"),
+            ("/js/a%20b.js?v=2", "a%20b.js.map"),
+        ] {
+            assert!(!is_listed(path, map), "{path}");
+        }
+        for map in ["main.js.map", "https://maps.example.com/app.js.map"] {
+            assert!(is_listed("/js/app.js", map), "{map}");
+        }
     }
 
     #[test]
