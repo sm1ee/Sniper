@@ -125,8 +125,8 @@ async fn markdown(
         }
         // What one finding of an answer hides, the report of each other does.
         let config = scanner::ScannerConfig::default();
-        let also = scanner::scan_transaction(&record, &config).into_iter();
-        titles.extend(also.map(|it| it.title));
+        let also = scanner::scan_transaction(&record, &config);
+        titles.extend(also.iter().map(|it| it.title.clone()));
         titles.sort();
         titles.dedup();
         let response = record.response.as_mut();
@@ -151,14 +151,24 @@ async fn markdown(
             let line = location.as_ref().and_then(|location| location.line);
             let mut was_at = place(&text, line.unwrap_or(1), finding);
             // Nobody finds each secret in a file, so of one it shows what the
-            // finding has, and no more.
-            let is_a_file = scanner::is_of_a_file(finding);
+            // finding has, and no more. What the agent or a person quotes can
+            // have one, so theirs shows what a rule has of the file.
+            let file = also.iter().find(|it| scanner::is_a_file(it));
+            let evidence = match file {
+                _ if scanner::is_of_a_file(finding) => Some(scanner::evidence_of(finding)),
+                Some(file) if finding.outlives_rescan() => Some(scanner::evidence_of(file)),
+                // Of a header, a rule says what stands nowhere.
+                Some(_) => Some(&*finding.evidence).filter(|it| text[start..].contains(it)),
+                None => None,
+            };
+            let is_a_file = file.is_some() || scanner::is_of_a_file(finding);
             let is_cut = is_a_file && start < text.len() && !text[start..].starts_with(BINARY);
             if is_cut {
-                let evidence = scanner::evidence_of(finding);
+                let evidence = evidence.unwrap_or_default();
                 let is_elsewhere =
                     text[..start].contains(evidence) || record.path.contains(evidence);
-                text.replace_range(start.., if is_elsewhere { "" } else { evidence });
+                let evidence = if is_elsewhere { "" } else { evidence }.to_string();
+                text.replace_range(start.., &evidence);
             }
             if is_a_file {
                 was_at = start;
@@ -188,7 +198,7 @@ async fn markdown(
             rest += &format!(
                 "\n2. The response{}:\n\n{}",
                 if location.is_some() { " shows it" } else { "" },
-                fenced(&match finding.outlives_rescan() {
+                fenced(&match finding.outlives_rescan() && !is_a_file {
                     true => around(&shown, at),
                     false => beside(&shown, start, at, is_cut),
                 }),
@@ -1026,7 +1036,7 @@ Check the owner.
             "{\"id\":7,\"db_password\":\"«kettle»\",\"dbpw\":\"«a»\",\"adminPassword\" : \"«a \\\"b»\",\"host\":\"db01\"}",
             "{\"password\":«482913»,\"passwort\":\"«kettle»\",\"apiKey\":\"«x»\",\"text\":\"{\\\"token\\\":\\\"«kettle»\\\"}\"}",
             "const a = { password: '«kettle»', user: 'ann' };\n$pass = '«made up»';\nif (password) {}",
-            "DB_HOST=db01\nDB_PASSWORD=«made-up 9»\nexport API_TOKEN=«made-up»\nAPP_KEY=«base64:made+up/9=»\nDB_PASS='«a»'",
+            "What runs there now:\nDB_HOST=db01\nDB_PASSWORD=«made-up 9»\nexport API_TOKEN=«made-up»\nAPP_KEY=«base64:made+up/9=»\nDB_PASS='«a»'",
             "    username: shop\n    password: «made up»\n    port: 1",
             "<tr><td class=\"e\">DB_PASSWORD </td><td class=\"v\">«made-up »</td></tr>",
             "<table><tr><th>Name</th><th>Password</th><th>Role</th></tr>\n<tr><td>ann</td><td>«kettle»</td><td>admin</td></tr>\n<tr><td>bob</td><td>«<b>teapot</b>»</td><td>user</td></tr></table>",
@@ -1050,6 +1060,69 @@ Check the owner.
             .await;
             let (_, report) = report_of(&state, &[id]).await;
             assert!(report.contains(&shown), "{report}\nnot as {shown}");
+        }
+    }
+
+    /// Of a file the names tell too little: whoever wrote the finding, its report
+    /// has what the rules have of the file. The quote of an agent can have a
+    /// password that nothing tells for one.
+    #[tokio::test]
+    async fn a_report_of_an_agent_on_a_file_does_not_show_the_file() {
+        let (state, session) = fixture().await;
+        let device = "version 15.2\nhostname sw1\nenable secret 5 kettle-1\nusername ann privilege 15 password 0 kettle-2\ninterface Vlan1\nline vty 0 4\nend\n";
+        for (path, page, kept, shown) in [
+            (
+                "/.env",
+                "APP_ENV=production\nDB_HOST=10.0.0.5\nUNLOCK=kettle-1\nDB_PASSWORD=kettle-2\n",
+                false,
+                "[...]",
+            ),
+            (
+                "/db.php.bak",
+                "<?php\n$unlock = 'kettle-1';\nmysqli_connect('db01', 'root', 'kettle-2');\n",
+                false,
+                "$unlock = '...'",
+            ),
+            ("/backup/sw1.cfg", device, false, "[...]"),
+            (
+                "/api/orders/7",
+                "{\"id\":7,\"email\":\"ann@example.com\",\"unlock\":\"kettle-1\"}",
+                true,
+                "ann@example.com",
+            ),
+        ] {
+            for rule in ["agent:claude", "agent:you", "nuclei:git-config"] {
+                let answer = message(&[("content-type", "text/plain")], page.as_bytes());
+                let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                    finding.title = "Settings of the server".into();
+                    finding.rule_id = rule.into();
+                    finding.evidence = page.lines().nth(2).unwrap_or(page).into();
+                    finding.host = format!("{}.example.com", finding.id);
+                    finding.path = path.into();
+                })
+                .await;
+                let (_, report) = report_of(&state, &[id]).await;
+                assert_eq!(report.contains("kettle"), kept, "{path} {rule}: {report}");
+                assert!(report.contains(shown), "{path} {rule}: {report}");
+                assert!(report.contains("content-type: text/plain"), "{report}");
+            }
+        }
+        // Nor does one of a rule on something else in it, whose words may stand
+        // nowhere in the answer.
+        for (evidence, shown) in [
+            ("made of 2 parts", ""),
+            ("hostname sw1", "\nhostname sw1\n[...]"),
+        ] {
+            let answer = message(&[("content-type", "text/plain")], device.as_bytes());
+            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                (finding.rule_id, finding.category) = (String::new(), "misconfig".into());
+                finding.evidence = evidence.into();
+                finding.host = format!("{}.example.com", finding.id);
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            let shown = format!("text/plain\n\n[...]{shown}\n```");
+            assert!(report.contains(&shown), "{evidence}: {report}");
         }
     }
 

@@ -1084,6 +1084,14 @@ pub(crate) fn is_of_a_file(finding: &ScannerFinding) -> bool {
         && ["disclosure", "error", "info"].contains(&finding.category.as_str())
 }
 
+/// Whether a rule says that the answer is a file, and not what stands in it.
+pub(crate) fn is_a_file(finding: &ScannerFinding) -> bool {
+    let title = finding.title.as_str();
+    is_of_a_file(finding)
+        && (title.contains(" source")
+            || title.ends_with(" exposed") && !title.ends_with("header exposed"))
+}
+
 /// The evidence as somebody reads it.
 pub(crate) fn evidence_of(finding: &ScannerFinding) -> &str {
     let digest = finding.evidence.rfind(KEY_DIGEST);
