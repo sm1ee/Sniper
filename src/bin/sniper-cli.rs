@@ -3076,6 +3076,8 @@ struct HistoryListArgs {
     query: Option<String>,
     #[arg(long)]
     method: Option<String>,
+    /// How many rows, 10,000 at most: with --page the answer says whether there
+    /// are more, and --before-sequence gets them.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
     /// Return rows after this zero-based offset. Uses the paged history API.
@@ -5616,7 +5618,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.auto.get", "templates auto get", "Read the session's auto scan: whether it is on, its own host list, its pace, how many templates are turned on for it, and how many hosts it sent to and has waiting.", Read, false, &[], vec![json!({})]);
         ("templates.auto.set", "templates auto set --enabled <true|false>", "Turn the session's auto scan on or off, or change its host list (patterns as Scope takes them) and pace. While on, each new origin the proxy captures in a non-empty Scope or on the list, and not excluded by Scope, gets the templates turned on for it once, one host at a time; templates with risk tags are left out and a scan you start comes first. Turning it off stops its running job and drops the hosts waiting.", Write, true, &["enabled"], vec![json!({"enabled":true,"hosts":["*.example.com"],"rate":5}), json!({"enabled":false})]);
         ("templates.auto.set_templates", "templates auto set-templates --enabled <true|false>", "Turn templates on or off for the auto scan, by ids or by a filter. Only templates that must send their own requests count; one that can judge captured traffic is turned on with templates passive set-enabled instead.", Write, true, &["enabled"], vec![json!({"ids":["git-config"],"enabled":true}), json!({"tag":"cve","severity":"critical","enabled":true})]);
-        ("capture.http.list", "capture http list", "List captured HTTP transactions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
+        ("capture.http.list", "capture http list", "List captured HTTP transactions, 10,000 rows at most: with page, has_more says whether there are others, and before_sequence gets them.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.http.get", "capture http get --id <uuid> [--sources | --source <name>]", "Get one captured HTTP transaction. With `sources`, the files of the source map that its response is, or that the script in it has inside: `library` is what is not of the app itself. With the name of one in `source`, its text.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"}), json!({"id":"00000000-0000-0000-0000-000000000000","source":"src/api/orders.ts"})]);
         ("capture.http.compare", "capture http compare <before-uuid> <after-uuid>", "Tell what differs between the responses of two captured HTTP transactions: status, headers by name, and the body by field for JSON, by word for text, by size for bytes. `real` counts the changes; what changes by itself (moments, UUIDs, long random values, Date and request-id headers) is in the list with `noise`. `stopped` says why there may be more.", Read, false, &["before","after"], vec![json!({"before":"00000000-0000-0000-0000-000000000001","after":"00000000-0000-0000-0000-000000000002"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
