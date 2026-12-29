@@ -7388,11 +7388,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                 "auth",
             format!("Session/token parameter in URL: {param}"),
                 "Session token or credentials found in URL. URLs are logged in browser history, server logs, and referer headers, exposing the token.",
-                match SIGN_IN_PARAMETERS.contains(&param.as_str()) {
-                    // The address up to the secret.
-                    true => sign_in_parameter_in(&record.path, &param).to_string(),
-                    false => truncate_evidence(&record.path, 120),
-                },
+                address_without_a_sign_in(&record.path),
             ));
     }
 
@@ -7871,10 +7867,20 @@ const SIGN_IN_PARAMETERS: [&str; 6] = [
     "client_secret",
 ];
 
-fn sign_in_parameter_in<'a>(path: &'a str, name: &str) -> &'a str {
-    let end = path.to_ascii_lowercase().rfind(&format!("{name}="));
-    let end = end.map_or(path.len(), |at| at + name.len() + 1);
-    &path[previous_char_boundary(path, end.saturating_sub(120))..end]
+/// The address up to the first value of one of them, whichever is listed: a
+/// name can be a part of another (`old_password`), encoded, or in an address
+/// that a parameter has.
+fn address_without_a_sign_in(path: &str) -> String {
+    let mut from = 0;
+    for part in path.split_inclusive(['?', '&', ';', '#']) {
+        let said = percent_decode(part).to_ascii_lowercase();
+        if (SIGN_IN_PARAMETERS.iter()).any(|name| said.contains(&format!("{name}="))) {
+            let end = from + part.find('=').map_or(0, |at| at + 1);
+            return path[previous_char_boundary(path, end.saturating_sub(120))..end].to_string();
+        }
+        from += part.len();
+    }
+    truncate_evidence(path, 120)
 }
 
 fn is_session_token_parameter_name(name: &str) -> bool {
@@ -17084,6 +17090,44 @@ mod tests {
                 format!("Session/token parameter in URL: {name}")
             );
             assert!(!found.evidence.contains(secret), "{}", found.evidence);
+        }
+        // The first secret ends it, whichever of them is listed.
+        for (path, evidence) in [
+            (
+                "/login?password=first-Nq72&old_password=second-Zk3v",
+                "/login?password=",
+            ),
+            (
+                "/login?old_password=second-Zk3v&password=first-Nq72",
+                "/login?old_password=",
+            ),
+            (
+                "/t?refresh_token=Zk3vQ9pLx7Rt2WmN8sYb&client_secret=Nq72kLm0xZNq72kLm0xZ",
+                "/t?refresh_token=",
+            ),
+            (
+                "/t?x=1&Client_Secret=Nq72kLm0xZNq72kLm0xZ&id_token=Zk3vQ9pLx7Rt2WmN8sYb",
+                "/t?x=1&Client_Secret=",
+            ),
+            (
+                "/t?pass%77ord=Nq72kLm0xZ&client%5Fsecret=Zk3vQ9pLx7Rt2WmN8sYb",
+                "/t?pass%77ord=",
+            ),
+            (
+                "/t?next=%2Fa%3Fpassword%3DZk3vQ9&password=Nq72kLm0xZ",
+                "/t?next=",
+            ),
+            (
+                "/a;pwd=Zk3vQ9pLx7?access_token=abcDEF123456ghiJKL&password=Nq72kLm0xZ",
+                "/a;pwd=",
+            ),
+            (
+                "/a?access_token=abcDEF123456ghiJKL&password=Nq72kLm0xZ",
+                "/a?access_token=abcDEF123456ghiJKL&password=",
+            ),
+        ] {
+            let found = listed(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(found.evidence, evidence, "{path}");
         }
         for path in [
             "/login?password=",
