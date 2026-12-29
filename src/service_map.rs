@@ -1334,6 +1334,17 @@ pub fn path_group(path: &str) -> Option<String> {
     changed.then_some(grouped)
 }
 
+/// Whether an endpoint with many pages would take a place that another endpoint
+/// may need: the last half of them is for endpoints with fewer than twenty.
+fn crowds_out(endpoints: &[ServiceEndpoint], method: &str, path: &str) -> bool {
+    if endpoints.len() < MAX_ENDPOINTS_PER_ORIGIN / 2 {
+        return false;
+    }
+    let group = path_group(path);
+    let same = |it: &&ServiceEndpoint| it.path_group == group && it.method == method;
+    group.is_some() && endpoints.iter().filter(same).count() >= 20
+}
+
 fn sample(values: &mut Vec<String>, id: &str) {
     if values.len() < MAX_EVIDENCE {
         values.push(id.into());
@@ -1681,6 +1692,7 @@ impl MapBuilder {
             Some(*index)
         } else if self.endpoint_indexes.len() >= MAX_ENDPOINTS
             || origin.endpoints.len() >= MAX_ENDPOINTS_PER_ORIGIN
+            || crowds_out(&origin.endpoints, &row.method, &row.path)
         {
             self.stopped_by.insert("endpoints_limit".into());
             None
@@ -3348,7 +3360,7 @@ mod tests {
         assert_eq!(expanded.origins.len(), 1);
         assert!(expanded.snapshot.complete);
         let endpoints = map((0..MAX_ENDPOINTS_PER_ORIGIN + 1)
-            .map(|i| record(&format!("/item/{i}")))
+            .map(|i| record(&format!("/item-{i}")))
             .collect())
         .await;
         assert_eq!(
@@ -3363,6 +3375,35 @@ mod tests {
             .snapshot
             .stopped_by
             .contains(&"endpoints_limit".into()));
+    }
+
+    // The newest pages of one endpoint took every place, and the Map and its APIs
+    // showed a whole shop as `/items/{number}`.
+    #[tokio::test]
+    async fn the_pages_of_one_endpoint_leave_room_for_the_others() {
+        let others = ["/api/me", "/api/orders", "/orders/7", "/users/7/items"];
+        // The newest first.
+        let items = (0..3_000).map(|i| record(&format!("/items/{i}")));
+        let result = map(items.chain(others.map(record)).collect()).await;
+        let endpoints = &result.origins[0].endpoints;
+        for path in others {
+            assert!(endpoints.iter().any(|it| it.path == path), "{path}");
+        }
+        let items = |it: &&ServiceEndpoint| it.path.starts_with("/items/");
+        assert_eq!(
+            endpoints.iter().filter(items).count(),
+            MAX_ENDPOINTS_PER_ORIGIN / 2
+        );
+        let stopped_by = &result.snapshot.stopped_by;
+        assert!(stopped_by.contains(&"endpoints_limit".into()));
+
+        // A site that has room for all of them loses none.
+        let few = map((0..MAX_ENDPOINTS_PER_ORIGIN / 2)
+            .map(|i| record(&format!("/items/{i}")))
+            .collect())
+        .await;
+        assert_eq!(few.origins[0].endpoints.len(), MAX_ENDPOINTS_PER_ORIGIN / 2);
+        assert!(few.snapshot.complete);
     }
 
     #[tokio::test]
