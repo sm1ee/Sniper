@@ -298,7 +298,10 @@ fn basic(
     let mut left = MOST_SEARCHED;
     let mut is_real = |pair: &str| {
         let (name, password) = pair.split_once(':').unwrap_or_default();
+        // A style in a page that a script encodes has a colon too.
+        let is_a_name = |byte: u8| byte.is_ascii_alphanumeric() || b"._-@+\\/".contains(&byte);
         !name.is_empty()
+            && name.bytes().all(is_a_name)
             && password.len() >= 4
             && pair.bytes().all(|byte| (b' '..=b'~').contains(&byte))
             && !secret_candidate_is_masked(password)
@@ -740,6 +743,11 @@ mod tests {
             (
                 JS,
                 r#"h={Authorization:"Basic "+btoa(`${e}:${t}`)}"#.to_string(),
+            ),
+            (
+                JS,
+                "x=btoa(\"<body></body><style>body { color-scheme: light dark; }</style>\")"
+                    .to_string(),
             ),
             (
                 JS,

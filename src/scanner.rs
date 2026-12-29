@@ -3890,7 +3890,13 @@ fn password_response_matches(
             spans.push(head.start()..end);
         }
     }
-    spans.retain(|span| !password_is_a_label_among_labels(body, span));
+    // `"input-password": "2015-07-29"`: when something was made or changed.
+    static DAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^[_-].*[:=]\s*["']?\d{4}-\d\d-\d\d(?:[T"'\s]|$)"#).expect("valid day")
+    });
+    spans.retain(|span| {
+        !password_is_a_label_among_labels(body, span) && !DAY.is_match(&body[span.clone()])
+    });
     // The sort is stable, so a legacy match goes before the literal at the same
     // key. A key inside a value that is listed is a part of that value.
     spans.sort_by_key(|span| span.start);
@@ -3979,6 +3985,17 @@ fn password_candidate_looks_like_secret(captures: &regex::Captures<'_>, script: 
     password_value_looks_like_secret(value, quoted, script)
 }
 
+/// `A,strength:E` and `null;const`: the scripts that stand in a page.
+fn is_minified_code(value: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:[A-Za-z_$][\w$]{0,2},[A-Za-z_$][\w$]*[:,}]|(?:null|undefined|void 0)[;,})])",
+        )
+        .expect("valid code")
+    });
+    CODE.is_match(value)
+}
+
 fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> bool {
     let value = value.trim();
     if value.len() < 8 {
@@ -3988,7 +4005,11 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     // anywhere an unquoted flag, comparison or call (`!0`, `==e.type`, `f(x)`),
     // or a quote closing a string before a concatenation (`"pw: "+e.pw`).
     if value.starts_with('+')
-        || (!quoted && (script || value.starts_with(['!', '=']) || value.contains('(')))
+        || (!quoted
+            && (script
+                || value.starts_with(['!', '='])
+                || value.contains('(')
+                || is_minified_code(value)))
     {
         return false;
     }
@@ -4202,6 +4223,10 @@ fn generic_secret_candidate_looks_like_secret(captures: &regex::Captures<'_>) ->
 }
 
 fn generic_secret_value_looks_like_secret(value: &str) -> bool {
+    // A comparison in a script: Base64 has the sign at its end alone.
+    if value.trim_end_matches('=').contains("==") {
+        return false;
+    }
     // Guess parameters sent it, under a name such as `client_secret`.
     if crate::access::has_random_name(value) {
         return false;
@@ -13418,6 +13443,58 @@ mod tests {
             r#"<script>if("password"===e.type||x)</script>"#,
         );
         assert!(!page.contains(&password), "a comparison in a page's script");
+    }
+
+    // The scripts of a page are code as those of a file are: a minified
+    // `{password:A,strength:E}` was a password there. The rest is of two
+    // bundles that many apps have.
+    #[test]
+    fn code_in_a_page_and_a_date_are_no_secrets() {
+        let secrets = |kind: &str, body: &str| {
+            let mut titles = titles_for("/a", kind, body);
+            titles.retain(|it| it.contains("Password") || it.contains("pattern detected"));
+            titles
+        };
+        for (kind, body) in [
+            (
+                "text/html",
+                "<script>const{password:A,strength:E,ready:w}=y;</script>",
+            ),
+            (
+                "text/html",
+                "<script>u.password=null;const r=await R8(h8,c)</script>",
+            ),
+            (
+                "text/html",
+                "<script>x={ERR_PASSWORD:tr,ERR_INVALID_SIGNATURE:er}</script>",
+            ),
+            (
+                "application/javascript",
+                "d={\"input-number\":\"2015-07-29\",\"input-password\":\"2015-07-29\"}",
+            ),
+            (
+                "application/javascript",
+                "this.accessToken=null==mrsLoginResult?void 0:mrsLoginResult.jwt",
+            ),
+            ("application/json", r#"{"last_password": "2026-11-02"}"#),
+        ] {
+            assert_eq!(secrets(kind, body), Vec::<String>::new(), "{body}");
+        }
+        for (kind, body) in [
+            (
+                "text/html",
+                "<p>user=kim password=Nq72kLm0xZ,role:admin</p>",
+            ),
+            ("text/plain", "password: Nq72kLm0,xZ"),
+            // The first password of an account, by the day of birth.
+            ("application/json", r#"{"password": "1990-01-02"}"#),
+            (
+                "application/json",
+                concat!(r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN8"#, r#"sYbZk3vQ9pL=="}"#),
+            ),
+        ] {
+            assert_eq!(secrets(kind, body).len(), 1, "{body}");
+        }
     }
 
     // `"password":"Passwort"` in a table of labels was a high finding.
