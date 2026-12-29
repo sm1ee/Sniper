@@ -43,11 +43,13 @@ use crate::{
     service_map_openapi::static_path,
     session::SessionContext,
     sign_ins::{
-        self, is_against_forgery, looks_signed_out, may_sign_in, place_of, put_as, SignIns,
+        self, is_against_forgery, is_same_account, looks_signed_out, may_sign_in, place_of, put_as,
+        SignIns,
     },
     state::AppState,
 };
 
+mod also;
 pub(crate) mod at_once;
 
 const MOST_LOOKS: usize = 10;
@@ -92,6 +94,10 @@ pub struct CheckChange {
     /// preview lists, unless it is given.
     #[serde(default)]
     pub look: Option<String>,
+    /// Fields to add to the body, such as a role. What came of them is then all
+    /// that the check says.
+    #[serde(default)]
+    pub also: also::Also,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -194,6 +200,11 @@ impl CheckChange {
             }
             _ => Vec::new(),
         };
+        if !self.also.is_empty() {
+            let look = looks.first().map(|it| it.request);
+            let shown = session.store.get(look.unwrap_or_default()).await;
+            also::add(&mut write.request, &self.also, shown.as_ref())?;
+        }
         Ok(Plan {
             place,
             write,
@@ -355,6 +366,9 @@ struct Judged {
     changes: Vec<Seen>,
     /// How many changes there are besides these.
     more: usize,
+    /// The fields of `also` that took effect.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    set: Vec<String>,
 }
 
 impl Judged {
@@ -364,6 +378,7 @@ impl Judged {
             why: why.into(),
             changes: Vec::new(),
             more: 0,
+            set: Vec::new(),
         }
     }
 
@@ -473,9 +488,16 @@ fn judge(
     has_others_token: bool,
 ) -> Judged {
     let sent = values_sent(write);
-    if let Some(seen) = seen(looks, &sent) {
-        return seen;
-    }
+    seen(looks, &sent).unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]))
+}
+
+/// What the answer to the write says where the looks show no change.
+fn answered(
+    answer: Option<&TransactionRecord>,
+    has_others_token: bool,
+    sent: &[Leaf],
+    before: &TransactionRecord,
+) -> Judged {
     let Some(answer) = answer else {
         return Judged::unclear("The write got no answer");
     };
@@ -484,7 +506,7 @@ fn judge(
     }
     // Before the refusal: some say 404 and do it, and then this look has the
     // values because of an earlier run.
-    if stood_there(&sent, looks[1]) {
+    if stood_there(sent, before) {
         return Judged::unclear("Every value sent stood there before. Type another value.");
     }
     let error = graphql_error(answer);
@@ -664,11 +686,7 @@ fn is_time(value: &str) -> bool {
 fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     let body = write.body_bytes();
     let mut found = Vec::new();
-    let is_form = write.headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("content-type")
-            && header.value.contains("x-www-form-urlencoded")
-    });
-    if is_form {
+    if is_form(write) {
         let pairs = url::form_urlencoded::parse(&body);
         found.extend(pairs.map(|(name, value)| (name.to_string(), value.to_string())));
     } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
@@ -680,6 +698,13 @@ fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     }
     found.retain(|(name, _)| name != "_method" && !is_against_forgery(name));
     found
+}
+
+fn is_form(write: &EditableRequest) -> bool {
+    write.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("content-type")
+            && header.value.contains("x-www-form-urlencoded")
+    })
 }
 
 fn unquoted(value: &str) -> &str {
@@ -902,10 +927,16 @@ impl CheckChange {
         let is_as_written = self.account.is_none() && !self.signed_out;
         let kept = is_as_written || answer.as_ref().is_none_or(|it| is_as(&write, it));
         let is_accepted = answer.as_ref().is_some_and(|it| it.status == Some(202));
+        let is_own = is_same_account(&looking.asks.request.headers, &write.request.headers);
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
-        let judge = move |looks: [&TransactionRecord; 3]| match kept {
-            true => judge(looks, (*answer).as_ref(), &write, plan.has_others_token),
-            false => Judged::unclear(RULE),
+        let also = Arc::new(self.also.clone());
+        let judge = move |looks: [&TransactionRecord; 3]| {
+            let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
+            match kept {
+                true if also.is_empty() => judge(looks, answer, &write, has_token),
+                true => also::judge(looks, answer, &write, has_token, &also, is_own),
+                false => Judged::unclear(RULE),
+            }
         };
         let judged = looking.after(&before, judge.clone()).await;
         let may_come = match judged.verdict {
@@ -950,6 +981,9 @@ async fn checked(
             Some(_) => None,
             None => state.sign_ins.carried(&asked.request.headers, &plan.place),
         };
+        let shown = plan.looks.first().map(|it| it.request);
+        let shown = session.store.get(shown.unwrap_or_default()).await;
+        let fields = shown.map(|look| also::fields(&asked.request, &look));
         return Ok(serde_json::json!({
             "preview": true,
             "session_id": session.id(),
@@ -959,6 +993,7 @@ async fn checked(
             "looks": plan.looks,
             "others": plan.others,
             "no_look": plan.no_look,
+            "fields": fields.unwrap_or_default(),
             "planned": SENDS,
         }));
     }

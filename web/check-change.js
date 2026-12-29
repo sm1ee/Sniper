@@ -1,6 +1,7 @@
 // Check change: the dialog of Replay for one write as another account, with a
 // GET, or a query of GraphQL, before and after it that tells whether it took
-// effect. The server sends them and judges (src/access/change.rs).
+// effect. The server sends them and judges (src/access/change.rs). "Also send"
+// has the fields that the look shows and the write does not have.
 (function (root) {
   "use strict";
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
@@ -24,11 +25,17 @@
     return sent.map(({ does, status }) => `${does === "look" ? `Look ${looks += 1}` : "Write"} · ${status ?? "no answer"}`);
   }
 
+  // A text is typed as it is, and anything else as JSON.
+  function typed(text, was) {
+    if (typeof was === "string") return text;
+    try { return JSON.parse(text); } catch { return text; }
+  }
+
   // What a finding of it says, for the person to change.
-  function finding({ changes, more, sent }, summary, whom) {
+  function finding({ changes, more, sent, set }, summary, whom) {
     const numbers = (does) => sent.filter((row) => row.does === does && row.number).map((row) => `#${row.number}`).join(", ");
     return {
-      title: `${summary.split("?")[0]} takes effect${whom}`,
+      title: `${summary.split("?")[0]} ${set ? `sets ${set.join(", ")}` : "takes effect"}${whom}`,
       severity: "high",
       note: [
         ...changes.map(changeLine), ...(more ? [`${more} more`] : []),
@@ -50,20 +57,25 @@
     };
     const [asField, as] = field("Send as"), [lookField, look] = field("Look at");
     const option = (value, text) => Object.assign(element("option", "", text), { value });
+    const alsoField = element("div", "settings-field"), also = element("div", "check-change-also");
+    alsoField.append(element("span", "", "Also send"), also);
+    alsoField.setAttribute("role", "group");
+    alsoField.setAttribute("aria-label", "Also send");
     const says = element("p", "recon-help"), changes = element("ul", "check-change-list"), rows = element("div", "at-once-answers");
     says.setAttribute("role", "status");
-    body.append(element("p", "recon-help at-once-what", summary), asField, lookField, says, changes, rows);
+    body.append(element("p", "recon-help at-once-what", summary), asField, lookField, alsoField, says, changes, rows);
     const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, run = null, plan = null, isDone = false;
+    let going = null, run = null, plan = null, isDone = false, fields = [];
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
     const offered = () => [...(plan?.looks || []), ...(plan?.others || [])];
 
     function lock() {
       as.disabled = look.disabled = !!going || isDone;
+      for (const { box, input } of fields) box.disabled = input.disabled = !!going;
       send.disabled = !!going || !plan || !look.value;
     }
 
@@ -77,6 +89,7 @@
     function draw({ line = "", warns = false, result } = {}) {
       lock();
       lookField.hidden = !offered().length;
+      alsoField.hidden = !fields.length;
       says.textContent = line;
       says.classList.toggle("recon-warning", warns);
       const told = result?.changes || [], sent = result?.sent || [], labels = rowLabels(sent);
@@ -143,11 +156,39 @@
         // What that account was shown itself is no look at somebody else's.
         if (other !== undefined) return preview();
       }
-      const before = look.value, all = offered();
+      const before = look.value, all = offered(), { fields: shown } = plan;
       // One that does not show the change would say that there was none.
       look.replaceChildren(...(plan.looks.length ? [] : [option("", "Choose…")]), ...all.map((it) => option(it.request, lookLabel(it))));
       look.value = all.some((it) => it.request === before) ? before : plan.looks[0]?.request ?? "";
+      if (look.value !== plan.looks[0]?.request) return offerFields();
+      drawFields(shown);
       ready();
+    }
+
+    async function offerFields() {
+      const got = look.value ? await ask({ preview: true, look: look.value }) : {};
+      if (!got) return;
+      drawFields(got.answer?.fields);
+      ready();
+    }
+
+    // Another look keeps what was ticked, where it has the field too.
+    function drawFields(shown = []) {
+      const ticked = new Map(fields.filter((it) => it.box.checked).map((it) => [it.name, it.input.value]));
+      fields = shown.map(({ name, value }) => {
+        const box = element("input"), input = element("input"), label = element("label", "recon-check");
+        const was = typeof value === "string" ? value : JSON.stringify(value);
+        box.type = "checkbox";
+        box.checked = ticked.has(name);
+        input.type = "text";
+        input.spellcheck = false;
+        input.value = ticked.get(name) ?? was;
+        input.setAttribute("aria-label", `Value of ${name}`);
+        input.addEventListener("input", () => { box.checked = true; });
+        label.append(box, element("span", "", name));
+        return { name, value, was, box, input, label };
+      });
+      also.replaceChildren(...fields.flatMap(({ label, input }) => [label, input]));
     }
 
     function ready() {
@@ -157,12 +198,21 @@
     }
 
     as.addEventListener("change", () => preview());
-    look.addEventListener("change", ready);
+    look.addEventListener("change", offerFields);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (going || !plan || !look.value) return;
-      const name = whom();
-      const got = await ask({ look: look.value });
+      const name = whom(), ticked = fields.filter((it) => it.box.checked);
+      // One that stands there already would show nothing.
+      const same = ticked.find((it) => it.input.value === it.was);
+      const values = ticked.map((it) => [it.name, typed(it.input.value, it.value)]);
+      // It would go out rounded, as the id of somebody else.
+      const long = ticked[values.findIndex(([, value]) => Number.isInteger(value) && !Number.isSafeInteger(value))];
+      if (same || long) {
+        draw({ line: same ? `Type another value for ${same.name}.` : `${long.name} has too many digits. Send it with sniper-cli.`, warns: true });
+        return (same || long).input.focus();
+      }
+      const got = await ask({ look: look.value, ...(values.length ? { also: Object.fromEntries(values) } : {}) });
       if (!got) return;
       cancel.textContent = "Close";
       const { answer: result, error, status } = got;
@@ -184,7 +234,7 @@
     return preview(true).then(() => as.focus());
   }
 
-  const api = { METHODS, changeLine, finding, open, resultLine, rowLabels };
+  const api = { METHODS, changeLine, finding, open, resultLine, rowLabels, typed };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperCheckChange = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -836,9 +836,24 @@ Changed names the old value, but Sniper does not put it back. **Add finding…**
 finding with it. A value that signs somebody in is not shown. The requests are in HTTP
 history.
 
+Some servers store whatever they are sent, also a role that no form of the app has.
+**Also send** lists the fields that the look shows of the same thing and the write does
+not have, such as `role` or `price`. Type another value for one, and the write goes out
+once with it added to its JSON object, the input of its GraphQL mutation or its form.
+The verdict is then about these fields alone:
+
+| Verdict | What it means |
+| --- | --- |
+| **Changed** | The look has the very value you typed, in place of another one: `role: "member" → "admin"` |
+| **Unchanged** | The field has the value it had, whatever else of the write took effect |
+| **Unclear** | The look does not show the field, the server made another value of it, the value stood there before, or only something new shows it, as a new order can be `open` by itself |
+
+To add a field to a request of your own account choose **As written** in **Send as**.
+
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
 sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
+sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 ```
 
 `--dry-run` lists the requests to look at. Without `--look` it is the first of them.

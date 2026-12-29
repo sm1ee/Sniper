@@ -1326,6 +1326,12 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     if !body.is_empty() {
         detail += &format!("{body}\n\n");
     }
+    // The end of a long body is not on the card, and they are there.
+    if !asked.also.is_empty() {
+        let fields = Value::from(asked.also.clone()).to_string();
+        let shown = without_values(state, session, vec![(fields, 0)]).await;
+        detail += &format!("Also sends {}\n\n", cut(&shown[0], VALUE));
+    }
     detail += &look.line(&plan.place, |it| cut(it, VALUE));
     detail += ", twice before and at most twice after";
     let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());

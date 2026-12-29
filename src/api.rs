@@ -14251,6 +14251,18 @@ mod tests {
                 )
             );
         }
+        // Fields that go with it are named where a long body has no end.
+        let mut adds = asked.clone();
+        adds["request"]["body"] = serde_json::json!({ "a": "b".repeat(2_000) })
+            .to_string()
+            .into();
+        adds["also"] = serde_json::json!({ "note": bob, "role": "admin" });
+        let (_, detail, status, _) = it.asked("POST", path, adds, super::Answer::Skip).await;
+        assert_eq!(status, 403);
+        let fields =
+            "\n\nAlso sends {\"note\":\"sid=[hidden]\",\"role\":\"admin\"}\n\nLooks at GET";
+        assert!(detail.contains(fields), "{detail}");
+
         let sent = || changed.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(sent(), 0);
 

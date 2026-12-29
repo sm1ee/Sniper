@@ -8,7 +8,6 @@ use crate::{
     agent::acts::Allowed,
     at_once::{self, AtOncePayload, SentAtOnce},
     model::AT_ONCE_LOOK_NOTE,
-    sign_ins::is_same_account,
 };
 
 /// Two looks before and one after.

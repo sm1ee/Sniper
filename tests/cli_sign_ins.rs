@@ -476,6 +476,27 @@ async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
         json!([{ "at": "name", "old": "\"ada 0\"", "new": "\"ada 1\"" }])
     );
     assert_eq!(changed["sent"][2]["status"], 404, "{changed}");
+
+    // Fields that go with it: the page has no role, and the name is another one.
+    for (wrong, why) in [
+        (&["--also", "role"][..], "give NAME=VALUE"),
+        (&["--also", "a=1", "--also", "a=2"], "--also has a twice"),
+        (&["--also", "name=eve"], "name is in the request already"),
+    ] {
+        let told = change(wrong).await.unwrap_err();
+        assert!(told.contains(why), "{told}");
+    }
+    assert_eq!(sent(), 1);
+    let how = ["--look", "1", "--also", "role=admin", "--also", "role_id=1"];
+    let adds = change(&how).await.unwrap();
+    let why = "The look does not show role";
+    assert_eq!((&data(&adds)["why"], sent()), (&json!(why), 2), "{adds}");
+    let input = json!({ "tab_id": tab, "look": 1, "also": { "role": "7" } }).to_string();
+    let adds = fixture
+        .command(&["call", "access.change", "--input", &input])
+        .await;
+    let adds = adds.unwrap();
+    assert_eq!((&data(&adds)["why"], sent()), (&json!(why), 3), "{adds}");
     shop.abort();
 }
 

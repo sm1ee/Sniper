@@ -1241,11 +1241,31 @@ struct AccessChangeArgs {
     /// Send it without a sign-in
     #[arg(long)]
     signed_out: bool,
+    /// Add a field to the body, such as role=admin or is_admin=true, and tell
+    /// whether it took effect. Repeat for several; --dry-run lists those that the
+    /// look shows. The value is JSON, or else a text
+    #[arg(long, value_name = "NAME=VALUE")]
+    also: Vec<String>,
     #[arg(long)]
     session_id: Option<Uuid>,
     /// From --dry-run, which everywhere else asks Sniper nothing.
     #[arg(skip)]
     dry_run: bool,
+}
+
+impl AccessChangeArgs {
+    fn also(&self) -> Result<serde_json::Map<String, Value>> {
+        let mut fields = serde_json::Map::new();
+        for field in &self.also {
+            let pair = field.split_once('=').filter(|(name, _)| !name.is_empty());
+            let (name, value) = pair.with_context(|| format!("--also {field}: give NAME=VALUE"))?;
+            let value = serde_json::from_str(value).unwrap_or_else(|_| value.into());
+            if fields.insert(name.to_string(), value).is_some() {
+                bail!("--also has {name} twice");
+            }
+        }
+        Ok(fields)
+    }
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -1401,6 +1421,7 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
             api.post_json(&path, &body).await?
         }
         AccessCommand::Change(args) => {
+            let also = args.also()?;
             let workspace = load_workspace_state(&api, session_id).await?;
             let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
             ensure_http_replay_tab(tab, &args.tab_id)?;
@@ -1411,6 +1432,10 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
                 "as": args.account, "signed_out": args.signed_out, "look": args.look,
                 "preview": args.dry_run,
             });
+            // An older app refuses it, and must not without a reason.
+            if !also.is_empty() {
+                body["also"] = also.into();
+            }
             // A person answers the card later, when a page that loads its data
             // again has a newer one.
             let is_asked = env::var_os(mcp::TOKEN_ENV).is_some();
@@ -5608,7 +5633,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET, or a query of GraphQL, that shows the data. It goes out as its owner twice, then the write once, then the look again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the looks and the accounts that fit, and sends nothing. Where no address fits, `looks` is empty and `others` has the host's other requests: give as `look` the one that shows the change.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118})]);
+        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET, or a query of GraphQL, that shows the data. It goes out as its owner twice, then the write once, then the look again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the looks and the accounts that fit, and sends nothing. Where no address fits, `looks` is empty and `others` has the host's other requests: give as `look` the one that shows the change. For mass assignment, `also` adds fields to the JSON body or the form, such as {\"role\":\"admin\"}: `fields` of dry_run has those that the look shows and the body lacks. The verdict is then about these fields alone: `changed` only where the look has the very value that was sent in place of another one, with their names in `set`.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118}), json!({"tab_id":"tab-1","look":118,"also":{"role":"admin"}})]);
         ("access.around", "access around --request <id or number>", "Send a GET or HEAD that was answered with 401 or 403 again in up to 24 other ways, and tell which of them get past the refusal: a proxy in front often makes it by the letters of the path, and the app behind reads them in its own way. The ways are other spellings of the path, X-Original-URL, X-Rewrite-URL and the headers of the client address. The method, the host and the account stay. A 200 alone is no way through: a path that does not exist goes out in the same way and has to get something else. `says` is the result in words. answers has each way that was not refused, with came: `same_as` (what another sign-in was given, `same_as` is its number), `got_through`, `any_path` (a path that does not exist gets the same) or `unclear`. At most 52 requests, one after the other; a 429 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
@@ -7670,7 +7695,8 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "look":{"type":["string","integer","null"],"description":"The captured GET, or query of GraphQL, that shows the data, by its number in HTTP history or its ID. Omitted or null is the first that dry_run lists: the newest of the same path, then of the path above it."},
             "as":{"type":["string","null"],"minLength":1,"description":"The saved sign-in to send the request as, from sign_in.list. Omitted or null sends it as the tab has it."},
             "signed_out":{"type":"boolean","description":"Send the request without a sign-in. Not with as."},
-            "dry_run":{"type":"boolean","description":"Give the requests to look at and the accounts that fit, and send nothing."}
+            "also":{"type":["object","null"],"description":"Fields to add to the body, by name, with the value of each: {\"role\":\"admin\"}. dry_run lists those that the look shows and the body does not have, in fields."},
+            "dry_run":{"type":"boolean","description":"Give the requests to look at, the accounts that fit and the fields that could go with it, and send nothing."}
         }),
         "access.around" => json!({
             "request":{"type":["string","integer"],"description":"The refused request, by its number in HTTP history or its ID."},
@@ -8580,7 +8606,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
         "access.check" => "session_id requests query method host status status_range since mime as signed_out through_cache delay dry_run",
-        "access.change" => "tab_id look as signed_out session_id dry_run",
+        "access.change" => "tab_id look as signed_out also session_id dry_run",
         "access.around" => "request session_id dry_run",
         "access.list" => "session_id",
         "access.show" | "access.stop" => "id session_id",
@@ -10392,6 +10418,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 look: call_id_or_number(operation, input, "look")?,
                 account: call_optional(operation, input, "as")?,
                 signed_out: call_bool(operation, input, "signed_out")?,
+                also: call_optional::<serde_json::Map<String, Value>>(operation, input, "also")?
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect(),
                 session_id: call_optional(operation, input, "session_id")?,
                 dry_run: call_bool(operation, input, "dry_run")?,
             };

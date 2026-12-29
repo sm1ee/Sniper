@@ -562,7 +562,7 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
 
 // ── What it says of three looks ──
 
-fn answered(status: u16, kind: &str, body: &str) -> TransactionRecord {
+pub(super) fn answered(status: u16, kind: &str, body: &str) -> TransactionRecord {
     let mut headers = HeaderMap::new();
     headers.insert("content-type", kind.parse().unwrap());
     let none = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 require("../web/at-once.js");
-const { METHODS, changeLine, finding, open, resultLine, rowLabels } = require("../web/check-change.js");
+const { METHODS, changeLine, finding, open, resultLine, rowLabels, typed } = require("../web/check-change.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -113,7 +113,8 @@ test("it starts with another account than the request's, and with a look at what
   it.look.value = "r7";
   it.as.value = "written";
   await it.as.listeners.change();
-  assert.deepEqual(it.asked.at(-1)[1], { session_id: "s1", request: { method: "PATCH" }, source_transaction_id: "r0", preview: true });
+  const asks = { session_id: "s1", request: { method: "PATCH" }, source_transaction_id: "r0", preview: true };
+  assert.deepEqual(it.asked.slice(-2).map(([, asked]) => asked), [asks, { ...asks, look: "r7" }]);
   // The one that was chosen stays while it is there.
   assert.equal(it.look.value, "r7");
   it.as.value = "signed-out";
@@ -139,7 +140,7 @@ test("where no address shows it the person chooses what does", async () => {
   await it.submit();
   assert.ok(it.asked.every(([, asked]) => asked.preview));
   it.look.value = "r7";
-  it.look.listeners.change();
+  await it.look.listeners.change();
   assert.equal(it.button("Send").disabled, false);
   assert.equal(it.says().textContent, "At most 5 requests.");
   await it.submit();
@@ -182,6 +183,65 @@ test("after its end the same check starts again in the same window", async () =>
   assert.equal(it.says().textContent, answer.why);
   // This one wrote nothing, so another account can be chosen for the next.
   assert.deepEqual([it.button("Send").disabled, it.as.disabled, it.closes], [false, false, 0]);
+});
+
+const fields = [{ name: "is_admin", value: false }, { name: "role", value: "member" }, { name: "id", value: 7 }];
+
+test("fields that the look shows go with the write where they are ticked and have another value", async () => {
+  const taken = { ...changed, changes: [{ at: "role", old: '"member"', new: '"admin"' }], set: ["role"] };
+  const it = await dialog(() => taken, (asked) => ({ ...plan(asked), fields: asked.look === "r7" ? fields.slice(1) : fields }));
+  const list = () => it.page.all("div").find((node) => node.className === "check-change-also");
+  const rows = () => {
+    const [labels, inputs] = [0, 1].map((at) => list().children.filter((_, index) => index % 2 === at));
+    return labels.map((label, index) => ({ name: label.all("span")[0].textContent, box: label.all("input")[0], input: inputs[index] }));
+  };
+  const said = () => rows().map(({ name, box, input }) => `${box.checked ? "x" : "-"} ${name}=${input.value}`);
+  assert.deepEqual(said(), ["- is_admin=false", "- role=member", "- id=7"]);
+
+  // The value that stands there would show nothing.
+  rows()[1].box.checked = true;
+  await it.submit();
+  assert.equal(it.says().textContent, "Type another value for role.");
+  assert.equal(Node.focused, rows()[1].input);
+  assert.ok(it.asked.every(([, asked]) => asked.preview));
+
+  // A script has no such number, and would send another one.
+  rows()[1].box.checked = false;
+  rows()[2].box.checked = true;
+  rows()[2].input.value = "1234567890123456789";
+  await it.submit();
+  assert.equal(it.says().textContent, "id has too many digits. Send it with sniper-cli.");
+  assert.ok(it.asked.every(([, asked]) => asked.preview));
+  [rows()[2].box.checked, rows()[2].input.value] = [false, "7"];
+
+  // To type is to tick, and another look keeps it.
+  rows()[1].box.checked = false;
+  rows()[1].input.value = "admin";
+  rows()[1].input.listeners.input();
+  it.look.value = "r7";
+  await it.look.listeners.change();
+  assert.equal(it.asked.at(-1)[1].look, "r7");
+  assert.deepEqual(said(), ["x role=admin", "- id=7"]);
+  await it.submit();
+  assert.deepEqual([it.asked.at(-1)[1].also, it.asked.at(-1)[1].preview], [{ role: "admin" }, undefined]);
+  assert.equal(it.says().textContent, "Changed");
+  it.button("Add finding…").listeners.click();
+  assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 sets role as user B");
+});
+
+test("a typed value keeps the kind of the one that is shown", () => {
+  for (const [text, was, value] of [
+    ["admin", "member", "admin"], ["7", "3", "7"], ["true", false, true], ["0.01", 10, 0.01],
+    ['["a"]', [], ["a"]], ["pro", null, "pro"], ["", 7, ""],
+  ]) assert.deepEqual(typed(text, was), value);
+});
+
+test("without such a field there is nothing to tick", async () => {
+  const it = await dialog(() => changed);
+  const group = it.page.all("div").find((node) => node.children.some((child) => child.className === "check-change-also"));
+  assert.equal(group.hidden, true);
+  await it.submit();
+  assert.equal("also" in it.asked.at(-1)[1], false);
 });
 
 test("only a change is offered as a finding, and what did not go out can be sent again", async () => {
