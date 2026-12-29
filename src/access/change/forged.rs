@@ -38,10 +38,11 @@ const ONCE: &str = "The page showed it once";
 /// What is left to say of a write that went out as another site.
 #[derive(Clone)]
 pub(super) struct Forged {
-    /// What it goes without, for who is asked before.
+    /// As what it goes, and without what, for who is asked before.
     pub goes: Option<String>,
-    /// As what it went, what it did without, and what is not known of a cookie.
+    /// The same afterwards, and what is not known of a cookie.
     pub went: String,
+    is_text: bool,
     without: Vec<String>,
     /// The names of what it has that a page of another site may not know.
     unsure: Vec<String>,
@@ -66,8 +67,6 @@ pub(super) fn type_of(request: &EditableRequest) -> Result<Option<String>, Strin
 }
 
 const TEXT: &str = "text/plain";
-/// Before the name of a cookie, among those of what stays behind.
-const COOKIE: &str = "the cookie ";
 
 /// Makes the write one of another site. The error says why nothing goes out.
 pub(super) async fn forge(
@@ -149,23 +148,27 @@ pub(super) async fn forge(
     *write = request;
     let unsure = unsure(session, write).await;
 
-    let mut went = Vec::new();
-    went.extend((kind != was).then(|| format!("as {TEXT}")));
+    let is_text = kind != was;
+    let says = |does: &str, without: &[String]| {
+        let how = is_text.then(|| format!("as {TEXT}")).into_iter();
+        let names = without.join(", ");
+        let how = how.chain((!without.is_empty()).then(|| format!("without {names}")));
+        let how: Vec<_> = how.collect();
+        match how.is_empty() {
+            true => String::new(),
+            false => format!("It {does} {}.", how.join(", ")),
+        }
+    };
     let held = |signs_in: bool| {
         let held = all
             .iter()
             .filter(move |it| it.signs_in == signs_in && !goes(it));
-        held.map(|it| format!("{COOKIE}{}", it.name))
+        held.map(|it| format!("the cookie {}", it.name))
     };
     without.extend(held(false));
-    let without = distinct(without);
-    let before: Vec<_> = without.iter().cloned().chain(held(true)).collect();
-    let before = (!before.is_empty()).then(|| format!("It goes without {}.", before.join(", ")));
-    went.extend((!without.is_empty()).then(|| format!("without {}", without.join(", "))));
-    let mut went = match went.is_empty() {
-        true => String::new(),
-        false => format!("It went {}.", went.join(", ")),
-    };
+    let mut without = distinct(without);
+    let mut went = says("went", &without);
+    without.extend(held(true));
     for cookie in &signs_in {
         let name = &cookie.name;
         went += &match cookie.goes {
@@ -179,8 +182,9 @@ pub(super) async fn forge(
     }
     let mut going = signs_in.iter().filter(|it| goes(it));
     Ok(Forged {
-        goes: before,
+        goes: Some(says("goes", &without)).filter(|it| !it.is_empty()),
         went: went.trim().to_string(),
+        is_text,
         without,
         unsure,
         severity: match going.all(|it| it.goes == Goes::Along) {
@@ -516,25 +520,9 @@ pub(super) fn held(
                 judged,
             );
         }
-        // A server can keep another shop for each team.
         Outcome::Unchanged if first.is_some() => {
-            let has = |it: &&String| match it.strip_prefix(COOKIE) {
-                Some(name) => {
-                    let own = owner.iter();
-                    let own = own.filter(|it| it.name.eq_ignore_ascii_case("cookie"));
-                    let mut own = own.flat_map(|it| it.value.split(';'));
-                    own.any(|it| it.split('=').next().unwrap_or_default().trim() == name)
-                }
-                None => {
-                    let mut own = owner.iter();
-                    !is_against_forgery(it) && own.any(|own| own.name.eq_ignore_ascii_case(it))
-                }
-            };
-            return match forged.without.iter().find(has) {
-                Some(it) => {
-                    let why = format!("The look has {it}, and the write went without it");
-                    unclear(&why, judged)
-                }
+            return match forged.may_need() {
+                Some(why) => unclear(&why, judged),
                 None => judged,
             };
         }
@@ -576,6 +564,15 @@ pub(super) fn held(
 pub(super) const RULE: &str = around::RULE;
 
 impl Forged {
+    /// Why a look without a change says nothing: a server can keep another shop for
+    /// each team, or read JSON alone.
+    fn may_need(&self) -> Option<String> {
+        let needs = (!self.without.is_empty()).then(|| format!("need {}", self.without.join(", ")));
+        let reads = self.is_text.then(|| "not have read the body".to_string());
+        let may: Vec<_> = needs.into_iter().chain(reads).collect();
+        (!may.is_empty()).then(|| format!("The server may {}", may.join(", or may ")))
+    }
+
     /// Whether no Replace rule gave the write what a page of another site does
     /// not send.
     pub(super) fn is_as_made(&self, made: &EditableRequest, went: &TransactionRecord) -> bool {

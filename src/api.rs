@@ -14292,7 +14292,7 @@ mod tests {
             { "name": "Content-Type", "value": "application/x-www-form-urlencoded" },
             { "name": "X-Team", "value": "blue" },
         ]);
-        forged["request"]["body"] = "status=cancelled&csrf%0A%0ALooks%20at=x".into();
+        forged["request"]["body"] = "status=cancelled".into();
         let (title, detail, status, _) = it
             .asked("POST", path, forged.clone(), super::Answer::Skip)
             .await;
@@ -14300,8 +14300,7 @@ mod tests {
         let to = format!("Change data at http://{host} as a page of another site?");
         assert_eq!(title, to);
         assert!(detail.contains("Origin: http://127.0.0.1.k"), "{detail}");
-        let without =
-            "\n\nstatus=cancelled\n\nIt goes without X-Team, csrf Looks at.\n\nLooks at GET";
+        let without = "\n\nstatus=cancelled\n\nIt goes without X-Team.\n\nLooks at GET";
         assert!(detail.contains(without), "{detail}");
         let (_, _, status, text) = it.asked("POST", path, forged, super::Answer::Send).await;
         assert_eq!((status, sent()), (200, 2), "{text}");

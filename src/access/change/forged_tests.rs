@@ -1091,62 +1091,69 @@ async fn only_the_cookies_that_a_browser_sends_go_along() {
     assert_eq!(headers["content-length"], "16");
 }
 
-/// A server can keep a shop for each value of what stays behind: the write went to
-/// another one than the look shows.
+/// A server can keep a shop for each team, or read no body of another type, and a
+/// page shows nothing of it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_look_with_what_the_write_goes_without_does_not_say_unchanged() {
-    const TEAM: &str = "sid=3f9a8b7c6d5e4f3a2b1c; team=blue";
-    let why = |it: &str| format!("The look has {it}, and the write went without it");
+async fn a_write_without_what_the_app_adds_does_not_say_unchanged() {
+    let json = typed("application/json", r#"{"name":"eve"}"#);
+    let mut team = form(NAME);
+    team.headers[0].1 = "sid=3f9a8b7c6d5e4f3a2b1c; team=blue";
     let table = [
+        (form(NAME), "", ""),
         (
-            TEAM,
-            ("x-team", "blue"),
-            TEAM,
-            ("x-team", "blue"),
-            "unclear",
-            why("x-team"),
+            also(form(NAME), "X-Team", "blue"),
+            "It goes without X-Team.",
+            "The server may need X-Team",
         ),
         (
-            TEAM,
-            ("accept", "*/*"),
-            TEAM,
-            ("accept", "*/*"),
-            "unclear",
-            why("the cookie team"),
+            also(form(NAME), "x-csrf-token", "x"),
+            "It goes without x-csrf-token.",
+            "The server may need x-csrf-token",
         ),
         (
-            ADA,
-            ("X-Team", "blue"),
-            ADA,
-            ("accept", "*/*"),
-            "unchanged",
-            String::new(),
+            team,
+            "It goes without the cookie team.",
+            "The server may need the cookie team",
         ),
         (
-            ADA,
-            ("x-csrf-token", "x"),
-            ADA,
-            ("x-csrf-token", "x"),
-            "unchanged",
-            String::new(),
+            json,
+            "It goes as text/plain.",
+            "The server may not have read the body",
+        ),
+        (
+            also(
+                also(
+                    typed("application/json", r#"{"name":"eve"}"#),
+                    "x-requested-with",
+                    "XMLHttpRequest",
+                ),
+                "x-team",
+                "blue",
+            ),
+            "It goes as text/plain, without x-requested-with, x-team.",
+            "The server may need x-requested-with, x-team, or may not have read the body",
         ),
     ];
-    let all = table.map(
-        |(cookie, header, looks_as, look, verdict, why)| async move {
-            let site = Site::with(|_| StatusCode::OK.into_response(), |it| it.shows()).await;
-            let set = [("set-cookie", "team=blue; SameSite=Lax")];
-            site.captured("/login", &[], &set, "").await;
-            let set = [("set-cookie", NONE)];
-            site.captured("/me", &[("cookie", looks_as), look], &set, "")
-                .await;
-            let mut write = also(form(NAME), header.0, header.1);
-            write.headers[0].1 = cookie;
-            let answer = site.asked(&write, false).await.unwrap();
-            assert_eq!(answer["verdict"], verdict, "{answer}");
-            assert_eq!(answer["why"].as_str().unwrap_or_default(), why, "{answer}");
-            assert_eq!(answer["sent"].as_array().unwrap().len(), 5, "{answer}");
-        },
-    );
+    let all = table.map(|(write, goes, why)| async move {
+        let site = Site::with(|_| StatusCode::OK.into_response(), |it| it.shows()).await;
+        let set = [("set-cookie", "team=blue; SameSite=Lax")];
+        site.captured("/login", &[], &set, "").await;
+        site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+            .await;
+        let shown = site.asked(&write, true).await.unwrap();
+        assert_eq!(shown["goes"].as_str().unwrap_or_default(), goes, "{shown}");
+        let answer = site.asked(&write, false).await.unwrap();
+        let verdict = if why.is_empty() {
+            "unchanged"
+        } else {
+            "unclear"
+        };
+        assert_eq!(answer["verdict"], verdict, "{answer}");
+        assert_eq!(answer["why"].as_str().unwrap_or_default(), why, "{answer}");
+        let went = goes.replace("It goes", "It went");
+        assert_eq!(answer["went"].as_str().unwrap_or_default(), went);
+        assert_eq!(answer["sent"].as_array().unwrap().len(), 5, "{answer}");
+    });
     futures_util::future::join_all(all).await;
 }
 

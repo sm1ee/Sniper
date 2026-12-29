@@ -181,7 +181,7 @@ test("another site is offered where a page of one can send it, and what it chang
   const it = await dialog(() => ({ ...changed, went: "It went as text/plain.", finding: "f1", severity: "high" }),
     (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : {
       ...plan(asked), another_site: true, fields: asked.another_site ? undefined : [{ name: "role", value: "user" }],
-      goes: asked.another_site ? "It goes without x-team, _token." : null,
+      goes: asked.another_site ? "It goes as text/plain, without x-team." : null,
     }));
   const also = it.page.all("div").find((node) => node.className === "check-change-also");
   const alsoField = it.page.all("div").find((node) => node.children.includes(also));
@@ -198,7 +198,7 @@ test("another site is offered where a page of one can send it, and what it chang
   refuses = null;
   await it.as.listeners.change();
   // What it does without can be what the write is about.
-  assert.equal(it.says().textContent, "At most 5 requests. It goes without x-team, _token.");
+  assert.equal(it.says().textContent, "At most 5 requests. It goes as text/plain, without x-team.");
   assert.equal(it.warning(), " This can change data.");
   await it.submit();
   assert.deepEqual(it.asked.at(-1)[1], {

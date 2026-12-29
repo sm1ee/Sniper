@@ -148,7 +148,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// The page it looks at, and as whom, and what the write leaves out. Not which
+    /// The page it looks at, and as whom, and how the write goes. Not which
     /// request of it is the newest: a page that loads itself again would never be
     /// let through.
     pub(crate) fn reads(&self) -> Value {
@@ -157,7 +157,7 @@ impl Plan {
         serde_json::json!((&self.place, look, self.goes()))
     }
 
-    /// What a write of another site goes without, as a sentence.
+    /// As what a write of another site goes, and without what, as a sentence.
     pub(crate) fn goes(&self) -> Option<&str> {
         self.forged.as_ref()?.goes.as_deref()
     }
