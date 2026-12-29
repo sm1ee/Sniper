@@ -507,6 +507,14 @@ test("a row click edits a listener; Save keeps it on or off; Remove deletes it",
   assert.match(f.requests[5].path, /^\/api\/tcp\/listeners\/l1\?/);
   assert.equal(f.requests[5].options.method, "DELETE");
 });
+// Its fields came at the end of the page and Save below the window.
+test("the form of a listener opens with its Save in view", async () => {
+  const f = fixture(), views = [];
+  await pollStatus(f, status);
+  f.get("tcpSaveListener").scrollIntoView = options => views.push(options.block);
+  f.get("tcpAddListener").listeners.click();
+  assert.deepEqual(views, ["nearest"]);
+});
 test("the toolbar names one listener, counts several, or says off", async () => {
   const f = fixture();
   await pollStatus(f, {...status, listeners:[]});

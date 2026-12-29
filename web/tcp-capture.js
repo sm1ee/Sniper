@@ -379,6 +379,7 @@
       syncRemote();
       renderStatus();
       el("tcpTargetHost").focus?.();
+      el("tcpSaveListener").scrollIntoView?.({ block: "nearest" });
     }
     function closeForm() { editing = null; actionError = null; renderStatus(); }
     function syncProtocol() {
