@@ -381,6 +381,9 @@ fn hides(
     if others.iter().any(|it| has.has(it) && !had.has(it)) {
         return None;
     }
+    if let Some(why) = look.response.as_ref().and_then(out_of_a_cache) {
+        return Some(why.to_string());
+    }
     let is_another = |it: &&Leaf| !has.has(it) && !has.named(&it.0).is_empty();
     if is_own && !others.iter().any(is_another) && is_page_of(write, look, also, &others) {
         return None;

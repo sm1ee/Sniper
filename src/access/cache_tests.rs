@@ -151,9 +151,52 @@ fn an_answer_shows_a_cache_by_its_headers() {
         ("x-cache", "Hit from cloudfront", (true, true)),
         ("x-cache-status", "BYPASS", (true, false)),
         ("cf-cache-status", "DYNAMIC", (true, false)),
+        ("cf-cache-status", "STALE", (true, true)),
+        ("x-proxy-cache", "HIT", (true, true)),
+        ("x-vercel-cache", "MISS", (true, false)),
+        ("cache-status", "edge; hit; ttl=30", (true, true)),
+        ("cache-status", "edge; fwd=stale; stored", (true, false)),
         ("cache-control", "max-age=60", (false, false)),
     ] {
         assert_eq!(of(name, value), shows, "{name}: {value}");
+    }
+}
+
+#[test]
+fn an_answer_can_be_an_old_one_where_a_cache_may_keep_it() {
+    let (came, can) = (
+        "The look came from a cache",
+        "The look can come from a cache",
+    );
+    for (headers, why) in [
+        (vec![("age", "12")], Some(came)),
+        (vec![("cache-control", "public, max-age=60")], Some(can)),
+        (vec![("cache-control", "max-age=0, s-maxage=5")], Some(can)),
+        (vec![("cache-control", "max-age=60, s-maxage=0")], None),
+        // A browser may keep it, and Sniper has none.
+        (vec![("cache-control", "private, max-age=60")], None),
+        (
+            vec![
+                ("cache-control", "max-age=60"),
+                ("cache-control", "no-store"),
+            ],
+            None,
+        ),
+        (vec![("cache-control", "no-cache, max-age=60")], None),
+        (vec![("cache-control", "public")], None),
+        // The cache says that it asked the app.
+        (
+            vec![("x-cache", "MISS"), ("cache-control", "max-age=60")],
+            None,
+        ),
+        (vec![], None),
+    ] {
+        let name = |name: &str| name.parse::<axum::http::HeaderName>().unwrap();
+        let all = headers
+            .iter()
+            .map(|(it, value)| (name(it), value.parse().unwrap()));
+        let answer = MessageRecord::from_headers_and_body(&all.collect(), &[], 0);
+        assert_eq!(out_of_a_cache(&answer), why, "{headers:?}");
     }
 }
 

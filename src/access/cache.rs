@@ -80,13 +80,45 @@ pub(super) fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
         let value = header.value.to_ascii_lowercase();
         let hit = match &*header.name.to_ascii_lowercase() {
             "age" => value.trim().parse::<u64>().is_ok_and(|age| age > 0),
-            "x-cache" | "x-cache-status" | "cf-cache-status" => value.contains("hit"),
+            "x-cache" | "x-cache-status" | "cf-cache-status" | "x-proxy-cache"
+            | "x-vercel-cache" => {
+                value.contains("hit") || matches!(value.trim(), "stale" | "updating")
+            }
+            "cache-status" => value.contains("hit"),
             _ => continue,
         };
         is_there = true;
         is_kept |= hit;
     }
     (is_there, is_kept)
+}
+
+/// Why an answer can be an old one, so that what it lacks says nothing.
+pub(super) fn out_of_a_cache(answer: &MessageRecord) -> Option<&'static str> {
+    match shows_a_cache(answer) {
+        (_, true) => Some("The look came from a cache"),
+        (true, false) => None,
+        _ => may_be_kept(answer).then_some("The look can come from a cache"),
+    }
+}
+
+/// Whether a cache that says nothing of itself may give an answer to the next
+/// one: for how long, and to more than one browser.
+fn may_be_kept(answer: &MessageRecord) -> bool {
+    let headers = answer.headers.iter();
+    let headers = headers.filter(|it| it.name.eq_ignore_ascii_case("cache-control"));
+    let all: Vec<_> = headers.map(|it| it.value.to_ascii_lowercase()).collect();
+    let words = || all.iter().flat_map(|it| it.split(',')).map(str::trim);
+    let mut never = words().map(|it| it.split('=').next().unwrap_or_default());
+    let age = |name: &str| {
+        let mut ages = words().filter_map(|it| it.split_once('='));
+        let age = ages.find(|(it, _)| *it == name)?.1;
+        age.trim_matches('"').parse::<u64>().ok()
+    };
+    !never.any(|it| matches!(it, "no-store" | "no-cache" | "private"))
+        && age("s-maxage")
+            .or_else(|| age("max-age"))
+            .is_some_and(|age| age > 0)
 }
 
 impl Caches {

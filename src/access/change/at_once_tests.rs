@@ -72,6 +72,7 @@ async fn bank(
         "/likes" => given(json!({ "id": 7, "likes": 4 + times.min(1), "views": views })),
         "/coupon" => given(json!({ "total": 300 - 10 * times.min(1), "views": views })),
         "/nothing" | "/refuses" => given(json!({ "balance": 100, "views": views })),
+        "/cached" => ([("age", "3")], Json(json!({ "balance": 100 }))).into_response(),
         "/orders" => match times {
             0 => given(json!([1, 2, 3])),
             _ => given(json!([3, 1, 2])),
@@ -145,6 +146,7 @@ async fn what_the_requests_came_to_is_said_by_what_a_page_shows() {
         ("/queue", 10, "10 of 10 gave 202. balance: 100 → -500.", "changed"),
         // The number of looks changes by itself.
         ("/nothing", 10, "10 of 10 gave 200. /nothing shows no change.", "unchanged"),
+        ("/cached", 5, "5 of 5 gave 200. Unclear: The look came from a cache.", "unclear"),
         ("/refuses", 5, "5 of 5 gave 403. /refuses shows no change.", "unchanged"),
         ("/orders", 5, "5 of 5 gave 200. Unclear: A list has another order.", "unclear"),
         (

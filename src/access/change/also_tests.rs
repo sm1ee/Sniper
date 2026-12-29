@@ -83,8 +83,11 @@ async fn site(
             *looks += 1;
             if *looks == 1 {
                 let then = then.clone();
-                site.pages.insert(path, then);
+                site.pages.insert(path.clone(), then);
             }
+        }
+        if path.starts_with("/me/cached") {
+            return ([("age", "3")], Json(page(&path))).into_response();
         }
         return Json(now).into_response();
     }
@@ -405,6 +408,19 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             r#"{"text":"for bob"}"#,
             json!({ "owner_id": 8 }),
             r#"unclear: What is new has another owner_id; [0] - > {"id":2,"kind":"note","owner_id":7,"text":"for bob"}"#,
+        ),
+        // It took both, and the look is an old page.
+        (
+            "/me/cached",
+            NAME,
+            role.clone(),
+            "unclear: The look came from a cache",
+        ),
+        (
+            "/me/cached-too",
+            SAME,
+            role.clone(),
+            "unclear: The look came from a cache",
         ),
         // It says 200, and the look does not have the name either.
         (

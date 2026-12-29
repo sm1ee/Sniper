@@ -25,6 +25,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
+    cache::out_of_a_cache,
     credentials, ended_early, is_conditional, named, session_load_error,
     verdict::{
         graphql_error, holds, in_body, is_of_a_form, is_time_spent, may_be_the_token, plain,
@@ -886,12 +887,21 @@ impl Looking {
             }
             Err(why) => return Judged::unclear(format!("The last look failed: {why}")),
         };
+        let old = last.response.as_ref().and_then(out_of_a_cache);
         let [first, second] = before.clone();
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || judge([&first, &second, &last]));
         // The write is out: its row must be said whatever happens here.
         let failed = |_| Judged::unclear("The answers could not be compared");
         let mut judged = judging.await.unwrap_or_else(failed);
+        // An old page shows no change, whatever came of the write.
+        let is_told = matches!(judged.verdict, Outcome::Unchanged | Outcome::Refused);
+        if let Some(why) = old.filter(|_| is_told && judged.changes.is_empty()) {
+            judged = Judged {
+                may_come: true,
+                ..Judged::unclear(why)
+            };
+        }
         self.hide(&mut judged.changes).await;
         judged
     }
