@@ -4,7 +4,7 @@
 //! decode to. The evidence is that name, and at most the first signs of the
 //! secret.
 
-use std::{ops::Range, sync::LazyLock};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -345,34 +345,6 @@ fn is_a_hash(value: &str) -> bool {
             && value.bytes().all(|it| it.is_ascii_hexdigit())
 }
 
-/// `has_password`, `resetPassword`, `hint_password`: a flag, a link or a label.
-fn is_about_a_password(name: &str) -> bool {
-    let name = name.to_ascii_lowercase().replace("exchange", "");
-    [
-        "chang",
-        "confirm",
-        "digest",
-        "enter_pass",
-        "enterpass",
-        "expir",
-        "forgot",
-        "has_",
-        "haspass",
-        "hint",
-        "input",
-        "invalid",
-        "label",
-        "lost",
-        "must",
-        "requir",
-        "reset",
-        "show",
-        "wrong",
-    ]
-    .iter()
-    .any(|it| name.contains(it))
-}
-
 /// The words of a name in lower case: `minPassword`, `min_password`.
 fn words_of(name: &str) -> Vec<String> {
     let mut words = vec![String::new()];
@@ -391,10 +363,18 @@ fn words_of(name: &str) -> Vec<String> {
 }
 
 /// Whether a field of this name has a password in it, and not what one looks
-/// like, a rule for one, or a word of a page about one.
+/// like, a rule for one, or a word of a page about one. A name begins with all
+/// kinds of words, `LABEL_STUDIO_PASSWORD`: the last one says what it is of.
 fn names_a_password(name: &str) -> bool {
+    // A flag, a link or a label, wherever it stands: `reset_user_password`.
+    const ABOUT: &[&str] = &[
+        "change", "changed", "confirm", "digest", "enter", "expired", "expires", "forgot", "has",
+        "hint", "invalid", "lost", "must", "require", "required", "requires", "reset", "show",
+        "wrong",
+    ];
     const OF_ELSE: &[&str] = &[
         "algorithm",
+        "and",
         "button",
         "count",
         "demo",
@@ -408,13 +388,16 @@ fn names_a_password(name: &str) -> bool {
         "example",
         "fake",
         "field",
+        "fields",
         "flag",
+        "for",
         "format",
         "icon",
         "id",
+        "input",
+        "label",
         "len",
         "length",
-        "link",
         "max",
         "message",
         "method",
@@ -423,6 +406,7 @@ fn names_a_password(name: &str) -> bool {
         "mode",
         "msg",
         "next",
+        "or",
         "page",
         "pattern",
         "placeholder",
@@ -431,6 +415,7 @@ fn names_a_password(name: &str) -> bool {
         "recovery",
         "regex",
         "repeat",
+        "retries",
         "retype",
         "route",
         "rule",
@@ -452,13 +437,25 @@ fn names_a_password(name: &str) -> bool {
         "visible",
         "with",
         "without",
+        "your",
     ];
     let words = words_of(name);
-    let mut before = words
-        .iter()
-        .take_while(|it| !it.contains("pass") && *it != "pwd");
-    !is_about_a_password(name) && !before.any(|it| OF_ELSE.contains(&it.as_str()))
+    let ends = |word: &str| {
+        ENDS.iter()
+            .find_map(|it| Some(word.strip_suffix(it)?.to_string()))
+    };
+    let last = words.iter().rposition(|it| ends(it).is_some());
+    let before = words[..last.map_or(0, |at| at + 1)].iter();
+    let before = before.map(|it| ends(it).unwrap_or(it.clone()));
+    let before: Vec<_> = before.filter(|it| !it.is_empty()).collect();
+    !before.iter().any(|it| ABOUT.contains(&it.as_str()))
+        && !before
+            .last()
+            .is_some_and(|it| OF_ELSE.contains(&it.as_str()))
 }
+
+/// How the name of a password ends.
+const ENDS: [&str; 4] = ["password", "passwd", "pwd", "passphrase"];
 
 /// Whether a name says where the password is for, `smtp.password`, or is that of
 /// a variable, `DB_PASSWORD`. A name of a form or of a text file says no more
@@ -520,8 +517,7 @@ fn is_of_a_service(name: &str) -> bool {
     ];
     !name.contains(char::is_lowercase)
         || words_of(name).iter().any(|word| {
-            let ends = ["password", "passwd", "pwd", "passphrase"];
-            let before = ends.iter().find_map(|it| word.strip_suffix(it));
+            let before = ENDS.iter().find_map(|it| word.strip_suffix(it));
             SERVICES.contains(&before.unwrap_or(word))
         })
 }
@@ -537,6 +533,16 @@ fn is_a_slug(value: &str) -> bool {
         .expect("valid form")
     });
     FORM.is_match(value)
+}
+
+/// The same under a name that says no more than `password`. Under
+/// `wifi_password` it is a passphrase, but for the rule and the path that the
+/// maps of an app have there: `min:12`.
+fn is_a_slug_under(name: &str, value: &str) -> bool {
+    let words = words_of(name);
+    let mut words = words.iter().map(String::as_str);
+    let of = words.find(|it| !["current", "new", "old", "user"].contains(it));
+    is_a_slug(value) && (of.is_none_or(|it| ENDS.contains(&it)) || value.contains([':', '/']))
 }
 
 /// The cells of a table under the names that count, and whether their row has
@@ -925,6 +931,9 @@ fn password_of_a_file(
     body: &str,
     answer: &Answer,
 ) -> Option<ScannerFinding> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)[\w.:-]*(?:passphrase|passw(?:or)?d|pwd)").expect("valid name")
+    });
     let starts = body.trim_start_matches('\u{feff}').trim_start();
     let mut left = MOST_SEARCHED;
     let mut hashes = 0;
@@ -945,10 +954,12 @@ fn password_of_a_file(
         let shown = PASSWORD_IN_XML.captures_iter(body).take(20).find_map(|it| {
             let (whole, value) = (it.get(0)?, it.iter().skip(1).flatten().next()?);
             let shown = whole.start()..value.start();
+            let name = NAME.find(&body[shown.clone()])?.as_str();
             // An example, and what a person wrote.
             let told = is_open(whole.start(), "<!--", "-->")
                 || is_open(whole.start(), "<![CDATA[", "]]>")
-                || is_about_a_password(&body[shown.clone()])
+                || !names_a_password(name)
+                || body[shown.clone()].contains("#PasswordDigest")
                 // A label of an app: `Ancien&#160;mot`.
                 || entity_decode(value.as_str()).contains(char::is_whitespace);
             if !told && is_a_hash(value.as_str()) {
@@ -977,10 +988,23 @@ fn password_of_a_file(
         return None;
     }
     let names = truncate_evidence(body.lines().next().unwrap_or(""), 120);
-    // Each of a column that is something else is in small letters.
-    let first = in_a_table(body)
-        .into_iter()
-        .find(|at| is_real(at) && !is_a_slug(&body[at.clone()]));
+    let cells = in_a_table(body);
+    let mut rows = HashMap::new();
+    for cell in &cells {
+        *rows.entry(&body[cell.clone()]).or_insert(0) += 1;
+    }
+    // A state repeats, and passwords do not. A single row cannot tell, and one
+    // word with a number is a state too: `set-2024`.
+    let is_a_state = |at: &Range<usize>| {
+        let value = &body[at.clone()];
+        let parts = value.split(|it: char| !it.is_alphanumeric()).count();
+        is_a_slug(value)
+            && (cells.len() == 1
+                || rows[value] > 1
+                || parts == 2
+                || !value.contains(|it: char| it.is_ascii_digit()))
+    };
+    let first = cells.iter().find(|at| is_real(at) && !is_a_state(at));
     if first.is_none() && hashes == 0 {
         return None;
     }
@@ -1020,30 +1044,30 @@ fn fields_of_a_form(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usi
             .expect("valid field")
     });
     static CALLED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\s(?:name|id)\s*=\s*["']?([^\s"'>]*)"#).expect("valid name")
+        Regex::new(r#"(?i)\s(name|id)\s*=\s*["']?([^\s"'>]*)"#).expect("valid name")
     });
-    let says_password = |name: &str| {
-        let name = name.trim_end_matches(['[', ']']).to_ascii_lowercase();
-        let words = ["passwd", "password", "pwd"];
-        // `lost-password-nonce` is about one, and has none.
-        words
-            .iter()
-            .any(|it| name.contains(it))
-            .then(|| words.iter().any(|it| name.ends_with(it)))
-    };
     FIELD.find_iter(text).filter_map(move |field| {
-        let names = CALLED.captures_iter(field.as_str());
-        let names: Vec<&str> = names.filter_map(|it| Some(it.get(1)?.as_str())).collect();
+        let mut names = CALLED.captures_iter(field.as_str());
+        // One without a name is sent nowhere: a page shows how it looks. The
+        // `id` is the app's own word, `inputPassword`.
+        let first = names.next()?;
+        let of_the_form = |it: &regex::Captures| it[1].eq_ignore_ascii_case("name");
+        let name = match of_the_form(&first) {
+            true => first,
+            false => names.find(of_the_form).unwrap_or(first),
+        };
+        let is_sent = of_the_form(&name);
+        let name = name.get(2)?.as_str().trim_end_matches(['[', ']']);
         let is_hidden_by_dots = OF_A_PASSWORD.is_match(field.as_str());
-        let mut said = names.iter().filter_map(|it| says_password(it)).peekable();
+        // `lost-password-nonce` is about one, and has none.
+        let lower = name.to_ascii_lowercase();
+        let ends = ENDS.iter().any(|it| lower.ends_with(it));
         let is_one = !PRESSED.is_match(field.as_str())
-            // One without a name is sent nowhere: a page shows how it looks.
-            && !names.is_empty()
-            && (is_hidden_by_dots || said.peek().is_some() && said.all(|it| it))
-            && names.iter().all(|it| names_a_password(it));
+            && (is_hidden_by_dots || ends)
+            && (is_hidden_by_dots && is_sent || names_a_password(name));
         let value = VALUE.captures(is_one.then_some(field.as_str())?)?;
         let value = value.iter().skip(1).flatten().next()?;
-        if !is_hidden_by_dots && is_a_slug(value.as_str()) {
+        if !is_hidden_by_dots && is_a_slug_under(name, value.as_str()) {
             return None;
         }
         let value = value.range();
@@ -1110,9 +1134,9 @@ fn password_beside_its_name(
         // Without the place it is for, a name is that of a field or of a text
         // too: the value has to look like nothing else.
         let is_told = is_of_a_service(named)
-            || !named.contains(' ')
+            || named.matches(' ').count() < 2
                 && value.contains(|it: char| it.is_ascii_digit())
-                && !is_a_slug(value);
+                && !is_a_slug_under(named, value);
         let counts = is_told
             && names_a_password(named)
             && is_a_password(value)
@@ -1658,7 +1682,7 @@ pub(super) fn in_a_source_map(
             let counts = if name.to_ascii_lowercase().contains("passw") {
                 names_a_password(name)
                     && is_a_password(value.as_str())
-                    && !is_a_slug(value.as_str())
+                    && !is_a_slug_under(name, value.as_str())
                     && password_value_looks_like_secret(value.as_str(), true, true)
             } else {
                 digits >= 2
@@ -2244,6 +2268,9 @@ mod tests {
             "<plist><dict><key>password</key>\n<string>WORD</string></dict></plist>",
             "<web-app><context-param><param-name>db.password</param-name><param-value>WORD</param-value></context-param></web-app>",
             "<soap:Envelope><ns2:user><ns2:userPassword>WORD</ns2:userPassword></ns2:user></soap:Envelope>",
+            // What else the element says is not its name.
+            "<smtp><password required=\"true\" label=\"SMTP\">WORD</password></smtp>",
+            "<user name=\"ann\"><password expires=\"2027-01-01\">WORD</password></user>",
         ] {
             let body = format!("<?xml version=\"1.0\"?>\n{}", body.replace("WORD", WORD));
             for kind in [XML, "application/octet-stream"] {
@@ -2336,6 +2363,8 @@ mod tests {
             "id;password;passwort;mot de passe;senha\n7;Password-2;Kennung-2;Mot-2-passe;Senha-2a\n",
             "id,name,pwd,category\n1,Ann Example,PWD-2024-00012,visual\n",
             "user|last_login|pwd\nann|2026-01-01|set-2024\nbob|2026-01-02|unset-1x\n",
+            "user,password\nann,needs_reset_1\nbob,needs_reset_1\n",
+            "user,password\nann,x-hidden-1\n",
             "name,icon_password\nform,Lock-24px\n",
             "id,name,Field password\n1,Login,Input-3A\n",
             "id,name,example_password\n1,Login,Made-up-7Q\n",
@@ -2366,6 +2395,11 @@ mod tests {
             "site,ftp password hint,ftp_password\na,dog,Birch-Rain-63\n",
             "employee_id,initialPassword\n7,Birch-Rain-63\n",
             "mail,keystore_passphrase\nann@example.com,Birch-Rain-63\n",
+            "file_name,share_url,link_password\na.pdf,https://example.com/s/1,Birch-Rain-63\n",
+            // Words, and what `openssl rand -hex` makes.
+            "id,email,password\n1,ann@example.com,birch-lamp-42\n2,bob@example.com,birch-river-17\n",
+            "username,password\nann,9f8e7d6c\nbob,1a2b3c4d5e\n",
+            "user,pwd\nann,set-2024\nbob,birch-lamp-42\neve,set-2024\n",
         ] {
             assert_eq!(titles("text/csv", body, "-"), [IN_A_TABLE], "{body}");
         }
@@ -2442,6 +2476,10 @@ mod tests {
             ("password", "state.form.f2"),
             ("max_retries_password", "Tries-5x"),
             ("password", "0b6f3a0e-3f0e-4c3a-9d52-7f3b1c2d4e5f"),
+            ("reset_user_password", "Tpl-reset-2"),
+            ("Your password", "Step-2-of-4"),
+            ("old_password", "mysql_native_1"),
+            ("login.password", "auth/step-2"),
         ] {
             let body = json!([{ "name": name, "value": value }]).to_string();
             let found = listed(("GET", "/a", ""), JSON, &body);
@@ -2462,6 +2500,19 @@ mod tests {
             ("admin_password", "xK9mQ2vL7pR4"),
             ("app.password", "hunter2x9"),
             ("rabbitmq.default_pwd", "kettle-blue-77"),
+            // The word that ends the name says what it is of.
+            ("NEXT_PUBLIC_ADMIN_PASSWORD", "Birch-Canoe17"),
+            ("LABEL_STUDIO_PASSWORD", "Birch-Canoe17"),
+            ("MESSAGE_BROKER_PASSWORD", "Birch-Canoe17"),
+            ("STEP_CA_PASSWORD", "Birch-Canoe17"),
+            ("MAX_DB_PASSWORD", "Birch-Canoe17"),
+            ("TEMPLATE_DB_PASSWORD", "Birch-Canoe17"),
+            ("PAGE_CACHE_PASSWORD", "Birch-Canoe17"),
+            ("DEMO_FTP_PASSWORD", "Birch-Canoe17"),
+            ("PRESET_DB_PASSWORD", "Birch-Canoe17"),
+            ("WiFi Password", "Birch-Canoe17"),
+            ("Default password", "Birch-Canoe17"),
+            ("wifi_password", "birch-canoe-17"),
         ] {
             let body = json!([{ "name": name, "value": value }]).to_string();
             let found = listed(("GET", "/a", ""), JSON, &body);
@@ -2633,6 +2684,7 @@ mod tests {
             "const DB_PASSWORD = 'birch|Canoe:17';",
             "const passwd = 'Birch^Canoe$17';",
             "const refreshToken = 'v2.9aF3kLm7Qx2Zp8Rt';",
+            "const adminPassword = 'birch-canoe-17';",
         ] {
             let found = listed(&map("webpack://shop/./src/api.ts", code));
             assert_eq!(found.len(), 1, "{code}");
@@ -2691,6 +2743,7 @@ mod tests {
             r#"type="hidden" name="passwordFieldType" value="Input-v2""#,
             r#"type="text" id="fake-password" name="fake-password" value="Mot-de-passe-1""#,
             r#"type="password" value="p4ssW0rd!" aria-label="Error""#,
+            r#"type="password" id="demo-pwd" value="p4ssW0rd!""#,
             r#"type="text" name="wifi_password" value="WLAN-Kennwort*""#,
         ] {
             let page = format!("<form method=post><input {field}></form>");
@@ -2710,6 +2763,13 @@ mod tests {
             r#"type="text" name="wifiPassword" value="xK9mQ2vL7pR4""#,
             r#"type="text" id="exchange_password" value="Birch-Rain-63""#,
             r#"name="proxy.passwd" value="Birch-Rain-63""#,
+            // As Django, Drupal, OpenCart, Bootstrap and WebForms name them.
+            r#"type="password" name="smtp_password" value="Birch-Rain-63" id="id_smtp_password""#,
+            r#"type="password" id="field-ftp-password" name="ftp_password" value="Birch-Rain-63""#,
+            r#"type="text" name="config_mail_smtp_password" value="Birch-Rain-63" id="input-mail-smtp-password""#,
+            r#"type="password" id="inputPassword" name="password" value="Birch-Rain-63""#,
+            r#"name="ctl00$Main$TextBoxPassword" type="password" value="Birch-Rain-63" id="ctl00_Main_TextBoxPassword""#,
+            r#"type="text" id="db_password" name="db_password" value="birch-lamp-42""#,
         ] {
             let page = format!("<form method=post><input {field}></form>");
             let found = listed(("GET", "/a", ""), HTML, &page);
