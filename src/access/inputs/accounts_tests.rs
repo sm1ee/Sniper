@@ -290,6 +290,15 @@ fn of_an_account() -> Vec<Asks> {
             |_| no(400),
         ),
         asks(
+            "a PIN in other words beside a user",
+            "POST /api/session",
+            JSON,
+            r#"{"user":"bob","nip":"4711","q":"abc"}"#,
+            "4711",
+            "4712",
+            |_| no(400),
+        ),
+        asks(
             "a PIN of a sign-in in other words",
             "POST /user/login",
             JSON,
@@ -946,6 +955,9 @@ fn what_the_person_says_yes_to() {
             json!({ "do": "login", "mail": "bob", "kodeord": "ab12", "nip": 4711, "sprog": "da" }),
             "kodeord, nip",
         ),
+        // A number under a name that says nothing is more likely a PIN beside a user.
+        (json!({ "user": "bob", "nip": "4711" }), "nip"),
+        (json!({ "name": "bob", "nip": "4711" }), ""),
         (json!({ "otpRequired": true, "password": "" }), ""),
         (json!({ "a": { "b": inner } }), "pin"),
         (

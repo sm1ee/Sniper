@@ -312,11 +312,12 @@ impl Accounts<'_> {
         let in_headers = in_headers.map(|(name, value)| secret(name, value, false));
         let mut secrets: Vec<_> = all.chain(in_headers).collect();
         let is_one = |it: &&Input| it.part != Part::Raw && self.has_digits(it);
-        // It can be the number of an order, so no finding hides it.
+        // Beside a user it is more likely a PIN. Else it can be the number of an order, so no
+        // finding hides it.
         secrets.extend(found.iter().find(is_one).map(|it| Secret {
             name: it.name.clone(),
-            value: String::new(),
-            locks: false,
+            value: self.has_user.then(|| it.value.clone()).unwrap_or_default(),
+            locks: self.has_user,
         }));
         secrets
     }
