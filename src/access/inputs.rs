@@ -374,7 +374,7 @@ fn holds_a_session(name: &str) -> bool {
 
 fn is_a_password(name: &str) -> bool {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        let text = "(?i)passw|passphrase|passord|pwd|pss?wd|contrase|mot_?de_?passe|kennwort|\
+        let text = "(?i)passw|passphrase|passhash|passord|pwd|pss?wd|contrase|mot_?de_?passe|kennwort|\
                     wachtwoord|mat_?khau|kata_?sandi|l[oö]senord|adgangskode|salasana|jelsz[oó]|\
                     geheimwort|has[lł]o$|[sş]ifre|пароль|비밀번호|비번|암호|패스워드|パスワード|暗証番号|密码|密碼|口令";
         Regex::new(text).expect("valid")

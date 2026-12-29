@@ -477,7 +477,7 @@ async fn nothing_goes_out_with_another_one_than_the_captured() {
                  cvcode loginKey securityAnswer privKey ssh_key recoveryPhrase seedPhrase \
                  mnemonic licenseKey tan mtan tancode yzm smsotp otpvalue userotp onayKodu \
                  認証番号 验证码 card_cvn x_card_code csc last4 geheimwort authNo CardCode certNo \
-                 confirmationNumber";
+                 confirmationNumber passhash";
     for name in named.split_whitespace() {
         // A word, so that its name alone tells.
         let body = format!(r#"{{"email":"bob@example.com","{name}":"sunshine"}}"#);
