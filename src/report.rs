@@ -177,7 +177,7 @@ async fn markdown(
                 shows += &format!(" ({size} bytes)");
                 text.truncate(start);
                 let head = hide(text, start, &titles).await;
-                format!("{}\n\n{LEFT_OUT}", beside(&head, head.len(), 0, 0))
+                format!("{}\n\n{LEFT_OUT}", beside(&head, head.len(), 0))
             } else {
                 let was_at = place(&text, line.unwrap_or(1), finding);
                 // Of all of a body: its first line can say what a table has.
@@ -205,11 +205,7 @@ async fn markdown(
                 let shown = String::from_utf8(shown).expect("whole letters");
                 match finding.outlives_rescan() {
                     true => around(&shown, at),
-                    // A comment beside it can have a password too.
-                    false if finding.title.starts_with("HTML comment contains") => {
-                        beside(&shown, start, at, 0)
-                    }
-                    false => beside(&shown, start, at, BESIDE),
+                    false => beside(&shown, start, at),
                 }
             };
             rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
@@ -366,9 +362,8 @@ fn around(text: &str, at: usize) -> String {
     shown.join("\n")
 }
 
-/// The status, the headers, and the line of a place in the body with so many on
-/// either side.
-fn beside(text: &str, body: usize, at: usize, lines_beside: usize) -> String {
+/// The status, the headers, and the lines of the body beside a place in it.
+fn beside(text: &str, body: usize, at: usize) -> String {
     let head = text[..body].trim_end().split('\n');
     let mut shown: Vec<_> = head.map(|line| cut_line(line, 0)).collect();
     if body == text.len() {
@@ -382,8 +377,8 @@ fn beside(text: &str, body: usize, at: usize, lines_beside: usize) -> String {
     let (from, to) = match at < body {
         true => (0, 0),
         false => (
-            place.saturating_sub(lines_beside),
-            lines.len().min(place + lines_beside + 1),
+            place.saturating_sub(BESIDE),
+            lines.len().min(place + BESIDE + 1),
         ),
     };
     shown.extend((from > 0).then(|| CUT_OUT.into()));
@@ -893,25 +888,36 @@ Check the owner.
         assert_eq!(reports, [("Archive of the app exposed".into(), due)]);
     }
 
-    /// Another word than those of a rule can be the password, in the lines beside
-    /// it too.
+    /// Another word than those of a rule can be the password, in the comment and
+    /// beside it, and a login for a test can stand beside a form.
     #[tokio::test]
-    async fn a_report_of_a_comment_has_its_word_alone() {
-        for (word, page, shown) in [
+    async fn a_report_of_a_comment_or_a_form_leaves_the_page_out() {
+        let to = "http://shop.example.com/in";
+        let form = format!("<form action=\"{to}\"><input type=\"password\" name=\"word\"></form>");
+        for (title, page, line) in [
             (
-                "admin",
-                "<p>Test login: ann / Vh7-Lantern-39</p>\n<!-- login ann / Vh7-Lantern-39 (admin) -->\n<!-- ann / Vh7-Lantern-39 -->",
-                "[...]\n<!--[hidden]admin[hidden]-->\n[...]",
+                "HTML comment contains 'admin'",
+                "<p>Test login: ann / Vh7-Lantern-39</p>\n<!-- ann / Vh7-Lantern-39 (admin) -->",
+                " in line 2 of its body",
             ),
             (
-                "todo",
-                "<!-- ann / Vh7-Lantern-39 -->\n<p>a</p>\n<!--\nTODO: out before production\n-->",
-                "[...]\n<!--[hidden]TODO[hidden]-->",
+                "HTML comment contains 'todo'",
+                "<p>ann / Vh7-Lantern-39</p><!--\nTODO: out before production\n-->",
+                " in line 2 of its body",
+            ),
+            (
+                "Password form submits over HTTP",
+                &format!("<p>Test login: ann / Vh7-Lantern-39</p>\n{form}"),
+                "",
             ),
         ] {
-            let reports = reports_of("/a", "text/html", page.as_bytes()).await;
-            let due = format!("HTTP/1.1 200\ncontent-type: text/html\n\n{shown}");
-            assert_eq!(reports, [(format!("HTML comment contains '{word}'"), due)]);
+            let reports = answers_of("/a", "text/html", page.as_bytes()).await;
+            let (_, answer) = (reports.iter().find(|it| it.0 == title))
+                .unwrap_or_else(|| panic!("{title}: {reports:?}"));
+            let due = format!(" shows it{line} ({} bytes):\n", page.len());
+            assert!(answer.starts_with(&due), "{title}: {answer}");
+            assert!(answer.contains(LEFT_OUT), "{title}: {answer}");
+            assert!(!answer.contains("Lantern"), "{title}: {answer}");
         }
     }
 

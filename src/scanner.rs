@@ -1103,8 +1103,9 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
 /// one: a report of it has nothing of the body.
 pub(crate) fn can_have_passwords(finding: &ScannerFinding) -> bool {
     finding.rule_id.is_empty()
-        && ["disclosure", "error", "info"].contains(&finding.category.as_str())
-        && !finding.title.starts_with("HTML comment contains")
+        && (["disclosure", "error", "info"].contains(&finding.category.as_str())
+            // A login for a test can stand beside the form.
+            || finding.title.starts_with("Password form "))
 }
 
 /// Whether the rest of that answer is one of them too, whatever else is found in
