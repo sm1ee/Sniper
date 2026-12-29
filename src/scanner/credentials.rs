@@ -1010,8 +1010,10 @@ fn one_time(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
             }
             _ => is_a_token,
         };
+        // Who sent the right code gets the token of the next step.
+        let is_due = is_a_token && sends_a_code(record);
         // Sent to be checked, it comes back to who knew it.
-        (counts && !request_names(record, text, &mut left))
+        (counts && !is_due && !request_names(record, text, &mut left))
             .then_some(pair.get(0)?.start()..value.start())
     })?;
     let name = body[at.clone()].split('"').nth(1).unwrap_or_default();
@@ -1027,6 +1029,21 @@ fn one_time(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
         ),
         &body[at],
     ))
+}
+
+/// Whether a request has the code that a person got by phone or mail, and the
+/// server took it.
+fn sends_a_code(record: &TransactionRecord) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:^|["?&\s])(?:(?:auth|confirm(?:ation)?|email|login|mfa|one_?time|reset|"#,
+            r#"security|sms|verif(?:y|ication)|2fa)[_-]?)?(?:code|otp|totp|passcode|pin)"#,
+            r#"(?:=|"\s*:\s*"?)[A-Za-z-]*\d[A-Za-z0-9-]{3,11}(?:["&\s,}]|$)"#,
+        ))
+        .expect("valid code")
+    });
+    record.status.is_some_and(|status| status < 400)
+        && (CODE.is_match(&record.request.body_preview) || CODE.is_match(&record.path))
 }
 
 /// The private part of an RSA, EC or Ed25519 key, or a key that signs and
@@ -1502,6 +1519,17 @@ mod tests {
                 phone,
                 r#"{"otp":"******","verificationCode":"required"}"#,
             ),
+            // The next step of who had the code.
+            (
+                "/v2/auth/reset",
+                r#"{"email":"a@example.com","code":"2837"}"#,
+                &format!(r#"{{"ok":true,"reset_token":"{token}"}}"#),
+            ),
+            (
+                "/v2/auth/reset",
+                "email=a%40example.com&otp=482913",
+                &format!(r#"{{"ok":true,"resetToken":"{token}"}}"#),
+            ),
             // It comes back to who sent it.
             (
                 "/v1/otp/check",
@@ -1527,6 +1555,17 @@ mod tests {
                 "/v1/settings",
                 "",
                 r#"{"resetToken":"your_reset_token_here_1"}"#,
+            ),
+            // No code of the person, and one that was wrong.
+            (
+                "/password/forgot",
+                r#"{"country_code":"8200","zip_code":"94107","code":"KR"}"#,
+                format!(r#"{{"resetToken":"{token}"}}"#),
+            ),
+            (
+                "/v1/otp/check",
+                r#"{"code":"111111"}"#,
+                r#"{"ok":false,"otpCode":"482913"}"#.to_string(),
             ),
         ] {
             let found = listed(("POST", path, sent), JSON, body);
