@@ -2179,6 +2179,15 @@ fn met_a_closing_connection(error: &reqwest::Error, method: &Method, body: &[u8]
     if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) || !body.is_empty() {
         return false;
     }
+    // A server that began to answer has taken the request.
+    if error.answer_began().is_some() {
+        return false;
+    }
+    // A TLS connection that ends without a close_notify. In the handshake it is
+    // no end of a connection that was in use.
+    if !error.is_connect() && is_unexpected_eof(error) {
+        return true;
+    }
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         let closed = cause

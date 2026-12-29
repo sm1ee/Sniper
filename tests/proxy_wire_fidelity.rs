@@ -109,7 +109,7 @@ async fn origin() -> Origin {
     Origin { addr, seen }
 }
 
-async fn tls_origin() -> Origin {
+fn self_signed_acceptor() -> TlsAcceptor {
     let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -123,7 +123,11 @@ async fn tls_origin() -> Origin {
                 )),
             )
             .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    TlsAcceptor::from(Arc::new(config))
+}
+
+async fn tls_origin() -> Origin {
+    let acceptor = self_signed_acceptor();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1361,4 +1365,75 @@ async fn a_replay_send_that_is_cancelled_while_it_connects_keeps_its_row() {
 
     let record = record_for(&state, "/not-sent").await;
     assert_eq!((record.status, record.response.is_none()), (None, true));
+}
+
+// Many servers end a TLS connection without saying so in TLS (close_notify),
+// and rustls gives that another error than the end of a plain connection. The
+// request that met such an end got a 502, where a browser sends it again, and
+// the row did not have what came of an answer.
+#[tokio::test]
+async fn a_tls_connection_that_ends_without_a_word_is_one_that_closed() {
+    let acceptor = self_signed_acceptor();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let told = seen.clone();
+    // Each connection answers one request, begins an answer to `/half` and
+    // hangs up on any other, always without a close_notify.
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, told) = (acceptor.clone(), told.clone());
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                for turn in 0.. {
+                    let request = String::from_utf8(read_request(&mut stream).await).unwrap();
+                    if request.is_empty() {
+                        return;
+                    }
+                    let path = request.split(' ').nth(1).unwrap().to_string();
+                    told.lock().unwrap().push(path.clone());
+                    let answer = match (&*path, turn) {
+                        ("/half", _) => "HTTP/1.1 200 OK\r\nX-Shop: to",
+                        (_, 0) => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld",
+                        _ => return,
+                    };
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+                    if path == "/half" {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let (state, proxy) = start_proxy("no-close-notify").await;
+    let get = |path: &str| {
+        format!(
+            "GET https://{address}{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    for path in ["/first", "/second"] {
+        let answer = through_proxy(proxy, get(path)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+        // The connection goes back to the pool when the body is read.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(*seen.lock().unwrap(), ["/first", "/second", "/second"]);
+    let notes = record_for(&state, "/second").await.notes;
+    assert!(
+        notes[0].ends_with("the request was sent again."),
+        "{notes:?}"
+    );
+
+    // One that began to answer has taken the request: it is asked once.
+    let answer = through_proxy(proxy, get("/half")).await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let row = record_for(&state, "/half").await;
+    let shown = row.response.unwrap().body_preview;
+    assert!(shown.ends_with("HTTP/1.1 200 OK\r\nX-Shop: to"), "{shown}");
+    let half = |path: &&String| *path == "/half";
+    assert_eq!(seen.lock().unwrap().iter().filter(half).count(), 1);
+    assert!(!row.notes[0].contains("sent again"), "{:?}", row.notes);
 }
