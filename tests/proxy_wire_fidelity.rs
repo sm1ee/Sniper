@@ -889,6 +889,48 @@ async fn an_edit_on_a_connection_that_is_signed_in_is_said_to_leave_a_transfer_e
     );
 }
 
+// hyper keeps to HTTP/1.0 on a connection whose last answer was that. The next
+// request then went out as HTTP/1.0 with a `connection: keep-alive` that nobody
+// wrote, and one in chunks without its body, while its row said HTTP/1.1.
+#[tokio::test]
+async fn a_request_after_an_http_1_0_answer_goes_out_as_it_came() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let (heads, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let heads = heads.clone();
+            tokio::spawn(async move {
+                loop {
+                    let head = read_request(&mut stream).await;
+                    if head.is_empty() {
+                        break;
+                    }
+                    heads.send(head).unwrap();
+                    let answer =
+                        b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi";
+                    stream.write_all(answer).await.unwrap();
+                }
+            });
+        }
+    });
+    let (_state, proxy) = start_proxy("wire-after-http-1-0").await;
+    for path in ["/first", "/second"] {
+        let request = format!(
+            "GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+        );
+        let answer = through_proxy(proxy, request).await;
+        assert!(answer.ends_with("hi"), "{answer}");
+        let head = String::from_utf8(seen.recv().await.unwrap()).unwrap();
+        assert!(
+            head.starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+            "{head}"
+        );
+        assert!(!head.contains("keep-alive"), "{head}");
+    }
+}
+
 /// What a client got of the answer of `origin` to `path`, after `edit` in Intercept.
 async fn edited_in_intercept(
     state: &AppState,
