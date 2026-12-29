@@ -84,6 +84,21 @@ test("one request goes out as often as the number says, and each kind of answer 
   assert.deepEqual([it.opened, it.closes], [["r1"], 1]);
 });
 
+// What is off has no focus, and the keyboard was in no field after the answer.
+test("Return in the number sends again and again", async () => {
+  const it = dialog(one, () => {
+    Node.focused = null;
+    return { ok: true, json: async () => result };
+  });
+  for (let sent = 1; sent < 3; sent++) {
+    assert.equal(Node.focused, it.times);
+    await it.submit();
+    assert.equal(it.asked.length, sent);
+  }
+  assert.equal(Node.focused, it.times);
+  assert.ok(it.button("Close"));
+});
+
 test("each tab of a group goes once, and closing the dialog ends the send", async () => {
   const it = dialog({ requests: [{}, {}, {}], summary: "The 3 tabs" }, (signal) => new Promise((_, failed) => {
     signal.addEventListener("abort", () => failed(new Error("aborted")));

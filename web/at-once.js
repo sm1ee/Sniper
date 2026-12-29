@@ -94,7 +94,7 @@
         times.focus();
         return;
       }
-      const mine = sending = new AbortController();
+      const mine = sending = new AbortController(), from = app.document.activeElement;
       cancel.textContent = "Stop";
       draw({ line: "Sending…" });
       let shown;
@@ -113,6 +113,8 @@
       sending = null;
       draw(shown);
       cancel.textContent = "Close";
+      // Off while it went, the number or Send lost the focus.
+      from?.focus();
     });
     draw();
     (requests.length === 1 ? times : send).focus();
