@@ -130,8 +130,7 @@ async fn markdown(
             record.response = None;
         }
         // What one finding of an answer hides, the report of each other does.
-        let config = scanner::ScannerConfig::default();
-        let also = scanner::scan_transaction(&record, &config);
+        let also = scanner::scan_for_report(&record);
         titles.extend(also.iter().map(|it| it.title.clone()));
         titles.sort();
         titles.dedup();
@@ -152,8 +151,14 @@ async fn markdown(
             fenced(&request),
         );
         if let Some((mut text, start)) = message(&record, false) {
-            let location = finding.location.clone().filter(|_| is_as_scanned);
-            let location = location
+            // Where the rule itself saw it.
+            let mut same = also.iter().filter(|it| {
+                is_as_scanned && it.title == finding.title && it.evidence == finding.evidence
+            });
+            let known = same.find_map(|it| it.location.clone());
+            let known = known.filter(|location| location.side == "response");
+            let location = (known.clone())
+                .or_else(|| finding.location.clone().filter(|_| is_as_scanned))
                 .or_else(|| scanner::infer_finding_location(&record, finding))
                 .filter(|location| location.side == "response");
             let line = location.as_ref().and_then(|location| location.line);
@@ -164,6 +169,8 @@ async fn markdown(
                     || also.iter().any(scanner::is_of_all_of_an_answer));
             let shown = if is_left_out {
                 let above = text[..start].matches('\n').count();
+                // Nothing else leads to it, so none that was only looked for.
+                let line = known.and_then(|location| location.line);
                 if let Some(line) = line.filter(|line| *line > above) {
                     shows += &format!(" in line {} of its body", line - above);
                 }
@@ -707,21 +714,21 @@ Check the owner.
             ".c2lnbmF0dXJlLXRlc3Q"
         );
         let left_out = |line: &str| {
-            format!("shows it{line} of its body (SIZE bytes):\n\n```http\nHTTP/1.1 200\ncontent-type: text/plain\n\n{LEFT_OUT}\n```\n")
+            format!("shows it{line} (SIZE bytes):\n\n```http\nHTTP/1.1 200\ncontent-type: text/plain\n\n{LEFT_OUT}\n```\n")
         };
         for (title, evidence, page, shown) in [
             (
                 "GitHub Personal Access Token detected in response",
                 github,
                 format!("const a=1;\nconst t=\"{github}\", b='kettle';"),
-                left_out(" in line 2"),
+                left_out(" in line 2 of its body"),
             ),
             // The agent writes one of its own, and can quote it.
             (
                 "The script has a token",
                 "const a",
                 format!("const a=1,t=\"{github}\", b='kettle';"),
-                left_out(" in line 1"),
+                left_out(""),
             ),
             (
                 "JWT without expiration",
@@ -746,8 +753,9 @@ Check the owner.
         }
     }
 
-    /// What a rule finds in an answer of 200, and the response of its report.
-    async fn reports_of(path: &str, kind: &str, body: &[u8]) -> Vec<(String, String)> {
+    /// What a rule finds in an answer of 200, and what its report says of the
+    /// response.
+    async fn answers_of(path: &str, kind: &str, body: &[u8]) -> Vec<(String, String)> {
         let (state, session) = fixture().await;
         let record = TransactionRecord::http(
             chrono::Utc::now(),
@@ -773,9 +781,17 @@ Check the owner.
             session.scanner.push(found).await;
             let (_, report) = report_of(&state, &[id]).await;
             let (_, response) = report.split_once("\n2. The response").unwrap();
-            let (_, response) = response.split_once("```http\n").unwrap();
-            let (response, _) = response.split_once("\n```\n").unwrap();
             reports.push((title, response.into()));
+        }
+        reports
+    }
+
+    /// The response alone.
+    async fn reports_of(path: &str, kind: &str, body: &[u8]) -> Vec<(String, String)> {
+        let mut reports = answers_of(path, kind, body).await;
+        for (_, report) in &mut reports {
+            let (_, response) = report.split_once("```http\n").unwrap();
+            *report = response.split_once("\n```\n").unwrap().0.into();
         }
         reports
     }
@@ -908,6 +924,51 @@ Check the owner.
             format!("\n\n\n{php}"),
             serde_json::json!({ "content": php }),
         );
+        for (title, path, kind, body, line) in [
+            (
+                "PHP source code in response",
+                "/a.php.bak",
+                "text/plain",
+                &*raw,
+                " in line 4 of its body",
+            ),
+            // Code in JSON has lines of its own.
+            (
+                "PHP source code in response",
+                "/api/file?name=../a.php",
+                "application/json",
+                &format!("{json:#}"),
+                "",
+            ),
+            // The same name stands above it, and has no password there.
+            (
+                "Password of a command in response",
+                "/job/1/consoleText",
+                "text/plain",
+                "Started\n+ mysql -u root -p$DB_PASS shop\n+ ls\n+ mysql -u root -pVh7-Lantern-39 shop\n",
+                "",
+            ),
+            (
+                "Password in a form in response",
+                "/settings",
+                "text/html",
+                "<form>\n<input type=\"password\" name=\"smtp_password\" value=\"&#x2022;&#x2022;&#x2022;&#x2022;\">\n<input type=\"password\" name=\"smtp_password\" value=\"Vh7-Lantern-39\">\n</form>",
+                "",
+            ),
+            (
+                "Password in XML in response",
+                "/a.xml",
+                "application/xml",
+                "<a>\n<password></password>\n<password>Vh7-Lantern-39</password>\n</a>",
+                "",
+            ),
+        ] {
+            let reports = answers_of(path, kind, body.as_bytes()).await;
+            let (_, answer) = (reports.iter().find(|it| it.0 == title))
+                .unwrap_or_else(|| panic!("{title}: {reports:?}"));
+            let due = format!(" shows it{line} ({} bytes):\n", body.len());
+            assert!(answer.starts_with(&due), "{title}: {answer}");
+        }
     }
 
     /// What another rule finds is a line, and those beside it say where that is.

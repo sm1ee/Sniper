@@ -1500,6 +1500,21 @@ pub fn scan_for_session(
 
 /// Run all passive scan rules against a transaction record, respecting config.
 pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> Vec<ScannerFinding> {
+    scan(record, config, true)
+}
+
+/// What the rules find, with a location only where a rule gave one itself. The
+/// others get the first line that has a name of the evidence, which can be
+/// another one than that of the bug.
+pub(crate) fn scan_for_report(record: &TransactionRecord) -> Vec<ScannerFinding> {
+    scan(record, &ScannerConfig::default(), false)
+}
+
+fn scan(
+    record: &TransactionRecord,
+    config: &ScannerConfig,
+    infer_locations: bool,
+) -> Vec<ScannerFinding> {
     if !config.enabled {
         return Vec::new();
     }
@@ -1601,7 +1616,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
 
     for finding in &mut findings {
-        if finding.location.is_none() {
+        if infer_locations && finding.location.is_none() {
             finding.location = infer_finding_location(record, finding);
         }
     }

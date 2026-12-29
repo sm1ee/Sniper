@@ -1077,7 +1077,10 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
                     Some((language, sign))
                 })?;
                 let shown = code_at(file, sign.start());
-                Some(source(record, language, asked.clone(), &shown, 0))
+                let mut found = source(record, language, asked.clone(), &shown, 0);
+                // Its lines are not those of the answer.
+                found.location = None;
+                Some(found)
             }));
         }
         return;
