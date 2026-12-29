@@ -41,7 +41,7 @@ test('cleanup section is in Capture Settings with independent native labels and 
   // the switch and the limit say the rest.
   assert.match(section, /id="historyRetentionHeading">Delete old HTTP history</);
   assert.match(section, /<fieldset[^>]*aria-labelledby="historyRetentionHeading" aria-describedby="historyRetentionWarning"/);
-  assert.match(section, /id="historyRetentionWarning"[^>]*>Deleted entries cannot be restored\.</);
+  assert.match(section, /id="historyRetentionWarning"[^>]*>Requests with a note, a color or your own finding stay\. Deleted ones cannot be restored\.</);
   assert.match(section, /id="historyRetentionStatus" role="status" aria-live="polite"/);
   assert.match(section, /id="historyRetentionCustom"[^>]*aria-describedby="historyRetentionError"/);
   assert.match(section, /id="historyRetentionCancel" type="button"/);

@@ -28314,6 +28314,9 @@ mod tests {
         assert_eq!(kept.detail, "As bob.");
         assert!(kept.outlives_rescan());
         assert_eq!(session.scanner.severe_count().await, 1);
+        // Nothing finds it again, so its request stays when old ones are deleted.
+        let history = crate::history_retention::snapshot(&session, false, false, None).await;
+        assert_eq!(history.status.protected_count, 1);
 
         assert_eq!(add(serde_json::json!({})).await.0.as_u16(), 409);
         assert_eq!(

@@ -632,15 +632,20 @@ impl ScannerStore {
         true
     }
 
-    /// The requests that the findings with a check are sent and compared by.
-    pub async fn checked_requests(&self) -> HashSet<Uuid> {
+    /// The requests that the findings with a check are sent and compared by, and
+    /// those of the findings that a person or an agent added: no rescan finds one
+    /// of these again.
+    pub async fn needed_requests(&self) -> HashSet<Uuid> {
         let entries = self.entries.read().await;
-        let with_check = entries
-            .iter()
-            .filter_map(|it| Some((it, it.check.as_ref()?)));
-        with_check
-            .flat_map(|(it, check)| std::iter::once(it.record_id).chain(check.requests()))
-            .collect()
+        let needed =
+            |it: &&ScannerFinding| it.check.is_some() || it.rule_id.starts_with(AGENT_RULE_PREFIX);
+        let requests = |it: &ScannerFinding| {
+            let checked = it.check.iter().flat_map(|check| check.requests());
+            std::iter::once(it.record_id)
+                .chain(checked)
+                .collect::<Vec<_>>()
+        };
+        entries.iter().filter(needed).flat_map(requests).collect()
     }
 
     /// Each record's most severe finding, which is what HTTP history tints it by.

@@ -475,11 +475,15 @@ pub(crate) struct RetentionStatusDetails {
     pub identity_conflict: bool,
 }
 
+/// Whether somebody marked the row, which is a reason to keep it.
+fn is_marked(record: &TransactionRecord) -> bool {
+    record.user_note.is_some() || record.color_tag.is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionTrimOutcome {
     pub deleted_ids: Vec<Uuid>,
     pub current_count: usize,
-    pub protected_count: usize,
     pub event_sequence: u64,
     /// Bytes the deleted rows still occupy in `transactions.ndjson`, which only
     /// a snapshot rewrite reclaims. Rows not yet snapshotted count nothing.
@@ -4839,6 +4843,8 @@ impl TransactionStore {
         }
         drop(inner);
         if has_annotation_patch {
+            // A row that loses its mark can be one too many.
+            self.notify_retention_work();
             self.publish_transaction_event(summary.clone());
         }
         Ok(Some(AnnotationUpdate {
@@ -5050,7 +5056,9 @@ impl TransactionStore {
     ) -> RetentionStatusDetails {
         let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
-        let protected = self.protected_existing_ids(&inner, saved_source_ids);
+        let mut protected = self.protected_existing_ids(&inner, saved_source_ids);
+        let marked = inner.entries.iter().filter(|record| is_marked(record));
+        protected.extend(marked.map(|record| record.id));
         let all_records_protected = inner.by_id.keys().all(|id| protected.contains(id));
         let excess = target.map_or(0, |target| inner.entries.len().saturating_sub(target));
         let identity_conflict =
@@ -5107,7 +5115,8 @@ impl TransactionStore {
                 if remaining == 0 || ids.len() == limit {
                     break;
                 }
-                if protected.contains(&record.id) || !seen.insert(record.id) {
+                let is_kept = protected.contains(&record.id) || is_marked(record);
+                if is_kept || !seen.insert(record.id) {
                     continue;
                 }
                 let count = occurrences.as_ref().map_or(1, |counts| counts[&record.id]);
@@ -5130,7 +5139,6 @@ impl TransactionStore {
         Ok(RetentionTrimOutcome {
             deleted_ids: ids,
             current_count: inner.entries.len(),
-            protected_count: self.protected_existing_ids(&inner, saved_source_ids).len(),
             event_sequence: self.latest_event_sequence(),
             reclaimable_bytes,
         })
@@ -9677,14 +9685,47 @@ pub(crate) mod tests {
             assert_eq!(store.retention_status(&saved).await, (7, 3));
             let outcome = store.trim_retention(4, &saved, 10).await.unwrap();
             assert_eq!(outcome.deleted_ids, vec![ids[1], ids[3], ids[4]]);
-            assert_eq!((outcome.current_count, outcome.protected_count), (4, 3));
+            assert_eq!(outcome.current_count, 4);
             assert!(store.get(ids[6]).await.is_some());
             let outcome = store.trim_retention(1, &saved, 10).await.unwrap();
             assert_eq!(outcome.deleted_ids, vec![ids[6]]);
-            assert_eq!((outcome.current_count, outcome.protected_count), (3, 3));
+            assert_eq!(outcome.current_count, 3);
             let outcome = store.trim_retention(1, &saved, 10).await.unwrap();
             assert!(outcome.deleted_ids.is_empty());
             drop(lease);
+            drop(store);
+            fs::remove_dir_all(path).unwrap();
+        }
+
+        // The oldest went first, whatever the person had written on them.
+        #[tokio::test]
+        async fn retention_leaves_rows_with_a_note_or_a_color() {
+            let mut records = records(6);
+            records[0].user_note = Some("the order of somebody else".into());
+            records[2].color_tag = Some("red".into());
+            let ids: Vec<_> = records.iter().map(|record| record.id).collect();
+            let (store, path) = journal_store(records);
+            let none = HashSet::new();
+
+            let status = store.retention_status_details(&none, Some(1)).await;
+            assert_eq!((status.total_count, status.protected_count), (6, 2));
+            let outcome = store.trim_retention(4, &none, 10).await.unwrap();
+            assert_eq!(outcome.deleted_ids, [ids[1], ids[3]]);
+            let outcome = store.trim_retention(1, &none, 10).await.unwrap();
+            assert_eq!(outcome.deleted_ids, [ids[4], ids[5]]);
+            let status = store.retention_status_details(&none, Some(1)).await;
+            assert!(status.all_records_protected && !status.identity_conflict);
+
+            // Without its note a row is as any other, also when nothing comes in.
+            let notify = store.retention_notify();
+            while notify.notified().now_or_never().is_some() {}
+            store
+                .update_annotations(ids[0], None, Some(None))
+                .await
+                .unwrap();
+            assert!(notify.notified().now_or_never().is_some());
+            let outcome = store.trim_retention(1, &none, 10).await.unwrap();
+            assert_eq!(outcome.deleted_ids, [ids[0]]);
             drop(store);
             fs::remove_dir_all(path).unwrap();
         }
@@ -9802,7 +9843,7 @@ pub(crate) mod tests {
             assert!(!outcome.immediate_snapshot_required());
             let cleanup = cleanup.await.unwrap();
             assert!(cleanup.deleted_ids.is_empty());
-            assert_eq!((cleanup.current_count, cleanup.protected_count), (1, 1));
+            assert_eq!(cleanup.current_count, 1);
             assert_eq!(store.get(id).await.unwrap().id, id);
             assert!(rx.try_recv().is_err());
             drop(guard);
