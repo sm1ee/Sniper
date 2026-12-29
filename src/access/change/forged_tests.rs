@@ -532,7 +532,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
                 "application/json",
                 r#"{"query":"mutation Set($name: Name2026Input!) { set(name: $name) }","operationName":"Set","variables":{"name":"eve","pin":"4821","old_password":"fluffy"},"csrfToken":"9f8e7d6c5b4a"}"#,
             ),
-            "The write answers 200. Another site has to know csrfToken, old_password, pin.",
+            "The write answers 200. Another site has to know old_password, pin, csrfToken.",
             took,
         ),
         (

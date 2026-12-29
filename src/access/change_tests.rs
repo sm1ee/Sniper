@@ -1020,6 +1020,15 @@ fn a_value_that_stood_there_shows_no_write() {
     }
 }
 
+/// The name of the operation, which some apps send beside the variables, is on no page.
+#[test]
+fn only_the_variables_of_a_mutation_can_stand_in_a_look() {
+    let page = r#"{"email":"eve@example.com"}"#;
+    let sent = json!({ "query": "mutation Set($email: String) { set(email: $email) }", "id": "Set", "variables": { "email": "eve@example.com" } });
+    let (verdict, why, _) = judged([page; 3], &sent);
+    assert_eq!((verdict, why.as_deref()), (Outcome::Unclear, Some(STOOD)));
+}
+
 /// Each value that was sent was held to each one of the page, and both names were
 /// written anew each time: 600 KB took a minute.
 #[test]

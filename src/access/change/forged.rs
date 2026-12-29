@@ -222,20 +222,25 @@ pub(super) fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
     let query = url::form_urlencoded::parse(query.as_bytes());
     let query = query.map(|(name, value)| (name.into_owned(), value.into_owned()));
     let mut all: Vec<Leaf> = query.collect();
-    let (own, body) = (every_value(write), write.body_bytes());
-    if own.is_empty() && !body.is_empty() {
+    let (mut own, body) = (every_value(write), write.body_bytes());
+    let mut beside: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let asks = beside["query"].as_str().unwrap_or_default().to_string();
+    if let Some(all) = beside.as_object_mut().filter(|_| !asks.is_empty()) {
+        // A token can stand beside the variables.
+        let its = ["query", "variables", "operationName", "extensions"];
+        all.retain(|name, _| !its.contains(&&**name));
+        leaves("", &beside, &mut own);
+    } else if own.is_empty() && !body.is_empty() {
         let body = String::from_utf8_lossy(&body).into_owned();
         all.push(("the body".to_string(), body));
     }
     let plain = own.into_iter().map(|(name, value)| (name, plainly(&value)));
     all.extend(plain);
     // A mutation can have its values in its text.
-    let asks: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let asks = asks["query"].as_str().unwrap_or_default();
     if asks.trim_start().starts_with("mutation") {
-        all.retain(|(_, value)| value != asks);
+        all.retain(|(_, value)| *value != asks);
         // `$name: String` has a type there.
-        let its = ARGUMENT.captures_iter(asks);
+        let its = ARGUMENT.captures_iter(&asks);
         let its = its.filter(|it| !it[1].starts_with('$'));
         let its =
             its.filter_map(|it| Some((it[1].into(), it.get(2).or(it.get(3))?.as_str().into())));

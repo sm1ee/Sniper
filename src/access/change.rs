@@ -870,10 +870,9 @@ fn every_value(write: &EditableRequest) -> Vec<Leaf> {
             value.iter().for_each(|it| leaves(&name, it, &mut found));
         }
     } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
-        // Its text stands in no answer. A token can stand beside the variables.
-        let is_graphql = body["query"].is_string() && body["variables"].is_object();
-        if let Some(body) = body.as_object_mut().filter(|_| is_graphql) {
-            body.retain(|it, _| !matches!(&**it, "query" | "operationName" | "extensions"));
+        // Its text stands in no answer.
+        if body["query"].is_string() && body["variables"].is_object() {
+            body = body["variables"].take();
         }
         leaves("", &body, &mut found);
     } else if let Some(kind) = write.content_type() {
