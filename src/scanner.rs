@@ -373,6 +373,21 @@ impl ScannerFinding {
             .any(|prefix| self.rule_id.starts_with(prefix))
     }
 
+    /// What the agent reads in place of the evidence. No name tells a password
+    /// in a line of code or of a log.
+    pub fn kind_of_text(&self) -> Option<&str> {
+        let evidence = &self.evidence;
+        match self.title.as_str() {
+            _ if !self.rule_id.is_empty() => None,
+            "SQL query in HTML comment" => Some("SQL"),
+            "Server-side code in HTML comment" => Some("code of a server"),
+            "Log file exposed" if evidence.contains("] PHP ") => Some("log of PHP"),
+            "Log file exposed" if evidence.contains("] \"") => Some("access log"),
+            "Log file exposed" => Some("log of an app or a server"),
+            title => title.strip_suffix(" source code in response"),
+        }
+    }
+
     /// Says which password the finding is about.
     fn about(mut self, password: &str) -> Self {
         self.digest = digest(Uuid::nil(), &entity_decode(password));
@@ -828,6 +843,7 @@ struct FindingDedupKey {
 
 const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
 const INTERNAL_IP: &str = "Internal IP address detected in response";
+const EMAIL_ADDRESS: &str = "Email address in response";
 const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
 /// Findings of a password whose evidence is the name before it alone. Its digest
 /// tells it from another one.
@@ -994,7 +1010,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
             | credentials::PASSWORD_HASH
             | credentials::ONE_TIME,
         )
-        | ("info", "Email address in response") => endpoint(),
+        | ("info", EMAIL_ADDRESS) => endpoint(),
         // Each answer signs another link.
         ("disclosure", title) if signed::TITLES.contains(&title) => endpoint(),
         // As an earlier version saved it. Its detail names the file in the map too.
@@ -1077,25 +1093,27 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "Log file exposed",
 ];
 
-/// Whether a rule found a file, a secret, code or an error, whose answer has
-/// more secrets than those that a report could hide.
-pub(crate) fn is_of_a_file(finding: &ScannerFinding) -> bool {
+/// Whether a rule found what can stand beside passwords that nobody tells for
+/// one: a report of it has nothing of the body.
+pub(crate) fn can_have_passwords(finding: &ScannerFinding) -> bool {
     finding.rule_id.is_empty()
         && ["disclosure", "error", "info"].contains(&finding.category.as_str())
+        && !finding.title.starts_with("HTML comment contains")
 }
 
-/// Whether a rule says that the answer is a file, and not what stands in it.
-pub(crate) fn is_a_file(finding: &ScannerFinding) -> bool {
+/// Whether the rest of that answer is one of them too, whatever else is found in
+/// it: a file, a secret, code of the server, or an error. An address stands in
+/// any page.
+pub(crate) fn is_of_all_of_an_answer(finding: &ScannerFinding) -> bool {
     let title = finding.title.as_str();
-    is_of_a_file(finding)
-        && (title.contains(" source")
-            || title.ends_with(" exposed") && !title.ends_with("header exposed"))
-}
-
-/// The evidence as somebody reads it.
-pub(crate) fn evidence_of(finding: &ScannerFinding) -> &str {
-    let digest = finding.evidence.rfind(KEY_DIGEST);
-    &finding.evidence[..digest.unwrap_or(finding.evidence.len())]
+    can_have_passwords(finding)
+        && ![INTERNAL_IP, EMAIL_ADDRESS].contains(&title)
+        && (finding.category != "info"
+            || title.ends_with(" exposed") && !title.ends_with("header exposed")
+            || [" in response", " in HTML comment", " original source"]
+                .iter()
+                .any(|it| title.ends_with(it))
+            || title.starts_with("Firebase database"))
 }
 
 /// Whether a finding is of a comment in a page: an include directive, or
@@ -3170,14 +3188,16 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
         }
     }
     found.extend(whole);
-    found.extend(credentials::secrets(text, title));
     // Whatever a comment says about a password can be one.
     if let Some(word) = title.strip_prefix("HTML comment contains '") {
         let word = word.trim_end_matches('\'').as_bytes();
-        for (start, _) in text.match_indices("<!--") {
-            let end = text[start..].find("-->").unwrap_or(text.len() - start);
-            let said = find_ascii_ci(&text.as_bytes()[start..start + end], word);
-            found.extend(said.map(|it| start + it + word.len()..start + end));
+        for (open, _) in text.match_indices("<!--") {
+            let start = open + 4;
+            let end = text[start..].find("-->");
+            let end = end.map_or(text.len(), |end| start + end);
+            if let Some(at) = find_ascii_ci(&text.as_bytes()[start..end], word) {
+                found.extend([start..start + at, start + at + word.len()..end]);
+            }
         }
     }
     // A name and its password in the header of a request, or in a call of curl.
@@ -6609,7 +6629,7 @@ fn check_info_disclosure(
                 record,
                 Severity::Low,
                 "info",
-                "Email address in response",
+                EMAIL_ADDRESS,
                 format!(
                     "The answer has the email addresses of {} people.",
                     people.len()

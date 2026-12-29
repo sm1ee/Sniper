@@ -3,11 +3,11 @@
 //! And the files of the system, or the output of a command, that a request got
 //! out of it.
 
-use std::{cell::LazyCell, collections::HashSet, ops::Range, sync::LazyLock};
+use std::{cell::LazyCell, collections::HashSet, sync::LazyLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use regex::{Captures, Regex, RegexSet};
+use regex::{Regex, RegexSet};
 
 use super::{
     credentials, evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
@@ -780,15 +780,13 @@ fn named_source(
             let find = |sign: &Regex| {
                 let in_a_string = name.as_ref().and_then(|_| {
                     let mut strings = strings.iter();
-                    strings.find_map(|text| {
-                        Some((code_at(text, sign.find(text)?.range(), language), 0))
-                    })
+                    strings.find_map(|text| Some((code_at(text, sign.find(text)?.start()), 0)))
                 });
                 in_a_string.or_else(|| {
                     let mut signs = sign.find_iter(head);
                     let sign = signs.find(|it| !answer.is_quoted(it.range()))?;
                     let line = head[..sign.start()].matches('\n').count();
-                    Some((code_at(head, sign.range(), language), line))
+                    Some((code_at(head, sign.start()), line))
                 })
             };
             let [of_an_app, any] = &lines;
@@ -821,50 +819,11 @@ fn files_in_json(body: &str) -> Vec<String> {
     found
 }
 
-/// A piece of code as a finding shows it: from its sign on, up to where its tag
-/// ends. Of what stands between quotes only a path, a tag and what is of the
-/// sign itself stay, and no comment: any other can be a password.
-fn code_at(text: &str, sign: Range<usize>, language: &str) -> String {
-    // In some languages one `'` begins a comment, or a name.
-    static HIDDEN: LazyLock<[Regex; 2]> = LazyLock::new(|| {
-        [r"'(?:[^'\\]|\\.)*(?:'|\z)", r"'[^\n]*"].map(|single| {
-            let comments = r"/\*.*?(?:\*/|\z)|<!--.*?(?:-->|\z)|<%--.*?(?:--%>|\z)|//[^\n]*|(?m:^|\s)(?:#|--|;|%[^>\n])[^\n]*";
-            let strings = r#""""(?:.*?"""|.*)|'''(?:.*?'''|.*)|"(?:[^"\\]|\\.)*(?:"|\z)|`[^`]*(?:`|\z)|&quot;.*?(?:&quot;|\z)|&#0?39;.*?(?:&#0?39;|\z)"#;
-            // `<<<END`, `= q{...}`, `= %q(...)` and a number.
-            let others = r#"<<<?[-~]?["']?[A-Za-z_].*|[=(,]\s*(?:q[qwx]?\s*[{(\[|!/]|%)[^\n]*|\b\d{4,}\b"#;
-            Regex::new(&format!("(?s)({comments})|{strings}|{single}|{others}")).expect("valid code")
-        })
-    });
-    static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^.(?:\.{0,2}(?:/[a-z_.-]+){2,}/?|(?:[\w.-]*/)*[\w-]+\.(?:php\d?|phtml|inc|jspx?|aspx?|as[chm]x|cf[mc]|erb|html?|js|css|py|rb|pl|xml|sql|tpl|twig)|</?[a-z]\w*/?>|(?i:java|c#|vb|vbscript|jscript|javascript|text/html|utf-8)).$")
-            .expect("valid text")
-    });
-    let end = (sign.start + 2000).min(text.len());
-    let text = &text[sign.start..next_char_boundary(text, end)];
-    let to = match language {
-        // Its passwords stand between no quotes.
-        "Shell" if text.starts_with("#!") => text.find('\n'),
-        "Shell" => Some(sign.len()),
-        _ => ["?>", "%>"]
-            .iter()
-            .filter_map(|it| Some(text.find(it)? + 2))
-            .min(),
-    };
-    let text = &text[..to.unwrap_or(text.len())];
-    let single = usize::from(["ASP", "Rust", "Visual Basic"].contains(&language));
-    let shown = HIDDEN[single].replace_all(text, |it: &Captures| {
-        let (whole, at) = (&it[0], it.get(0).expect("whole match").range());
-        if it.get(1).is_some() {
-            return whole[..whole.len() - whole.trim_start().len()].to_string();
-        }
-        let is_of_the_sign = at.start < sign.len() && at.end >= sign.len();
-        if is_of_the_sign || PLAIN.is_match(whole) {
-            return whole.to_string();
-        }
-        let quote = &whole[..usize::from(whole.starts_with(['"', '\'', '`']))];
-        format!("{quote}...{quote}")
-    });
-    truncate_evidence(shown.trim(), 120)
+/// A piece of code from its sign on, as the person sees it. The agent and a
+/// report have none of it.
+fn code_at(text: &str, sign: usize) -> String {
+    let end = next_char_boundary(text, (sign + 200).min(text.len()));
+    truncate_evidence(text[sign..end].trim(), 120)
 }
 
 fn rot13(text: &str) -> String {
@@ -1082,7 +1041,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
             Some((language, sign)) => {
                 let shown = match file.len() == body.len() {
                     // ROT13 keeps the length.
-                    true => code_at(&file, sign.range(), language),
+                    true => code_at(&file, sign.start()),
                     false => format!("{}...", &body[at..at + 20]),
                 };
                 Some(source(
@@ -1117,7 +1076,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
                     let sign = sign.find(file).filter(|it| it.start() == 0)?;
                     Some((language, sign))
                 })?;
-                let shown = code_at(file, sign.range(), language);
+                let shown = code_at(file, sign.start());
                 Some(source(record, language, asked.clone(), &shown, 0))
             }));
         }
@@ -1190,7 +1149,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     }
     if let Some((language, sign)) = code {
         let line = body[..sign.start()].matches('\n').count();
-        let shown = code_at(body, sign.range(), language);
+        let shown = code_at(body, sign.start());
         findings.push(source(record, language, asked.clone(), &shown, line));
     } else if body.contains("<!--") {
         if let Some(m) = SERVER_SIDE_INCLUDE
@@ -2066,7 +2025,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_of_source_code_says_what_brought_it_and_no_secret() {
+    fn a_finding_of_source_code_says_its_language_and_what_brought_it() {
         let code = "<?php $db = mysqli_connect('db01', 'shop', 'made-up-word'); $pass = 'made-up-word'; $config['db_pass'] = \"made-up-word\";";
         let filter = "/a?page=php://filter/convert.base64-encode/resource=a";
         let base64 = STANDARD.encode(code);
@@ -2079,43 +2038,6 @@ mod tests {
             ("/static../settings.py", "text/plain", python, true),
             (filter, "text/html", &base64, true),
             ("/a?file=a.php", "application/json", &string, true),
-            // Without quotes, behind a type, and in another kind of quotes.
-            (
-                "/a?f=../a.sh",
-                "text/plain",
-                "#!/bin/sh\nexport DB_PASS=made-up-word\n",
-                true,
-            ),
-            (
-                "/a?f=../a.sh",
-                "text/plain",
-                "export DB_PASS=made-up-word\n",
-                true,
-            ),
-            (
-                "/a?f=../a.ts",
-                "text/plain",
-                "export const password: string = 'made-up-word'\n",
-                true,
-            ),
-            (
-                "/a?f=../a.ts",
-                "text/plain",
-                "export const DB_PASSWORD = `made-up-word`\n",
-                true,
-            ),
-            (
-                "/a?f=../a.rs",
-                "text/plain",
-                "pub const PASSWORD: &str = \"made-up-word\";\n",
-                true,
-            ),
-            (
-                "/a?f=../a.clj",
-                "text/plain",
-                "(ns shop.db) (def password \"made-up-word\")\n",
-                true,
-            ),
         ] {
             let found = listed(&record(path, kind, body.as_bytes()));
             let severity = if brought {
@@ -2128,16 +2050,13 @@ mod tests {
                 found[0].detail.ends_with("of the request brought it."),
                 brought
             );
-            assert!(
-                !found[0].evidence.contains("made-up"),
-                "{}",
-                found[0].evidence
-            );
-            assert!(
-                !found[0].evidence.contains(&base64),
-                "{}",
-                found[0].evidence
-            );
+            // The agent has no line of it, as nobody tells a password there.
+            let language = if path.contains(".py") {
+                "Python"
+            } else {
+                "PHP"
+            };
+            assert_eq!(found[0].kind_of_text(), Some(language), "{path}");
         }
     }
 
@@ -2253,19 +2172,6 @@ mod tests {
                 (rot13, "application/json", &json, php),
                 ("/a", "application/json", &json, ""),
             ]);
-        }
-    }
-
-    #[test]
-    fn a_password_at_the_end_of_what_is_read_is_not_shown() {
-        let first = "a".repeat(150);
-        for length in 0..60 {
-            let code = format!(
-                "<?php $password = '{first}'; $a = '{}'; $b = 'mysql://shop:made-up-9@db01/a';",
-                "b".repeat(length)
-            );
-            let found = listed(&record("/a.php", "text/html", code.as_bytes()));
-            assert!(!found[0].evidence.contains("made"), "{}", found[0].evidence);
         }
     }
 

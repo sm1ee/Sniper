@@ -15,7 +15,7 @@ use super::{
     contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
     is_binary_body, javascript_or_css_response, make_finding, next_char_boundary,
     password_value_looks_like_secret, previous_char_boundary, quoted::Answer, request_names,
-    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder, signed,
+    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder,
     stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
@@ -733,61 +733,6 @@ pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
     found.extend(secret_fields(text));
     found.extend(secret_cells(text));
     found
-}
-
-/// Where a text has the secrets that a finding of this title is about.
-pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
-    // The other parts of an RSA key are enough to make `d`.
-    static PARTS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""(?:d|k|p|q|dp|dq|qi)"\s*:\s*"([A-Za-z0-9_-]{20,}=*)"#).expect("valid parts")
-    });
-    // In an address, in JSON and in a field of a form.
-    static SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:sig|[\w-]*signature)(?:=|"\s*(?::|value=)\s*")([^&\s"'<>\\]{8,})"#)
-            .expect("valid signature")
-    });
-    // The value of a field that hides its text, or whose name says so.
-    static OF_A_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        let says = r#"(?:pass|pwd|secret|token|nonce|key)"#;
-        let value = r#"value\s*=\s*["']?([^"'<>]+)"#;
-        Regex::new(&format!(
-            r#"(?i)<input\s(?:[^<>]{{0,600}}{says}[^<>]{{0,600}}\s{value}|(?:[^<>]{{0,600}}\s)?{value}[^<>]{{0,600}}{says})"#
-        ))
-        .expect("valid field")
-    });
-    let of = |pattern: &Regex, groups: &[usize]| {
-        let mut found = Vec::new();
-        for it in pattern.captures_iter(text) {
-            found.extend(
-                groups
-                    .iter()
-                    .filter_map(|group| Some(it.get(*group)?.range())),
-            );
-        }
-        found
-    };
-    match title {
-        PASSWORD_HASH => [
-            of(&HASH, &[2, 3]),
-            secret_fields(text),
-            of(&OF_A_FIELD, &[1, 2]),
-        ]
-        .concat(),
-        ONE_TIME => of(&NAMED, &[4, 5]),
-        BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
-        PRIVATE_JWK => of(&PARTS, &[1]),
-        IN_XML | VPN_KEY => secret_fields(text),
-        IN_A_SETTING => named_beside(text).map(|it| it.1).collect(),
-        IN_A_FORM => of(&OF_A_FIELD, &[1, 2]),
-        OF_A_COMMAND => {
-            let commands = passwords_of_commands(text).into_iter();
-            commands.map(|it| it.1).collect()
-        }
-        IN_BASE64 => of(&KEY_IN_BASE64, &[1]),
-        IN_A_MAP => of(&IN_CODE, &[2]),
-        _ if signed::TITLES.contains(&title) => of(&SIGNATURE, &[1]),
-        _ => Vec::new(),
-    }
 }
 
 pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
@@ -2348,8 +2293,6 @@ mod tests {
             for kind in [XML, "application/octet-stream"] {
                 assert_eq!(titles(kind, &body, WORD), [IN_XML], "{body}");
             }
-            let hidden = secrets(&body, IN_XML);
-            assert!(hidden.iter().any(|it| body[it.clone()] == *WORD), "{body}");
             for kept in [
                 format!("<a><!-- {body} --></a>"),
                 format!("<post><body><![CDATA[I use {}]]></body></post>", body.replace("<![CDATA[", "").replace("]]>", "")),
@@ -2488,13 +2431,6 @@ mod tests {
         for (kind, body, due) in rows {
             let due: &[&str] = if due.is_empty() { &[] } else { &[due] };
             assert_eq!(titles(kind, body, "Birch"), due, "{body}");
-            for title in due {
-                let hidden = secrets(body, title);
-                assert!(!hidden.is_empty(), "{title}: {body}");
-                let is_hidden = |at| hidden.iter().any(|it| it.contains(&at));
-                let mut shown = body.match_indices("Birch").map(|it| it.0);
-                assert!(shown.all(is_hidden), "{title}: {body}");
-            }
         }
     }
 
@@ -2732,9 +2668,6 @@ mod tests {
             let found = listed(&body);
             assert_eq!(found.len(), 1, "{code}");
             assert_eq!(found[0].evidence, name, "{code}");
-            let hidden = secrets(&body, IN_A_MAP);
-            assert_eq!(hidden.len(), 1, "{code}");
-            assert!([value, "Birch-Canoe17"].contains(&&body[hidden[0].clone()]));
             // Not in the code of a library, nor in that of a test.
             for file in [
                 "webpack://shop/./node_modules/a/i.js",
@@ -2897,8 +2830,6 @@ mod tests {
             let key = STANDARD.encode(format!("{begins}{}", "bWFkZS11cA".repeat(40)));
             let file = format!("CLUSTER: shop\nKUBELET_KEY: {key}\nZONE: a\n");
             assert_eq!(titles("text/plain", &file, &key[..30]), [IN_BASE64]);
-            let hidden = secrets(&file, IN_BASE64);
-            assert_eq!(hidden.len(), 1, "{file}");
             let page = format!("<pre>{file}</pre>");
             assert_eq!(titles(HTML, &page, "-"), [""; 0]);
             let short = format!("KUBELET_KEY: {}...\n", &key[..60]);
@@ -2924,8 +2855,6 @@ mod tests {
             (JSON, json!({ "result": { "text": file } }).to_string()),
         ] {
             assert_eq!(titles(kind, &body, KEY), [VPN_KEY], "{body}");
-            let hidden = secrets(&body, VPN_KEY);
-            assert_eq!(&body[hidden[0].clone()], KEY);
         }
         for (kind, body) in [
             ("text/plain", file.replace("Private", "Public")),

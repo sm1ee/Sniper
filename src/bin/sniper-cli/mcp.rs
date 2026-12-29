@@ -1643,6 +1643,7 @@ impl Tools {
             Err(_) => "its request is no longer in HTTP".to_string(),
         };
         let returned = finding.title.strip_suffix(" comes back unescaped");
+        let kind = finding.kind_of_text();
         // The check of a cookie's flags quotes its whole header.
         let evidence = match finding.rule_id.is_empty() && finding.category == "cookie" {
             true => mask("set-cookie", &finding.evidence, &|value| {
@@ -1653,6 +1654,10 @@ impl Tools {
                 let count = finding.evidence.chars().count();
                 format!("({count} characters of the page. Read the response to see it.)")
             }
+            _ if kind.is_some() => format!(
+                "({}. Read the response to see it.)",
+                kind.unwrap_or_default()
+            ),
             false => actions::shown_evidence(
                 !finding.rule_id.is_empty(),
                 finding

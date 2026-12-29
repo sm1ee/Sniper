@@ -33,8 +33,8 @@ const LINES: usize = 30;
 const BESIDE: usize = 2;
 /// Stands for lines that are left out.
 const CUT_OUT: &str = "[...]";
-/// How the text begins that stands for a body that is none.
-const BINARY: &str = "[binary body, ";
+/// Stands for a body that can have more secrets than anybody finds.
+const LEFT_OUT: &str = "[The body is left out: it can have passwords.]";
 /// Bytes of a line. A page can be one line.
 const LINE: usize = 400;
 /// Bytes of a request's body, and of a response's on either side of the bug.
@@ -135,6 +135,7 @@ async fn markdown(
         titles.extend(also.iter().map(|it| it.title.clone()));
         titles.sort();
         titles.dedup();
+        let size = record.response.as_ref().map_or(0, |it| it.body_size);
         let response = record.response.as_mut();
         // Whether the line of the finding is still that line. `&` reads both.
         let is_as_scanned =
@@ -156,60 +157,51 @@ async fn markdown(
                 .or_else(|| scanner::infer_finding_location(&record, finding))
                 .filter(|location| location.side == "response");
             let line = location.as_ref().and_then(|location| location.line);
-            let mut was_at = place(&text, line.unwrap_or(1), finding);
-            // Nobody finds each secret in a file, so of one it shows what the
-            // finding has, and no more. What the agent or a person quotes can
-            // have one, so theirs shows what a rule has of the file.
-            let file = also.iter().find(|it| scanner::is_a_file(it));
-            let evidence = match file {
-                _ if scanner::is_of_a_file(finding) => Some(scanner::evidence_of(finding)),
-                Some(file) if finding.outlives_rescan() => Some(scanner::evidence_of(file)),
-                // Of a header, a rule says what stands nowhere.
-                Some(_) => Some(&*finding.evidence).filter(|it| text[start..].contains(it)),
-                None => None,
-            };
-            let is_a_file = file.is_some() || scanner::is_of_a_file(finding);
-            let is_cut = is_a_file && start < text.len() && !text[start..].starts_with(BINARY);
-            if is_cut {
-                let evidence = evidence.unwrap_or_default();
-                let is_elsewhere =
-                    text[..start].contains(evidence) || record.path.contains(evidence);
-                let evidence = if is_elsewhere { "" } else { evidence }.to_string();
-                text.replace_range(start.., &evidence);
-            }
-            if is_a_file {
-                was_at = start;
-            }
-            // Of all of a body: its first line can say what a table has.
-            let secrets = scanner::named(&text[start..]);
-            let at = keep_around(&mut text, start, was_at);
-            let [from, to] = [text[start..].starts_with(CUT), text.ends_with(CUT)].map(|is_cut| {
-                if is_cut {
-                    CUT.len_utf8()
-                } else {
-                    0
+            let mut shows = if location.is_some() { " shows it" } else { "" }.to_string();
+            // Nobody finds each secret of a file, so its report has no line of it.
+            let is_left_out = start < text.len()
+                && (scanner::can_have_passwords(finding)
+                    || also.iter().any(scanner::is_of_all_of_an_answer));
+            let shown = if is_left_out {
+                let above = text[..start].matches('\n').count();
+                if let Some(line) = line.filter(|line| *line > above) {
+                    shows += &format!(" in line {} of its body", line - above);
                 }
-            });
-            let kept = start + from..text.len() - to;
-            // As it was, or `hide` takes away the name that a value has.
-            let mut shown = hide(text, start, &titles).await.into_bytes();
-            for secret in secrets {
-                let place = |it: usize| (start + it + at).saturating_sub(was_at);
-                let from = place(secret.start).max(kept.start);
-                let to = place(secret.end).min(kept.end);
-                if from < to {
-                    shown[from..to].fill(0);
+                shows += &format!(" ({size} bytes)");
+                text.truncate(start);
+                let head = hide(text, start, &titles).await;
+                format!("{}\n\n{LEFT_OUT}", beside(&head, head.len(), 0))
+            } else {
+                let was_at = place(&text, line.unwrap_or(1), finding);
+                // Of all of a body: its first line can say what a table has.
+                let secrets = scanner::named(&text[start..]);
+                let at = keep_around(&mut text, start, was_at);
+                let [from, to] =
+                    [text[start..].starts_with(CUT), text.ends_with(CUT)].map(|is_cut| {
+                        if is_cut {
+                            CUT.len_utf8()
+                        } else {
+                            0
+                        }
+                    });
+                let kept = start + from..text.len() - to;
+                // As it was, or `hide` takes away the name that a value has.
+                let mut shown = hide(text, start, &titles).await.into_bytes();
+                for secret in secrets {
+                    let place = |it: usize| (start + it + at).saturating_sub(was_at);
+                    let from = place(secret.start).max(kept.start);
+                    let to = place(secret.end).min(kept.end);
+                    if from < to {
+                        shown[from..to].fill(0);
+                    }
                 }
-            }
-            let shown = String::from_utf8(shown).expect("whole letters");
-            rest += &format!(
-                "\n2. The response{}:\n\n{}",
-                if location.is_some() { " shows it" } else { "" },
-                fenced(&match finding.outlives_rescan() && !is_a_file {
+                let shown = String::from_utf8(shown).expect("whole letters");
+                match finding.outlives_rescan() {
                     true => around(&shown, at),
-                    false => beside(&shown, start, at, is_cut),
-                }),
-            );
+                    false => beside(&shown, start, at),
+                }
+            };
+            rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
         }
     }
     if let Some(last) = finding.check.as_ref().and_then(|check| check.last.as_ref()) {
@@ -283,7 +275,7 @@ fn read_body(message: &mut MessageRecord) -> bool {
     let text = message.text().filter(|text| !text.contains('\0'));
     let mut text = match text {
         Some(text) => text.into_owned(),
-        None => format!("{BINARY}{} bytes]", message.body_size),
+        None => format!("[binary body, {} bytes]", message.body_size),
     };
     text.extend(message.preview_truncated.then_some(CUT));
     message.body_preview = text;
@@ -363,33 +355,30 @@ fn around(text: &str, at: usize) -> String {
     shown.join("\n")
 }
 
-/// The status, the headers, and the lines of the body beside a place in it: all
-/// that there are where it `is_cut` already.
-fn beside(text: &str, body: usize, at: usize, is_cut: bool) -> String {
+/// The status, the headers, and the lines of the body beside a place in it.
+fn beside(text: &str, body: usize, at: usize) -> String {
     let head = text[..body].trim_end().split('\n');
     let mut shown: Vec<_> = head.map(|line| cut_line(line, 0)).collect();
-    if body == text.len() && !is_cut {
+    if body == text.len() {
         return shown.join("\n");
     }
     shown.push(String::new());
     let lines: Vec<_> = text[body..].lines().collect();
     let place = text[body..at.max(body)].matches('\n').count();
     let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1);
-    let (from, to) = match () {
-        _ if is_cut => (0, lines.len()),
-        // What stands in a header needs none of the body.
-        _ if at < body => (0, 0),
-        _ => (
+    // What stands in a header needs none of the body.
+    let (from, to) = match at < body {
+        true => (0, 0),
+        false => (
             place.saturating_sub(BESIDE),
             lines.len().min(place + BESIDE + 1),
         ),
     };
-    shown.extend((is_cut || from > 0).then(|| CUT_OUT.into()));
+    shown.extend((from > 0).then(|| CUT_OUT.into()));
     for (index, line) in lines.iter().enumerate().take(to).skip(from) {
         shown.push(cut_line(line, if index == place { column } else { 0 }));
     }
-    let is_more = to < lines.len() || is_cut && !lines.is_empty();
-    shown.extend(is_more.then(|| CUT_OUT.into()));
+    shown.extend((to < lines.len()).then(|| CUT_OUT.into()));
     shown.join("\n")
 }
 
@@ -706,144 +695,34 @@ Check the owner.
     async fn a_report_says_where_a_secret_is_and_not_the_secret() {
         let (state, session) = fixture().await;
         // Split so secret scanning does not take a test sample for a leaked key.
-        let github = concat!("ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
-        let slack = concat!("xoxb", "-112233445566-a1B2c3D4e5F6");
-        let line = "Qm9vCg7xYz3Kq8Lw".repeat(4);
-        let [begin, end] = ["BEGIN", "END"].map(|at| format!("-----{at} EC PRIVATE KEY-----"));
+        let github = concat!("ghp", "_zQWBuTSOoRi4A9spHcVY5ncnsDkxkJ0mLq17");
         let jwt = concat!(
             "eyJhbGciOiJIUzI1NiJ9",
             ".eyJzdWIiOiI3In0",
             ".c2lnbmF0dXJlLXRlc3Q"
         );
+        let left_out = |line: &str| {
+            format!("shows it{line} of its body (SIZE bytes):\n\n```http\nHTTP/1.1 200\ncontent-type: text/plain\n\n{LEFT_OUT}\n```\n")
+        };
         for (title, evidence, page, shown) in [
             (
                 "GitHub Personal Access Token detected in response",
                 github,
-                format!("const a=1,t=\"{github}\";\nconst u='{slack}';"),
-                "const a=1,t=\"ghp_[hidden]\";\nconst u='xoxb[hidden]';".to_string(),
+                format!("const a=1;\nconst t=\"{github}\", b='kettle';"),
+                left_out(" in line 2"),
             ),
             // The agent writes one of its own, and can quote it.
             (
                 "The script has a token",
                 "const a",
-                format!("const a=1,t=\"{github}\";"),
-                "const a=1,t=\"ghp_[hidden]\";".to_string(),
-            ),
-            (
-                "Private Key detected in response",
-                &begin,
-                format!("one\n{begin}\n{line}\n{line}\n{end}\ntwo"),
-                format!("one\n{begin}\n[hidden]\n{end}\ntwo"),
-            ),
-            (
-                "Google Cloud service account key detected in response",
-                &begin,
-                format!("k(\"{begin}\\n{line}\\n{end}\")"),
-                format!("k(\"{begin}\\n[hidden]\\n{end}\")"),
-            ),
-            (
-                "Resident registration number in response",
-                "******-1******",
-                "<td>900101-1234568</td>\n<td>020202-3456789</td>".to_string(),
-                "<td>[hidden]-[hidden]</td>\n<td>[hidden]-[hidden]</td>".to_string(),
-            ),
-            (
-                "Connection string with password detected in response",
-                "Server=db",
-                "Server=db.example.com;User ID=sa;Password=Sunshine2Sunshine2;Encrypt=True"
-                    .to_string(),
-                "Server=db.example.com;User ID=sa;Password=[hidden];Encrypt=True".to_string(),
-            ),
-            (
-                "MongoDB connection string detected in response",
-                "mongodb://",
-                "uri: 'mongodb://app:pw@db.example.com/shop', pool: 5".to_string(),
-                "uri: 'mong[hidden]', pool: 5".to_string(),
-            ),
-            (
-                "Password detected in response",
-                "password",
-                "{\"password\":\"correct horse 9 battery\",\"id\":1}".to_string(),
-                "{\"password\":\"[hidden]\",\"id\":1}".to_string(),
-            ),
-            (
-                "Azure Storage/SAS Key detected in response",
-                "AccountKey",
-                format!("AccountName=shop;AccountKey={line};x"),
-                "AccountName=shop;AccountKey=Qm9v[hidden];x".to_string(),
+                format!("const a=1,t=\"{github}\", b='kettle';"),
+                left_out(" in line 1"),
             ),
             (
                 "JWT without expiration",
                 jwt,
                 format!("{{\"access\":\"{jwt}\"}}"),
-                "{\"access\":\"eyJh[hidden]\"}".to_string(),
-            ),
-            (
-                "One-time code or reset link in the answer",
-                "\"otp\":\"",
-                format!(
-                    "{{\"otp\":\"482913\",\"smsCode\":482913,\"resetLink\":\"https://example.com/r/{}\"}}",
-                    &line[..20]
-                ),
-                "{\"otp\":\"[hidden]\",\"smsCode\":[hidden],\"resetLink\":\"[hidden]\"}"
-                    .to_string(),
-            ),
-            (
-                "Password hash in response",
-                "\"passwordHash\":\"$2b$",
-                format!(
-                    "[{{\"id\":7,\"passwordHash\":\"$2b$12${}\"}},{{\"password_hash\":\"{}\"}}]",
-                    &line[..53],
-                    "9f86d081".repeat(8)
-                ),
-                "[{\"id\":7,\"passwordHash\":\"[hidden]\"},{\"password_hash\":\"[hidden]\"}]"
-                    .to_string(),
-            ),
-            (
-                "Basic credentials in response",
-                "btoa(\"svc:",
-                "x=btoa(\"svc:Nq72kLm0xZ\");h['Authorization']='Basic c3ZjOk5xNzJrTG0weFo='"
-                    .to_string(),
-                "x=btoa(\"svc:[hidden]\");h['Authorization']='Basic [hidden]'".to_string(),
-            ),
-            // The other parts of an RSA key are enough to make `d`.
-            (
-                "Private key of a JWK in response",
-                "\"d\":\"Qm9v",
-                ["n", "d", "p", "q", "dp", "dq", "qi", "k"]
-                    .map(|part| format!("\"{part}\":\"{line}\""))
-                    .join(",\n"),
-                format!("\"n\":\"{line}\",\n")
-                    + &["d", "p", "q", "dp", "dq", "qi", "k"]
-                        .map(|part| format!("\"{part}\":\"[hidden]\""))
-                        .join(",\n"),
-            ),
-            (
-                "Azure link can change a whole container",
-                "sp=rwdl&sr=c&sig=",
-                format!(
-                    "{{\"href\":\"https://example.com/docs?sp=rwdl&sr=c&sig={}%3D&a=1\"}}",
-                    &line[..40]
-                ),
-                "{\"href\":\"https://example.com/docs?sp=rwdl&sr=c&sig=[hidden]&a=1\"}"
-                    .to_string(),
-            ),
-            // The policy works with its signature alone.
-            (
-                "Upload policy allows any file name",
-                "eyJleHBpcmF0aW9u",
-                format!(
-                    "{{\"policy\":\"eyJleHBpcmF0aW9u\",\"signature\":\"{line}\",\n\"x-amz-signature\": \"{line}\"}}<input name=\"signature\" value=\"{line}\">"
-                ),
-                "{\"policy\":\"eyJleHBpcmF0aW9u\",\"signature\":\"[hidden]\",\n\"x-amz-signature\": \"[hidden]\"}<input name=\"signature\" value=\"[hidden]\">"
-                    .to_string(),
-            ),
-            // It signs nobody in.
-            (
-                "Internal IP address detected in response",
-                "10.1.2.3",
-                "{\"host\":\"10.1.2.3\"}".to_string(),
-                "{\"host\":\"10.1.2.3\"}".to_string(),
+                "\n\n{\"access\":\"eyJh[hidden]\"}\n```\n".to_string(),
             ),
         ] {
             let answer = message(&[("content-type", "text/plain")], page.as_bytes());
@@ -854,8 +733,9 @@ Check the owner.
             })
             .await;
             let (_, report) = report_of(&state, &[id]).await;
-            let answer = format!("\ncontent-type: text/plain\n\n{shown}\n```\n");
-            assert!(report.contains(&answer), "{title}: {report}");
+            let shown = shown.replace("SIZE", &page.len().to_string());
+            assert!(report.contains(&shown), "{title}: {report}");
+            assert!(!report.contains("kettle"), "{title}: {report}");
             assert!(report.contains("It has `ghp_[hidden]`."), "{report}");
             assert!(report.contains("are replaced with `[hidden]`"), "{report}");
         }
@@ -895,80 +775,82 @@ Check the owner.
         reports
     }
 
-    /// Nobody finds each password in a file that a server gave out. What stands
-    /// between the marks is in no report of it.
+    /// Nobody finds each password in a file that a server gave out, so what
+    /// stands between the marks is in no report of it.
     #[tokio::test]
-    async fn a_report_of_a_file_shows_what_was_found_and_not_the_file() {
-        for (title, path, kind, body, shown) in [
+    async fn a_report_of_what_can_have_passwords_has_nothing_of_the_body() {
+        for (title, path, kind, body) in [
             (
                 ".env file exposed",
                 "/.env",
                 "text/plain",
                 "APP_ENV=production\nDB_PASSWORD=«kettleBirch»\nUNLOCK=«cedarCup»\nAPP_KEY=x\n",
-                "",
             ),
             (
                 "Database dump exposed",
                 "/shop.sql",
                 "text/plain",
                 "-- PostgreSQL database dump\n\nCOPY public.users (id, name, password) FROM stdin;\n1\tann\t«cedarCup»\n\\.\nINSERT INTO users VALUES (1,'ann','«kettle»');\n",
-                "-- PostgreSQL database dump",
             ),
             (
                 "Settings of a network device exposed",
                 "/router.cfg",
                 "text/plain",
                 "Current configuration : 1200 bytes\nversion 15.2\nhostname edge-r1\nenable password «kettle»\nsnmp-server community «private» RO\n",
-                "",
             ),
             (
-                "History of a shell exposed",
-                "/.bash_history",
+                "Log file exposed",
+                "/logs/access.log",
                 "text/plain",
-                "cd /srv\nmyvault unlock «kettle»\nsudo systemctl restart nginx\nls -la\nmysql -u root -p«made-up» shop\n",
-                "",
+                "203.0.113.7 - - [29/Dec/2026:08:00:00 +0000] \"GET /reset-password/«9f86d081884c7d659a2feaa0c55ad015» HTTP/1.1\" 200 12\n203.0.113.7 - - [29/Dec/2026:08:00:01 +0000] \"GET /login?user=ann&pw=«Vh7-Lantern-39» HTTP/1.1\" 200 12\n203.0.113.7 - - [29/Dec/2026:08:00:02 +0000] \"GET / HTTP/1.1\" 200 12\n",
             ),
             (
-                "PHP source code in response",
-                "/config.php.bak",
+                "ASP source code in response",
+                "/inc/db.asp.bak",
                 "text/plain",
-                "<?php\n// pw: «kettle»\nrequire '../db.php';\nftp_login($c, \"«ann»\", \"«cedarCup»\");\n$kennwort = '«teapot»';\n",
-                "<?php\n\nrequire '../db.php';\nftp_login($c, \"...\", \"...\");\n$kennwort = '[hidden]';",
-            ),
-            (
-                "Internal IP address detected in response",
-                "/api/config",
-                "application/json",
-                "{\"host\":\"10.1.2.3\",\"unlock\":\"«kettleBirch»\"}",
-                "10.1.2.3",
+                "<%\nDim path, dbPass\npath = \"C:\\inetpub\\data\\\"\ndbPass = \"«Vh7-Lantern-39»\"\nSet conn = Server.CreateObject(\"ADODB.Connection\")\n%>",
             ),
             (
                 "Password in a setting in response",
                 "/api/variables",
                 "application/json",
                 "[{\"name\":\"DB_PASSWORD\",\"value\":\"«Made-Up-9»\"},{\"name\":\"UNLOCK\",\"value\":\"«kettle»\"}]",
-                "",
             ),
             (
                 "Passwords in a table in response",
                 "/users.csv",
                 "text/csv",
                 "id,email,password,unlock\n1,ann@example.com,«Made-Up-7Q»,«kettle»\n",
-                "",
             ),
             (
                 "Password of a command in response",
                 "/job/7/log",
                 "text/plain",
                 "+ docker login -u ci -p «Made-Up-7Q» r.example.com\n+ ./deploy «kettle»\n",
-                "",
             ),
             (
-                "HTML comment contains 'password'",
+                "Server-side code in HTML comment",
                 "/a",
                 "text/html",
-                "<p>a</p><!-- the admin password is «kettle» --><p>b</p>",
-                "<!-- the admin password[hidden]-->",
+                "<p>a</p><!-- $db = mysqli_connect(\"localhost\",\"shop\",\"«Vh7-Lantern-39»\",\"shop\"); --><p>b</p>",
+            ),
+            (
+                "SQL query in HTML comment",
+                "/a",
+                "text/html",
+                "<p>a</p><!-- INSERT INTO users (name, pw) VALUES ('admin', '«Vh7-Lantern-39»'); --><p>b</p>",
+            ),
+            (
+                "Internal IP address detected in response",
+                "/api/config",
+                "application/json",
+                "{\"host\":\"10.1.2.3\",\"unlock\":\"«kettleBirch»\"}",
+            ),
+            (
+                "Directory listing enabled",
+                "/dl/",
+                "text/html",
+                "<html><head><title>Index of /dl</title></head><body><h1>Index of /dl</h1><a href=\"?unlock=«kettleBirch»\">Name</a><a href=\"../\">Parent Directory</a></body></html>",
             ),
         ] {
             let mut parts = body.split(['«', '»']).enumerate();
@@ -977,27 +859,28 @@ Check the owner.
             let reports = reports_of(path, kind, body.as_bytes()).await;
             let (_, response) = (reports.iter().find(|it| it.0 == title))
                 .unwrap_or_else(|| panic!("{title}: {reports:?}"));
-            let head = format!("HTTP/1.1 200\ncontent-type: {kind}\n\n[...]");
-            assert!(response.starts_with(&head), "{title}: {response}");
-            assert!(response.ends_with("\n[...]"), "{title}: {response}");
-            assert!(response.contains(shown), "{title}: {response}");
+            let due = format!("HTTP/1.1 200\ncontent-type: {kind}\n\n{LEFT_OUT}");
+            assert_eq!(*response, due, "{title}");
             for (_, secret) in secrets {
                 assert!(!format!("{reports:?}").contains(secret), "{reports:?}");
             }
         }
-    }
-
-    /// Its name is in the address, and nothing of it can be shown.
-    #[tokio::test]
-    async fn a_report_of_an_archive_has_no_line_of_it() {
+        // Nor has one of an archive.
         let zip = b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x08\0\0\0shop.sql";
         let reports = reports_of("/backup-2026-12-29.zip", "application/zip", zip).await;
-        let [(_, response)] = &reports[..] else {
-            panic!("{reports:?}");
-        };
+        let due = format!("HTTP/1.1 200\ncontent-type: application/zip\n\n{LEFT_OUT}");
+        assert_eq!(reports, [("Archive of the app exposed".into(), due)]);
+    }
+
+    /// Another word than those of a rule can be the password.
+    #[tokio::test]
+    async fn a_report_of_a_comment_has_its_word_alone() {
+        let page = "<p>a</p>\n<!-- login ann / Vh7-Lantern-39 (admin) -->\n<p>b</p>";
+        let reports = reports_of("/a", "text/html", page.as_bytes()).await;
+        let due = "HTTP/1.1 200\ncontent-type: text/html\n\n<p>a</p>\n<!--[hidden]admin[hidden]-->\n<p>b</p>";
         assert_eq!(
-            response,
-            "HTTP/1.1 200\ncontent-type: application/zip\n\n[binary body, 38 bytes]"
+            reports,
+            [("HTML comment contains 'admin'".into(), due.into())]
         );
     }
 
@@ -1051,7 +934,7 @@ Check the owner.
             "<table><tr><th>Password</th><td>«kettle»</td></tr><tr><th>Name</th><td>ann</td></tr></table>",
             "<a><user>ann</user><password>«made up»</password><Token>«a»</Token></a>",
             "<add key=\"ApiSecret\" value=\"«made-up»\" />\n<machineKey validationKey=\"«made-up»\" />",
-            "id,name,password\n1,Ann,«made-up-7Q»\n2,Bob,«sunshine»\n3,\"Carl, C\",\"«a,\"\"b»\"\n4,Dan,«1»\n5,Eve,\n6,Finn",
+            "id,name,password\n1,Ann,«kettle»\n2,Bob,«sunshine»\n3,\"Carl, C\",\"«a,\"\"b»\"\n4,Dan,«1»\n5,Eve,\n6,Finn",
             "login;pwd_hash;role\nann;«made up»;admin",
             r#"[{"name":"DB_HOST","value":"db01"},{"name":"DB_PASS","value":"«kettle»"},{"value":"«a \"b»","type":"plain","key":"JWT_SECRET"},{"id":"token","value":""}]"#,
             "The password is wrong.\nThe token: see below\nA key and a secret",
@@ -1072,35 +955,34 @@ Check the owner.
         }
     }
 
-    /// Of a file the names tell too little: whoever wrote the finding, its report
-    /// has what the rules have of the file. The quote of an agent can have a
-    /// password that nothing tells for one.
+    /// Whoever wrote the finding, its report has no more of a file than that of
+    /// a rule.
     #[tokio::test]
     async fn a_report_of_an_agent_on_a_file_does_not_show_the_file() {
         let (state, session) = fixture().await;
-        let device = "version 15.2\nhostname sw1\nenable secret 5 kettle-1\nusername ann privilege 15 password 0 kettle-2\ninterface Vlan1\nline vty 0 4\nend\n";
-        for (path, page, kept, shown) in [
+        for (path, page, is_left_out) in [
             (
                 "/.env",
                 "APP_ENV=production\nDB_HOST=10.0.0.5\nUNLOCK=kettle-1\nDB_PASSWORD=kettle-2\n",
-                false,
-                "[...]",
+                true,
             ),
             (
                 "/db.php.bak",
                 "<?php\n$unlock = 'kettle-1';\nmysqli_connect('db01', 'root', 'kettle-2');\n",
-                false,
-                "$unlock = '...'",
+                true,
             ),
-            ("/backup/sw1.cfg", device, false, "[...]"),
+            (
+                "/backup/sw1.cfg",
+                "version 15.2\nhostname sw1\nenable secret 5 kettle-1\nusername ann privilege 15 password 0 kettle-2\ninterface Vlan1\nline vty 0 4\nend\n",
+                true,
+            ),
             (
                 "/api/orders/7",
                 "{\"id\":7,\"email\":\"ann@example.com\",\"unlock\":\"kettle-1\"}",
-                true,
-                "ann@example.com",
+                false,
             ),
         ] {
-            for rule in ["agent:claude", "agent:you", "nuclei:git-config"] {
+            for rule in ["agent:claude", "agent:you", "nuclei:git-config", ""] {
                 let answer = message(&[("content-type", "text/plain")], page.as_bytes());
                 let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
                     finding.title = "Settings of the server".into();
@@ -1111,27 +993,14 @@ Check the owner.
                 })
                 .await;
                 let (_, report) = report_of(&state, &[id]).await;
-                assert_eq!(report.contains("kettle"), kept, "{path} {rule}: {report}");
-                assert!(report.contains(shown), "{path} {rule}: {report}");
-                assert!(report.contains("content-type: text/plain"), "{report}");
+                let shown = match is_left_out {
+                    true => LEFT_OUT,
+                    false => page,
+                };
+                let shown = format!("content-type: text/plain\n\n{shown}\n```");
+                assert!(report.contains(&shown), "{path} {rule}: {report}");
+                assert_ne!(report.contains("kettle"), is_left_out, "{report}");
             }
-        }
-        // Nor does one of a rule on something else in it, whose words may stand
-        // nowhere in the answer.
-        for (evidence, shown) in [
-            ("made of 2 parts", ""),
-            ("hostname sw1", "\nhostname sw1\n[...]"),
-        ] {
-            let answer = message(&[("content-type", "text/plain")], device.as_bytes());
-            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
-                (finding.rule_id, finding.category) = (String::new(), "misconfig".into());
-                finding.evidence = evidence.into();
-                finding.host = format!("{}.example.com", finding.id);
-            })
-            .await;
-            let (_, report) = report_of(&state, &[id]).await;
-            let shown = format!("text/plain\n\n[...]{shown}\n```");
-            assert!(report.contains(&shown), "{evidence}: {report}");
         }
     }
 

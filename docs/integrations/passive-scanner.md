@@ -188,8 +188,7 @@ JSON, or in Base64 because of `php://filter`. The rule reads that Base64.
 A page, a README, a chat or a pull request that shows code as an example is none of
 these, nor is a file of a code host or a package registry. The same line in an
 article about Linux is no `/etc/passwd`: in a page the request must have asked for
-it. The evidence has no text that stands between quotes in code, nor a value of a
-setting, and **Copy report** shows of such a file the evidence alone.
+it. **Copy report** has nothing of the body of such an answer.
 
 ## Files, storage and hosts left behind
 
