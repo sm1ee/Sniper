@@ -355,13 +355,28 @@ function caretEditor() {
   return (at?.closest ? at : at?.parentElement)?.closest('[contenteditable]:not([contenteditable="false"])') || null;
 }
 
-// The editors that `leaveCaret` took it from, each with its text and its place then.
+// The editors that `leaveCaret` took it from, each with its text and its place then,
+// and the fields, which keep their place.
 const caretsLeft = new Map();
+
+// WebKit takes the focus from a field where a button is pressed, before its click.
+document.addEventListener("focusout", ({ target }) => { state.fieldLeft = target; });
+
+// The field of the tool on screen that somebody types in. The others stay in view.
+function caretField() {
+  const now = document.activeElement, field = now && now !== document.body ? now : state.fieldLeft;
+  const types = field && "value" in field && isSelectableTextTarget(field);
+  return types && field.closest("main") && field.getClientRects().length ? field : null;
+}
 
 // WebKit types on where the caret of an editor is, backwards, also with that editor
 // out of view and the focus gone from it.
 function leaveCaret() {
-  const editor = caretEditor();
+  const field = caretField(), editor = caretEditor();
+  if (field) {
+    caretsLeft.delete(field);
+    caretsLeft.set(field, { text: field.value });
+  }
   if (!editor) return;
   caretsLeft.delete(editor);
   if (!editor.matches("[aria-readonly], [data-readonly-editable]")) {
@@ -380,7 +395,7 @@ function takeCaretBack() {
   here.forEach(([editor]) => caretsLeft.delete(editor));
   if (!here.length) return;
   const [editor, { text, place }] = here.pop(), view = window.CM?.EditorView.findFromDOM(editor);
-  if (view ? !view.state.doc.eq(text) : editor.textContent !== text) return;
+  if (view ? !view.state.doc.eq(text) : (editor.value ?? editor.textContent) !== text) return;
   editor.focus({ preventScroll: true });
   if (!view) restoreContentEditableCaret(editor, place);
 }

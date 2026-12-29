@@ -144,7 +144,7 @@ function typing() {
   };
   f.document.addEventListener = listen;
   let anchorNode = null;
-  const c = loadFunctions(["letGoOfKeys", "leaveCaret", "caretEditor"], {
+  const c = loadFunctions(["letGoOfKeys", "leaveCaret", "caretField", "caretEditor"], {
     state: {}, document: f.document, caretsLeft: new Map(), saveContentEditableCaret() {}, AbortController, isSelectableTextTarget: (item) => !!item?.types,
     window: { getSelection: () => ({ anchorNode, removeAllRanges() { anchorNode = null; } }), addEventListener: (type, act, options) => listen(`${type} after all`, act, options) },
   });
@@ -272,7 +272,7 @@ test("the list of sessions takes the focus from who opens it, and not when the a
   for (const byItself of [true, false]) {
     let went = 0;
     const body = {}, state = { activeTool: "replay", activeProxyTab: "intercept" };
-    const c = loadFunctions(["openAgentScreen", "toggleSessionPage", "setActiveTool", "goOnWhereLed", "letGoOfKeys", "leaveCaret", "caretEditor"], {
+    const c = loadFunctions(["openAgentScreen", "toggleSessionPage", "setActiveTool", "goOnWhereLed", "letGoOfKeys", "leaveCaret", "caretField", "caretEditor"], {
       state, goOnHere: () => { went += 1; }, mainTabs: [], AbortController, isSelectableTextTarget: () => false,
       document: { body, activeElement: body, addEventListener() {} }, window: { getSelection: () => ({}), addEventListener() {} },
       sanitizeActiveTool: (tool) => tool, closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
@@ -307,7 +307,7 @@ test("a rule that is deleted elsewhere leaves the keys to no other rule", async 
 test("a tab that is pressed leaves no caret in the editor that goes out of view", () => {
   const document = { body: {} }, editor = { matches: () => false }, text = { nodeType: 3 };
   let at, gone = 0;
-  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "leaveCaret", "caretEditor"], {
+  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "leaveCaret", "caretField", "caretEditor"], {
     state: { activeTool: "replay", activeProxyTab: "http-history" }, document, caretsLeft: new Map(), saveContentEditableCaret() {},
     window: { getSelection: () => ({ anchorNode: at, removeAllRanges() { gone += 1; } }) },
     sanitizeActiveTool: (tool) => tool, sanitizeActiveProxyTab: (tab) => tab,
@@ -340,7 +340,7 @@ test("a press of the tab of a screen that was left gives its editor the caret ba
     focus(options) { assert.equal(options.preventScroll, true); document.activeElement = this; anchorNode = inside(this); },
   });
   const inside = (parent) => ({ nodeType: 3, parentElement: { closest: () => parent } });
-  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "goOnWhereLed", "leaveCaret", "caretEditor", "takeCaretBack", "letGoOfKeys"], {
+  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "goOnWhereLed", "leaveCaret", "caretField", "caretEditor", "takeCaretBack", "letGoOfKeys"], {
     state, document, caretsLeft: new Map(), AbortController, isSelectableTextTarget: () => true, goOnHere: () => assert.fail("no act led here"),
     window: { getSelection: () => ({ anchorNode, removeAllRanges() { anchorNode = null; } }), CM: { EditorView: { findFromDOM: (item) => item.view || null } } },
     saveContentEditableCaret: () => 3, restoreContentEditableCaret: (item, place) => placed.push(`${item.name} ${place}`),
@@ -394,4 +394,62 @@ test("a press of the tab of a screen that was left gives its editor the caret ba
   await show("map");
   document.activeElement = body;
   assert.equal(await show("logger"), "nothing", "nobody types there, and the arrows are the list's");
+});
+
+// It was lost in the Input of Tools and in the search field of HTTP.
+test("a press of the tab of a screen that was left gives its field the focus back", async () => {
+  const body = {}, document = { body, activeElement: body, addEventListener() {} };
+  const state = { activeTool: "tools", activeProxyTab: "http-history", fieldLeft: null };
+  let drawn = "tools";
+  const item = (name, tool, more = {}) => ({
+    name, tool, value: "ab", types: true, closest: (selector) => (selector === "main" && tool ? {} : null),
+    getClientRects: () => (!tool || drawn === tool ? [{}] : []),
+    blur() { state.fieldLeft = this; document.activeElement = body; },
+    focus(options) { assert.equal(options.preventScroll, true); document.activeElement = this; }, ...more,
+  });
+  const c = loadFunctions(["setActiveTool", "goOnWhereLed", "leaveCaret", "caretField", "caretEditor", "takeCaretBack", "letGoOfKeys"], {
+    state, document, caretsLeft: new Map(), AbortController, isSelectableTextTarget: (it) => !!it?.types, goOnHere: () => assert.fail("no act led here"),
+    window: { getSelection: () => ({ anchorNode: null, removeAllRanges() {} }), addEventListener() {} },
+    saveContentEditableCaret: () => null, restoreContentEditableCaret() {}, sanitizeActiveTool: (tool) => tool,
+    closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
+  });
+  const show = async (tool, { by = "press", itself = false } = {}) => {
+    // WebKit takes the focus from what has it before the click, and a shortcut leaves it.
+    if (by === "press" && document.activeElement !== body) document.activeElement.blur();
+    c.setActiveTool(tool, { byTab: true });
+    drawn = tool;
+    c.goOnWhereLed();
+    if (itself) c.letGoOfKeys();
+    await null;
+    await null;
+    if (document.activeElement !== body && !document.activeElement.getClientRects().length) document.activeElement.blur();
+    return document.activeElement.name;
+  };
+  const input = item("Input", "tools"), search = item("search", "proxy"), list = item("list", "proxy", { value: undefined, types: false });
+  document.activeElement = input;
+  assert.equal(await show("proxy"), undefined);
+  document.activeElement = search;
+  assert.equal(await show("tools"), "Input");
+  assert.equal(await show("proxy", { by: "shortcut" }), "search", "each tool has its own");
+  assert.equal(await show("tools", { itself: true }), undefined, "the agent shows it");
+  assert.equal(await show("replay"), undefined);
+  assert.equal(await show("tools"), "Input", "and the person comes back");
+
+  await show("replay");
+  input.value = "abc";
+  await show("logger");
+  assert.equal(await show("tools"), undefined, "another text is there");
+
+  // They went on in the list, and the arrows are that one's.
+  await show("proxy");
+  search.blur();
+  document.activeElement = list;
+  await show("tools");
+  assert.equal(await show("proxy"), undefined);
+
+  // A field that is there whatever tool is shown has the focus where it was given.
+  document.activeElement = item("the field of the agent", null);
+  await show("tools");
+  assert.equal(await show("proxy"), undefined);
+  assert.match(appSource, /^document\.addEventListener\("focusout", \(\{ target \}\) => \{ state\.fieldLeft = target; \}\);$/m);
 });
