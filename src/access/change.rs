@@ -983,6 +983,8 @@ struct Looking {
     renewed: Option<String>,
     /// The values of the write, which are no secret to who typed them.
     wrote: Vec<String>,
+    /// The text of the look before the write.
+    had: String,
     /// All that went out for the check.
     rows: Vec<Row>,
 }
@@ -1019,6 +1021,7 @@ impl Looking {
             captured,
             renewed,
             wrote: Vec::new(),
+            had: String::new(),
             rows: Vec::new(),
         })
     }
@@ -1211,6 +1214,8 @@ impl CheckChange {
         let also = Arc::new(self.also.clone());
         let wrote = forged::all_sent(&write).into_iter().map(|it| it.1);
         looking.wrote = wrote.collect();
+        let had = text(before[1].response.as_ref());
+        looking.had = had.unwrap_or_default().into_owned();
         let judge = move |looks: [&TransactionRecord; 3], first: Option<&Judged>| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
             match kept {
@@ -1311,8 +1316,8 @@ async fn checked(
         if let (Some(forged), Some((write, has_answer))) = (forged, write) {
             let write = looking.sender.session.store.get(write).await;
             let write = write.filter(|_| has_answer);
-            let wrote = std::mem::take(&mut looking.wrote);
-            judged = forged.told(judged, write.as_ref(), &look, &path, &wrote);
+            let (wrote, had) = (&looking.wrote, &looking.had);
+            judged = forged.told(judged, write.as_ref(), &look, &path, wrote, had);
             went = Some(forged.went);
         }
         let mut answer = serde_json::json!(judged);

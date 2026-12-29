@@ -747,6 +747,29 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             "The write answers 200. Nothing changed in /me.",
             &[],
         ),
+        // The names of an object can be codes too, and those of before are none.
+        (
+            "new codes are the names of an object",
+            does,
+            |it| {
+                let mut shown = json!({ "line2": "ada", "codes": null, "keys": { "a": 1 } });
+                if it.me.name == "eve" {
+                    shown = json!({
+                        "line2": "eve",
+                        "codes": { "4f9a-1c7e": false },
+                        "keys": { "a": 1, "ak7Lm2Np8Rs5Wq9": true },
+                    });
+                }
+                Json(shown).into_response()
+            },
+            form(NAME),
+            "The write answers 200.",
+            &[
+                r#"codes: null → {"(hidden)":false}"#,
+                "keys.(hidden): nothing → true",
+                r#"line2: "ada" → "eve""#,
+            ],
+        ),
     ];
     let all = table
         .into_iter()
@@ -945,6 +968,13 @@ fn only_what_was_sent_is_shown_of_a_change() {
             Some(r#"{"5f4dcc3b5aa765d61d8327deb882cf99":true}"#),
             r#"tokens: nothing → {"(hidden)":true}"#,
         ),
+        // Another item of a list has the same names.
+        (
+            "items[1]",
+            none,
+            Some(r#"{"line2":"mallory","sha256":true,"4f9a-1c7e":true}"#),
+            r#"items[1]: nothing → {"line2":"mallory","sha256":true,"(hidden)":true}"#,
+        ),
         (
             "HTTP status",
             Some("200"),
@@ -958,7 +988,7 @@ fn only_what_was_sent_is_shown_of_a_change() {
             new: new.map(String::from),
             by_itself: None,
         };
-        hide_rest(&mut change, &wrote);
+        hide_rest(&mut change, &wrote, r#"{"line2":"","sha256":""}"#);
         assert_eq!(changes(&json!({ "changes": [change] })), [shows]);
     }
 }

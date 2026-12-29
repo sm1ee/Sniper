@@ -368,20 +368,27 @@ fn had_all(sent: &[Leaf], look: &TransactionRecord) -> bool {
 }
 
 /// Leaves of a change what was sent, and of the rest what can be no secret: after a
-/// write a page can have new codes or a new password, under any name.
-fn hide_rest(change: &mut Seen, wrote: &[String]) {
+/// write a page can have new codes or a new password, under any name. `had` is the look
+/// before the write.
+fn hide_rest(change: &mut Seen, wrote: &[String], had: &str) {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[\w-]+").expect("a valid pattern"));
     if change.at == STATUS {
         return;
     }
+    // The key of an object can be a token. `address2` was there.
+    let is_token = |name: &str| {
+        let has_digit = name.bytes().any(|it| it.is_ascii_digit());
+        let is_known = || had.contains(name) || wrote.iter().any(|it| it.contains(name));
+        is_random(name) || has_digit && is_made_up(name) && !is_known()
+    };
     let is_page = change.at.starts_with("line ");
     let sides = change.old.as_deref().zip(change.new.as_deref());
     let is_count = sides.is_some_and(|(old, new)| is_near(old, new));
     let of = |value: &str| match is_page {
         _ if is_count => value.to_string(),
         true => of_a_page(value, wrote),
-        false => of_json(value, wrote),
+        false => of_json(value, wrote, &is_token),
     };
     change.new = change.new.as_deref().map(of);
     // What stands in the place of a secret was one.
@@ -392,8 +399,7 @@ fn hide_rest(change: &mut Seen, wrote: &[String]) {
         true => old,
         false => of(&old),
     });
-    // The key of an object can be a token.
-    let at = WORD.replace_all(&change.at, |it: &regex::Captures| match is_random(&it[0]) {
+    let at = WORD.replace_all(&change.at, |it: &regex::Captures| match is_token(&it[0]) {
         true => HIDDEN.to_string(),
         false => it[0].to_string(),
     });
@@ -413,7 +419,7 @@ fn is_near(old: &str, new: &str) -> bool {
     sides.is_some_and(|(old, new)| (new - old).abs() * 10.0 < old.abs())
 }
 
-fn of_json(value: &str, wrote: &[String]) -> String {
+fn of_json(value: &str, wrote: &[String], is_token: &dyn Fn(&str) -> bool) -> String {
     // A long value has no end here, so nothing parses it.
     static PART: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#""(?:[^"\\]|\\.)*(?:"(\s*:)?|$)|[\w.+-]+"#).expect("a valid pattern")
@@ -422,7 +428,7 @@ fn of_json(value: &str, wrote: &[String]) -> String {
         let text = plainly(it[0].trim_end_matches(':').trim_end());
         let text = text.trim_matches('"');
         let left = match it.get(1) {
-            Some(_) if is_random(text) => HIDDEN.to_string(),
+            Some(_) if is_token(text) => HIDDEN.to_string(),
             Some(_) => text.to_string(),
             None => shown(text, wrote),
         };
@@ -545,6 +551,7 @@ impl Forged {
         look: &Look,
         path: &str,
         wrote: &[String],
+        had: &str,
     ) -> Judged {
         let shows = look.path.split(['?', '#']).next().unwrap_or_default();
         let shows = look
@@ -565,7 +572,7 @@ impl Forged {
         let wrote = wrote.iter().map(|it| &**it).chain(parts);
         let wrote: Vec<_> = wrote.map(in_words).collect();
         for change in &mut judged.changes {
-            hide_rest(change, &wrote);
+            hide_rest(change, &wrote, had);
         }
         judged
     }
