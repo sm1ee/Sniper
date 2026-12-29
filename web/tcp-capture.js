@@ -941,6 +941,7 @@
     }
     function clearErrors() { readError = ""; showError(""); }
     const direction = value => value === "client_to_server" ? "Client → Server" : "Server → Client";
+    const rangeName = range => "#" + (range.sequence + 1);
     const chosen = () => items.find(item => item.pending_id === selected);
     const stamp = () => ({ generation, session: sessionId() });
     const current = value => value.generation === generation && value.session === sessionId();
@@ -1037,7 +1038,7 @@
         if (!selected) { const option = document.createElement("option"); option.value = ""; option.textContent = items.length ? "Choose bytes" : "No pending bytes"; picker.append(option); }
         for (const entry of items) {
           const option = document.createElement("option"); option.value = entry.pending_id;
-          option.textContent = "#" + entry.sequence + " · " + direction(entry.direction) + " · " + formatSize(entry.original_length) + (entry.state === "pending" ? "" : " · " + entry.state);
+          option.textContent = rangeName(entry) + " · " + direction(entry.direction) + " · " + formatSize(entry.original_length) + (entry.state === "pending" ? "" : " · " + entry.state);
           picker.append(option);
         }
       }
@@ -1100,7 +1101,7 @@
         if (focused && event.pending_id === focused) focusTarget = summary;
         // Sizes say what changed: the edited size, and what reached the socket
         // when that fell short of it.
-        summary.textContent = "Intercepted #" + event.sequence + " · " + direction(event.direction) + " · " + event.state + " · " + formatSize(event.original_length)
+        summary.textContent = "Intercepted " + rangeName(event) + " · " + direction(event.direction) + " · " + event.state + " · " + formatSize(event.original_length)
           + (event.edited || event.selected_length !== event.original_length ? " → " + formatSize(event.selected_length) : "")
           + (event.state === "forwarded" && event.written_bytes !== event.selected_length ? " · " + formatSize(event.written_bytes) + " written" : "");
         bytes.className = "tcp-event-bytes";

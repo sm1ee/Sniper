@@ -102,7 +102,7 @@ test('close accepts 204 without claiming closed or persistence; history has orig
   assert.match(f.get('tcpInterceptNotice').textContent,/Closing/);
   f.controller.setConnection({...connection,status:'closed',intercept_events:[{...pending,sequence:2,state:'dropped',selected_length:0,written_bytes:0,original_offset:2,destination_offset:2},{...pending,pending_id:'first',sequence:1,state:'forwarded',selected_length:3,written_bytes:3,selected_base64:'QQD/',original_offset:0,destination_offset:0}]});
   assert.equal(f.get('tcpCloseConnection').disabled,true);assert.equal(f.get('tcpForward').disabled,true);
-  const rows=f.get('tcpInterceptHistory').children;assert.match(rows[0].children[0].textContent,/#1.*2 B → 3 B$/);
+  const rows=f.get('tcpInterceptHistory').children;assert.match(rows[0].children[0].textContent,/#2.*2 B → 3 B$/);
   assert.match(rows[0].children[1].children[0].textContent,/Original.*\n00 ff/s);
   assert.match(rows[0].children[1].children[1].textContent,/Sent\n41 00 ff/);
 });
@@ -110,6 +110,14 @@ test('invalid editor cannot send; forwarding state stays read-only; choosing oth
   const f=fixture();await ready(f,[pending,{...pending,pending_id:'s1',direction:'server_to_client',state:'forwarding'}]);
   f.get('tcpPendingHex').value='f';f.get('tcpForward').listeners.click();assert.equal(f.requests.length,2);assert.match(f.get('tcpInterceptError').textContent,/whole hex byte pairs/);
   f.get('tcpPendingPicker').value='s1';f.get('tcpPendingPicker').listeners.change();assert.equal(f.get('tcpForward').disabled,true);assert.match(f.get('tcpForward').textContent,/client/);
+});
+
+// The server counts them from zero, and the first read "Intercepted #0".
+test('ranges are counted from one, in the picker and in the history',async()=>{
+  const f=fixture();await ready(f,[{...pending,sequence:0},{...pending,pending_id:'p2',sequence:1}]);
+  assert.deepEqual(f.get('tcpPendingPicker').children.map(option=>option.textContent.split(' ')[0]),['#1','#2']);
+  f.controller.setConnection({...connection,intercept_events:[{...pending,sequence:0,state:'forwarded',selected_length:2,written_bytes:2}]});
+  assert.match(f.get('tcpInterceptHistory').children[0].children[0].textContent,/^Intercepted #1 · /);
 });
 
 test('external resolution never silently selects the following pending bytes', async () => {
