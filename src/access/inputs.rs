@@ -1050,6 +1050,7 @@ struct Asked {
 pub(super) const DIFFER: &str = "its answers do not agree";
 pub(super) const MOVES: &str = "the page changes by itself";
 const ANOTHER: &str = "the request as it is gets another answer now";
+pub(super) const IT_ANSWERS: &str = "the request as it is answers";
 const NOT_SURE: &str = "the check ended before it was sure";
 /// Then the value of a sign-in gets no other sign: the server has counted enough of them.
 const REFUSED: &str = "the server refuses it in another way by now";
@@ -1325,9 +1326,7 @@ impl Asker {
         match answer.status.unwrap_or_default() {
             _ if is_its_own == Some(true) => Ok(()),
             _ if looks_signed_out(&answer) && !self.is_signed_out => Err(SIGNED_OUT.to_string()),
-            status if answer.status != own.status => {
-                Err(format!("the request as it is answers {status} now"))
-            }
+            status if answer.status != own.status => Err(format!("{IT_ANSWERS} {status} now")),
             _ if is_its_own.is_none() => Err(self.unclear()),
             _ => {
                 let is_news = match self.news.clone() {
@@ -1455,14 +1454,14 @@ impl Asker {
         let base = base.ok_or_else(|| self.unclear())?;
         let status = base.status.unwrap_or_default();
         if status >= 500 {
-            return Err(format!("the request as it is answers {status}"));
+            return Err(format!("{IT_ANSWERS} {status}"));
         }
         if looks_signed_out(&base) && !self.is_signed_out {
             return Err(SIGNED_OUT.to_string());
         }
         if let Some(captured) = self.captured.clone() {
             if captured.status != base.status {
-                return Err(format!("the request as it is answers {status} now"));
+                return Err(format!("{IT_ANSWERS} {status} now"));
             }
             let answer = Arc::clone(&base);
             let look = move || came_again(&captured, &answer);

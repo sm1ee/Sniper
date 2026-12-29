@@ -1229,8 +1229,9 @@ A request for **Headers** has a random name in its address, so no cache keeps th
 for others. A 429 or 503 ends the run, and so do three requests in a row without an
 answer, but for those that find how long an address the server takes. It also ends when
 the request as it is gets another page than before, such as that of a filter in front:
-the result says how many names were asked for by then. **Stop** ends it too. A request
-with a password, a PIN or a code is treated as in Check inputs.
+the result says how many names were asked for by then. **Stop** ends it too. An app can
+keep a name such as `lang` or `per_page` in your session. A request with a password, a PIN
+or a code is treated as in Check inputs.
 
 ```bash
 sniper-cli findings guess-parameters --request 12 --dry-run

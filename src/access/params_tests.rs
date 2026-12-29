@@ -718,7 +718,8 @@ async fn nothing_is_written_in_doubt() {
                 0..=6 => page(SHOES),
                 _ => status(403, "Blocked"),
             },
-            "the request as it is answers 403 now.",
+            "the request as it is answers 403 now: the app can have kept a name in your session, \
+             so sign in again.",
         ),
         (
             "a 500 now and then",
@@ -743,6 +744,43 @@ async fn nothing_is_written_in_doubt() {
             _ => assert_eq!(told, expected, "{what}"),
         }
         assert!(listed(&app).await.is_empty(), "{what}");
+    }
+}
+
+// "The request as it is answers 500" was all that the person heard of a session that the
+// run had left broken, in their browser too.
+#[tokio::test]
+async fn a_name_that_the_app_keeps_in_the_session_is_told() {
+    let kept = "Stopped: the request as it is answers 500 now: the app can have kept a name in \
+                your session, so sign in again.";
+    // Without a session there is nothing to keep it in.
+    for (cookie, expected) in [
+        (Some(("cookie", ADA)), kept),
+        (None, "Stopped: the request as it is answers 500."),
+    ] {
+        let lang = Arc::new(std::sync::Mutex::new("en".to_string()));
+        let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let (uri, headers) = (&uri, &headers);
+            let mut lang = lang.lock().unwrap();
+            if let Some(name) = (Asked {
+                uri,
+                headers,
+                at: 0,
+            })
+            .has("lang")
+            {
+                *lang = name;
+            }
+            let answer = match &**lang {
+                "en" => page(SHOES),
+                _ => status(500, "Failed to open lang/"),
+            };
+            async move { answer }
+        });
+        let app = App::with(router).await;
+        let id = app.walk("/shoes?q=red", &Vec::from_iter(cookie)).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        assert_eq!(answer["says"], expected, "{answer}");
     }
 }
 

@@ -27,7 +27,7 @@ use super::{
     ended_early,
     inputs::{
         can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again, warns, without,
-        Answer, Asker, Ended, Secret, MOVES,
+        Answer, Asker, Ended, Secret, IT_ANSWERS, MOVES,
     },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
@@ -935,15 +935,25 @@ impl Run {
         // What stands in front can let nothing through any more, or answer 200 with a
         // page of its own. By that no name would do anything from here on.
         let renewed = match first(&mut self.asker, true).await {
-            Ok((base, _)) if base.status != self.base.status => {
-                let status = base.status.unwrap_or_default();
-                Err(format!("the request as it is answers {status} now"))
-            }
+            Ok((base, _)) if base.status != self.base.status => Err(format!(
+                "{IT_ANSWERS} {} now",
+                base.status.unwrap_or_default()
+            )),
             Ok((base, Some(_))) if !self.is_like(&base).await => {
                 Err("the request as it is gets another page now".to_string())
             }
             renewed => renewed,
         };
+        // The same request had its page when the run began.
+        let has_session = |it: &HeaderRecord| it.name.eq_ignore_ascii_case("cookie");
+        let has_session = self.asker.request.request.headers.iter().any(has_session);
+        let renewed = renewed.map_err(|why| match why.starts_with(IT_ANSWERS) && has_session {
+            true => format!(
+                "{} now: the app can have kept a name in your session, so sign in again",
+                why.trim_end_matches(" now")
+            ),
+            false => why,
+        });
         if renewed.is_err() {
             self.asker.by_status = by_status;
         }
