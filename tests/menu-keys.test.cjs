@@ -32,6 +32,26 @@ test("they stay with the list, a field and a chord otherwise", () => {
   assert.deepEqual(fixture(["Copy"])("Enter"), [undefined, false]);
 });
 
+// The item had the focus, and it goes out of view with its menu. A window that it
+// opened gave the focus to a main tab then, where the arrows move no list.
+test("the focus goes back to where it was before the item that was chosen runs", () => {
+  const leave = (event, { walked = true, target } = {}) => {
+    const list = { name: "list", isConnected: true, focus() { document.activeElement = this; } };
+    const document = { activeElement: list, querySelectorAll: () => [menu] };
+    const item = { name: "item", getClientRects: () => [1], contains: (at) => at === item, focus() { document.activeElement = this; }, closest: () => menu };
+    const menu = { getClientRects: () => [1], querySelectorAll: () => [item] };
+    list.closest = () => null;
+    const c = loadFunctions(["onOpenMenuKeydown", "leaveOpenMenu"], { document, menuCameFrom: null, isSelectableTextTarget: () => false });
+    if (walked) c.onOpenMenuKeydown({ key: "ArrowDown", target: list, preventDefault() {}, stopPropagation() {} });
+    c.leaveOpenMenu({ target: item, ...event, ...(target ? { target } : {}) });
+    return document.activeElement.name;
+  };
+  assert.equal(leave({ type: "click" }), "list");
+  assert.equal(leave({ type: "keydown", key: "Escape" }), "list");
+  assert.equal(leave({ type: "keydown", key: "ArrowDown" }), "item");
+  assert.equal(leave({ type: "click" }, { walked: false }), "list");
+});
+
 // The ⋯ menus are <details>: Esc left them open, and in Settings it closed the
 // dialog around them instead.
 test("Esc closes an open ⋯ menu alone, before the dialog around it", () => {
@@ -74,7 +94,7 @@ test("a press on a row of a ⋯ menu closes it and leaves the focus on the ⋯, 
 
 // The menu key, or Shift+F10, had a menu in the Fuzzer's results alone.
 test("the menu key opens the menu of the chosen row of the list on screen", () => {
-  const marks = { websocketFramesBody: "tr.frame-selected", fuzzerResultsBody: "tr.fuzzer-result-selected" };
+  const marks = { websocketFramesBody: "tr.frame-selected", fuzzerResultsBody: "tr.fuzzer-result-selected", accessRows: "tr.recon-selected" };
   const list = (name, { chosen = true, drawn = true } = {}) => {
     const row = { name, getClientRects: () => (drawn ? [1] : []), getBoundingClientRect: () => ({ left: 10, bottom: 40 }),
       dispatchEvent(event) { opened.push([name, event.type, event.clientX, event.clientY]); } };
@@ -93,7 +113,7 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     c.onRowMenuKey(event);
     return [opened, event.taken];
   };
-  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody"]) {
+  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows"]) {
     assert.deepEqual(press({ [name]: list(name) }), [[[name, "contextmenu", 26, 40]], true]);
   }
   const http = { historyTableBody: list("http") };

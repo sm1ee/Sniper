@@ -1043,7 +1043,7 @@ for (const id of `
   replaySchemeSelect replayHostInput replayPortInput replayHostError
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
-  curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton replaySendMenuButton
+  curlImportModal accessModal accessRows compareModal replayResponseSearchMeta sendReplayButton replaySendMenuButton
   replayBackButton replayForwardButton replayShowResponseButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
@@ -39400,8 +39400,8 @@ function onRowMenuKey(event) {
   let row = event.target.closest?.(".session-sidebar-row, .session-sidebar-group-toggle");
   if (!row) {
     if (isEditableTarget(event.target)) return;
-    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody]
-      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected"))
+    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows]
+      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected"))
       .find((chosen) => chosen?.getClientRects().length);
   }
   if (!row) return;
@@ -39413,6 +39413,7 @@ document.addEventListener("keydown", onRowMenuKey);
 
 // ↑/↓ walk the menu that is open; the list behind it took them before. The
 // menus a button opens have keys of their own.
+let menuCameFrom = null;
 function onOpenMenuKeydown(event) {
   const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
   if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isSelectableTextTarget(event.target)) return;
@@ -39423,10 +39424,22 @@ function onOpenMenuKeydown(event) {
   event.stopPropagation();
   const items = Array.from(menu.querySelectorAll(".context-menu-item:not(:disabled)")).filter(drawn);
   const at = items.indexOf(document.activeElement);
+  if (at < 0) menuCameFrom = document.activeElement;
   const next = at < 0 ? (step > 0 ? 0 : items.length - 1) : (at + step + items.length) % items.length;
   items[next]?.focus();
 }
 document.addEventListener("keydown", onOpenMenuKeydown, true);
+
+// The item goes out of view with its menu, and the focus with it. The list gets
+// it back before the item runs, so that a window which it opens ends there too.
+function leaveOpenMenu(event) {
+  const leaves = event.type === "keydown" ? event.key === "Escape" : event.target.closest("button.context-menu-item");
+  if (!leaves || !menuCameFrom || !document.activeElement?.closest(".context-menu")) return;
+  menuCameFrom.focus({ preventScroll: true });
+  menuCameFrom = null;
+}
+document.addEventListener("keydown", leaveOpenMenu, true);
+document.addEventListener("click", leaveOpenMenu, true);
 
 // The ⋯ menus are <details>, which close neither on Esc nor on a click
 // elsewhere. Esc is read before a dialog reads it, and closes the menu alone.
