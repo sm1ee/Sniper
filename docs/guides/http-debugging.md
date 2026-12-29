@@ -1043,8 +1043,9 @@ token, the result is unclear and no forged token goes out.
 
 Of several tokens, the check tries the one that the answer needs, and then each other one
 that gets the answer by itself, three at most. One that ends later may renew the others:
-none goes out without it where the answer needs it, and it is not tried by itself. The
-result names each token of the request that got no forged one, and is unclear then.
+none goes out without it where the answer needs it, and it is not tried by itself. Where
+a token of the request got no forged one, the result names it after "Not tried" and is
+unclear.
 
 The check does not start when a token has ended since and something beside it may renew it,
 when both are in one cookie, or when the token stands in the address too.

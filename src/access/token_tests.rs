@@ -478,7 +478,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             |it| me(it.if_signed_or(|_| false)),
             &token,
             "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+            "No forged token in the authorization header is accepted, and a broken signature gives 401.",
         ),
         (
             "a public page",
@@ -548,7 +548,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             |it| me(read(it.header("x-trace")).filter(|it| it.is_signed)),
             &twice,
             "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+            "No forged token in the authorization header is accepted, and a broken signature gives 401.",
         ),
         (
             "it wants the session and any token",
@@ -590,7 +590,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             },
             &token,
             "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives another answer.",
+            "No forged token in the authorization header is accepted, and a broken signature gives another answer.",
         ),
         (
             "the token has ended",
@@ -784,7 +784,7 @@ async fn it_tries_each_token_that_the_answer_needs() {
             |it| me(it.if_signed_or(|_| false)),
             vec![("apikey", anon()), bearer.clone()],
             "unclear",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: apikey header.",
+            "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: apikey header.",
         ),
         // Without the other one it takes this one, so the answer needs that in neither way.
         (
@@ -795,7 +795,7 @@ async fn it_tries_each_token_that_the_answer_needs() {
             },
             vec![bearer.clone(), cookie(&[("id_token", signed(json!({ "alg": "HS256" }), claims(), b"of the identity provider"))])],
             "unclear",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie id_token.",
+            "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: cookie id_token.",
         ),
         (
             "a gate checks one, and the app reads another without its signature",
@@ -849,7 +849,7 @@ async fn it_tries_each_token_that_the_answer_needs() {
             },
             vec![bearer.clone(), cookie(&[("id_token", access())])],
             "unclear",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie id_token.",
+            "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: cookie id_token.",
         ),
         (
             "either signs in, the app wants its team, and nobody looks at the signature of the first",
@@ -877,7 +877,7 @@ async fn it_tries_each_token_that_the_answer_needs() {
                 cookie(&[("jid", signed(json!({ "alg": "HS256" }), json!({ "sub": "1042", "exp": 4200000000u64 }), KEY))]),
             ],
             "unclear",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie jid.",
+            "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: cookie jid.",
         ),
         (
             "others of other apps, which end before it",
@@ -970,7 +970,7 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
         // Its first part is that of the token.
         ("beside another one", |it| page(it, takes_none, |it| format!("{it}, {}", signed(json!({ "alg": "HS256", "typ": "JWT" }), json!({ "id": "A-1" }), KEY))), sent(), "found", NONE),
         ("in HTML", |it| page(it, takes_none, |it| it.replace('.', "&#46;").replace('_', "&#x5f;")), sent(), "found", NONE),
-        ("it is checked", |it| page(it, |_| false, str::to_string), sent(), "not_found", "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401."),
+        ("it is checked", |it| page(it, |_| false, str::to_string), sent(), "not_found", "No forged token in the authorization header is accepted, and a broken signature gives 401."),
         // Everybody with a token gets this, and their own token back.
         (
             "a gate wants a token, whatever it is",
@@ -1075,7 +1075,7 @@ async fn a_value_that_comes_back_is_not_needed() {
             },
             vec![bearer.clone(), ("x-call", ID.to_string())],
             "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+            "No forged token in the authorization header is accepted, and a broken signature gives 401.",
         ),
         // The value is the name of a field, whoever asks.
         (
@@ -1206,7 +1206,7 @@ async fn a_claim_that_comes_back_was_read() {
             |it| whose(it, |_| false).map_or_else(refused, json_of),
             sent(),
             "not_found",
-            "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.",
+            "No forged token in the authorization header is accepted, and a broken signature gives 401.",
         ),
         // It quotes what it refuses.
         (
@@ -1253,8 +1253,8 @@ async fn nothing_goes_out_that_renews_the_token() {
         }
     };
     let long = |claims: Value| signed(json!({ "alg": "HS256" }), claims, KEY);
-    let none =
-        "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
+    let none = "No forged token in the cookie at is accepted, and a broken signature gives 401.";
+    let but = "Not all was tried: no forged token in the cookie at is accepted, and a broken signature gives 401. Not tried";
     for (name, value, came, says) in [
         (
             "rt",
@@ -1266,32 +1266,32 @@ async fn nothing_goes_out_that_renews_the_token() {
             "refresh_token",
             long(json!({ "sub": "1042", "exp": 4000000000u64 })),
             "unclear",
-            format!("{none} Not tried: cookie refresh_token."),
+            format!("{but}: cookie refresh_token."),
         ),
         // What signs in for months renews a session too, and an invitation is for one use.
         (
             "remember_me",
             long(json!({ "sub": "1042", "exp": 4000000000u64 })),
             "unclear",
-            format!("{none} Not tried: cookie remember_me."),
+            format!("{but}: cookie remember_me."),
         ),
         (
             "invitation",
             long(json!({ "sub": "1042", "exp": 4000000000u64 })),
             "unclear",
-            format!("{none} Not tried: cookie invitation."),
+            format!("{but}: cookie invitation."),
         ),
         (
             "jid",
             long(json!({ "sub": "1042", "token_type": "refresh", "exp": 4000000000u64 })),
             "unclear",
-            format!("{none} Not tried: cookie jid."),
+            format!("{but}: cookie jid."),
         ),
         (
             "jid",
             long(json!({ "sub": "1042", "exp": 4200000000u64 })),
             "unclear",
-            format!("{none} Not tried: cookie jid."),
+            format!("{but}: cookie jid."),
         ),
     ] {
         for cookie in [
@@ -1332,8 +1332,8 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
         )
     };
     let endless = |name: &str| signed(json!({ "alg": "HS256" }), json!({ name: "1042" }), KEY);
-    let none =
-        "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
+    let none = "No forged token in the cookie at is accepted, and a broken signature gives 401.";
+    let but = "Not all was tried: no forged token in the cookie at is accepted, and a broken signature gives 401. Not tried";
     let not_without = |others: &str| format!("The token does not sign in without {others}.");
     const RT: &str = "rt=rt-3f9a8b7c6d5e4f3a2b1c";
     let table: [(&str, Shop, String, &str, String); 14] = [
@@ -1475,7 +1475,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             },
             format!("at={}; jid={}; org=acme", adas(), later()),
             "unclear",
-            format!("{none} Not tried: cookie jid."),
+            format!("{but}: cookie jid."),
         ),
         (
             "a later token that the app wants too",
@@ -1504,7 +1504,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             },
             format!("at={}; jid={}; {RT}; org=acme", adas(), later()),
             "unclear",
-            format!("{none} Not tried: cookie jid."),
+            format!("{but}: cookie jid."),
         ),
         (
             "the token is bound to another cookie",
@@ -1597,7 +1597,7 @@ async fn a_refusal_with_status_200_is_one() {
     }
     let sent = || vec![("authorization", format!("Bearer {}", adas()))];
     const NONE: &str = "Accepted without a signature: alg none gives the same as the signed token, a broken one gives another answer.";
-    const CHECKED: &str = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives another answer.";
+    const CHECKED: &str = "No forged token in the authorization header is accepted, and a broken signature gives another answer.";
     let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
         (
             "an envelope",
@@ -1803,7 +1803,7 @@ async fn a_token_that_opens_another_page_goes_out_alone() {
         (
             |it| page(it, |_| false),
             "not_found",
-            "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 302.",
+            "No forged token in the cookie at is accepted, and a broken signature gives 302.",
         ),
         (
             |it| page(it, takes_none),
@@ -1887,7 +1887,7 @@ async fn it_does_not_begin_where_it_can_only_do_harm() {
     let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
     let id = site.app.walk(&path, &[("authorization", &bearer)]).await;
     let answer = site.asked(id, false).await.unwrap();
-    let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: address.";
+    let says = "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: address.";
     assert_eq!(
         (&answer["came"], &answer["says"]),
         (&json!("unclear"), &json!(says))
@@ -1908,7 +1908,7 @@ async fn an_ended_token_keeps_no_other_one_from_being_tried() {
     assert_eq!(answer["came"], "found", "{answer}");
     let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
     let answer = site.tried(&Method::GET, &sent).await;
-    let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie legacy_jwt.";
+    let says = "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: cookie legacy_jwt.";
     assert_eq!(
         (&answer["came"], &answer["says"]),
         (&json!("unclear"), &json!(says))
@@ -1958,7 +1958,7 @@ async fn a_token_that_shares_its_cookie_is_not_tried() {
     );
     let sent = [("authorization", &*bearer), ("cookie", &*both)];
     let answer = site.tried(&Method::GET, &sent).await;
-    let says = "None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401. Not tried: cookie session.";
+    let says = "Not all was tried: no forged token in the authorization header is accepted, and a broken signature gives 401. Not tried: cookie session.";
     assert_eq!(
         (&answer["came"], &answer["says"]),
         (&json!("unclear"), &json!(says))
@@ -2007,9 +2007,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
     let found = |number: usize| {
         format!("Accepted with the public key as its secret: HS256 with the public key of #{number} gives the same as the signed token, a broken one gives 401.")
     };
-    let none = |count: usize| {
-        format!("None of {count} forged tokens in the authorization header is accepted: a broken signature gives 401.")
-    };
+    const NONE: &str = "No forged token in the authorization header is accepted, and a broken signature gives 401.";
     let bearer = format!("Bearer {}", rs256());
     for (name, shop, host, path, body, says) in [
         ("a JWKS", two, "", path, &*jwks, found(2)),
@@ -2045,14 +2043,21 @@ async fn it_signs_with_the_public_key_that_http_has() {
             &json!({ "one": as_the_server_has_it(0xcd), "two": pem }).to_string(),
             found(2),
         ),
-        ("HTTP has none", two, "", "/api/other", &jwks, none(7)),
+        (
+            "HTTP has none",
+            two,
+            "",
+            "/api/other",
+            &jwks,
+            NONE.to_string(),
+        ),
         (
             "the key of another site",
             two,
             "keys.example.org",
             path,
             &jwks,
-            none(7),
+            NONE.to_string(),
         ),
         (
             "it has another name",
@@ -2060,7 +2065,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             path,
             &json!({ "keys": [jwk("one", 0xab)] }).to_string(),
-            none(7),
+            NONE.to_string(),
         ),
         (
             "it is refused",
@@ -2068,7 +2073,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             path,
             &jwks,
-            none(9),
+            NONE.to_string(),
         ),
     ] {
         let site = Site::with(shop).await;
@@ -2077,6 +2082,11 @@ async fn it_signs_with_the_public_key_that_http_has() {
             .tried(&Method::GET, &[("authorization", &bearer)])
             .await;
         assert_eq!(answer["says"], says, "{name}");
+        // Both forms of the key go out only where HTTP has it.
+        if says == NONE {
+            let count = if name == "it is refused" { 9 } else { 7 };
+            assert_eq!(answer["sent"], 2 + 1 + count + 1, "{name}");
+        }
     }
 }
 
@@ -2137,7 +2147,7 @@ async fn a_known_secret_is_told_and_nothing_is_sent_for_it() {
         .walk("/api/me", &[("authorization", &bearer)])
         .await;
     let answer = site.asked(id, false).await.unwrap();
-    let says = "Signed with a known secret. None of 7 forged tokens in the authorization header is accepted: a broken signature gives 401.";
+    let says = "Signed with a known secret. No forged token in the authorization header is accepted, and a broken signature gives 401.";
     assert_eq!(
         (&answer["says"], &answer["came"]),
         (&json!(says), &json!("found"))

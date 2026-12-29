@@ -960,7 +960,6 @@ struct SignsIn {
 #[derive(Default)]
 struct Refused {
     places: Vec<String>,
-    count: usize,
     /// What a broken signature gives.
     how: Vec<String>,
     shown_by: Option<Uuid>,
@@ -969,16 +968,14 @@ struct Refused {
 impl Refused {
     fn add(&mut self, it: &SignsIn, how: String, broken: &Row) {
         self.places.push(it.token.place());
-        self.count += it.ways.len() + 1;
         self.how.extend((!self.how.contains(&how)).then_some(how));
         self.shown_by = Some(broken.id);
     }
 
     fn said(&self) -> Said {
-        let (count, places) = (self.count, self.places.join(" and "));
-        let how = self.how.join(" or ");
+        let (places, how) = (self.places.join(" and "), self.how.join(" or "));
         let says = format!(
-            "None of {count} forged tokens in the {places} is accepted: a broken signature gives {how}."
+            "No forged token in the {places} is accepted, and a broken signature gives {how}."
         );
         Said {
             shown_by: self.shown_by,
@@ -1401,6 +1398,11 @@ impl Run {
             rest.retain(|it| it == ADDRESS && said.came != Came::Unclear);
         }
         if said.came != Came::Found && !rest.is_empty() {
+            if said.came == Came::NotFound {
+                // It is no word on those that are left.
+                let (first, says) = said.says.split_at(1);
+                said.says = format!("Not all was tried: {}{says}", first.to_ascii_lowercase());
+            }
             said.came = Came::Unclear;
             said.says += &format!(" Not tried: {}.", rest.join(", "));
         }
