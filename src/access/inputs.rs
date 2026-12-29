@@ -70,7 +70,7 @@ pub(crate) use reaches::{leads_to_made_up_site, site_led_to};
 
 const MOST_VALUES: usize = 10;
 /// The most requests for the signs in one value, with the one of `IN_A_ROW`.
-const MOST_FOR_A_VALUE: usize = 17;
+const MOST_FOR_A_VALUE: usize = 18;
 /// The request as it is, twice first and once last.
 const AS_IT_IS: usize = 3;
 /// And so often more where these show that the page changes by itself.
@@ -1999,25 +1999,44 @@ impl Run {
     /// Whether a sign comes back in a page as it was sent, by the rule of the
     /// scanner. That one can have listed the value a moment ago.
     async fn page(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
-        let (word, input) = (&asked.word, &asked.input);
-        // Often one of them is escaped and another is not, so the rule gets each
-        // as if it had been sent alone.
-        let signs = [
-            format!("{word}<{word}>"),
-            format!("{word}\""),
-            format!("{word}'"),
-        ];
+        let word = &asked.word;
+        let markup = format!("{word}<{word}>");
+        // Often one of them is escaped and another is not.
+        let signs = vec![markup.clone(), format!("{word}\""), format!("{word}'")];
+        let (found, answer) = self.comes_back(asked, signs).await?;
+        let Some(answer) = answer.filter(|_| found.is_none()) else {
+            return Ok(found);
+        };
+        let look = move || returned_input::is_in_a_script(&answer, &markup);
+        if !tokio::task::spawn_blocking(look).await.unwrap_or_default() {
+            return Ok(None);
+        }
+        // The word behind it keeps the script from ending here.
+        let ends = vec![format!("{word}</script{word}")];
+        Ok(self.comes_back(asked, ends).await?.0)
+    }
+
+    /// What the rule finds of each of these, as if it had been sent alone, and the answer
+    /// to them all.
+    async fn comes_back(
+        &mut self,
+        asked: &Asked,
+        signs: Vec<String>,
+    ) -> Result<(Option<Judged>, Option<Answer>), Ended> {
+        let input = &asked.input;
         let asks = input.put(&self.plan.request, "", &signs.concat());
         let Some(answer) = self.asker.send(&asks).await? else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let alone = signs.map(|sign| {
+        let alone = signs.into_iter().map(|sign| {
             let (mut record, asks) = ((*answer).clone(), input.only(&self.plan.request, &sign));
             record.path = asks.request.path;
             record.request.body_preview = asks.request.body;
             record
         });
-        let (store, word) = (Arc::clone(&self.asker.sender.session.store), word.clone());
+        let alone: Vec<_> = alone.collect();
+        let store = Arc::clone(&self.asker.sender.session.store);
+        let word = asked.word.clone();
         let look = move || {
             let found = |it| returned_input::findings(&store, it, |_| false);
             // Another value of the request can come back too.
@@ -2025,16 +2044,17 @@ impl Run {
             found.find(|it| it.evidence.contains(&word))
         };
         let found = tokio::task::spawn_blocking(look).await.ok().flatten();
-        Ok(found.map(|mut finding| {
+        let found = found.map(|mut finding| {
             finding.path = answer.path.clone();
             Judged::Reacts(Box::new(Found {
                 says: finding.title.clone(),
                 finding,
-                shown_by: answer,
+                shown_by: Arc::clone(&answer),
                 control: None,
                 leads_to: None,
             }))
-        }))
+        });
+        Ok((found, Some(answer)))
     }
 
     /// What an answer shows beside another one, each with what was sent for it.

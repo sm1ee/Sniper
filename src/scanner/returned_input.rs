@@ -118,8 +118,10 @@ pub(crate) async fn permit() -> Option<SemaphorePermit<'static>> {
 enum Place {
     /// Text, or a tag outside of quotes.
     Open,
-    /// An attribute, or a string of a script, that this quote ends.
+    /// An attribute that this quote ends.
     Quoted(char),
+    /// A string of a script, that this quote ends, or the script itself.
+    InScript(char),
     /// What only this text ends.
     Until(&'static str),
 }
@@ -174,7 +176,7 @@ fn place_at(page: &str, at: usize) -> Place {
                 let ends = find(end, from);
                 if ends.is_none_or(|ends| ends >= at) {
                     let string = (name == "script").then(|| string_at(&page[from + 1..at]));
-                    return string.flatten().map_or(Place::Until(end), Place::Quoted);
+                    return string.flatten().map_or(Place::Until(end), Place::InScript);
                 }
                 from = ends.unwrap_or(from);
             }
@@ -210,20 +212,25 @@ fn string_at(script: &str) -> Option<char> {
 
 /// Where the page has this value in a place that one of its signs changes.
 fn unescaped(page: &str, value: &str) -> Option<(usize, char)> {
+    let has = |end: &str| value.to_ascii_lowercase().contains(end).then_some('<');
+    let ends = |quote: char| value.contains(quote).then_some(quote);
     // A page with a hundred of them says no more with the last.
     page.match_indices(value).take(20).find_map(|(at, _)| {
         let sign = match place_at(page, at) {
             Place::Open => MARKUP.is_match(value).then_some('<'),
-            Place::Quoted(quote) => value.contains(quote).then_some(quote),
-            Place::Until(end) => value.to_ascii_lowercase().contains(end).then_some('<'),
+            Place::Quoted(quote) => ends(quote),
+            Place::InScript(quote) => ends(quote).or_else(|| has("</script")),
+            Place::Until(end) => has(end),
         };
-        // A string of a script ends with the script too.
-        let sign = sign.or_else(|| {
-            (value.to_ascii_lowercase().contains("</script")
-                && matches!(place_at(page, at), Place::Quoted(_)))
-            .then_some('<')
-        });
         sign.map(|sign| (at, sign))
+    })
+}
+
+/// Whether the page of this record has the text in a string of a script.
+pub(crate) fn is_in_a_script(record: &TransactionRecord, text: &str) -> bool {
+    page(record).is_some_and(|page| {
+        let mut all = page.match_indices(text).take(20);
+        all.any(|(at, _)| matches!(place_at(&page, at), Place::InScript(_)))
     })
 }
 
@@ -397,6 +404,13 @@ mod tests {
                 "/s?q=%3C/script%3E%3Cb%3E",
                 r#"<script>a="</script><b>"</script>"#,
                 true,
+            ),
+            // It ends no attribute, and a browser reads no tag in one.
+            (
+                "a script that ends in an attribute",
+                "/s?q=%3C/script%3E%3Cb%3E",
+                r#"<input value="</script><b>">"#,
+                false,
             ),
             ("no sign", "/s?q=shoes", "<p>shoes</p>", false),
             ("a sum", "/s?q=1+%3C+2", "<p>1 < 2</p>", false),

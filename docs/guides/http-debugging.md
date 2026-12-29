@@ -1071,7 +1071,7 @@ sniper-cli access token --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, or six where the page changes by itself, at most 21 for each
+many requests go out: three, or six where the page changes by itself, at most 22 for each
 value, and more for a value that is tried as a path, as an address or in a header. The
 host has to be in Scope.
 
@@ -1106,7 +1106,7 @@ For each value **Check** sends, one after the other:
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
 | `{"$eq":"bob"}` in place of `"bob"` in JSON, `name[$eq]=bob` in a query or a form, in a sign-in alone | A document database such as MongoDB reads it as an operator: it finds what `bob` does, and a wrong value does not |
-| `<`, `"` and `'` | They come back in the page unescaped |
+| `<`, `"` and `'`, and `</script` where the `<` stands in a string of a script | They come back in the page unescaped |
 | `/etc/passwd`, `win.ini` or `/proc/version` in place of a path | The server opens files outside the folder that is meant |
 | An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
 | A line break and a header behind it | The header comes back as one of the answer |

@@ -615,6 +615,82 @@ async fn a_value_that_reacts_is_told_with_its_proof() {
     }
 }
 
+// A page that hands its state to its own script as JSON escapes the quotes, and
+// `</script` ends the script in there all the same.
+#[tokio::test]
+async fn a_string_of_a_script_gets_one_more_request() {
+    fn state(json: String) -> Response {
+        page(format!("<script>window.state = {{\"q\": {json}}}</script>"))
+    }
+    // What reacts is looked at seven times more.
+    let cases: [(&str, Page, u64, bool); 7] = [
+        ("as it is", |q, _| state(json!(q).to_string()), 18, true),
+        (
+            "the state of a page as JSON",
+            |q, _| {
+                let state = json!({ "q": q });
+                page(format!(
+                    "<script type=\"application/json\">{state}</script>"
+                ))
+            },
+            18,
+            true,
+        ),
+        // As `json_encode` of PHP does.
+        (
+            "with \\/",
+            |q, _| state(json!(q).to_string().replace('/', "\\/")),
+            11,
+            false,
+        ),
+        (
+            "without the end of a script",
+            |q, _| state(json!(q.replace("</script", "")).to_string()),
+            11,
+            false,
+        ),
+        (
+            "with \\u003c",
+            |q, _| state(json!(q).to_string().replace('<', "\\u003c")),
+            10,
+            false,
+        ),
+        (
+            "in an attribute",
+            |q, _| {
+                let q = escaped(q).replace("&lt;", "<");
+                page(format!("<input value=\"{q}\">"))
+            },
+            10,
+            false,
+        ),
+        // The page has a finding by then.
+        (
+            "in the text too",
+            |q, _| page(format!("<p>{q}</p><script>q = {}</script>", json!(q))),
+            17,
+            true,
+        ),
+    ];
+    for (what, page, sent, reacts) in cases {
+        let app = serve(page).await;
+        let id = app.walk("/hello?q=ada", &[]).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        let expected = match reacts {
+            true => "1 of 1 value reacted.",
+            false => "Nothing reacted.",
+        };
+        assert_eq!(
+            (&answer["says"], &answer["sent"]),
+            (&json!(expected), &json!(sent)),
+            "{what}: {answer}"
+        );
+        let titles: Vec<_> = listed(&app).await.into_iter().map(|it| it.title).collect();
+        let one = reacts.then_some("q comes back unescaped");
+        assert_eq!(titles, Vec::from_iter(one), "{what}");
+    }
+}
+
 // It said "Gone" of what a check had found a moment ago.
 #[tokio::test]
 async fn a_token_that_was_renewed_meanwhile_is_taken() {
@@ -1763,7 +1839,7 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(
         (told, counts["values"].as_array().unwrap().len()),
-        ([2, 73, 176], 10)
+        ([2, 73, 186], 10)
     );
 
     let id = app.walk("/search?q=shoe", &[]).await;
