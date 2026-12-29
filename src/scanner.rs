@@ -966,6 +966,8 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // host's, as a missing security header is: an API has hundreds of
         // endpoints and one cache policy.
         ("misconfig", title) if title.starts_with("Cache-Control: public") => endpoint(),
+        // Source code, and a file of the system.
+        ("info", title) if title.ends_with(" in response") => endpoint(),
         ("info", title) if ENDPOINT_INFO_TITLES.contains(&title) => endpoint(),
         // A page the map names as exposed is at its path; what it names from a
         // header or a cookie is on every answer of the host.
@@ -993,10 +995,6 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "GraphQL introspection enabled",
     "GraphQL suggests the names of fields",
     "WSDL service definition exposed",
-    "PHP source code in response",
-    "JSP source code in response",
-    "ASP source code in response",
-    "ColdFusion source code in response",
     "Database dump exposed",
     "Storage bucket listing exposed",
     served::OPEN_BUCKET,
@@ -1420,8 +1418,8 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
     if config.is_rule_enabled("info") {
         check_info_disclosure(record, &json, &mut findings);
-        source_code::check(record, &mut findings);
         check_exposed_data_files(record, &mut findings);
+        source_code::check(record, &mut findings);
         check_exposures(record, &mut findings);
         check_actuator(record, &mut findings);
         served::check(record, &mut findings);
