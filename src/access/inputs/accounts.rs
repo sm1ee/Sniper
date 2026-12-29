@@ -291,7 +291,7 @@ impl<'a> Accounts<'a> {
 
 /// Whether it is a password, a code or a key by its name. A token of a session or against
 /// forgery locks nothing.
-fn is_of_an_account(name: &str) -> bool {
+pub(crate) fn is_of_an_account(name: &str) -> bool {
     is_a_password(name) || is_a_code_or_key(name) && !is_a_token(name)
 }
 

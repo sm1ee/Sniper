@@ -59,6 +59,7 @@ mod moves;
 mod operators;
 mod reaches;
 
+pub(crate) use accounts::is_of_an_account;
 use accounts::{beside_the_values, password_fields, was_refused, Accounts};
 pub(super) use accounts::{counted_in, Counted};
 use moves::Moves;

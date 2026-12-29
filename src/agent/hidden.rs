@@ -11,6 +11,7 @@ use std::{
 use regex::{Match, Regex};
 
 use crate::{
+    access::inputs::is_of_an_account,
     model::percent_encode,
     scanner::{percent_decode, spells_letters_of_another_script},
     service_map_auth::{is_scheme, mask},
@@ -22,6 +23,8 @@ pub const CUT: char = '…';
 pub const SHORTEST: usize = 16;
 /// A password is one all the same, where its name tells it.
 const SHORTEST_PASSWORD: usize = 4;
+/// The one on the back of a card has three digits.
+const SHORTEST_CODE: usize = 3;
 /// A part of a value beside a cut is told by whole blocks of it, which lie at
 /// fixed places: its first eight bytes, the next eight and so on. The agent can
 /// write such a text too, and gets the same answer to a right and a wrong letter
@@ -368,7 +371,11 @@ pub fn touches(value: &str, asked: &str) -> bool {
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     let quote = r#"((?:\\*["'])?)"#;
     let sign = format!(r"{quote}([ \t]*)([:=])([ \t]*){quote}");
-    let field = format!(r"(?i)([a-z][a-z0-9_.$-]*)(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
+    // `비번`, as it is and in a URL.
+    let of_another_script =
+        format!(r"(?:%(?:25)*[c-f][0-9a-f](?:%(?:25)*[89ab][0-9a-f])+|[^\x00-\x7f{CUT}])+");
+    let name = format!("[a-z][a-z0-9_.$-]*|{of_another_script}");
+    let field = format!(r"(?i)({name})(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
     Regex::new(&field).expect("a valid pattern")
 });
 /// What stands between the parts of a list, in JSON that is in a text too.
@@ -515,8 +522,8 @@ pub fn from_its_key(text: &[u8], from: usize) -> usize {
 
 /// How long the value of a field is at least when it signs in, by the name of
 /// the field. None for a name that says nothing of the kind.
-fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
-    let name: String = name
+fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
+    let name: String = its
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|letter| letter.to_ascii_lowercase())
@@ -543,7 +550,12 @@ fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
     } else if in_url && (ends("signature") || is("sig code ticket samlresponse")) {
         Some(SHORTEST)
     } else {
-        None
+        // In a URL that is in another one it is encoded once more.
+        let mut meant = its.to_string();
+        while meant.contains('%') && percent_decode(&meant) != meant {
+            meant = percent_decode(&meant);
+        }
+        is_of_an_account(&meant).then_some(SHORTEST_CODE)
     }
 }
 
@@ -652,6 +664,8 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     // Where the last long value ended, and how deep in URLs its field was if an
     // encoded sign ended it. A field in it has a part of it, and is passed over.
     let mut long = (0, None);
+    // A list has the same ones in each of its parts.
+    let mut names = HashMap::new();
     for field in FIELD.captures_iter(text) {
         let (all, name) = (field.get(0).expect("whole"), field.get(1).expect("a name"));
         let group = |index: usize| field.get(index).map_or("", |part| part.as_str());
@@ -668,7 +682,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
                 .iter()
                 .any(|end| before.ends_with(end));
         let in_url = sign.is_empty() || sign == "=" && opened.is_empty() && begins_a_field;
-        let Some(shortest) = shortest(&text[name.clone()], in_url, after_cut) else {
+        let its = (&text[name.clone()], in_url, after_cut);
+        let known = names.entry(its);
+        let Some(shortest) = *known.or_insert_with(|| shortest(its.0, in_url, after_cut)) else {
             continue;
         };
         let end = if !opened.is_empty() {
@@ -1546,6 +1562,68 @@ mod tests {
         assert_eq!(told(&cut), [&HEX[4..]]);
     }
 
+    /// What Check inputs leaves out as a password, a code or a key stands in the path
+    /// of what it finds, which the agent and a report show.
+    #[test]
+    fn what_a_check_leaves_out_is_hidden() {
+        const VALUE: &str = "Hx7qLm92Tz";
+        for name in [
+            "pin",
+            "otp",
+            "passcode",
+            "cvv",
+            "userPw",
+            "upw",
+            "clave",
+            "motdepasse",
+            "kennwort",
+            "mpin",
+            "tpin",
+            "vcode",
+            "accessCode",
+            "loginKey",
+            "securityAnswer",
+            "unlockCode",
+            "recoveryPhrase",
+            "licenseKey",
+            "ssh_key",
+            "passe",
+            "parola",
+            "matkhau",
+            "userpass",
+            "비번",
+            "패스워드",
+        ] {
+            let encoded = encoded(name);
+            for text in [
+                format!("/search?q=abc&{encoded}={VALUE}"),
+                format!("/search?{encoded}={VALUE}&q=abc HTTP/1.1"),
+                format!(
+                    "https://example.com/a?next=%2Fb%3F{}%3D{VALUE}%26q%3D1",
+                    super::encoded(&encoded)
+                ),
+                format!(r#"{{"q":"abc","{name}":"{VALUE}"}}"#),
+                format!(r#"{{"pay":"{{\"{name}\":\"{VALUE}\"}}"}}"#),
+            ] {
+                assert_eq!(told(&text), [VALUE], "{text}");
+            }
+        }
+        for text in [
+            "/pay?cvv=123&page=2",
+            r#"{"cvv":"123"}"#,
+            r#"{"cvv":123,"amount":20}"#,
+        ] {
+            assert_eq!(told(text), ["123"], "{text}");
+        }
+        for text in [
+            "/map?pinned=1234&shopping=4321&zipcode=90210&errorCode=1042&keyCode=1300",
+            r#"{"tokenType":"Bearer","token_count":1234,"secretName":"my-secret","pin":true}"#,
+            r#"{"compass":"north","bypass":"never","code":"NOT_FOUND"}"#,
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
+
     #[test]
     fn a_name_in_another_field_tells_as_one_beside_the_value() {
         for (name, value, typed, tells) in [
@@ -1562,7 +1640,7 @@ mod tests {
             ("token", "20261224", false, false),
             ("csrf_token", "tk81Lmz0", false, false),
             ("user[name]", "tk81Lmz0", true, false),
-            ("password_hint", "tk81Lmz0", true, false),
+            ("password_hint", "tk81Lmz0", true, true),
         ] {
             assert_eq!(super::tells(name, value, typed), tells, "{name}: {value}");
         }
