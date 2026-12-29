@@ -13512,7 +13512,10 @@ mod tests {
             ("application/json", r#"{"password": "1990-01-02"}"#),
             (
                 "application/json",
-                concat!(r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN8"#, r#"sYbZk3vQ9pL=="}"#),
+                concat!(
+                    r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN8"#,
+                    r#"sYbZk3vQ9pL=="}"#
+                ),
             ),
         ] {
             assert_eq!(secrets(kind, body).len(), 1, "{body}");

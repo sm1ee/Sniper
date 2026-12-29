@@ -27,6 +27,11 @@ const FOLLOWED: usize = 1500;
 const BEFORE: usize = 300;
 /// A script with more of them says no more with the next.
 const MOST: usize = 5;
+/// What the scripts of one answer may cost, in values that are looked at: one
+/// that is written to take long would hold up the scan. A variable costs its
+/// own search.
+const MOST_WORK: usize = 5000;
+const A_VARIABLE: usize = 20;
 
 /// What may stand between a place and the value that ends up in it: a text
 /// before it, and calls that leave it as it is.
@@ -82,8 +87,9 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         return;
     };
     let mut found: Vec<ScannerFinding> = Vec::new();
+    let mut left = MOST_WORK;
     for script in scripts {
-        for (from, flow) in flows(&body[script.clone()]) {
+        for (from, flow) in flows(&body[script.clone()], &mut left) {
             let evidence = script.start + flow.evidence.start..script.start + flow.evidence.end;
             let evidence = truncate_evidence(&body[evidence], 160);
             if found.len() == MOST || found.iter().any(|it| it.evidence == evidence) {
@@ -143,7 +149,7 @@ fn inline_scripts(body: &str) -> Vec<Range<usize>> {
     scripts
 }
 
-fn flows(script: &str) -> Vec<(String, Flow)> {
+fn flows(script: &str, left: &mut usize) -> Vec<(String, Flow)> {
     static SOURCES: LazyLock<AhoCorasick> = LazyLock::new(|| {
         AhoCorasick::new([
             "location.hash",
@@ -159,10 +165,12 @@ fn flows(script: &str) -> Vec<(String, Flow)> {
         .expect("valid sources")
     });
     let mut found = Vec::new();
-    // shortcut: a script of 2 MB has a few hundred. The first thousand are read.
-    for source in SOURCES.find_iter(script).take(1000) {
+    for source in SOURCES.find_iter(script) {
+        if *left == 0 {
+            break;
+        }
         if source.pattern().as_usize() >= 5 {
-            if let Some(flow) = message(script, source.start()) {
+            if let Some(flow) = message(script, source.start(), left) {
                 found.push((String::new(), flow));
             }
             continue;
@@ -187,7 +195,7 @@ fn flows(script: &str) -> Vec<(String, Flow)> {
             (start, end, kind) = (start - call.len(), script.len() - rest.len(), Kind::Query);
         }
         let mut names = Vec::new();
-        if let Some(flow) = follow(script, start..end, kind, &mut names, 3) {
+        if let Some(flow) = follow(script, start..end, kind, &mut names, 3, left) {
             // The address as a whole begins as this site does.
             let whole = kind == Kind::Text && name != "location.hash";
             if flow.title != GOES || !whole {
@@ -209,6 +217,7 @@ fn follow(
     kind: Kind,
     names: &mut Vec<String>,
     steps: usize,
+    left: &mut usize,
 ) -> Option<Flow> {
     static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"^\.get\(\s*["'`]([^"'`\\\n]{1,60})["'`]\s*\)"#).expect("valid call")
@@ -220,6 +229,7 @@ fn follow(
         ))
         .expect("valid assignment")
     });
+    *left = left.checked_sub(1)?;
     let (mut end, mut kind) = (at.end, kind);
     if kind == Kind::Query {
         if let Some(call) = PARAMETER.captures(&script[end..]) {
@@ -282,6 +292,7 @@ fn follow(
     }
     let name = assigned()?.get(1)?.as_str();
     let steps = steps.checked_sub(1)?;
+    *left = left.saturating_sub(A_VARIABLE);
     let (rest, texts) = scope_after(script, end);
     // A callback, or a function within, that calls something else by the name.
     let variable = regex::escape(name);
@@ -304,7 +315,7 @@ fn follow(
             _ => at.end(),
         };
         let start = end + at.start();
-        if let Some(flow) = follow(script, start..end + stop, kind, names, steps) {
+        if let Some(flow) = follow(script, start..end + stop, kind, names, steps, left) {
             return Some(flow);
         }
         if may_be_checked(rest, at.range(), part.as_str(), &rest[then.start()..]) {
@@ -403,7 +414,7 @@ fn scope_after(script: &str, from: usize) -> (&str, Vec<Range<usize>>) {
 
 /// A listener for messages that puts their data somewhere and never asks who
 /// sent it.
-fn message(script: &str, near: usize) -> Option<Flow> {
+fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
     static LISTENER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r#"^(?:(?:window\.|self\.|globalThis\.|[^\w$.])?addEventListener\(\s*["'`]message["'`]\s*,\s*|"#,
@@ -429,6 +440,7 @@ fn message(script: &str, near: usize) -> Option<Flow> {
     .or_else(|| before.rfind("window."))?;
     let listener = LISTENER.captures(&script[from + begins..])?;
     let start = from + begins + listener.get(0)?.end();
+    *left = left.saturating_sub(A_VARIABLE);
     let (body, _) = scope_after(script, start);
     let event = listener.get(1).or(listener.get(3)).map(|it| it.as_str());
     // Whoever asks for the origin, or hands the event on, may check it.
@@ -457,7 +469,7 @@ fn message(script: &str, near: usize) -> Option<Flow> {
     while let Some(used) = data.captures_at(body, at).and_then(|it| it.get(1)) {
         at = used.end();
         let range = start + used.start()..start + used.end();
-        if let Some(flow) = follow(script, range, Kind::Message, &mut Vec::new(), 3) {
+        if let Some(flow) = follow(script, range, Kind::Message, &mut Vec::new(), 3, left) {
             return Some(flow);
         }
     }
@@ -683,6 +695,28 @@ mod tests {
             let found = listed("/a.js", JS, script);
             assert!(found.is_empty(), "{script}: {found:?}");
         }
+    }
+
+    // Written to be followed for as long as it can be, 2 MB of this took more
+    // than a minute.
+    #[test]
+    fn a_script_made_to_take_long_ends_soon() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "a=location.hash;b=a;c=b;b=a;c=b;b=a;".to_string(),
+            "<script>a=location.hash;b=a</script>".to_string(),
+            format!(
+                "addEventListener('message',e=>{{{}}});",
+                "b=e.data;".repeat(80)
+            ),
+        ] {
+            let kind = if unit.starts_with('<') { HTML } else { JS };
+            assert!(listed("/a.js", kind, &unit.repeat(1_000_000 / unit.len())).is_empty());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        // What an ordinary bundle has does not come near that.
+        let script = "var h=location.hash;show(h);".repeat(100) + "el.innerHTML=location.hash";
+        assert_eq!(listed("/a.js", JS, &script).len(), 1);
     }
 
     // The same bundle on two hosts, and one script of the template of each page.
