@@ -98,3 +98,9 @@ test("a row reached with the arrow keys does not stop under the head of its list
     assert.match(bodies(selector).join(), /scroll-margin-top: calc\(var\(--font-xs\) \+ 18px\)/, selector);
   }
 });
+
+test("an open inspector hides only the panes it covers, and the Map's packets have none", () => {
+  const hiding = rules.filter(({ selectors, body }) => /visibility: hidden/.test(body) && /^\.lower-workbench/.test(selectors[0]));
+  assert.equal(hiding.length, 1);
+  assert.match(hiding[0].selectors[0], /^\.lower-workbench:has\(> \.inspector-column\):not\(\.inspector-collapsed\)/);
+});

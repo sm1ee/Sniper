@@ -9510,7 +9510,8 @@ button.utility-button.replay-tab-add {
     grid-column: 1 / -1;
   }
 
-  .lower-workbench:not(.inspector-collapsed) > :is(.request-column, .response-column) {
+  /* The packets of the Map have no inspector. */
+  .lower-workbench:has(> .inspector-column):not(.inspector-collapsed) > :is(.request-column, .response-column) {
     visibility: hidden;
   }
 
