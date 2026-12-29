@@ -100,6 +100,7 @@ test("textbox semantics belong to the existing plaintext-only multiline editor",
     "aria-labelledby": "wsMessageLabel",
     spellcheck: "false",
     "data-placeholder": "Type a message…",
+    "data-goes-on": "",
   });
   assert.equal(editor.content, "");
 });

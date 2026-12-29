@@ -12137,7 +12137,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .tcp-history .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .tcp-history .filter-actions { flex: 1 1 480px; flex-wrap: wrap; min-width: 0; }
 #tcpHistoryStatus { white-space: normal; overflow-wrap: anywhere; cursor: default; }
-.tcp-history .history-table-shell:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.history-table-shell:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .tcp-table { table-layout: fixed; min-width: 856px; }
 .tcp-table th { position: relative; white-space: nowrap; cursor: pointer; }
 .tcp-table .tcp-col-index { width: 52px; }

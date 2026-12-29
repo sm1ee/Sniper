@@ -846,7 +846,7 @@ function panelsFixture(extra = {}) {
   const names = ["dashboard", "proxy", "replay", "tools", "fuzzer", "sequence", "target", "logger"];
   const state = { activeTool: "dashboard" };
   const els = Object.fromEntries(names.map(name => [`${name}Shell`, new NodeFixture()]));
-  return loadAppFunctions(["renderToolPanels"], { state, els, mainTabs: [], sanitizeActiveTool: tool => tool,
+  return loadAppFunctions(["renderToolPanels"], { state, els, mainTabs: [], goOnWhereLed() {}, sanitizeActiveTool: tool => tool,
     renderDashboard() {}, renderProxyPanels() {}, renderReplay() {}, renderFuzzer() {}, openFirstSequence() {}, openLastSequenceRun() {}, renderSequencePanel() {}, renderTarget() {}, renderEventLog() {},
     ensureDecoderWorkbench: async () => {}, ...extra });
 }

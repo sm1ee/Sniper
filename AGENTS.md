@@ -145,7 +145,8 @@ Changes that must land in more than one place:
   and ask `is_as_allowed` once the route has read it: it can have changed since.
 - **A new screen or tab** needs a name in `SCREENS`
   (`src/bin/sniper-cli/actions.rs`) and in `AGENT_SCREENS` (`web/app.js`), so
-  that the agent can go there.
+  that the agent can go there, and `data-goes-on` on what it is for: `goOnHere`
+  puts the focus there when something leads to it.
 - **Scope semantics** are shared by the history filter, intercept, and the site
   map. Change `src/scope.rs` and all three follow.
 - **A new way for a session to send** must go through

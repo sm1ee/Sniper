@@ -45,7 +45,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 
 test('names are native named buttons with selected state, and Delete has context', () => {
   const f = fixture();
-  assert.match(f.list.innerHTML, /type="button" class="seq-select" data-seq-select="a" aria-pressed="true">Login<\/button>/);
+  assert.match(f.list.innerHTML, /type="button" class="seq-select" data-seq-select="a" aria-pressed="true" data-goes-on>Login<\/button>/);
   assert.match(f.list.innerHTML, /data-seq-select="b" aria-pressed="false">Follow-up<\/button>/);
   assert.match(f.list.innerHTML, /aria-label="Delete sequence Follow-up"/);
   f.state.sequenceDefinitions[1].name = '<a "name">'; f.c.renderSequencePanel();

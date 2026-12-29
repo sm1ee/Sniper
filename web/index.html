@@ -245,7 +245,7 @@
             </div>
           </section>
 
-          <section class="traffic-region" id="trafficRegion" tabindex="0">
+          <section class="traffic-region" id="trafficRegion" tabindex="0" data-goes-on>
             <div class="history-table-shell">
               <p id="historyColumnResizeHelp" class="history-column-resize-help">Use Left and Right arrow keys to resize a column by 8 pixels. Press Enter to restore that column's default width.</p>
               <table class="history-table" id="historyTable">
@@ -376,7 +376,7 @@
                 </nav>
                 <p class="intercept-queue-accessibility" id="interceptQueueInstructions">Use Up and Down arrow keys to select a held item.</p>
                 <p class="intercept-queue-accessibility" id="interceptQueueSelectionStatus" role="status" aria-live="polite" aria-atomic="true">Request queue is empty.</p>
-                <div class="history-table-shell" id="interceptQueueShell" tabindex="0" role="group" aria-label="Request queue" aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus" style="flex:1 1 auto;min-height:80px">
+                <div class="history-table-shell" id="interceptQueueShell" tabindex="0" role="group" aria-label="Request queue" aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus" style="flex:1 1 auto;min-height:80px" data-goes-on>
                   <table class="mini-table intercept-queue-table" id="interceptRequestTable">
                     <thead>
                       <tr>
@@ -464,7 +464,7 @@
                     <span id="tcpInterceptStatus" role="status"></span>
                   </div>
                 </div>
-                <div class="history-table-shell" tabindex="0" aria-label="TCP connections">
+                <div class="history-table-shell" tabindex="0" aria-label="TCP connections" data-goes-on>
                   <table class="mini-table tcp-table">
                     <thead id="tcpHistoryHead">
                       <tr>
@@ -563,7 +563,7 @@
                     <button class="scope-pill" id="wsHideClosed" type="button" title="Show only live connections">Live only</button>
                   </div>
                 </div>
-                <div class="history-table-shell">
+                <div class="history-table-shell" tabindex="0" aria-label="WebSocket connections" data-goes-on>
                   <table class="mini-table" id="websocketTable">
                     <thead>
                       <tr>
@@ -784,7 +784,7 @@
                 </details>
               </div>
             </div>
-            <div class="history-table-shell">
+            <div class="history-table-shell" tabindex="0" aria-label="Findings" data-goes-on>
               <table class="history-table findings-table" id="findingsTable">
                 <thead>
                   <tr>
@@ -901,7 +901,7 @@
                     </details>
                   </div>
                 </div>
-                <div class="history-table-shell">
+                <div class="history-table-shell" tabindex="0" aria-label="OAST callbacks" data-goes-on>
                   <table class="mini-table oast-table" id="oastTable">
                     <thead>
                       <tr>
@@ -1202,7 +1202,7 @@
                 </div>
               </header>
               <div class="editor-panel">
-                <div id="replayRequestCM" class="cm-container" data-editor-label="Replay request" style="height:100%"></div>
+                <div id="replayRequestCM" class="cm-container" data-editor-label="Replay request" style="height:100%" data-goes-on></div>
               </div>
               <div id="replayRequestHexPager" class="replay-hex-pager" hidden aria-label="Request hex pages">
                 <span data-hex-range></span>
@@ -1285,7 +1285,7 @@
                 <label id="wsMessageLabel" class="ws-editor-label">Message</label>
                 <div class="ws-message-highlight-shell">
                   <textarea id="wsMessageEditor" class="ws-message-editor-hidden" rows="6" spellcheck="false"></textarea>
-                  <pre id="wsMessageHighlight" class="ws-message-highlight" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-labelledby="wsMessageLabel" spellcheck="false" data-placeholder="Type a message…"></pre>
+                  <pre id="wsMessageHighlight" class="ws-message-highlight" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-labelledby="wsMessageLabel" spellcheck="false" data-placeholder="Type a message…" data-goes-on></pre>
                 </div>
                 <div class="ws-editor-actions">
                   <button class="primary-action ws-send-button" id="wsSendButton" type="button" disabled>Send</button>
@@ -1364,8 +1364,7 @@
                 class="request-editor"
                 aria-label="Input"
                 spellcheck="false"
-                placeholder="Paste text, JSON, JWT, or encoded data…"
-              ></textarea>
+                placeholder="Paste text, JSON, JWT, or encoded data…" data-goes-on></textarea>
               <label class="tools-field" id="input-password-wrapper" style="display: none;" for="input-password">
                 <span>Key</span>
                 <input id="input-password" class="tools-inline-input" type="password" autocomplete="off" />
@@ -1432,7 +1431,7 @@
                   </div>
                 </details>
                 <div class="editor-panel" role="group" aria-labelledby="fuzzerRequestHeading" aria-describedby="fuzzerRequestHelp">
-                  <div id="fuzzerRequestCM" class="cm-container" style="height:100%"></div>
+                  <div id="fuzzerRequestCM" class="cm-container" style="height:100%" data-goes-on></div>
                 </div>
               </section>
               <div class="fuzzer-col-resizer" id="fuzzerColResizer"></div>
@@ -1767,7 +1766,7 @@
             <div class="service-map-content" id="serviceMapContent">
               <section class="service-map-graph" aria-label="Captured service origins">
                 <div class="service-map-body-overlay hidden" id="serviceMapBodyOverlay" aria-label="Shown retained inspections" aria-live="polite"></div>
-                <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit."><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
+                <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit." data-goes-on><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
                 <div class="service-map-legend"><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span><span class="service-map-zoom-controls" role="group" aria-label="Map zoom"><button id="serviceMapZoomOut" type="button" aria-label="Zoom out">−</button><button class="service-map-zoom-reset" id="serviceMapZoomReset" type="button" aria-label="Zoom 100%. Fit the map, or back to 100% once fitted" title="Fit the map; fitted, back to 100%">100%</button><button id="serviceMapZoomIn" type="button" aria-label="Zoom in">+</button></span></div>
               </section>
               <div class="pane-resizer service-map-resizer" id="serviceMapResizer" role="separator" aria-orientation="vertical" aria-label="Resize the map and the inspector" tabindex="0" title="Drag to resize; double-click to reset"></div>
@@ -1844,7 +1843,7 @@
               <button class="secondary-action hidden" id="reconRefresh" type="button">Try again</button>
             </div>
             <div class="recon-results">
-              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints" data-goes-on>
                 <table class="mini-table recon-table">
                   <thead id="reconHead"><tr><th class="table-sortable" data-sort="method" aria-sort="none">Method <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="url" aria-sort="none">URL <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="evidence" aria-sort="none">Evidence <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="sources" aria-sort="none">Sources <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
                   <tbody id="reconEndpoints"></tbody>
@@ -1874,7 +1873,7 @@
           </header>
           <div class="stack-panel">
             <div class="access-list">
-              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints" data-goes-on>
                 <table class="mini-table recon-table access-table"><thead id="accessHead"></thead><tbody id="accessRows"></tbody></table>
                 <p class="recon-empty" id="accessEmpty"></p>
               </div>
@@ -2037,7 +2036,7 @@
             </header>
             <div class="templates-results-note hidden" id="templatesResultsNote"></div>
             <div class="recon-results">
-              <div class="recon-table-scroll" tabindex="0" aria-label="Templates">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Templates" data-goes-on>
                 <table class="mini-table recon-table templates-table" id="templatesTable">
                   <thead id="templatesHead"><tr><th class="table-sortable" data-sort="on" aria-sort="none" title="On: a template that can judge captured traffic checks it; one that must send its requests goes to each new host while the auto scan is on. Shift-click sets a range.">On<span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="severity" aria-sort="none">Severity <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="name" aria-sort="none">Template <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="mode" aria-sort="none">Mode <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="tags" aria-sort="none">Tags <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
                   <tbody id="templatesRows"></tbody>
@@ -2069,7 +2068,7 @@
                 <button class="secondary-action" id="clearEventLogButton" type="button" title="Remove every event of this session">Clear</button>
               </div>
             </section>
-            <div class="event-log" id="eventLogList" role="tree" aria-label="Event log" tabindex="0"></div>
+            <div class="event-log" id="eventLogList" role="tree" aria-label="Event log" tabindex="0" data-goes-on></div>
           </section>
         </section>
 

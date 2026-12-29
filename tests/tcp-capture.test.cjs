@@ -487,7 +487,7 @@ test("listener rows show where they listen, where they go and why one is not run
   assert.equal(f.get("tcpListenerShell").hidden, true);
 });
 test("a row click edits a listener; Save keeps it on or off; Remove deletes it", async () => {
-  const f = fixture();
+  const goesOn = [], f = fixture({ goOnHere: to => goesOn.push(to) });
   await pollStatus(f, twoListeners);
   const click = id => f.get("tcpListenerRows").listeners.click({target:{closest: selector => selector === "tr[data-listener-id]" ? {dataset:{listenerId:id}} : null}});
   click("l3");
@@ -502,6 +502,7 @@ test("a row click edits a listener; Save keeps it on or off; Remove deletes it",
   f.requests[2].resolve(twoListeners); await tick();
   f.requests[3].resolve(twoListeners); f.requests[4].resolve([]); await tick(); await tick();
   assert.equal(f.get("tcpListenerForm").hidden, true, "a saved edit closes the form");
+  assert.deepEqual(goesOn, [f.get("tcpListenerShell")], "and its Save with it, so the focus goes to the list");
   click("l1");
   f.get("tcpRemoveListener").listeners.click();
   assert.match(f.requests[5].path, /^\/api\/tcp\/listeners\/l1\?/);

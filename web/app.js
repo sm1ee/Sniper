@@ -308,7 +308,7 @@ async function withButtonProgress(button, work) {
       button.disabled = false;
       button.classList.remove("is-working", "is-working-shown");
       // WebKit took it when the button went off. One that was clicked has none.
-      if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
+      if (hadFocus) goOnHere(button);
     },
   };
   button._buttonProgress = progress;
@@ -324,6 +324,35 @@ async function withButtonProgress(button, work) {
     // current owner may restore the button or remove the progress bar.
     progress.finish();
   }
+}
+
+// Where somebody goes on after something led here, or after the button `from` took
+// itself away: `from` if it is there, else what the nearest part of the page is
+// for (`data-goes-on`), else the first control in view. A focus that is still on
+// something stays there.
+function goOnHere(from) {
+  const shown = (item) => !item.disabled && getComputedStyle(item).visibility !== "hidden" && item.getClientRects()[0];
+  const now = document.activeElement;
+  if (now && now !== document.body && shown(now)) return;
+  const main = document.querySelector("main.workspace"), area = main.getBoundingClientRect();
+  const inView = (item) => shown(item)?.bottom > area.top && shown(item).top < area.bottom;
+  let next = from?.isConnected && shown(from) ? from : null;
+  for (let place = from?.isConnected ? from : main; !next && place; place = place.parentElement) {
+    next = [...place.querySelectorAll("[data-goes-on]")].find(inView);
+  }
+  next = next?.querySelector(".cm-content") || next;
+  next ||= [...main.querySelectorAll("button, input, select, textarea")].find((item) => {
+    const box = !item.closest("nav") && shown(item);
+    return box && item.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
+  next?.focus({ preventScroll: true });
+}
+
+// Once the screen is drawn that an act led to.
+function goOnWhereLed() {
+  if (!state.ledToScreen) return;
+  state.ledToScreen = false;
+  Promise.resolve().then(() => goOnHere());
 }
 
 // An error says why, which takes longer to read than "Saved".
@@ -1341,6 +1370,7 @@ function setActiveTool(tool, options = {}) {
   state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeTool = next;
+  state.ledToScreen = !options.byTab;
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_tool = next;
@@ -1358,6 +1388,7 @@ function setActiveProxyTab(tab, options = {}) {
   invalidateFindingNavigation();
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeProxyTab = next;
+  state.ledToScreen = !options.byTab;
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_proxy_tab = next;
@@ -1384,6 +1415,7 @@ function bindEvents() {
     writePath: sessionWritePath,
     request: fetch,
     openSettings: () => openCaptureSettings("tcpSettingsSection"),
+    goOnHere,
     confirm: showConfirmDialog,
     copy: text => copyTextToClipboard(text),
     arrowStep: tableArrowStep,
@@ -1440,13 +1472,13 @@ function bindEvents() {
   // Scan opens whichever of its tabs was open last.
   (els.scanTabs || []).forEach((tab) => {
     tab.addEventListener("click", () => {
-      setActiveTool(tab.dataset.scanTool);
+      setActiveTool(tab.dataset.scanTool, { byTab: true });
       renderToolPanels();
     });
   });
   mainTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
-      setActiveTool(tab.dataset.tool === "templates" ? state.scanTool || "templates" : tab.dataset.tool);
+      setActiveTool(tab.dataset.tool === "templates" ? state.scanTool || "templates" : tab.dataset.tool, { byTab: true });
       renderToolPanels();
       if (state.activeTool === "map") targetServiceMapController?.refresh({ force: true });
       if (state.activeTool === "target") loadTargetSiteMap(true).catch((error) => console.error(error));
@@ -1464,7 +1496,7 @@ function bindEvents() {
 
   proxyTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
-      setActiveProxyTab(tab.dataset.proxyTab);
+      setActiveProxyTab(tab.dataset.proxyTab, { byTab: true });
       renderProxyPanels();
       if (state.activeProxyTab === "intercept") {
         loadIntercepts(true).catch((error) => console.error(error));
@@ -2332,6 +2364,7 @@ function bindEvents() {
   els.saveProxySettingsButton.addEventListener("click", () => {
     if (proxySettingsSaveInFlight) return;
     proxySettingsSaveInFlight = true;
+    const hadFocus = document.activeElement === els.saveProxySettingsButton;
     els.saveProxySettingsButton.disabled = true;
     proxySettingsSavePromise = saveProxySettings();
     proxySettingsSavePromise
@@ -2353,6 +2386,7 @@ function bindEvents() {
         proxySettingsSavePromise = null;
         els.saveProxySettingsButton.disabled = false;
         syncCaptureSettingsForm();
+        if (hadFocus) goOnHere(els.saveProxySettingsButton);
       });
   });
   onClickWithProgress(els.reloadProxySettingsButton, () => {
@@ -2614,13 +2648,12 @@ function bindEvents() {
     if (!untouchedNewMatchReplaceRule()) createNewMatchReplaceRule();
     els.matchReplaceSearch.focus();
   });
-  els.deleteMatchReplaceRuleButton.addEventListener("click", () => {
+  onClickWithProgress(els.deleteMatchReplaceRuleButton, () =>
     deleteSelectedMatchReplaceRule().catch((error) => {
       console.error(error);
       showToast(error?.message || "Could not delete the rule.", "error");
       loadMatchReplaceRules().catch(console.error);
-    });
-  });
+    }));
   [
     els.matchReplaceScope,
     els.matchReplaceTarget,
@@ -11189,6 +11222,7 @@ function renderToolPanels() {
     targetServiceMapController?.setVisible(state.activeTool === "map", state.activeTargetView);
   }
   state.activeTool = sanitizeActiveTool(state.activeTool);
+  goOnWhereLed();
 
   // Recon, Active Scan and Access are the Scan tab's own tabs.
   const scanTool = ["recon", "templates", "access"].includes(state.activeTool) ? state.activeTool : null;
@@ -13105,6 +13139,7 @@ function openAgentScreen(name, itemId) {
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
+  goOnHere();
   if (itemId && name === "access") accessController?.openCheck(itemId);
   else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
 }
@@ -16326,6 +16361,7 @@ function initFindingsResizer() {
 
 function renderProxyPanels() {
   state.activeProxyTab = sanitizeActiveProxyTab(state.activeProxyTab);
+  goOnWhereLed();
   proxyTabs.forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.proxyTab === state.activeProxyTab);
   });
@@ -21602,7 +21638,7 @@ function renderMatchReplaceRules() {
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}"${active && " data-goes-on"}>${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
             </tr>
@@ -26396,7 +26432,7 @@ function renderSequenceList() {
         const selected = def.id === state.selectedSequenceId ? "selected" : "";
         const displayName = sequenceDisplayName(def.name);
         return `<tr class="history-row ${selected}" data-seq-id="${def.id}">
-          <td><button type="button" class="seq-select" data-seq-select="${escapeHtml(def.id)}" aria-pressed="${def.id === state.selectedSequenceId}">${escapeHtml(displayName)}</button></td>
+          <td><button type="button" class="seq-select" data-seq-select="${escapeHtml(def.id)}" aria-pressed="${def.id === state.selectedSequenceId}"${selected && " data-goes-on"}>${escapeHtml(displayName)}</button></td>
           <td>${def.steps.length}</td>
           <td><button type="button" class="seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}">&times;</button></td>
         </tr>`;

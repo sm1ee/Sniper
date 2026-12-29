@@ -57,6 +57,12 @@ function loadFunctions(names, globals = {}) {
     context.showSearches ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
+  // A button that is still there after its work has the focus again. What the
+  // focus goes to otherwise is in goes-on-focus.test.cjs.
+  if (!names.includes("goOnHere")) {
+    context.goOnHere ??= (from) => { if (context.document?.activeElement === context.document?.body) from?.focus?.({ preventScroll: true }); };
+  }
+  if (!names.includes("goOnWhereLed")) context.goOnWhereLed ??= () => {};
   // A quit and an update ask about the same edits.
   if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
     context.askAboutUnsavedEdits ??= () => false;

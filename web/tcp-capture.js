@@ -236,7 +236,7 @@
       document.body?.appendChild?.(link);
       try { link.click?.(); } finally { link.remove?.(); }
     },
-    copy = text => globalThis.navigator?.clipboard?.writeText(text), intercept = false, arrowStep = () => 0, formatTime = clock, formatRowTime = formatTime, formatSize = byteSize,
+    copy = text => globalThis.navigator?.clipboard?.writeText(text), goOnHere = () => {}, intercept = false, arrowStep = () => 0, formatTime = clock, formatRowTime = formatTime, formatSize = byteSize,
     // Whether traffic reaches the session on screen, and what to tell when a
     // listener change went through: it can have opened the session's port.
     receiving = () => true, changed = () => {} }) {
@@ -386,7 +386,7 @@
       el("tcpTargetHost").focus?.();
       el("tcpSaveListener").scrollIntoView?.({ block: "nearest" });
     }
-    function closeForm() { editing = null; actionError = null; renderStatus(); }
+    function closeForm() { editing = null; actionError = null; renderStatus(); goOnHere(el("tcpListenerShell")); }
     function syncProtocol() {
       const udp = el("tcpListenerProtocol").value === "udp";
       if (udp) el("tcpListenerTls").value = "off";
