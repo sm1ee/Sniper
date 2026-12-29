@@ -986,7 +986,8 @@ written.
 An operator counts only where `$zz`, which no database knows, gets another answer, and
 `$eq` with a wrong value the same as that value. In a sign-in it is a High finding, since
 nobody has to know the value there, and elsewhere a Medium one. As it means each row but
-one, it does not go out in a PUT, PATCH or DELETE, in GraphQL, or where the path or a value
+one, it goes out in a GET, and in a POST only on a sign-in or where the path says that it
+reads, such as `/orders/search`. It does not go out in GraphQL, or where the path or a value
 is a word such as `delete`, `update` or `send`.
 
 A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name

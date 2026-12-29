@@ -278,8 +278,15 @@ async fn no_operator_is_told_in_doubt() {
 async fn no_operator_goes_out_where_it_can_change_more_than_one_row() {
     let (body, json) = (r#"{"id":"b7"}"#, "application/json");
     let cases = [
-        ("POST", "/users", json, body, true),
         ("GET", "/users?id=b7", json, "", true),
+        ("POST", "/users/search", json, body, true),
+        ("POST", "/api/findOrders", json, body, true),
+        ("POST", "/api/login", json, body, true),
+        // It can store or change, and the path does not say.
+        ("POST", "/users", json, body, false),
+        ("POST", "/newsletter/settings", json, body, false),
+        ("POST", "/users/block", json, body, false),
+        ("POST", "/search/delete", json, body, false),
         ("PUT", "/users", json, body, false),
         ("PATCH", "/users", json, body, false),
         ("DELETE", "/users?id=b7", json, "", false),

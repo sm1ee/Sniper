@@ -10,18 +10,28 @@ use crate::{access::params::ACTS, sign_ins::signs_in_on};
 pub(super) const MOST_FOR_AN_OPERATOR: usize = 4;
 /// What the answer to the value with letters behind it is told as.
 pub(super) const WRONG: &str = "a wrong value";
+/// Words of a path that a POST only reads on.
+const READS: [&str; 11] = [
+    "browse", "count", "exists", "fetch", "filter", "find", "get", "list", "lookup", "query",
+    "search",
+];
 
 impl CheckInputs {
     /// Whether an operator can go out: it means many rows, so not where a request
-    /// changes or deletes what it finds, or sends something to whoever that is.
+    /// changes or deletes what it finds, or sends something to whoever that is. Most
+    /// POSTs do, so one has to say that it reads, or be a sign-in.
     pub(super) fn takes_operators(request: &EditableRequest, inputs: &[Input]) -> bool {
         let acts = |word: &str| word == "forgot" || ACTS.contains(&word);
         let path = request.path.split('?').next().unwrap_or_default();
         // `action=delete`, and `_method=DELETE` of a form.
         let mut values = inputs.iter().map(|it| it.value.to_ascii_lowercase());
-        matches!(&*request.method, "GET" | "HEAD" | "POST")
-            && !words(path).iter().any(|it| acts(it))
-            && !values.any(|it| acts(&it))
+        let words = words(path);
+        let reads = match &*request.method {
+            "GET" | "HEAD" => true,
+            "POST" => signs_in_on(path) || words.iter().any(|it| READS.contains(&&**it)),
+            _ => false,
+        };
+        reads && !words.iter().any(|it| acts(it)) && !values.any(|it| acts(&it))
     }
 }
 
