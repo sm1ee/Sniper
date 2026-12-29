@@ -47,7 +47,7 @@
     const says = element("p", "recon-help"), values = element("div", "at-once-answers around-ways");
     says.setAttribute("role", "status");
     values.hidden = true;
-    body.append(...(place ? [places] : []), what, says, values);
+    body.append(what, ...(place ? [places] : []), says, values);
     const send = button("primary-action", kind.start), cancel = button("secondary-action", "Cancel", () => close());
     send.type = "submit";
     send.disabled = true;
@@ -95,10 +95,10 @@
       }));
       values.hidden = !told.length;
       if (result.finding) {
-        footer.replaceChildren(button("secondary-action", "Open in Findings", () => {
+        footer.append(button("primary-action", "Open in Findings", () => {
           close();
           app.openFinding(result.finding);
-        }), cancel);
+        }));
       }
     }
 

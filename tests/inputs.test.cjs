@@ -143,6 +143,8 @@ test("names go to the place that is chosen, and each opens its row", async () =>
   assert.equal(Node.focused, it.button("Guess"));
   const [query, headers] = it.page.all("input");
   assert.deepEqual([query.checked, headers.checked], [true, false]);
+  const parts = it.page.all("form")[0].children[1].children;
+  assert.deepEqual([parts[0].textContent, parts[1].all("input")], [it.lines()[0], [query, headers]]);
   headers.listeners.change();
   assert.equal(it.button("Guess").disabled, true);
   assert.equal(Node.focused, headers);
@@ -152,7 +154,9 @@ test("names go to the place that is chosen, and each opens its row", async () =>
   assert.deepEqual(it.asked[2], ["/api/access/params", { ...asks, in: "headers" }]);
   assert.deepEqual([query.disabled, headers.disabled], [true, true]);
   assert.deepEqual(it.lines(), ["GET /search: 105 headers", says]);
-  assert.deepEqual(it.buttons(), [...values.map((it) => it.says), "Open in Findings", "Close"]);
+  // Close on the left and what follows on the right, as in the other windows.
+  assert.deepEqual(it.buttons(), [...values.map((it) => it.says), "Close", "Open in Findings"]);
+  assert.equal(it.button("Open in Findings").className, "primary-action");
   assert.equal(Node.focused, it.button("Close"));
   it.button("X-Debug changes the answer").listeners.click();
   it.button("Open in Findings").listeners.click();
