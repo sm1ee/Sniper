@@ -980,6 +980,18 @@ async fn a_token_that_comes_back_makes_no_other_answer() {
             "unclear",
             "A broken signature gives the same, and so does a token that names nobody.",
         ),
+        (
+            "what it was signed with, in the script of a page",
+            |it| {
+                let own = it.if_signed_or(takes_none).filter(|it| it.claims["sub"] == "1042");
+                let state = own.map(|it| json!({ "user": { "id": 1042, "plan": "team" }, "token": { "alg": it.alg } }));
+                let state = state.unwrap_or(json!({ "user": null }));
+                axum::response::Html(format!("<title>Shop</title><script>window.STATE = {state};</script><p>Shop of Leeds</p>")).into_response()
+            },
+            sent(),
+            "unclear",
+            "Alg none gives 200. Only a part is the same.",
+        ),
         // Nobody knows each form that a part of a token can have in an answer.
         (
             "what it was signed with",

@@ -845,8 +845,16 @@ fn leaves(json: &Value) -> Vec<(String, String)> {
     all
 }
 
-/// The whole values of an answer: those of JSON, the texts between two tags, or
-/// the lines.
+/// The JSON that is all of a script, or that it gives to one name.
+fn json_of_script(text: &str) -> Option<Value> {
+    let (start, end) = (text.find(['{', '['])?, text.rfind(['}', ']'])?);
+    let before = text[..start].trim_end();
+    let is_given = before.is_empty() || before.ends_with(['=', '(']);
+    serde_json::from_str(text.get(start..=end).filter(|_| is_given)?).ok()
+}
+
+/// The whole values of an answer: those of JSON, also in a script, the texts between
+/// two tags, or the lines.
 fn values(row: &TransactionRecord) -> HashSet<(String, String)> {
     static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new("<[^>]*>").expect("a valid pattern"));
     let body = text(row.response.as_ref()).unwrap_or_default();
@@ -859,7 +867,11 @@ fn values(row: &TransactionRecord) -> HashSet<(String, String)> {
     };
     let parts = parts.into_iter().map(str::trim);
     let parts = parts.filter(|it| it.contains(char::is_alphanumeric));
-    parts.map(|it| (String::new(), it.to_string())).collect()
+    let parts = parts.flat_map(|it| match json_of_script(it) {
+        Some(json) => leaves(&json),
+        None => vec![(String::new(), it.to_string())],
+    });
+    parts.collect()
 }
 
 /// Whether all that both of the person's `own` answers have, and a token of nobody's
