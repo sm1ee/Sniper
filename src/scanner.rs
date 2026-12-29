@@ -39,6 +39,7 @@ mod served;
 mod sign_in_flow;
 mod signed;
 mod source_code;
+mod unsigned;
 
 pub(crate) use credentials::named;
 use quoted::Answer;
@@ -1314,16 +1315,13 @@ impl Rescan {
                 found.extend(more);
             }
         }
-        if let Some(history) = self.history.as_ref().filter(|_| {
-            config.is_rule_enabled(returned_input::CATEGORY)
-                && returned_input::may_come_back(record)
-        }) {
+        if let Some(history) = (self.history.as_ref()).filter(|_| asks_history(record, config)) {
             let listed =
                 |finding: &ScannerFinding| self.seen.contains_key(&finding_dedup_key(finding));
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                returned_input::findings(history, record, listed)
+                find_in_history(history, record, config, listed)
             })) {
-                found.extend(more);
+                add_from_history(&mut found, more);
             }
         }
         if let Some((include, exclude)) =
@@ -1358,6 +1356,39 @@ impl Rescan {
         findings.reverse();
         (findings, self.scanned)
     }
+}
+
+/// Whether the rows before a record can tell something of it.
+pub(crate) fn asks_history(record: &TransactionRecord, config: &ScannerConfig) -> bool {
+    config.is_rule_enabled(returned_input::CATEGORY) && returned_input::may_come_back(record)
+        || config.is_rule_enabled("jwt") && unsigned::may_be_accepted(record)
+}
+
+/// What they tell of one that `asks_history`, less what `listed` knows. Reads them
+/// from the disk: not for the proxy's own threads.
+pub(crate) fn find_in_history(
+    store: &crate::store::TransactionStore,
+    record: &TransactionRecord,
+    config: &ScannerConfig,
+    listed: impl Fn(&ScannerFinding) -> bool,
+) -> Vec<ScannerFinding> {
+    let mut found = Vec::new();
+    if config.is_rule_enabled(returned_input::CATEGORY) {
+        found.extend(returned_input::findings(store, record, listed));
+    }
+    if config.is_rule_enabled("jwt") && unsigned::may_be_accepted(record) {
+        found.extend(unsigned::finding(store, record));
+    }
+    found
+}
+
+/// Adds that to what the record shows by itself.
+pub(crate) fn add_from_history(found: &mut Vec<ScannerFinding>, more: Vec<ScannerFinding>) {
+    // It says more of the same token.
+    if more.iter().any(|it| it.category == "jwt") {
+        found.retain(|it| it.title != ALG_NONE || it.severity != Severity::Low);
+    }
+    found.extend(more);
 }
 
 /// Keeps the first of each issue, newest first, as a store built before
@@ -2387,14 +2418,26 @@ fn analyze_jwt(
         return;
     };
 
-    // Check alg:none
-    if jwt_alg == "none" {
+    // Check alg:none. In a request it says little by itself: `unsigned` asks the rows
+    // before it whether the server took the token.
+    let is_sent = matches!(source, "Authorization header" | "Cookie");
+    if jwt_alg == "none" && !(is_sent && unsigned::is_refused(record)) {
+        let (severity, says) = match is_sent {
+            true => (
+                Severity::Low,
+                "Nothing captured shows that the server takes one that somebody else made.",
+            ),
+            false => (
+                Severity::High,
+                "This is a critical vulnerability if the server accepts this token.",
+            ),
+        };
         findings.push(make_finding(
             record,
-            Severity::High,
+            severity,
             "jwt",
-            "JWT with alg:none",
-            format!("JWT token in {source} uses algorithm \"none\", which means no signature verification. This is a critical vulnerability if the server accepts this token."),
+            ALG_NONE,
+            format!("JWT token in {source} uses algorithm \"none\", which means no signature verification. {says}"),
             truncate_evidence(token, 120),
         ));
     }
@@ -2425,6 +2468,7 @@ fn analyze_jwt(
     }
 }
 
+const ALG_NONE: &str = "JWT with alg:none";
 const NO_EXPIRATION: &str = "JWT without expiration";
 
 fn jwt_alg_from_header(header_json: &str) -> Option<String> {

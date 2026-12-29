@@ -4108,6 +4108,24 @@ impl TransactionStore {
             .collect()
     }
 
+    /// The rows of the last `back` before this one that `may_be` takes, newest first.
+    /// It sees them without the bodies that are on disk. Blocks.
+    pub(crate) fn earlier(
+        &self,
+        record: &TransactionRecord,
+        back: usize,
+        limit: usize,
+        may_be: impl Fn(&TransactionRecord) -> bool,
+    ) -> Vec<TransactionRecord> {
+        let inner = self.inner.blocking_read();
+        let before = inner.index_of(&record.id).unwrap_or(0);
+        (inner.entries.iter().take(before).rev().take(back))
+            .filter(|earlier| may_be(earlier))
+            .take(limit)
+            .map(|earlier| self.rehydrate(earlier, &inner))
+            .collect()
+    }
+
     pub async fn count_held(&self, ids: &[Uuid]) -> usize {
         let inner = self.inner.read().await;
         ids.iter().filter(|id| inner.index_of(id).is_some()).count()

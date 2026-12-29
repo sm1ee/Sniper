@@ -94,7 +94,7 @@ pub(super) fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
 }
 
 /// Why an answer can be an old one, so that what it lacks says nothing.
-pub(super) fn out_of_a_cache(answer: &MessageRecord) -> Option<&'static str> {
+pub(crate) fn out_of_a_cache(answer: &MessageRecord) -> Option<&'static str> {
     match shows_a_cache(answer) {
         (_, true) => Some("The look came from a cache"),
         (true, false) => None,

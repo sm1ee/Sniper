@@ -7851,8 +7851,9 @@ fn scan_record_for_session(
             let sent = crate::scanner::sent_links::finding(&record, &include, &exclude);
             findings.extend(sent);
         }
-        if config.is_rule_enabled(crate::scanner::returned_input::CATEGORY) {
-            findings.extend(returned_input_findings(&scan_session, &record).await);
+        if crate::scanner::asks_history(&record, &config) {
+            let more = findings_in_history(&scan_session, &record, config.clone()).await;
+            crate::scanner::add_from_history(&mut findings, more);
         }
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
@@ -7922,21 +7923,18 @@ async fn known_jwt_secret_findings(
     .unwrap_or_default()
 }
 
-/// The parameters whose value comes back in the page unescaped, on the
-/// blocking pool too: earlier pages of the endpoint are read for them.
-async fn returned_input_findings(
+/// What the rows before a record tell of it, on the blocking pool too: they are
+/// read from the disk.
+async fn findings_in_history(
     session: &Arc<SessionContext>,
     record: &Arc<TransactionRecord>,
+    config: crate::scanner::ScannerConfig,
 ) -> Vec<crate::scanner::ScannerFinding> {
-    use crate::scanner::returned_input::{findings, may_come_back, permit};
-    if !may_come_back(record) {
-        return Vec::new();
-    }
-    let permit = permit().await;
+    let permit = crate::scanner::returned_input::permit().await;
     let (session, record) = (Arc::clone(session), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        findings(&session.store, &record, |finding| {
+        crate::scanner::find_in_history(&session.store, &record, &config, |finding| {
             session.scanner.is_listed(finding, &session.store)
         })
     })
@@ -15211,6 +15209,37 @@ mod tests {
         assert_eq!(row.status, Some(101));
         socket.close(None).await.unwrap();
         proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Whether a server took a token that nobody signed is told by the rows before.
+    #[tokio::test]
+    async fn a_row_is_compared_with_those_before_it_as_it_comes() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-scan-history");
+        let session = state.session().await;
+        let claims = "eyJzdWIiOiIxMDQyIiwiZXhwIjo0MTAyNDQ0ODAwfQ";
+        let signed = format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.Zm9vYmFyYmF6cXV4");
+        let unsigned = format!("Bearer eyJhbGciOiJub25lIn0.{claims}.");
+        for (token, status) in [("", 401), (&*signed, 200), (&*unsigned, 200)] {
+            let mut record = captured_transaction("sniper");
+            record.status = Some(status);
+            record.request.headers = vec![HeaderRecord {
+                name: "Authorization".to_string(),
+                value: token.to_string(),
+            }];
+            store_record_and_scan(&state, &session, record).await;
+        }
+        let mut titles = Vec::new();
+        for _ in 0..1200 {
+            let found = session.scanner.list(None).await.into_iter();
+            let found = found.filter(|it| it.category == "jwt");
+            titles = found.map(|it| it.title).collect::<Vec<_>>();
+            if !titles.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(titles, ["JWT accepted without a signature"]);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

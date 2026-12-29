@@ -92,6 +92,20 @@ The list is tried once for a host, algorithm, key ID and issuer until Sniper
 restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
 the response counts, since a token in them can be one you signed.
 
+## JWTs that nobody signed
+
+A request with a JWT that nobody signed (`alg: none`, or an empty signature) is
+compared with the earlier ones like it, yours from Replay too:
+
+- **High**: it got the very answer that the signed token got, and either the same
+  request was refused without the token or the answer names the person of the token.
+- **Medium**: it got that answer, and nothing captured shows that it needs a token.
+  **Check token…** on the signed request tells.
+- **Low**: nothing to compare it with, or another answer. One that was refused is not
+  listed, nor is an empty signature that has nothing to compare with.
+
+`alg: none` in a token that the server itself gives out is **High**.
+
 ## Input that comes back unescaped
 
 The `input` rule compares what a request sent with the HTML it got. Send `x"<b>`

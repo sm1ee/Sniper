@@ -1531,7 +1531,8 @@ pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec
     let ours: HashSet<Uuid> = ours.into_iter().flatten().collect();
     let told = session.scanner.snapshot(None).await;
     let is_told = |one: &ScannerFinding| {
-        one.title.contains("alg:none")
+        let mut words = ["alg:none", "without a signature"].into_iter();
+        words.any(|it| one.title.contains(it))
             && told
                 .iter()
                 .filter(|it| it.category == TOKEN)
