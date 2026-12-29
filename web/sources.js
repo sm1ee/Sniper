@@ -121,7 +121,8 @@
     }
 
     function choose(file) {
-      if (!file || file === chosen) return;
+      // One that could not be read is asked for again.
+      if (!file || file === chosen && (reading || shown.name)) return;
       chosen = file;
       reveal();
       draw();
@@ -131,7 +132,7 @@
     // One at a time: a key that is held down goes past files that nobody reads.
     async function read() {
       const file = chosen;
-      let text;
+      let now;
       reading = true;
       // Another file's text must not stand beside this name for long. Without a
       // choice, the pane has what another row says by now.
@@ -141,9 +142,9 @@
         changed();
       }, 400);
       try {
-        text = (await load(id, file.name)).files[0].text;
+        now = { text: (await load(id, file.name)).files[0].text, name: file.name };
       } catch (error) {
-        text = error.message;
+        now = { text: error.message, name: "" };
       }
       clearTimeout(late);
       reading = false;
@@ -151,7 +152,7 @@
         if (chosen) read();
         return;
       }
-      shown = { text, name: file.name };
+      shown = now;
       changed();
     }
 

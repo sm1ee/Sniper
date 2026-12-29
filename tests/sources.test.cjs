@@ -239,6 +239,41 @@ test("a file that is slow to come says nothing over a row without files", async 
   assert.deepEqual(f.show("cut"), none);
 });
 
+test("a file that could not be read is no file, and a click asks for it again", async (t) => {
+  let fails = true;
+  const f = fixture(t, (id, name) => {
+    if (name && fails) throw new Error("Could not read the source map.");
+    return answer(shop)(id, name);
+  });
+  f.show("m");
+  await settle();
+  assert.deepEqual(f.show("m"), { text: "Could not read the source map.", name: "" });
+  assert.equal(f.controller.file(), null, "Copy file must not copy an error");
+  fails = false;
+  f.click(0);
+  await settle();
+  assert.equal(f.show("m").text, "text of src/App.tsx");
+  f.click(0);
+  assert.deepEqual(f.asked, ["m", "m src/App.tsx", "m src/App.tsx"], "a file that is there is not read again");
+});
+
+test("the files of a row are read in the session of its list", async () => {
+  const asked = [];
+  let session = "A", load;
+  const c = loadFunctions(["historySources"], {
+    URLSearchParams, _historySources: null, els: { responseViewCM: { closest: () => null } }, renderMessagePanes() {}, requireOkResponse: async () => {},
+    currentSessionId: () => session,
+    SniperSources: { createController: (given) => { ({ load } = given); return given; } },
+    fetch: async (url) => { asked.push(url); return { json: () => ({}) }; },
+  });
+  c.historySources();
+  await load("one");
+  session = "B";
+  await load("one", "a&b.ts");
+  await load("two");
+  assert.deepEqual(asked, ["one/source-map?session_id=A", "one/source-map?session_id=A&file=a%26b.ts", "two/source-map?session_id=B"].map((it) => `/api/transactions/${it}`));
+});
+
 test("another view takes the list away, and it comes back as it was", async (t) => {
   const f = fixture(t, answer(shop));
   f.show("m");

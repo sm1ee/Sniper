@@ -17934,10 +17934,14 @@ function historyHasSources(record) {
 
 let _historySources = null;
 function historySources() {
+  // Of the row whose files are listed: a file of it can be asked for later, when
+  // the window shows another session.
+  let session;
   return _historySources ??= SniperSources.createController({
     shell: els.responseViewCM.closest(".editor-shell"),
     async load(id, file) {
-      const query = new URLSearchParams({ session_id: currentSessionId(), ...(file && { file }) });
+      if (!file) session = currentSessionId();
+      const query = new URLSearchParams({ session_id: session, ...(file && { file }) });
       const answer = await fetch(`/api/transactions/${encodeURIComponent(id)}/source-map?${query}`);
       await requireOkResponse(answer, "Could not read the source map.");
       return answer.json();
