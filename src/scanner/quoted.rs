@@ -223,6 +223,8 @@ impl<'a> Answer<'a> {
                 && [
                     "readme",
                     "changelog",
+                    "change_log",
+                    "change-log",
                     "changes",
                     "upgrade",
                     "license",

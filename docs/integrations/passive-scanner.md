@@ -129,16 +129,41 @@ told by its date and its last digit; one is **Medium**, those of more people are
 2020 have no such digit and are not found. The `jwt` rule names the claims of a
 token that hold a password, a key or a password hash.
 
+## Source code and files that a server gives out
+
+The `info` rule lists what a server should run or keep:
+
+- **Source code**: PHP, JSP, ASP, ColdFusion and Ruby templates by their tags, also
+  as `highlight_file` prints them; Python, Ruby, Perl, Java, Kotlin, Scala, C#,
+  Visual Basic, Go, Node.js, Lua, Elixir, Rust and shell scripts by the name of the
+  file and a line that only code of a server has. An example for beginners has none.
+- **Files of the system**, and what a command printed: `/etc/passwd`, `/etc/shadow`,
+  `win.ini`, `boot.ini`, `/proc/self/environ`, the answer of `id`, and the result of
+  a template expression that the request sent.
+- **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, Docker
+  Compose and Kubernetes files, Terraform state, the logins of npm, Docker, Git, AWS
+  and a database, and the history of a shell.
+- **The app itself**: a repository, a `.war`, `.class`, `.dll` or `.pyc` file, a
+  database or a dump of one, a log, and a copy that an editor left.
+- **What the app is built from**: its packages and its deployment files, **Low**.
+
+A file that the request asked for is **High**, and the finding names the value that
+brought it: `?file=../index.php`, also where the answer has the file in a string of
+JSON, or in Base64 because of `php://filter`. The rule reads that Base64.
+
+A page, a README, a chat or a pull request that shows code as an example is none of
+these, nor is a file of a code host or a package registry. The same line in an
+article about Linux is no `/etc/passwd`: in a page the request must have asked for
+it. The evidence and **Copy report** leave out the passwords and keys of such a file.
+
 ## Files, storage and hosts left behind
 
-The `info` rule names a file by its address and by how it begins, so a server
-that gives its home page for every address causes none: a Git, Subversion or
-Mercurial repository, `.DS_Store`, `web.config`, and the backup copy of a script
-or its settings. It also names a source map that has the code of the app, a
-GraphQL server that suggests the names of fields, a Firebase database that
-answered without a sign-in, a bucket whose access list lets anyone write, and a
-host that leads to a service, such as Amazon S3 or GitHub Pages, where nobody
-has it any more.
+A file is known by its address and by how it begins, so a server that gives its
+home page for every address causes no finding. The `info` rule also names a source
+map that has the code of the app, a GraphQL server that suggests the names of
+fields, a Firebase database that answered without a sign-in, a bucket whose access
+list lets anyone write, and a host that leads to a service, such as Amazon S3 or
+GitHub Pages, where nobody has it any more.
 
 ## Who else gets it
 

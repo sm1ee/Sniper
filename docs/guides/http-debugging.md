@@ -477,6 +477,9 @@ found on: `×42` says how many. Press the count, or `→` on the selected row, t
 open them below it, and `←` to close it. The most severe one stands for the row,
 of those the newest. What the agent or you added is never put together.
 
+[The passive scanner](../integrations/passive-scanner.md) says what is listed, such as
+source code, settings with a password, and files of the system that a server gave out.
+
 **Error messages** is what a server says when it fails. How grave one is follows from
 what can be done with it:
 

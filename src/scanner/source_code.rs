@@ -862,7 +862,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::{scan_transaction, ScannerConfig};
+    use crate::scanner::{scan_transaction, ScannerConfig, ScannerStore};
 
     /// An answer of 200 to a GET.
     fn record(path: &str, kind: &str, body: &[u8]) -> TransactionRecord {
@@ -1089,6 +1089,7 @@ mod tests {
             ("/api/chat", "text/event-stream", &event, ""),
             ("/12.diff", text, &patch, ""),
             ("/a.pdf", "application/pdf", &pdf, ""),
+            ("/shop/change_log.txt", text, php, ""),
             // Whoever has a repository or a CDN gives code to everybody.
             ("/ann/shop/-/raw/main/a.php", text, php, ""),
             ("/ann/shop/-/raw/main/a.py", text, flask, ""),
@@ -1183,6 +1184,100 @@ mod tests {
                 "{}",
                 found[0].evidence
             );
+        }
+    }
+
+    /// A session of 0.5.1 has these under the same titles.
+    #[tokio::test]
+    async fn a_file_that_an_older_version_listed_is_not_listed_again() {
+        let (text, file) = ("text/plain", "application/octet-stream");
+        let rows: [(&str, &str, &str, &[u8]); 13] = [
+            ("PHP source code in response", "/a.php", text, b"<?php\n"),
+            (
+                "JSP source code in response",
+                "/a.jsp",
+                text,
+                b"<%@ page %>",
+            ),
+            (
+                "ASP source code in response",
+                "/a.aspx",
+                text,
+                b"<%@ Page %>",
+            ),
+            (
+                "ColdFusion source code in response",
+                "/a.cfm",
+                text,
+                b"<cfquery>",
+            ),
+            (
+                "web.config file exposed",
+                "/web.config",
+                text,
+                b"<configuration>",
+            ),
+            (
+                "Git repository exposed",
+                "/.git/index",
+                file,
+                b"DIRC\0\0\0\x02\0",
+            ),
+            (
+                ".DS_Store file exposed",
+                "/.DS_Store",
+                file,
+                b"\0\0\0\x01Bud1\0",
+            ),
+            ("Backup copy of a file exposed", "/a.py.bak", text, b"a = 1"),
+            (
+                "Database dump exposed",
+                "/a.sql",
+                text,
+                b"-- MySQL dump 10.13\nINSERT INTO a VALUES (1);\n",
+            ),
+            (
+                "Password hash file exposed",
+                "/shadow",
+                text,
+                b"root:$6$abcdefgh$0123456789abcdef:1:0:9:7:::\n",
+            ),
+            (
+                "Log file exposed",
+                "/a.log",
+                text,
+                b"[2026-12-29 10:00:00] production.ERROR: No order\n",
+            ),
+            (
+                ".env file exposed",
+                "/.env",
+                text,
+                b"APP_ENV=production\nDB_PASSWORD=made-up\n",
+            ),
+            (
+                "phpinfo() page exposed",
+                "/info.php",
+                "text/html",
+                b"<title>PHP 8.2.12 - phpinfo()</title>",
+            ),
+        ];
+        for (title, path, kind, body) in rows {
+            let of = |severity| {
+                let mut found = listed(&record(path, kind, body));
+                assert_eq!(found.len(), 1, "{title}: {found:?}");
+                let mut found = found.remove(0);
+                assert_eq!(found.title, title);
+                found.severity = severity;
+                found
+            };
+            let mut before = of(Severity::Medium);
+            before.evidence = "what 0.5.1 showed".into();
+            before.hidden = true;
+            let store = ScannerStore::from_findings(100, vec![before.clone()]);
+            assert!(!store.push(of(Severity::High)).await, "{title}: live");
+            store.replace_all(vec![before, of(Severity::High)]).await;
+            let counts = (store.count().await, store.hidden_count().await);
+            assert_eq!(counts, (0, 1), "{title}: after a rescan");
         }
     }
 
