@@ -77,6 +77,44 @@ const ROUNDS: usize = 5;
 /// changes with.
 const HOLDS: usize = 8;
 
+/// Names that an app can compare with one of the values of `ON`, by which a value
+/// of its own does nothing.
+const FLAGS: [&str; 32] = [
+    "admin",
+    "all",
+    "beta",
+    "debug",
+    "debug_mode",
+    "details",
+    "dev",
+    "dev_mode",
+    "developer",
+    "draft",
+    "explain",
+    "full",
+    "hidden",
+    "include_deleted",
+    "internal",
+    "isAdmin",
+    "is_admin",
+    "preview",
+    "raw",
+    "sandbox",
+    "show_all",
+    "show_deleted",
+    "show_hidden",
+    "staff",
+    "staging",
+    "superuser",
+    "test",
+    "test_mode",
+    "testing",
+    "trace",
+    "unpublished",
+    "verbose",
+];
+const ON: [&str; 2] = ["1", "true"];
+
 /// Words of names that make some old apps do it, whatever the value is.
 const ACTS: [&str; 48] = [
     "add",
@@ -151,8 +189,16 @@ static IN_A_ROW: LazyLock<Regex> = LazyLock::new(|| {
     let cut = r"(?:…|\.\.\.|&hellip;|&#8230;)";
     pattern(format!(
         "(?:({STARTS})|{AND}){pair}(?:{AND}{pair})*\
-         (?:(?:{AND}(?:{NAME}{part})?)?{cut}|({AND})({NAME}{part})?)?\
+         (?:(?:{AND}(?:{NAME}(?:{part}|{IS}(?:1|tr?u?)))?)?{cut}|({AND})({NAME}{part})?)?\
          |(?:{STARTS}|{AND})(?:a|aa[0-9a-f]{{0,7}}{part})?{cut}"
+    ))
+});
+/// The flags in an address. `Plan::with` has a name with a value of its own on
+/// each side of them.
+static ON_IN_A_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    let (flags, on) = (FLAGS.join("|"), ON.join("|"));
+    pattern(format!(
+        r"{AND}(?:{flags}|[a-z_]{{2}}[0-9a-f]{{4,}}){IS}(?:{on})\b"
     ))
 });
 /// All others.
@@ -182,7 +228,8 @@ pub(super) fn without_sent(text: &str, sent: &Regex) -> String {
             _ => String::new(),
         }
     };
-    let text = IN_A_ROW.replace_all(text, without);
+    let text = ON_IN_A_ROW.replace_all(text, "");
+    let text = IN_A_ROW.replace_all(&text, without);
     sent.replace_all(&text, "").into_owned()
 }
 
@@ -350,7 +397,9 @@ pub(crate) struct Plan {
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
     names: Vec<String>,
-    /// How many of them, from the first, the session has.
+    /// Those of `FLAGS` that no request to it had.
+    flags: Vec<&'static str>,
+    /// How many of the names, from the first, the session has.
     of_the_session: usize,
     /// The captured answer was one to somebody signed out.
     is_signed_out: bool,
@@ -373,9 +422,11 @@ impl GuessParameters {
         }
         let mut names: Vec<String> = Vec::new();
         let mut of_the_session = 0;
+        let mut flags = Vec::new();
         match self.part {
             Part::Query => {
                 let (own, mut known) = self::of_the_session(session, &captured).await;
+                flags.extend(FLAGS.into_iter().filter(|it| !known.contains(*it)));
                 names.extend(own.into_iter().filter(|it| known.insert(it.clone())));
                 names.truncate(MOST_OF_THE_SESSION);
                 of_the_session = names.len();
@@ -400,6 +451,7 @@ impl GuessParameters {
             number: captured.sequence,
             sign_in,
             names,
+            flags,
             of_the_session,
             is_signed_out: looks_signed_out(&captured),
         })
@@ -427,14 +479,22 @@ impl Plan {
         }
     }
 
+    /// The flags with each value, `debug=1`. A server takes one value of a name, so
+    /// they go out apart from each other and from the names.
+    fn flags(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        let with = |on: &'static str| self.flags.iter().map(move |it| format!("{it}={on}"));
+        let flags = ON.into_iter().map(move |on| with(on).collect::<Vec<_>>());
+        flags.filter(|it| !it.is_empty())
+    }
+
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
-        FIRST + groups(&self.names, self.room()).len() + NAMES_FOUND * FOR_A_NAME
+        self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME
     }
 
     /// How many go out where no name does anything.
     fn usual(&self) -> usize {
-        3 + groups(&self.names, self.room()).len()
+        3 + groups(&self.names, self.room()).len() + 2 * self.flags().count()
     }
 
     /// The request with these names, and each with its value. Two that no app has
@@ -451,7 +511,11 @@ impl Plan {
         let around = around.map(|(it, more)| [made_up(&it.repeat(SHORTEST_NAME + more))]);
         let [first, last] = &around;
         let pairs = [&first[..], names, last].concat().into_iter();
-        let pairs: Vec<_> = pairs.map(|name| (name, value())).collect();
+        let pair = |name: String| match name.split_once('=') {
+            Some((name, on)) => (name.to_string(), on.to_string()),
+            None => (name, value()),
+        };
+        let pairs: Vec<_> = pairs.map(pair).collect();
         let mut asks = self.request.clone();
         let request = &mut asks.request;
         let mut add = |pairs: &[(String, String)]| {
@@ -504,12 +568,14 @@ fn value() -> String {
 }
 
 /// A name as long as this one that no app has. It begins as this one does: a page
-/// can cut the address that it shows right there.
+/// can cut the address that it shows right there. One for a flag is on as well.
 fn made_up(name: &str) -> String {
+    let (name, on) = name.split_at(name.find('=').unwrap_or(name.len()));
     let random = random_name();
     let rest = random[1..].chars().cycle();
     let begins = name.chars().take(2);
-    begins.chain(rest).take(name.len().max(6)).collect()
+    let made_up = begins.chain(rest).take(name.len().max(6));
+    made_up.chain(on.chars()).collect()
 }
 
 // ── The run ──
@@ -581,7 +647,7 @@ fn come_back(record: &TransactionRecord, pairs: &[(String, String)]) -> Vec<(Str
     let headers = response.headers.iter().map(|it| (&*it.name, &*it.value));
     for (place, text) in std::iter::once(("the page", &*body)).chain(headers) {
         // By its random end, however the rest of it is written.
-        let end = |value: &str| value[value.len() - 15..].to_ascii_lowercase();
+        let end = |value: &str| value[value.len().saturating_sub(15)..].to_ascii_lowercase();
         let mut times: HashMap<String, usize> = HashMap::new();
         for value in VALUES.find_iter(text) {
             *times.entry(end(value.as_str())).or_default() += 1;
@@ -818,6 +884,20 @@ impl Run {
             let count = group.len();
             self.look(group).await?;
             self.asked += count;
+        }
+        let flags: Vec<_> = self.plan.flags().collect();
+        for mut flags in flags {
+            let told = self.found.iter().map(|it| &it.0);
+            let told: HashSet<_> = told.chain(self.unclear.iter().map(|it| &it.0)).collect();
+            let name = |it: &str| it.split('=').next().unwrap_or_default().to_string();
+            let told: HashSet<_> = told.into_iter().map(|it| name(it)).collect();
+            flags.retain(|it| !told.contains(&name(it)));
+            // A page can show each value that it was sent, and 1 is no value to tell
+            // from others.
+            let any: Vec<_> = flags.iter().map(|it| made_up(it)).collect();
+            if !flags.is_empty() && self.refuses(&any).await?.is_none() {
+                self.look(flags).await?;
+            }
         }
         Ok(())
     }

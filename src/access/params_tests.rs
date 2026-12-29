@@ -146,7 +146,7 @@ fn the_names_that_are_listed() {
     }
     let query = listed_names(Part::Query);
     assert_eq!(query.iter().collect::<HashSet<_>>().len(), query.len());
-    for name in query {
+    for name in query.into_iter().chain(FLAGS) {
         assert!(is_a_name(name), "{name}");
     }
 
@@ -314,7 +314,35 @@ fn a_body_is_cut_where_its_parts_end() {
 #[tokio::test]
 async fn a_name_that_does_something_is_told_with_what_it_does() {
     let changes = "include_deleted changes the answer";
-    let cases: [(&str, &str, Page, &[&str]); 10] = [
+    let cases: [(&str, &str, Page, &[&str]); 12] = [
+        (
+            "a flag that is on by 1 alone",
+            "/me",
+            |it| {
+                let is_on = it.has("debug").as_deref() == Some("1");
+                page(if is_on {
+                    "<pre>DB_HOST=db.example.com</pre>"
+                } else {
+                    SHOES
+                })
+            },
+            &["debug=1 changes the answer"],
+        ),
+        (
+            "a flag that is on by true, in a page that repeats its address",
+            "/search?q=shoe",
+            |it| {
+                let is_on = it.has("is_admin").as_deref() == Some("true");
+                let more = if is_on {
+                    "<a href=/admin>Admin</a>"
+                } else {
+                    ""
+                };
+                let own = it.uri.to_string().replace('&', "&amp;");
+                page(&format!("{SHOES}{more}<link rel=canonical href=\"{own}\">"))
+            },
+            &["is_admin=true changes the answer"],
+        ),
         (
             "a hidden name",
             "/search?q=shoe",

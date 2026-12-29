@@ -174,7 +174,8 @@ const fn query(
         finds,
         came: Came::Changes,
         answers,
-        most,
+        // Two for the flags with each value.
+        most: most + 4,
         says,
     }
 }
@@ -212,6 +213,24 @@ const MODELS: &[Model] = &[
     query("ignores all", (0, 0), 12, &[NOTHING], |it| {
         shop(it, "").into()
     }),
+    query("counts what is on", (0, 0), 12, &[NOTHING], |it| {
+        let is_on = |(_, value): &(String, String)| matches!(&**value, "1" | "true");
+        let on = it.sent().into_iter().filter(is_on).count();
+        plain(&format!("<p>{on} filters</p>")).into()
+    }),
+    query(
+        "all that it was sent in JSON",
+        (0, 0),
+        12,
+        &[NOTHING],
+        |it| {
+            let sent: serde_json::Map<_, _> =
+                it.sent().into_iter().map(|(a, b)| (a, b.into())).collect();
+            json!({ "args": sent, "items": ["Red", "Blue"] })
+                .to_string()
+                .into()
+        },
+    ),
     query("one name", (1, 1), 40, &[ONE], |it| shop(it, "").into()),
     query("two names", (2, 2), 65, &["2 names found."], |it| {
         shop(it, "").into()
@@ -716,9 +735,13 @@ async fn run(app: Arc<App>, id: Uuid, model: &'static Model, run: usize) -> (usi
         }
     };
     let ran = run_without_a_server(&app, id, model.part, page).await;
-    let is_right = |it: &Guessed| match it.came {
-        Came::Unclear => known.contains(&it.name),
-        came => known[..model.finds].contains(&it.name) && came == model.came,
+    let is_right = |it: &Guessed| {
+        // `trace=1` is a flag.
+        let name = it.name.split('=').next().unwrap_or_default().to_string();
+        match it.came {
+            Came::Unclear => known.contains(&name),
+            came => known[..model.finds].contains(&name) && came == model.came,
+        }
     };
     let is_fine = ran.values.iter().all(is_right)
         && ran.sent <= model.most

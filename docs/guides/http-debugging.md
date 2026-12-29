@@ -968,7 +968,8 @@ Many names go out in one request, each with a random value such as
 name is left. That name has to do the same five times, with a made-up name beside it
 that does nothing. The dialog then says one of two things:
 
-- `include_deleted changes the answer`
+- `include_deleted changes the answer`, or `debug=1 changes the answer`: 32 names of
+  flags, such as `debug` and `is_admin`, go out with `1` and with `true` too
 - `lang comes back in the page`: its value stands there, so look at how it is escaped
 
 A line opens the request in HTTP history. **Findings** has one Info finding for the
