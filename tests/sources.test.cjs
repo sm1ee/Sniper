@@ -77,8 +77,10 @@ function fixture(t, answers) {
   });
   f.show = (id) => f.controller.show({ id });
   const part = (className) => f.shell.all((node) => node.className === className);
-  f.rows = () => part("source-file").map((row) => row.text());
-  f.chosen = () => part("source-file").find((row) => row.attributes["aria-selected"] === "true")?.text();
+  // The name can be in two parts, with nothing between them.
+  const words = ({ children: [name, folder] }) => `${name.children.map((it) => it.text()).join("")} ${folder.text()}`;
+  f.rows = () => part("source-file").map(words);
+  f.chosen = () => part("source-file").filter((row) => row.attributes["aria-selected"] === "true").map(words)[0];
   f.part = (className) => part(className)[0];
   f.input = (type) => f.shell.all((node) => node.tag === "input" && node.attributes.type === type)[0];
   f.key = (key, target = f.part("source-list")) => {
@@ -201,15 +203,31 @@ test("a map of 5,000 files draws the rows in view and can be filtered", async (t
 });
 
 test("a long name keeps its end, and the title of its row has all of it", async (t) => {
-  const long = `${"a-screen-of-the-settings-".repeat(12)}10.stories.tsx`;
-  const names = [long, "0123456789ab", "summary of-today.ts", "x🧪3456789.tsx"];
-  const f = fixture(t, answer(names.map((name) => file(`src/${name}`))));
+  const long = "a-screen-of-the-settings-".repeat(12);
+  const names = {
+    [`${long}10.stories.tsx`]: "ngs-10.stories.tsx",
+    [`${long}11.stories.tsx`]: "ngs-11.stories.tsx",
+    // All of its hash, which is one of the extensions.
+    [`${long}.3f9a8b7c.js`]: "tings-.3f9a8b7c.js",
+    "main.3f9a8b7c.js": "main.3f9a8b7c.js",
+    // No more than a narrow list has room for.
+    [`page.${"0123456789abcdef".repeat(3)}.chunk.js`]: "123456789abcdef.chunk.js",
+    [`${long}Makefile`]: "kefile",
+    [`${long}...`]: "tings-...",
+    [".".repeat(40)]: ".".repeat(24),
+    "summary of today.ts": "\u00a0today.ts",
+    "x🧪34567.tsx": "34567.tsx",
+    "App.tsx": "App.tsx",
+  };
+  const f = fixture(t, answer(Object.keys(names).map((name) => file(`src/${name}`))));
   f.show("m");
   await settle();
   const rows = f.shell.all((node) => node.className === "source-file");
-  assert.deepEqual(rows.map(({ children: [name] }) => name.children.map((part) => part.textContent)),
-    [[long.slice(0, -12), ".stories.tsx"], ["0123456789ab"], ["summary", "\u00a0of-today.ts"], ["x🧪", "3456789.tsx"]]);
-  assert.equal(rows[0].attributes.title, `webpack://shop/./src/${long}`);
+  const parts = rows.map(({ children: [name] }) => name.children.map((part) => part.textContent));
+  assert.deepEqual(parts.map((all) => all.at(-1)), Object.values(names));
+  assert.deepEqual(parts.map((all) => all.join("").replaceAll("\u00a0", " ")), Object.keys(names), "nothing is lost");
+  assert.equal(rows[0].attributes.title, `webpack://shop/./src/${long}10.stories.tsx`);
+  assert.equal(rows[0].attributes["aria-label"], `src/${long}10.stories.tsx`, "a reader says it whole");
 });
 
 test("the pane says why there are no files, and what is missing", async (t) => {

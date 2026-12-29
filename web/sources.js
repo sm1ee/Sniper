@@ -6,8 +6,10 @@
   "use strict";
   // A few files are found without looking for them.
   const FILTERED_FROM = 12;
-  // Signs: `.stories.tsx`, or the hash of a chunk.
-  const KEPT_AT_END = 12;
+  // `-10.stories.tsx`, or the hash of a chunk: all the extensions of a name, and
+  // some signs before them.
+  const END = /[^.]{0,6}(?:\.[^.]*)*$/;
+  const LONGEST_END = 24;
 
   const known = new WeakMap();
   let lists = 0;
@@ -81,8 +83,8 @@
     function fileName(text) {
       const name = make("span", "source-name");
       // Half a sign stays with its other half.
-      const end = text.slice(-KEPT_AT_END).replace(/^[\uDC00-\uDFFF]/, "");
-      const parts = text.length > KEPT_AT_END ? [text.slice(0, -end.length), end] : [text];
+      const end = END.exec(text)[0].slice(-LONGEST_END).replace(/^[\uDC00-\uDFFF]/, "");
+      const parts = [text.slice(0, text.length - end.length), end].filter(Boolean);
       // A space at the cut would not be drawn.
       name.append(...parts.map((part) => Object.assign(make("span", ""), { textContent: part.replace(/\s/g, "\u00a0") })));
       return name;
@@ -91,7 +93,7 @@
     function row(file, at) {
       const slash = file.name.lastIndexOf("/");
       const element = make("div", "source-file", {
-        role: "option", id: part + at, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, title: file.source,
+        role: "option", id: part + at, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, "aria-label": file.name, title: file.source,
       });
       const name = fileName(file.name.slice(slash + 1)), folder = make("span", "source-folder");
       folder.textContent = file.name.slice(0, Math.max(0, slash));
