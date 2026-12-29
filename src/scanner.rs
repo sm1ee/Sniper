@@ -3114,8 +3114,9 @@ fn secret_patterns() -> (&'static [SecretPattern], &'static [Option<Regex>]) {
             "Stripe Restricted Key",
             Severity::High,
         ),
+        // Not `sq0idp-`, the ID of an application, which its pages have.
         (
-            r"sq0[a-z]{3}-[0-9A-Za-z\-_]{22,}",
+            r"sq0(?:atp|csp)-[0-9A-Za-z\-_]{22,}",
             "Square Access Token",
             Severity::High,
         ),
@@ -14312,6 +14313,30 @@ mod tests {
             let found = found(body);
             let listed = found.iter().any(|shown| shown.ends_with(evidence));
             assert!(listed, "{body}: {found:?}");
+        }
+    }
+
+    // The form of Square has these for whoever looks at it.
+    #[test]
+    fn what_a_page_has_for_its_own_reader_is_no_leaked_token() {
+        let value = "A1b2C3d4E5f6G7h8I9j0Kl";
+        for (before, title) in [
+            ("sq0idp-", ""),
+            ("sandbox-sq0idb-", ""),
+            ("sq0atp-", "Square Access Token detected in response"),
+            ("sq0csp-", "Square Access Token detected in response"),
+        ] {
+            let body = format!("<a href=\"/pay?key={before}{value}&amp;a=1\">a</a>");
+            let record = make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+            let found = findings_for_rule(&record, "disclosure");
+            let titles: Vec<_> = found.iter().map(|it| &*it.title).collect();
+            let due: &[&str] = if title.is_empty() { &[] } else { &[title] };
+            assert_eq!(titles, due, "{body}");
+            // A report hides one all the same, but for an ID that anybody may know.
+            let is_hidden = secrets_in(&body, "")
+                .iter()
+                .any(|it| body[it.clone()].contains("b2C3"));
+            assert_eq!(is_hidden, !before.contains("sq0id"), "{body}");
         }
     }
 
