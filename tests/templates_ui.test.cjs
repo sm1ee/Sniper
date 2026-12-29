@@ -1000,3 +1000,8 @@ test('scan layout places targets and execution before automation and library mai
   assert.match(side, /id="templatesAutoToggle"[^>]*disabled/);
   assert.match(side, /id="templatesScanStart"[^>]*disabled/);
 });
+
+test("a notice in a form of Scan begins where the rest of the form does", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.ok(css.indexOf("\n.recon-form .recon-notice { padding: 0; }") > css.indexOf("\n.recon-notice { margin: 0; padding: 10px;"));
+});

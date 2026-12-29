@@ -11517,6 +11517,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .recon-limits summary { cursor: pointer; color: var(--text-soft); }
 .recon-limit-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
 .recon-notice { margin: 0; padding: 10px; color: var(--info); overflow-wrap: anywhere; }
+.recon-form .recon-notice { padding: 0; }
 .recon-notice.recon-error, .recon-warning { color: var(--warning); }
 .recon-jobs { overflow: auto; }
 .recon-job { padding: 10px 14px; border-top: 1px solid var(--line); }
