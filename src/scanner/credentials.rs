@@ -13,10 +13,10 @@ use serde_json::Value;
 
 use super::{
     contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
-    is_binary_body, make_finding, next_char_boundary, password_value_looks_like_secret,
-    previous_char_boundary, quoted::Answer, request_names, response_mime_essence,
-    secret_candidate_is_masked, secret_candidate_is_placeholder, signed, stands_in_for_a_secret,
-    truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
+    is_binary_body, javascript_or_css_response, make_finding, next_char_boundary,
+    password_value_looks_like_secret, previous_char_boundary, quoted::Answer, request_names,
+    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder, signed,
+    stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 
@@ -202,7 +202,7 @@ fn passwords_of_commands(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
     // rule for passwords knows one behind `=`.
     static OPTIONS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         [
-            ("sshpass", r"(?:^| )-p *"),
+            ("sshpass", r"^ *(?:-v +|-P *\S+ +)*-p *"),
             ("mysql", r"(?:^| )-p"),
             ("sqlplus", r"^ *(?:-\w+ +)*[\w$#]+/"),
             ("redis-cli", r"(?:^| )-a +"),
@@ -215,7 +215,11 @@ fn passwords_of_commands(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
             ("--pass", "^ *"),
         ]
         .map(|(name, before)| {
-            let pattern = format!(r#"{before}["']?([^\s"'\\@]{{6,80}})"#);
+            // The place of the database stands behind the `@` of sqlplus.
+            let at = if name == "sqlplus" { "@" } else { "" };
+            let pattern = format!(
+                r#"{before}(?:'([^'\n]{{6,80}})'|\\?"([^"\\\n]{{6,80}})|["']?([^\s"'\\{at}]{{6,80}}))"#
+            );
             (name, Regex::new(&pattern).expect("valid option"))
         })
         .into()
@@ -238,14 +242,47 @@ fn passwords_of_commands(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
         let ends = ["\n", "\\n", "\",", "\":", "\"}", "\"]"];
         let end = ends.iter().filter_map(|it| line.find(it)).min();
         let line = &line[..end.unwrap_or(line.len())];
+        let line = &line[..end_of_a_command(line)];
         read[which] = from + line.len();
         for value in OPTIONS[which].1.captures_iter(line) {
-            let Some(value) = value.get(1) else { continue };
+            let Some(value) = value.iter().skip(1).flatten().next() else {
+                continue;
+            };
             let value = from + value.start()..from + value.end();
             found.push((start..value.start, value));
         }
     }
     found
+}
+
+/// Where the next command begins, or the quote around this one ends:
+/// `ssh a 'mysql shop' && mkdir -p b`.
+fn end_of_a_command(line: &str) -> usize {
+    let (mut quote, mut before) = (None, ' ');
+    for (at, it) in line.char_indices() {
+        let next = line[at + it.len_utf8()..].chars().next().unwrap_or(' ');
+        match it {
+            _ if quote == Some(it) => quote = None,
+            _ if quote.is_some() => {}
+            // `-p'...'` opens one too.
+            '\'' | '"' => {
+                let head = line[..at].trim_end_matches('\\').as_bytes();
+                let is_an_option = matches!(head, [.., b' ', b'-', it] if it.is_ascii_alphabetic());
+                if before.is_alphanumeric() && !is_an_option {
+                    return at;
+                }
+                quote = Some(it);
+            }
+            ';' if next == ' ' => return at,
+            '|' | '&' if before == ' ' || next == it => return at,
+            '<' | '>' if before == ' ' => return at,
+            _ => {}
+        }
+        if it != '\\' {
+            before = it;
+        }
+    }
+    line.len()
 }
 
 /// More than a few letters: a document shows how one begins.
@@ -1026,9 +1063,13 @@ fn password_beside_its_name(
     ))
 }
 
-/// Where a password is, in place of one: a variable or a reference.
+/// Where a password is, in place of one: a variable, a reference or a file.
 fn is_a_place(value: &str) -> bool {
-    value.starts_with(['$', '%', '<', '*', '{', '(', '[', '-'])
+    value.starts_with(['$', '%', '<', '*', '{', '(', '[', '-', '@'])
+        || ["env:", "fd:", "file:"]
+            .iter()
+            .any(|it| value.starts_with(it))
+        || value.contains('/') && is_a_slug(value)
 }
 
 /// Whether a word stands before a command, as in what a person writes: "Use
@@ -1049,23 +1090,154 @@ fn is_in_a_sentence(body: &str, command: usize) -> bool {
         .contains(&word)
 }
 
+/// Whether a command in a text is an example for who reads it: in a sentence,
+/// or set in, under a line of prose.
+fn is_an_example(body: &str, command: usize) -> bool {
+    let line = body[..command].rfind('\n').map_or(0, |at| at + 1);
+    let before = &body[line..command];
+    let above = body[..line].trim_end();
+    let last = above.rsplit('\n').next().unwrap_or("");
+    let word = before
+        .strip_suffix(' ')
+        .and_then(|it| it.rsplit(' ').next());
+    if !before.trim_start().is_empty() {
+        return word.is_some_and(|it| {
+            [
+                "Run", "Try", "Type", "Use", "or", "run", "try", "type", "use", "using", "with",
+            ]
+            .contains(&it)
+        }) && !before.contains(['$', '+', '#', '-']);
+    }
+    let is_apart = body[above.len()..line].matches('\n').count() > 1;
+    let is_prose = last.ends_with(':') && last.contains(' ');
+    !before.is_empty()
+        && !before.contains('\t')
+        && !last.starts_with([' ', '\t'])
+        && !last.ends_with(['{', '|'])
+        && !last.is_empty()
+        && (is_apart || is_prose)
+        || last.starts_with("---") && above.trim_end_matches('-').trim_end().ends_with(']')
+}
+
+/// The names of the fields that these places of a JSON text are in. The places
+/// are in their order.
+fn fields_with<'a>(body: &'a str, places: &[usize]) -> Vec<&'a str> {
+    let bytes = body.as_bytes();
+    let (mut at, mut name, mut found) = (0, "", Vec::new());
+    while let Some(open) = bytes[at..].iter().position(|it| *it == b'"') {
+        let from = at + open + 1;
+        let mut to = from;
+        while to < bytes.len() && bytes[to] != b'"' {
+            to += 1 + usize::from(bytes[to] == b'\\');
+        }
+        let to = to.min(bytes.len());
+        while places.get(found.len()).is_some_and(|place| *place < to) {
+            found.push(name);
+        }
+        if found.len() == places.len() {
+            break;
+        }
+        at = (to + 1).min(bytes.len());
+        if bytes[at..].iter().find(|it| !it.is_ascii_whitespace()) == Some(&b':') {
+            name = body.get(from..to).unwrap_or("");
+        }
+    }
+    found.resize(places.len(), name);
+    found
+}
+
+/// Whether a field of JSON has what a program ran or said, and not what a
+/// person wrote about it.
+fn is_of_a_program(field: &str) -> bool {
+    const LAST: &[&str] = &[
+        "args",
+        "arguments",
+        "argv",
+        "cmd",
+        "cmdline",
+        "command",
+        "commandline",
+        "commands",
+        "console",
+        "entrypoint",
+        "exec",
+        "history",
+        "line",
+        "lines",
+        "log",
+        "logs",
+        "message",
+        "msg",
+        "output",
+        "run",
+        "script",
+        "shell",
+        "stderr",
+        "stdout",
+        "test",
+        "trace",
+    ];
+    let words = words_of(field);
+    words.last().is_some_and(|it| LAST.contains(&it.as_str()))
+        || ["consoletext", "logtext"].contains(&words.concat().as_str())
+}
+
+/// Whether an address says that all of it is there to be learned from.
+fn is_of_a_manual(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
+    path.split(|it: char| !it.is_ascii_alphanumeric())
+        .any(|it| {
+            [
+                "doc",
+                "docs",
+                "documentation",
+                "example",
+                "examples",
+                "guide",
+                "guides",
+                "help",
+                "howto",
+                "manual",
+                "quickstart",
+                "samples",
+                "tutorial",
+                "tutorials",
+                "wiki",
+            ]
+            .contains(&it)
+        })
+}
+
 /// A command in a log, a build or a history that has a password as its option.
 fn password_of_a_command(
     record: &TransactionRecord,
     body: &str,
     answer: &Answer,
 ) -> Option<ScannerFinding> {
-    if answer.is_a_text_for_readers() {
+    // The scripts of a manual have its text.
+    if answer.is_a_text_for_readers()
+        || is_of_a_manual(&record.path)
+        || javascript_or_css_response(record, record.response.as_ref()?)
+    {
         return None;
     }
     let mut left = MOST_SEARCHED;
     let json = body.trim_start().starts_with(['{', '[']);
-    let commands = passwords_of_commands(body).into_iter().take(200);
+    let mut commands = passwords_of_commands(body);
+    commands.truncate(200);
+    if json {
+        let places: Vec<usize> = commands.iter().map(|it| it.0.start).collect();
+        let mut fields = fields_with(body, &places).into_iter();
+        commands.retain(|_| fields.next().is_some_and(is_of_a_program));
+    }
     let (shown, _) = commands.into_iter().find(|(shown, value)| {
         let text = &body[value.clone()];
         is_a_password(text)
             && !is_a_place(text)
+            // `mysql -port 3306`
+            && !(text.starts_with("ort") && body[..value.start].ends_with("-p"))
             && !(json && is_in_a_sentence(body, shown.start))
+            && !(!json && is_an_example(body, shown.start))
             && !answer.is_quoted(value.clone())
             && !answer.is_in_a_fence(value.start)
             && !request_names(record, text, &mut left)
@@ -2211,6 +2383,51 @@ mod tests {
         let log = "+ sshpass -p Birch_Stove88 scp a.war ann@example.com:/srv/\n";
         let found = listed(("GET", "/job/shop/7/consoleText", ""), TEXT, log);
         assert_eq!(found[0].title, OF_A_COMMAND);
+        // The command ends where the next one begins, and in the text of a
+        // document it is an example.
+        for (path, kind, body) in [
+            ("/job/1/log", TEXT, "+ docker login ghcr.io -u ci --password-stdin && docker run -d -p 8080:8080/tcp shop:1.2\n"),
+            ("/job/2/log", TEXT, "+ docker login -u ci --password-stdin example.com < pw && docker compose -p shop-ci-42 up -d\n"),
+            ("/job/3/log", TEXT, "$ echo $PW | docker login -u ci --password-stdin example.com; mkdir -p dist/app-v2\n"),
+            ("/job/4/log", TEXT, "+ sshpass -e ssh ann@example.com 'mkdir -p releases/20261229-r2 && tar xz'\n"),
+            ("/job/5/log", TEXT, "+ mysql --login-path=ci shop < a.sql || mkdir -p /tmp/backup-2026\n"),
+            ("/job/6/log", TEXT, "+ mysqldump --login-path=ci shop | ssh example.com tee -p dump-2026.sql\n"),
+            ("/job/7/log", TEXT, "$ npm test -- --pass tests/unit-2\n$ vault login --password env:VAULT_PW1\n$ gpg --batch --passphrase file:key-1.txt\n"),
+            ("/job/8/log", TEXT, "+ redis-cli ping && ls -a dir-2026/a\n+ sqlplus -v; cp ora_1/file_2026 .\n"),
+            ("/api/ps", JSON, r#"{"processes":[{"cmd":"mysqldump --defaults-extra-file=/etc/my.cnf shop -port3306x"}]}"#),
+            ("/assets/js/17896441.main.js", "application/javascript", r#"x("code",{children:"docker login -u admin -p Harbor12345 example.com\n"})"#),
+            ("/js/cli-help.js", "application/javascript", r#"export const help="Usage\n  --pass phrase1st the first\n";"#),
+            ("/1/indexes/docs/query", JSON, r#"{"hits":[{"content":"redis-cli -a s3cr3tpass ping","type":"content"}]}"#),
+            ("/_/api/v3/search/?q=a", JSON, r#"{"results":[{"blocks":[{"content":"mysqldump -u root -pS3cr3tPw9 shop"}]}]}"#),
+            ("/v2/repositories/library/mysql/", JSON, r#"{"full_description":"Connect:\n\n    mysql -hsome-mysql -uexample-user -pS3cr3tPw9\n"}"#),
+            ("/api/page", JSON, r#"{"slug":"deploy","markdown":"Then:\n\n    sshpass -p S3rverPass9 ssh a\n"}"#),
+            ("/docs/api/run.json", JSON, r#"{"command":"curl -u alice:wonder1and https://example.com/v1/me"}"#),
+            ("/docs/quickstart.txt", TEXT, "Quick start\n\n  mysql -u root -pMyN3wP4ss! shop\n"),
+            ("/install.txt", TEXT, "INSTALLATION\n\n1. Create the database:\n\n   mysql -u root -pMyN3wP4ss! -e \"CREATE DATABASE shop\"\n"),
+            ("/a/install.adoc", TEXT, "= Installation\n\n[source,bash]\n----\nmysql -u root -pMyN3wP4ss! shop\n----\n"),
+            ("/notes.txt", TEXT, "Run mysql -u root -pMyN3wP4ss! shop to open it.\n"),
+        ] {
+            let found = listed(("GET", path, ""), kind, body);
+            assert!(found.is_empty(), "{path} {body}: {found:?}");
+        }
+        for (path, kind, body) in [
+            ("/job/1/log", TEXT, "08:01 + docker login -u ci -p Birch-Kestrel88 example.com && docker push a\n"),
+            ("/job/2/log", TEXT, "+ cd /srv && mysql -u root -pBirch-Kestrel88 shop < a.sql\n"),
+            ("/job/3/log", TEXT, "+ mysql -h db -u root -p'Birch;Kestrel&88' shop\n"),
+            ("/job/4/log", TEXT, "+ ssh ann@example.com 'mysql -u root -pBirch-Kestrel88 shop'\n"),
+            ("/job/5/log", TEXT, "+ ssh ann@example.com \"sshpass -p Birch-Kestrel88 scp a b\"\n"),
+            ("/deploy.sh", TEXT, "#!/bin/sh\nif true; then\n    curl -u ann:Birch-Kestrel88 https://example.com/a\nfi\n"),
+            ("/.gitlab-ci.yml", TEXT, "build:\n  script:\n    - docker login -u ci -p Birch-Kestrel88 example.com\n"),
+            ("/api/jobs/7", JSON, r#"{"id":7,"stdout":"+ redis-cli -a Birch-Kestrel88 ping\nPONG\n"}"#),
+            ("/api/ps", JSON, r#"{"processes":[{"pid":1,"cmd":"/usr/bin/mysqldump -u root -pBirch-Kestrel88 shop"}]}"#),
+            ("/api/containers", JSON, r#"{"Config":{"Healthcheck":{"Test":["CMD-SHELL","mysqladmin ping -pBirch-Kestrel88"]}}}"#),
+            ("/api/workflow", JSON, r#"{"steps":[{"name":"push","run":"docker login -u ci -p Birch-Kestrel88 example.com"}]}"#),
+            ("/api/logs", JSON, r#"[{"level":"info","message":"+ ldapsearch -x -D cn=a -w Birch-Kestrel88 -b dc=x"}]"#),
+            ("/.bash_history", TEXT, "ls\n./deploy.sh --password Birch-Kestrel88\n"),
+        ] {
+            let found = listed(("GET", path, ""), kind, body);
+            assert!(found.iter().any(|it| it.title == OF_A_COMMAND), "{path} {body}");
+        }
         let readme = "# Deploy\n\n    sshpass -p Birch_Stove88 ssh a\n";
         let found = listed(("GET", "/shop/README.md", ""), TEXT, readme);
         assert!(found.is_empty(), "{found:?}");
