@@ -470,6 +470,25 @@ async fn a_certificate_that_is_refused_is_said_to_be_with_why() {
     }
 }
 
+// The platform's words for it are "record overflow" on macOS.
+#[tokio::test]
+async fn a_server_that_speaks_plain_http_is_said_to() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0; 4096]).await;
+            let answer = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            let _ = socket.write_all(answer).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let proxy = Proxy::start("plain-http").await;
+    let row = proxy.replay("https", site).await;
+    let says = "The server did not answer in TLS. It may speak plain HTTP.";
+    assert!(row.notes.concat().contains(says), "{:?}", row.notes);
+}
+
 /// An address that nothing listens on.
 async fn closed() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

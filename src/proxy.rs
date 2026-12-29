@@ -2238,9 +2238,9 @@ fn error_chain(error: &reqwest::Error) -> String {
 
 /// What the alert means with which a server ended TLS for want of a client
 /// certificate: its own name is all that the error has. And why its own
-/// certificate was refused, which the second try, over the platform's TLS,
-/// does not say on macOS.
-fn certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
+/// certificate was refused, or that it answered without TLS, which the second
+/// try, over the platform's TLS, does not say on macOS.
+fn tls_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
     use rustls::AlertDescription::{BadCertificate, CertificateRequired, HandshakeFailure};
     use rustls::CertificateError::*;
     let mut source = Some(error);
@@ -2251,6 +2251,9 @@ fn certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
             }
             Some(rustls::Error::AlertReceived(HandshakeFailure)) => {
                 return ". The server may want a client certificate, and Sniper has none. Under TLS passthrough the client can show its own.";
+            }
+            Some(rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType)) => {
+                return ". The server did not answer in TLS. It may speak plain HTTP.";
             }
             Some(rustls::Error::InvalidCertificate(why)) => {
                 return match why {
@@ -2370,7 +2373,7 @@ async fn log_unanswered(
             .map_or("", |authority| authority.as_str())
     );
     let url = crate::model::url_as_written(&server, path);
-    let hint = match certificate_hint(&error) {
+    let hint = match tls_hint(&error) {
         "" if error.is_connect() => first_hint,
         hint => hint,
     };
@@ -8535,7 +8538,7 @@ async fn execute_streaming_http_exchange(
                 });
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
-                first_hint = certificate_hint(error);
+                first_hint = tls_hint(error);
                 send_result = retried;
             }
         }
@@ -9734,7 +9737,7 @@ async fn execute_http_exchange_with_rules(
                             .to_string(),
                     );
                 }
-                first_hint = certificate_hint(error);
+                first_hint = tls_hint(error);
                 send_result = retried;
             }
         }
@@ -10973,7 +10976,7 @@ impl UpstreamWebSocketConnectError {
                 format!("{error:#}. The server answered {line:?}")
             }
             Self::Unreadable(error, _) | Self::Other(error) => {
-                format!("{error:#}{}", certificate_hint(error.as_ref()))
+                format!("{error:#}{}", tls_hint(error.as_ref()))
             }
         }
     }
