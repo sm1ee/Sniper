@@ -1124,8 +1124,8 @@ const PARALLEL_SUMMARY_MIN_RECORDS: usize = 4096;
 /// Each record's summary, in order. A summary depends on its record alone,
 /// and building them was most of what opening a large session spent after
 /// parsing it, so a large history is summarized on every core.
-fn summarize_records(entries: &[TransactionRecord]) -> Vec<CachedSummary> {
-    let summarize = |records: &[TransactionRecord]| {
+fn summarize_records(entries: &[Arc<TransactionRecord>]) -> Vec<CachedSummary> {
+    let summarize = |records: &[Arc<TransactionRecord>]| {
         records
             .iter()
             .map(|record| CachedSummary::new(record.summary()))
@@ -1462,15 +1462,21 @@ impl StoreInner {
 
     fn from_oldest_first(mut entries: Vec<TransactionRecord>) -> Self {
         normalize_storage_sequences(&mut entries);
-        let summaries: VecDeque<CachedSummary> = summarize_records(&entries).into();
+        // Before the summaries, which need as much memory as the list that ends
+        // here. `collect` would leave the rows in its memory and keep all of it.
+        let mut rows = VecDeque::with_capacity(entries.len());
+        rows.extend(entries.into_iter().map(Arc::new));
+        let mut entries = rows;
+        let summaries: VecDeque<CachedSummary> =
+            summarize_records(entries.make_contiguous()).into();
         let mut by_id = HashMap::with_capacity(entries.len());
         for (index, record) in entries.iter().enumerate() {
             by_id.insert(record.id, index);
         }
         let body_generations: VecDeque<Uuid> = entries.iter().map(|_| Uuid::new_v4()).collect();
         Self {
-            unread: UnreadIndex::of(&entries),
-            entries: entries.into_iter().map(Arc::new).collect(),
+            unread: UnreadIndex::of(entries.iter().map(|record| &**record)),
+            entries,
             summaries,
             body_generations,
             head_offset: 0,
@@ -6618,6 +6624,15 @@ pub(crate) mod tests {
                 took[7], took[14]
             );
         }
+    }
+
+    // They stayed in the memory of the list they were loaded in, as so many
+    // pointers in 50 MB for 50,000 rows.
+    #[test]
+    fn loaded_rows_do_not_keep_the_memory_of_their_list() {
+        let rows: Vec<_> = (0..100).map(|_| test_record("example.com")).collect();
+        let kept = StoreInner::from_oldest_first(rows).entries.capacity();
+        assert!(kept < 200, "room for {kept}");
     }
 
     #[test]
