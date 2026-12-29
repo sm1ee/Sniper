@@ -834,6 +834,9 @@ async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<S
         let speaks = |row: &Row| row.response.as_ref().is_some_and(|it| it.body_size > 0);
         match ([&first, &again].map(speaks), speaks(&other)) {
             ([false, false], false) => return (Verdict::Same, None),
+            // Who gets it to the letter is let in as the person is, though Sniper has only
+            // the beginning of it, or it says nothing.
+            ([true, true], true) if is_alike(&first, &other) => return (Verdict::Same, None),
             ([true, true], true) => {}
             (_, speaks) => {
                 let what = if speaks { "something" } else { "nothing" };

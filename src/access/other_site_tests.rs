@@ -95,7 +95,8 @@ impl Speaks {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let stream = hyper::upgrade::on(request).await.unwrap();
         let mut stream = hyper_util::rt::TokioIo::new(stream);
-        stream.write_all(&self.frames).await.unwrap();
+        // Who has heard enough hangs up before the end of a long one.
+        let _ = stream.write_all(&self.frames).await;
         if !self.hangs_up {
             // As long as the other side is there.
             let _ = stream.read_to_end(&mut Vec::new()).await;
@@ -116,6 +117,16 @@ fn said(text: &str) -> Speaks {
     assert!(head[1] < 126);
     Speaks {
         frames: [&head, text.as_bytes()].concat(),
+        hangs_up: false,
+    }
+}
+
+/// The beginning of a message of 5 MB, in one frame.
+fn begun(text: &str, length: usize) -> Speaks {
+    let whole: u64 = 5 << 20;
+    let text = text.repeat(length / text.len());
+    Speaks {
+        frames: [&[0x81, 127][..], &whole.to_be_bytes(), text.as_bytes()].concat(),
         hangs_up: false,
     }
 }
@@ -1709,8 +1720,31 @@ async fn a_websocket_that_another_site_can_open() {
     fn is_own(asked: &Asked) -> bool {
         asked.origin() == "http://app.example.com"
     }
-    let table: [(&str, Shop, &str, &str, &str, &str); 23] = [
+    let table: [(&str, Shop, &str, &str, &str, &str); 27] = [
         ("any", |it| socket(it, it.is_in()), "/live", NONE, "high", ANY),
+        // Sniper keeps the beginning of such a message, and the handshake shows the rest.
+        (
+            "a first message of 5 MB",
+            |it| match it.is_in() {
+                true => begun(HELLO, 5 << 20).on(it),
+                false => socket(it, false),
+            },
+            "/live",
+            NONE,
+            "high",
+            ANY,
+        ),
+        (
+            "half a message",
+            |it| match it.is_in() {
+                true => begun(HELLO, 1 << 10).on(it),
+                false => socket(it, false),
+            },
+            "/live",
+            NONE,
+            "high",
+            ANY,
+        ),
         (
             "begins as its own",
             |it| socket(it, it.is_in() && it.origin().starts_with("http://app.example.com")),
@@ -1770,6 +1804,25 @@ async fn a_websocket_that_another_site_can_open() {
             ANY,
         ),
         // The ways to be wrong.
+        (
+            "a first message of 5 MB for everybody",
+            |it| begun(HELLO, 5 << 20).on(it),
+            "/live",
+            NONE,
+            "unclear",
+            PUBLIC,
+        ),
+        (
+            "a first message of 5 MB, and another one for a guest",
+            |it| match it.is_in() {
+                true => begun(if is_own(it) { HELLO } else { GUEST }, 5 << 20).on(it),
+                false => socket(it, false),
+            },
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there: Sniper has only the beginning of a body: the rest is not compared.",
+        ),
         (
             "it reads the origin behind the 101",
             |it| match (it.is_in(), is_own(it)) {
