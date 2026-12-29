@@ -414,11 +414,13 @@ The result has `method`, `scheme`, `host`, `path`, `status`, `duration_ms`, and
 `request` and `response` objects. Each holds `headers`, `body_preview`,
 `body_size`, `body_encoding`, `content_type` and `preview_truncated`.
 
-A gzip body with several members is decoded as a whole. If a member is damaged
-or the result passes the 16 MiB decoding limit, Sniper keeps the encoded bytes
-rather than a partial result. `body_size` stays the wire size; a decoded body
-adds `decoded_body_size` and `content_decoded`. What a version before
-0.3.3 captured keeps its preview; capture the traffic again to see the rest.
+A gzip body with several members is decoded as a whole. A response that is
+damaged or ends early is decoded as far as it goes, and a note says so. Over
+16 MiB of text a response keeps its encoded bytes; while it is open, or if it
+was cut off, you see the start of its text. A damaged request keeps its encoded
+bytes. `body_size` stays the wire size; a decoded body adds `decoded_body_size`
+and `content_decoded`. What a version before 0.3.3 captured keeps its preview;
+capture the traffic again to see the rest.
 
 ## Reading the original source
 

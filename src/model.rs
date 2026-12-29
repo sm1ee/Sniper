@@ -404,7 +404,9 @@ impl MessageRecord {
         max_preview: usize,
         whole: bool,
     ) -> (Self, Option<String>) {
+        // A whole one over the limit stays compressed, for the source map in it.
         let (decoded, flaw) = open_content_encoding(headers, body, MAX_DECODED_CONTENT_BYTES)
+            .filter(|(_, flaw)| !whole || flaw.as_deref() != Some(OVER_THE_LIMIT))
             .map_or((None, None), |(decoded, flaw)| (Some(decoded), flaw));
         let all = whole && flaw.is_none();
         let mut record = Self::from_opened_body(headers, body, max_preview, decoded, all);
@@ -1316,8 +1318,16 @@ pub(crate) fn decode_content_encoding_limited(
 /// What a compressed body gives, and what is wrong with it.
 type OpenedBody = (Vec<u8>, Option<String>);
 
-/// Opens a compressed body as far as it goes. None if nothing comes of it, or
-/// more than the limit.
+/// What is wrong with one that is opened up to the limit alone.
+const OVER_THE_LIMIT: &str = "over the limit";
+
+fn up_to(limit: usize, mut out: Vec<u8>) -> Option<OpenedBody> {
+    out.truncate(limit);
+    Some((out, Some(OVER_THE_LIMIT.to_string())))
+}
+
+/// Opens a compressed body as far as it goes, or to the limit. None if nothing
+/// comes of it.
 fn open_content_encoding(
     headers: &HeaderMap,
     body: &[u8],
@@ -1428,7 +1438,7 @@ fn open_members<'a, R: std::io::Read>(
         let room = (limit - before).saturating_add(1) as u64;
         let read = std::io::Read::take(&mut member, room).read_to_end(&mut out);
         if out.len() > limit {
-            return None;
+            return up_to(limit, out);
         }
         if read.is_err() {
             // What does not begin as the first member did is none.
@@ -1452,7 +1462,7 @@ fn inflate(zlib: bool, body: &[u8], limit: usize) -> Option<OpenedBody> {
         let status = stream.decompress_vec(&body[at..], &mut out, flate2::FlushDecompress::None);
         let read = stream.total_in() as usize;
         if out.len() > limit {
-            return None;
+            return up_to(limit, out);
         }
         match status {
             Ok(flate2::Status::StreamEnd) => return Some((out, goes_on(body.len() - read))),
@@ -1481,7 +1491,7 @@ fn open_brotli(body: &[u8], limit: usize) -> Option<OpenedBody> {
         );
         out.extend_from_slice(&part[..written]);
         if out.len() > limit {
-            return None;
+            return up_to(limit, out);
         }
         match result {
             brotli::BrotliResult::NeedsMoreOutput => {}
@@ -2281,6 +2291,35 @@ mod tests {
                 let korean = b"{\"name\":\"\xc7\xd1\xb1\xdb\",\"id\":1,\"role\":\"admin\"}";
                 let (none, note) = opened(korean, true);
                 assert_eq!((none.body_bytes(), note), (korean.to_vec(), None));
+            }
+        }
+
+        // It showed text up to there, and then the compressed bytes.
+        #[test]
+        fn an_open_answer_keeps_its_text_past_the_limit() {
+            let line = b"data: one more line of an event stream\n\n";
+            let raw = line.repeat(MAX_DECODED_CONTENT_BYTES / line.len() + 10);
+            let mut brotli = Vec::new();
+            let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 1, 18);
+            std::io::Write::write_all(&mut writer, &raw).unwrap();
+            drop(writer);
+            for (encoding, body) in [
+                ("gzip", gzip(&raw)),
+                ("deflate", zlib_deflate(&raw)),
+                ("br", brotli),
+                ("zstd", zstd::stream::encode_all(&raw[..], 1).unwrap()),
+            ] {
+                let mut headers = compressed_headers(body.len());
+                headers.insert(CONTENT_ENCODING, encoding.parse().unwrap());
+                let opened =
+                    |whole| MessageRecord::from_answer(&headers, &body, body.len(), 1000, whole);
+                let (open, note) = opened(false);
+                assert!(open.body_preview.as_bytes() == &raw[..1000], "{encoding}");
+                assert!(note.is_none() && open.content_decoded && open.preview_truncated);
+                // A source map of this size is read from its compressed bytes.
+                let (whole, note) = opened(true);
+                assert!(note.is_none() && !whole.content_decoded, "{encoding}");
+                assert!(whole.body_bytes() == body[..body.len().min(1000)]);
             }
         }
 
