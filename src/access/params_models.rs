@@ -130,9 +130,13 @@ const ROBOT: &str = "<h1>Are you a robot?</h1><p>Please wait</p>";
 
 const NOTHING: &str = "Nothing found.";
 const ONE: &str = "1 name found.";
+const MOVED: &str = "Nothing found. What the page changes by itself was left out.";
 const ONE_MOVED: &str = "1 name found. What the page changes by itself was left out.";
+const TOGETHER: &str = "Nothing found. Some names may change the answer only together.";
 const EACH: &str = "Stopped: each unknown name changes the answer.";
 const CUT: &str = "Stopped after * of * names: all that was counted went out.*";
+const FAILS: &str = "Stopped*: the request as it is answers 502.*";
+const MOVES_ALL: &str = "Stopped*: the page changes by itself.*";
 const REFUSED: &str = "Stopped*: the request as it is answers 403 now.*";
 const REFUSED_FIRST: &str = "Stopped: the page changes by itself.";
 const ENOUGH: &str = "Stopped*: the server answers 429.*";
@@ -211,6 +215,23 @@ const MODELS: &[Model] = &[
     query("five names", (5, 5), 135, &["5 names found."], |it| {
         shop(it, "").into()
     }),
+    query("two names together", (2, 0), 40, &[TOGETHER], |it| {
+        let both = it.has(0).is_some() && it.has(1).is_some();
+        let more = if both { "<p>None in that time</p>" } else { "" };
+        plain(more).into()
+    }),
+    query(
+        "two names together, and one alone",
+        (3, 1),
+        65,
+        &["1 name found. Some names may change the answer only together."],
+        |it| {
+            let both = it.has(1).is_some() && it.has(2).is_some();
+            let more = if both { "<p>None in that time</p>" } else { "" };
+            let one = it.has(0).map_or("", |_| "<p>Old boot</p>");
+            plain(&format!("{more}{one}")).into()
+        },
+    ),
     query(
         "a name that is refused",
         (2, 2),
@@ -229,6 +250,19 @@ const MODELS: &[Model] = &[
         |it| match it.has(0) {
             Some(_) => with_status(502, "Bad gateway"),
             None => shop(it, "").into(),
+        },
+    ),
+    query(
+        "one of two servers knows the name",
+        (1, 0),
+        60,
+        &[
+            NOTHING,
+            "Nothing found. 1 name unclear: its answers do not agree.",
+        ],
+        |it| match it.asked.at % 2 {
+            0 => shop(it, "").into(),
+            _ => plain("").into(),
         },
     ),
     query(
@@ -258,10 +292,71 @@ const MODELS: &[Model] = &[
         let count = 990 + it.asked.at * 3;
         shop(it, &format!("<p>{count} people look at this</p>")).into()
     }),
+    query("an ad", (1, 1), 60, &[ONE_MOVED, ONE], |it| {
+        let ads = ["Boots", "Laces", "Socks", "Polish", "Belts"];
+        let ad = ads.choose(&mut it.any).unwrap();
+        shop(it, &format!("<aside><b>{ad}</b> for less</aside>")).into()
+    }),
     query("a token of a form", (1, 1), 60, &[ONE], |it| {
         let token: u128 = it.any.gen();
         shop(it, &format!("<input name=csrf value={token:032x}>")).into()
     }),
+    query(
+        "two looks by chance",
+        (1, 1),
+        120,
+        &[ONE_MOVED, ONE, MOVES_ALL],
+        |it| {
+            let look = version(it.any.gen());
+            shop(it, &look).into()
+        },
+    ),
+    query(
+        "a banner in one of ten",
+        (0, 0),
+        60,
+        &[NOTHING, MOVED],
+        |it| {
+            let is_there = it.any.gen_bool(0.1);
+            shop(it, if is_there { "<h2>Winter sale</h2>" } else { "" }).into()
+        },
+    ),
+    query(
+        "a banner in one of ten, and a name",
+        (1, 1),
+        90,
+        &[ONE_MOVED, ONE],
+        |it| {
+            let is_there = it.any.gen_bool(0.1);
+            shop(it, if is_there { "<h2>Winter sale</h2>" } else { "" }).into()
+        },
+    ),
+    query(
+        "a 502 in one of fifty",
+        (0, 0),
+        40,
+        &[NOTHING, FAILS, MOVES_ALL],
+        |it| match it.any.gen_bool(0.02) {
+            true => with_status(502, "Bad gateway"),
+            false => shop(it, "").into(),
+        },
+    ),
+    query(
+        "a 502 in one of fifty, and a name",
+        (1, 1),
+        80,
+        &[
+            ONE,
+            ONE_MOVED,
+            FAILS,
+            MOVES_ALL,
+            "Nothing found. 1 name unclear: its answers do not agree.",
+        ],
+        |it| match it.any.gen_bool(0.02) {
+            true => with_status(502, "Bad gateway"),
+            false => shop(it, "").into(),
+        },
+    ),
     // ── A page that shows what it was sent ──
     back("its address whole, and a link", 1, 60, &[ONE], |it| {
         plain(&format!("{}{}", canonical(&it.own()), link(it))).into()
@@ -358,6 +453,9 @@ const MODELS: &[Model] = &[
             answer["debug"] = sent.into();
         }
         answer.to_string().into()
+    }),
+    query("one that shows four others", (5, 1), 80, &[ONE], |it| {
+        plain(&it.has(0).map_or(String::new(), |_| dump(&it.known()[1..]))).into()
     }),
     query("one that shows the last three", (1, 1), 60, &[ONE], |it| {
         let sent = it.sent();

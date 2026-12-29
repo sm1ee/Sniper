@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::{
     around::RULE,
     cache::shows_a_cache,
-    inputs::{is_secret, to_send_again, Answer, Asker, Ended, DIFFER, MOVES},
+    inputs::{is_secret, to_send_again, Answer, Asker, Ended, MOVES},
     number_of, random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
@@ -530,6 +530,16 @@ enum Came {
     Unclear,
 }
 
+/// What came of a name that was asked for alone.
+#[derive(PartialEq, Eq)]
+enum Alone {
+    /// It is in `found` or `unclear`.
+    Told,
+    Nothing,
+    /// The page is no longer the one that it is compared with.
+    Moved,
+}
+
 /// What one name came to, where it did anything.
 #[derive(Debug, Serialize)]
 struct Guessed {
@@ -697,9 +707,13 @@ async fn first(asker: &mut Asker, moved: bool) -> Result<(Answer, Option<Still>)
     }
     let asks = asker.request.clone();
     let mut answers = vec![Arc::clone(&base), second];
-    while answers.len() < IF_IT_MOVES {
+    for _ in answers.len()..IF_IT_MOVES {
         let more = asker.send(&asks).await?;
-        answers.push(more.ok_or_else(|| asker.unclear())?);
+        let more = more.ok_or_else(|| asker.unclear())?;
+        // An error that comes now and then is not the page.
+        if more.status == base.status {
+            answers.push(more);
+        }
     }
     let still = Still::of(&answers).await;
     Ok((base, still))
@@ -712,8 +726,6 @@ struct Run {
     /// There where the page changes by itself. Without it, the bodies are
     /// compared as they are, or by `Asker::by_status` not at all.
     still: Option<Still>,
-    /// The first answer to the request as it is, which `fit` can change.
-    captured: Answer,
     /// What the names that reacted last did to the body, empty where it holds
     /// still. None when it was the status.
     stirred: Option<News>,
@@ -750,7 +762,6 @@ impl Run {
             room: plan.room(),
             asker,
             plan,
-            captured: Arc::clone(&base),
             base,
             still,
             stirred: None,
@@ -813,7 +824,7 @@ impl Run {
             let status = base.status.unwrap_or_default();
             return Err(format!("the request as it is answers {status} now"));
         }
-        self.compare_with(base, still).await;
+        (self.base, self.still) = (base, still);
         let found = std::mem::take(&mut self.found).into_iter();
         let (again, sure): (Vec<_>, _) =
             found.partition(|it| it.1 == Does::Changes(self.base.status));
@@ -822,7 +833,7 @@ impl Run {
         for (name, _, _) in again {
             let told = self.found.len() + self.unclear.len();
             if ended.is_ok() {
-                ended = self.confirm(&name, None).await.map(|_| ());
+                ended = self.confirm(&name, None, true).await.map(|_| ());
             }
             // It was told before, so it is not left out without a word.
             if self.found.len() + self.unclear.len() == told {
@@ -830,32 +841,6 @@ impl Run {
             }
         }
         ended
-    }
-
-    /// Whether a name does nothing alone, in a page that holds still.
-    async fn does_nothing(&mut self, name: &str) -> Result<bool, Ended> {
-        for round in 0..6 {
-            let name = match round % 2 {
-                0 => name.to_string(),
-                _ => made_up(name),
-            };
-            let Some((answer, _)) = self.ask(&[name]).await? else {
-                return Ok(false);
-            };
-            if self.is_plain(&answer).await != Some(true) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    async fn compare_with(&mut self, base: Answer, mut still: Option<Still>) {
-        // A page that cuts its address can leave out a longer name than the one
-        // that is asked for, and then has what it has without any.
-        if let (Some(still), Some(first)) = (&mut still, pieces_of(&self.captured).await) {
-            still.known.extend(first);
-        }
-        (self.base, self.still) = (base, still);
     }
 
     /// Takes the answer to made-up names for what the page does by itself.
@@ -939,47 +924,53 @@ impl Run {
         }
         // One alone tells whether it is their number.
         if let Some(why) = self.refuses(&many(0)).await? {
-            // Or whether there is any: a page can show that it has a query.
-            self.asker.request = self.plan.with(&many(0)).0;
-            let (base, still) = first(&mut self.asker, false).await?;
-            if base.status != self.base.status {
-                return Err(why);
-            }
-            self.compare_with(base, still).await;
-            // Three, as one more would not show that it is their number after all.
-            if self.refuses(&many(3 * cost(""))).await?.is_some() {
-                // Or the page did so by itself, each time that it was asked.
-                let asks = self.asker.request.clone();
-                for _ in 0..HOLDS {
-                    if let Some(answer) = self.asker.send(&asks).await? {
-                        if self.is_plain(&answer).await == Some(false) {
-                            self.renew().await?;
-                            // It leads to another address each time.
-                            return match self.is_plain(&answer).await {
-                                Some(false) => {
-                                    self.asker.by_status = None;
-                                    Err(MOVES.to_string())
-                                }
-                                _ => Ok(()),
-                            };
-                        }
+            let asks = self.asker.request.clone();
+            let now = self.asker.send(&asks).await?;
+            if !self.moved(now).await? {
+                // Or whether there is any: a page can show that it has a query.
+                self.asker.request = self.plan.with(&many(0)).0;
+                let (base, still) = first(&mut self.asker, false).await?;
+                if base.status != self.base.status {
+                    return Err(why);
+                }
+                (self.base, self.still) = (base, still);
+                // Three, as one more would not show that it is their number after all.
+                if self.refuses(&many(3 * cost(""))).await?.is_some() {
+                    // Or the page did so by itself, each time that it was asked.
+                    let odd = self.odd_one().await?;
+                    if !self.moved(odd).await? {
+                        return Err(why);
                     }
                 }
-                return Err(why);
-            }
-            if self.refuses(&many(self.room)).await?.is_none() {
-                return Ok(());
             }
         }
-        while self.room > 2 * LONGEST_NAME {
+        while let Some(why) = self.refuses(&many(self.room)).await? {
+            if self.room < 2 * LONGEST_NAME {
+                return Err(why);
+            }
             self.room /= 2;
             // It answered one name, so it is a long address that gets no answer.
             self.asker.silent = 0;
-            if self.refuses(&many(self.room)).await?.is_none() {
-                break;
-            }
         }
         Ok(())
+    }
+
+    /// Whether the page is another one by now than it is compared with, as this
+    /// answer to the request as it is has it. Then it is compared anew.
+    async fn moved(&mut self, answer: Option<Answer>) -> Result<bool, Ended> {
+        let Some(answer) = answer else {
+            return Ok(false);
+        };
+        if self.is_plain(&answer).await != Some(false) {
+            return Ok(false);
+        }
+        self.renew().await?;
+        if answer.status == self.base.status && self.is_plain(&answer).await == Some(false) {
+            // It leads to another address each time.
+            self.asker.by_status = None;
+            return Err(MOVES.to_string());
+        }
+        Ok(true)
     }
 
     /// Why made-up names are answered in another way than none, if they are.
@@ -1019,35 +1010,69 @@ impl Run {
     }
 
     /// Finds the names of one group that do anything.
-    async fn look(&mut self, names: Vec<String>) -> Result<(), Ended> {
+    async fn look(&mut self, mut names: Vec<String>) -> Result<(), Ended> {
+        let (mut reacts, mut moved) = (None, 0);
+        loop {
+            let told = self.found.len() + self.unclear.len();
+            if !self.halve(names.clone(), reacts, &mut moved).await? {
+                return Ok(());
+            }
+            let is_told = |name: &String| {
+                let found = self.found.iter().any(|it| it.0 == *name);
+                found || self.unclear.iter().any(|it| it.0 == *name)
+            };
+            names.retain(|it| !is_told(it));
+            // One can hide what another does.
+            if names.is_empty() || !self.do_so_again(&names).await? {
+                return Ok(());
+            }
+            reacts = Some(true);
+            if self.found.len() + self.unclear.len() > told {
+                continue;
+            }
+            // Each of them alone does nothing, unless it is the page.
+            let odd = self.odd_one().await?;
+            if !self.moved(odd).await? {
+                self.together |= names.len() > 1;
+                return Ok(());
+            }
+            moved += 1;
+            if moved > MOST_MOVES {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Halves a group that does something until one name is left, and asks for that
+    /// one. False when nothing is left to say of the group.
+    async fn halve(
+        &mut self,
+        names: Vec<String>,
+        reacts: Option<bool>,
+        moved: &mut usize,
+    ) -> Result<bool, Ended> {
         // Each with whether it reacts, once that is known: true by its own answer,
         // false as the other half of these does nothing.
-        let mut left = vec![(names, None)];
-        let mut moved = 0;
+        let mut left = vec![(names, reacts)];
+        let mut any = false;
         while let Some((mut names, reacts)) = left.pop() {
             let is_sure = reacts.is_some_and(|its_own| its_own || names.len() > 1);
             if !is_sure && !self.reacts(&mut names).await? {
-                // It took one of each half.
-                self.together |= reacts.is_some() && !names.is_empty() && self.still.is_none();
                 continue;
             }
+            any = true;
             if let [name] = &*names {
                 let same = self.stirred.take();
-                if self.confirm(name, same).await? {
-                    continue;
-                }
-                if self.asker.by_status.is_none() && self.does_nothing(name).await? {
-                    // It did something once and no more.
-                    self.unclear.push((name.clone(), DIFFER.to_string()));
+                if self.confirm(name, same, true).await? != Alone::Moved {
                     continue;
                 }
                 // The page is another one by now, such as a list with one more.
                 names.extend(left.drain(..).rev().flat_map(|(names, _)| names));
-                moved += 1;
-                if moved > MOST_MOVES {
+                *moved += 1;
+                if *moved > MOST_MOVES {
                     self.unanswered.0 += names.len();
                     self.unanswered.1 = MOVES.to_string();
-                    break;
+                    return Ok(false);
                 }
                 self.renew().await?;
                 left.push((names, None));
@@ -1063,7 +1088,21 @@ impl Run {
                 left.push((names, Some(true)));
             }
         }
-        Ok(())
+        Ok(any)
+    }
+
+    /// Whether these names do something each time: one odd answer says nothing.
+    async fn do_so_again(&mut self, names: &[String]) -> Result<bool, Ended> {
+        for _ in 0..2 {
+            let Some((answer, back)) = self.ask(names).await? else {
+                return Ok(false);
+            };
+            let is_plain = self.is_plain(&answer).await != Some(false);
+            if is_plain && back.is_empty() && self.news(&answer).await.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether these names are answered in another way than none. One whose value
@@ -1079,8 +1118,7 @@ impl Run {
                 Some((answer, back)) if back.is_empty() => match self.is_plain(&answer).await {
                     Some(true) => return self.stirs(names, &answer).await,
                     Some(false) => {
-                        let is_of_the_body = answer.status == self.base.status;
-                        self.stirred = is_of_the_body.then(News::new);
+                        self.stirred = None;
                         return Ok(true);
                     }
                     None => None,
@@ -1094,22 +1132,41 @@ impl Run {
                 names.clear();
                 break;
             };
-            names.retain(|name| !back.iter().any(|(it, _)| it == name));
-            for (name, _) in back {
-                if !self.confirm(&name, None).await? {
-                    self.unclear.push((name, MOVES.to_string()));
+            self.stirred = None;
+            let back: Vec<_> = back.into_iter().map(|(name, _)| name).collect();
+            // Another one of these can have brought them back, as `debug` does. It is
+            // found by halves.
+            if back.len() > 1 && back.len() < names.len() {
+                let given = self.ask(&back).await?;
+                if given.is_none_or(|(_, again)| again.len() < back.len()) {
+                    return Ok(true);
                 }
+            }
+            let count = names.len();
+            for name in back {
+                if self.confirm(&name, None, false).await? == Alone::Told {
+                    names.retain(|it| *it != name);
+                }
+            }
+            if names.len() == count {
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
     /// Asks for one name again and again, each time with a made-up one beside it.
-    /// False when the page is no longer the one that it is compared with. `same`
-    /// is what `stirred` has of the names that it was one of.
-    async fn confirm(&mut self, name: &str, mut same: Option<News>) -> Result<bool, Ended> {
+    /// `same` is what `stirred` has of the names that it was one of, and `did` whether
+    /// it has done something alone.
+    async fn confirm(
+        &mut self,
+        name: &str,
+        mut same: Option<News>,
+        did: bool,
+    ) -> Result<Alone, Ended> {
         self.asker.doubt = None;
-        let mut shown: Option<(Does, Answer)> = None;
+        // What it did, how often, and the first answer that shows it.
+        let mut shown: Vec<(Does, usize, Answer)> = Vec::new();
         let moves = self.still.is_some();
         for round in 0..ROUNDS {
             let (one, other) = ([name.to_string()], [made_up(name)]);
@@ -1122,57 +1179,80 @@ impl Run {
                     false => others = self.ask(&other).await?,
                 }
             }
-            let mut does = None;
-            if let (Some(its), Some(others)) = (&its, &others) {
-                does = self.does(its).await;
-                // What comes back is its value, whatever the page is by now.
-                let is_its_own = matches!(does, Some(Does::ComesBack(_)));
-                match self.does(others).await {
-                    Some(Does::Changes(_)) if !is_its_own => return Ok(false),
-                    Some(Does::ComesBack(_)) => does = None,
-                    None if moves && does.is_none() => {
-                        self.learn(&others.0).await;
-                        let news = self.news(&its.0).await;
-                        let Some(still) = &mut self.still else {
-                            return Ok(true);
-                        };
-                        let mut now = match &same {
-                            Some(same) => still.both(same, &news),
-                            None => news,
-                        };
-                        now.retain(|it| still.is_news(it) && !(it.0 && shows(&it.1, name)));
-                        if now.is_empty() {
-                            return Ok(true);
-                        }
-                        same = Some(now);
-                        does = Some(Does::Changes(self.base.status));
-                    }
-                    _ => {}
-                }
-            }
-            let is_the_same = |(it, _): &(Does, Answer)| does.as_ref() == Some(it);
-            if !shown.as_ref().is_none_or(is_the_same) {
-                does = None;
-            }
-            let status = self.base.status;
-            let is_of_the_body = same.is_some()
-                && its.as_ref().is_some_and(|(it, _)| it.status == status)
-                && !matches!(&shown, Some((it, _)) if *it != Does::Changes(status));
-            let (Some(does), Some((answer, _))) = (does, its) else {
-                // Where only the bodies do not agree it is often the page.
-                let is_sure = self.asker.doubt.is_some() || self.asker.by_status.is_some();
-                if is_of_the_body && !is_sure {
-                    return Ok(false);
-                }
-                let why = self.asker.unclear();
-                self.unclear.push((name.to_string(), why));
-                return Ok(true);
+            let (Some(its), Some(others)) = (its, others) else {
+                return Ok(self.is_unclear(name));
             };
-            shown.get_or_insert((does, answer));
+            let mut does = self.does(&its).await;
+            // What comes back is its value, whatever the page is by now.
+            let is_its_own = matches!(does, Some(Does::ComesBack(_)));
+            match self.does(&others).await {
+                Some(Does::Changes(_)) if !is_its_own => return Ok(Alone::Moved),
+                Some(Does::ComesBack(_)) => does = None,
+                None if moves && does.is_none() => {
+                    self.learn(&others.0).await;
+                    let news = self.news(&its.0).await;
+                    let Some(still) = &mut self.still else {
+                        return Ok(Alone::Nothing);
+                    };
+                    let mut now = match &same {
+                        Some(same) => still.both(same, &news),
+                        None => news,
+                    };
+                    now.retain(|it| still.is_news(it) && !(it.0 && shows(&it.1, name)));
+                    if now.is_empty() {
+                        return Ok(Alone::Nothing);
+                    }
+                    same = Some(now);
+                    does = Some(Does::Changes(self.base.status));
+                }
+                _ => {}
+            }
+            // An answer that cannot be compared.
+            if does.is_none() && self.asker.doubt.is_some() {
+                return Ok(self.is_unclear(name));
+            }
+            match (does, &mut shown) {
+                (None, shown) if shown.is_empty() && !did => return Ok(Alone::Nothing),
+                (None, _) => {}
+                (Some(does), shown) => match shown.iter_mut().find(|it| it.0 == does) {
+                    Some(it) => it.1 += 1,
+                    None => shown.push((does, 1, its.0)),
+                },
+            }
         }
-        let shown = shown.map(|(does, answer)| (name.to_string(), does, answer));
-        self.found.extend(shown);
-        Ok(true)
+        shown.sort_by_key(|it| it.1);
+        match shown.pop() {
+            Some((does, ROUNDS, answer)) => {
+                self.found.push((name.to_string(), does, answer));
+                Ok(Alone::Told)
+            }
+            Some((_, 2.., _)) => {
+                let odd = self.odd_one().await?;
+                Ok(odd.map_or_else(|| self.is_unclear(name), |_| Alone::Moved))
+            }
+            // Once is by chance.
+            _ => Ok(Alone::Nothing),
+        }
+    }
+
+    fn is_unclear(&mut self, name: &str) -> Alone {
+        let why = self.asker.unclear();
+        self.unclear.push((name.to_string(), why));
+        Alone::Told
+    }
+
+    /// An answer to the request as it is that is not the one that it had, where one
+    /// of a few is.
+    async fn odd_one(&mut self) -> Result<Option<Answer>, Ended> {
+        let asks = self.asker.request.clone();
+        for _ in 0..HOLDS {
+            if let Some(answer) = self.asker.send(&asks).await? {
+                if self.is_plain(&answer).await == Some(false) {
+                    return Ok(Some(answer));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn does(&mut self, (answer, back): &Given) -> Option<Does> {

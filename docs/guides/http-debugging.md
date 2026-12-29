@@ -929,7 +929,8 @@ that does nothing. The dialog then says one of two things:
 
 A line opens the request in HTTP history. **Findings** has one Info finding for the
 endpoint with all the names, and a later run replaces it. When nothing is found, nothing
-is written.
+is written. Names that do something only together are not named: the result says that
+there may be some.
 
 Where a page changes by itself, as with an ad or a list in random order, what changes and
 all numbers are left out, and the result says so. If less than half of the page holds
