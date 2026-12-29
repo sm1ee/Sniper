@@ -703,8 +703,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             rest.find(|letter: char| !letter.is_ascii_digit())
                 .unwrap_or(rest.len())
         } else if sign == ":" {
-            // A line of a file of settings. A script has a comma or a brace.
-            let line = before.trim_end_matches([' ', '\t', '-']);
+            // A line of a file of settings. A script has a comma or a brace. The
+            // evidence of a finding can begin in the name: `_PASSWORD: `.
+            let line = before.trim_end_matches([' ', '\t', '-', '_']);
             if !line.is_empty() && !line.ends_with('\n') {
                 continue;
             }
@@ -1492,6 +1493,8 @@ mod tests {
             "var apiKey = '<>';",
             "id: 1\nDB_PASSWORD=<>\nport: 2",
             "client_secret: <>\n",
+            // As the evidence of a finding begins, which has not all of the name.
+            "_PASSWORD: <>",
             // A form.
             "username=alice&password=<>&remember=1",
             "user%5Bpassword%5D=<>&x=1",
