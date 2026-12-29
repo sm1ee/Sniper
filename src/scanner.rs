@@ -3394,9 +3394,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     if before.contains("shopify-features") {
                         continue;
                     }
+                    // Farther away stand the settings of a person.
+                    let near = previous_char_boundary(body, m.start().saturating_sub(40));
+                    let near = &body[near..m.start()];
                     let of_a_config = ["config", "setting", "env"]
                         .iter()
-                        .any(|name| contains_ascii_ci(before, name));
+                        .any(|name| contains_ascii_ci(near, name));
                     if !script && !page && !of_a_config {
                         granted.push(m);
                         continue;
@@ -12158,6 +12161,14 @@ mod tests {
             r#"{"access_token":"2YotnFZFEjr1zCsicMWpAA8fj3","token_type":"Bearer","expires_in":3600}"#,
             r#"{"data":{"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3","refreshToken":"tGzv3JOkF0XG5Qx2TlKWIA9d"}}"#,
             r#"{"AuthenticationResult":{"AccessToken":"2YotnFZFEjr1zCsicMWpAA8fj3","ExpiresIn":3600}}"#,
+        ] {
+            assert!(!reported(granted), "{granted}");
+        }
+        // The person's own settings, and the answer's, are no configuration
+        // that has the token.
+        for granted in [
+            r#"{"id":7,"settings":{"theme":"dark","language":"en-US"},"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3"}"#,
+            r#"{"environment":"production","user":{"id":7,"name":"kim"},"accessToken":"2YotnFZFEjr1zCsicMWpAA8fj3"}"#,
         ] {
             assert!(!reported(granted), "{granted}");
         }
