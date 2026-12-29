@@ -1470,6 +1470,86 @@ async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
     }
 }
 
+/// Checks a finding again as the person does who said yes to one more request.
+async fn retested(app: &App, finding: Uuid) -> String {
+    let routes = recheck::routes().with_state(Arc::clone(&app.state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let session = app.session.id();
+    let url = format!("http://{at}/api/findings/{finding}/retest?session_id={session}&once=true");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let answer = client.post(url).send().await.unwrap().text().await.unwrap();
+    match serde_json::from_str::<Value>(&answer) {
+        Ok(told) => told["says"].as_str().unwrap().to_string(),
+        Err(_) => answer,
+    }
+}
+
+// A session ends before a finding is checked again, and each framework says so in its own
+// way before the app reads a value. A POST goes out alone, so no control tells it.
+#[tokio::test]
+async fn a_refusal_of_a_request_that_goes_out_alone_is_no_repair() {
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    /// The status now, and where the app takes the value for a name that nobody has.
+    fn answers(q: &str, unknown: u16) -> Response {
+        match NOW.load(Ordering::SeqCst) {
+            0 if between_quotes(q, '\'').is_none() => sql_error(),
+            0 | 1 if q == "shoe" || unknown == 302 => leads("/profile"),
+            0 | 1 => status(unknown, "Nobody has this name"),
+            302 => leads("/login"),
+            now => status(now as u16, "Not now"),
+        }
+    }
+    let pages: [(Page, &str); 2] = [
+        (|q, _| answers(q, 302), "Gone (302)"),
+        // The harmless sign had this status, so it is that of an app that is repaired.
+        (|q, _| answers(q, 404), "Gone (404)"),
+    ];
+    for (page, gone) in pages {
+        NOW.store(0, Ordering::SeqCst);
+        let app = serve(page).await;
+        let id = post(&app, "POST", "application/x-www-form-urlencoded", "q=shoe").await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        record.id = Uuid::new_v4();
+        record.request.headers.push(HeaderRecord {
+            name: "cookie".into(),
+            value: ADA.into(),
+        });
+        let id = record.id;
+        app.session.store.insert(record).await;
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        assert_eq!(answer["says"], "1 of 1 value reacted.", "{answer}");
+        let finding = listed(&app).await[0].id;
+        for (now, says) in [
+            (0, "Still there"),
+            (
+                400,
+                "The server answered 400, which says nothing of the finding.",
+            ),
+            (
+                403,
+                "The server answered 403, which says nothing of the finding.",
+            ),
+            (
+                419,
+                "The server answered 419, which says nothing of the finding.",
+            ),
+            (
+                422,
+                "The server answered 422, which says nothing of the finding.",
+            ),
+            (302, "Signed out"),
+            (401, "Signed out"),
+            (0, "Still there"),
+            (1, gone),
+        ] {
+            NOW.store(now, Ordering::SeqCst);
+            assert_eq!(retested(&app, finding).await, says, "{gone}, now {now}");
+        }
+    }
+}
+
 // Who is refused before a value is read learns nothing of it.
 #[tokio::test]
 async fn a_server_that_refuses_each_request_says_nothing_of_a_value() {

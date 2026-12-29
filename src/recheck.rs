@@ -432,6 +432,13 @@ impl Plan {
         changes.then(|| format!("{method} can change something each time it is sent{rest}"))
     }
 
+    /// Nobody has to sign in again for a request that was signed in as nobody.
+    fn is_signed_out(&self, answer: &TransactionRecord) -> bool {
+        let looks_so = sign_ins::looks_signed_out(answer)
+            || asks_password(answer) && !self.attack.asks_password;
+        looks_so && sign_ins::says_who(&self.attack.request.headers)
+    }
+
     /// Why an answer to the attack without the bug in it does not mean that the
     /// bug is gone.
     fn says_nothing(&self, answer: &TransactionRecord) -> Option<String> {
@@ -442,6 +449,12 @@ impl Plan {
             502..=504 => true,
             // Beside a control, that one tells whether all of the server fails.
             408 | 500..=599 => self.control.is_none(),
+            // Each framework has its own for a session or a token that ended. The one of
+            // the harmless sign is that of an app that is repaired.
+            400..=499 if self.finding.category == INPUTS && !self.is_signed_out(answer) => {
+                let was = self.control_was.as_ref().and_then(|it| it.status);
+                self.control.is_none() && was != Some(status)
+            }
             _ => false,
         };
         is_of_the_server
@@ -583,12 +596,7 @@ async fn check(
     // The one to look at is one that shows the bug.
     let shown = answers.iter().rfind(|(_, shows)| *shows).or(answers.last());
     let attack_id = shown.map_or(plan.attack.source, |(record, _)| record.id);
-    let looks_signed_out = |record: &TransactionRecord| {
-        sign_ins::looks_signed_out(record) || asks_password(record) && !plan.attack.asks_password
-    };
-    // Nobody has to sign in again for a request that was signed in as nobody.
-    let mut signed_out = answers.iter().any(|(record, _)| looks_signed_out(record))
-        && sign_ins::says_who(&plan.attack.request.headers);
+    let mut signed_out = answers.iter().any(|(it, _)| plan.is_signed_out(it));
     if let Some(is_ended) = is_read_again {
         signed_out = is_ended;
     } else if let Some(going) = plan.signed.as_ref().filter(|_| reproduced == 0) {
@@ -610,7 +618,7 @@ async fn check(
     // Its control is the same request with another value, so while that one is
     // answered still, a page to sign in on is where the repair leads.
     let is_signed_in =
-        |it: &(TransactionRecord, bool)| answers_as_it_did(it) && !looks_signed_out(&it.0);
+        |it: &(TransactionRecord, bool)| answers_as_it_did(it) && !plan.is_signed_out(&it.0);
     if known.leads_to.is_some() && control.as_ref().is_some_and(is_signed_in) {
         signed_out = false;
     }

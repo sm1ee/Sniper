@@ -1123,8 +1123,9 @@ pass.
 A value that reacted is then in
 **Findings**, and its line in the dialog opens it. Where the two answers have different
 statuses, **Retest** works too, and a later check that finds the fault again puts
-**Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
-written.
+**Still there** in the place of what Retest said. A POST is retested once and alone, so a
+refusal (400 to 499) that the harmless sign did not get says nothing of the finding: the
+session can be over. **Stop** ends the check, and nothing is written.
 
 An operator counts only where `$zz`, which no database knows, gets another answer, and
 `$eq` with a wrong value the same as that value. It goes out only in the name of the user
