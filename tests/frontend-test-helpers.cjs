@@ -197,7 +197,7 @@ function loadFunctions(names, globals = {}) {
   }
   // What takes a captured request keeps the place it went to.
   if (names.some(name => ["openFuzzerFromRecord", "openFuzzerFromPacket", "sendRecordToSequence"].includes(name))) {
-    names = [...new Set([...names, "draftOfCapturedRequest"])];
+    names = [...new Set([...names, "draftOfCapturedRequest", ...(names.includes("sendRecordToSequence") ? ["openFirstSequence", "openSequenceDraft"] : [])])];
   }
   if (names.includes("draftOfCapturedRequest")) {
     context.URL ??= URL;

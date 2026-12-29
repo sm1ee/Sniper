@@ -25033,6 +25033,8 @@ async function sendRecordToSequence(record, isCurrent = null) {
   }
 
   const { request, target } = draftOfCapturedRequest(editableRequestFromRecord(record));
+  // None is open after a restart: the one that the screen would show.
+  openFirstSequence();
   if (!state.editingSequence) {
     if (!(await createNewSequence())) {
       return;
@@ -25053,6 +25055,10 @@ async function sendRecordToSequence(record, isCurrent = null) {
     target,
     extractions: [],
   });
+  // Nobody has named it yet, and "New sequence" says nothing in a list of them.
+  if (state.editingSequence.steps.length === 1 && state.editingSequence.name === "New sequence") {
+    state.editingSequence.name = `${request.method} ${request.path.split("?")[0]}`;
+  }
   markSequenceDraftDirty();
   setActiveTool("sequence");
   if (!(await saveCurrentSequence())) {

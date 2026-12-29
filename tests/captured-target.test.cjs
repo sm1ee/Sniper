@@ -36,7 +36,7 @@ test("the Fuzzer and Sequence take it from a row and from a packet of the Map", 
     clearFuzzerAttackRecord() {}, hideFuzzerDetailPanel() {}, setActiveTool() {}, scheduleWorkspaceStateSave() {}, renderToolPanels() {},
     openFuzzerFromRecordLoader: async (load, isCurrent, apply) => apply(load()), generateUuid: () => "step",
     normalizeReplayHttpVersion: (value) => value, markSequenceDraftDirty() {}, saveCurrentSequence: async () => true,
-    state: { editingSequence: { steps: [] } },
+    state: { sequenceDefinitions: [], editingSequence: { steps: [] } },
   });
   const seen = () => JSON.stringify([f.state.fuzzerBaseRequest.host, f.state.fuzzerTarget, f.state.fuzzerTargetRequestText]);
   const right = JSON.stringify(["shop.example.com", { scheme: "https", host: "192.0.2.10", port: "8443" }, "https://shop.example.com"]);

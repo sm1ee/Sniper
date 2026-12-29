@@ -80,7 +80,7 @@ function fixture() {
     normalizeReplayHttpVersion: () => '', replayHttpVersionFromText: () => '', parseEditableRawRequest: text => ({ path: text }),
     readApiErrorMessage: async () => 'Synthetic failure', setTimeout: () => 1, clearTimeout() {}, BUTTON_PROGRESS_DELAY_MS: 180,
     console: { error() {} }, scheduleRefresh() {}, setActiveTool() {}, scheduleWorkspaceStateSave() {}, renderToolPanels() {},
-    editableRequestFromRecord: () => ({ scheme: 'https', host: 'example.com', method: 'GET', path: '/imported', headers: [], body: '' }),
+    editableRequestFromRecord: () => ({ scheme: 'https', host: 'example.com', method: 'GET', path: '/imported?id=7', headers: [], body: '' }),
     buildEditableRawRequest: () => 'GET /imported HTTP/1.1\r\nHost: example.com\r\n\r\n',
   });
   // Its multiline default argument contains a column-zero brace that is not
@@ -226,7 +226,9 @@ test('Run intent during initial New flush prevents creation while the Run contin
 
 test('import caller stops on stale creation false without appending to or saving newer B', async () => {
   const f = fixture(); f.state.selectedSequenceId = null; f.state.editingSequence = null; f.state.sequenceRunResult = null; f.c.renderSequencePanel();
+  f.state.sequenceDefinitions = [];
   const importing = f.c.sendRecordToSequence({ id: 'synthetic-import', kind: 'request' }); await tick();
+  await f.c.loadSequences(); f.c.renderSequenceList(); // another window made them meanwhile
   await f.select('b'); f.edit(); const before = snapshot(f), count = f.state.editingSequence.steps.length;
   await f.finishCreate(); await importing; assert.equal(await f.newPromises[0], false);
   retained(f, before); visibleButNotAdopted(f); assert.equal(f.state.editingSequence.steps.length, count); assert.equal(f.saves.length, 0);
@@ -244,4 +246,31 @@ test('failed creation after B editing reports only the existing error without su
   await f.finishCreate({ ok: false }); await f.newPromises[0].catch(() => {}); await tick();
   retained(f, before); assert.equal(f.list.writes, listWrites); assert.equal(f.toasts().length, 1);
   assert.equal(f.toasts()[0].className, 'toast toast-error'); assert.doesNotMatch(f.toasts()[0].textContent, /created in the list/);
+});
+
+// After a restart no sequence is open until the screen is, which opens the first:
+// a request sent there before that began a second one beside it.
+test('a request joins the sequence that the screen would show, and begins one only where there is none', async () => {
+  const f = fixture(); f.state.editingSequence = null; f.state.selectedSequenceId = null;
+  let sending = f.c.sendRecordToSequence({ id: 'row', kind: 'request' }); await tick();
+  assert.equal(f.creates.length, 0); assert.equal(f.saves.length, 1);
+  await f.finishSave(); await sending;
+  assert.equal(f.state.selectedSequenceId, 'a');
+  assert.deepEqual([...f.state.editingSequence.steps].map(step => step.label), ['Step 1', 'GET /imported?id=7']);
+  assert.equal(f.state.editingSequence.name, 'Sequence a', 'it has a name');
+
+  const none = fixture(); none.remote.clear();
+  Object.assign(none.state, { sequenceDefinitions: [], editingSequence: null, selectedSequenceId: null });
+  sending = none.c.sendRecordToSequence({ id: 'row', kind: 'request' }); await tick();
+  assert.equal(none.creates.length, 1);
+  await none.finishCreate(); await none.finishSave(); await sending;
+  assert.equal(none.state.editingSequence.name, 'GET /imported', 'every new one was called "New sequence"');
+  assert.equal(none.saves[0].payload.name, 'GET /imported');
+  // The one that a person made and did not name, and one that has a name.
+  for (const [name, after] of [['New sequence', 'GET /imported'], ['Checkout', 'Checkout']]) {
+    const g = fixture(); Object.assign(g.state.editingSequence, { name, steps: [] });
+    sending = g.c.sendRecordToSequence({ id: 'row', kind: 'request' }); await tick();
+    await g.finishSave(); await sending;
+    assert.equal(g.state.editingSequence.name, after);
+  }
 });
