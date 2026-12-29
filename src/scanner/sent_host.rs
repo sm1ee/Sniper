@@ -6,7 +6,7 @@ use super::{
     host_is_ip_literal, is_binary_body, make_finding, next_char_boundary, previous_char_boundary,
     returned_input, site_of, truncate_evidence, ScannerFinding, Severity,
 };
-use crate::model::TransactionRecord;
+use crate::{model::TransactionRecord, scope::host_without_port};
 
 const NAMES: [&str; 6] = [
     "x-forwarded-host",
@@ -20,6 +20,7 @@ const NAMES: [&str; 6] = [
 pub(super) fn finding(record: &TransactionRecord) -> Option<ScannerFinding> {
     let response = record.response.as_ref()?;
     let request = &record.request;
+    let server = host_without_port(&record.host).to_ascii_lowercase();
     let sent = request.headers.iter().filter_map(|header| {
         let name = header.name.to_ascii_lowercase();
         let value = match &*name {
@@ -41,7 +42,7 @@ pub(super) fn finding(record: &TransactionRecord) -> Option<ScannerFinding> {
             && host
                 .bytes()
                 .all(|it| it.is_ascii_alphanumeric() || matches!(it, b'.' | b'-'))
-            && site_of(&host) != site_of(&record.host.to_ascii_lowercase());
+            && site_of(&host) != site_of(&server);
         fits.then_some((header.name.as_str(), name == "host", host))
     });
     // A header that whoever asks can set for a cache says more than Host.
@@ -276,5 +277,14 @@ mod tests {
             assert!(found.is_empty(), "{server}: {found:?}");
             assert_eq!(listed_at(server, "/a", &[sent], &[], page).len(), 1);
         }
+        // The host of an HTTPS request is kept with its port, and Host has none.
+        for server in ["www.example.com:443", "other.example.org:8443"] {
+            let own = server.split(':').next().unwrap();
+            let page = format!(r#"<link rel="canonical" href="https://{own}/">"#);
+            let found = listed_at(server, "/a", &[("Host", own)], &[], &page);
+            assert!(found.is_empty(), "{server}: {found:?}");
+        }
+        let page_of_another = listed_at("www.example.com:443", "/a", &[sent], &[], page);
+        assert_eq!(page_of_another.len(), 1);
     }
 }
