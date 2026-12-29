@@ -74,6 +74,8 @@ pub(crate) const NO_LOOK: &str =
 /// Stands for a value that signs somebody in.
 const HIDDEN: &str = "(hidden)";
 const RULE: &str = "A Replace rule changed the sign-in";
+/// Where a change is told by the status alone.
+const STATUS: &str = "HTTP status";
 const STOOD: &str = "Every value sent stood there before. Type another value.";
 
 // A misspelled `as` would send the request as whoever it is of.
@@ -551,7 +553,7 @@ fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> (Option<Judged>, Vec<M
     if is_gone(after) {
         let status = |record: &TransactionRecord| record.status.map(|it| it.to_string());
         let gone = Judged::changed(vec![Seen {
-            at: "HTTP status".to_string(),
+            at: STATUS.to_string(),
             old: status(before),
             new: status(after),
             by_itself: None,
@@ -1299,6 +1301,7 @@ async fn checked(
         let look = plan.looks.first().ok_or(NO_LOOK)?;
         let mut looking = Looking::at(look, &plan.place, sender).await?;
         let (forged, look) = (plan.forged.clone(), look.clone());
+        let path = plan.write.request.path.clone();
         let mut judged = asked.go(plan, &mut looking).await;
         let write = looking.rows.iter().find(|row| row.does == "write");
         let write = write.and_then(|row| Some((row.request?, row.why.is_none())));
@@ -1306,7 +1309,8 @@ async fn checked(
         if let (Some(forged), Some((write, has_answer))) = (forged, write) {
             let write = looking.sender.session.store.get(write).await;
             let write = write.filter(|_| has_answer);
-            judged = forged.told(judged, write.as_ref(), &look);
+            let wrote = std::mem::take(&mut looking.wrote);
+            judged = forged.told(judged, write.as_ref(), &look, &path, &wrote);
             went = Some(forged.went);
         }
         let mut answer = serde_json::json!(judged);

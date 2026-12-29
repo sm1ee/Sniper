@@ -23,6 +23,7 @@ use super::{
 use crate::{
     agent::hidden,
     model::HeaderRecord,
+    recon_sources::entity_decode,
     response_changes::is_random,
     service_map_auth::credentials as scheme_of,
     service_map_parameters::{body_parameter_location, header_parameter},
@@ -336,6 +337,120 @@ pub(super) fn judge(
     }
 }
 
+/// Leaves of a change what was sent, and of the rest what can be no secret: after a
+/// write a page can have new codes or a new password, under any name.
+fn hide_rest(change: &mut Seen, wrote: &[String]) {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\w-]+").expect("a valid pattern"));
+    if change.at == STATUS {
+        return;
+    }
+    let is_page = change.at.starts_with("line ");
+    let of = |value: &str| match is_page {
+        true => of_a_page(value, wrote),
+        false => of_json(value, wrote),
+    };
+    change.new = change.new.as_deref().map(of);
+    // What stands in the place of a secret was one.
+    let is_known = |it: &String| !it.contains(HIDDEN);
+    let is_plain = change.new.as_ref().is_some_and(is_known);
+    let old = change.old.take();
+    change.old = old.map(|old| match is_plain && !is_made_up(&old) {
+        true => old,
+        false => of(&old),
+    });
+    // The key of an object can be a token.
+    let at = WORD.replace_all(&change.at, |it: &regex::Captures| match is_random(&it[0]) {
+        true => HIDDEN.to_string(),
+        false => it[0].to_string(),
+    });
+    change.at = at.into_owned();
+}
+
+fn of_json(value: &str, wrote: &[String]) -> String {
+    // A long value has no end here, so nothing parses it.
+    static PART: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:[^"\\]|\\.)*(?:"(\s*:)?|$)|[\w.+-]+"#).expect("a valid pattern")
+    });
+    let shown = |it: &regex::Captures| {
+        let text = plainly(it[0].trim_end_matches(':').trim_end());
+        let text = text.trim_matches('"');
+        let left = match it.get(1) {
+            Some(_) if is_random(text) => HIDDEN.to_string(),
+            Some(_) => text.to_string(),
+            None => shown(text, wrote),
+        };
+        match (left == text, it[0].starts_with('"')) {
+            (true, _) => it[0].to_string(),
+            (false, true) => format!("\"{left}\"{}", it.get(1).map_or("", |it| it.as_str())),
+            (false, false) => left,
+        }
+    };
+    PART.replace_all(value, shown).into_owned()
+}
+
+fn of_a_page(value: &str, wrote: &[String]) -> String {
+    // A part of a line can begin or end within a tag.
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"</?[a-zA-Z!][^<>]*(?:>|$)|^[^<>]*>").expect("a valid pattern")
+    });
+    let texts = TAG.replace_all(value, |it: &regex::Captures| {
+        match longest_in(&it[0], wrote) {
+            Some((_, its)) => format!(" {its} "),
+            None => " ".to_string(),
+        }
+    });
+    let text = entity_decode(&in_words(&texts));
+    // Nothing but a tag.
+    match text.is_empty() && !value.is_empty() {
+        true => HIDDEN.to_string(),
+        false => shown(&text, wrote),
+    }
+}
+
+/// A text with one space between its words: a form ends its lines in another way than
+/// a page.
+fn in_words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn shown(text: &str, wrote: &[String]) -> String {
+    static HARMLESS: LazyLock<Regex> = LazyLock::new(|| {
+        let stands = r"[a-z]{2,15}ed|open|new|draft|(?:in)?active|pending|paid|sent|done|public|private|on|off|yes|no|true|false|null|hidden";
+        let of = r"(?:[ _-](?:by|for|from|in|on|to)[ _-][a-z]{2,15})?";
+        let number = r"\d{1,5}(?:[.,]\d{1,3})?|\d{4}-\d\d-\d\d[T\d:.Z +-]*";
+        Regex::new(&format!(r"^(?i:(?:{stands}){of}|{number})$")).expect("a valid pattern")
+    });
+    let core = text.trim_matches(|it: char| !it.is_alphanumeric());
+    let words = in_words(core);
+    let lower = words.to_lowercase();
+    let has = |it: &String| it.contains(&words) || it.contains(&lower);
+    if core.is_empty() || HARMLESS.is_match(core) || wrote.iter().any(has) {
+        return text.to_string();
+    }
+    match longest_in(text, wrote) {
+        Some((at, its)) => {
+            let (before, after) = (&text[..at], &text[at + its.len()..]);
+            format!("{}{its}{}", shown(before, wrote), shown(after, wrote))
+        }
+        None => text.replacen(core, HIDDEN, 1),
+    }
+}
+
+/// The longest value that was sent and is a word of a text, or several, and where.
+fn longest_in<'a>(text: &str, wrote: &'a [String]) -> Option<(usize, &'a str)> {
+    let place = |word: &str| {
+        let is_in = |it: Option<char>| it.is_some_and(char::is_alphanumeric);
+        text.match_indices(word).map(|it| it.0).find(|at| {
+            let (before, after) = (&text[..*at], &text[at + word.len()..]);
+            !is_in(before.chars().next_back()) && !is_in(after.chars().next())
+        })
+    };
+    let words = wrote.iter().filter(|it| it.len() >= 3);
+    let found = words.filter_map(|it| Some((place(it)?, &**it)));
+    found.max_by_key(|(_, it)| it.len())
+}
+
 /// "The write answers 302 to /account."
 fn answered(answer: Option<&TransactionRecord>) -> String {
     let status = answer.and_then(|it| Some((it, it.status?)));
@@ -377,6 +492,8 @@ impl Forged {
         mut judged: Judged,
         answer: Option<&TransactionRecord>,
         look: &Look,
+        path: &str,
+        wrote: &[String],
     ) -> Judged {
         let shows = look.path.split(['?', '#']).next().unwrap_or_default();
         let shows = look
@@ -392,6 +509,13 @@ impl Forged {
         let all = [Some(answered(answer)), nothing, why, needs];
         judged.why = Some(all.into_iter().flatten().collect::<Vec<_>>().join(" "));
         judged.verdict = Outcome::Sent;
+
+        let parts = address(path).0.split('/').filter(|it| !is_token_part(it));
+        let wrote = wrote.iter().map(|it| &**it).chain(parts);
+        let wrote: Vec<_> = wrote.map(in_words).collect();
+        for change in &mut judged.changes {
+            hide_rest(change, &wrote);
+        }
         judged
     }
 

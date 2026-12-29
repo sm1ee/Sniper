@@ -587,7 +587,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             page,
             form(NAME),
             "The write answers 302 to /me. The page showed it once.",
-            &["line 3: nothing → The page has expired.", "line 5: ada → eve"],
+            &["line 3: nothing → (hidden).", "line 5: ada → eve"],
         ),
         (
             "a message stands there once beside what stays",
@@ -663,7 +663,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             shows,
             form(NAME),
             "The write answers 302 to /me.",
-            &[r#"notices[0]: nothing → "Blocked: another site tried to change your name to eve""#],
+            &[r#"notices[0]: nothing → "(hidden) eve""#],
         ),
         (
             "the page comes out of a cache",
@@ -704,6 +704,174 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
     let wrong = futures_util::future::join_all(all).await;
     let wrong: Vec<_> = wrong.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The person sees these on the page. The agent, a file of `sniper-cli` and a finding,
+/// which goes to other people, must not have them.
+#[test]
+fn only_what_was_sent_is_shown_of_a_change() {
+    let wrote = [
+        "eve@example.com",
+        "Guest room",
+        "mallory",
+        "totp",
+        "4",
+        "250",
+        "I like coffee and long walks",
+        "1042",
+    ];
+    let wrote = wrote.map(String::from);
+    let none = None::<&str>;
+    for (at, old, new, shows) in [
+        (
+            "email",
+            Some(r#""ada@example.com""#),
+            Some(r#""eve@example.com""#),
+            r#"email: "ada@example.com" → "eve@example.com""#,
+        ),
+        ("line 7", Some("ada"), Some("eve"), "line 7: ada → eve"),
+        (
+            "line 7",
+            Some("tea"),
+            Some("coffee\nand long walks"),
+            "line 7: tea → coffee and long walks",
+        ),
+        (
+            "line 7",
+            none,
+            Some("<li><b>Guest room</b> <i>just now</i></li>"),
+            "line 7: nothing → Guest room (hidden)",
+        ),
+        (
+            "line 7",
+            Some("<li>Order #1042</li>"),
+            none,
+            "line 7: (hidden) #1042 → nothing",
+        ),
+        (
+            "line 7",
+            none,
+            Some(r#"<input name=a value="mallory">"#),
+            "line 7: nothing → mallory",
+        ),
+        (
+            "line 7",
+            none,
+            Some(r#"<input name=a value="tiger22">"#),
+            "line 7: nothing → (hidden)",
+        ),
+        // How a thing stands.
+        (
+            "status",
+            Some(r#""open""#),
+            Some(r#""CANCELLED""#),
+            r#"status: "open" → "CANCELLED""#,
+        ),
+        ("on", Some("true"), Some("false"), "on: true → false"),
+        ("paid", Some("0"), Some("250.00"), "paid: 0 → 250.00"),
+        (
+            "due",
+            Some("null"),
+            Some(r#""2026-12-30""#),
+            r#"due: null → "2026-12-30""#,
+        ),
+        (
+            "status",
+            Some(r#""OPEN""#),
+            Some(r#""CANCELLED_BY_CUSTOMER""#),
+            r#"status: "OPEN" → "CANCELLED_BY_CUSTOMER""#,
+        ),
+        // Codes and passwords, whatever their name is.
+        (
+            "recovery_codes[0]",
+            none,
+            Some(r#""4f9a-1c7e""#),
+            r#"recovery_codes[0]: nothing → "(hidden)""#,
+        ),
+        (
+            "backupCodes[0]",
+            Some(r#""12345678""#),
+            Some(r#""48210937""#),
+            r#"backupCodes[0]: "(hidden)" → "(hidden)""#,
+        ),
+        (
+            "line 4",
+            Some("abcd efgh ijkl mnop"),
+            Some("qkzt vwbn rmhx jpdf"),
+            "line 4: (hidden) → (hidden)",
+        ),
+        (
+            "line 4",
+            none,
+            Some("krsx g5ct mvrw 64tm"),
+            "line 4: nothing → (hidden)",
+        ),
+        (
+            "line 5",
+            Some("tiger22"),
+            Some("zebra91"),
+            "line 5: (hidden) → (hidden)",
+        ),
+        (
+            "line 5",
+            Some("tiger22"),
+            Some("mallory"),
+            "line 5: (hidden) → mallory",
+        ),
+        (
+            "line 4",
+            none,
+            Some("<tr><td>mallory</td><td>Password: tiger22</td></tr>"),
+            "line 4: nothing → mallory (hidden)",
+        ),
+        (
+            "vouchers[0]",
+            none,
+            Some(r#"{"note": "Guest room", "code": "48210-93755", "pin": 482109, "used":false}"#),
+            r#"vouchers[0]: nothing → {"note": "Guest room", "code": "(hidden)", "pin": (hidden), "used":false}"#,
+        ),
+        // It has no end here.
+        (
+            "key",
+            none,
+            Some(r#"{"a\"b":"4f9a-1c7e","note":"Guest r…"#),
+            r#"key: nothing → {"a\"b":"(hidden)","note":"Guest r…"#,
+        ),
+        (
+            "integration.value",
+            Some(r#""Zk3vQ9xT7bLm2Np8""#),
+            Some(r#""Wq8nB4yU6hJc1Mf5""#),
+            r#"integration.value: "(hidden)" → "(hidden)""#,
+        ),
+        // The key of an object.
+        (
+            "tokens.5f4dcc3b5aa765d61d8327deb882cf99",
+            none,
+            Some("true"),
+            "tokens.(hidden): nothing → true",
+        ),
+        (
+            "tokens",
+            none,
+            Some(r#"{"5f4dcc3b5aa765d61d8327deb882cf99":true}"#),
+            r#"tokens: nothing → {"(hidden)":true}"#,
+        ),
+        (
+            "HTTP status",
+            Some("200"),
+            Some("404"),
+            "HTTP status: 200 → 404",
+        ),
+    ] {
+        let mut change = Seen {
+            at: at.to_string(),
+            old: old.map(String::from),
+            new: new.map(String::from),
+            by_itself: None,
+        };
+        hide_rest(&mut change, &wrote);
+        assert_eq!(changes(&json!({ "changes": [change] })), [shows]);
+    }
 }
 
 /// What no page of another site can have a browser send does not go out.
