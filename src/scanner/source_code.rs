@@ -541,6 +541,14 @@ const BY_NAME: &[(&str, &str, &str, &str, bool)] = &[
         r"^(?:const|let|var) [\w${}, :]+ = require\(|^module\.exports\b|\bprocess\.env\.[A-Z]",
         false,
     ),
+    // No browser runs it, so it is never a script of a page.
+    (
+        "TypeScript",
+        r"\.(?:[cm]?ts|tsx)",
+        "",
+        r#"^import [^'"\n]{1,300} from ['"]|^export (?:abstract|async|class|const|declare|default|enum|function|interface|type|\{|\*)"#,
+        false,
+    ),
     (
         "Lua",
         r"\.lua",
@@ -1864,6 +1872,8 @@ mod tests {
                 "const fs = require('fs')\n\nmodule.exports = {}\n",
                 "Node.js",
             ),
+            ("pay.ts", "export function sum(a: number) {\n", "TypeScript"),
+            ("Pay.tsx", "import { Cart } from './cart';\n", "TypeScript"),
             ("pay.lua", "local pay = {}\n", "Lua"),
             ("pay.rs", "pub fn sum() -> u32 {\n", "Rust"),
         ] {

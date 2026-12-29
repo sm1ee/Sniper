@@ -601,7 +601,11 @@ pub(super) fn finding(
             true => answer.is_behind_words(at),
             false => answer.is_in_a_link(at),
         };
-        let shows = |m: &regex::Match| shows(m) && !(print.title == DATABASE && is_told(m.start()));
+        // `'%s'` stands where the name would.
+        let is_a_form = |text: &str| ["%s", "%-.", "%d"].iter().any(|it| text.contains(it));
+        let shows = |m: &regex::Match| {
+            shows(m) && !(print.title == DATABASE && (is_told(m.start()) || is_a_form(m.as_str())))
+        };
         let mut found = print.form.find_iter(is_near(print.near).then_some(body)?);
         let first = found.by_ref().find(shows)?;
         (print.one || found.any(|m| shows(&m))).then_some((print, first))
@@ -1790,6 +1794,13 @@ pub(super) mod tests {
                 "Meet at /shop/a.pl line, then at the line 5.",
             ),
             (200, "text/plain", "Execution halted at the border."),
+            // The messages of a database, as its source has them.
+            (
+                200,
+                "text/plain",
+                "eng \"Access denied for user '%-.48s'@'%-.64s'\"\neng \"Duplicate entry '%-.192s' for key %d\"",
+            ),
+            (200, JSON, r#"{"42S22":"Unknown column '%s' in 'field list'"}"#),
             (
                 200,
                 "text/plain",
