@@ -23,6 +23,9 @@ test("the result names the old value and the new one, and each row", () => {
   assert.equal(resultLine({ verdict: "refused" }), "Refused");
   assert.equal(resultLine({ verdict: "unclear", why: "A list has another order" }), "Unclear: A list has another order");
   assert.equal(resultLine({ verdict: "not_sent", why: "Not sent: the owner's GET answers 401." }), "Not sent: the owner's GET answers 401.");
+  const renewed = "The GET went out with the sign-in that ada has now.";
+  assert.equal(resultLine({ verdict: "changed", renewed }), `Changed. ${renewed}`);
+  assert.equal(resultLine({ verdict: "not_sent", why: "Not sent: no answer.", renewed }), `Not sent: no answer. ${renewed}`);
   assert.equal(changeLine(changed.changes[0]), 'status: "open" → "cancelled"');
   assert.equal(changeLine({ at: "orders[0]", new: "{}" }), "orders[0]: {} is new");
   assert.equal(changeLine({ at: "", old: "[]" }), "body: [] is gone");

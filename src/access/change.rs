@@ -90,7 +90,7 @@ pub(crate) struct Look {
     pub number: u64,
     pub path: String,
     pub status: Option<u16>,
-    /// The saved sign-in it carries.
+    /// The saved sign-in whose own request it is, which it goes out as.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
 }
@@ -197,7 +197,7 @@ impl Look {
             number: record.sequence,
             path: record.path.clone(),
             status: record.status,
-            owner: sign_ins.had(headers, place),
+            owner: sign_ins.owner(headers, place),
         })
     }
 }
@@ -657,16 +657,21 @@ impl Run {
         (row, record)
     }
 
-    async fn go(&self) -> Result<(Judged, Vec<Row>), String> {
+    /// The GET as it goes out, as it was captured, and what to say of the two.
+    async fn look(&self) -> Result<(AtOnceRequest, TransactionRecord, Option<String>), String> {
         let Sender { state, session, .. } = &self.sender;
         let look = self.plan.looks.first().ok_or(NO_LOOK)?;
         let captured = session.store.get(look.request).await;
         let captured = captured.ok_or("The GET to look at is no longer in HTTP.")?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
+        let mut renewed = None;
         if let Some(owner) = &look.owner {
-            let place = &self.plan.place;
+            let (place, own) = (&self.plan.place, request.headers.clone());
             sign_ins::renew_as(state, owner, place, &mut request.headers).await?;
+            let is_newer = request.headers != own;
+            renewed = is_newer
+                .then(|| format!("The GET went out with the sign-in that {owner} has now."));
         }
         let asks = AtOnceRequest {
             request,
@@ -675,6 +680,10 @@ impl Run {
             http_version: version_to_send_again(captured.http_version.as_deref()),
             unspaced: Vec::new(),
         };
+        Ok((asks, captured, renewed))
+    }
+
+    async fn go(&self, asks: AtOnceRequest, captured: &TransactionRecord) -> (Judged, Vec<Row>) {
         let write = self.plan.write.clone();
         let is_as = |sent: &AtOnceRequest, record: &TransactionRecord| {
             credentials(&record.request.headers) == credentials(&sent.request.headers)
@@ -687,13 +696,20 @@ impl Run {
             let failed = row.why.clone();
             rows.push(row);
             let Some(record) = record else {
-                return Ok((not_sent(failed.unwrap_or_default()), rows));
+                return (not_sent(failed.unwrap_or_default()), rows);
             };
             if !is_as(&asks, &record) {
-                return Ok((not_sent(RULE.to_string()), rows));
+                return (not_sent(RULE.to_string()), rows);
             }
-            if let Some(why) = shows_nothing(&record, &captured) {
-                return Ok((not_sent(why), rows));
+            if let Some(why) = shows_nothing(&record, captured) {
+                let mut judged = not_sent(why);
+                if record.status == Some(401) || looks_signed_out(&record) || asks_password(&record)
+                {
+                    judged.why = judged
+                        .why
+                        .map(|why| format!("{why} {}", self.sign_in_again()));
+                }
+                return (judged, rows);
             }
             looks.push(record);
         }
@@ -701,7 +717,7 @@ impl Run {
         let (left, failed) = (row.request.is_some(), row.why.clone());
         rows.push(row);
         if !left {
-            return Ok((not_sent(failed.unwrap_or_default()), rows));
+            return (not_sent(failed.unwrap_or_default()), rows);
         }
         let is_as_written = self.asked.account.is_none() && !self.asked.signed_out;
         let kept = answer.as_ref().is_none_or(|it| is_as(&write, it));
@@ -715,13 +731,13 @@ impl Run {
             rows.push(row);
             let Some(last) = last else {
                 let why = last_failed.unwrap_or_default();
-                return Ok((
+                return (
                     Judged::unclear(format!("The last look failed: {why}")),
                     rows,
-                ));
+                );
             };
             if !is_as(&asks, &last) || !is_as_written && !kept {
-                return Ok((Judged::unclear(RULE), rows));
+                return (Judged::unclear(RULE), rows);
             }
             let looks = [looks[0].clone(), looks[1].clone(), last];
             let (answer, write) = (Arc::clone(&answer), Arc::clone(&write));
@@ -743,7 +759,17 @@ impl Run {
                 continue;
             }
             self.hide(&mut judged.changes).await;
-            return Ok((judged, rows));
+            return (judged, rows);
+        }
+    }
+
+    /// What to do about a GET that was answered as to nobody.
+    fn sign_in_again(&self) -> String {
+        match self.plan.looks.first().and_then(|look| look.owner.as_ref()) {
+            Some(name) => format!("Sign in again as {name}, then update that sign-in."),
+            None => {
+                "Update the sign-in of its owner, then open the page again as them.".to_string()
+            }
         }
     }
 
@@ -812,8 +838,12 @@ async fn checked(
             asked,
             plan,
         };
-        let (judged, rows) = run.go().await?;
+        let (asks, captured, renewed) = run.look().await?;
+        let (judged, rows) = run.go(asks, &captured).await;
         let mut answer = serde_json::json!(judged);
+        if let Some(renewed) = renewed {
+            answer["renewed"] = renewed.into();
+        }
         answer["session_id"] = run.sender.session.id().to_string().into();
         answer["sent"] = serde_json::json!(rows);
         Ok(answer)

@@ -6,7 +6,11 @@
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
   const VERDICTS = { changed: "Changed", unchanged: "Unchanged", refused: "Refused", unclear: "Unclear" };
 
-  const resultLine = ({ verdict, why }) => [VERDICTS[verdict], why].filter(Boolean).join(": ");
+  // `renewed` is a sentence of its own: the GET went out with newer values.
+  function resultLine({ verdict, why, renewed }) {
+    const line = [VERDICTS[verdict], why].filter(Boolean).join(": ");
+    return renewed ? `${line.replace(/\.$/, "")}. ${renewed}` : line;
+  }
 
   function changeLine({ at, old, new: now }) {
     const what = at || "body";

@@ -4,7 +4,7 @@ use axum::http::{Method, Uri};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA, BOB},
+    super::tests::{token, App, ADA, BOB},
     *,
 };
 use crate::model::{MessageRecord, CHANGE_NOTE};
@@ -132,7 +132,8 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
     let (app, shop) = app().await;
     let status = |old: &str, new: &str| json!([{ "at": "status", "old": old, "new": new }]);
     let ends = "The last look failed: the owner's GET answers 401";
-    let ended = "Not sent: the owner's GET answers 401.";
+    let ended =
+        "Not sent: the owner's GET answers 401. Sign in again as ada, then update that sign-in.";
     let stood = "Every value sent stood there before. Type another value.";
     let accepted = "The write answers 202: the server may do it later";
     let cancels = status("\"open\"", "\"cancelled\"");
@@ -243,6 +244,46 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             assert_eq!(row["number"], sent.0.sequence);
         }
     }
+}
+
+// Nothing in a session cookie tells whose it is, but the token beside it does.
+#[tokio::test]
+async fn a_look_from_before_the_owner_signed_in_again_goes_out_as_them_now() {
+    let with = |sid: &str, at: u32| format!("sid={sid}f9a8b7c6d5e4f3a2b1c; {}", token(at));
+    let (first, then, now) = (with("3", 1), with("3", 301), with("4", 601));
+    let newest = now.clone();
+    let shop = move |method: Method, headers: HeaderMap| async move {
+        let is_ada = headers.get("cookie").is_some_and(|it| *it == *newest);
+        match (method, is_ada) {
+            (Method::GET, true) => Json(json!({ "id": 7, "status": "open" })).into_response(),
+            (Method::GET, false) => StatusCode::UNAUTHORIZED.into_response(),
+            _ => StatusCode::FORBIDDEN.into_response(),
+        }
+    };
+    let app = App::with(axum::Router::new().fallback(shop)).await;
+    app.save("ada", &first).await;
+    app.save("bob", BOB).await;
+    app.walk("/orders/7", &[("cookie", &then)]).await;
+    app.save("ada", &now).await;
+    let mut asked = asks(&app, "DELETE", "/orders/7", Value::Null);
+    asked["as"] = "bob".into();
+    let answer = run(&app, asked.clone()).await.unwrap();
+    let statuses = answer["sent"].as_array().unwrap().iter();
+    let statuses: Vec<_> = statuses.map(|row| row["status"].clone()).collect();
+    assert_eq!(statuses, [200, 200, 403, 200], "{answer}");
+    let renewed = "The GET went out with the sign-in that ada has now.";
+    assert_eq!(answer["renewed"], renewed);
+
+    // Of a cookie alone nobody knows it, so it stays as it was.
+    app.walk("/carts/7", &[("cookie", "sid=5f9a8b7c6d5e4f3a2b1c")])
+        .await;
+    asked["request"]["path"] = "/carts/7".into();
+    let answer = run(&app, asked).await.unwrap();
+    let why = "Not sent: the owner's GET answers 401. Update the sign-in of its owner, then open the page again as them.";
+    assert_eq!(
+        (&answer["why"], &answer["renewed"]),
+        (&json!(why), &Value::Null)
+    );
 }
 
 // A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.
