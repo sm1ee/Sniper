@@ -806,7 +806,11 @@ impl Plan {
                 return Some(format!("{method} {why} values."));
             }
             _ if asked.can_change => return None,
-            (true, false) => format!("{method} can change data each time it is sent."),
+            (true, false) => {
+                let why = format!("{method} can change data each time it is sent.");
+                let more = self.warns().map(|it| format!(" {it}"));
+                why + &more.unwrap_or_default()
+            }
             (false, false) if !asked.can_lock => self.warns()?,
             _ => return None,
         };

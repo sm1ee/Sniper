@@ -612,20 +612,14 @@ async fn a_request_with_a_password_or_a_code_needs_a_yes() {
             says.contains(&begins) && says.contains(ends),
             "{line}: {says}"
         );
-        // In a POST the other sentence comes first, and one yes covers both.
+        // In a POST the other sentence stands before it, and one yes covers both.
         let why = no_yes.unwrap_err();
         assert!(
             why.ends_with("Confirm that it goes out again and again."),
             "{why}"
         );
-        assert!(
-            why.contains(if body.is_empty() {
-                &begins
-            } else {
-                "POST can change"
-            }),
-            "{why}"
-        );
+        assert!(why.contains(&begins), "{why}");
+        assert_eq!(why.contains("POST can change"), !body.is_empty(), "{why}");
         assert_eq!(shop.asked.load(Ordering::SeqCst), 0, "{line}");
         let yes = if body.is_empty() {
             "can_lock"
