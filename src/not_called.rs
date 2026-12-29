@@ -381,6 +381,15 @@ pub(crate) fn distinct(named: Vec<Named>) -> Vec<Named> {
     left.map(|(it, ())| it).collect()
 }
 
+/// What the paths of one API begin with: `/v1` is another version of `/v2`.
+fn beginning(part: &str) -> String {
+    let version = part.strip_prefix('v').filter(|it| !it.is_empty());
+    match version.is_some_and(|it| it.bytes().all(|byte| byte.is_ascii_digit())) {
+        true => "v{number}".to_string(),
+        false => part.to_string(),
+    }
+}
+
 /// The paths that requests went to, with their origin and methods.
 type Called = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
 
@@ -958,6 +967,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
                 && !hosts.contains(host)
                 && is_host_in_scope(host, &wanted, &unwanted)
     };
+    let has_scope = !include.is_empty();
     let missing = scripts::Missing::new(loaded, maps, include, exclude);
     let written = (Vec::new(), graphql::MOST_READ);
     let texts = session.texts_read.clone();
@@ -1032,6 +1042,32 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         endpoints: it.endpoints.len(),
     });
     let listed: Vec<_> = listed.collect();
+    // The script puts the address of its API in front of such a path, somewhere
+    // else. Where all paths that begin so went, this one goes too.
+    let mut begun: HashMap<_, BTreeSet<&String>> = HashMap::new();
+    for (origin, path) in called.keys() {
+        let origins = begun
+            .entry(path.first().map(|it| beginning(it)))
+            .or_default();
+        origins.insert(origin);
+    }
+    let named = named.into_iter().map(|(mut it, by): (Named, By)| {
+        let By::Request(id) = &by else {
+            return (it, by);
+        };
+        let page = from[id].2.origin().ascii_serialization();
+        let origins = begun.get(&it.parts().first().map(|it| beginning(it)));
+        let origin = origins
+            .filter(|all| all.len() == 1)
+            .and_then(|all| all.first());
+        if let Some(origin) = origin.filter(|_| !it.whole && it.origin == page) {
+            let (scheme, host) = origin.split_once("://").unwrap_or_default();
+            if has_scope || origin_is_same_site(&page, scheme, host) {
+                it.origin = origin.to_string();
+            }
+        }
+        (it, by)
+    });
     // What the person brought in stands before what a script says of the same.
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
@@ -1511,6 +1547,46 @@ mod tests {
         assert_eq!(list().await, [(debug, None)]);
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // The script puts the address of its API in front, which stands elsewhere in
+    // it. At the page's own origin the app answers `/v1/bills/7` with its start page.
+    #[tokio::test]
+    async fn a_path_of_a_script_is_where_the_paths_beside_it_went() {
+        let script = "get(`/v2/orders/${id}`);get(`/v1/bills/${id}`);get('/v2/admin/users');\
+            get('/settings/team');get('/api/export')";
+        // Of these requests, `false` is one to the page's own origin.
+        for (sent, expected) in [
+            (
+                &[(true, "/v2/orders/7")][..],
+                &["api /v1/bills/{id}", "api /v2/admin/users"][..],
+            ),
+            // The page's own origin has such paths too, or another one has.
+            (&[(true, "/v2/orders/7"), (false, "/v2/me")], &[]),
+            (&[(false, "/v2/orders/7")], &[]),
+            (&[(true, "/orders/7")], &[]),
+        ] {
+            let config = config();
+            let state = crate::state::AppState::new(config.clone()).unwrap();
+            let session = state.session().await;
+            let js = answered("/app.js".into(), "text/javascript", script);
+            session.store.insert(js).await;
+            for (is_api, path) in sent {
+                let mut row = answered(path.to_string(), "application/json", "{}");
+                if *is_api {
+                    row.host = "api.example.com".into();
+                }
+                session.store.insert(row).await;
+            }
+            let list = read(&session).await.endpoints.into_iter();
+            let list: Vec<_> = list
+                .filter(|it| it.origin == "https://api.example.com")
+                .map(|it| format!("api {}", it.path))
+                .collect();
+            assert_eq!(list, expected, "{sent:?}");
+            drop((session, state));
+            let _ = std::fs::remove_dir_all(config.data_dir);
+        }
     }
 
     // Its script has the same, and a tenth of its size.

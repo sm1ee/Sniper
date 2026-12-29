@@ -320,7 +320,10 @@ scripts and in the scripts of pages, forms, and the operations of captured OpenA
 documents, for the hosts in Scope, also for one that the Scope names and no request went
 to yet. Where the site had a GraphQL request, it lists the
 operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
-with its text, the fragments it uses and null for each variable. `{id}` is where a script puts a value. A row
+with its text, the fragments it uses and null for each variable. A path in a script is
+listed at the origin of its page, or at another one, such as `api.example.com`, where
+every request went whose path begins as it does (`/v1` begins as `/v2`). `{id}` is where
+a script puts a value. A row
 opens in Replay with the headers of the newest request to that origin; nothing is
 sent. Put a value in the place of `{id}` before you send it: a request that still has
 the braces does not count as a call. A script names strings, not endpoints, so Sniper
