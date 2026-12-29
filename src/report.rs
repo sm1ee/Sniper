@@ -679,6 +679,46 @@ Check the owner.
                 format!("{{\"access\":\"{jwt}\"}}"),
                 "{\"access\":\"eyJh[hidden]\"}".to_string(),
             ),
+            (
+                "One-time code or reset link in the answer",
+                "\"otp\":\"",
+                format!(
+                    "{{\"otp\":\"482913\",\"smsCode\":482913,\"resetLink\":\"https://example.com/r/{}\"}}",
+                    &line[..20]
+                ),
+                "{\"otp\":\"[hidden]\",\"smsCode\":[hidden],\"resetLink\":\"[hidden]\"}"
+                    .to_string(),
+            ),
+            (
+                "Password hash in response",
+                "\"passwordHash\":\"$2b$",
+                format!(
+                    "[{{\"id\":7,\"passwordHash\":\"$2b$12${}\"}},{{\"password_hash\":\"{}\"}}]",
+                    &line[..53],
+                    "9f86d081".repeat(8)
+                ),
+                "[{\"id\":7,\"passwordHash\":\"[hidden]\"},{\"password_hash\":\"[hidden]\"}]"
+                    .to_string(),
+            ),
+            (
+                "Basic credentials in response",
+                "btoa(\"svc:",
+                "x=btoa(\"svc:Nq72kLm0xZ\");h['Authorization']='Basic c3ZjOk5xNzJrTG0weFo='"
+                    .to_string(),
+                "x=btoa(\"svc:[hidden]\");h['Authorization']='Basic [hidden]'".to_string(),
+            ),
+            // The other parts of an RSA key are enough to make `d`.
+            (
+                "Private key of a JWK in response",
+                "\"d\":\"Qm9v",
+                ["n", "d", "p", "q", "dp", "dq", "qi", "k"]
+                    .map(|part| format!("\"{part}\":\"{line}\""))
+                    .join(",\n"),
+                format!("\"n\":\"{line}\",\n")
+                    + &["d", "p", "q", "dp", "dq", "qi", "k"]
+                        .map(|part| format!("\"{part}\":\"[hidden]\""))
+                        .join(",\n"),
+            ),
             // It signs nobody in.
             (
                 "Internal IP address detected in response",

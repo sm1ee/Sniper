@@ -3016,6 +3016,7 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
         }
     }
     found.extend(whole);
+    found.extend(credentials::secrets(text, title));
     found
 }
 

@@ -66,6 +66,63 @@ static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
     .expect("valid signs")
 });
 
+static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bauthorization\\*["']?\]?\s*[:=,]\s*\\*["'`]Basic ([A-Za-z0-9+/]{8,200}={0,2})\\*["'`]"#)
+        .expect("valid header")
+});
+
+static ABOUT_TO_BE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bbtoa\(\s*["'`]([^"'`\\:$]{1,80}:([^"'`\\$]{4,80}))["'`]\s*\)"#)
+        .expect("valid call")
+});
+
+static HASH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#""([A-Za-z0-9_-]{0,40})"\s*:\s*"(?:(\$2[abxy]\$\d\d\$[./\\A-Za-z0-9]{53,60}|"#,
+        r#"\$argon2(?:id|i|d)\$v=[^"]{30,}|(?:\$P\$B)[./\\A-Za-z0-9]{30,36}|"#,
+        r#"(?:\$?pbkdf2|scrypt)[^"\s]{0,30}[$:][^"\s]{30,})|([0-9a-fA-F]{32,128}|[A-Za-z0-9+/]{40,88}={0,2}))""#,
+    ))
+    .expect("valid hash")
+});
+
+static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)"(?:((?:sms|email|phone|mobile|login)?_?otp(?:_?code)?|"#,
+        r#"(?:sms|verify|verification|one_?time)_?code|one_?time_?pass(?:word|code))|"#,
+        r#"(passcode|pin(?:_?code)?|(?:auth|cert)_?(?:no|num|number|code))|"#,
+        r#"((?:password_?reset|reset_?password|reset|email_?verification|activation)_?token|"#,
+        r#"(?:password_?reset|reset_?password|reset|magic)_?(?:link|url)))"\s*:\s*"#,
+        r#"(?:"([^"\s]{4,600})"|(\d{4,8})\s*[,}\]])"#,
+    ))
+    .expect("valid name")
+});
+
+/// Where a text has the secrets that a finding of this title is about.
+pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
+    // The other parts of an RSA key are enough to make `d`.
+    static PARTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:d|k|p|q|dp|dq|qi)"\s*:\s*"([A-Za-z0-9_-]{20,}=*)"#).expect("valid parts")
+    });
+    let of = |pattern: &Regex, groups: &[usize]| {
+        let mut found = Vec::new();
+        for it in pattern.captures_iter(text) {
+            found.extend(
+                groups
+                    .iter()
+                    .filter_map(|group| Some(it.get(*group)?.range())),
+            );
+        }
+        found
+    };
+    match title {
+        PASSWORD_HASH => of(&HASH, &[2, 3]),
+        ONE_TIME => of(&NAMED, &[4, 5]),
+        BASIC => [of(&ENCODED, &[1]), of(&ABOUT_TO_BE, &[2])].concat(),
+        PRIVATE_JWK => of(&PARTS, &[1]),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let Some(response) = &record.response else {
         return;
@@ -238,14 +295,6 @@ fn basic(
     body: &str,
     shown: &dyn Fn(usize) -> bool,
 ) -> Option<ScannerFinding> {
-    static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\bauthorization\\*["']?\]?\s*[:=,]\s*\\*["'`]Basic ([A-Za-z0-9+/]{8,200}={0,2})\\*["'`]"#)
-            .expect("valid header")
-    });
-    static ABOUT_TO_BE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"\bbtoa\(\s*["'`]([^"'`\\:$]{1,80}:[^"'`\\$]{4,80})["'`]\s*\)"#)
-            .expect("valid call")
-    });
     let mut left = MOST_SEARCHED;
     let mut is_real = |pair: &str| {
         let (name, password) = pair.split_once(':').unwrap_or_default();
@@ -286,14 +335,6 @@ fn basic(
 /// The hash of a password under a name that the rule for passwords does not
 /// read: `passwordHash`, `hash`, `digest`.
 fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
-    static HASH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r#""([A-Za-z0-9_-]{0,40})"\s*:\s*"(?:(\$2[abxy]\$\d\d\$[./\\A-Za-z0-9]{53,60}|"#,
-            r#"\$argon2(?:id|i|d)\$v=[^"]{30,}|(?:\$P\$B)[./\\A-Za-z0-9]{30,36}|"#,
-            r#"(?:\$?pbkdf2|scrypt)[^"\s]{0,30}[$:][^"\s]{30,})|([0-9a-fA-F]{32,128}|[A-Za-z0-9+/]{40,88}={0,2}))""#,
-        ))
-        .expect("valid hash")
-    });
     let is_of_a_password = |name: &str| {
         let name: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
         let name = name.to_ascii_lowercase();
@@ -347,17 +388,6 @@ fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFindin
 /// The code or the link that proves who has the phone or the address, in the
 /// answer to whoever asked for it.
 fn one_time(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
-    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r#"(?i)"(?:((?:sms|email|phone|mobile|login)?_?otp(?:_?code)?|"#,
-            r#"(?:sms|verify|verification|one_?time)_?code|one_?time_?pass(?:word|code))|"#,
-            r#"(passcode|pin(?:_?code)?|(?:auth|cert)_?(?:no|num|number|code))|"#,
-            r#"((?:password_?reset|reset_?password|reset|email_?verification|activation)_?token|"#,
-            r#"(?:password_?reset|reset_?password|reset|magic)_?(?:link|url)))"\s*:\s*"#,
-            r#"(?:"([^"\s]{4,600})"|(\d{4,8})\s*[,}\]])"#,
-        ))
-        .expect("valid name")
-    });
     static OF_A_CODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)otp|sms|verif|2fa|mfa|passcode|forgot|reset|(?:^|[/_-])cert")
             .expect("valid path")
