@@ -3988,6 +3988,7 @@ fn remove_interrupted_saves(root_dir: &Path) {
                     | "transactions.meta"
                     | "transactions.meta.next"
                     | ".transactions.journal.checkpoint"
+                    | "tcp-history"
             )
         });
         let history = entry.path().join("tcp-history");
@@ -10429,6 +10430,7 @@ mod tests {
                 "transactions.meta",
                 "transactions.meta.next",
                 ".transactions.journal.checkpoint",
+                "tcp-history",
             ] {
                 left.push(dir.join(format!("{name}.tmp-{id}")));
             }

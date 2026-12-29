@@ -163,7 +163,7 @@ try:
  api('/api/tcp/start'+q,settings);api('/api/tcp/intercept'+q,{'enabled':True,'direction':'both','expected_revision':0},'PUT')
  client,server,cid3=open_pair();client.sendall(b'crash pending');pending(cid3)
  shutdown(kill=True);launch();r=api(f'/api/tcp/connections/{cid3}')
- check('crash does not invent sent or dropped outcomes',r['status']=='interrupted' and r['capture_truncated'] and r['intercept_truncated'] and r['client_bytes']==0 and r['intercept_events']==[])
+ check('crash does not invent sent or dropped outcomes',r['status']=='interrupted' and r['capture_truncated'] and r['intercept_truncated'] and r['client_bytes']==0 and all(e['state']=='cancelled' and e['written_bytes']==0 for e in r['intercept_events']))
  # A session keeps its listeners: one that was on starts again at launch, after a crash too. Intercept is not kept.
  status=poll(lambda:(s if (s:=api('/api/tcp/status'))['enabled'] else None))
  check('crash restart starts the saved listener again with intercept off',[(l['enabled'],l['running'],l['settings']) for l in status['listeners']]==[(True,True,settings)] and not api('/api/tcp/intercept')['enabled'])

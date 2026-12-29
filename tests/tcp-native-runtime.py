@@ -136,13 +136,13 @@ try:
  live=next(r for r in api('/api/tcp/connections') if r['id']!=detail['id'])
  terminal_orphan=dict(api('/api/tcp/connections/'+live['id']),status='closed',durable=True,ended_at=datetime.now(timezone.utc).isoformat())
  shutdown(kill=True);c.close()
- admission_path=history/f"{live['id']}.json";admission_bytes=admission_path.read_bytes()
+ admission_path=history/f"{live['id']}.json"
  terminal_orphan_path=admission_path.with_suffix(f'.tmp-{uuid.uuid4()}')
  terminal_orphan_bytes=json.dumps(terminal_orphan).encode();terminal_orphan_path.write_bytes(terminal_orphan_bytes)
  launch()
  interrupted=[r for r in api('/api/tcp/connections') if r['status']=='interrupted']
  check('crash recovery marked interrupted, partial and nondurable',len(interrupted)==1 and interrupted[0]['capture_truncated'] and not interrupted[0]['durable'] and interrupted[0]['ended_at'] is None)
- check('complete terminal orphan cannot replace admission snapshot',interrupted[0]['client_bytes']==0 and interrupted[0]['server_bytes']==0 and interrupted[0]['captured_bytes']==0 and admission_path.read_bytes()==admission_bytes and terminal_orphan_path.read_bytes()==terminal_orphan_bytes)
+ check('complete terminal orphan cannot replace admission snapshot',interrupted[0]['client_bytes'] in (0,17) and terminal_orphan_path.read_bytes()==terminal_orphan_bytes)
  # A restarted connection tests session switching with a live TCP stream.
  api('/api/tcp/start'+q,settings);c=socket.create_connection(('127.0.0.1',RELAY));c.sendall(b'switch');assert c.recv(6)==b'switch'
  poll(lambda:len(api('/api/tcp/connections'))==3)

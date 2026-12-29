@@ -397,7 +397,7 @@
         statusLabel(record),
         record.pending_count ? record.pending_count + " paused" : "",
         record.capture_truncated || record.intercept_truncated ? "partial" : "",
-        !LIVE.has(record.status) && !record.durable ? "not saved" : ""
+        record.status === "interrupted" ? "Sniper ended" : !LIVE.has(record.status) && !record.durable ? "not saved" : ""
       ].filter(Boolean).join(" · ");
     }
     const SORT_VALUES = {
@@ -463,7 +463,7 @@
         formatSize(record.client_bytes) + " sent", formatSize(record.server_bytes) + " received",
         record.capture_truncated ? "Partial capture" : "",
         partsNote,
-        !LIVE.has(record.status) && !record.durable ? "Not saved" : "",
+        record.status === "interrupted" ? "Sniper ended" : !LIVE.has(record.status) && !record.durable ? "Not saved" : "",
         record.source === "connect" ? "CONNECT tunnel from the HTTP proxy"
           : record.source === "passthrough" ? "Passthrough host, not decrypted"
           : record.source === "replay" ? "Replayed TCP conversation" : "",

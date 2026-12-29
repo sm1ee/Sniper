@@ -69,8 +69,9 @@ saves one direction's raw bytes.
 
 History keeps 256 connections and the first 1 MiB of each. A full history keeps
 relaying and counts what it did not record until you **Clear** it.
-The bytes of an open connection are saved when it ends: after a crash, only that
-it was open is left.
+What an open connection reads is saved about a second later. After a crash or a
+power cut it is listed as **Interrupted**, with all but that last second. A read
+that was held then is kept as cancelled.
 
 ## Intercept
 

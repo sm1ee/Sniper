@@ -1,7 +1,9 @@
 //! Opt-in, fixed-destination TCP and UDP capture. Read chunks are not protocol
 //! messages. Interception is opt-in; TLS decryption and upstream TLS are per listener.
 mod history_io;
+mod journal;
 use history_io::HistoryDirectory;
+use journal::Journal;
 
 use crate::agent::hidden::Unseen;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -541,6 +543,15 @@ struct PendingRange {
     original: Vec<u8>,
     selected: Option<Arc<[u8]>>,
     sender: tokio::sync::mpsc::Sender<SubmittedDecision>,
+}
+impl PendingRange {
+    /// The event with the bytes that were read and those that go instead.
+    fn whole(&self) -> InterceptEvent {
+        let mut event = self.event.clone();
+        event.original_base64 = Some(STANDARD.encode(&self.original));
+        event.selected_base64 = self.selected.as_ref().map(|bytes| STANDARD.encode(bytes));
+        event
+    }
 }
 struct InterceptRuntime {
     policy: InterceptPolicy,
@@ -1193,6 +1204,20 @@ fn read_stored_connection_in(
         path.file_stem().and_then(|s| s.to_str()) == Some(record.id.to_string().as_str()),
         "history id mismatch"
     );
+    check_stored(&record)?;
+    record.pending_count = 0;
+    record.pending_directions.clear();
+    if record.ended_at.is_none() {
+        record.status = "interrupted".into();
+        record.failure = None;
+        record.intercept_truncated = true;
+        record.capture_truncated = true;
+        record.durable = false;
+    }
+    Ok(record)
+}
+
+fn check_stored(record: &TcpConnection) -> anyhow::Result<()> {
     anyhow::ensure!(
         [
             "connecting",
@@ -1377,16 +1402,7 @@ fn read_stored_connection_in(
         event_bytes == record.intercept_captured_bytes,
         "intercept capture count mismatch"
     );
-    record.pending_count = 0;
-    record.pending_directions.clear();
-    if record.ended_at.is_none() {
-        record.status = "interrupted".into();
-        record.failure = None;
-        record.intercept_truncated = true;
-        record.capture_truncated = true;
-        record.durable = false;
-    }
-    Ok(record)
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1465,7 +1481,9 @@ pub struct TcpCapture {
     /// Completion signals for detached `relay_tunnel` tasks so `stop()` can
     /// await their final `finish()` persistence before shutdown or session switch.
     tunnel_done: std::sync::Mutex<BTreeMap<Uuid, watch::Receiver<bool>>>,
-    intercept: std::sync::Mutex<InterceptRuntime>,
+    intercept: Arc<std::sync::Mutex<InterceptRuntime>>,
+    /// Saves what the open connections have read.
+    journal: Arc<Journal>,
 }
 impl TcpCapture {
     pub fn policy(&self) -> InterceptPolicy {
@@ -1546,12 +1564,7 @@ impl TcpCapture {
             .pending
             .values()
             .filter(|p| p.connection_id == id)
-            .map(|p| {
-                let mut event = p.event.clone();
-                event.original_base64 = Some(STANDARD.encode(&p.original));
-                event.selected_base64 = p.selected.as_ref().map(|bytes| STANDARD.encode(bytes));
-                event
-            })
+            .map(PendingRange::whole)
             .collect();
         items.sort_by_key(|p| p.sequence);
         Ok(PendingResponse {
@@ -1725,40 +1738,24 @@ impl TcpCapture {
                 sender,
             },
         );
+        self.journal.schedule();
         Some((pending_id, receiver))
     }
     fn end_range(&self, pending_id: Uuid, state: &str) {
         let pending = self.intercept.lock().unwrap().pending.remove(&pending_id);
-        let Some(mut pending) = pending else {
+        let Some(pending) = pending else {
             return;
         };
-        pending.event.state = state.into();
-        pending.event.ended_at = Some(Utc::now());
-        pending.event.revision += 1;
+        let mut event = pending.whole();
+        event.state = state.into();
+        event.ended_at = Some(Utc::now());
+        event.revision += 1;
         let mut history = self.history.lock().unwrap();
         let Some(record) = history.records.get_mut(&pending.connection_id) else {
             return;
         };
-        if record.intercept_events.len() >= MAX_EVENTS {
-            record.intercept_truncated = true;
-            return;
-        }
-        let size =
-            pending.original.len() + pending.selected.as_ref().map_or(0, |bytes| bytes.len());
-        if size > MAX_EVENT_BYTES - record.intercept_captured_bytes {
-            pending.event.original_base64 = None;
-            pending.event.selected_base64 = None;
-            pending.event.preview_truncated = true;
-            record.intercept_truncated = true;
-        } else {
-            pending.event.original_base64 = Some(STANDARD.encode(&pending.original));
-            pending.event.selected_base64 = pending
-                .selected
-                .as_ref()
-                .map(|bytes| STANDARD.encode(bytes));
-            record.intercept_captured_bytes += size;
-        }
-        record.intercept_events.push(pending.event);
+        keep_event(record, event);
+        self.journal.schedule();
     }
 
     /// Called during ordinary session loading, not from a proxy runtime task.
@@ -1839,6 +1836,32 @@ impl TcpCapture {
                     *path = aside;
                     renamed
                 });
+                let was_open = |id| {
+                    let record: Option<&TcpConnection> = history.records.get(&id);
+                    record.is_some_and(|record| record.status == "interrupted")
+                };
+                let journal = journal::path(&directory);
+                let read = journal::read(&journal, was_open);
+                history.load_error |= read.is_err();
+                for record in read.unwrap_or_default() {
+                    let whole = check_stored(&record).is_ok();
+                    let mut name = format!("{}.json", record.id);
+                    if !whole {
+                        name = format!("{}.{SET_ASIDE}{}", record.id, Uuid::new_v4());
+                    }
+                    if set_aside {
+                        // In the record's own file, as if it had ended.
+                        history.load_error |= root.write_json(name.as_ref(), &record).is_err();
+                    }
+                    if whole {
+                        history.records.insert(record.id, record);
+                    } else if set_aside {
+                        unreadable.push(directory.join(name));
+                    }
+                }
+                if set_aside && !history.load_error {
+                    history.load_error |= journal::remove(&journal).is_err();
+                }
                 if root.check_current().is_err() {
                     history.load_error = true;
                 }
@@ -1848,10 +1871,13 @@ impl TcpCapture {
                 history.load_error = true;
             }
         }
+        let history = Arc::new(std::sync::Mutex::new(history));
+        let intercept = Arc::new(std::sync::Mutex::new(InterceptRuntime::default()));
         Self {
+            journal: Journal::new(&directory, history.clone(), intercept.clone()),
             directory,
             set_aside: unreadable,
-            history: Arc::new(std::sync::Mutex::new(history)),
+            history,
             listeners: std::sync::Mutex::new(Vec::new()),
             running: Mutex::new(BTreeMap::new()),
             errors: std::sync::Mutex::new(BTreeMap::new()),
@@ -1861,7 +1887,7 @@ impl TcpCapture {
             certificates: std::sync::OnceLock::new(),
             udp_idle: std::sync::Mutex::new(Duration::from_secs(60)),
             tunnel_done: std::sync::Mutex::new(BTreeMap::new()),
-            intercept: std::sync::Mutex::new(InterceptRuntime::default()),
+            intercept,
         }
     }
     pub async fn status(&self) -> TcpStatus {
@@ -2115,7 +2141,9 @@ impl TcpCapture {
             Ok(())
         })
         .await;
-        if !matches!(deleted, Ok(Ok(()))) {
+        // It has the bytes of connections that ended while another was open.
+        let rewritten = self.journal.save(true).await;
+        if !matches!(deleted, Ok(Ok(()))) || !rewritten {
             // Files left behind would come back at the next load.
             self.history.lock().unwrap().load_error = true;
             anyhow::bail!("Some TCP records could not be deleted. History requires recovery.");
@@ -2507,7 +2535,10 @@ impl TcpCapture {
         // Keep start/stop serialized through the retry. Terminal records are
         // immutable, so cancellation can only cause the same bytes to be saved
         // again, never an older snapshot to overwrite a newer one.
-        self.retry_terminal_records().await
+        let saved = self.retry_terminal_records().await;
+        // Before the session can be loaded again, which reads this file.
+        self.journal.save(false).await;
+        saved
     }
     async fn stop_listener(&self, id: Uuid) -> Result<(), TcpPersistenceError> {
         let mut running = self.running.lock().await;
@@ -3376,6 +3407,8 @@ impl TcpCapture {
             record.durable = persisted;
             record.release_durable_payload();
         }
+        // Nothing needs what was saved of the last one that was open.
+        self.journal.schedule();
     }
     /// Holds a read when intercept says so and waits for its decision: the
     /// range it is accounted to, if held, and its replacement, if one was made;
@@ -3527,7 +3560,26 @@ impl TcpCapture {
             });
             record.captured_bytes += kept;
         }
+        self.journal.schedule();
     }
+}
+/// Adds an event that ended, within what one connection keeps of them.
+fn keep_event(record: &mut TcpConnection, mut event: InterceptEvent) {
+    if record.intercept_events.len() >= MAX_EVENTS {
+        record.intercept_truncated = true;
+        return;
+    }
+    let replacement = event.selected_base64.as_ref();
+    let size = event.original_length + replacement.map_or(0, |_| event.selected_length);
+    if size > MAX_EVENT_BYTES - record.intercept_captured_bytes {
+        event.original_base64 = None;
+        event.selected_base64 = None;
+        event.preview_truncated = true;
+        record.intercept_truncated = true;
+    } else {
+        record.intercept_captured_bytes += size;
+    }
+    record.intercept_events.push(event);
 }
 fn stream_of(record: &TcpConnection, direction: Direction) -> Vec<u8> {
     let mut chunks: Vec<_> = record
@@ -3750,6 +3802,7 @@ async fn wait_stop(receiver: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod journal_tests;
     fn stored_connection_count(directory: &std::path::Path) -> Option<usize> {
         let mut budget = SUMMARY_READ_BUDGET;
         super::stored_connection_count(directory, &mut budget)
