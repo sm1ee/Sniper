@@ -7941,6 +7941,8 @@ fn session_token_value_looks_sensitive(name: &str, value: &str) -> bool {
         && !secret_candidate_is_public_identifier(trimmed)
         && !trimmed.starts_with(['{', '<', '$'])
         && (is_a_password || session_token_value_has_enough_signal(trimmed))
+        // Guess parameters sent it.
+        && !crate::access::has_random_name(trimmed)
 }
 
 fn session_api_key_value_is_public_identifier(value: &str) -> bool {
@@ -17236,6 +17238,8 @@ mod tests {
             "/logout?id_token_hint=Zk3vQ9pLx7Rt2WmN8sYb",
             "/t?client_secret={client_secret}",
             "/t?client_secret=your_client_secret",
+            // Guess parameters made it up.
+            "/t?client_secret=7-k0123456789abcde",
             "/pay?client_secret=pi_3MtwBwLkdIwHu7ix28a3tqPa_secret_YrKJUKribcBj",
         ] {
             assert!(listed(path).is_none(), "{path}");
