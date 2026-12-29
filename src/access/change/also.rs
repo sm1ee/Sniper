@@ -32,7 +32,9 @@ const NOTHING_SHOWN: &str = "The look shows nothing else of what was sent";
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct Field {
     name: String,
-    value: Value,
+    /// None where the look has several of them, and nothing says which it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
     /// Where it goes, if that is not beside all the rest: `user.role`.
     #[serde(skip_serializing_if = "Option::is_none")]
     at: Option<String>,
@@ -234,11 +236,13 @@ impl<'a> Object<'a> {
 struct Pair<'a, 'b> {
     one: &'a Object<'a>,
     other: &'b Object<'b>,
+    /// Others of its list that it can be as well.
+    or: Vec<&'b Object<'b>>,
 }
 
 /// The objects that the write and the look both have, the thing itself first,
 /// and by how many names they have in common. Of a list it is the one whose id, or
-/// another value, the write has.
+/// another value, the write has, or the one that the token of the sender names.
 fn pairs<'a, 'b>(
     write: &'a EditableRequest,
     objects: &'a [Object<'a>],
@@ -248,10 +252,11 @@ fn pairs<'a, 'b>(
     let sent = of_body.map(|(_, value)| unquoted(value));
     let sent = sent.chain(write.path.split(['/', '?', '&', '=']));
     let sent: HashSet<&str> = sent.filter(|value| !is_word(value)).collect();
+    let senders = sign_ins::subjects_of(&write.headers);
     let mut found = Vec::new();
     for one in objects.iter().take(MOST_OBJECTS) {
         let names: HashSet<String> = one.members.iter().map(|it| plain(&it.0)).collect();
-        let (mut most, mut best) = (None, None);
+        let (mut most, mut best) = (None, Vec::new());
         for other in look {
             let shared = other.members.iter();
             let shared = shared.filter(|it| names.contains(&plain(&it.0))).count();
@@ -264,13 +269,21 @@ fn pairs<'a, 'b>(
                 None => sent.contains(unquoted(id)),
             });
             let has_key = one.key().is_some() && one.key() == other.key();
-            let score = Some((shared, is_it, same, other.id().is_some()));
-            if (shared > 0 || has_key) && score > most {
-                (most, best) = (score, Some(other));
+            let is_named = |id| senders.iter().any(|it| unquoted(it) == unquoted(id));
+            let is_own = other.id().is_some_and(is_named);
+            let score = Some((shared, is_it, same, is_own, other.id().is_some()));
+            if (shared > 0 || has_key) && score >= most {
+                if score > most {
+                    (most, best) = (score, Vec::new());
+                }
+                best.push(other);
             }
         }
         // What has an id is a thing, and an address in it is none.
-        found.extend(best.map(|other| ((other.id().is_some(), most), Pair { one, other })));
+        if let Some((&other, or)) = best.split_first() {
+            let or = or.iter().filter(|_| other.is_listed).copied().collect();
+            found.push(((other.id().is_some(), most), Pair { one, other, or }));
+        }
     }
     found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     found.into_iter().map(|(_, pair)| pair).collect()
@@ -309,13 +322,16 @@ pub(super) fn fields(write: &EditableRequest, look: &TransactionRecord) -> Vec<F
     let shape = Shape::of(write);
     let mut seen = HashSet::new();
     let mut fields = Vec::new();
-    for Pair { one, other } in pairs(write, &objects, &shown) {
+    for Pair { one, other, or } in pairs(write, &objects, &shown) {
         for (name, value) in &other.members {
             let is_offered = !one.has(name)
                 && !is_secret(name, unquoted(value))
                 && value.chars().count() <= LONGEST_VALUE
                 && seen.insert(name.clone());
-            if let Some(value) = serde_json::from_str(value).ok().filter(|_| is_offered) {
+            if is_offered {
+                let is_it = |it: &(String, &str)| plain(&it.0) != plain(name) || it.1 == *value;
+                let is_told = or.iter().all(|it| it.members.iter().all(is_it));
+                let value = is_told.then(|| serde_json::from_str(value).ok()).flatten();
                 let at = Some(shape.place(&one.at, name)).filter(|it| it != name);
                 fields.push(Field {
                     name: name.clone(),

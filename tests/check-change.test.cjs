@@ -240,10 +240,23 @@ test("a field is shown with the place where it goes, and is sent by its name", a
   assert.deepEqual(it.asked.at(-1)[1].also, { role: "admin" });
 });
 
+test("a field without a value starts empty, and takes whatever is typed", async () => {
+  const it = await dialog(() => changed, (asked) => ({ ...plan(asked), fields: [{ name: "role" }] }));
+  const [label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
+  assert.equal(input.value, "");
+  label.all("input")[0].checked = true;
+  await it.submit();
+  assert.equal(it.says().textContent, "Type another value for role.");
+  input.value = "admin";
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1)[1].also, { role: "admin" });
+});
+
 test("a typed value keeps the kind of the one that is shown", () => {
   for (const [text, was, value] of [
     ["admin", "member", "admin"], ["7", "3", "7"], ["true", false, true], ["0.01", 10, 0.01],
     ['["a"]', [], ["a"]], ["pro", null, "pro"], ["", 7, ""],
+    ["admin", undefined, "admin"], ["7", undefined, 7],
   ]) assert.deepEqual(typed(text, was), value);
 });
 

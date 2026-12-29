@@ -1,6 +1,7 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use axum::http::{Method, Uri};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
 
 use super::{
@@ -629,6 +630,9 @@ async fn the_fields_are_those_of_the_thing_that_the_write_is_about() {
     // A value that the write has too is no sign beside an id.
     let fields = preview("/members/8", r#"{"role":"admin"}"#, members).await;
     assert_eq!(fields, r#"id=8 name="Cy""#);
+    // Nothing says which of a list it is, so no value is that of somebody else.
+    let fields = preview("/members", r#"{"name":"C"}"#, members).await;
+    assert_eq!(fields, "role=null id=null");
     // Nothing in common, or no fields to add to.
     for body in [r#"{"code":"A"}"#, r#"["name"]"#, "{}", ""] {
         assert_eq!(preview("/me", body, me).await, "", "{body}");
@@ -660,6 +664,43 @@ async fn the_fields_are_those_of_the_thing_that_the_write_is_about() {
     assert_eq!(refused("name=B", json!({ "name": "B" })).await, there);
     for body in [r#"["name"]"#, "[1"] {
         assert_eq!(refused(body, json!({ "role": 1 })).await, NO_PLACE);
+    }
+}
+
+#[test]
+fn a_field_has_the_value_of_the_thing_or_none() {
+    let bodies = [
+        (r#"{"name":"C"}"#, "role= id= team=1"),
+        // The token of the sender does, but not against an id.
+        (r#"{"name":"C","sub":8}"#, r#"role="member" id=8 team=1"#),
+        (r#"{"id":6,"name":"R","sub":8}"#, r#"role="admin" team=1"#),
+        (r#"{"name":"C","sub":9}"#, "role= id= team=1"),
+    ];
+    let list = json!([
+        { "id": 6, "name": "Root", "role": "admin", "team": 1 },
+        { "id": 8, "name": "Cy", "role": "member", "team": 1 },
+    ]);
+    for (body, expected) in bodies {
+        let mut body: Value = serde_json::from_str(body).unwrap();
+        let sub = body.as_object_mut().unwrap().remove("sub");
+        let token = sub.map(|sub| {
+            let claims = URL_SAFE_NO_PAD.encode(json!({ "sub": sub }).to_string());
+            format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.c2ln")
+        });
+        let mut asked = write("application/json", "/members", &body.to_string());
+        asked
+            .headers
+            .extend(token.map(|value| crate::model::HeaderRecord {
+                name: "Authorization".to_string(),
+                value,
+            }));
+        let offered = fields(&asked, &shows(&list.to_string()));
+        let field = |it: &Field| {
+            let value = it.value.as_ref().map(Value::to_string);
+            format!("{}={}", it.name, value.unwrap_or_default())
+        };
+        let offered: Vec<_> = offered.iter().map(field).collect();
+        assert_eq!(offered.join(" "), expected, "{body}");
     }
 }
 

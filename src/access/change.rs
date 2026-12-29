@@ -1117,7 +1117,10 @@ async fn checked(
         };
         let shown = plan.looks.first().map(|it| it.request);
         let shown = session.store.get(shown.unwrap_or_default()).await;
-        let fields = shown.map(|look| also::fields(&asked.request, &look));
+        // As it is typed, and from whom it goes out.
+        let mut write = asked.request.clone();
+        write.headers = plan.write.request.headers.clone();
+        let fields = shown.map(|look| also::fields(&write, &look));
         return Ok(serde_json::json!({
             "preview": true,
             "session_id": session.id(),

@@ -26,7 +26,7 @@
     return sent.map(({ does, status }) => `${does === "look" ? `Look ${looks += 1}` : "Write"} · ${status ?? "no answer"}`);
   }
 
-  // A text is typed as it is, and anything else as JSON.
+  // A text is typed as it is, and anything else as JSON, also where no value is known.
   function typed(text, was) {
     if (typeof was === "string") return text;
     try { return JSON.parse(text); } catch { return text; }
@@ -178,7 +178,8 @@
       const ticked = new Map(fields.filter((it) => it.box.checked).map((it) => [it.name, it.input.value]));
       fields = shown.map(({ name, value, at = name }) => {
         const box = element("input"), input = element("input"), label = element("label", "recon-check");
-        const was = typeof value === "string" ? value : JSON.stringify(value);
+        // Several of a list can be the thing, and each has another value.
+        const was = typeof value === "string" ? value : JSON.stringify(value) ?? "";
         box.type = "checkbox";
         box.checked = ticked.has(name);
         input.type = "text";
