@@ -579,6 +579,37 @@ async fn a_request_goes_out_as_another_site() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_token_of_a_request_is_checked() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // {"alg":"HS256"} and {"sub":"1042"}. It takes this one, and any without a
+    // signature.
+    const JWT: &str = concat!("eyJhbGciOiJIUzI1NiJ9", ".eyJzdWIiOiIxMDQyIn0.", "c2lnbmVk");
+    let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+        match cookie.is_some_and(|it| it.strip_prefix("session=") == Some(JWT) || it.ends_with('.'))
+        {
+            true => (axum::http::StatusCode::OK, "{\"name\":\"ada\"}"),
+            false => (axum::http::StatusCode::UNAUTHORIZED, ""),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    let id = fixture.capture(&host, JWT).await.to_string();
+    let counts = ["access", "token", "--request", "1", "--dry-run"];
+    let counts = fixture.command(&counts).await.unwrap();
+    assert_eq!(data(&counts)["planned"], 15, "{counts}");
+    let tried = fixture
+        .command(&["access", "token", "--request", &id])
+        .await;
+    let tried = tried.unwrap();
+    let says = "Accepted without a signature: an empty one gives the same as the signed token, a broken one gives 401.";
+    assert_eq!(data(&tried)["says"], says, "{tried}");
+    assert!(data(&tried)["finding"].is_string(), "{tried}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_inputs_of_a_request_are_counted_and_checked() {
     let fixture = Fixture::start().await;
     let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

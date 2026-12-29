@@ -479,6 +479,7 @@ Check the owner."
             finding.check = Some(FindingCheck {
                 control_id: Uuid::new_v4(),
                 control: String::new(),
+                signed_id: None,
                 shows: vec![],
                 sign_in: None,
                 control_sign_in: None,

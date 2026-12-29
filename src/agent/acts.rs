@@ -21,6 +21,7 @@ use crate::{
         inputs::CheckInputs,
         other_site::TryOtherSite,
         params::{GuessParameters, Part},
+        token::CheckToken,
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
@@ -1063,10 +1064,12 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
     let says_whom = control.is_some_and(|control| whom(control) != whom(&plan.attack));
     let attack = (&plan.attack, plan.times, "");
     let control = control.map(|it| (it, 1, ", the control"));
-    let both = || std::iter::once(attack).chain(control);
-    let bodies = bodies(state, session, both().map(|(it, ..)| &it.request)).await;
+    let signed = plan.signed.as_ref();
+    let signed = signed.map(|it| (it, 1, ", with the signed token if that is refused"));
+    let all = || std::iter::once(attack).chain(control).chain(signed);
+    let bodies = bodies(state, session, all().map(|(it, ..)| &it.request)).await;
     let (mut detail, mut sends) = (String::new(), Vec::new());
-    for ((going, times, what), body) in both().zip(&bodies) {
+    for ((going, times, what), body) in all().zip(&bodies) {
         let request = &going.request;
         let line = cut(&line(request, None), LINE);
         let whom = says_whom.then(|| whom(going)).unwrap_or_default();
@@ -1076,7 +1079,8 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
         }
         sends.extend(Destination::all(request, None));
     }
-    let (title, count) = (short(&plan.finding.title, 80), plan.times + 1);
+    let title = short(&plan.finding.title, 80);
+    let count = plan.times + 1 + usize::from(signed.is_some());
     let mut act = Act::asks(
         format!("Send {count} requests to check “{title}”?"),
         "Send",
@@ -1397,6 +1401,36 @@ async fn other_site(
         format!("Try a request at {} as another site?", plan.place),
         "Send",
         format!("Tried {} as another site", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\nAt most {}, one after the other",
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
+/// One card for all that goes out with a token that nobody signed.
+async fn check_token(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: CheckToken = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Check the token of a request at {}?", plan.place),
+        "Send",
+        format!("Checked the token of {}", short(&request, 200)),
     )
     .detail(format!(
         "{request}\nAt most {}, one after the other",
@@ -2639,6 +2673,7 @@ pub async fn read_act(
         ("POST", ["access", "at-once"]) => look_at_once(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
         ("POST", ["access", "other-site"]) => other_site(state, session, body).await?,
+        ("POST", ["access", "token"]) => check_token(state, session, body).await?,
         ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
         ("POST", ["access", "params"]) => guess_parameters(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {

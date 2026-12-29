@@ -211,6 +211,10 @@ guesses headers. `values` has the names that did something, and `came` is `chang
 or a WebSocket. `came` is `found`, `not_found` or `unclear`, and `says` is the result.
 `shown_by` is the request that shows it, and `finding` the one that it wrote.
 
+`access token --request <id or number>` is **Check token…** in the
+[same menu](http-debugging.md#checking-the-token-of-a-request), for a GET or HEAD that a
+JWT signs in. It answers with the same fields.
+
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.
 

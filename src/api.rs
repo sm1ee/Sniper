@@ -482,6 +482,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/check-change.js", script!("check-change.js"))
         .route("/around.js", script!("around.js"))
         .route("/other-site.js", script!("other-site.js"))
+        .route("/check-token.js", script!("check-token.js"))
         .route("/inputs.js", script!("inputs.js"))
         .route("/fuzzer-workflow.js", script!("fuzzer-workflow.js"))
         .route("/grpc-envelope.js", script!("grpc-envelope.js"))
@@ -564,6 +565,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/access/other-site",
             post(crate::access::other_site::check),
         )
+        .route("/api/access/token", post(crate::access::token::check))
         .route("/api/access/inputs", post(crate::access::inputs::check))
         .route("/api/access/params", post(crate::access::params::guess))
         .route(
@@ -5950,6 +5952,7 @@ async fn rescan_findings(
     let _mutation_guard = session.mutation_guard().await;
     let (mut rescanned, scanned) = rescan.finish();
     crate::access::other_site::without_its_own(&session, &mut rescanned).await;
+    crate::access::token::without_its_own(&session, &mut rescanned).await;
     let previous = session
         .scanner
         .snapshot(Some(state.config.max_entries))
@@ -14415,6 +14418,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_of_a_token_has_one_card_and_shows_none_of_it() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-token").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&seen);
+        let shop = axum::Router::new().fallback(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "{\"stores\":[\"Leeds\"]}" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        let mut record = test_replay_response_record("/me", 200);
+        (record.scheme, record.host) = ("http".to_string(), host.clone());
+        // {"alg":"HS256"}, {"sub":"1042"} and no signature of anybody.
+        let token = concat!(
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".",
+            "eyJzdWIiOiIxMDQyIn0",
+            ".c2lnbmVk"
+        );
+        record.request.headers = vec![HeaderRecord {
+            name: "Authorization".to_string(),
+            value: format!("Bearer {token}"),
+        }];
+        session.store.insert(record).await;
+        let path = "/api/access/token";
+        let asked = serde_json::json!({ "session_id": it.session, "request": "1" });
+
+        let mut counts = asked.clone();
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert!(
+            status == 200 && text.contains("\"planned\":13"),
+            "{status} {text}"
+        );
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let (title, detail, status, _) = it
+                .asked("POST", path, asked.clone(), super::Answer::Skip)
+                .await;
+            assert_eq!(status, 403);
+            let expected = format!("Check the token of a request at http://{host}?");
+            assert_eq!(title, expected);
+            let expected =
+                format!("GET http://{host}/me\nAt most 13 requests, one after the other");
+            assert_eq!(detail, expected);
+        }
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent(), 0);
+        let (_, _, status, text) = it.asked("POST", path, asked, super::Answer::Send).await;
+        assert_eq!((status, sent()), (200, 3), "{text}");
+        let says = "The answer is the same without the token.";
+        assert!(text.contains(says) && !text.contains("eyJ"), "{text}");
+    }
+
+    #[tokio::test]
     async fn a_check_of_inputs_has_one_card_and_changes_nothing() {
         let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let it = AgentActs::new("sniper-route-agent-inputs").await;
@@ -14855,11 +14916,20 @@ mod tests {
             ("/api/access/inputs", "/search?q=shoe", 200),
             ("/api/access/params", "/search?q=shoe", 200),
             ("/api/access/other-site", "/me", 200),
+            ("/api/access/token", "/me", 200),
         ]
         .into_iter()
         .enumerate()
         {
-            let cookie = format!("sid={at}c8b7a6d5e4f3a2b1c0e");
+            let cookie = match path {
+                "/api/access/token" => concat!(
+                    "at=eyJhbGciOiJIUzI1NiJ9",
+                    ".eyJzdWIiOiIxMDQyIn0.",
+                    "c2lnbmVk"
+                )
+                .to_string(),
+                _ => format!("sid={at}c8b7a6d5e4f3a2b1c0e"),
+            };
             let captured = walk("127.0.0.1", address, status, &cookie);
             session.store.insert(captured.clone()).await;
             let body = serde_json::json!({ "session_id": it.session, "request": captured.id });

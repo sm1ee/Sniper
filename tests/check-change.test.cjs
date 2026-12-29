@@ -335,6 +335,7 @@ test("Replay offers it for a request that can change something", () => {
     SniperCheckChange: { METHODS }, els: {}, getActiveReplayTab: () => tab,
     showChoiceMenu: (_button, [{ rows }]) => menus.push(rows),
     checkReplayTabChange: (it) => opened.push(it), sendReplayTabsAtOnce() {},
+    SniperCheckToken: { fits: (row) => !!row?.has_jwt }, earlierReplaySend: (it) => (it.edited ? it : null),
   });
   for (const [text, offers] of [
     ["PATCH /orders/7 HTTP/1.1", true], ["\r\nDELETE /orders/7", true], ["GET /orders/7 HTTP/1.1", false], ["", false],
@@ -345,6 +346,12 @@ test("Replay offers it for a request that can change something", () => {
   }
   menus[0][1].pick();
   assert.equal(opened.length, 1);
+  // The token is that of the request as it went out, so not after an edit.
+  for (const [edited, offers] of [[false, true], [true, false]]) {
+    tab = { requestText: "GET /me", responseRecord: { has_jwt: true }, edited };
+    showReplaySendMenu({ stopPropagation() {} });
+    assert.deepEqual(plain(menus.at(-1)).map((row) => row.label), ["Send at once…", ...(offers ? ["Check token…"] : [])]);
+  }
 });
 
 test("the request goes as the tab has it, to its target", () => {

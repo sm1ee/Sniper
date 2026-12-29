@@ -102,6 +102,9 @@ works.
   request goes out as the page of another site would send it. The origin that the answer
   allows, the `Set-Cookie` of the cookie and the answer signed out tell together
   whether such a page gets the data.
+- `src/access/token.rs`, `web/check-token.js`: Check token. A GET that a JWT signs in
+  goes out with tokens that nobody signed. One that is taken counts only where the
+  answer is not given without the token, and a broken one or none is refused.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
   text answers the first in another way than the second. Where a value is read as a

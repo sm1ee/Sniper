@@ -119,7 +119,7 @@ const HISTORY_COLUMNS_THAT_GO = ["tls", "edited", "mime", "notes", "started_at",
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
   ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"], ["Sent by Guess parameters.", "Guess parameters"],
-  ["Sent by Try ways around.", "Ways around"], ["Sent by Try as another site.", "Another site"], ["Sent by Check change.", "Check change"], ["Sent by Send at once, to look.", "Send at once"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Get scripts for a source map.", "Source map"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent by Try ways around.", "Ways around"], ["Sent by Try as another site.", "Another site"], ["Sent by Check token.", "Check token"], ["Sent by Check change.", "Check change"], ["Sent by Send at once, to look.", "Send at once"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Get scripts for a source map.", "Source map"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -1126,7 +1126,7 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton guessParametersButton askSchemaButton wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
@@ -13684,7 +13684,7 @@ const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
 // The word for a finding's category in the row, the detail and the filter. One
 // from a rule of the person is as it was written.
-const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", params: "Guessed parameters", other_site: "Another site", nuclei: "Nuclei", you: "You" }));
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", params: "Guessed parameters", other_site: "Another site", token: "Checked token", nuclei: "Nuclei", you: "You" }));
 
 function findingCategoryName(category) {
   return FINDING_CATEGORY_NAMES.get(category) || category;
@@ -29141,9 +29141,11 @@ function showReplaySendMenu(event) {
   // The document closes a menu on a click that reaches it.
   event.stopPropagation();
   const [method] = (tab.requestText || "").trimStart().split(/\s/, 1);
+  const sent = earlierReplaySend(tab) ? null : tab.responseRecord;
   showChoiceMenu(els.replaySendMenuButton, [{ rows: [
     { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
     ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
+    ...(SniperCheckToken.fits(sent) ? [{ label: "Check token…", pick: () => SniperCheckToken.open({ ...replayDialogHost(), openFinding }, sent.id) }] : []),
   ] }]);
 }
 
@@ -38795,6 +38797,7 @@ function openContextMenu(x, y, transactionId, answered = getHistoryItem(transact
   const currentColor = item?.color_tag || "";
   els.tryAroundButton?.classList.toggle("hidden", !SniperAround.fits(answered));
   els.tryOtherSiteButton?.classList.toggle("hidden", !SniperOtherSite.fits(item ?? answered));
+  els.checkTokenButton?.classList.toggle("hidden", !SniperCheckToken.fits(item ?? answered));
   els.guessParametersButton?.classList.toggle("hidden", !SniperInputs.guesses(answered));
   els.askSchemaButton?.classList.toggle("hidden", !(item ?? answered)?.operation);
 
@@ -39990,6 +39993,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
     } else if (action === "try-other-site") {
       SniperOtherSite.open({ ...replayDialogHost(), openFinding }, targetId);
+    } else if (action === "check-token") {
+      SniperCheckToken.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "check-inputs") {
       SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "guess-parameters") {

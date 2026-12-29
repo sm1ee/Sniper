@@ -439,6 +439,7 @@ fn summary(annotated: bool) -> TransactionSummary {
         note_preview: annotated.then(|| "Synthetic note".into()),
         annotation_revision: u64::from(annotated),
         browser_request: annotated,
+        has_jwt: annotated,
         operation: annotated.then(|| "query GetOrder".into()),
         answer_open: true,
         header_search_text: if annotated {
@@ -510,7 +511,7 @@ fn history_output_schema_matches_labeled_summaries_and_nullable_page_metadata() 
         .unwrap();
     let mut expected_summary = sniper::saved_contract::transaction_summary_schema();
     expected_summary["properties"]["label"] = json!({"type":"string"});
-    for newer in ["browser_request", "operation", "answer_open"] {
+    for newer in ["browser_request", "has_jwt", "operation", "answer_open"] {
         expected_summary["properties"][newer] = array["items"]["properties"][newer].clone();
     }
     expected_summary["required"]

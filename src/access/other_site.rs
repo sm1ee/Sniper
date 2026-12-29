@@ -228,7 +228,7 @@ impl Script {
 /// A text to know an answer by, that the one signed out lacks: the name of a
 /// field before a value of the person's. The person's `own` answers have it too,
 /// or it is of that moment, and a Retest would say "Gone".
-fn only_in(
+pub(super) fn only_in(
     answer: &TransactionRecord,
     own: [&Row; 2],
     nobody: &TransactionRecord,
@@ -648,9 +648,8 @@ impl Plan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Came {
+pub(super) enum Came {
     Found,
-    /// No page of another site gets it.
     NotFound,
     /// Nothing can be said. In doubt it is this one.
     Unclear,
@@ -658,31 +657,31 @@ enum Came {
 
 /// What one check came to.
 #[derive(Debug, Serialize)]
-struct Outcome {
-    came: Came,
+pub(super) struct Outcome {
+    pub came: Came,
     /// The result in the words that everybody reads.
-    says: String,
+    pub says: String,
     /// The requests that went out.
-    sent: usize,
+    pub sent: usize,
     /// The row of History that shows it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    shown_by: Option<Uuid>,
+    pub shown_by: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    severity: Option<Severity>,
+    pub severity: Option<Severity>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    finding: Option<Uuid>,
+    pub finding: Option<Uuid>,
 }
 
 /// What it says, and the row that shows it.
-struct Said {
-    came: Came,
-    says: String,
-    shown_by: Option<Uuid>,
-    found: Option<Found>,
+pub(super) struct Said {
+    pub came: Came,
+    pub says: String,
+    pub shown_by: Option<Uuid>,
+    pub found: Option<Found>,
 }
 
 impl Said {
-    fn new(came: Came, says: impl Into<String>) -> Self {
+    pub fn new(came: Came, says: impl Into<String>) -> Self {
         Self {
             came,
             says: says.into(),
@@ -691,23 +690,35 @@ impl Said {
         }
     }
 
-    fn by(mut self, row: &TransactionRecord) -> Self {
+    /// What a run came to, also one that ended early. The error is for one that
+    /// sent nothing.
+    pub fn of(looked: Result<Self, Ended>, sent: usize) -> Result<Self, String> {
+        looked.or_else(|why| match sent {
+            0 => Err(with_why("Not sent", &why)),
+            _ => {
+                let why = ended_early("", &why, sent);
+                Ok(Self::new(Came::Unclear, format!("{why}.")))
+            }
+        })
+    }
+
+    pub fn by(mut self, row: &TransactionRecord) -> Self {
         self.shown_by = Some(row.id);
         self
     }
 }
 
-struct Found {
-    finding: ScannerFinding,
-    row: Row,
-    control: Uuid,
-    shows: Vec<Shows>,
+pub(super) struct Found {
+    pub finding: ScannerFinding,
+    pub row: Row,
+    pub control: Uuid,
+    pub shows: Vec<Shows>,
 }
 
-type Row = Arc<TransactionRecord>;
+pub(super) type Row = Arc<TransactionRecord>;
 
 /// Why a check ends before it can say anything.
-type Ended = String;
+pub(super) type Ended = String;
 
 struct Run {
     sender: Sender,
@@ -729,6 +740,16 @@ async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<S
     let ([first, again], other) = (own.map(Arc::clone), Arc::clone(other));
     let judged = tokio::task::spawn_blocking(move || judge(&first, &again, &other, nobody));
     judged.await.unwrap_or((Verdict::Unclear, None))
+}
+
+/// Why nothing can be said by the answer that a request gets as it is.
+pub(super) fn no_measure(row: &Row) -> Option<String> {
+    let sent = Sent {
+        answer: AccessAnswer::default(),
+        record: Some((**row).clone()),
+    };
+    let cut = || is_cut(row).then(|| CUT_OFF.to_string());
+    sent.no_measure().or_else(cut)
 }
 
 impl Run {
@@ -769,14 +790,9 @@ impl Run {
     /// The request as it is, whose answer has to be the person's own.
     async fn send_as_it_is(&mut self) -> Result<Result<Row, Said>, Ended> {
         let row = self.send(self.plan.request.request.clone()).await?;
-        let sent = Sent {
-            answer: AccessAnswer::default(),
-            record: Some((*row).clone()),
-        };
-        let cut = || is_cut(&row).then(|| CUT_OFF.to_string());
         let why = match self.plan.is_socket {
             true => (!is_open(&row)).then(|| format!("The handshake gets {} now", status(&row))),
-            false => sent.no_measure().or_else(cut),
+            false => no_measure(&row),
         };
         Ok(match why {
             Some(why) => Err(Said::new(Came::Unclear, format!("{why}.")).by(&row)),
@@ -960,40 +976,15 @@ impl Run {
         let title = format!("{page} can {does}");
         let mut said = Said::new(Came::Found, says.clone()).by(&row);
         said.found = Some(Found {
-            finding: self.finding(title, severity, says, evidence, &row),
+            finding: ScannerFinding {
+                path: self.plan.request.request.path.clone(),
+                ..finding(OTHER_SITE, title, severity, says, evidence, &row)
+            },
             control,
             shows,
             row,
         });
         Ok(said)
-    }
-
-    fn finding(
-        &self,
-        title: String,
-        severity: Severity,
-        detail: String,
-        evidence: String,
-        row: &TransactionRecord,
-    ) -> ScannerFinding {
-        ScannerFinding {
-            id: Uuid::new_v4(),
-            record_id: row.id,
-            found_at: Utc::now(),
-            rule_id: format!("{AGENT_RULE_PREFIX}{OTHER_SITE}"),
-            severity,
-            category: OTHER_SITE.to_string(),
-            title,
-            detail,
-            evidence,
-            scheme: row.scheme.clone(),
-            host: row.host.clone(),
-            path: self.plan.request.request.path.clone(),
-            location: None,
-            check: None,
-            hidden: false,
-            also_at: Vec::new(),
-        }
     }
 
     /// Lists a finding, and gives its id or that of the listed one.
@@ -1025,14 +1016,7 @@ impl Run {
     }
 
     async fn go(mut self) -> Result<Outcome, String> {
-        let said = match self.look().await {
-            Ok(said) => said,
-            Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
-            Err(why) => {
-                let why = ended_early("", &why, self.sent);
-                Said::new(Came::Unclear, format!("{why}."))
-            }
-        };
+        let said = Said::of(self.look().await, self.sent)?;
         let severity = said.found.as_ref().map(|it| it.finding.severity.clone());
         let finding = match said.found {
             Some(found) => self.write(found).await,
@@ -1049,12 +1033,41 @@ impl Run {
     }
 }
 
-fn capital(says: &str) -> String {
+/// What a check lists of its own, by the row that shows it.
+pub(super) fn finding(
+    category: &str,
+    title: String,
+    severity: Severity,
+    detail: String,
+    evidence: String,
+    row: &TransactionRecord,
+) -> ScannerFinding {
+    ScannerFinding {
+        id: Uuid::new_v4(),
+        record_id: row.id,
+        found_at: Utc::now(),
+        rule_id: format!("{AGENT_RULE_PREFIX}{category}"),
+        severity,
+        category: category.to_string(),
+        title,
+        detail,
+        evidence,
+        scheme: row.scheme.clone(),
+        host: row.host.clone(),
+        path: row.path.clone(),
+        location: None,
+        check: None,
+        hidden: false,
+        also_at: Vec::new(),
+    }
+}
+
+pub(super) fn capital(says: &str) -> String {
     let (first, rest) = says.split_at(says.len().min(1));
     first.to_ascii_uppercase() + rest
 }
 
-fn status(record: &TransactionRecord) -> String {
+pub(super) fn status(record: &TransactionRecord) -> String {
     record
         .status
         .map_or("nothing".to_string(), |it| it.to_string())

@@ -62,6 +62,11 @@ pub struct FindingCheck {
     /// finding, and sees that one alone.
     #[serde(default)]
     pub control: String,
+    /// The request with the token that the attack was made of. A refusal of the
+    /// attack is the repair while this one is answered still, and no end of the
+    /// token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_id: Option<Uuid>,
     /// All of it has to be in a response that shows the bug.
     pub shows: Vec<Shows>,
     /// The saved sign-ins that the two requests came with. The name tells it
@@ -181,6 +186,7 @@ impl FindingCheck {
         Ok(Some(Self {
             control_id,
             control: acts::line(&control.editable_request(), None),
+            signed_id: None,
             shows,
             sign_in: carried(attack),
             control_sign_in: carried(&control),
@@ -193,7 +199,8 @@ impl FindingCheck {
     pub(crate) fn requests(&self) -> impl Iterator<Item = Uuid> + '_ {
         let last = self.last.iter();
         let sent = last.flat_map(|it| [Some(it.attack_id), it.control_id]);
-        std::iter::once(self.control_id).chain(sent.flatten())
+        let own = [Some(self.control_id), self.signed_id];
+        own.into_iter().chain(sent).flatten()
     }
 }
 
@@ -298,6 +305,8 @@ pub(crate) struct Plan {
     pub(crate) control: Option<Going>,
     /// The control as it was captured.
     control_was: Option<TransactionRecord>,
+    /// What tells a repair from a token that has ended.
+    pub(crate) signed: Option<Going>,
 }
 
 impl Plan {
@@ -326,8 +335,21 @@ impl Plan {
             false => (1, None),
         };
         let captured = session.store.get(check.control_id).await;
+        let signed = match check.signed_id {
+            Some(id) => session.store.get(id).await,
+            None => None,
+        };
+        // With the same token, and no newer one: the attack has no newer one.
+        let signed = signed.map(|was| Going {
+            request: was.editable_request(),
+            source: was.id,
+            http_version: version_to_send_again(was.http_version.as_deref()),
+            asks_password: asks_password(&was),
+            sign_in: None,
+        });
         Ok(Self {
             attack,
+            signed,
             times,
             control,
             control_was: captured,
@@ -338,7 +360,11 @@ impl Plan {
     /// The requests that go out, and whose sign-ins they get: the values can be
     /// newer by the time they do.
     pub(crate) fn reads(&self) -> serde_json::Value {
-        let going = [Some(&self.attack), self.control.as_ref()];
+        let going = [
+            Some(&self.attack),
+            self.control.as_ref(),
+            self.signed.as_ref(),
+        ];
         serde_json::json!(going.map(|it| it.map(|it| (it.source, &it.sign_in))))
     }
 
@@ -483,7 +509,16 @@ async fn check(
         None => None,
     };
     // Nobody has to sign in again for a request that was signed in as nobody.
-    let signed_out = signed_out && sign_ins::says_who(&plan.attack.request.headers);
+    let mut signed_out = signed_out && sign_ins::says_who(&plan.attack.request.headers);
+    if let Some(going) = plan.signed.as_ref().filter(|_| reproduced == 0) {
+        let (record, shows) = send(going).await?;
+        if let Some(status @ (429 | 500..)) = record.status {
+            return Err(format!(
+                "The server answered {status}, which says nothing of the finding."
+            ));
+        }
+        signed_out = !shows;
+    }
     // It fails with the attack where the server is down, or where the session has
     // ended and the app has another answer for that than 401.
     let answers_as_it_did = |(answer, _): &(TransactionRecord, bool)| {

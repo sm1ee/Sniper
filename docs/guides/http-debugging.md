@@ -948,6 +948,42 @@ sniper-cli access other-site --request 12 --dry-run
 sniper-cli access other-site --request 12 --yes
 ```
 
+### Checking the token of a request
+
+Right-click a GET or HEAD that a JWT signs in, in a header or a cookie, and choose
+**Check token…** to see whether the server looks at the signature. In Replay it is in the
+menu beside **Send**. The dialog says how many requests go out at most.
+
+**Try** sends the request as it is twice, without the token, and then with tokens that
+nobody signed:
+
+| Token | Finding |
+| --- | --- |
+| One bit of the signature is another one | JWT accepted with a broken signature |
+| No signature; `alg` `none`, `None`, `NONE` or `nOnE` | JWT accepted without a signature |
+| One more claim, beside the old signature | JWT accepted with a changed payload |
+| RS, PS or ES signed as HS256 with the public key | JWT accepted with the public key as its secret |
+
+The public key is taken from HTTP history: a JWKS, a certificate or a PEM from the
+issuer of the token or from the site itself. Of a JWKS it is the key with the `kid` of
+the token.
+
+It is a High finding when such a token gives the same as the signed one, twice, and a
+broken one, or none, does not. Where a cookie or a header beside the token may sign in
+too, the token goes out alone. The result is unclear when the token does not sign in
+without that one, when a token that names nobody gives the same, and when the signed
+token is refused at the end. A 429 or 503 ends the check.
+
+When the token is signed with a known secret, such as a published example, the result
+says so, and nothing is sent for that. The finding names the header or the cookie and the
+claims, and never has the token. **Retest** sends the signed token too when the forged one
+is refused: that tells a repair from a token that has ended.
+
+```bash
+sniper-cli access token --request 12 --dry-run
+sniper-cli access token --request 12 --yes
+```
+
 ### Checking the values of a request
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its

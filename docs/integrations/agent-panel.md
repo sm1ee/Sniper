@@ -276,7 +276,8 @@ reads could try to talk it into that.
   Replay tab
 - Hiding a finding
 - A check of a change, which sends a write as another account
-- Trying ways around a 401 or 403, and trying a request as another site
+- Trying ways around a 401 or 403, trying a request as another site, and checking
+  the token of a request
 - Checking the inputs of a request, and guessing its parameters
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see

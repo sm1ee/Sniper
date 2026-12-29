@@ -1314,7 +1314,7 @@ fn murmur3(data: &[u8]) -> u32 {
     hash ^ (hash >> 16)
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     use rsa::sha2::{Digest as _, Sha256};
     let mut block = [0u8; 64];
     if key.len() > block.len() {

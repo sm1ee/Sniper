@@ -54,6 +54,7 @@ pub(crate) mod inputs;
 pub(crate) mod other_site;
 pub(crate) mod params;
 pub(crate) mod plan;
+pub(crate) mod token;
 pub mod verdict;
 
 use cache::{Caches, Learned};

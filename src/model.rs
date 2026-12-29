@@ -714,12 +714,13 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
 /// The same for what Check inputs, Guess parameters, Try ways around, Check
-/// change and Try as another site sent.
+/// change, Try as another site and Check token sent.
 pub const INPUTS_NOTE: &str = "Sent by Check inputs.";
 pub const PARAMS_NOTE: &str = "Sent by Guess parameters.";
 pub const AROUND_NOTE: &str = "Sent by Try ways around.";
 pub const CHANGE_NOTE: &str = "Sent by Check change.";
 pub const OTHER_SITE_NOTE: &str = "Sent by Try as another site.";
+pub const TOKEN_NOTE: &str = "Sent by Check token.";
 
 /// The note a row carries of a script that Sniper got because another one names
 /// it.
@@ -759,6 +760,7 @@ impl TransactionRecord {
                 CHANGE_NOTE,
                 AT_ONCE_LOOK_NOTE,
                 OTHER_SITE_NOTE,
+                TOKEN_NOTE,
                 SOURCE_MAP_NOTE,
             ]
             .contains(&note.as_str())
@@ -813,6 +815,7 @@ impl TransactionRecord {
                 CHANGE_NOTE,
                 AT_ONCE_LOOK_NOTE,
                 OTHER_SITE_NOTE,
+                TOKEN_NOTE,
                 SCRIPT_NOTE,
                 SOURCE_MAP_NOTE,
                 AGENT_NOTE,
@@ -985,6 +988,7 @@ impl TransactionRecord {
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
             browser_request: self.is_a_browser_request(),
+            has_jwt: crate::access::token::has_one(&self.request.headers),
             operation: self.graphql.as_ref().and_then(|it| it.title()),
             header_search_text: self.header_search_text(),
         }
@@ -1094,6 +1098,9 @@ pub struct TransactionSummary {
     /// See `TransactionRecord::is_the_browsers_own`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub browser_request: bool,
+    /// A JWT signs it in, which Check token can try.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_jwt: bool,
     /// `query GetOrder +3`: what a GraphQL request asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
