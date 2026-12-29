@@ -209,7 +209,7 @@ enum Way {
     None(&'static str),
     /// The old signature, beside one more claim.
     Changed,
-    /// The old signature, beside no claim that says whose it is.
+    /// The old signature, beside the same claims with values that nobody has.
     Nobodys,
     /// HS256, with the public key as its secret, which this row of HTTP has.
     PublicKey(String, u64),
@@ -240,8 +240,20 @@ impl Way {
                 format!("{header}.{}.{signature}", encoded(&claims))
             }
             Self::Nobodys => {
+                fn of_nobody(value: &mut Value) {
+                    match value {
+                        Value::String(text) if !text.is_empty() => *text = "nobody".to_string(),
+                        // The largest that each language has.
+                        Value::Number(number) => *number = 9_007_199_254_740_991u64.into(),
+                        Value::Array(items) => items.iter_mut().for_each(of_nobody),
+                        Value::Object(fields) => fields.values_mut().for_each(of_nobody),
+                        _ => {}
+                    }
+                }
                 let mut claims = token.claims.clone();
-                claims.retain(|name, _| OF_ANYBODY.contains(&&**name));
+                let whose = claims.iter_mut();
+                let whose = whose.filter(|(name, _)| !OF_ANYBODY.contains(&&***name));
+                whose.for_each(|(_, value)| of_nobody(value));
                 format!("{header}.{}.{signature}", encoded(&claims))
             }
             Self::PublicKey(secret, _) => {

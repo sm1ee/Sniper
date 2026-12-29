@@ -963,6 +963,13 @@ async fn a_claim_that_comes_back_was_read() {
             BROKEN,
         ),
         (
+            "the claims of anybody, who has a random id",
+            |it| it.token().map_or_else(refused, |it| json_of(it.claims)),
+            vec![("authorization", format!("Bearer {}", signed(json!({ "alg": "HS256" }), json!({ "sub": "0b8f5a52-6c1e-4b7d-9a43-2f1d7c9e8b60", "sid": "Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1", "exp": 4200000000u64 }), KEY)))],
+            "found",
+            BROKEN,
+        ),
+        (
             "they are checked",
             |it| whose(it, |_| false).map_or_else(refused, json_of),
             sent(),
@@ -1059,6 +1066,33 @@ async fn nothing_goes_out_that_renews_the_token() {
             );
         }
     }
+}
+
+/// The answer to the token alone has to be the person's own in whole, and so has
+/// that to a forged one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_of_the_answer_is_another_answer() {
+    let bearer = || vec![("authorization", format!("Bearer {}", adas()))];
+    let table: Vec<(&str, Shop, Vec<(&'static str, String)>, &str, &str)> = vec![
+        // The session is kept by the signature, and a token has to look like one.
+        (
+            "it knows the signature, and wants a name",
+            |it| {
+                let own = read(&adas()).unwrap().signature;
+                match it
+                    .token()
+                    .filter(|it| it.claims["sub"].is_string() && it.alg == "HS256")
+                {
+                    Some(it) if it.signature == own => data(),
+                    _ => refused(),
+                }
+            },
+            bearer(),
+            "unclear",
+            "A changed payload gives the same, and so does a token that names nobody.",
+        ),
+    ];
+    hold(&Method::GET, &table).await;
 }
 
 /// The token signs in by itself, and the page it opens is in another language.
