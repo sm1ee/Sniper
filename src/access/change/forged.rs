@@ -26,6 +26,7 @@ use crate::{
     model::{BodyEncoding, HeaderRecord},
     response_changes::members,
     scanner::{ScannerFinding, Severity},
+    service_map_auth::credentials as scheme_of,
     service_map_parameters::{body_parameter_location, header_parameter},
     sign_ins::who,
 };
@@ -81,7 +82,12 @@ pub(super) async fn forge(
     let signs_in: Vec<&Cookie> = all.iter().filter(|it| it.signs_in).collect();
     // A form opens a page, and only then these go along.
     let by_form = |it: &Cookie| matches!(it.goes, Goes::Held(NO_SAME_SITE | PARTITIONED));
-    let is_form = signs_in.iter().any(|it| by_form(it));
+    let by_itself = write
+        .headers
+        .iter()
+        .find(|it| scheme(it).is_some())
+        .cloned();
+    let is_form = by_itself.is_some() || signs_in.iter().any(|it| by_form(it));
     let goes = |it: &Cookie| !matches!(it.goes, Goes::Held(_)) || is_form && by_form(it);
     if !signs_in.iter().any(|it| goes(it)) {
         let why = signs_in.first().and_then(|it| it.says());
@@ -119,6 +125,10 @@ pub(super) async fn forge(
         request.path = format!("{path}{mark}{query}");
     }
     known.without_in_body(&mut request, kind.as_deref(), &mut without);
+    if let Some(header) = &by_itself {
+        without.retain(|it| !it.eq_ignore_ascii_case(&header.name));
+        request.headers.push(header.clone());
+    }
 
     request
         .headers
@@ -162,6 +172,9 @@ pub(super) async fn forge(
             _ => cookie.says().unwrap_or_default(),
         };
     }
+    if let Some(scheme) = by_itself.as_ref().and_then(scheme) {
+        went += &format!(" A browser sends {scheme} by itself where the person is signed in there, from another site only with a form.");
+    }
     let mut going = signs_in.iter().filter(|it| goes(it));
     Ok(Forged {
         went: went.trim().to_string(),
@@ -172,6 +185,16 @@ pub(super) async fn forge(
             false => Severity::Medium,
         },
     })
+}
+
+/// How a header signs in that a browser keeps and sends by itself, once it asked
+/// for the password.
+fn scheme(header: &HeaderRecord) -> Option<&str> {
+    let is_one = header.name.trim().eq_ignore_ascii_case("authorization");
+    let scheme = is_one.then(|| scheme_of(&header.value).0)??;
+    let known = ["basic", "digest", "ntlm", "negotiate"];
+    let is_known = known.iter().any(|it| scheme.eq_ignore_ascii_case(it));
+    is_known.then_some(scheme)
 }
 
 fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -591,7 +614,7 @@ pub(super) fn held(
             if answer.is_some_and(is_out) && !who(&write.headers).is_subset(&who(owner)) =>
         {
             return unclear(
-                "The write looks signed out: its cookies may have ended",
+                "The write looks signed out: its sign-in may have ended",
                 judged,
             );
         }

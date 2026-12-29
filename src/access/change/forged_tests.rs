@@ -405,6 +405,24 @@ async fn a_write_that_any_site_can_send() {
             "It went without authorization.",
             took_name,
         ),
+        // A browser that asked for a password sends it by itself.
+        (
+            "a password of HTTP beside the cookie",
+            |it| {
+                let is_form = it.header("origin") == "null"
+                    && it.header("sec-fetch-mode") == "navigate"
+                    && it.header("sec-fetch-dest") == "document";
+                match it.header("authorization") {
+                    "Basic YWRhOmxvdmVsYWNl" => it.does(is_form),
+                    _ => StatusCode::UNAUTHORIZED.into_response(),
+                }
+            },
+            also(form(NAME), "authorization", "Basic YWRhOmxvdmVsYWNl"),
+            Some(NONE),
+            "high",
+            "A browser sends Basic by itself where the person is signed in there, from another site only with a form.",
+            took_name,
+        ),
         (
             "it fails and does it",
             |it| {
@@ -649,6 +667,16 @@ async fn a_write_that_no_other_site_can_send() {
             "",
             "It went without authorization.",
         ),
+        // Each request needs an answer of its own to the server's nonce.
+        (
+            "the header is good for one request",
+            |_| StatusCode::UNAUTHORIZED.into_response(),
+            shows,
+            also(form(NAME), "authorization", r#"Digest username="ada", nonce="9f8e7d6c5b4a", nc=00000001"#),
+            "unclear",
+            "The write looks signed out: its sign-in may have ended",
+            "A browser sends Digest by itself where the person is signed in there, from another site only with a form.",
+        ),
         (
             "the page comes out of a cache",
             does,
@@ -706,7 +734,7 @@ async fn a_write_that_no_other_site_can_send() {
                 write
             },
             "unclear",
-            "The write looks signed out: its cookies may have ended",
+            "The write looks signed out: its sign-in may have ended",
             "HTTP has no Set-Cookie of sid, so whether a browser sends it from another site is not known.",
         ),
     ];

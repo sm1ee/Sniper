@@ -875,7 +875,9 @@ browser make the same change (CSRF). It is there for a POST that a cookie signs 
 
 The write goes out once, as such a page can send it: with the cookies that a browser
 sends from there, an `Origin` of another site and no `Referer`. JSON goes as
-`text/plain`, with the same bytes. The app's own headers stay behind, and so do tokens
+`text/plain`, with the same bytes. An `Authorization` of Basic, Digest, NTLM or Negotiate
+goes along, as a browser keeps it and sends it by itself with a form that opens the page. The
+app's own headers stay behind, and so do tokens
 against forgery in the query and the body. The result names them. Such a token has a name
 like `csrf_token`, or HTTP has its value in a header, a cookie or a field of such a name, or
 as the `_token` of a page. All else goes out as you wrote it, also a plain `token`, which can
