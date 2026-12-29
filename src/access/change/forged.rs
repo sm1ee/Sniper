@@ -13,7 +13,6 @@ use url::Url;
 use super::{
     super::{
         around,
-        cache::shows_a_cache,
         other_site::{
             cookies, finding, has_no_cookie, is_secret, origins, sent_from, Cookie, Goes, How,
             Whose, NO_SAME_SITE, OTHER_SITE, PARTITIONED,
@@ -425,20 +424,17 @@ fn is_of(sent: &[Leaf], path: &str, change: &Seen) -> bool {
 /// What the looks say, held to what was sent.
 pub(super) fn held(
     judged: Judged,
-    last: &TransactionRecord,
     owner: &[HeaderRecord],
     answer: Option<&TransactionRecord>,
     write: &EditableRequest,
 ) -> Judged {
     let sent = values_sent(write);
     let is_out = |it: &TransactionRecord| looks_signed_out(it) || asks_password(it);
-    let is_kept = || last.response.as_ref().is_some_and(|it| shows_a_cache(it).1);
     let why = match judged.verdict {
         Outcome::Changed => {
             let mut changes = judged.changes.iter();
             (!changes.any(|it| is_of(&sent, &write.path, it))).then_some(NOT_ITS)
         }
-        Outcome::Unchanged => is_kept().then_some("The last look came out of a cache"),
         // The look shows that its own cookies are good, not those of the write.
         Outcome::Refused => (answer.is_some_and(is_out)
             && !who(&write.headers).is_subset(&who(owner)))

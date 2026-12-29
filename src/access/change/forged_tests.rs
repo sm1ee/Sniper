@@ -633,7 +633,7 @@ async fn a_write_that_no_other_site_can_send() {
             },
             form(NAME),
             "unclear",
-            "The last look came out of a cache",
+            "The look came from a cache",
             "",
         ),
         (

@@ -1136,7 +1136,7 @@ impl CheckChange {
                 false => return Judged::unclear(rule),
             };
             match &owner {
-                Some(owner) => forged::held(judged, looks[2], owner, answer, &write),
+                Some(owner) => forged::held(judged, owner, answer, &write),
                 None => judged,
             }
         };
