@@ -253,11 +253,11 @@ fn the_values_of_a_request() {
             http_version: None,
             unspaced: Vec::new(),
         };
-        let found = inputs(&sent.request, graphql);
+        let found = inputs(&sent.request, graphql).0;
         // What stands there is the value, and a sign goes in without a loss.
         for input in &found {
             let asks = input.put(&sent, "a/", "'\"\\ é").request;
-            let again = inputs(&asks, graphql);
+            let again = inputs(&asks, graphql).0;
             let written = |it: &&Input| it.part == input.part && it.value.ends_with("'\"\\ é");
             if input.part != Part::Path {
                 let again = again.iter().find(written).map(|it| it.value.clone());
@@ -366,6 +366,63 @@ fn the_values_of_a_request() {
         names("POST", "/a", "application/json", body, false),
         ["address.code"]
     );
+    // Only what is shown of a name is cut.
+    let long = format!("/a?{}password=1&q=1", "a.".repeat(40));
+    assert_eq!(get(&long), ["q"]);
+    // A user name is no secret, nor what is said of a session.
+    for (path, body, its) in [
+        ("/api/session", r#"{"login":"bob","password":"x"}"#, "login"),
+        ("/users", r#"{"user":{"login":"bob"}}"#, "user.login"),
+        (
+            "/users",
+            r#"{"login":{"email":"bob@example.com"}}"#,
+            "login.email",
+        ),
+        (
+            "/users",
+            r#"{"session":{"username":"bob","id":"8f2k"}}"#,
+            "session.username",
+        ),
+        (
+            "/users",
+            r#"{"auth":{"user":"bob","token":"8f2k"}}"#,
+            "auth.user",
+        ),
+    ] {
+        assert_eq!(names("POST", path, "application/json", body, false), [its]);
+    }
+    for name in [
+        "login",
+        "user_login",
+        "loginId",
+        "login_name",
+        "assessment_id",
+        "session_type",
+        "sessionName",
+        "authUser",
+        "possession",
+    ] {
+        assert_eq!(get(&format!("/users?{name}=user3")), [name]);
+    }
+    for name in [
+        "sess",
+        "sessId",
+        "sessionid",
+        "session_id",
+        "JSESSIONID",
+        "PHPSESSID",
+        "ASPSESSIONIDQQ",
+        "ASP.NET_SessionId",
+        "connect.sid",
+        "user%5Bsid%5D",
+        "ssoToken",
+        "auth",
+        "accessToken",
+        "session.token",
+        "jwt",
+    ] {
+        assert_eq!(get(&format!("/users?{name}=8f2k&q=1")), ["q"], "{name}");
+    }
     // Each request to sign in is an attempt, whatever else is wrong in it.
     for (body, its) in [
         ("name=bob&pass=s3&form_id=user_login_form&op=Log+in", "name"),
@@ -1272,6 +1329,14 @@ async fn a_request_of_another_session_is_not_called_gone() {
 async fn only_a_request_in_scope_with_a_value_goes_out() {
     let app = serve(|q, _| results(q)).await;
     let id = app.walk("/search?sid=1", &[]).await;
+    let none = "400 This request has no value to check: sid is left out, as a wrong one can sign \
+                out or lock an account.";
+    assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
+    let id = app.walk("/login/7?password=a&lang=en", &[]).await;
+    let none = "400 This request has no value to check: login/{number}, password, lang are left \
+                out, as a wrong one can sign out or lock an account.";
+    assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
+    let id = app.walk("/search", &[]).await;
     let none = "400 This request has no value to check.";
     assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
 

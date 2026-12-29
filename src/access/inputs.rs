@@ -208,8 +208,9 @@ fn words(text: &str) -> Vec<String> {
     words.map(str::to_ascii_lowercase).collect()
 }
 
-/// The values that are worth a check, each name once.
-fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
+/// The values that are worth a check, each name once, and the names of those that are
+/// left out.
+fn inputs(request: &EditableRequest, is_graphql: bool) -> (Vec<Input>, Vec<String>) {
     let mut found = Vec::new();
     let whole = request.path.split('#').next().unwrap_or_default();
     let (path, query) = whole.split_at(whole.find('?').unwrap_or(whole.len()));
@@ -254,22 +255,45 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
         // The text of an operation is no value of it.
         let name = it.name.to_ascii_lowercase();
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
-        !name.is_empty()
-            && !is_left_out(it)
-            && !is_an_operation
-            && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
-            && seen.insert(it.name.clone())
+        !name.is_empty() && !is_an_operation && seen.insert(it.name.clone())
     });
+    let (mut found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
+        !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
+    });
+    let shown = |name: &str| name.chars().take(LONGEST_NAME).collect();
     for input in &mut found {
-        input.name = input.name.chars().take(LONGEST_NAME).collect();
+        input.name = shown(&input.name);
     }
-    found
+    (found, left_out.iter().map(|it| shown(&it.name)).collect())
 }
 
 /// Whether it signs in or is against forgery: a wrong password sixteen times
 /// locks an account.
 pub(super) fn is_secret(name: &str, value: &str) -> bool {
-    names_a_session(name, value) || is_against_forgery(name) || is_a_password(name)
+    // Under this name it is one by its form alone, which is that of a JWT.
+    names_a_session("x", value)
+        || holds_a_session(name)
+        || is_against_forgery(name)
+        || is_a_password(name)
+}
+
+/// Whether a value of this name holds a session: `sid`, `authToken`, `JSESSIONID`. Not
+/// `login`, which is whose it is, nor `session_type`. The rule for cookies takes these
+/// too, since no cookie has a user name that somebody typed.
+fn holds_a_session(name: &str) -> bool {
+    const SAY_NO_MORE: [&str; 18] = [
+        "count", "date", "email", "kind", "lang", "language", "locale", "login", "mail", "method",
+        "mode", "name", "provider", "status", "time", "type", "user", "username",
+    ];
+    let words = words(name);
+    let is_it = |it: &String| {
+        matches!(&**it, "auth" | "jwt" | "sid" | "sso" | "token") || it.starts_with("sess")
+    };
+    let plain = name.to_ascii_lowercase();
+    ["sessid", "sessionid", "wordpress_logged_in"]
+        .iter()
+        .any(|it| plain.contains(it))
+        || words.iter().any(is_it) && !words.last().is_some_and(|it| SAY_NO_MORE.contains(&&**it))
 }
 
 fn is_a_password(name: &str) -> bool {
@@ -466,9 +490,23 @@ impl CheckInputs {
         let (captured, place, sign_in, request) =
             to_send_again(session, state, &self.request).await?;
         let is_graphql = captured.graphql.is_some();
-        let mut inputs = inputs(&request.request, is_graphql);
+        let (mut inputs, secrets) = inputs(&request.request, is_graphql);
         if inputs.is_empty() {
-            return Err("This request has no value to check.".to_string());
+            let are = match secrets.len() {
+                0 => return Err("This request has no value to check.".to_string()),
+                1 => "is",
+                _ => "are",
+            };
+            let more = if secrets.len() > MOST_VALUES {
+                ", …"
+            } else {
+                ""
+            };
+            let names = secrets[..secrets.len().min(MOST_VALUES)].join(", ");
+            return Err(format!(
+                "This request has no value to check: {names}{more} {are} left out, as a wrong one \
+                 can sign out or lock an account."
+            ));
         }
         // The types of GraphQL let no object stand for a text.
         let operators = !is_graphql && Self::takes_operators(&request.request);
