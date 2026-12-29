@@ -26,14 +26,14 @@ const BASIC: &str = "Basic credentials in response";
 pub(super) const PASSWORD_HASH: &str = "Password hash in response";
 pub(super) const ONE_TIME: &str = "One-time code or reset link in the answer";
 const PRIVATE_JWK: &str = "Private key of a JWK in response";
-const IN_XML: &str = "Password in XML in response";
-const IN_A_TABLE: &str = "Passwords in a table in response";
+pub(super) const IN_XML: &str = "Password in XML in response";
+pub(super) const IN_A_TABLE: &str = "Passwords in a table in response";
 const VPN_KEY: &str = "WireGuard key in response";
-const IN_A_SETTING: &str = "Password in a setting in response";
-const IN_A_FORM: &str = "Password in a form in response";
-const OF_A_COMMAND: &str = "Password of a command in response";
-const IN_BASE64: &str = "Private key in Base64 in response";
-const IN_A_MAP: &str = "Secret in the original source of a source map";
+pub(super) const IN_A_SETTING: &str = "Password in a setting in response";
+pub(super) const IN_A_FORM: &str = "Password in a form in response";
+pub(super) const OF_A_COMMAND: &str = "Password of a command in response";
+pub(super) const IN_BASE64: &str = "Private key in Base64 in response";
+pub(super) const IN_A_MAP: &str = "Secret in the original source of a source map";
 /// How a form, a table or a person of another country calls a password.
 const PASSWORDS: &[&str] = &[
     "contrasena",

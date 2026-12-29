@@ -804,6 +804,17 @@ struct FindingDedupKey {
 const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
 const INTERNAL_IP: &str = "Internal IP address detected in response";
 const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
+/// Findings of a password whose evidence is the name before it alone. Another
+/// answer with the same name has another password.
+const PASSWORDS_BY_NAME: &[&str] = &[
+    credentials::IN_XML,
+    credentials::IN_A_TABLE,
+    credentials::IN_A_SETTING,
+    credentials::IN_A_FORM,
+    credentials::OF_A_COMMAND,
+    credentials::IN_BASE64,
+    credentials::IN_A_MAP,
+];
 
 /// Whether the finding is about one thing that a site's hosts share: a token
 /// goes to each of them in a cookie, a script with a key in it is served by
@@ -816,6 +827,7 @@ fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
                 "disclosure",
                 INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
             ) => false,
+            ("disclosure", title) if PASSWORDS_BY_NAME.contains(&title) => false,
             ("disclosure" | "jwt" | "header" | "cookie", _) | ("info", API_DESCRIPTION) => true,
             ("server", title) => title.ends_with("version disclosure"),
             (returned_input::CATEGORY, title) => script_flows::TITLES.contains(&title),
@@ -932,6 +944,11 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         | ("info", "Email address in response") => endpoint(),
         // Each answer signs another link.
         ("disclosure", title) if signed::TITLES.contains(&title) => endpoint(),
+        // Its detail names the file in the map too.
+        ("disclosure", credentials::IN_A_MAP) => format!("{}\n{}", endpoint(), finding.detail),
+        ("disclosure", title) if PASSWORDS_BY_NAME.contains(&title) => {
+            format!("{}\n{}", endpoint(), finding.evidence)
+        }
         // Each sign-in makes another token; its detail names the claims.
         ("jwt", NO_EXPIRATION | leaks::SECRET_CLAIM) => finding.detail.clone(),
         ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
@@ -17256,6 +17273,74 @@ mod tests {
         store.replace_all(kept.chain(again).collect()).await;
         assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
         assert_eq!(store.list(None).await[0].host, "shop.example.org");
+    }
+
+    // The evidence is the name before a password, so it says nothing of whether
+    // two are the same one. What a person hides is the one that they saw.
+    #[tokio::test]
+    async fn two_passwords_under_one_name_are_two_findings() {
+        let map = |value: &str| {
+            serde_json::json!({ "version": 3, "sources": ["webpack://shop/./src/db.ts"],
+                    "sourcesContent": [format!("export const dbPassword = '{value}';")],
+                    "names": [], "mappings": "AAAA" })
+            .to_string()
+        };
+        let key = |value: &str| {
+            let key = format!("-----BEGIN PRIVATE KEY-----\n{}", value.repeat(30));
+            serde_json::json!({ "tls.key": STANDARD.encode(key) }).to_string()
+        };
+        let table = |value: &str| format!("id,email,password\n1,ann@example.com,{value}\n");
+        let of = |form: &'static str| move |value: &str| form.replace("VALUE", value);
+        type Body = Box<dyn Fn(&str) -> String>;
+        let kinds: [(&str, &str, Body); 7] = [
+            (credentials::IN_A_TABLE, "text/csv", Box::new(table)),
+            (
+                credentials::IN_A_SETTING,
+                "application/json",
+                Box::new(of(r#"[{"name":"DB_PASSWORD","value":"VALUE"}]"#)),
+            ),
+            (
+                credentials::IN_A_FORM,
+                "text/html",
+                Box::new(of(
+                    r#"<input type="password" name="password" value="VALUE">"#,
+                )),
+            ),
+            (
+                credentials::OF_A_COMMAND,
+                "text/plain",
+                Box::new(of("+ mysql -h db -u root -pVALUE shop\n")),
+            ),
+            (
+                credentials::IN_XML,
+                "text/xml",
+                Box::new(of("<config><password>VALUE</password></config>")),
+            ),
+            (credentials::IN_BASE64, "application/json", Box::new(key)),
+            (credentials::IN_A_MAP, "application/json", Box::new(map)),
+        ];
+        for (title, kind, body) in kinds {
+            let one = |host: &str, path: &str, value: &str| {
+                let answer = make_record(vec![], vec![("content-type", kind)], &body(value), 200);
+                let mut found = found(&[at(host, path, answer)], title);
+                assert_eq!(found.len(), 1, "{title}");
+                found.remove(0)
+            };
+            let first = one("a.example.com", "/conf/shop", "Gr33n-Kettle-77");
+            let store = ScannerStore::new(100);
+            let id = first.id;
+            assert!(store.push(first).await);
+            store.set_hidden(&[id], true).await;
+            // Another file, and another host of the site.
+            let other = one("a.example.com", "/conf/admin", "Blue.Teapot.88");
+            assert!(store.push(other).await, "{title}");
+            let other = one("b.example.com", "/conf/shop", "Blue.Teapot.88");
+            assert!(store.push(other).await, "{title}");
+            // The same one again.
+            let again = one("a.example.com", "/conf/shop?a=1", "Gr33n-Kettle-77");
+            assert!(!store.push(again).await, "{title}");
+            assert_eq!(store.count().await, 2, "{title}");
+        }
     }
 
     #[tokio::test]
