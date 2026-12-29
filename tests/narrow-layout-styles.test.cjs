@@ -93,8 +93,8 @@ test("a button is as tall as the field beside it unless its place says otherwise
   assert.doesNotMatch(confirm, /<button[^>]* style=/);
 });
 
-test("a frame reached with the arrow keys does not stop under the head of its list", () => {
-  for (const selector of [".ws-frame-list .history-row", "#websocketFramesBody .history-row"]) {
+test("a row reached with the arrow keys does not stop under the head of its list", () => {
+  for (const selector of [".mini-table tbody tr", ".ws-frame-list .history-row", "#websocketFramesBody .history-row"]) {
     assert.match(bodies(selector).join(), /scroll-margin-top: calc\(var\(--font-xs\) \+ 18px\)/, selector);
   }
 });

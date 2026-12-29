@@ -10450,6 +10450,7 @@ button.utility-button.replay-tab-add {
 }
 
 /* Not under the head that stays at the top. */
+.mini-table tbody tr,
 .ws-frame-list .history-row,
 #websocketFramesBody .history-row {
   scroll-margin-top: calc(var(--font-xs) + 18px);
