@@ -213,6 +213,32 @@ test("the pane says why there are no files, and what is missing", async (t) => {
   assert.equal(cut.part("render-banner").hidden, false);
 });
 
+test("a file that is slow to come says nothing over a row without files", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const soon = () => new Promise((resolve) => setImmediate(resolve));
+  const f = fixture(t, (id, name) => answer(id === "large" ? shop : [])(id, name));
+  f.hold = true;
+  f.show("large");
+  f.waiting.shift()();
+  await soon();
+  t.mock.timers.tick(400);
+  assert.equal(f.show("large").text, "Loading the file…");
+  f.click(1);
+  f.waiting.shift()();
+  await soon();
+  assert.deepEqual(f.asked.slice(1), ["large src/App.tsx", "large src/api/client.ts"]);
+  f.show("cut");
+  f.waiting.pop()();
+  await soon();
+  const none = { text: "The source map has no source in it.", name: "" };
+  assert.deepEqual(f.show("cut"), none);
+  t.mock.timers.tick(400);
+  assert.deepEqual(f.show("cut"), none);
+  f.waiting.shift()();
+  await soon();
+  assert.deepEqual(f.show("cut"), none);
+});
+
 test("another view takes the list away, and it comes back as it was", async (t) => {
   const f = fixture(t, answer(shop));
   f.show("m");

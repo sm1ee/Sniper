@@ -133,8 +133,13 @@
       const file = chosen;
       let text;
       reading = true;
-      // Another file's text must not stand beside this name for long.
-      const late = setTimeout(() => { shown = { text: "Loading the file…", name: "" }; changed(); }, 400);
+      // Another file's text must not stand beside this name for long. Without a
+      // choice, the pane has what another row says by now.
+      const late = setTimeout(() => {
+        if (!chosen) return;
+        shown = { text: "Loading the file…", name: "" };
+        changed();
+      }, 400);
       try {
         text = (await load(id, file.name)).files[0].text;
       } catch (error) {
