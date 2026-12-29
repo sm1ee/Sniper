@@ -44,7 +44,9 @@
     header.append(element("h2", "", title));
     form.append(header, body, footer);
     backdrop.append(form);
-    return { backdrop, form, body, footer, element, button };
+    // Follows the number of requests in the windows whose requests can write.
+    const warning = () => element("span", "recon-warning", " This can change data.");
+    return { backdrop, form, body, footer, element, button, warning };
   }
 
   // `requests` is what goes out, as /api/replay/at-once takes it, and

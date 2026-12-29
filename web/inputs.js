@@ -9,7 +9,6 @@
   const valuesLine = ({ method, path, values, left_out: more }) => (
     `${method} ${path.split("?")[0]}: ${values.join(", ")}${more ? `. ${more} more are left out` : ""}`);
   const sendsLine = ({ usual, planned }) => `About ${usual} requests, at most ${planned}, one after the other.`;
-  const CHANGES = "Each of these can change data.";
   // "GET /search: 1,462 names, 12 of them from this session"
   const namesLine = ({ method, path, in: place, names, of_the_session: own }) => {
     const count = names.toLocaleString("en-US"), what = place === "headers" ? "headers" : "names";
@@ -26,8 +25,8 @@
   // For the captured request with this id.
   function open(app, id, kind = INPUTS) {
     const session = app.sessionId();
-    const { backdrop, form, body, footer, element, button } = root.SniperAtOnce.frame(app.document, kind.title);
-    const warns = element("p", "recon-help recon-warning"), what = element("p", "recon-help at-once-what");
+    const { backdrop, form, body, footer, element, button, warning } = root.SniperAtOnce.frame(app.document, kind.title);
+    const what = element("p", "recon-help at-once-what");
     const places = element("div", "at-once-answers");
     let place = kind.places[0]?.[0];
     places.setAttribute("role", "radiogroup");
@@ -48,7 +47,7 @@
     const says = element("p", "recon-help"), values = element("div", "at-once-answers around-ways");
     says.setAttribute("role", "status");
     values.hidden = true;
-    body.append(warns, ...(place ? [places] : []), what, says, values);
+    body.append(...(place ? [places] : []), what, says, values);
     const send = button("primary-action", kind.start), cancel = button("secondary-action", "Cancel", () => close());
     send.type = "submit";
     send.disabled = true;
@@ -110,9 +109,9 @@
       // The other place was chosen in between.
       if (!answer || answer.in !== place) return;
       plan = answer;
-      if (plan.can_change) warns.textContent = CHANGES;
       what.textContent = kind.line(plan);
       say(sendsLine(plan));
+      if (plan.can_change) says.append(warning());
       send.disabled = false;
     }
 

@@ -39,6 +39,9 @@ test("the result names the old value and the new one, and each row", () => {
 class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "", value: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
+  // As in a page, a new text puts away what stood in the line.
+  get textContent() { return this.text; }
+  set textContent(text) { [this.text, this.children] = [text, []]; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute() {}
@@ -80,6 +83,7 @@ async function dialog(answer, preview = plan) {
   [it.as, it.look] = it.page.all("select");
   it.button = (label) => it.page.all("button").find((button) => button.textContent === label);
   it.says = () => it.page.all("p")[1];
+  it.warning = () => it.says().all("span").find((part) => part.className === "recon-warning")?.textContent;
   it.choices = (list) => list.all("option").map((option) => option.textContent);
   it.submit = async () => { it.page.all("form")[0].listeners.submit({ preventDefault() {} }); await settle(); };
   return it;
@@ -90,7 +94,8 @@ test("it starts with another account than the request's, and with a look at what
   assert.deepEqual(it.choices(it.as), ["user A", "user B", "Signed out", "As written"]);
   assert.equal(it.as.value, "as:user B");
   assert.deepEqual(it.choices(it.look), ["#8 /orders/7 · user A", "#7 /orders"]);
-  assert.equal(it.says().textContent, "At most 5 requests. This can change data.");
+  assert.equal(it.says().textContent, "At most 5 requests.");
+  assert.equal(it.warning(), " This can change data.");
   assert.equal(it.button("Send").disabled, false);
   assert.ok(it.asked.every(([, asked]) => asked.preview));
 
@@ -112,6 +117,7 @@ test("the write goes out once, and what it changed opens and becomes a finding",
     session_id: "s1", request: { method: "PATCH" }, source_transaction_id: "r0", as: "user B", look: "r8",
   }]);
   assert.equal(it.says().textContent, "Changed");
+  assert.equal(it.warning(), undefined);
   assert.deepEqual(it.page.all("li").map((line) => line.textContent), ['status: "open" → "cancelled"']);
   // A second press must not send it again.
   assert.equal(it.button("Send"), undefined);
@@ -179,7 +185,8 @@ test("an account that would look at its own is told to choose another", async ()
     const all = plan(asked);
     return asked.as === "user A" ? { ...all, looks: [], no_look: own } : { ...all, no_look: null };
   });
-  assert.equal(it.says().textContent, "At most 5 requests. This can change data.");
+  assert.equal(it.says().textContent, "At most 5 requests.");
+  assert.equal(it.warning(), " This can change data.");
   it.as.value = "as:user A";
   await it.as.listeners.change();
   assert.equal(it.says().textContent, own);

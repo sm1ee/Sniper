@@ -29,6 +29,9 @@ test("it says which values go out and how often", () => {
 class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
+  // As in a page, a new text puts away what stood in the line.
+  get textContent() { return this.text; }
+  set textContent(text) { [this.text, this.children] = [text, []]; }
   append(...nodes) { this.children.push(...nodes); }
   // What leaves the page loses the focus, also when it comes back at once.
   replaceChildren(...nodes) {
@@ -91,13 +94,17 @@ test("what is unclear for one reason is said once", async () => {
   assert.deepEqual(it.lines(), ["GET /search: q, sort, page", `2 values unclear: ${why}.`]);
 });
 
-test("a request that can change data says so first, and no key sends it at once", async () => {
+test("a request that can change data says so, and no key sends it at once", async () => {
   Node.focused = null;
   const it = await dialog(() => ({ ...plan, says: "Nothing reacted.", values: [] }), () => ({ ...plan, method: "POST", can_change: true }));
-  assert.equal(it.lines()[0], "Each of these can change data.");
+  // After the name of the request and the count, in the words of Check change.
+  assert.deepEqual(it.lines(), ["POST /search: q, sort, page", "About 25 requests, at most 51, one after the other."]);
+  const warning = () => it.page.all("p").flatMap((line) => line.all("span")).map((part) => [part.className, part.textContent]);
+  assert.deepEqual(warning(), [["recon-warning", " This can change data."]]);
   assert.equal(Node.focused, it.button("Cancel"));
   await it.submit();
   assert.equal(it.asked[1][1].can_change, true);
+  assert.deepEqual(warning(), []);
   assert.deepEqual(it.buttons(), ["Close"]);
 });
 
