@@ -257,7 +257,7 @@ async fn it_finds_a_token_that_nobody_signed() {
             format!("{HEADER}a broken signature"),
         ),
         (
-            "it knows the signature, and does not look what it is of",
+            "it knows the signature, and reads whose the token is",
             |it| {
                 let own = read(&adas()).unwrap().signature;
                 me(it.token().filter(|it| it.alg == "HS256" && it.signature == own))
@@ -429,7 +429,7 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
     let with_session = [token[0], ("cookie", SID)];
     let own = adas();
     let twice = [token[0], ("x-trace", &*own)];
-    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 23] = [
+    let table: [(&str, Shop, &[(&'static str, &str)], &str, &str); 24] = [
         (
             "it checks the signature",
             |it| me(it.if_signed_or(|_| false)),
@@ -494,6 +494,20 @@ async fn it_says_nothing_that_the_token_does_not_prove() {
             &token,
             "unclear",
             "A broken signature gives the same, and a changed payload gives 401.",
+        ),
+        // It gives what belongs to the signature, whatever the token says.
+        (
+            "it knows whose the signature is",
+            |it| {
+                let own = read(&adas()).unwrap().signature;
+                match it.token().is_some_and(|it| it.signature == own && it.alg == "HS256") {
+                    true => data(),
+                    false => refused(),
+                }
+            },
+            &token,
+            "unclear",
+            "A changed payload gives the same, and so does a token that names nobody.",
         ),
         // It copies all that it gets into the header that it reads.
         (

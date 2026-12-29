@@ -586,14 +586,14 @@ impl Plan {
 
     /// The most requests that go out: it as it is twice, and for each token up to
     /// four to tell whether it signs in, a broken signature, each way, one of them
-    /// again beside a broken one, and the token as it is.
+    /// again beside a broken one, one that names nobody, and the token as it is.
     pub(crate) fn sends(&self) -> usize {
         let of = |(token, ways): &(Token, Vec<Way>)| {
             let finds = match beside(&self.request.request, token)[..] {
                 [] => 1,
                 _ => 4,
             };
-            finds + 1 + ways.len() + 2 + 1
+            finds + 1 + ways.len() + 3 + 1
         };
         let tried = self.tokens.iter().filter(|it| !it.1.is_empty());
         2 + tried.map(of).sum::<usize>()
@@ -1035,6 +1035,13 @@ impl Run {
                     let name = capital(&way.name());
                     let says = format!("{name} is taken one time and refused another.");
                     return Ok(Some(unclear(says, &again)));
+                }
+            }
+            // A server can know the person by the signature, whatever stands before it.
+            if *way == Way::Changed {
+                let (row, given) = self.send_with(asked, it, &Way::Nobodys).await?;
+                if let Some(said) = doubt(way, &Way::Nobodys, given, &row) {
+                    return Ok(Some(said));
                 }
             }
             let refused = format!("a broken one gives {refused}");
