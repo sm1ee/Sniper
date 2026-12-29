@@ -2819,6 +2819,10 @@ mod tests {
                 "",
             ),
         ]);
+        let dots = |dot: &str| {
+            let dots = dot.repeat(8);
+            format!(r#"type="password" name="Password" value="{dots}""#)
+        };
         // What proves that a page sent the form, and what else a page keeps in a
         // field with that word: none is the password.
         for field in [
@@ -2838,6 +2842,15 @@ mod tests {
             r#"type="password" value="p4ssW0rd!" aria-label="Error""#,
             r#"type="password" id="demo-pwd" value="p4ssW0rd!""#,
             r#"type="text" name="wifi_password" value="WLAN-Kennwort*""#,
+            // The dots of a page, as Razor and others write them, and what a
+            // plugin has in place of a password.
+            &dots("&#x2022;"),
+            &dots("&#x25cf;"),
+            &dots("&bull;"),
+            &dots("&bullet;"),
+            &dots("&middot;"),
+            &dots("&#42;"),
+            r##"type="password" name="swpsmtp_smtp_password" value="#easywpsmtpgagpass#""##,
         ] {
             let page = format!("<form method=post><input {field}></form>");
             let found = listed(("GET", "/a", ""), HTML, &page);

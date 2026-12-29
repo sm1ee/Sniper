@@ -4564,12 +4564,14 @@ fn normalize_secret_candidate(value: &str) -> String {
 }
 
 fn secret_candidate_is_masked(value: &str) -> bool {
+    // Razor writes the dots of a mask as `&#x2022;`.
+    let value = entity_decode(value);
     let trimmed = value.trim();
     !trimmed.is_empty()
         && trimmed.len() >= 4
         && trimmed
             .chars()
-            .all(|ch| matches!(ch, '*' | 'x' | 'X' | '•' | '-' | '_' | '.'))
+            .all(|ch| matches!(ch, '*' | 'x' | 'X' | '•' | '●' | '·' | '-' | '_' | '.'))
         // `Gr****77`
         || ["***", "•••"].iter().any(|it| trimmed.contains(it))
 }
@@ -4643,6 +4645,8 @@ fn secret_candidate_is_placeholder(value: &str) -> bool {
         "todo",
         "your_",
         "_here",
+        // What Easy WP SMTP shows in place of the password.
+        "gagpass",
     ];
     // `web_client_secret`: the name of a setting, not its value.
     let names_a_key = [
@@ -9260,15 +9264,18 @@ mod tests {
 
     #[test]
     fn sensitive_scanner_ignores_masked_password_values() {
-        let record = make_record(vec![], vec![], r#"{ "password": "************" }"#, 200);
-        let findings = scan_transaction(&record, &ScannerConfig::default());
+        for dot in ["*", "\u{25cf}", "&#x2022;", "&#8226;", "&bull;"] {
+            let body = format!(r#"{{ "password": "{}" }}"#, dot.repeat(8));
+            let record = make_record(vec![], vec![], &body, 200);
+            let findings = scan_transaction(&record, &ScannerConfig::default());
 
-        assert!(
-            !findings
-                .iter()
-                .any(|finding| finding.title == "Password detected in response"),
-            "masked password placeholders should not be reported as leaked passwords"
-        );
+            assert!(
+                !findings
+                    .iter()
+                    .any(|finding| finding.title == "Password detected in response"),
+                "masked password placeholders should not be reported as leaked passwords: {dot}"
+            );
+        }
     }
 
     #[test]
