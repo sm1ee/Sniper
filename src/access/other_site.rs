@@ -804,6 +804,11 @@ struct Run {
     own: Option<Uuid>,
 }
 
+/// Whether two answers are one, also where they are too short to say whose.
+fn is_alike(one: &Row, other: &Row) -> bool {
+    one.status == other.status && text(one.response.as_ref()) == text(other.response.as_ref())
+}
+
 /// Whether a server turned somebody away, and did not only fail.
 fn is_turned_away(row: &Row) -> bool {
     match row.status {
@@ -1004,7 +1009,8 @@ impl Run {
     /// Whether an answer is the person's own. What changes in theirs by itself is
     /// told by one more of them, a second later: many clocks show no less.
     async fn is_own(&mut self, own: &mut [Row; 2], row: &Row) -> Result<bool, Ended> {
-        let is_same = judged([&own[0], &own[1]], row, false).await.0 == Verdict::Same;
+        let is_same = is_alike(&own[0], row)
+            || judged([&own[0], &own[1]], row, false).await.0 == Verdict::Same;
         let is_told = !Arc::ptr_eq(&own[0], &own[1]);
         if is_same || is_told || row.status != own[0].status {
             return Ok(is_same);
@@ -1166,8 +1172,11 @@ impl Run {
                 true => "gives another answer".to_string(),
                 false => format!("answers {}", status(&row)),
             };
-            let why = why.map_or(String::new(), |why| format!(": {why}"));
-            let mut says = format!("{gets}, and {answers} there{why}.");
+            let mut says = match why {
+                Some(why) if is_alike(&first, &row) => format!("{gets}. {why}."),
+                Some(why) => format!("{gets}, and {answers} there: {why}."),
+                None => format!("{gets}, and {answers} there."),
+            };
             if !without.is_empty() {
                 let without = without.join(", ");
                 says += &format!(" It went without {without}, which a page of another site does not send by itself.");

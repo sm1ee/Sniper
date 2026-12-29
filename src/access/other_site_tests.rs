@@ -1657,6 +1657,21 @@ async fn an_answer_that_only_says_whether_somebody_is_signed_in_is_low() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // With nothing beside it the two cannot be told apart, and no origin more
+    // does that.
+    let site = Site::with(|it| gives(it, r#"{"authenticated":?}"#, "true", "false")).await;
+    let answer = site.tried("/env", &[("cookie", ADA)], Some(NONE)).await;
+    let nothing =
+        "It allows http://{random}.example.net with credentials. The answer says nothing.";
+    assert!(
+        matches(answer["says"].as_str().unwrap(), nothing),
+        "{answer}"
+    );
+    assert_eq!(
+        (&answer["came"], &answer["sent"]),
+        (&json!("unclear"), &json!(4))
+    );
 }
 
 /// Opens a WebSocket, for who may.
