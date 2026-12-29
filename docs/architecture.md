@@ -110,8 +110,9 @@ works.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
   text answers the first in another way than the second. Where a value is read as a
-  path, `/etc/passwd` is asked for, and the file in the answer is the proof. An operator
-  such as `{"$eq":"bob"}` counts beside one that no database knows. Where the
+  path, `/etc/passwd` is asked for, and the file in the answer is the proof. In a
+  sign-in, an operator such as `{"$eq":"bob"}` counts beside one that no database
+  knows. Where the
   answer leads to a value, the proof is that a browser would go to another host, and
   where a header has it, that a line break makes a new header. With OAST on, a value
   that can be an address goes out with one at the OAST server, and a callback shows

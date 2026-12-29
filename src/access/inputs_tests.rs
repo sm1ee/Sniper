@@ -777,7 +777,7 @@ async fn nothing_is_written_in_doubt() {
                 shoes.sort_by_key(|it| it.0);
                 Json(json!(shoes.map(|it| it.1))).into_response()
             },
-            "1 value unclear: the request as it is gets another answer now.",
+            nothing,
         ),
         (
             "an advertisement now and then",
@@ -1394,7 +1394,7 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(
         (told, counts["values"].as_array().unwrap().len()),
-        ([2, 93, 216], 10)
+        ([2, 73, 176], 10)
     );
 
     let id = app.walk("/search?q=shoe", &[]).await;
@@ -1510,7 +1510,7 @@ async fn a_server_that_has_enough_in_the_middle_leaves_what_came_since_unclear()
             }
         }
         // It has forgotten by the time that the check ends.
-        let (answer, _) = has_enough(blocked, 20, 30).await;
+        let (answer, _) = has_enough(blocked, 14, 24).await;
         assert!(answer["says"].as_str().unwrap().contains(why), "{answer}");
     }
 }

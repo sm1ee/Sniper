@@ -81,7 +81,7 @@ async fn told(app: &App, id: Uuid) -> (String, Vec<String>) {
 #[tokio::test]
 async fn an_operator_that_a_database_reads_is_told() {
     let json: (&str, &str, &str) = ("POST", "application/json", LOGIN);
-    let cases: [(&str, (&str, &str, &str), &str, Shop, &str, Severity); 5] = [
+    let cases: [(&str, (&str, &str, &str), &str, Shop, &str); 3] = [
         (
             "a sign-in that gives a new token each time",
             json,
@@ -91,7 +91,6 @@ async fn an_operator_that_a_database_reads_is_told() {
                 None => status(401, "Wrong email or password"),
             },
             r#"email takes an operator: {"$eq":…} gives 200, a wrong value 401"#,
-            Severity::High,
         ),
         (
             "one that has 200 for each",
@@ -102,7 +101,6 @@ async fn an_operator_that_a_database_reads_is_told() {
                 None => Json(json!({ "ok": false, "error": "Wrong" })).into_response(),
             },
             r#"email takes an operator: {"$eq":…} gives another answer than a wrong value"#,
-            Severity::High,
         ),
         (
             "a form, which leads on",
@@ -113,44 +111,20 @@ async fn an_operator_that_a_database_reads_is_told() {
                 None => leads("/login?failed=1"),
             },
             "email takes an operator: email[$eq]=… gives another answer than a wrong value",
-            Severity::High,
-        ),
-        (
-            "an account in a query",
-            ("GET", "text/plain", ""),
-            "/users?email=bob@example.com&v=2",
-            |got, _| match EMAILS
-                .iter()
-                .find(|it| meets(&got["email"], it) == Ok(true))
-            {
-                Some(it) => Json(json!({ "email": it })).into_response(),
-                None => status(404, "Nobody"),
-            },
-            "email takes an operator: email[$eq]=… gives 200, a wrong value 404",
-            Severity::Medium,
-        ),
-        // The error goes out as an answer without a user.
-        (
-            "an app that keeps its errors to itself",
-            ("GET", "text/plain", ""),
-            "/users?email=bob@example.com",
-            |got, _| {
-                let is_it = |it: &&&str| meets(&got["email"], it) == Ok(true);
-                let found: Vec<_> = EMAILS.iter().filter(is_it).collect();
-                Json(json!({ "users": found })).into_response()
-            },
-            "email takes an operator: email[$eq]=… gives another answer than a wrong value",
-            Severity::Medium,
         ),
     ];
-    for (what, (method, kind, body), path, shop, says, severity) in cases {
+    for (what, (method, kind, body), path, shop, says) in cases {
         let app = serve(shop).await;
         let id = asks(&app, method, path, kind, body).await;
         let (all, reacted) = told(&app, id).await;
         assert_eq!(reacted, [says], "{what}: {all}");
         let found = listed(&app).await;
         let found: Vec<_> = found.iter().map(|it| (&*it.title, &it.severity)).collect();
-        assert_eq!(found, [("email takes an operator", &severity)], "{what}");
+        assert_eq!(
+            found,
+            [("email takes an operator", &Severity::High)],
+            "{what}"
+        );
     }
 }
 
@@ -244,17 +218,12 @@ async fn no_operator_is_told_in_doubt() {
         }),
     ];
     for (what, shop) in cases {
-        for (method, path, kind, body) in [
-            ("GET", "/users?email=bob@example.com", "text/plain", ""),
-            ("POST", "/login", JSON, LOGIN),
-        ] {
-            let app = serve(shop).await;
-            let id = asks(&app, method, path, kind, body).await;
-            let (says, reacted) = told(&app, id).await;
-            eprintln!("{what}: {says}");
-            assert!(reacted.is_empty(), "{what}: {reacted:?}");
-            assert!(listed(&app).await.is_empty(), "{what}");
-        }
+        let app = serve(shop).await;
+        let id = asks(&app, "POST", "/login", JSON, LOGIN).await;
+        let (says, reacted) = told(&app, id).await;
+        eprintln!("{what}: {says}");
+        assert!(reacted.is_empty(), "{what}: {reacted:?}");
+        assert!(listed(&app).await.is_empty(), "{what}");
     }
 }
 
@@ -408,41 +377,22 @@ async fn no_operator_goes_out_where_it_can_change_more_than_one_row() {
         ),
         ("GET", "/?id=u3", JSON, ""),
         ("GET", "/users/%EC%82%AD%EC%A0%9C?id=u3", JSON, ""),
-    ];
-    let mut went = Vec::new();
-    for case in cases {
-        if goes_out(case, None).await {
-            went.push(format!("{case:?}"));
-        }
-    }
-    let search = ("POST", "/api/orders/search", JSON, id);
-    for header in [
-        ("X-HTTP-Method-Override", "DELETE"),
-        ("x-http-method", "PATCH"),
-        ("X-Method-Override", "ZAP"),
-        ("SOAPAction", "\"urn:Zap\""),
-        ("next-action", "7f3a9c"),
-    ] {
-        if goes_out(search, Some(header)).await {
-            went.push(format!("{header:?}"));
-        }
-    }
-    assert!(went.is_empty(), "{went:#?}");
-}
-
-#[tokio::test]
-async fn an_operator_goes_out_where_a_request_reads_or_signs_in() {
-    let id = r#"{"id":"b7"}"#;
-    let cases = [
-        ("POST", "/api/login", JSON, LOGIN),
-        ("POST", "/login.do", FORM, "userId=mark&userPw=s3"),
+        // Three lists of words were not enough: each of these changed twenty rows for one.
+        ("GET", "/admin/user/status?id=u3&value=0", JSON, ""),
+        ("GET", "/admin/bonus?user=u3&points=100", JSON, ""),
+        ("GET", "/admin/user/hapus?id=u3", JSON, ""),
+        ("GET", "/cart/minus?item=u3", JSON, ""),
+        ("GET", "/invoices?void=1&id=u3", JSON, ""),
+        ("GET", "/orders?id=u3&event=capture", JSON, ""),
+        ("GET", "/api/getOtp?phone=u3", JSON, ""),
+        ("GET", "/orders/%EA%B2%B0%EC%A0%9C/list?id=u3", JSON, ""),
         (
             "POST",
-            "/auth/signin",
-            FORM,
-            "email=mark@example.com&password=Reset7&submit=Submit&action=login",
+            "/users/search",
+            JSON,
+            r#"{"id":"u3","bulk":"decline"}"#,
         ),
-        ("POST", "/v1/auth", JSON, LOGIN),
+        // So what seems to read gets none either.
         ("GET", "/users?id=b7", JSON, ""),
         ("GET", "/api/v2/user?id=b7&lang=en", JSON, ""),
         ("GET", "/user.php?id=b7", JSON, ""),
@@ -467,19 +417,44 @@ async fn an_operator_goes_out_where_a_request_reads_or_signs_in() {
             r#"{"method":"users.get","id":"b7"}"#,
         ),
     ];
+    let mut went = Vec::new();
+    for case in cases {
+        if goes_out(case, None).await {
+            went.push(format!("{case:?}"));
+        }
+    }
+    let login = ("POST", "/api/login", JSON, LOGIN);
+    for header in [
+        ("X-HTTP-Method-Override", "DELETE"),
+        ("x-http-method", "PATCH"),
+        ("X-Method-Override", "ZAP"),
+        ("SOAPAction", "\"urn:Zap\""),
+        ("next-action", "7f3a9c"),
+    ] {
+        if goes_out(login, Some(header)).await {
+            went.push(format!("{header:?}"));
+        }
+    }
+    assert!(went.is_empty(), "{went:#?}");
+}
+
+#[tokio::test]
+async fn an_operator_goes_out_where_a_request_signs_in() {
+    let cases = [
+        ("POST", "/api/login", JSON, LOGIN),
+        ("POST", "/login.do", FORM, "userId=mark&userPw=s3"),
+        (
+            "POST",
+            "/auth/signin",
+            FORM,
+            "email=mark@example.com&password=Reset7&submit=Submit&action=login",
+        ),
+        ("POST", "/v1/auth", JSON, LOGIN),
+    ];
     let mut stayed = Vec::new();
     for case in cases {
         if !goes_out(case, None).await {
             stayed.push(format!("{case:?}"));
-        }
-    }
-    let search = ("POST", "/api/orders/search", JSON, id);
-    for header in [
-        ("X-HTTP-Method-Override", "GET"),
-        ("Sec-Fetch-Mode", "cors"),
-    ] {
-        if !goes_out(search, Some(header)).await {
-            stayed.push(format!("{header:?}"));
         }
     }
     assert!(stayed.is_empty(), "{stayed:#?}");
@@ -487,19 +462,19 @@ async fn an_operator_goes_out_where_a_request_reads_or_signs_in() {
 
 #[tokio::test]
 async fn the_requests_for_it_are_counted() {
-    let router = axum::Router::new().fallback(|uri: Uri| async move {
-        let asks = percent_decode(&uri.to_string());
+    let router = axum::Router::new().fallback(|body: String| async move {
+        let asks = percent_decode(&body);
         let sign = asks.matches(['\'', '"', '\\']).count();
         match () {
             () if sign > 0 => status(500, &"no ".repeat(sign)),
-            () if asks.ends_with("[$eq]=1002") => page("All".into()),
-            () if asks.ends_with("/1002") || asks == "/items?q=1002" => page(String::new()),
+            () if asks.starts_with("id[$eq]=1002&") => page("All".into()),
+            () if asks.starts_with("id=1002&") => page(String::new()),
             () => page("None".into()),
         }
     });
     let app = App::with(router).await;
-    let id = app.walk("/items?q=1002", &[]).await;
-    let answer = run(&app, id, json!({})).await.unwrap();
+    let id = asks(&app, "POST", "/login", FORM, "id=1002&password=s3").await;
+    let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
     assert_eq!(answer["says"], "1 of 1 value reacted.", "{answer}");
     // Twice as it is, all that a value takes, and eight times at the end or less.
     let most = 2 + MOST_FOR_A_VALUE + MOST_FOR_AN_OPERATOR;
@@ -513,23 +488,17 @@ async fn the_requests_for_it_are_counted() {
 // Whatever a request does, `$eq` does it to what the captured one named.
 #[tokio::test]
 async fn no_operator_finds_more_than_the_captured_request() {
-    let shop: Shop = |got, _| {
-        let found = EMAILS
-            .iter()
-            .filter(|it| meets(&got["email"], it) == Ok(true));
-        Json(json!({ "users": found.collect::<Vec<_>>() })).into_response()
-    };
-    for (path, body) in [
-        ("/api/login", LOGIN),
-        ("/users/search", r#"{"email":"bob@example.com"}"#),
-    ] {
-        let app = serve(shop).await;
-        let id = asks(&app, "POST", path, JSON, body).await;
-        let (says, reacted) = told(&app, id).await;
-        assert_eq!(reacted.len(), 1, "{path}: {says}");
-        for (row, _) in app.sent().await {
-            let answer = row.response.unwrap().body_preview;
-            assert!(!answer.contains(EMAILS[0]), "{path}: {answer}");
-        }
+    let app = serve(|got, _| {
+        let is_it = |it: &&&str| meets(&got["email"], it) == Ok(true);
+        let found: Vec<_> = EMAILS.iter().filter(is_it).collect();
+        Json(json!({ "users": found })).into_response()
+    })
+    .await;
+    let id = asks(&app, "POST", "/api/login", JSON, LOGIN).await;
+    let (says, reacted) = told(&app, id).await;
+    assert_eq!(reacted.len(), 1, "{says}");
+    for (row, _) in app.sent().await {
+        let answer = row.response.unwrap().body_preview;
+        assert!(!answer.contains(EMAILS[0]), "{answer}");
     }
 }

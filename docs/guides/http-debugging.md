@@ -1041,7 +1041,7 @@ the user is tried, and nothing goes out when the captured one was refused. For e
 | `/*x*/` and `/x*/` behind any other value | The server steps over a comment, as in `ORDER BY` |
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
-| `{"$eq":"bob"}` in place of `"bob"` in JSON, `name[$eq]=bob` in a query or a form | A document database such as MongoDB reads it as an operator: it finds what `bob` does, and a wrong value does not |
+| `{"$eq":"bob"}` in place of `"bob"` in JSON, `name[$eq]=bob` in a query or a form, in a sign-in alone | A document database such as MongoDB reads it as an operator: it finds what `bob` does, and a wrong value does not |
 | `<`, `"` and `'` | They come back in the page unescaped |
 | `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
 | An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
@@ -1060,12 +1060,11 @@ statuses, **Retest** works too, and a later check that finds the fault again put
 written.
 
 An operator counts only where `$zz`, which no database knows, gets another answer, and
-`$eq` with a wrong value the same as that value. In a sign-in it is a High finding, since
-an operator such as `$ne` signs in without the value, and elsewhere a Medium one. Sniper sends
-no `$ne`, which means each row but one. `$eq` goes out only in a GET or POST that says that it
-reads, by a path such as `/users`, `/user/list` or `/orders/search`, and in a sign-in with a
-password. It does not go out in GraphQL, or where a word of the path, of a name or of a value
-can change or send something, such as `delete_user`, `ban` or `action=close`.
+`$eq` with a wrong value the same as that value. It goes out only in the name of the user
+in a sign-in with a password, by a path such as `/login`, and the finding is High, since an
+operator such as `$ne` signs in without the name. In no other request does Sniper try one:
+an app that wants a text can drop a filter that is none, and a request that closes one account
+closes all of them. To try it elsewhere, write `name[$eq]=bob` in Replay.
 
 A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
 says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up

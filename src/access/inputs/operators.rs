@@ -12,16 +12,6 @@ use crate::access::params::ACTS;
 pub(super) const MOST_FOR_AN_OPERATOR: usize = 4;
 /// What the answer to the value with letters behind it is told as.
 pub(super) const WRONG: &str = "a wrong value";
-/// Words that say that a request only reads, where they lead.
-const READS: [&str; 11] = [
-    "browse", "count", "exists", "fetch", "filter", "find", "get", "list", "lookup", "query",
-    "search",
-];
-/// What a GET shows, beside all that is in the plural.
-const THINGS: [&str; 12] = [
-    "account", "article", "category", "customer", "detail", "info", "item", "member", "person",
-    "product", "profile", "user",
-];
 /// Words that change or send something, or the beginning of one, beside those of `ACTS`.
 const CHANGES: [&str; 98] = [
     "abandon",
@@ -158,38 +148,26 @@ const CHANGES_NOTHING: [&str; 16] = [
 ];
 
 impl CheckInputs {
-    /// Whether an operator can go out. An app that wants a text can drop the filter for an
-    /// object, and then it finds each row. So only where all that the request says is known
-    /// to read, or to sign in: no list of what deletes, blocks or sends is ever complete.
+    /// Whether an operator can go out: only in a sign-in with a password. An app that wants
+    /// a text can drop the filter for an object, and then it finds each row. What a request
+    /// does with the rows that it finds, its words do not tell: `/user/status?id=3&value=0`
+    /// closes an account. A sign-in lets in one of them, whichever it is.
     pub(super) fn takes_operators(request: &EditableRequest) -> bool {
-        let (parts, Some(said)) = (parts(request), said(request)) else {
+        let is_one = matches!(&*request.method, "GET" | "HEAD" | "POST") && signs_in(request);
+        let Some(said) = said(request).filter(|_| is_one) else {
             return false;
-        };
-        let (signs_in, last) = (signs_in(request), parts.last());
-        let is_known = match &*request.method {
-            "GET" | "HEAD" => last.is_some_and(|it| shows(it)),
-            "POST" => last.is_some_and(|it| looks_up(it)),
-            _ => return false,
         };
         // The button of a form has a name too.
         let changes = |text: &str| {
-            let is_button = |it: &str| signs_in && it == "submit";
-            words_in(text).any(|it| acts(&it) && !is_button(&it))
+            words_in(text).any(|it| acts(&it) && it != "submit")
                 || CHANGES_ABROAD.iter().any(|it| text.contains(it))
         };
-        let reads = |value: &str| {
-            let does = words_in(value).any(|it| READS.contains(&&*it));
-            does || signs_in && signs_in_on(value)
-        };
-        let is_who = |name: &str| signs_in && names_the_user(name);
         let is_harmless = |(name, value): &(String, String)| {
             !changes(name)
-                && (says_nothing(name, value) || is_who(name) || !changes(value))
-                && (!chooses(name) || reads(value))
+                && (says_nothing(name, value) || names_the_user(name) || !changes(value))
+                && (!chooses(name) || signs_in_on(value))
         };
-        (is_known || signs_in)
-            && !parts.iter().any(|it| changes(it))
-            && said.iter().all(is_harmless)
+        !parts(request).iter().any(|it| changes(it)) && said.iter().all(is_harmless)
     }
 }
 
@@ -295,30 +273,6 @@ fn says_nothing(name: &str, value: &str) -> bool {
     is_secret(name, value) || is_a_code_or_key(name) || is_an_id(value) || value.contains('@')
 }
 
-/// Whether the last part of a path only shows what it names: `users`, `userList`.
-fn shows(part: &str) -> bool {
-    let is_a_plural = |it: &str| it.len() > 3 && it.ends_with('s') && !it.ends_with("ss");
-    let is_known = |it: String| {
-        let it = &&*it;
-        READS.contains(it) || THINGS.contains(it) || is_a_plural(it)
-    };
-    leads(part) || part.is_ascii() && words_in(part).all(is_known)
-}
-
-/// The same for a POST. A `todo-list` gets one more.
-fn looks_up(part: &str) -> bool {
-    leads(part) || shows(part) && words_in(part).last().is_some_and(|it| it == "search")
-}
-
-/// `findOrders`, and not `find-and-modify`.
-fn leads(part: &str) -> bool {
-    let does_more = |it: String| matches!(&*it, "and" | "or" | "then");
-    let first = words_in(part).next();
-    first.is_some_and(|it| READS.contains(&&*it))
-        && part.is_ascii()
-        && !words_in(part).any(does_more)
-}
-
 impl Input {
     /// The request with an operator in place of the value, and how that is written: the
     /// value can be long, and somebody's name.
@@ -405,20 +359,16 @@ impl Run {
                 return Ok(Some(Judged::Unclear(self.asker.unclear())));
             }
         }
-        let (severity, why) = match signs_in(&request.request) {
-            true => (
-                Severity::High,
-                "The app hands the value to its database as it came, so an operator such \
-                 as $ne signs in without it.",
-            ),
-            false => (
-                Severity::Medium,
-                "The app hands the value to its database as it came, so an operator such \
-                 as $ne finds what has another value.",
-            ),
-        };
+        let why = "The app hands the value to its database as it came, so an operator such \
+                   as $ne signs in without it.";
         let title = format!("{} takes an operator", input.name);
-        let found = self.found(title, severity, why, (&written, shown), (WRONG, wrong));
+        let found = self.found(
+            title,
+            Severity::High,
+            why,
+            (&written, shown),
+            (WRONG, wrong),
+        );
         Ok(Some(found.await))
     }
 }
