@@ -228,7 +228,8 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
             };
         }
         return Err(
-            "This is no HAR file, API definition, GraphQL schema or Postman collection.".into(),
+            "This is no HAR file, Burp XML, API definition, GraphQL schema or Postman collection."
+                .into(),
         );
     };
     if requests.size > MAX_ROW_BYTES {
@@ -548,11 +549,11 @@ mod tests {
             ),
             (
                 "{\"a\":1}",
-                "This is no HAR file, API definition, GraphQL schema or Postman collection.",
+                "This is no HAR file, Burp XML, API definition, GraphQL schema or Postman collection.",
             ),
             (
                 "Some notes.",
-                "This is no HAR file, API definition, GraphQL schema or Postman collection.",
+                "This is no HAR file, Burp XML, API definition, GraphQL schema or Postman collection.",
             ),
             ("\u{1}\0", "This file is neither XML, JSON nor YAML: "),
             (
