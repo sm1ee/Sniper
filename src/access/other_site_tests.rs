@@ -1136,6 +1136,142 @@ async fn which_cookie_has_to_go_along() {
     );
 }
 
+/// A name does not say whether the app needs a cookie: the answer without the
+/// ones that stay does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cookie_that_the_app_needs_has_to_go_along_whatever_its_name() {
+    /// The data for a request with all of these cookies.
+    fn needs(asked: &Asked, all: &[&str]) -> Response {
+        let sent = asked.header("cookie");
+        let has = |it: &&str| sent.split("; ").any(|sent| sent == *it);
+        let answer = match (all.iter().all(has), sent.contains(all[0])) {
+            (true, _) => (StatusCode::OK, r#"{"id":1042,"email":"ada@example.com"}"#),
+            (_, true) => (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"pick an organisation"}"#,
+            ),
+            _ => (StatusCode::UNAUTHORIZED, r#"{"error":"sign in"}"#),
+        };
+        (allowed(asked.origin(), "true"), answer).into_response()
+    }
+    const ORG: &str = "sid=3f9a8b7c6d5e4f3a2b1c; org=acme";
+    const ALONG: &str = "org=acme; Secure; SameSite=None";
+    const STAYS: &str = "org=acme; SameSite=Lax";
+    const ANY: &str = "Any site can read this answer with the person's cookies: it allows http://{random}.example.net with credentials.";
+    const BELOW: &str = "A page on another subdomain can read this answer with the person's cookies: it allows http://{random}.example.com with credentials.";
+    let is_lax = |name: &str| {
+        format!("{BELOW} The cookie {name} is SameSite=Lax, so a browser does not send it from another site.")
+    };
+    let is_unknown = |names: &str| {
+        format!("{ANY} HTTP has no Set-Cookie of {names}, so whether a browser sends it from another site is not known.")
+    };
+    let table: [(&str, Shop, &str, &[&str], &str, String, usize); 8] = [
+        (
+            "a needed one that stays",
+            |it| needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c", "org=acme"]),
+            ORG,
+            &[NONE, STAYS],
+            "low",
+            is_lax("org"),
+            6,
+        ),
+        (
+            "the session under a plain name, beside the number of the person",
+            |it| needs(it, &["s=17.ada"]),
+            "s=17.ada; user_id=17",
+            &[
+                "s=17.ada; SameSite=Lax",
+                "user_id=17; Secure; SameSite=None",
+            ],
+            "low",
+            is_lax("s"),
+            6,
+        ),
+        (
+            "one that stays and that nobody asks for",
+            |it| needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c"]),
+            "sid=3f9a8b7c6d5e4f3a2b1c; theme=dark",
+            &[NONE, "theme=dark; SameSite=Lax"],
+            "high",
+            ANY.to_string(),
+            5,
+        ),
+        (
+            "both go along",
+            |it| needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c", "org=acme"]),
+            ORG,
+            &[NONE, ALONG],
+            "high",
+            ANY.to_string(),
+            4,
+        ),
+        // The same data each time, and the second that it is.
+        (
+            "one that stays, beside a clock",
+            |it| {
+                let answer = needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c"]);
+                let body = format!(
+                    r#"{{"id":1042,"email":"ada@example.com","at":{}}}"#,
+                    Utc::now().timestamp()
+                );
+                match answer.status() {
+                    StatusCode::OK => (allowed(it.origin(), "true"), body).into_response(),
+                    _ => answer,
+                }
+            },
+            "sid=3f9a8b7c6d5e4f3a2b1c; theme=dark",
+            &[NONE, "theme=dark; SameSite=Lax"],
+            "high",
+            ANY.to_string(),
+            0,
+        ),
+        // A script of the page can have set them, and Chrome takes those as Lax.
+        (
+            "nothing says how a needed one was set",
+            |it| needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c", "org=acme"]),
+            "sid=3f9a8b7c6d5e4f3a2b1c; org=acme; theme=dark",
+            &[NONE],
+            "medium",
+            is_unknown("org, theme"),
+            5,
+        ),
+        (
+            "the same, beside one that stays and is not needed",
+            |it| needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c", "org=acme"]),
+            "sid=3f9a8b7c6d5e4f3a2b1c; org=acme; theme=dark",
+            &[NONE, "theme=dark; SameSite=Lax"],
+            "medium",
+            is_unknown("org"),
+            6,
+        ),
+        (
+            "nothing says it of one that nobody asks for",
+            |it| needs(it, &["sid=3f9a8b7c6d5e4f3a2b1c"]),
+            "sid=3f9a8b7c6d5e4f3a2b1c; _ga=GA1.2.3.4",
+            &[NONE],
+            "high",
+            ANY.to_string(),
+            5,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, shop, sent, set, severity, says, count) in table {
+        let site = Site::with(shop).await;
+        for set in set {
+            site.captured("/login", &[], Some(set)).await;
+        }
+        let answer = site.tried("/api/me", &[("cookie", sent)], None).await;
+        let said = answer["says"].as_str().unwrap();
+        let is_right = matches(said, &says) && answer["severity"] == severity;
+        // How many depends on when a second begins.
+        if !is_right || count > 0 && answer["sent"] != count {
+            let (severity, sent) = (&answer["severity"], &answer["sent"]);
+            wrong.push(format!("{name}: {severity}, {sent} sent: {said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The passive scan sees the same header in the rows of the check, and says
 /// nothing more of it, also after a rescan.
 #[tokio::test(flavor = "multi_thread")]

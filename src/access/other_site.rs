@@ -665,12 +665,24 @@ impl Plan {
         serde_json::json!((self.request.source_transaction_id, &self.sign_in))
     }
 
-    /// The most requests that go out: it as it is first and last, once signed
-    /// out, one for each origin and one as a script, and one more without the
-    /// cookies that a browser holds back.
+    /// The most requests that go out: it as it is first and last, and once more
+    /// where the answer changes by itself, once signed out, one for each origin
+    /// and one as a script, and those without the cookies that may stay.
     pub(crate) fn sends(&self) -> usize {
-        self.origins.len() + usize::from(self.is_script) + 4
+        let [held, unsure] = may_stay(&self.cookies).map(|it| usize::from(!it.is_empty()));
+        self.origins.len() + usize::from(self.is_script) + 4 + held + unsure
     }
+}
+
+/// The cookies that a browser holds back, one that signs in first, and those of
+/// which HTTP says nothing. A name that signs in says enough: without that one
+/// nobody gets the data.
+fn may_stay(cookies: &[Cookie]) -> [Vec<Cookie>; 2] {
+    let all = |stays: fn(&Cookie) -> bool| cookies.iter().filter(move |it| stays(it)).cloned();
+    let mut held: Vec<_> = all(|it| matches!(it.goes, Goes::Held(_))).collect();
+    held.sort_by_key(|it| !it.signs_in);
+    let unsure = all(|it| it.goes == Goes::Unknown && !it.signs_in);
+    [held, unsure.collect()]
 }
 
 // ── The run ──
@@ -899,6 +911,21 @@ impl Run {
         })
     }
 
+    /// Whether an answer is the person's own. What changes in theirs by itself is
+    /// told by one more of them, a second later: many clocks show no less.
+    async fn is_own(&mut self, own: &mut [Row; 2], row: &Row) -> Result<bool, Ended> {
+        let is_same = judged([&own[0], &own[1]], row, false).await.0 == Verdict::Same;
+        let is_told = !Arc::ptr_eq(&own[0], &own[1]);
+        if is_same || is_told || row.status != own[0].status {
+            return Ok(is_same);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if let Ok(again) = self.send_as_it_is().await? {
+            own[1] = again;
+        }
+        Ok(judged([&own[0], &own[1]], row, false).await.0 == Verdict::Same)
+    }
+
     async fn send_from(
         &mut self,
         how: How,
@@ -955,28 +982,48 @@ impl Run {
             let says = format!("None of {count} origins of another site {what}.");
             return Ok(Said::new(Came::NotFound, says));
         };
-        let signs_in = self.plan.cookies.iter().filter(|it| it.signs_in);
-        let signs_in: Vec<Cookie> = signs_in.cloned().collect();
-        let mut left: Vec<&Cookie> = signs_in.iter().collect();
-        if origin.is_same_site {
+        let cookies = match origin.is_same_site {
             // They all go along from there.
-            left.clear();
-        }
-        let held = left.iter().find(|it| matches!(it.goes, Goes::Held(_)));
-        if let Some(held) = held.copied() {
-            let all = self.plan.cookies.iter();
-            let kept = all.filter(|it| matches!(it.goes, Goes::Held(_)));
-            let kept: HashSet<String> = kept.map(|it| it.name.clone()).collect();
-            left.retain(|it| !kept.contains(&it.name));
-            let mut is_enough = false;
-            if !left.is_empty() {
-                let has = |name: &str| !kept.contains(name);
-                let (its, _) = self.send_from(how, origin, has).await?;
-                let is_same = judged([&first, &first], &its, false).await.0 == Verdict::Same;
-                is_enough = is_same && gets(how, &its, origin).is_some();
-                row = if is_enough { its } else { row };
+            true => Vec::new(),
+            false => self.plan.cookies.clone(),
+        };
+        let mut open = cookies
+            .iter()
+            .find(|it| it.signs_in && it.goes == Goes::Unknown);
+        // The app can need one whose name says nothing, and its answer tells.
+        let [held, unsure] = may_stay(&cookies);
+        let names = |all: &[Cookie]| all.iter().map(|it| it.name.clone()).collect::<Vec<_>>();
+        let unknown = Cookie {
+            name: names(&unsure).join(", "),
+            signs_in: false,
+            goes: Goes::Unknown,
+        };
+        let mut own = [Arc::clone(&first), Arc::clone(&first)];
+        let mut enough = None;
+        for (stays, needs) in [
+            ([&held[..], &unsure].concat(), None),
+            (held.clone(), Some(&unknown)),
+        ] {
+            let stays = names(&stays);
+            let has = |name: &str| !stays.iter().any(|it| it == name);
+            // Nobody is signed in by what is left, or it is the same once more.
+            let is_nobody = !cookies.iter().any(|it| it.signs_in && has(&it.name));
+            if stays.is_empty() || is_nobody || needs.is_some() && unsure.is_empty() {
+                continue;
             }
-            if !is_enough {
+            let (its, _) = self.send_from(how, origin, has).await?;
+            if gets(how, &its, origin).is_some() && self.is_own(&mut own, &its).await? {
+                enough = Some((its, needs));
+                break;
+            }
+        }
+        match (enough, held.first()) {
+            (Some((its, needs)), _) => {
+                row = its;
+                open = open.or(needs);
+            }
+            (None, None) => open = open.or(Some(&unknown).filter(|_| !unsure.is_empty())),
+            (None, Some(held)) => {
                 let says = held.says().unwrap_or_default();
                 let says = format!("{}.{says}", capital(&got));
                 let said = Said::new(Came::NotFound, says).by(&row);
@@ -990,7 +1037,7 @@ impl Run {
                 let Some(its) = gets(how, &row, below) else {
                     return Ok(said);
                 };
-                (origin, got, left) = (below, its, vec![held]);
+                (origin, got, open) = (below, its, Some(held));
             }
         }
         let last = match self.send_as_it_is().await? {
@@ -1034,7 +1081,6 @@ impl Run {
             }
             false => ("read this answer", String::new()),
         };
-        let open = left.iter().find(|it| it.goes != Goes::Along);
         let severity = match (origin.whose, open) {
             (Whose::Subdomain | Whose::Http, _) => Severity::Low,
             (_, Some(_)) => Severity::Medium,

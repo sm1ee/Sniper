@@ -960,10 +960,12 @@ found when the handshake opens for another site, and signed out it does not. Onl
 handshake goes out, and the connection ends before any frame. One that opens signed out
 as well is public, or it signs in by its address or its first message.
 
-A browser has to send the cookie, too. Sniper reads that from its `Set-Cookie` in HTTP
-history: with `SameSite=Lax`, `Strict` or none, or `Partitioned`, a browser does not send
-it from another site, and at most a subdomain is left. When HTTP history has no
-`Set-Cookie` of it, the result says so, and the finding is Medium.
+A browser has to send the cookies that the answer needs, too. Sniper reads that from
+their `Set-Cookie` in HTTP history: with `SameSite=Lax`, `Strict` or none, or
+`Partitioned`, a browser does not send one from another site. The request then goes out
+without it, and when the data does not come, at most a subdomain is left. When HTTP
+history has no `Set-Cookie` of a needed one, the result says so, and the finding is
+Medium.
 
 A request that signs in by a header such as `Authorization` alone is not sent: a browser
 adds none by itself. A 429 or 503 ends the check. The **⋯** menu of a CORS finding has
