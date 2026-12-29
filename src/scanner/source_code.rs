@@ -3,7 +3,7 @@
 //! And the files of the system, or the output of a command, that a request got
 //! out of it.
 
-use std::{borrow::Cow, cell::LazyCell, collections::HashSet, ops::Range, sync::LazyLock};
+use std::{cell::LazyCell, collections::HashSet, ops::Range, sync::LazyLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -25,6 +25,25 @@ const A_FILE: &str =
 /// And one that runs a command.
 const A_COMMAND: &str = r"[;|&`\n]|\$\(|^\s*(?:/usr/bin/)?id\s*$";
 const AN_EXPRESSION: &str = r"\{\{|\{%|[$#*@]\{|<%|__";
+/// The name of a command, at the start of a value or behind a sign that ends
+/// the one before.
+const A_COMMAND_BY_NAME: &str = r"(?i)(?:^|[;|&`\n]|\$\()\s*(?:/[\w/]+/)?(?:cmd(?:\.exe)? +/c +)?(?:id|ls|dir|cat|type|whoami|uname|ver|ps|netstat|ss|env|printenv|set|ip|ipconfig|ifconfig|systeminfo|hostname|pwd|net|tasklist|powershell|sh|bash)\b";
+/// A folder of the system, by its whole path or out of another one.
+const A_SYSTEM_FOLDER: &str = r"(?i)^(?:file:/+)?/?(?:etc|proc)/|^file:/|^[a-z]:[/\\]|\.\.[/\\](?:.*[/\\])?(?:etc|proc|var|usr|root|home|windows|winnt)[/\\]";
+/// The address at which a cloud tells a server about itself, as it is also
+/// written.
+const A_CLOUD: &str =
+    r"(?i)169\.254\.|metadata\.\w+\.|100\.100\.100\.200|2852039166|0xa9fea9fe|a9fe:a9fe|fd00:ec2";
+/// An address that only the server reaches, as a URL or with its port: a
+/// private one, itself, or a name without a domain.
+const AN_ADDRESS_INSIDE: &str = r"(?i)(?:://(?:[^/@]*@)?|^)(?:(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|0)\.[\d.]+|0x[0-9a-f]+|localhost|\[[0-9a-f:.]+\]):\d|://(?:[^/@]*@)?(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|0)\.\d|(?:https?|gopher|dict|ftp|tcp|ldap)://(?:[^/@]*@)?(?:[\w-]+|\[[0-9a-f:.]+\])(?:[:/]|$)";
+
+const CLOUD: &str = "Metadata of a cloud server in response";
+const CLOUD_IS: &str = "The server asked its cloud what it is, at an address of the request, and the answer has it (SSRF). The same address gives out the keys that the server signs in to the cloud with.";
+const SYSTEM_FILE: &str = "File of the system in response";
+const SYSTEM_FILE_IS: &str = "This is a file of the server's system. Whatever gave it reads any file that the app can: look for its settings, and for its source code.";
+const COMMAND: &str = "Output of a command in response";
+const COMMAND_IS: &str = "The server ran a command that the request sent.";
 
 /// What only a file of the system has, or a command prints: the title, a text
 /// that each of them has, how it looks, what in a request asks for it, whether
@@ -96,6 +115,161 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             false,
             "The server took a value for a template, and the answer has an object of Python that the expression in it asked for. Such an expression can run commands.",
         ),
+        // The names below a folder, each in a line or a tag of its own.
+        (
+            CLOUD,
+            &["instance-id", "vendor-data", "service-accounts/", "cpu-platform"],
+            r"((?:instance-id|vendor-data|service-accounts/|cpu-platform)(?:\s*(?:\n|<[^>\n]{1,40}>))+\s*[a-z][a-z0-9_-]*/?)\s*(?:\n|<|\z)",
+            A_CLOUD,
+            false,
+            CLOUD_IS,
+        ),
+        (
+            CLOUD,
+            &[
+                "AWS-HMAC",
+                "azEnvironment",
+                "compartmentId",
+                "droplet_id",
+                "instanceId",
+                "launch_index",
+                "machineType",
+                "management.azure.com",
+                "serviceAccounts",
+                "vmId",
+                "ya29.",
+            ],
+            r#"(AWS-HMAC|(?:azEnvironment|compartmentId|droplet_id|instanceId|launch_index|machineType|resource|serviceAccounts|vmId)(?:"|&quot;|&#34;)\s*:\s*[^\s,}<]{1,60}|access_token(?:"|&quot;|&#34;)\s*:\s*(?:"|&quot;|&#34;)ya29\.)"#,
+            A_CLOUD,
+            false,
+            CLOUD_IS,
+        ),
+        // What a server runs when it starts, which has its passwords.
+        (
+            CLOUD,
+            &["#cloud-config", "#!/bin/", "#! /bin/"],
+            r#"(?:\A|[\n>"])\s*(#cloud-config\b|#! ?/bin/[a-z]+)"#,
+            A_CLOUD,
+            false,
+            CLOUD_IS,
+        ),
+        (
+            "Answer of an internal service in response",
+            &[
+                "ConfigMapList",
+                "ImageID",
+                "MinAPIVersion",
+                "NamespaceList",
+                "NodeList",
+                "PodList",
+                "SecretList",
+                "ServiceList",
+                "You Know, for Search",
+                "redis_version:",
+                "-ERR ",
+                "SSH-2.0-",
+                "STAT pid ",
+                "_native_password",
+                "caching_sha2_password",
+                "# HELP ",
+                "hudson.model.",
+                "etcdserver",
+                "rabbitmq_version",
+                "couchdb",
+                " ESMTP",
+            ],
+            r#"(kind(?:"|&quot;|&#34;)\s*:\s*(?:"|&quot;|&#34;)(?:ConfigMap|Namespace|Node|Pod|Secret|Service)List|ImageID(?:"|&quot;|&#34;)\s*:\s*(?:"|&quot;|&#34;)sha256:|MinAPIVersion|You Know, for Search|redis_version:[\d.]+|-ERR (?:wrong number|unknown command)|SSH-2\.0-[\w.]+|STAT pid \d+|mysql_native_password|caching_sha2_password|# HELP [a-z_]+|hudson\.model\.\w+|etcdserver|rabbitmq_version|couchdb(?:"|&quot;|&#34;)\s*:\s*(?:"|&quot;|&#34;)Welcome|220 [\w.-]+ ESMTP)"#,
+            AN_ADDRESS_INSIDE,
+            false,
+            "The server asked an address of the request that only it reaches, and the answer has what a service there says (SSRF). Such a service often asks for no password.",
+        ),
+        (
+            SYSTEM_FILE,
+            &["local_address rem_address"],
+            r"(sl\s+local_address rem_address\s+st)",
+            A_FILE,
+            true,
+            "This is /proc/net/tcp, the ports that are open on the server and who is connected. Whatever gave it reads any file that the app can: look for its settings, and for its source code.",
+        ),
+        (
+            SYSTEM_FILE,
+            &[
+                "127.0.0.1\t",
+                "127.0.0.1 ",
+                " r-xp ",
+                "PRETTY_NAME=",
+                "MemTotal:",
+                "VmPeak:",
+                "nameserver ",
+                "Linux version ",
+                "proc /proc proc",
+                "root:x:0:",
+            ],
+            r"(127\.0\.0\.1[ \t]+localhost\b|[0-9a-f]{6,16}-[0-9a-f]{6,16} r-xp [0-9a-f]{8}|PRETTY_NAME=[^\n<]{1,80}|(?:MemTotal|VmPeak):\s+\d+ kB|nameserver [0-9a-f.:]+|Linux version \d[\w.-]*|proc /proc proc|root:x:0:[\w,]*\n)",
+            A_SYSTEM_FOLDER,
+            false,
+            SYSTEM_FILE_IS,
+        ),
+        // Any other says in its first lines what it is. A style has `#id`.
+        (
+            SYSTEM_FILE,
+            &["# "],
+            r"(?:\A|[\n>])[ \t]*(# +[A-Za-z/][^\n<{]{4,80})",
+            A_SYSTEM_FOLDER,
+            false,
+            SYSTEM_FILE_IS,
+        ),
+        // By its form: the words are those of the server's language. Here the
+        // first two entries of a folder in Windows.
+        (
+            COMMAND,
+            &["<DIR>", "<REP>", "&lt;DIR&gt;", "&lt;REP&gt;"],
+            r"(\d{2,4}[-./]\d{2}[-./]\d{2,4}[^\n<]{4,30}(?:<|&lt;)(?:DIR|REP)(?:>|&gt;)\s+\.{1,2})\s",
+            A_COMMAND_BY_NAME,
+            false,
+            COMMAND_IS,
+        ),
+        // Two lines of `ipconfig`.
+        (
+            COMMAND,
+            &[". . :", ". .:"],
+            r"\n[ \t]{2,6}([^\n:]{3,60}(?: ?\.){3,} ?:[^\n]*)\n(?:[^\n]*\n){0,4}?[ \t]{2,6}[^\n:]{3,60}(?: ?\.){3,} ?:",
+            A_COMMAND_BY_NAME,
+            false,
+            COMMAND_IS,
+        ),
+        (
+            COMMAND,
+            &["r-x", "rw-", "rwx"],
+            r"([-dlbcps](?:[r-][w-][xsS-]){2}[r-][w-][xtT-][.+@]?\s+\d+\s+[\w.-]+\s+[\w.-]+\s+[\d,]+\s[^\n]{5,20}\S)",
+            A_COMMAND_BY_NAME,
+            false,
+            COMMAND_IS,
+        ),
+        (
+            COMMAND,
+            &["GNU/Linux", " SMP ", "Darwin Kernel", "Microsoft Windows ["],
+            r"(Linux \S+ \d+\.\d+\S* #\d+\S* |Darwin Kernel Version [\d.]+|Microsoft Windows \[[^\]\n]{1,12} \d+\.\d+\.[\d.]+\])",
+            A_COMMAND_BY_NAME,
+            false,
+            COMMAND_IS,
+        ),
+        (
+            COMMAND,
+            &["0.0.0.0:", "LOOPBACK", "PPID", "%CPU", "nt authority", "iis apppool"],
+            r"((?i:tcp|udp)6?\s+(?:\d+\s+\d+\s+)?[\d.]+:\d+\s+[\d.]+:[\d*]+|inet (?:addr:)?127\.0\.0\.1|UID\s+PID\s+PPID|USER\s+PID\s+%CPU|(?:nt authority|iis apppool)\\[\w .-]+)",
+            A_COMMAND_BY_NAME,
+            false,
+            COMMAND_IS,
+        ),
+        (
+            COMMAND,
+            &["PATH="],
+            r"(?m)^([A-Za-z_]\w*=)[^\n]*\n(?:[A-Za-z_]\w*=[^\n]*\n){2}",
+            A_COMMAND_BY_NAME,
+            false,
+            COMMAND_IS,
+        ),
     ];
     let of = |pattern: &str| Regex::new(pattern).expect("valid");
     rows.iter()
@@ -105,15 +279,22 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
         .collect()
 });
 
-/// The texts that the rows of `GIVEN` need, looked for in one pass.
-static NEAR: LazyLock<(AhoCorasick, Vec<&'static str>)> = LazyLock::new(|| {
-    let mut texts: Vec<&str> = GIVEN.iter().flat_map(|it| it.1.iter().copied()).collect();
-    texts.sort();
-    texts.dedup();
-    // As fast as it gets: each answer is searched for these.
-    let mut needles = AhoCorasick::builder();
-    let needles = needles.match_kind(MatchKind::LeftmostFirst).build(&texts);
-    (needles.expect("valid"), texts)
+/// Texts to look for in one pass.
+type Needles = (AhoCorasick, Vec<&'static str>);
+
+/// The texts that the rows of `GIVEN` need: of those where the file alone says
+/// it, and of all.
+static NEAR: LazyLock<[Needles; 2]> = LazyLock::new(|| {
+    [false, true].map(|all| {
+        let rows = GIVEN.iter().filter(|row| all || row.4);
+        let mut texts: Vec<&str> = rows.flat_map(|it| it.1.iter().copied()).collect();
+        texts.sort();
+        texts.dedup();
+        // As fast as it gets: each answer is searched for the first ones.
+        let mut needles = AhoCorasick::builder();
+        let needles = needles.match_kind(MatchKind::LeftmostFirst).build(&texts);
+        (needles.expect("valid"), texts)
+    })
 });
 
 /// Whether a value has the words of a search. They ask for no file: the
@@ -140,8 +321,20 @@ pub(super) fn files_asked(record: &TransactionRecord) -> Vec<(Option<String>, St
 
 /// Its name as a table of names has it.
 pub(super) fn file_name(file: &str) -> String {
-    let plain = percent_decode(file).replace('\\', "/");
+    let plain = plain(file).replace('\\', "/");
     format!("/{}", plain.to_ascii_lowercase())
+}
+
+/// What a value says once nobody can decode it any more. `%252e` gets past a
+/// filter that decodes it once.
+fn plain(value: &str) -> String {
+    let mut plain = percent_decode(value);
+    for _ in 0..2 {
+        if plain.contains('%') {
+            plain = percent_decode(&plain);
+        }
+    }
+    plain
 }
 
 /// What of the request asked for a file, as the end of a finding's detail: the
@@ -149,9 +342,9 @@ pub(super) fn file_name(file: &str) -> String {
 /// does not is only where the file is.
 pub(super) fn brought_by(name: Option<&str>, file: &str) -> Option<String> {
     static LEAVES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\.\.[/\\]|\{\{|\$\{|[;|&`(]\s*id\b").expect("valid"));
+        LazyLock::new(|| Regex::new(r"\.\.[/\\]|\{\{|\$\{|://|[;|&`(]\s*id\b").expect("valid"));
     match name {
-        None if !LEAVES.is_match(&percent_decode(file)) => None,
+        None if !LEAVES.is_match(&plain(file)) => None,
         None => Some(" The address of the request brought it.".to_string()),
         Some("") => Some(" The body of the request brought it.".to_string()),
         Some(name) => Some(format!(
@@ -164,15 +357,15 @@ pub(super) fn brought_by(name: Option<&str>, file: &str) -> Option<String> {
 /// The same for whatever of the request has `sign` in it.
 fn brought(files: &[(Option<String>, String)], sign: &Regex) -> Option<String> {
     files.iter().find_map(|(name, file)| {
-        let asks = sign.is_match(&percent_decode(file));
+        let asks = sign.is_match(&plain(file));
         asks.then(|| brought_by(name.as_deref(), file)).flatten()
     })
 }
 
 /// Where the texts that `GIVEN` needs stand in a body: the first of each, or a
 /// few in JSON, where each may be in a string of its own.
-fn near(body: &str) -> Vec<(&'static str, usize)> {
-    let (needles, texts) = &*NEAR;
+fn near(body: &str, all: bool) -> Vec<(&'static str, usize)> {
+    let (needles, texts) = &NEAR[usize::from(all)];
     let most = if is_data(body) { 5 } else { 1 };
     let mut near: Vec<(&str, usize)> = Vec::new();
     for m in needles.find_iter(body) {
@@ -206,9 +399,17 @@ fn given(
     answer: &Answer,
     body: &str,
 ) -> Option<ScannerFinding> {
+    static ASKS: LazyLock<RegexSet> = LazyLock::new(|| {
+        let rows = GIVEN.iter().filter(|row| !row.4);
+        RegexSet::new(rows.map(|row| row.3.as_str())).expect("valid")
+    });
     let json = is_data(body);
-    let rows = near(body).into_iter().flat_map(|(text, at)| {
-        let rows = GIVEN.iter().filter(move |row| row.1.contains(&text));
+    let all = files.iter().any(|(_, file)| ASKS.is_match(&plain(file)));
+    let rows = near(body, all).into_iter().flat_map(|(text, at)| {
+        // Of two texts that begin alike, the search gives the shorter one.
+        let rows = GIVEN
+            .iter()
+            .filter(move |row| row.1.iter().any(|it| it.starts_with(text)));
         rows.map(move |row| (row, at))
     });
     rows.into_iter().find_map(|(row, at)| {
@@ -218,8 +419,9 @@ fn given(
             return None;
         }
         let string = json.then(|| string_at(body, at)).flatten();
-        let text = string.map_or(Cow::Borrowed(body), Cow::Owned);
-        let shown = looks.captures(&text)?.get(1)?;
+        // An object of its own has the sign in its names.
+        let mut texts = string.iter().map(String::as_str).chain([body]);
+        let (text, shown) = texts.find_map(|text| Some((text, looks.captures(text)?.get(1)?)))?;
         let above = &text[..shown.start()];
         let begins = *alone
             && above.len() < 8 * 1024
@@ -236,13 +438,16 @@ fn given(
             None if title.starts_with("phpinfo") => Severity::Medium,
             _ => Severity::High,
         };
+        // The first line of a file can be a password that is not used any more.
+        let shown = shown.as_str();
+        let hidden = secrets(shown, title).iter().map(|it| it.start).min();
         let mut finding = make_finding(
             record,
             severity,
             "info",
             *title,
             format!("{means}{}", asked.unwrap_or_default()),
-            truncate_evidence(shown.as_str(), 120),
+            truncate_evidence(&shown[..hidden.unwrap_or(shown.len())], 120),
         );
         finding.location = Some(line_of_body(record, body[..at].matches('\n').count()));
         Some(finding)
@@ -1109,6 +1314,293 @@ mod tests {
             // The request itself had the text.
             ("/echo?f=/etc/passwd&text=root:x:0:0:root:/root:/bin/bash%0abin:x:2:2:bin:/bin:/bin/sh", text, "root:x:0:0:root:/root:/bin/bash\nbin:x:2:2:bin:/bin:/bin/sh\n", ""),
         ]);
+    }
+
+    #[test]
+    fn what_stands_behind_the_server_is_a_finding_where_the_request_asked_for_it() {
+        let (html, text, json) = ("text/html", "text/plain", "application/json");
+        let cloud = "Metadata of a cloud server in response";
+        let service = "Answer of an internal service in response";
+        let names = "ami-id\nhostname\ninstance-id\ninstance-type\nmac\n";
+        let page = "<ul><li>region</li><li>vendor-data</li><li>public-keys/</li></ul>";
+        let project = r#"{"instance":{"serviceAccounts":{"default":{"scopes":["a"]}},"zone":"projects/1/zones/a"}}"#;
+        let droplet = r#"{"droplet_id":2756294,"hostname":"web-01","region":"nyc3"}"#;
+        let quoted = "<pre>{&quot;compute&quot;:{&quot;vmId&quot;:&quot;02aab8a4&quot;}}</pre>";
+        let start = "#cloud-config\nusers:\n  - name: ann\n";
+        let pods = r#"{"kind":"PodList","apiVersion":"v1","metadata":{},"items":[]}"#;
+        let images = serde_json::json!({ "ok": false, "got": r#"[{"Containers":-1,"ImageID":"sha256:5ab364af1c49"}]"# });
+        let store = r#"{"couchdb":"Welcome","version":"3.3.3"}"#;
+        let redis = "# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\n";
+        check_all(&[
+            (
+                "/preview?url=http://169.254.169.254/latest/meta-data/",
+                text,
+                names,
+                cloud,
+            ),
+            (
+                "/preview?url=http://169.254.169.254/metadata/v1/",
+                html,
+                page,
+                cloud,
+            ),
+            (
+                "/fetch?u=http://metadata.google.internal/computeMetadata/v1/%3Frecursive=true",
+                json,
+                project,
+                cloud,
+            ),
+            (
+                "/fetch?u=http://[::ffff:a9fe:a9fe]/metadata/v1.json",
+                json,
+                droplet,
+                cloud,
+            ),
+            (
+                "/fetch?u=http://2852039166/metadata/instance",
+                html,
+                quoted,
+                cloud,
+            ),
+            (
+                "/img?src=http://0xa9fea9fe/latest/user-data",
+                "image/png",
+                start,
+                cloud,
+            ),
+            // The same where nobody asked: a manual, and the console of a cloud.
+            ("/docs/metadata", html, page, ""),
+            ("/docs?page=metadata", text, names, ""),
+            ("/api/droplets/2756294", json, droplet, ""),
+            (
+                "/api/projects/7?next=http://shop.example.com/",
+                json,
+                project,
+                "",
+            ),
+            // It says no, or tells of it in words.
+            (
+                "/preview?url=http://169.254.169.254/latest/",
+                html,
+                "<p>This address is not allowed: 169.254.169.254</p>",
+                "",
+            ),
+            (
+                "/preview?url=http://169.254.169.254/latest/",
+                html,
+                "<p>Give the instance-id and the hostname of your server.</p>",
+                "",
+            ),
+            (
+                "/preview?url=http://10.0.0.1:6443/api/v1/pods",
+                json,
+                pods,
+                service,
+            ),
+            (
+                "/check?target=http://localhost:2375/images/json",
+                json,
+                &images.to_string(),
+                service,
+            ),
+            (
+                "/hook/test?url=http%3A%2F%2F127.1%3A5984%2F",
+                json,
+                store,
+                service,
+            ),
+            (
+                "/feed?url=gopher://127.0.0.1:6379/_INFO",
+                text,
+                redis,
+                service,
+            ),
+            (
+                "/feed?url=http://redis:6379/",
+                html,
+                "<p>Bad line: -ERR wrong number of arguments for 'get' command</p>",
+                service,
+            ),
+            (
+                "/feed?url=dict://192.168.0.7:22/",
+                html,
+                "<p>Not a feed: SSH-2.0-OpenSSH_9.6p1</p>",
+                service,
+            ),
+            ("/k8s/pods", json, pods, ""),
+            ("/k8s/pods?ip=10.0.0.3", json, pods, ""),
+            ("/k8s/pods?version=10.3", json, pods, ""),
+            ("/check?target=10.0.0.3:10250", json, pods, service),
+            ("/k8s/pods?host=https://shop.example.com", json, pods, ""),
+            (
+                "/login?next=http://localhost:3000/home",
+                html,
+                "<p>Welcome</p>",
+                "",
+            ),
+            ("/docs/redis", text, redis, ""),
+        ]);
+        // What the server gives of itself holds keys.
+        let keys = concat!(
+            r#"{"Code":"Success","Type":"AWS-HMAC","AccessKeyId":"ASIA"#,
+            r#"QWERTYUIOPASDFGH","Token":"made-up-word"}"#
+        );
+        let asked = "/a?u=http://169.254.169.254/latest/meta-data/iam/security-credentials/web";
+        let found = listed(&record(asked, json, keys.as_bytes()));
+        assert_eq!(found[0].title, cloud);
+        assert_eq!(found[0].severity, Severity::High);
+        assert!(!found[0].evidence.contains("made-up"));
+        assert!(found[0]
+            .detail
+            .ends_with("The value `u` of the request brought it."));
+    }
+
+    #[test]
+    fn a_file_of_the_system_is_told_by_its_form_where_the_request_asked_for_it() {
+        let (html, text, json) = ("text/html", "text/plain", "application/json");
+        let file = "File of the system in response";
+        let ports = "  sl  local_address rem_address   st tx_queue rx_queue\n   0: 0100007F:0CEA 00000000:0000 0A\n";
+        let hosts = "127.0.0.1\tlocalhost\n127.0.1.1\tweb-1\n";
+        let conf = "<pre>\n# See ldap.conf(5) for details\nBASE dc=example,dc=com\nbindpw made-up-word\n</pre>";
+        let string = serde_json::json!({ "file": "# This file is made by the installer\nroot soft core 0\n" });
+        let maps = "55d0c0a00000-55d0c0a28000 r--p 00000000 08:01 131 /usr/bin/cat\n55d0c0a28000-55d0c0a9f000 r-xp 00028000 08:01 131 /usr/bin/cat\n";
+        check_all(&[
+            // This one alone says it.
+            ("/a", text, ports, file),
+            (
+                "/de/..%252f..%252fproc%252fnet%252ftcp",
+                html,
+                &format!("<h1>404</h1><p>{ports}</p>"),
+                file,
+            ),
+            ("/a", html, &format!("<h1>Ports</h1><pre>{ports}</pre>"), ""),
+            ("/a?f=/etc/hosts", text, hosts, file),
+            (
+                "/a?f=..\\..\\windows\\system32\\drivers\\etc\\hosts",
+                html,
+                "<pre># Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n</pre>",
+                file,
+            ),
+            ("/a?f=....//....//proc/self/maps", text, maps, file),
+            ("/a?f=../../../etc/ldap/ldap.conf", html, conf, file),
+            (
+                "/a?f=file:///etc/security/limits.conf",
+                json,
+                &string.to_string(),
+                file,
+            ),
+            (
+                "/a?f=/etc/os-release",
+                html,
+                "<p>PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\nNAME=\"Debian GNU/Linux\"</p>",
+                file,
+            ),
+            // The same in a manual, and a page that says no.
+            ("/docs/hosts", text, hosts, ""),
+            ("/docs/etc/hosts", html, conf, ""),
+            ("/docs?q=/etc/ldap/ldap.conf", html, conf, ""),
+            (
+                "/a?f=/etc/ldap/ldap.conf",
+                html,
+                "<style>\n#main { color: red }\n</style><p>No such page.</p>",
+                "",
+            ),
+            ("/a?f=ldap.conf", html, conf, ""),
+            ("/a?f=etc", text, "# Notes\nBuy milk\n", ""),
+        ]);
+    }
+
+    #[test]
+    fn what_a_command_prints_is_told_by_its_form_in_each_language() {
+        let (html, text, json) = ("text/html", "text/plain", "application/json");
+        let command = "Output of a command in response";
+        let folder = " Verzeichnis von C:\\inetpub\r\n\r\n03.11.2026  22:05    <DIR>          .\r\n03.11.2026  22:05    <DIR>          ..\r\n";
+        let french = "03/11/2026  22:05    &lt;REP&gt;          .\n03/11/2026  22:05    &lt;REP&gt;          ..\n";
+        let string = serde_json::json!({ "out": folder }).to_string();
+        let net = "\nConfiguration IP de Windows\n\n   Suffixe DNS propre \u{e0} la connexion. . . : example.com\n   Adresse IPv4. . . . . . . . . . . . . .: 192.0.2.11\n   Masque de sous-r\u{e9}seau. . . . . . . . . : 255.255.255.0\n";
+        let files = "total 12\ndrwxr-xr-x 2 www-data www-data 4096 Nov  3 10:05 inc\n-rw-r--r-- 1 root     root      812 Feb 11  2024 db.php\n";
+        let kernel =
+            "Linux web-1 6.1.0-18-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.1.76-1 x86_64 GNU/Linux\n";
+        let sockets = "  TCP    0.0.0.0:135            0.0.0.0:0              ABH\u{d6}REN         896\n  TCP    0.0.0.0:445            0.0.0.0:0              ABH\u{d6}REN         4\n";
+        let variables = "SHELL=/bin/sh\nPWD=/srv/shop\nDB_PASS=made-up-word\nPATH=/usr/bin:/bin\n";
+        check_all(&[
+            ("/run?job=backup%20%26%20dir", text, folder, command),
+            ("/run?job=a%7Cdir%20C:%5C", json, &string, command),
+            (
+                "/run?cmd=dir",
+                html,
+                &format!("<pre>{french}</pre>"),
+                command,
+            ),
+            (
+                "/ping?ip=127.0.0.1%26ipconfig",
+                html,
+                &format!("<pre>{net}</pre>"),
+                command,
+            ),
+            (
+                "/ping?ip=;ls+-la",
+                html,
+                &format!("<pre>{files}</pre>"),
+                command,
+            ),
+            (
+                "/ping?ip=$(uname+-a)",
+                html,
+                &format!("<p>Unknown host {kernel}</p>"),
+                command,
+            ),
+            ("/ping?ip=1%7Cnetstat+-ano", text, sockets, command),
+            (
+                "/ping?ip=1%7Cwhoami",
+                html,
+                "<pre>iis apppool\\shop</pre>",
+                command,
+            ),
+            (
+                "/ping?ip=1%0a/usr/bin/env",
+                html,
+                &format!("<pre>{variables}</pre>"),
+                command,
+            ),
+            (
+                "/ping?ip=1%26ver",
+                html,
+                "<pre>\nMicrosoft Windows [Versi\u{f3}n 10.0.20348.2322]\n</pre>",
+                command,
+            ),
+            // Nobody asked: a manual, a list of files, a build log.
+            ("/docs/dir", html, &format!("<pre>{french}</pre>"), ""),
+            ("/files?sort=name", text, files, ""),
+            ("/files?tag=a;b", text, files, ""),
+            ("/files?q=ls+-la", html, &format!("<pre>{files}</pre>"), ""),
+            ("/builds/7/log", text, kernel, ""),
+            // The tool itself, and a server that says no.
+            (
+                "/ping?ip=127.0.0.1",
+                html,
+                "<pre>64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.04 ms</pre>",
+                "",
+            ),
+            (
+                "/ping?ip=1%7Cwhoami",
+                html,
+                "<p>1|whoami is no address</p>",
+                "",
+            ),
+            (
+                "/book?chapter=1;ls",
+                html,
+                "<ul><li>Contents . . . . . . . . : 7</li></ul>",
+                "",
+            ),
+        ]);
+        let found = listed(&record("/a?ip=1%0aenv", text, variables.as_bytes()));
+        assert!(
+            !found[0].evidence.contains("made-up"),
+            "{}",
+            found[0].evidence
+        );
     }
 
     #[test]
