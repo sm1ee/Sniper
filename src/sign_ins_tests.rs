@@ -1301,7 +1301,7 @@ async fn a_run_follows_its_sign_in_under_another_name() {
     let mut later = row(shop, &[("Authorization", &new)], 200, &[]);
     later.started_at = saved.started_at + chrono::Duration::seconds(1);
     app.save(&home, "user A", saved).await.unwrap();
-    let who = app.state.sign_ins.id("user A");
+    let who = app.state.sign_ins.id("user A", place);
     app.state.sign_ins.rename("user A", "user C").await.unwrap();
     home.store.insert(later).await;
     let request = draft("https", "shop.example.com", &[("Authorization", &old)]);
@@ -1326,7 +1326,7 @@ async fn a_run_keeps_to_its_sign_in_and_not_to_the_name() {
     };
     app.save(&home, "user A", sent(shop, A)).await.unwrap();
     app.save(&home, "user B", sent(shop, B)).await.unwrap();
-    let who = app.state.sign_ins.id("user A");
+    let who = app.state.sign_ins.id("user A", place);
     let request = sent(shop, A).editable_request();
     let goes_out = || async {
         let request = renewed(&app.state, who, place, &request).await;
@@ -1339,6 +1339,10 @@ async fn a_run_keeps_to_its_sign_in_and_not_to_the_name() {
     // One more host is no reason to go back.
     let api = sent("https://api.example.com/me", &newer);
     app.save(&home, "user A", api).await.unwrap();
+    assert_eq!(goes_out().await, newer);
+    // Nor is what the name is at that host by now.
+    let newest = sent("https://api.example.com/me", NEWER_B);
+    app.save(&home, "user A", newest).await.unwrap();
     assert_eq!(goes_out().await, newer);
     sign_ins.rename("user A", "user C").await.unwrap();
     sign_ins.rename("user B", "user A").await.unwrap();
@@ -1359,7 +1363,7 @@ async fn a_run_stays_with_the_account_that_it_began_as() {
     let ours = bearer("17", 1_760_000_900);
     let sent = |value: &str| row(shop, &[("Authorization", value)], 200, &[]);
     app.save(&home, "user A", sent(&ours)).await.unwrap();
-    let who = app.state.sign_ins.id("user A");
+    let who = app.state.sign_ins.id("user A", place);
     let request = draft("https", "shop.example.com", &[("Authorization", &ours)]);
     let goes_out = || async {
         let request = renewed(&app.state, who, place, &request).await;
@@ -1370,6 +1374,32 @@ async fn a_run_stays_with_the_account_that_it_began_as() {
     let theirs = sent(&bearer("18", 1_760_001_200));
     app.save(&home, "user A", theirs).await.unwrap();
     assert_eq!(goes_out().await, ours);
+}
+
+// A look at the history of a session takes a while, and the name can be saved for
+// somebody else in it.
+#[tokio::test]
+async fn a_name_that_is_saved_for_another_while_a_run_waits_is_not_taken() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    app.save(&home, "user A", row(shop, &[("Cookie", A)], 200, &[]))
+        .await
+        .unwrap();
+    let who = app.state.sign_ins.id("user A", place);
+    let request = draft("https", "shop.example.com", &[("Cookie", A)]);
+    let waits = app.state.sign_ins.followed.lock().await;
+    let theirs = async {
+        let saved = app.save(&home, "user A", row(shop, &[("Cookie", B)], 200, &[]));
+        saved.await.unwrap();
+        drop(waits);
+    };
+    // The first one is asked first, and gets as far as the look.
+    let (sent, ()) = tokio::join!(renewed(&app.state, who, place, &request), theirs);
+    assert_eq!(sent.headers, headers(&[("Cookie", A)]));
 }
 
 #[tokio::test]

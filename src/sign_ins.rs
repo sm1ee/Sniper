@@ -66,10 +66,6 @@ pub struct HostInfo {
 /// Has the values, so it cannot be printed.
 #[derive(Clone, Serialize, Deserialize)]
 struct SignIn {
-    /// Another one once somebody saved the name again for a host that it had, as
-    /// it can be of another account then.
-    #[serde(skip, default = "Uuid::new_v4")]
-    id: Uuid,
     name: String,
     saved_at: DateTime<Utc>,
     hosts: Vec<Host>,
@@ -77,6 +73,10 @@ struct SignIn {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Host {
+    /// Another one once somebody saved the name again for this host, as it can be
+    /// of another account then.
+    #[serde(skip, default = "Uuid::new_v4")]
+    id: Uuid,
     host: String,
     headers: Vec<HeaderRecord>,
     request: u64,
@@ -277,12 +277,20 @@ impl SignIns {
         })
     }
 
-    /// What a name is now, for who goes on with it for a while. It outlives an
-    /// Update and another name.
-    pub(crate) fn id(&self, name: &str) -> Option<Uuid> {
+    /// What a name is now at a place, for who goes on with it for a while. It
+    /// outlives an Update and another name.
+    pub(crate) fn id(&self, name: &str, place: &str) -> Option<Uuid> {
+        self.with_host(name, place, |host| host.id)
+    }
+
+    /// The name and the values that it has now, unless it was saved again.
+    fn by_id(&self, id: Uuid) -> Option<(String, Vec<HeaderRecord>)> {
         let saved = self.saved();
-        let sign_in = saved.values().flatten().find(|it| it.name == name);
-        sign_in.map(|it| it.id)
+        let mut sign_ins = saved.values().flatten();
+        sign_ins.find_map(|it| {
+            let host = it.hosts.iter().find(|host| host.id == id)?;
+            Some((it.name.clone(), host.headers.clone()))
+        })
     }
 
     /// Whether a request is of somebody else than the one that a name has at a
@@ -330,7 +338,6 @@ impl SignIns {
                 Some(at) => &mut sign_ins[at],
                 None => {
                     sign_ins.push(SignIn {
-                        id: Uuid::new_v4(),
                         name: to_save.clone(),
                         saved_at: Utc::now(),
                         hosts: Vec::new(),
@@ -341,9 +348,6 @@ impl SignIns {
             sign_in.saved_at = Utc::now();
             let at = sign_in.hosts.iter().position(|it| it.host == host.host);
             let old = at.map(|at| sign_in.hosts.remove(at));
-            if old.is_some() {
-                sign_in.id = Uuid::new_v4();
-            }
             sign_in.hosts.push(host.after(old.as_ref()));
             Ok(sign_ins)
         })
@@ -448,7 +452,9 @@ impl SignIns {
                 let is_it =
                     |(was, _): &(Host, Host)| was.host == old.host && was.headers == old.headers;
                 if let Some(at) = newer.iter().position(is_it) {
+                    let id = old.id;
                     *old = newer.swap_remove(at).1.after(Some(old));
+                    old.id = id;
                 }
             }
             Ok(sign_ins)
@@ -604,6 +610,7 @@ impl Host {
             return Err("This request has no cookie or sign-in header.".to_string());
         }
         Ok(Self {
+            id: Uuid::new_v4(),
             host: place_of(record)?,
             headers,
             request: record.sequence,
@@ -825,13 +832,15 @@ pub(crate) async fn renewed(
         return request;
     };
     let sign_ins = &state.sign_ins;
-    let named = {
-        let saved = sign_ins.saved();
-        let sign_in = saved.values().flatten().find(|it| it.id == who);
-        sign_in.map(|it| it.name.clone())
-    };
-    if let Some(name) = named.or_else(|| sign_ins.had(&request.headers, place)) {
-        let _ = renew_as(state, &name, place, &mut request.headers).await;
+    let had = || sign_ins.id(&sign_ins.had(&request.headers, place)?, place);
+    let who = sign_ins.by_id(who).map(|_| who).or_else(had);
+    let named = who.and_then(|who| Some((who, sign_ins.by_id(who)?.0)));
+    if let Some((who, name)) = named {
+        // The name can go to another account while this waits.
+        let _ = newest(state, &name, place).await;
+        if let Some((_, values)) = sign_ins.by_id(who) {
+            renew(&mut request.headers, &values);
+        }
     }
     request
 }

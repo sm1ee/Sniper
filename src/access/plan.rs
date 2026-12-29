@@ -137,7 +137,7 @@ impl Plan {
                     let Endpoint { asks, place, .. } = &new.endpoint;
                     let had = sign_ins.had(&asks.headers, place);
                     let owner = sign_ins.owner(&asks.headers, place);
-                    new.endpoint.who = had.and_then(|name| sign_ins.id(&name));
+                    new.endpoint.who = had.and_then(|name| sign_ins.id(&name, place));
                     new.endpoint.owner = owner;
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {

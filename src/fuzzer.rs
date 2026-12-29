@@ -1249,7 +1249,7 @@ async fn sign_in_of(
             had.filter(|name| named.as_ref() == Some(name))?
         }
     };
-    Some((state.sign_ins.id(&name)?, place))
+    Some((state.sign_ins.id(&name, &place)?, place))
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
