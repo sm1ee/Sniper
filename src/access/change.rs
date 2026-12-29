@@ -74,6 +74,7 @@ pub(crate) const NO_LOOK: &str =
 /// Stands for a value that signs somebody in.
 const HIDDEN: &str = "(hidden)";
 const RULE: &str = "A Replace rule changed the sign-in";
+const STOOD: &str = "Every value sent stood there before. Type another value.";
 
 // A misspelled `as` would send the request as whoever it is of.
 #[derive(Debug, Deserialize)]
@@ -609,7 +610,7 @@ fn answered(
     // Before the refusal: some say 404 and do it, and then this look has the
     // values because of an earlier run.
     if stood_there(sent, before) {
-        return Judged::unclear("Every value sent stood there before. Type another value.");
+        return Judged::unclear(STOOD);
     }
     let error = graphql_error(answer);
     let is_refused = matches!(answer.status, Some(401 | 403 | 404 | 405))
@@ -885,19 +886,18 @@ fn unquoted(value: &str) -> &str {
     value.trim_matches('"')
 }
 
-/// Whether two values are one, as 1000, 1000.0 and "1000.00" are. By their
-/// digits: as floats two long ids would be one too.
+/// Whether two values are one, as 1000, 1000.0 and "1000.00" are.
 fn is_same(one: &str, other: &str) -> bool {
-    fn shortest(value: &str) -> &str {
-        let value = unquoted(value);
-        match digits(value) {
-            Some((_, part)) if !part.is_empty() => {
-                value.trim_end_matches('0').trim_end_matches('.')
-            }
-            _ => value,
-        }
-    }
     shortest(one) == shortest(other)
+}
+
+/// A number in as few digits as it needs. As floats two long ids would be one.
+fn shortest(value: &str) -> &str {
+    let value = unquoted(value);
+    match digits(value) {
+        Some((_, part)) if !part.is_empty() => value.trim_end_matches('0').trim_end_matches('.'),
+        _ => value,
+    }
 }
 
 /// The two parts of a number that is written in digits, as `-10` and `50`.
@@ -911,25 +911,28 @@ fn digits(value: &str) -> Option<(&str, &str)> {
 /// Whether the look had every value that is sent, so that it cannot show the
 /// write: by the names of the fields where it has them.
 fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
+    // By name, and all of them under none.
     let body = json(look).map(|body| {
         let mut found = Vec::new();
         leaves("", &body, &mut found);
-        found
+        let mut named = HashMap::<_, HashSet<String>>::new();
+        for (name, value) in &found {
+            for name in [Some(plain(name)), None] {
+                named
+                    .entry(name)
+                    .or_default()
+                    .insert(shortest(value).to_string());
+            }
+        }
+        named
     });
     let page = text(look.response.as_ref()).unwrap_or_default();
     let has = |(name, value): &Leaf| {
         let Some(body) = &body else {
             return page.contains(unquoted(value));
         };
-        let is_it = |leaf: &&Leaf| is_same(&leaf.1, value);
-        let mut named = body
-            .iter()
-            .filter(|(it, _)| plain(it) == plain(name))
-            .peekable();
-        match named.peek() {
-            Some(_) => named.any(|leaf| is_it(&leaf)),
-            None => body.iter().any(|leaf| is_it(&leaf)),
-        }
+        let named = body.get(&Some(plain(name))).or(body.get(&None));
+        named.is_some_and(|it| it.contains(shortest(value)))
     };
     !sent.is_empty() && sent.iter().all(has)
 }

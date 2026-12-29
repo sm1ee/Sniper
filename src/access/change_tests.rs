@@ -1019,3 +1019,17 @@ fn a_value_that_stood_there_shows_no_write() {
         );
     }
 }
+
+/// Each value that was sent was held to each one of the page, and both names were
+/// written anew each time: 600 KB took a minute.
+#[test]
+fn a_large_document_is_compared_at_once() {
+    let row = |at: usize| json!({ "r": at, "c": at % 26, "t": format!("cell {at} of a sheet") });
+    let sent = json!({ "rows": (0..15_000).map(row).collect::<Vec<_>>() });
+    let page = sent.to_string();
+    assert!(page.len() > 600_000);
+    let began = std::time::Instant::now();
+    let (verdict, why, _) = judged([&page; 3], &sent);
+    assert_eq!((verdict, why.as_deref()), (Outcome::Unclear, Some(STOOD)));
+    assert!(began.elapsed() < Duration::from_secs(30));
+}
