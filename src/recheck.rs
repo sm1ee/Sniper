@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     access::{
         change::is_an_error,
+        inputs::site_led_to,
         other_site::{self, OTHER_SITE},
     },
     agent::{
@@ -72,6 +73,12 @@ pub struct FindingCheck {
     pub signed_id: Option<Uuid>,
     /// All of it has to be in a response that shows the bug.
     pub shows: Vec<Shows>,
+    /// The host that an answer with the bug sends a browser to, for a finding of
+    /// Check inputs. It counts in place of `shows`: `/login?next=` has the text of
+    /// the address too, and leads nowhere else. A version that does not know it
+    /// goes by `shows`, and so does a finding that was saved without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads_to: Option<String>,
     /// The saved sign-ins that the two requests came with. The name tells it
     /// still when the values are newer than those of the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,10 +209,24 @@ impl FindingCheck {
             control: acts::line(&control.editable_request(), None),
             signed_id: None,
             shows,
+            leads_to: None,
             sign_in: carried(attack),
             control_sign_in: carried(control),
             was_there: false,
             last: None,
+        }
+    }
+
+    /// Whether a response shows the bug.
+    async fn is_shown_by(
+        &self,
+        state: &AppState,
+        session: &SessionContext,
+        record: &TransactionRecord,
+    ) -> bool {
+        match &self.leads_to {
+            Some(_) => site_led_to(record) == self.leads_to,
+            None => holds(state, session, &self.shows, record).await,
         }
     }
 
@@ -510,7 +531,7 @@ async fn check(
                 sent.await
             };
             let record = sent.map_err(|error| error.to_string())?;
-            let shows = holds(&state, &session, &known.shows, &record).await;
+            let shows = known.is_shown_by(&state, &session, &record).await;
             let reads_body = known.shows.iter().any(|it| matches!(it, Shows::Text(_)));
             if !shows && reads_body && is_cut(&record) {
                 let why = "The response did not come whole, which says nothing of the finding.";
@@ -668,7 +689,7 @@ async fn retested(
     let captured = session.store.get(plan.finding.record_id).await;
     let known = plan.finding.check.as_ref().expect("a plan has a check");
     let is_shown = match &captured {
-        Some(captured) => holds(state, &session, &known.shows, captured).await,
+        Some(captured) => known.is_shown_by(state, &session, captured).await,
         None => false,
     };
     if !is_shown {

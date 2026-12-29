@@ -568,6 +568,7 @@ Check the owner."
                 control: String::new(),
                 signed_id: None,
                 shows: vec![],
+                leads_to: None,
                 sign_in: None,
                 control_sign_in: None,
                 was_there: true,

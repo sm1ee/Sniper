@@ -322,6 +322,7 @@ impl Run {
                 says,
                 shown_by: answer,
                 control: Some((asked.base.id, Shows::Text(shows))),
+                leads_to: None,
             }))));
         }
         Ok(back.map(|shown_by| {
@@ -353,13 +354,11 @@ impl Run {
                 let value = elsewhere(&host, &from, &own.to, is_glued).swap_remove(at);
                 let answer = self.asker.send(&input.only(&request, &value)).await?;
                 let leads = answer.as_ref().and_then(|it| leads_to(it));
-                let is_there = |to: &Url| {
-                    // `shop://open` is an app, whatever host stands in it.
-                    let its = to.host_str().filter(|_| to.scheme().starts_with("http"));
-                    let before = its.and_then(|it| it.strip_suffix(&*host));
+                let is_there = |leads: &Leads| {
+                    let before = leads.site().and_then(|it| it.strip_suffix(&*host));
                     before.is_some_and(|it| it.is_empty() || it.ends_with('.'))
                 };
-                match answer.zip(leads.filter(|it| is_there(&it.to))) {
+                match answer.zip(leads.filter(is_there)) {
                     Some((answer, leads)) => shown = Some((answer, leads, value)),
                     None if round == 0 => break,
                     None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
@@ -410,6 +409,7 @@ impl Run {
                 says,
                 shown_by: answer,
                 control: Some((asked.base.id, shows)),
+                leads_to: leads.site().map(str::to_string),
             }))));
         }
         Ok(None)
@@ -457,6 +457,7 @@ impl Run {
                 says,
                 shown_by: answer,
                 control: Some((asked.base.id, shows)),
+                leads_to: None,
             }))));
         }
         Ok(None)
@@ -510,6 +511,19 @@ pub(super) struct Leads {
     /// None where the page says it.
     header: Option<&'static str>,
     text: String,
+}
+
+impl Leads {
+    fn site(&self) -> Option<&str> {
+        // `shop://open` is an app, whatever host stands in it.
+        let is_web = self.to.scheme().starts_with("http");
+        self.to.host_str().filter(|_| is_web)
+    }
+}
+
+/// The host that an answer sends a browser to by itself.
+pub(crate) fn site_led_to(record: &TransactionRecord) -> Option<String> {
+    leads_to(record)?.site().map(str::to_string)
 }
 
 pub(super) fn address(record: &TransactionRecord) -> Option<Url> {

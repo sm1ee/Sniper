@@ -324,6 +324,7 @@ impl Run {
             finding,
             shown_by,
             control: None,
+            leads_to: None,
         })))
     }
 }

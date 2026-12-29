@@ -64,6 +64,7 @@ pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warn
 pub(crate) use accounts::{hide, is_of_an_account, secrets_of, without};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
+pub(crate) use reaches::site_led_to;
 use reaches::Reach;
 
 const MOST_VALUES: usize = 10;
@@ -971,6 +972,8 @@ struct Found {
     shown_by: Answer,
     /// The answer beside it that does not show it, and what does.
     control: Option<(Uuid, Shows)>,
+    /// The host that a browser is sent to, where that is the bug.
+    leads_to: Option<String>,
 }
 
 enum Judged {
@@ -1935,6 +1938,7 @@ impl Run {
                     says,
                     shown_by: answer,
                     control: Some((asked.base.id, Shows::Text(product))),
+                    leads_to: None,
                 }))));
             }
         }
@@ -1977,6 +1981,7 @@ impl Run {
                 finding,
                 shown_by: answer,
                 control: None,
+                leads_to: None,
             }))
         }))
     }
@@ -2016,6 +2021,7 @@ impl Run {
             finding: self.finding(title, severity, &says, why, &evidence, &answer),
             says,
             control: (its != other).then_some((control.id, Shows::Status(its))),
+            leads_to: None,
             shown_by: answer,
         }))
     }
@@ -2066,6 +2072,7 @@ impl Run {
             finding.check = check.await.ok().flatten();
             if let Some(check) = &mut finding.check {
                 check.control = without(&check.control, &self.plan.secrets);
+                check.leads_to = found.leads_to.clone();
             }
         }
         let generation = session.scanner.clear_generation();

@@ -864,7 +864,7 @@ async fn what_was_repaired_is_told_as_gone() {
     fn is_kept_out(q: &str) -> bool {
         REPAIRED.load(Ordering::SeqCst) && (q.contains("..") || q.contains("example"))
     }
-    let cases: [(&str, Page, &str); 2] = [
+    let cases: [(&str, Page, &str); 6] = [
         (
             "/file?q=invoice.pdf",
             |q, _| match is_kept_out(q) {
@@ -878,6 +878,41 @@ async fn what_was_repaired_is_told_as_gone() {
             |q, _| leads(if is_kept_out(q) { "/" } else { q }),
             "Gone (302)",
         ),
+        // The address is in the header still, and a browser stays here.
+        (
+            "/go?q=/account",
+            |q, _| match is_kept_out(q) {
+                true => leads(&format!("/leaving?to={q}")),
+                false => leads(q),
+            },
+            "Gone (302)",
+        ),
+        // The session can have ended as well.
+        (
+            "/go?q=/account",
+            |q, _| match is_kept_out(q) {
+                true => leads(&format!("/login?next={q}")),
+                false => leads(q),
+            },
+            "Signed out",
+        ),
+        (
+            "/go?q=/account",
+            |q, _| {
+                let next = if is_kept_out(q) { "/leaving?to=" } else { "" };
+                ([("refresh", format!("0; url={next}{q}"))], "Wait").into_response()
+            },
+            "Gone (200)",
+        ),
+        // The header is gone, and a browser goes there all the same.
+        (
+            "/go?q=/account",
+            |q, _| match is_kept_out(q) {
+                true => ([("refresh", format!("0; url={q}"))], "Wait").into_response(),
+                false => leads(q),
+            },
+            "Still there",
+        ),
     ];
     for (path, shop, gone) in cases {
         REPAIRED.store(false, Ordering::SeqCst);
@@ -889,6 +924,27 @@ async fn what_was_repaired_is_told_as_gone() {
         REPAIRED.store(true, Ordering::SeqCst);
         assert_eq!(retest(&app, found.id).await, gone, "{path}");
     }
+}
+
+// An older version saved the text of the header and nothing else.
+#[tokio::test]
+async fn a_finding_of_an_older_version_keeps_its_condition() {
+    static REPAIRED: AtomicBool = AtomicBool::new(false);
+    let shop: Page = |q, _| match REPAIRED.load(Ordering::SeqCst) {
+        true => leads(&format!("/login?next={q}")),
+        false => leads(q),
+    };
+    let app = serve(shop).await;
+    let id = browsed(&app, "/go?q=/account", shop).await;
+    says_of(&app, id).await;
+    let mut older = serde_json::to_value(listed(&app).await.remove(0)).unwrap();
+    let its = older["check"].as_object_mut().unwrap();
+    assert!(its.remove("leads_to").is_some(), "{its:?}");
+    let older: ScannerFinding = serde_json::from_value(older).unwrap();
+    let id = older.id;
+    app.session.scanner.replace_all(vec![older]).await;
+    REPAIRED.store(true, Ordering::SeqCst);
+    assert_eq!(retest(&app, id).await, "Still there");
 }
 
 #[tokio::test]
