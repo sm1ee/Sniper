@@ -1000,3 +1000,49 @@ async fn the_scan_says_nothing_of_a_token_that_was_made_here() {
     site.retested(&answer["finding"]).await;
     nothing_twice().await;
 }
+
+/// The agent is told what shows a finding, and a Retest reads no hidden value.
+#[test]
+fn a_secret_is_no_text_to_know_an_answer_by() {
+    let row = |body: &str| {
+        let mut json = HeaderMap::new();
+        json.insert("content-type", "application/json".parse().unwrap());
+        let message = MessageRecord::from_headers_and_body(&json, body.as_bytes(), body.len());
+        let request = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
+        let get = ["GET", "https", "app.example.com", "/api/me"].map(str::to_string);
+        let [method, scheme, host, path] = get;
+        Arc::new(TransactionRecord::http(
+            chrono::Utc::now(),
+            method,
+            scheme,
+            host,
+            path,
+            Some(200),
+            1,
+            request,
+            Some(message),
+            Vec::new(),
+            None,
+            None,
+        ))
+    };
+    let table = [
+        (
+            r#"{"token":"hunter2hunter2","name":"ada"}"#,
+            r#"{"token":"","name":""}"#,
+            Some("ada"),
+        ),
+        (r#"["Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1","ada"]"#, "[]", Some("ada")),
+        (r#"["Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1"]"#, "[]", None),
+        (
+            r#"{"token":"hunter2hunter2"}"#,
+            r#"{"error":"sign in"}"#,
+            Some("\"token\":"),
+        ),
+    ];
+    for (has, lacks, text) in table {
+        let has = row(has);
+        let found = only_in(&has, [&has, &has], &row(lacks));
+        assert_eq!(found.as_deref(), text, "{lacks}");
+    }
+}

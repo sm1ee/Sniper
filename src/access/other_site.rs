@@ -226,30 +226,24 @@ impl Script {
     }
 }
 
-/// A text to know an answer by, that the one signed out lacks: the name of a
-/// field before a value of the person's. The person's `own` answers have it too,
-/// or it is of that moment, and a Retest would say "Gone".
-pub(super) fn only_in(
-    answer: &TransactionRecord,
-    own: [&Row; 2],
-    nobody: &TransactionRecord,
-) -> Option<String> {
-    static NAMES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"["']?[A-Za-z_]\w*["']?\s*:"#).expect("a valid pattern"));
-    static WORDS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[\w@.-]{3,}").expect("a valid pattern"));
-    let (has, lacks) = (
-        text(answer.response.as_ref())?,
-        text(nobody.response.as_ref()),
-    );
-    let lacks = lacks.unwrap_or_default();
-    let own = own.map(|it| text(it.response.as_ref()).unwrap_or_default());
-    let mut all = NAMES.find_iter(&has).chain(WORDS.find_iter(&has));
-    let one = all.find(|it| {
-        let it = it.as_str();
-        !lacks.contains(it) && own.iter().all(|own| own.contains(it))
-    })?;
-    Some(one.as_str().to_string())
+/// What to know the data of a script by: the name before the first value that the
+/// one signed out lacks, or that of the script. Never the value, which can be a
+/// token. The person's `own` answers have it too, or it is of that moment.
+fn named_in(script: &Script, answer: &Row, own: [&Row; 2], nobody: &Row) -> String {
+    static FIELDS: LazyLock<Regex> = LazyLock::new(|| {
+        let field = r#"(["']?[A-Za-z_]\w*["']?\s*:)\s*(?:"[^"]*"|'[^']*'|[^\s,}\]"'/]+)"#;
+        Regex::new(field).expect("a valid pattern")
+    });
+    let [has, lacks, before, after] =
+        [answer, nobody, own[0], own[1]].map(|row| text(row.response.as_ref()).unwrap_or_default());
+    let own = [before, after];
+    let mut fields = FIELDS.captures_iter(&has);
+    let field = fields.find(|it| {
+        let all = &it[0];
+        !lacks.contains(all) && own.iter().all(|own| own.contains(all))
+    });
+    let (Script::Calls(name) | Script::Sets(name)) = script;
+    field.map_or(name.clone(), |it| it[1].to_string())
 }
 
 /// How a page of another site gets at the answer.
@@ -1151,8 +1145,10 @@ impl Run {
                 (shows, evidence)
             }
             How::Runs => {
-                let text = only_in(&row, own, &nobody).unwrap_or_default();
-                (vec![Shows::Text(text.clone())], text)
+                let script = Script::in_answer(&row, origin.is_same_site);
+                let script = script.expect("the page gets it by the script");
+                let name = named_in(&script, &row, own, &nobody);
+                (vec![Shows::Text(name.clone())], name)
             }
             How::Opens => {
                 let evidence = format!("Origin: {}", origin.value);

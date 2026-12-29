@@ -1111,6 +1111,101 @@ async fn a_script_with_the_data_of_the_person() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The agent reads the evidence, and Sniper hides a token from it by the name
+/// beside it: a value alone would go through.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_evidence_of_a_script_is_a_name() {
+    fn gives(asked: &Asked, data: &str, nobody: &str) -> Response {
+        let body = if asked.is_in() { data } else { nobody };
+        ([("content-type", "text/javascript")], body.to_string()).into_response()
+    }
+    let table: [(&str, Shop, &str); 7] = [
+        (
+            "a token alone",
+            |it| {
+                gives(
+                    it,
+                    "window.__TOKEN__ = \"Qm7Zt2Kx9Lp4Wv8Rb3Ns6Yd1\";",
+                    "window.__TOKEN__ = \"\";",
+                )
+            },
+            "window.__TOKEN__",
+        ),
+        (
+            "the cookie itself",
+            |it| gives(it, "var sid = \"3f9a8b7c6d5e4f3a2b1c\";", "var sid = \"\";"),
+            "sid",
+        ),
+        (
+            "a password in a list",
+            |it| gives(it, "onSession([\"ada\",\"hunter2\"])", "onSession([])"),
+            "onSession",
+        ),
+        (
+            "a password in a field",
+            |it| {
+                gives(
+                    it,
+                    "onSession({\"v\":1,\"password\":\"hunter2\"})",
+                    "onSession({\"v\":1,\"password\":\"\"})",
+                )
+            },
+            "\"password\":",
+        ),
+        (
+            "fields without quotes",
+            |it| {
+                gives(
+                    it,
+                    "var user = {at: 'home', id: 1042, name: 'ada'};",
+                    "var user = {at: 'home', id: 0, name: ''};",
+                )
+            },
+            "id:",
+        ),
+        (
+            "an address",
+            |it| {
+                gives(
+                    it,
+                    "onSession([\"https://example.com/k/Qm7Zt2Kx9Lp4\"])",
+                    "onSession([\"https://example.com/\"])",
+                )
+            },
+            "onSession",
+        ),
+        (
+            "fields that nobody gets",
+            |it| {
+                gives(
+                    it,
+                    "onSession({\"user\":{\"id\":1042}})",
+                    "onSession({\"error\":\"sign in\"})",
+                )
+            },
+            "\"user\":",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, shop, evidence) in table {
+        let site = Site::with(shop).await;
+        let answer = site
+            .tried("/session.js", &[("cookie", ADA)], Some(NONE))
+            .await;
+        assert_eq!(answer["came"], "found", "{name}: {answer}");
+        let finding = site.findings().await.remove(0);
+        let shows = finding.check.map(|it| it.shows).unwrap_or_default();
+        if finding.evidence != evidence || shows != [Shows::Text(evidence.to_string())] {
+            wrong.push(format!("{name}: {}, {shows:?}", finding.evidence));
+        }
+        let checked = site.retested(finding.id).await;
+        if checked["result"] != "still_there" {
+            wrong.push(format!("{name}: {checked}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Of several cookies the one that signs in decides, wherever it was set.
 #[tokio::test(flavor = "multi_thread")]
 async fn which_cookie_has_to_go_along() {

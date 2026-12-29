@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashSet,
+    ops::Range,
     sync::{Arc, LazyLock},
 };
 
@@ -32,15 +33,16 @@ use super::{
     around::RULE,
     credentials,
     inputs::to_send_again,
-    other_site::{
-        capital, finding, no_measure, only_in, status, Came, Ended, Found, Outcome, Row, Said,
-    },
+    other_site::{capital, finding, no_measure, status, Came, Ended, Found, Outcome, Row, Said},
     random_name, session_load_error,
     verdict::{judge, Verdict},
     wait_for, Sender, Sent,
 };
 use crate::{
-    agent::acts::{is_as_allowed, Allowed},
+    agent::{
+        acts::{is_as_allowed, Allowed},
+        hidden,
+    },
     at_once::AtOnceRequest,
     model::{EditableRequest, HeaderRecord, TransactionRecord, TOKEN_NOTE},
     recheck::{FindingCheck, Shows},
@@ -899,6 +901,38 @@ fn found(own: &[Row; 2], it: &SignsIn, way: &Way, row: Row, control: &Row, refus
         row,
     });
     said
+}
+
+/// A text to know an answer by, that the one signed out lacks: the name of a
+/// field before a value of the person's, and no value that is hidden from the
+/// agent. The person's `own` answers have it too, or it is of that moment, and a
+/// Retest would say "Gone".
+fn only_in(
+    answer: &TransactionRecord,
+    own: [&Row; 2],
+    nobody: &TransactionRecord,
+) -> Option<String> {
+    static NAMES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"["']?[A-Za-z_]\w*["']?\s*:"#).expect("a valid pattern"));
+    static WORDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\w@.-]{3,}").expect("a valid pattern"));
+    let (has, lacks) = (
+        text(answer.response.as_ref())?,
+        text(nobody.response.as_ref()),
+    );
+    let lacks = lacks.unwrap_or_default();
+    let own = own.map(|it| text(it.response.as_ref()).unwrap_or_default());
+    let secrets = hidden::named(&has);
+    let is_secret = |it: &regex::Match| {
+        let is_in = |secret: &Range<usize>| secret.start < it.end() && it.start() < secret.end;
+        secrets.iter().any(is_in) || hidden::looks_random(it.as_str())
+    };
+    let words = WORDS.find_iter(&has).filter(|it| !is_secret(it));
+    let one = NAMES.find_iter(&has).chain(words).find(|it| {
+        let it = it.as_str();
+        !lacks.contains(it) && own.iter().all(|own| own.contains(it))
+    })?;
+    Some(one.as_str().to_string())
 }
 
 /// Takes out what the passive scan says of the tokens that this check made, by
