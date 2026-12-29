@@ -4344,6 +4344,16 @@ fn is_minified_code(value: &str) -> bool {
     CODE.is_match(value)
 }
 
+/// `login(password: String!, email: String!)`, and the end of a line in a text of
+/// JSON. A `!` at the end alone is no sign: `Welcome2024!` is a password.
+fn is_an_argument_of_graphql(value: &str) -> bool {
+    static TYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:\[?[A-Z][A-Za-z_]*!\]?!?[,)]|String!\\[rn])")
+            .expect("valid type of GraphQL")
+    });
+    TYPE.is_match(value)
+}
+
 /// Whether a setting says where its value is: a variable of the shell, or a
 /// reference such as Terraform's `data.vault_secret.db.data["pw"]`.
 fn names_the_place_of_a_value(value: &str) -> bool {
@@ -4370,6 +4380,7 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
                 || names_the_place_of_a_value(value)
                 || value.starts_with(['!', '='])
                 || value.contains('(')
+                || is_an_argument_of_graphql(value)
                 || is_minified_code(value)))
     {
         return false;
@@ -14411,6 +14422,26 @@ mod tests {
             let body = format!(r#"{{"id":7,"password":"{value}"}}"#);
             let found = findings_for_rule(&json_of(&body), "disclosure");
             assert_eq!(found.len(), usize::from(is_one), "{body}");
+        }
+    }
+
+    // Spring and Apollo print it so: `login(password: String!): Session!`.
+    #[test]
+    fn the_type_of_an_argument_is_no_password() {
+        let schema = "type Mutation {\n  login(email: String!, password: String!): Session!\n  signup(password: String!, email: String!): Session!\n  reset(password: [Pass_Word!]!, email: String!): Session!\n}\ninput Login {\n  password: String!\n  email: String!\n}\n";
+        let in_json = serde_json::json!({ "data": { "_service": { "sdl": schema } } });
+        let titles = |kind: &str, body: &str| {
+            let mut titles = scan_titles("/graphql/schema", kind, body, 200);
+            titles.retain(|it| it.starts_with("Password "));
+            titles
+        };
+        assert!(titles("text/plain", schema).is_empty());
+        assert!(titles("application/json", &in_json.to_string()).is_empty());
+        for value in ["Welcome2024!", "Welcome2024!,", "Welcome-Home!)"] {
+            let body = format!("db:\n  user: shop\n  password: {value}\n");
+            assert_eq!(titles("text/yaml", &body).len(), 1, "{body}");
+            let body = serde_json::json!({ "file": body }).to_string();
+            assert_eq!(titles("application/json", &body).len(), 1, "{body}");
         }
     }
 
