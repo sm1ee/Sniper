@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{read_aside, requests::MAX_ADDRESS, NotCalledList, MAX_ROWS};
 use crate::{
-    access::is_conditional,
+    access::{is_conditional, Going},
     agent::acts::{is_as_allowed, Allowed},
     api::{
         agent_token, begin_session_proxy_operation, resolve_read_session_for_optional_id,
@@ -659,6 +659,7 @@ async fn got(
         let why = "It broke off. HTTP has the scripts that came.";
         (StatusCode::INTERNAL_SERVER_ERROR, why).into_response()
     };
+    let going = Going::begin(state, headers)?;
     let session = resolve_session_for_optional_id(state, session).await?;
     let getting = session.scripts_left.begin();
     let getting = getting.ok_or_else(|| refuse("The scripts are being fetched already."))?;
@@ -678,9 +679,14 @@ async fn got(
     let run = tokio::spawn(async move {
         let may_go_on = || {
             let agent = agent.as_ref();
-            caller.strong_count() > 0 && agent.is_none_or(|it| state.agents.may_send(it))
+            !going.is_stopped()
+                && caller.strong_count() > 0
+                && agent.is_none_or(|it| state.agents.may_send(it))
         };
         let mut came = get(&state, &session, &scripts, &getting, may_go_on).await;
+        if going.is_stopped() && came.got.sent < came.got.planned {
+            came.stopped = Some(format!("after {}", count_of(came.got.sent, "request")));
+        }
         let after = read_aside(session.clone()).await;
         came.is_part = after.as_ref().is_ok_and(|it| it.partial);
         came.got.endpoints = after.map_or(0, |it| it.endpoints.len().saturating_sub(before));
@@ -703,8 +709,9 @@ struct Came {
     maps: Missed,
     sent_for_maps: usize,
     size_of_maps: usize,
-    /// The status that asks for fewer requests, or the size that is enough.
-    stopped_at: Option<String>,
+    /// "at 429" where the server wants fewer requests, "at 64 MB" where the maps
+    /// are enough, or "after 2 requests" where the person stopped it.
+    stopped: Option<String>,
     /// The list has no room for all endpoints, so a few more says little.
     is_part: bool,
 }
@@ -736,7 +743,7 @@ impl Came {
             endpoints,
             ..
         } = self.got;
-        if sent > 0 && self.scripts.pages == sent {
+        if sent > 0 && self.scripts.pages == sent && self.stopped.is_none() {
             return "These names lead to no scripts.".to_string();
         }
         let mut says = Vec::new();
@@ -765,8 +772,8 @@ impl Came {
                 self.maps.why()
             )),
         }
-        let stopped = self.stopped_at.as_ref();
-        says.extend(stopped.map(|at| format!("Stopped at {at}")));
+        let stopped = self.stopped.as_ref();
+        says.extend(stopped.map(|when| format!("Stopped {when}")));
         says.join(". ")
     }
 }
@@ -838,7 +845,7 @@ async fn get(
                 let kind = kind.unwrap_or_default().to_ascii_lowercase();
                 let is_there = matches!(record.status, Some(200..=299));
                 let busy = record.status.filter(|status| matches!(status, 429 | 503));
-                came.stopped_at = busy.map(|status| status.to_string());
+                came.stopped = busy.map(|status| format!("at {status}"));
                 if for_map {
                     // Kept as whole as a map, whatever it is.
                     came.size_of_maps += response.map_or(0, |it| it.body_preview.len());
@@ -854,12 +861,12 @@ async fn get(
             }
         }
         if came.size_of_maps >= MOST_OF_MAPS {
-            came.stopped_at = Some(format!("{} MB", MOST_OF_MAPS >> 20));
+            came.stopped = Some(format!("at {} MB", MOST_OF_MAPS >> 20));
         }
         let is_in_vain = came.got.read == 0
             && came.scripts.pages + came.scripts.unanswered >= IN_VAIN
             || came.got.maps == 0 && came.maps.all >= IN_VAIN;
-        if came.stopped_at.is_some() || is_in_vain {
+        if came.stopped.is_some() || is_in_vain {
             break;
         }
     }

@@ -467,6 +467,37 @@ async fn it_ends_with_its_caller_and_the_rest_is_still_named() {
     assert_eq!(fixture.named().await.len(), 3);
 }
 
+// Stop dropped the call, and with it what the call had to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_it_and_what_came_is_told() {
+    let fixture = Fixture::start().await;
+    fixture.capture_names(&["./1.js", "./2.js", "./3.js"]).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let run = Uuid::new_v4();
+    let path = "/api/target/service-map/get-scripts";
+    let gets = client
+        .post(format!("{}{path}", fixture.api))
+        .header("x-sniper-run", run.to_string())
+        .json(&json!({ "session_id": fixture.session }));
+    let stop = || client.post(format!("{}/api/access/runs/{run}", fixture.api));
+    let held = fixture.toy.gate.lock().await;
+    let stops = async {
+        until(|| fixture.lines().len() == 1).await;
+        let status = stop().send().await.unwrap().status();
+        drop(held);
+        status
+    };
+    let (got, status) = tokio::join!(gets.send(), stops);
+    assert_eq!(status, 200);
+    let got: Value = got.unwrap().json().await.unwrap();
+    let says = "1 script read, 1 endpoint more. Stopped after 1 request";
+    assert_eq!((&got["says"], &got["sent"]), (&json!(says), &json!(1)));
+    assert_eq!(fixture.lines(), ["GET /assets/1.js"]);
+    assert_eq!(fixture.named().await.len(), 2);
+    // Its id is good for nothing any more.
+    assert_eq!(stop().send().await.unwrap().status(), 404);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_goes_outside_scope_or_to_sniper_itself() {
     let fixture = Fixture::start().await;
