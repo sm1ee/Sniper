@@ -27,6 +27,7 @@ mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
 pub(crate) mod returned_input;
+mod script_flows;
 pub(crate) mod sent_links;
 mod served;
 mod sign_in_flow;
@@ -809,6 +810,7 @@ fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
             ) => false,
             ("disclosure" | "jwt" | "header" | "cookie", _) | ("info", API_DESCRIPTION) => true,
             ("server", title) => title.ends_with("version disclosure"),
+            (returned_input::CATEGORY, title) => script_flows::TITLES.contains(&title),
             ("misconfig", title) => {
                 title.starts_with("CSP allows ") || title.starts_with("Missing Cache-Control")
             }
@@ -950,6 +952,10 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
+        // One script stands in every page of an app.
+        (returned_input::CATEGORY, title) if script_flows::TITLES.contains(&title) => {
+            finding.evidence.clone()
+        }
         ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
         // A public policy is an endpoint's own mistake. A missing one is the
         // host's, as a missing security header is: an API has hundreds of
@@ -1418,10 +1424,15 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_auth_issues(record, &mut findings);
         served::check_who_gets_it(record, &json, &mut findings);
         findings.extend(sign_in_flow::finding(record));
+        findings.extend(script_flows::leads_elsewhere(record));
         // It came out of a cache: that one may keep it says less.
         if findings.iter().any(|it| it.title == served::SHARED_CACHE) {
             findings.retain(|it| !it.title.starts_with("Cache-Control: public"));
         }
+    }
+
+    if config.is_rule_enabled(returned_input::CATEGORY) {
+        script_flows::check(record, &mut findings);
     }
 
     // Run enabled custom rules
