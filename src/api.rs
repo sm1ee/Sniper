@@ -14293,7 +14293,9 @@ mod tests {
             { "name": "X-Team", "value": "blue" },
         ]);
         forged["request"]["body"] = "status=cancelled&csrf%0A%0ALooks%20at=x".into();
-        let (title, detail, status, _) = it.asked("POST", path, forged, super::Answer::Skip).await;
+        let (title, detail, status, _) = it
+            .asked("POST", path, forged.clone(), super::Answer::Skip)
+            .await;
         assert_eq!((status, sent()), (403, 1));
         let to = format!("Change data at http://{host} as a page of another site?");
         assert_eq!(title, to);
@@ -14301,12 +14303,14 @@ mod tests {
         let without =
             "\n\nstatus=cancelled\n\nIt goes without X-Team, csrf Looks at.\n\nLooks at GET";
         assert!(detail.contains(without), "{detail}");
+        let (_, _, status, text) = it.asked("POST", path, forged, super::Answer::Send).await;
+        assert_eq!((status, sent()), (200, 2), "{text}");
 
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;
         elsewhere["request"]["host"] = "other.example.com".into();
         let (status, why) = it.at_once("POST", path, elsewhere).await;
-        assert_eq!((status, sent()), (403, 1), "{why}");
+        assert_eq!((status, sent()), (403, 2), "{why}");
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ use crate::{
     access::{
         around::TryAround,
         change::{at_once::LookAtOnce, CheckChange, NO_LOOK},
+        has_random_name,
         inputs::CheckInputs,
         other_site::TryOtherSite,
         params::{GuessParameters, Part},
@@ -1318,7 +1319,16 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     if asked.preview {
         return Ok(Act::free(""));
     }
-    let plan = asked.plan(session, state, true).await?;
+    let mut plan = asked.plan(session, state, true).await?;
+    // The other site has another name each time, and the card has to say the same
+    // after the yes, or nothing goes out.
+    let headers = plan.write.request.headers.iter_mut();
+    for origin in headers.filter(|it| it.name.eq_ignore_ascii_case("origin")) {
+        let mut names = origin.value.split(|it: char| !it.is_ascii_alphanumeric());
+        if let Some(name) = names.find(|it| has_random_name(it)) {
+            origin.value = origin.value.replace(name, "k…");
+        }
+    }
     let look = plan.looks.first().ok_or(NO_LOOK)?;
     let to = origin(&asked.request, asked.target.as_ref());
     let whom = match (&asked.account, asked.signed_out) {
