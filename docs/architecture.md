@@ -94,7 +94,9 @@ works.
   as the owner, one write as another account, and a look: what the owner is given
   tells whether the write took effect, not what the write answered. With
   `src/access/change/also.rs` the write also has fields that the look shows and it
-  lacks, such as a role, and the verdict is about those.
+  lacks, such as a role, and the verdict is about those. With
+  `src/access/change/forged.rs` it goes out as a page of another site can have a
+  browser send it, and a change that has something of what was sent is a finding.
 - `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
   with its path written in other ways, and so does a path that does not exist: only
   where the two get something else is it a way through.

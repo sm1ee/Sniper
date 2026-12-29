@@ -861,6 +861,31 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 
 `--dry-run` lists the requests to look at. Without `--look` it is the first of them.
 
+#### As another site
+
+**Another site** in **Send as** tells whether a page of any site can have the person's
+browser make the same change (CSRF). It is there for a POST that a cookie signs in.
+
+The write goes out once, as such a page can send it: with the cookies that a browser
+sends from there, an `Origin` of another site and no `Referer`. JSON goes as
+`text/plain`, with the same bytes. The app's own headers stay behind, and so do tokens
+against forgery, passwords and codes in the query and the body. The result names them.
+A token of another account is not tried.
+
+Nothing goes out for a PUT, PATCH or DELETE or a body of another type, since a browser
+asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `Strict`.
+
+**Changed** is a finding: High where HTTP has the cookie set with `SameSite=None`,
+Medium where it has no `Set-Cookie` of it or one without `SameSite`, which Chrome sends
+from another site only with a form, for two minutes after it was set. A change that has
+nothing of what was sent is **Unclear**, as somebody else can have made it. **Retest** is
+not there for this finding: it would send the write again.
+
+```bash
+sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
+sniper-cli access change --tab-id <tab-id> --as-another-site --yes
+```
+
 ### Trying ways around a 403
 
 A 403 is often made by a proxy in front of the app. The two can read one address in
