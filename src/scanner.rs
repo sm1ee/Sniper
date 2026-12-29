@@ -31,6 +31,7 @@ mod script_flows;
 pub(crate) mod sent_links;
 mod served;
 mod sign_in_flow;
+mod signed;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
@@ -922,6 +923,8 @@ fn finding_scope(finding: &ScannerFinding) -> String {
             | credentials::ONE_TIME,
         )
         | ("info", "Email address in response") => endpoint(),
+        // Each answer signs another link.
+        ("disclosure", title) if signed::TITLES.contains(&title) => endpoint(),
         // Each sign-in makes another token; its detail names the claims.
         ("jwt", NO_EXPIRATION | leaks::SECRET_CLAIM) => finding.detail.clone(),
         ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
@@ -1398,6 +1401,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     if config.is_rule_enabled("disclosure") {
         check_sensitive_data(record, &mut findings);
         credentials::check(record, &mut findings);
+        signed::check(record, &mut findings);
     }
     if config.is_rule_enabled("cors") {
         check_cors(record, &mut findings);
