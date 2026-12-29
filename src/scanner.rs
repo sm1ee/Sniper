@@ -912,7 +912,12 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // Each page of a list has other values.
         (
             "disclosure",
-            INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
+            INTERNAL_IP
+            | API_KEY_PATTERN
+            | leaks::TEMPORARY_AWS_KEY
+            | leaks::RESIDENT_NUMBER
+            | credentials::PASSWORD_HASH
+            | credentials::ONE_TIME,
         )
         | ("info", "Email address in response") => endpoint(),
         // Each sign-in makes another token; its detail names the claims.

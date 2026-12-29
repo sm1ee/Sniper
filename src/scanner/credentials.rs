@@ -816,12 +816,13 @@ mod tests {
             "{}",
             found[0].detail
         );
-        // So it is for a digest, which has no form that begins it.
-        let digest = |path: &str, hash: &str| {
-            let body = format!(r#"{{"password_hash":"{}"}}"#, hash.repeat(8));
+        // One endpoint gives them all away, whoever is asked for.
+        let key = |path: &str, hash: &str| {
+            let body = format!(r#"{{"passwordHash":"{}"}}"#, hash.repeat(4));
             crate::scanner::finding_dedup_key(&listed(("GET", path, ""), JSON, &body)[0])
         };
-        assert_eq!(digest("/u/7", "9f86d081"), digest("/u/8", "4ee0d253"));
+        assert_eq!(key("/u/7", "9f86d081"), key("/u/8", "4ee0d253"));
+        assert_ne!(key("/u/7", "9f86d081"), key("/me", "9f86d081"));
         // Listed as a password already.
         let hashed = format!(r#"{{"hashed_password":"{bcrypt}"}}"#);
         assert_eq!(listed(("GET", "/a", ""), JSON, &hashed).len(), 1);
