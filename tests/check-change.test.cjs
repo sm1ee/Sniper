@@ -26,6 +26,10 @@ test("the result names the old value and the new one, and each row", () => {
   const renewed = "The GET went out with the sign-in that ada has now.";
   assert.equal(resultLine({ verdict: "changed", renewed }), `Changed. ${renewed}`);
   assert.equal(resultLine({ verdict: "not_sent", why: "Not sent: no answer.", renewed }), `Not sent: no answer. ${renewed}`);
+  // How it went as another site.
+  const went = "It went as text/plain, without csrf_token.";
+  assert.equal(resultLine({ verdict: "refused", went }), `Refused. ${went}`);
+  assert.equal(resultLine({ verdict: "changed", went, renewed }), `Changed. ${went} ${renewed}`);
   assert.equal(changeLine(changed.changes[0]), 'status: "open" → "cancelled"');
   assert.equal(changeLine({ at: "stock", old: "497", new: "96", by_itself: "-1" }), "stock: 497 → 96, by itself -1 each time");
   assert.equal(changeLine({ at: "orders[0]", new: "{}" }), "orders[0]: {} is new");
@@ -90,6 +94,7 @@ async function dialog(answer, preview = plan) {
     },
     openRow: (id) => it.opened.push(id),
     askForFinding: (...what) => it.found.push(what),
+    openFinding: (id) => it.found.push(id),
   }, { send: { request: { method: "PATCH" }, source_transaction_id: "r0" }, summary: "PATCH http://shop.example.com/orders/7" });
   await settle();
   [it.as, it.look] = it.page.all("select");
@@ -168,6 +173,38 @@ test("the write goes out once, and what it changed opens and becomes a finding",
   it.button("Add finding…").listeners.click();
   assert.equal(it.found[0][0], "r3");
   assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 takes effect as user B");
+});
+
+test("another site is offered where a page of one can send it, and what it changed is a finding by then", async () => {
+  const held = "The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
+  let refuses = null;
+  const it = await dialog(() => ({ ...changed, went: "It went as text/plain.", finding: "f1", severity: "high" }),
+    (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : {
+      ...plan(asked), another_site: true, fields: asked.another_site ? undefined : [{ name: "role", value: "user" }],
+    }));
+  const also = it.page.all("div").find((node) => node.className === "check-change-also");
+  const alsoField = it.page.all("div").find((node) => node.children.includes(also));
+  assert.equal(alsoField.hidden, false);
+  assert.deepEqual(it.choices(it.as), ["user A", "user B", "Signed out", "As written", "Another site"]);
+  refuses = held;
+  it.as.value = "another-site";
+  await it.as.listeners.change();
+  assert.equal(it.says().textContent, held);
+  assert.equal(alsoField.hidden, true, "there is nothing to add them to");
+  await it.submit();
+  assert.ok(it.asked.every(([, asked]) => asked.preview), "nothing goes out that a browser holds back");
+
+  refuses = null;
+  await it.as.listeners.change();
+  assert.equal(it.says().textContent, "At most 5 requests.");
+  await it.submit();
+  assert.deepEqual(it.asked.at(-1)[1], {
+    session_id: "s1", request: { method: "PATCH" }, source_transaction_id: "r0", another_site: true, look: "r8",
+  });
+  assert.equal(it.says().textContent, "Changed. It went as text/plain.");
+  assert.equal(it.button("Add finding…"), undefined);
+  it.button("Open in Findings").listeners.click();
+  assert.deepEqual([it.found, it.closes], [["f1"], 1]);
 });
 
 test("after its end the same check starts again in the same window", async () => {
@@ -405,7 +442,7 @@ test("the request goes as the tab has it, to its target", () => {
   const opened = [], toasts = [];
   const tab = { requestText: "/a", sourceTransactionId: "r1", httpVersionMode: "HTTP/2" };
   const { checkReplayTabChange } = loadFunctions(["checkReplayTabChange", "replayTabSend", "replaySendLine", "replayDialogHost"], {
-    SniperCheckChange: { open: (app, what) => opened.push([app, what]) }, document: {}, currentSessionId() {}, generateUuid() {}, jumpToTransaction() {}, askForFinding() {},
+    SniperCheckChange: { open: (app, what) => opened.push([app, what]) }, document: {}, currentSessionId() {}, generateUuid() {}, jumpToTransaction() {}, askForFinding() {}, openFinding() {},
     createDefaultEditableRequest: () => ({}), openOneUseDialog() {}, fetch() {},
     parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "PUT", path: text, preview_truncated: text === "/cut" }),
     getRepeaterTargetConfig: (it) => it.target, replayTargetOverridePayload: (_tab, _request, target) => target || null,
@@ -420,6 +457,7 @@ test("the request goes as the tab has it, to its target", () => {
     target: null, source_transaction_id: "r1", http_version: "HTTP/2",
   });
   assert.equal(typeof app.askForFinding, "function");
+  assert.equal(typeof app.openFinding, "function");
   checkReplayTabChange({ ...tab, requestText: "/cut" });
   assert.equal(opened.length, 1);
   assert.match(toasts[0], /preview-truncated/);

@@ -959,7 +959,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("info", served::REPOSITORY | served::PACKAGES) => String::new(),
         // One host signs people in to many apps.
         ("auth", title) if sign_in_flow::TITLES.contains(&title) => finding.evidence.clone(),
-        ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),
+        ("auth", served::COUNTED | served::SHARED_CACHE | served::AS_A_SCRIPT) => endpoint(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         // One script stands in every page of an app.
@@ -1420,7 +1420,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         signed::check(record, &mut findings);
     }
     if config.is_rule_enabled("cors") {
-        check_cors(record, &mut findings);
+        check_cors(record, &json, &mut findings);
     }
     if config.is_rule_enabled("server") {
         check_server_disclosure(record, &mut findings);
@@ -3387,10 +3387,11 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     let value = text.split_once([':', '=']).map_or(text, |it| it.1);
                     let value = value.trim_matches([' ', '\t', '"', '\'', '\\']);
                     let value = value.split('\\').next().unwrap_or(value);
-                    // An assistant streams what it writes, and nobody shows a
-                    // reader a word that is in use.
-                    if !is_a_field && answer.is_a_stream()
+                    // An assistant streams what it writes, and a sample has a
+                    // word that nobody uses. A note of a person can have one.
+                    if !is_a_field && answer.is_a_stream_of_an_assistant()
                         || shown
+                            && (page || answer.is_in_a_fence(span.start))
                             && (reads_as_words(value)
                                 || value.bytes().all(|it| it.is_ascii_lowercase()))
                     {
@@ -3918,7 +3919,13 @@ fn password_response_matches(
             .or(captures.get(2))
             .and_then(|value| password_quoted_end(body, value.start() - 1))
             .unwrap_or(m.end());
-        if is_excluded(m.start()) {
+        // The fields of a line by their names: `name:password:UID:GID`.
+        let is_a_field = body[..m.start()].ends_with(':')
+            && body[..m.start() - 1].ends_with(|it: char| it.is_ascii_alphanumeric())
+            && captures
+                .get(3)
+                .is_some_and(|value| value.as_str().contains(':'));
+        if is_a_field || is_excluded(m.start()) {
             return None;
         }
         Some(m.start()..end)
@@ -4063,7 +4070,7 @@ fn is_minified_code(value: &str) -> bool {
 fn names_the_place_of_a_value(value: &str) -> bool {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"^(?:\$[A-Z][A-Z0-9_]+$|(?:config|data|env|local|params|process|secrets|self|settings|values|var|vars)\.[A-Za-z_]|(?:[A-Za-z_]\w*\.){2,}[A-Za-z_]\w*(?:\[|$))",
+            r"^(?:\$[A-Z][A-Z0-9_]+$|os\.(?:environ|getenv)\b|ENV(?:\[|\.fetch\b)|(?:config|data|env|local|params|process|secrets|self|settings|values|var|vars)\.[A-Za-z_]|(?:[A-Za-z_]\w*\.){2,}[A-Za-z_]\w*(?:\[|$))",
         )
         .expect("valid reference")
     });
@@ -4268,7 +4275,11 @@ fn has_letters_of_another_script(value: &str) -> bool {
     };
     foreign(value)
         || spells_letters_of_another_script(value)
-        || (value.contains(['%', '\\']) && foreign(&percent_decode(&value.replace("\\x", "%"))))
+        || (value.contains(['%', '\\']) && {
+            // One byte alone is a sign of a password: `Birch%Canoe17`.
+            let decoded = percent_decode(&value.replace("\\x", "%"));
+            foreign(&decoded.replacen('\u{fffd}', "", 1))
+        })
         || value
             .split("&#")
             .skip(1)
@@ -4623,7 +4634,7 @@ fn card_number_is_known_test(candidate: &str) -> bool {
 
 // ── Rule 5: CORS ──
 
-fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_cors(record: &TransactionRecord, json: &AnswerAsJson, findings: &mut Vec<ScannerFinding>) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -4660,6 +4671,28 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     } else if origin != "*" && is_serialized_cors_origin(origin) {
         let req_origin = cors_single_header_value(&record.request, "origin").unwrap_or("");
         if origin == req_origin && !origin_is_same_site(origin, &record.scheme, &record.host) {
+            // An app that has its API at another site sends its own Origin. A
+            // browser says so in these too, and nobody changed them.
+            let is_its_page = match record.request.header_value("referer") {
+                Some(from) => from
+                    .strip_prefix(origin)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+                None => record.request.header_value("sec-fetch-site") == Some("cross-site"),
+            };
+            let personal = (!is_its_page && request_has_auth_cookie(record))
+                .then(|| served::personal_in(response, json))
+                .flatten();
+            if let Some(has) = personal {
+                findings.push(make_finding(
+                    record,
+                    Severity::Medium,
+                    "cors",
+                    "CORS: another site may read personal data",
+                    format!("The answer has {has}, and it lets {origin} read it with credentials. The request did not come from a page of that site, so the server seems to allow any Origin. A browser sends the cookies where their SameSite lets it."),
+                    format!("ACAO: {origin}, ACAC: true"),
+                ));
+                return;
+            }
             // One answer cannot show reflection: an allowlist answers its
             // own origins the same way. A site trusting its own hosts is
             // the usual setup and is left out above.
@@ -4672,7 +4705,7 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
                 },
                 "cors",
                 "CORS: another site allowed with credentials",
-                format!("{origin} may read this answer with credentials, if the browser agrees. Not tested from another site, and it may be allowed on purpose."),
+                format!("{origin}, the Origin of the request, may read this answer with credentials, if the browser agrees. It may be allowed on purpose: a made-up Origin shows whether any is."),
                 format!("ACAO: {origin}, ACAC: true"),
             ));
         }
@@ -5162,10 +5195,9 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             return; // One finding per response is enough
         }
     }
-    let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
     findings.extend(
         shown
-            .or_else(|| php_error(record, response, shows))
+            .or_else(|| php_error(record, response, &answer))
             .or_else(|| failures::place_in_code(record, response, &answer)),
     );
 }
@@ -5175,8 +5207,15 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 fn php_error(
     record: &TransactionRecord,
     response: &MessageRecord,
-    shows: impl Fn(&regex::Match) -> bool,
+    answer: &Answer,
 ) -> Option<ScannerFinding> {
+    let failed = record.status.unwrap_or(0) >= 400;
+    // Its own markup is no data, wherever an answer has it.
+    let shows = |m: &regex::Match, in_markup: bool| match (failed, in_markup) {
+        (true, _) => !answer.was_sent(m.as_str()),
+        (_, true) => !answer.is_quoted(m.range()),
+        (_, false) => !answer.is_quoted_or_data(m.range()),
+    };
     // The name of the file is any, as of one that is included. A long trace
     // stands between the message and the last line.
     static HTML: LazyLock<Regex> = LazyLock::new(|| {
@@ -5184,7 +5223,7 @@ fn php_error(
             .expect("valid form of PHP's errors")
     });
     static TEXT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?:^|[\n>"]|\\n)(?:PHP )?(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
+        Regex::new(r#"(?:^|[\n>"]|\\n|<!-- *)(?:PHP )?(Fatal error|Parse error|Catchable fatal error|Warning|Notice|Deprecated): ?[^\n]{1,400}? in (?:\\?/|[A-Za-z]:\\{1,2})[^\s"<]{1,300}\.\w{2,5}(?::\d+(?:\n|\\n)Stack trace:| on line \d+)"#)
             .expect("valid form of PHP's errors")
     });
     let body = &response.body_preview;
@@ -5194,7 +5233,7 @@ fn php_error(
     let html = body.contains("</b>:").then(|| {
         HTML.captures_iter(body).take(100).find(|captures| {
             let m = captures.get(0).expect("whole match");
-            (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m)
+            (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m, true)
         })
     });
     let page = is_html_page_response(response);
@@ -5211,7 +5250,7 @@ fn php_error(
                 // the code of a visitor.
                 let by_itself =
                     !body[..captures.get(1).map_or(0, |it| it.start())].ends_with("PHP ");
-                (!page && by_itself || begins(&m) || is_around(&m)) && shows(&m)
+                (!page && by_itself || begins(&m) || is_around(&m)) && shows(&m, false)
             })
         })
     };
@@ -5350,13 +5389,17 @@ fn check_success_error_signatures(
     if body.is_empty() {
         return;
     }
-    let mut push = |severity: Severity, title: &str, start: usize, len: usize| {
+    let mut push = |title: &str, start: usize, len: usize| {
+        let (severity, note) = match answer.is_in_doubt(start) {
+            true => (Severity::Low, failures::IN_DOUBT),
+            false => (Severity::Medium, ""),
+        };
         let mut finding = make_finding(
             record,
             severity,
             "error",
             title,
-            "A successful response carries an error message or a stack trace. It shows file paths, code structure and the stack the application runs on.",
+            format!("A successful response carries an error message or a stack trace. It shows file paths, code structure and the stack the application runs on.{note}"),
             truncate_evidence(evidence_window(body, start, len, 0, 0), 160),
         );
         let line = response.headers.len()
@@ -5366,7 +5409,7 @@ fn check_success_error_signatures(
         findings.push(finding);
     };
     let shows = |m: &regex::Match| !answer.is_quoted_or_data(m.range());
-    if let Some(error) = php_error(record, response, shows) {
+    if let Some(error) = php_error(record, response, answer) {
         findings.push(error);
         return;
     }
@@ -5385,12 +5428,7 @@ fn check_success_error_signatures(
         _ => stack_trace(body, shows).filter(|(label, _)| *label != "Java stack trace"),
     };
     if let Some((label, m)) = trace {
-        push(
-            Severity::Medium,
-            &format!("{label} in response"),
-            m.start(),
-            m.len(),
-        );
+        push(&format!("{label} in response"), m.start(), m.len());
     }
 }
 
@@ -6205,7 +6243,14 @@ fn is_directory_listing(body: &str) -> bool {
     static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
         let python = r"directory listing for /[^<]*</h1>\s*<hr>\s*<ul>";
         let iis = r"[^<]* - /[^<]*</h1><hr>\s*<pre>";
-        Regex::new(&format!("(?i)<h1>(?:{python}|{iis})")).unwrap()
+        // nginx and Caddy can write one as data.
+        let nginx = r#"\[\s*\{ "name":"[^"]*", "type":"[a-z]+", "mtime":""#;
+        let caddy = r#"\[\{"name":"[^"]*","size":\d+,"url":"\./"#;
+        let xml = r#"<\?xml[^>]*>\s*<list>\s*<(?:directory|file) mtime=""#;
+        Regex::new(&format!(
+            r"(?i)<h1>(?:{python}|{iis})|\A\s*(?:{nginx}|{caddy}|{xml})"
+        ))
+        .unwrap()
     });
     // nginx has only the link in place of Apache's words.
     [
@@ -6255,6 +6300,9 @@ fn check_info_disclosure(
                 // IIS names neither.
                 "</h1><hr>",
                 SERVE_INDEX,
+                "\", \"mtime\":\"",
+                "\",\"mod_time\":\"",
+                "<list>",
                 "<wsdl:definitions",
                 "<definitions",
             ])
@@ -6264,7 +6312,7 @@ fn check_info_disclosure(
     let mut may_wsdl = false;
     if INFO_MARKERS.is_match(body) {
         for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 4 {
+            if m.pattern().as_usize() < 7 {
                 may_dir_listing = true;
             } else {
                 may_wsdl = true;
@@ -6305,7 +6353,15 @@ fn check_info_disclosure(
             Regex::new(r"(?m)(?://[#@]|/\*[#@])\s*sourceMappingURL\s*=\s*[^\s*]+\.map\s*(?:\*/)?")
                 .unwrap()
         });
-        if let Some(m) = SOURCE_MAP.find(body) {
+        // That it stands beside the script says nothing: every build names it.
+        let file = record.path.split(['?', '#']).next().unwrap_or("");
+        let file = percent_decode(file.rsplit('/').next().unwrap_or(""));
+        let named = SOURCE_MAP.find(body).filter(|m| {
+            let map = m.as_str().split('=').nth(1).unwrap_or("").trim();
+            let map = map.trim_end_matches("*/").trim();
+            percent_decode(map).strip_suffix(".map") != Some(file.as_str())
+        });
+        if let Some(m) = named {
             findings.push(make_finding(
                 record,
                 Severity::Info,
@@ -6986,6 +7042,7 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
             if let Some(m) = DATABASE_DUMP
                 .find(head)
                 .filter(|_| anonymous && record.method.eq_ignore_ascii_case("GET"))
+                .filter(|_| !served::is_a_sample_of_data(record, body))
             {
                 findings.push(make_finding(
                     record,
@@ -7167,7 +7224,7 @@ static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLo
         (
             "env",
             Severity::High,
-            r#""activeProfiles"\s*:\s*\[[^\]]*\]\s*,\s*(?:"defaultProfiles"\s*:\s*\[[^\]]*\]\s*,\s*)?"propertySources"\s*:\s*\["#.into(),
+            r#""activeProfiles"\s*:\s*\[[^\]]*\]\s*,\s*(?:"defaultProfiles"\s*:\s*\[[^\]]*\]\s*,\s*)?"propertySources"\s*:\s*\[|\A\s*\{\s*"property"\s*:\s*\{\s*"source"\s*:"#.into(),
             "the server's properties and environment, which can hold passwords and keys",
         ),
         (
@@ -7225,7 +7282,8 @@ static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLo
 /// `info`. It has those by default, and they say that the server is up.
 fn actuator_index_says_more(index: &str) -> bool {
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""([a-z]+)(?:-[^"]*)?"\s*:\s*\{\s*"href""#).expect("valid link of an index")
+        Regex::new(r#""([A-Za-z][\w.]*)(?:-[^"]*)?"\s*:\s*\{\s*"href""#)
+            .expect("valid link of an index")
     });
     LINK.captures_iter(index)
         .any(|link| !matches!(&link[1], "self" | "health" | "info"))
@@ -11071,6 +11129,50 @@ mod tests {
             .find(|finding| finding.title == "CORS: another site allowed with credentials")
     }
 
+    // The page of a partner sends the same Origin, and is let in on purpose.
+    #[test]
+    fn an_origin_that_was_put_in_counts_more_where_the_answer_has_personal_data() {
+        let listed = |cookie: &str, more: &[(&str, &str)], body: &str| {
+            let origin = "https://evil.example";
+            let mut request = vec![("origin", origin), ("cookie", cookie)];
+            request.extend(more);
+            let response = vec![
+                ("content-type", "application/json"),
+                ("access-control-allow-origin", origin),
+                ("access-control-allow-credentials", "true"),
+            ];
+            let record = make_record(request, response, body, 200);
+            let found = findings_for_rule(&record, "cors").remove(0);
+            (found.title, found.severity)
+        };
+        let session = "session=Ab19Cd28Ef37Gh46";
+        let person = r#"{"id":7,"email":"ann@corp.test"}"#;
+        let own = ("referer", "https://example.com/me");
+        let partner = ("referer", "https://evil.example/");
+        let (cross, same) = (
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-origin"),
+        );
+        let more = (
+            "CORS: another site may read personal data",
+            Severity::Medium,
+        );
+        for request in [&[own, same][..], &[own], &[same], &[], &[own, cross]] {
+            let (title, severity) = listed(session, request, person);
+            assert_eq!((title.as_str(), severity), more, "{request:?}");
+        }
+        let less = "CORS: another site allowed with credentials";
+        for (cookie, request, body, severity) in [
+            (session, &[partner, cross][..], person, Severity::Low),
+            (session, &[cross], person, Severity::Low),
+            (session, &[own, same], r#"{"items":[]}"#, Severity::Low),
+            ("theme=dark", &[own, same], person, Severity::Info),
+        ] {
+            let found = listed(cookie, request, body);
+            assert_eq!(found, (less.to_string(), severity), "{request:?} {body}");
+        }
+    }
+
     #[test]
     fn cors_credentials_for_the_same_site_are_ignored() {
         for origin in ["https://example.com", "https://app.example.com"] {
@@ -11881,6 +11983,13 @@ mod tests {
         ] {
             assert!(is_listing(body), "{server}");
         }
+        for body in [
+            "[\r\n{ \"name\":\"2026\", \"type\":\"directory\", \"mtime\":\"Sun, 01 Mar 2026 15:01:00 GMT\" }\r\n]",
+            "<?xml version=\"1.0\"?>\r\n<list>\r\n<file mtime=\"2026-03-01T15:01:00Z\" size=\"12\">a.txt</file>\r\n</list>",
+            r#"[{"name":"a.txt","size":12,"url":"./a.txt","mod_time":"2026-03-01T15:01:00Z","mode":420,"is_dir":false}]"#,
+        ] {
+            assert!(is_listing(body), "{body}");
+        }
         for (page, body) in [
             (
                 "an article on listings",
@@ -12594,6 +12703,11 @@ mod tests {
             ("text/plain", "# db_password = data.vault_secret.db.data[\"pw\"]"),
             ("text/plain", "  admin_password = module.db.admin_pw\n"),
             ("text/plain", "password: values.smtp.secret\n"),
+            ("text/plain", "password = os.environ[\"SHOP_PASSWORD\"]\n"),
+            ("application/json", r#"{"patch":"+password = os.environ[\"SHOP_PASSWORD\"]\n"}"#),
+            ("text/plain", "password: ENV[\"SHOP_PASSWORD\"]\n"),
+            // The fields of a line.
+            ("text/html", "<pre>name:password:UID:GID:GECOS:directory:shell</pre>"),
             ("text/plain", "DB_PASSWORD=$DB_PASS_PROD\n"),
             // A template of the settings, and none of a value.
             ("text/plain", "DB_PASSWORD=\nMAIL_FROM=shop@example.com\n"),
@@ -12614,8 +12728,13 @@ mod tests {
         ] {
             assert_eq!(listed("/a", kind, body), [], "{body}");
         }
-        // A sample can hold a real one all the same.
+        // A sample can hold a real one all the same, and a note of a person has
+        // the word that they use.
         for (kind, body) in [
+            (
+                "application/json",
+                r#"{"id":7,"description":"Sign in as shop, password: bluehorse"}"#,
+            ),
             ("text/html", "<pre>password = Tr0ub4dor&3</pre>"),
             (
                 "application/json",
@@ -12646,6 +12765,16 @@ mod tests {
                 "text/html",
                 "<script>var a = {password: \"Tr0ub4dor&3\"};</script>",
             ),
+            // The log of a container, an object in each line.
+            (
+                "application/x-ndjson",
+                "{\"level\":\"info\",\"msg\":\"start DB_PASSWORD=Tr0ub4dor&3\"}\n{\"level\":\"info\",\"msg\":\"ready\"}\n",
+            ),
+            (
+                "application/json",
+                "{\"msg\":\"start DB_PASSWORD=Tr0ub4dor&3\"}\n{\"msg\":\"ready\"}\n",
+            ),
+            ("text/event-stream", "data: {\"line\":\"DB_PASSWORD=Tr0ub4dor&3\"}\n\n"),
         ] {
             assert_eq!(listed("/a", kind, body), [Severity::High], "{body}");
         }
@@ -13316,6 +13445,25 @@ mod tests {
         assert!(findings
             .iter()
             .any(|finding| finding.title == "JavaScript source map reference"));
+    }
+
+    // Every build names the map beside its script.
+    #[test]
+    fn a_source_map_beside_its_script_is_no_finding() {
+        let is_listed = |path: &str, map: &str| {
+            let body = format!("f();\n//# sourceMappingURL={map}\n");
+            scan_titles(path, "application/javascript", &body, 200)
+                .contains(&"JavaScript source map reference".to_string())
+        };
+        for (path, map) in [
+            ("/js/shop~pay.4c81.js", "shop~pay.4c81.js.map"),
+            ("/js/a%20b.js?v=2", "a%20b.js.map"),
+        ] {
+            assert!(!is_listed(path, map), "{path}");
+        }
+        for map in ["main.js.map", "https://maps.example.com/app.js.map"] {
+            assert!(is_listed("/js/app.js", map), "{map}");
+        }
     }
 
     #[test]
@@ -14159,6 +14307,11 @@ mod tests {
                 "{\n  \"activeProfiles\" : [ ],\n  \"defaultProfiles\" : [ \"default\" ],\n  \"propertySources\" : [ ]\n}",
             ),
             (
+                "env",
+                Severity::High,
+                r#"{"property":{"source":"systemEnvironment","value":"made-up"},"activeProfiles":["prod"]}"#,
+            ),
+            (
                 "configprops",
                 Severity::High,
                 r#"{"contexts":{"shop":{"beans":{"a.b-c":{"prefix":"spring.mail","properties":{}}}}}}"#,
@@ -14209,6 +14362,11 @@ mod tests {
                 r#"{{"_links":{{"self":{{"href":"https://example.com{at}","templated":false}},"health":{{"href":"https://example.com{at}/health","templated":false}},"health-path":{{"href":"https://example.com{at}/health/{{*path}}","templated":true}},"info":{{"href":"https://example.com{at}/info","templated":false}}}}}}"#
             );
             assert_eq!(scan(200, json, &index), [], "{at}");
+            // One of the app's own, whatever it is called.
+            for own in ["featureFlags", "log4j2", "shop.jobs"] {
+                let index = index.replace("\"info\":", &format!("\"{own}\":"));
+                assert_eq!(scan(200, json, &index).len(), 1, "{own}");
+            }
         }
 
         let mut headers = http::HeaderMap::new();
@@ -15552,7 +15710,7 @@ mod tests {
             "CORS: another site allowed with credentials"
         );
         assert_eq!(found[0].severity, Severity::Low);
-        assert!(found[0].detail.contains("Not tested from another site"));
+        assert!(!found[0].detail.contains("Not tested"));
         assert!(found[0].detail.contains("allowed on purpose"));
         assert!(!found[0].detail.contains("read it with credentials"));
     }

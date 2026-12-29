@@ -868,6 +868,31 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 `--dry-run` lists the requests to look at. Without `--look` it is the first of them. With
 `--also` it says where each field goes.
 
+#### As another site
+
+**Another site** in **Send as** tells whether a page of any site can have the person's
+browser make the same change (CSRF). It is there for a POST that a cookie signs in.
+
+The write goes out once, as such a page can send it: with the cookies that a browser
+sends from there, an `Origin` of another site and no `Referer`. JSON goes as
+`text/plain`, with the same bytes. The app's own headers stay behind, and so do tokens
+against forgery, passwords and codes in the query and the body. The result names them.
+A token of another account is not tried.
+
+Nothing goes out for a PUT, PATCH or DELETE or a body of another type, since a browser
+asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `Strict`.
+
+**Changed** is a finding: High where HTTP has the cookie set with `SameSite=None`,
+Medium where it has no `Set-Cookie` of it or one without `SameSite`, which Chrome sends
+from another site only with a form, for two minutes after it was set. A change that has
+nothing of what was sent is **Unclear**, as somebody else can have made it. **Retest** is
+not there for this finding: it would send the write again.
+
+```bash
+sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
+sniper-cli access change --tab-id <tab-id> --as-another-site --yes
+```
+
 ### Trying ways around a 403
 
 A 403 is often made by a proxy in front of the app. The two can read one address in
@@ -996,14 +1021,14 @@ sniper-cli access token --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, or six where the page changes by itself, at most 20 for each
+many requests go out: three, or six where the page changes by itself, at most 21 for each
 value, and more for a value that is tried as a path, as an address or in a header. The
 host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
-out: a few wrong ones can lock an account. For each value **Check** sends, one after the
-other:
+out: a few wrong ones can lock an account. Of a request that signs in, only the name of
+the user is tried. For each value **Check** sends, one after the other:
 
 | What goes out | What it finds |
 | --- | --- |
@@ -1012,7 +1037,7 @@ other:
 | `/*x*/` and `/x*/` behind any other value | The server steps over a comment, as in `ORDER BY` |
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
-| `{"$ne":""}` in place of a text in JSON, `email[$ne]=` in a query or a form | A document database such as MongoDB reads it as an operator: it finds what a wrong value does not |
+| `{"$eq":"bob"}` in place of `"bob"` in JSON, `name[$eq]=bob` in a query or a form | A document database such as MongoDB reads it as an operator: it finds what `bob` does, and a wrong value does not |
 | `<`, `"` and `'` | They come back in the page unescaped |
 | `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
 | An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
@@ -1021,7 +1046,10 @@ other:
 
 A value that reacts is asked again with other signs, and has to react in the same way
 each time. What comes back unescaped is seen in one answer. At the end the request goes
-out as it is once more, up to eight times after a reaction. Then the value is in
+out as it is once more, up to eight times after a reaction, and once in between where three
+answers in a row are the same new one. Where it gets another answer by then, as from a
+server that blocks or signs out the check, the values since are unclear and the check ends.
+A value that reacted is then in
 **Findings**, and its line in the dialog opens it. Where the two answers have different
 statuses, **Retest** works too, and a later check that finds the fault again puts
 **Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
@@ -1029,10 +1057,11 @@ written.
 
 An operator counts only where `$zz`, which no database knows, gets another answer, and
 `$eq` with a wrong value the same as that value. In a sign-in it is a High finding, since
-nobody has to know the value there, and elsewhere a Medium one. As it means each row but
-one, it goes out in a GET, and in a POST only on a sign-in or where the path says that it
-reads, such as `/orders/search`. It does not go out in GraphQL, or where the path or a value
-is a word such as `delete`, `update` or `send`.
+an operator such as `$ne` signs in without the value, and elsewhere a Medium one. Sniper sends
+no `$ne`, which means each row but one. `$eq` goes out only in a GET or POST that says that it
+reads, by a path such as `/users`, `/user/list` or `/orders/search`, and in a sign-in with a
+password. It does not go out in GraphQL, or where a word of the path, of a name or of a value
+can change or send something, such as `delete_user`, `ban` or `action=close`.
 
 A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
 says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up

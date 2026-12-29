@@ -33,6 +33,8 @@ struct Print {
 }
 
 const PLACE: &str = "Source file and line in response";
+/// What a finding says of an error in one thing of a list, or beside a writer.
+pub(super) const IN_DOUBT: &str = " It stands in data, so the app may only keep it.";
 const REFUSED: &str = "A database could not run a query, and the answer has its error.";
 const TRACE: Severity = Severity::Medium;
 /// A message with the path of a file, or none.
@@ -72,20 +74,20 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
     let denied = format!(r"Access denied for user {ONE}[^\n]{{0,100}}?{ONE}@{ONE}");
     let unknown_user = format!(r"password authentication failed for user {TWO}");
     let violates = format!(
-        r"violates (?:check|exclusion|foreign key|not-null|unique) constraint(?: {TWO}|[^\w ]|\z)"
+        r"violates (?:check|exclusion|foreign key|not-null|unique) constraint(?: {TWO}|[^\w :]|\z)"
     );
     let serial = format!(r"for type with serial name {ONE}{CLASS}");
     let missing = format!(r"Table {ONE}[\w$-]+\.[\w$-]+{ONE} doesn{ONE}t exist");
     const ENDS: &str = r#"(?:\z|[^\w ]|\s*LINE \d| at char| \()"#;
     let relation = format!(r"\brelation {TWO}[\w.$]+{TWO} does not exist{ENDS}");
     let column = format!(
-        r#"(?:ERROR: +|\berror: |\bpq: |\A|["'>(]|\\n)column (?:{TWO}[\w.$ ]+{TWO}|\w+\.\w+) does not exist{ENDS}"#
+        r#"(?:ERROR: +|\bpq: |(?:\A|["'>(\n]|\\n)(?:error: )?)column (?:{TWO}[\w.$ ]+{TWO}|\w+\.\w+) does not exist{ENDS}"#
     );
     let instance = format!(r"(?:instance|value) of (?:type )?`{CLASS}");
     let subtype = format!(r"as a subtype of `{CLASS}");
     let field = format!(r#"Unrecognized field [^\n]{{1,100}} \(class {CLASS}"#);
     let required = format!(r"to required type (?:\[|{ONE}){CLASS}");
-    let converted = format!(r"could not be converted to {NET_CLASS}");
+    let converted = format!(r"could not be converted to {NET_CLASS}[^\n ]{{0,200}} Path: ");
     let converting = format!(r"Error converting value [^\n]{{0,200}}? to type {ONE}{NET_CLASS}");
     [
         // What a database says, where its words alone do not tell it.
@@ -100,9 +102,9 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         one(DATABASE, "Access denied for user ", &denied),
         one(DATABASE, "password authentication failed", &unknown_user),
         one(DATABASE, "violates ", &violates),
-        one(DATABASE, " at [", r"Syntax error: [^\n]{1,300} at \[\d+:\d+\]"),
-        one(DATABASE, "line 1:", r"line 1:\d+: (?:Column|mismatched input|Schema|Table) "),
-        one(DATABASE, "Msg ", r"\bMsg \d+, Level \d+, State \d+"),
+        one(DATABASE, " at [", r"Syntax error: [A-Z][^\n]{1,300} at \[\d+:\d+\]"),
+        one(DATABASE, "line 1:", r#"line 1:\d+: (?:Column|mismatched input|Schema|Table) (?:'|\\?"|&)"#),
+        one(DATABASE, "Msg ", r"\bMsg \d{3,}, Level \d+, State \d+"),
         one(DATABASE, "DBD::", r"\bDBD::\w+::\w+ \w+ failed: "),
         one(DATABASE, "\"exec_status\":", r#""exec_status":\s*"\w"#),
         // The objects of the drivers for PostgreSQL and MySQL.
@@ -117,12 +119,8 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             "Stacktrace:",
             r"Stacktrace:(?:\n|\\n)\s*\[1\] ",
         ),
-        one(
-            "Nim stack trace in response",
-            "Error: unhandled exception: ",
-            r#"(?:\A|[\n>"]|\\n)Error: unhandled exception: [^\n]{1,300} \[\w+\]"#,
-        ),
-        one("Zig panic in response", " panic: ", r"(?:^|\n)thread \d+ panic: "),
+        one("Nim stack trace in response", ".nim(", r"[\w./-]+\.nim\(\d+\)\s+\w"),
+        one("Zig stack trace in response", ".zig:", r"\.zig:\d+:\d+: 0x[0-9a-f]+ in "),
         one(
             "WebAssembly trap in response",
             "wasm backtrace:",
@@ -216,6 +214,12 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         ),
         message(RUST, "panicked at ", r"panicked at (?:'[^\n]{0,400}', )?[\w./@\\-]+\.rs:\d+:\d+"),
         message(RUST, "called `Result::unwrap()` on an `Err` value: ", "called `Result::unwrap"),
+        message(
+            "Nim error message in response",
+            "Error: unhandled exception: ",
+            r#"(?:\A|[\n>"]|\\n)Error: unhandled exception: [^\n]{1,300} \[\w+\]"#,
+        ),
+        message("Zig panic in response", " panic: ", r"(?:^|\n)thread \d+ panic: "),
         message("Swift fatal error in response", ": Fatal error: ", r"\.swift:\d+: Fatal error: "),
         message(
             "C++ exception in response",
@@ -227,6 +231,17 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             "Go error message in response",
             "runtime error: ",
             r"\bruntime error: (?:invalid memory address|index out of range|slice bounds out of range|integer divide by zero)",
+        ),
+        // Of Pydantic, which shows what it got: the settings of the server too.
+        message(
+            "Python error message in response",
+            " validation error",
+            r"\b\d+ validation errors? for [\w.\[\], ]{1,80}(?:\n|\\n)",
+        ),
+        message(
+            "Oracle PL/SQL error message in response",
+            "DAD name: ",
+            r"DAD name: \S+\s+PROCEDURE\s*:",
         ),
         message(PERL_MESSAGE, ".pl line ", PERL),
         message(PERL_MESSAGE, ".pm line ", PERL),
@@ -435,6 +450,7 @@ static QUERY_ERRORS: &[(&str, &str)] = &[
     ("Neo.ClientError.Statement.SyntaxError", "a query in Cypher"),
     ("PrismaClientValidationError", "a query of Prisma"),
     ("Invalid `prisma.", "a query of Prisma"),
+    ("()` invocation in", "a query of Prisma"),
 ];
 
 /// What a page has around it, with the page itself blank. No article is there:
@@ -452,14 +468,37 @@ pub(super) fn around_the_page(response: &MessageRecord) -> Option<String> {
     let to = match ends {
         Some(at) => last + at + "</html>".len(),
         None if response.preview_truncated => body.len(),
+        // Who leaves out `</p>` everywhere ends with the last paragraph.
+        None if ["p", "li"].iter().any(|tag| {
+            body.matches(&format!("<{tag}>")).nth(1).is_some()
+                && !body.contains(&format!("</{tag}>"))
+        }) =>
+        {
+            return None;
+        }
         None => {
             let tag = end.rfind("</")?;
             last + tag + end[tag..].find('>')? + 1
         }
     };
+    // Nobody reads a comment, so an error there is what the server left. The
+    // notes of a build are there too.
+    static ERROR: LazyLock<AhoCorasick> =
+        LazyLock::new(|| AhoCorasick::new(["rror", "xception", "raceback", "ORA-"]).unwrap());
+    let page = &body[from..to];
+    let mut blank = Vec::new();
+    let (mut at, mut read) = (0, 0);
+    while let Some(open) = page[read..].find("<!--").map(|it| read + it) {
+        read = page[open..].find("-->").map_or(page.len(), |it| open + it);
+        if ERROR.is_match(&page[open..read]) {
+            blank.push(from + at..from + open);
+            at = read;
+        }
+    }
+    blank.push(from + at..to);
     let around = [&body[..from], &body[to..]];
-    let any = around.iter().any(|text| text.trim().len() > 8);
-    any.then(|| blanked(body.clone(), std::iter::once(from..to).collect()))
+    let any = at > 0 || around.iter().any(|text| text.trim().len() > 8);
+    any.then(|| blanked(body.clone(), blank))
 }
 
 /// What the answer shows of a failure, the most telling first.
@@ -537,9 +576,22 @@ pub(super) fn finding(
     // Where nothing failed, and nothing that was sent could have made it, a
     // person can have written it.
     let written = !failed && odd.is_none() && around.is_none();
+    // In doubt it is listed, and matters less.
+    let weighed = |severity: &Severity, detail: String, at| match written && answer.is_in_doubt(at)
+    {
+        true => (Severity::Low, format!("{detail}{IN_DOUBT}")),
+        false => (severity.clone(), detail),
+    };
+    // The page of an address that is gone has the articles of the site in its
+    // menu. Where the query broke, that menu has the error of it.
+    let is_an_article = |at| {
+        odd.is_none()
+            && (around.is_some() || matches!(status, 404 | 410))
+            && answer.is_in_a_link(at)
+    };
     let quoted = |m: &aho_corasick::Match| match written {
         true => answer.is_quoted_or_data(m.range()) || answer.is_behind_words(m.start()),
-        false => answer.was_sent(&body[m.range()]) || answer.is_in_a_link(m.start()),
+        false => answer.was_sent(&body[m.range()]) || is_an_article(m.start()),
     };
     let mut error: Option<aho_corasick::Match> = None;
     // Two forms can have one text near: the first of them stands for it.
@@ -562,7 +614,7 @@ pub(super) fn finding(
         }
     }
     if let Some(m) = error {
-        let sent = odd.map_or(String::new(), |name| {
+        let sent = odd.as_ref().map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
         let which = m.pattern().as_usize();
@@ -585,7 +637,8 @@ pub(super) fn finding(
             ),
             None => (DATABASE, format!("{REFUSED}{sent}")),
         };
-        return shown(&Severity::Medium, title, detail, m.start(), m.len());
+        let (severity, detail) = weighed(&Severity::Medium, detail, m.start());
+        return shown(&severity, title, detail, m.start(), m.len());
     }
 
     let is_near = |text: &str| {
@@ -599,7 +652,7 @@ pub(super) fn finding(
     let (print, m) = PRINTS.iter().find_map(|print| {
         let is_told = |at| match written {
             true => answer.is_behind_words(at),
-            false => answer.is_in_a_link(at),
+            false => is_an_article(at),
         };
         // `'%s'` stands where the name would.
         let is_a_form = |text: &str| ["%s", "%-.", "%d"].iter().any(|it| text.contains(it));
@@ -611,21 +664,17 @@ pub(super) fn finding(
         (print.one || found.any(|m| shows(&m))).then_some((print, first))
     })?;
     if print.title == DATABASE {
-        return shown(
-            &print.severity,
-            DATABASE,
-            REFUSED.into(),
-            m.start(),
-            m.len(),
-        );
+        let (severity, detail) = weighed(&print.severity, REFUSED.into(), m.start());
+        return shown(&severity, DATABASE, detail, m.start(), m.len());
     }
     if print.severity == TRACE {
         let detail = format!(
             "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
              and the libraries it uses."
         );
+        let (severity, detail) = weighed(&print.severity, detail, m.start());
         // What follows can be the arguments of a call: a password, for one.
-        return show(&print.severity, print.title, detail, m.start(), m.len(), 0);
+        return show(&severity, print.title, detail, m.start(), m.len(), 0);
     }
     // A trace of Java, .NET or Python says more, and is told by the caller.
     if stack_trace(body, shows).is_some() {
@@ -656,13 +705,18 @@ pub(super) fn place_in_code(
             .expect("valid file")
     });
     static BEHIND: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^:\d{1,6}\b|^(?:\W*(?:(?:around|at|in|near|on|the)\W+){0,3}|[^.]{0,60}?, )[Ll]ine(?: ?[Nn]umber)?\W{1,6}\d{1,6}\b")
+        Regex::new(r"^:\d{1,6}\b|^(?:\W*(?:(?:around|at|in|near|on|the)\W+){0,3}|[^.]{0,60}?, )[Ll]ine(?: ?[Nn]umber)?\W{1,6}[1-9]\d{0,5}\b")
             .expect("valid line")
     });
     static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b[Ll]ine\W{1,4}\d{1,6}\W{1,3}(?:in|of)\W{1,4}(?:file\W{1,3})?$")
             .expect("valid line")
     });
+    static HOST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^/?(?:[\w-]+\.){2,}(?:cr|pl|pm|py|rs)$").expect("valid host")
+    });
+    static PORT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^:(?:80|443|\d{4,5})\b").expect("valid port"));
     // What a reader sees of it.
     static MARKUP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"<[^<>]*>|&#?\w{1,8};|\s+").expect("valid markup"));
@@ -677,16 +731,29 @@ pub(super) fn place_in_code(
         MARKUP.replace_all(&body[from..to], " ")
     };
     let file = FILE.find_iter(body).take(50).find(|file| {
-        let name = file.as_str();
-        let is_of_a_host =
-            || name.starts_with("www.") || body[..file.start()].ends_with(['/', '@']);
-        let counts = match page {
-            true => !is_of_a_host(),
-            false => {
-                let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
-                is_whole && !answer.is_quoted_or_data(file.range())
-            }
-        };
+        let (name, before) = (file.as_str(), &body[..file.start()]);
+        // `.pl`, `.rs` and `.py` end the name of a host too: it has no folder,
+        // and a port, a mail or a phone number stands beside it.
+        let bare = !name[1..].contains(['/', '\\']);
+        let is_of_a_host = name.starts_with("www.")
+            || before.ends_with(":/")
+            || (page && before.ends_with(['/', '@']))
+            || (bare
+                && (name.contains('@')
+                    || HOST.is_match(name)
+                    || PORT.is_match(&body[file.end()..])));
+        let counts = !is_of_a_host
+            && match page {
+                // The scripts of the page are of the browser.
+                true => !(name.ends_with(".ts") && answer.is_quoted(file.range())),
+                // With 422 a file that the person sent is refused.
+                false => {
+                    let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
+                    is_whole
+                        && record.status != Some(422)
+                        && !answer.is_quoted_or_data(file.range())
+                }
+            };
         counts
             && (BEHIND.is_match(&near(file.end(), file.end() + 400))
                 || BEFORE.is_match(&near(file.start().saturating_sub(200), file.start())))
@@ -1036,6 +1103,20 @@ pub(super) mod tests {
             ] {
                 assert_eq!(listed(404, "/kb/old", HTML, &page), [], "{page}");
             }
+            // A menu that the query of this request fills has its error.
+            let menu = format!("<nav><ul>{text}</ul></nav><h1>Shop</h1>");
+            for (status, path) in [
+                (500, "/shop?cat=1%27"),
+                (200, "/shop?cat=1%27"),
+                (500, "/shop"),
+            ] {
+                assert_eq!(
+                    listed(status, path, HTML, &menu).len(),
+                    1,
+                    "{status} {path}"
+                );
+            }
+            assert_eq!(listed(200, "/shop", HTML, &menu), [], "{menu}");
             // Beside one it is the page's own.
             let page = format!("<h1>Error</h1><pre>{text}</pre><a href=\"/\">Back</a>");
             assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
@@ -1322,8 +1403,23 @@ pub(super) mod tests {
             "<p>order.php and the deadline 12 May</p>",
             "<p>Try /cart.php</p><p>Bus line 12 stops here</p>",
             "<p>Your request to /shop.php was blocked. Rule 942100, line 1</p>",
+            // The ending of a file is that of a host in some countries.
+            "<p>Could not connect to backend.example.pl:8443</p>",
+            "<p>Could not connect to example.rs:443</p>",
+            "<p>Write to help@example.py, line 22 123 45 67</p>",
+            "<p>help.example.rs</p><p>Line: 0800 123</p>",
+            "<script src=\"/_next/static/chunks/main.ts:1\"></script>",
         ] {
             assert_eq!(listed(404, "/pay.php", HTML, body), [], "{body}");
+        }
+        for host in [
+            "api.example.pl",
+            "api.example.rs",
+            "example.py",
+            "example.cr",
+        ] {
+            let body = json!({ "message": format!("request to https://{host}:8443/pay failed, reason: connect ECONNREFUSED") });
+            assert_eq!(listed(502, "/pay", JSON, &body.to_string()), [], "{body}");
         }
         let post =
             r#"{"title":"Nim","post":"I get Error: unhandled exception: no key [KeyError]"}"#;
@@ -1331,6 +1427,7 @@ pub(super) mod tests {
         for body in [
             r#"{"error":"syntax error","file":"pay.py","line":12}"#,
             r#"{"error":"line 12 of your file is too long"}"#,
+            r#"{"errors":[{"path":"/src/main.py","line":12,"message":"E501 line too long"}]}"#,
         ] {
             assert_eq!(listed(422, "/check", JSON, body), [], "{body}");
         }
@@ -1350,6 +1447,10 @@ pub(super) mod tests {
             (format!("<!DOCTYPE html>\n<HTML>{article}</HTML>\n{node}"), "Node.js stack trace in response"),
             (format!("<!doctype html><html><body>{article}<table><tr><td>Lamp</td><td>{query}"), DATABASE),
             (format!("<html><body>{article}<p>Total: {java}"), "Java stack trace in response"),
+            // Nobody reads a comment.
+            (format!("<html><!-- built today --><body>{article}<!--\n{java}--></body></html>"), "Java stack trace in response"),
+            (format!("<html><body>{article}<!-- PHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}} --></body></html>"), PHP_ERROR),
+            (format!("<html><body><!-- error: {query} -->{article}<!-- /page --></body></html>"), DATABASE),
             (format!("<html>{article}</html>\nPHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}}"), PHP_ERROR),
         ] {
             let found = listed(200, "/orders", HTML, &body);
@@ -1361,6 +1462,8 @@ pub(super) mod tests {
             for body in [
                 format!("<!doctype html><html><body>{article}<pre>{text}</pre></body></html>"),
                 format!("<html><body>{article}<pre>{text}</pre>"),
+                // `</p>` can be left out.
+                format!("<html><title>Notes</title><h1>Errors</h1><p>We saw many.<p>If it says {text} then ask."),
                 format!("{article}<pre>{text}</pre>"),
                 format!(
                     "<!-- a page -->\n<html><body><pre>{text}</pre></body></html>\n<!-- 0.1 s -->"
@@ -1685,8 +1788,13 @@ pub(super) mod tests {
         (500, "text/xml", "<faultstring>java.lang.NullPointerException</faultstring>", "Java exception"),
         (200, JSON, r#"{"errors":[{"extensions":{"internal":{"error":{"exec_status":"FatalError"}}}}]}"#, "SQL error message"),
         (500, "text/plain", "ERROR: KeyError: key \"id\" not found\nStacktrace:\n [1] pay(id::Int64)\n   @ Main /srv/shop/pay.jl:12\n", "Julia stack trace"),
+        (500, JSON, r#"{"errors":"2 validation errors for Settings\ndatabase_url\n  Field required [type=missing, input_value={'jwt_key': 'made-up...'}]"}"#, "Python error message"),
+        (404, "text/plain", "pay.search: SIGNATURE (parameter names) MISMATCH\n\n  DAD name: shop\n  PROCEDURE  : pay.search\n", "Oracle PL/SQL error message"),
         (500, "text/plain", "/srv/shop/pay.nim(7) pay\nError: unhandled exception: key not found: id [KeyError]\n", "Nim stack trace"),
-        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig panic"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig stack trace"),
+        // A line without a frame is a message.
+        (500, "text/plain", "Error: unhandled exception: no such order [ValueError]", "Nim error message"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n", "Zig panic"),
         (500, "text/plain", "error while executing at wasm backtrace:\n    0:  0x1a2b - shop.wasm!shop::pay\n", "WebAssembly trap"),
         (500, HTML, "<h1>500 SAP Internal Server Error</h1>x (termination: RABAX_STATE)", "ABAP error message"),
         (500, HTML, "<body>DFHAC2206 10:15:30 Transaction PAY1 failed with abend AEI0.", "CICS error message"),
@@ -1770,6 +1878,13 @@ pub(super) mod tests {
                 "main.go:12 is too long, and so is /srv/main.go:13",
             ),
             (500, "text/plain", "see a/order.rb:12:in `find'"),
+            // An import and a filter that say what the person got wrong.
+            (400, JSON, r#"{"message":"line 1:8: Column 3 is empty"}"#),
+            (400, JSON, r#"{"message":"CSV error: column user.email does not exist"}"#),
+            (400, JSON, r#"{"message":"Syntax error: expected a number at [1:3]"}"#),
+            (400, JSON, r#"{"message":"violates check constraint: must be 1 to 5"}"#),
+            (400, JSON, r#"{"message":"Msg 1, Level 2, State 3"}"#),
+            (400, JSON, r#"{"message":"a.docx could not be converted to Adobe.PDF"}"#),
             (500, "text/plain", "see lib/order.ex:12: a note"),
             (500, "text/plain", "#0 /srv/a/Order.php(12): find()"),
             (

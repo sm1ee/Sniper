@@ -1321,6 +1321,7 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let whom = match (&asked.account, asked.signed_out) {
         (Some(name), _) => format!(" as {name}"),
         (None, true) => " signed out".to_string(),
+        (None, false) if asked.another_site => " as a page of another site".to_string(),
         (None, false) => String::new(),
     };
     // The write as it goes out, so that the card names who it signs in.

@@ -183,7 +183,7 @@ fn with_moved(judged: Option<Judged>, moved: Vec<Moved>) -> Judged {
 }
 
 /// As `changeLine` in web/check-change.js.
-fn line(change: &Seen) -> String {
+pub(super) fn line(change: &Seen) -> String {
     let Seen { at, old, new, .. } = change;
     let at = if at.is_empty() { "body" } else { at };
     let short = |value: &str| match value.char_indices().nth(LONGEST_SAID) {

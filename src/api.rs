@@ -14282,6 +14282,18 @@ mod tests {
         assert!(text.contains("\"verdict\":\"changed\""), "{text}");
         assert_eq!(it.last_step().1.as_deref(), Some("replay"));
 
+        // As a page of another site it is another write, so it has a card too.
+        let mut forged = asked.clone();
+        forged.as_object_mut().unwrap().remove("as");
+        forged["another_site"] = true.into();
+        forged["request"]["method"] = "POST".into();
+        forged["request"]["headers"] = serde_json::json!([{ "name": "Cookie", "value": ada }]);
+        let (title, detail, status, _) = it.asked("POST", path, forged, super::Answer::Skip).await;
+        assert_eq!((status, sent()), (403, 1));
+        let to = format!("Change data at http://{host} as a page of another site?");
+        assert_eq!(title, to);
+        assert!(detail.contains("Origin: http://127.0.0.1.k"), "{detail}");
+
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;
         elsewhere["request"]["host"] = "other.example.com".into();
@@ -14513,7 +14525,7 @@ mod tests {
         counts["preview"] = true.into();
         let (status, text) = it.at_once("POST", path, counts).await;
         assert_eq!(
-            (status, text.contains("\"planned\":46")),
+            (status, text.contains("\"planned\":48")),
             (200, true),
             "{text}"
         );
@@ -14524,7 +14536,7 @@ mod tests {
             assert_eq!(status, 403);
             assert_eq!(title, format!("Check inputs at http://{host}?"));
             let request = format!("GET http://{host}/search?q=shoe&sort=price");
-            let detail_is = format!("{request}\nq, sort\nAt most 46 requests, one after the other");
+            let detail_is = format!("{request}\nq, sort\nAt most 48 requests, one after the other");
             assert_eq!(detail, detail_is);
         }
         // The agent cannot say yes to that, whatever it is let to do.
@@ -14555,7 +14567,7 @@ mod tests {
         let (_, detail, ..) = card.await;
         let says = "lang: also as a path, up to /etc/passwd or win.ini\n\
                     url: also with an address at the OAST server oast.example.com, and 10 \
-                    seconds for its callbacks\nAt most 64 requests, one after the other";
+                    seconds for its callbacks\nAt most 66 requests, one after the other";
         assert!(detail.ends_with(says), "{detail}");
 
         let scope = crate::runtime::RuntimeSettingsUpdate {

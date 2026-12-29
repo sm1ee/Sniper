@@ -253,11 +253,11 @@ fn the_values_of_a_request() {
             http_version: None,
             unspaced: Vec::new(),
         };
-        let found = inputs(&sent.request, graphql);
+        let found = inputs(&sent.request, graphql).0;
         // What stands there is the value, and a sign goes in without a loss.
         for input in &found {
             let asks = input.put(&sent, "a/", "'\"\\ é").request;
-            let again = inputs(&asks, graphql);
+            let again = inputs(&asks, graphql).0;
             let written = |it: &&Input| it.part == input.part && it.value.ends_with("'\"\\ é");
             if input.part != Part::Path {
                 let again = again.iter().find(written).map(|it| it.value.clone());
@@ -283,6 +283,71 @@ fn the_values_of_a_request() {
     assert!(get(none).is_empty(), "{:?}", get(none));
     let some = "/a?code=KR&postcode=1&pins=2&spin=3&footprint=4&signature=5&key=6&tokens=7";
     assert_eq!(get(some).len(), 8, "{:?}", get(some));
+    // However a password, a code or a key is called, and where it stands.
+    for name in [
+        "pass",
+        "user_pass",
+        "userpass",
+        "pw",
+        "userPw",
+        "userPW",
+        "mb_pw",
+        "mbpw",
+        "loginPw",
+        "pwCheck",
+        "passphrase",
+        "pswd",
+        "passKey",
+        "%EB%B9%84%EB%B0%80%EB%B2%88%ED%98%B8",
+        "OTPCode",
+        "otpcode",
+        "TOTPCode",
+        "mfacode",
+        "tfaCode",
+        "2faCode",
+        "certNo",
+        "certNum",
+        "cert_number",
+        "authNo",
+        "authNum",
+        "authenticationCode",
+        "smsNo",
+        "verifyNo",
+        "verifyCode",
+        "emailCode",
+        "%EC%9D%B8%EC%A6%9D%EB%B2%88%ED%98%B8",
+        "%ED%95%80%EB%B2%88%ED%98%B8",
+        "appKey",
+        "accessKey",
+        "serviceKey",
+        "subscription-key",
+        "authKey",
+        "privateKey",
+    ] {
+        assert_eq!(get(&format!("/a?{name}=483920&q=1")), ["q"], "{name}");
+    }
+    for name in [
+        "compass",
+        "bypass",
+        "concertNo",
+        "author",
+        "authorNo",
+        "phoneNo",
+        "monkey",
+        "opinion",
+    ] {
+        assert_eq!(get(&format!("/a?{name}=7")), [name]);
+    }
+    for path in [
+        "/otp/verify/483920",
+        "/verify-code/483920",
+        "/user/passwordReset/64a7c3f29b1d0e8f5a6b7c8d",
+        "/otp/verify?code=483920",
+        "/sms-verification?no=483920",
+    ] {
+        assert!(get(path).is_empty(), "{path}: {:?}", get(path));
+    }
+    assert_eq!(get("/certificates/1002"), ["certificates/{number}"]);
 
     let form = "application/x-www-form-urlencoded";
     assert_eq!(names("POST", "/a", form, "q=1&w=%C3%A9", false), ["q", "w"]);
@@ -296,6 +361,85 @@ fn the_values_of_a_request() {
         names("POST", "/a", "application/json", body, false),
         ["user.name"]
     );
+    let body = r#"{"otp": {"code": "1"}, "pin": {"value": "2"}, "verification": {"code": "3"}, "address": {"code": "4"}}"#;
+    assert_eq!(
+        names("POST", "/a", "application/json", body, false),
+        ["address.code"]
+    );
+    // Only what is shown of a name is cut.
+    let long = format!("/a?{}password=1&q=1", "a.".repeat(40));
+    assert_eq!(get(&long), ["q"]);
+    // A user name is no secret, nor what is said of a session.
+    for (path, body, its) in [
+        ("/api/session", r#"{"login":"bob","password":"x"}"#, "login"),
+        ("/users", r#"{"user":{"login":"bob"}}"#, "user.login"),
+        (
+            "/users",
+            r#"{"login":{"email":"bob@example.com"}}"#,
+            "login.email",
+        ),
+        (
+            "/users",
+            r#"{"session":{"username":"bob","id":"8f2k"}}"#,
+            "session.username",
+        ),
+        (
+            "/users",
+            r#"{"auth":{"user":"bob","token":"8f2k"}}"#,
+            "auth.user",
+        ),
+    ] {
+        assert_eq!(names("POST", path, "application/json", body, false), [its]);
+    }
+    for name in [
+        "login",
+        "user_login",
+        "loginId",
+        "login_name",
+        "assessment_id",
+        "session_type",
+        "sessionName",
+        "authUser",
+        "possession",
+    ] {
+        assert_eq!(get(&format!("/users?{name}=user3")), [name]);
+    }
+    for name in [
+        "sess",
+        "sessId",
+        "sessionid",
+        "session_id",
+        "JSESSIONID",
+        "PHPSESSID",
+        "ASPSESSIONIDQQ",
+        "ASP.NET_SessionId",
+        "connect.sid",
+        "user%5Bsid%5D",
+        "ssoToken",
+        "auth",
+        "accessToken",
+        "session.token",
+        "jwt",
+    ] {
+        assert_eq!(get(&format!("/users?{name}=8f2k&q=1")), ["q"], "{name}");
+    }
+    // Each request to sign in is an attempt, whatever else is wrong in it.
+    for (body, its) in [
+        ("name=bob&pass=s3&form_id=user_login_form&op=Log+in", "name"),
+        (
+            "user%5Bemail%5D=a&user%5Bpassword%5D=b&locale=en",
+            "user[email]",
+        ),
+        ("mb_id=bob&mb_password=b&url=%2F", "mb_id"),
+        ("userId=bob&userPw=b&login_type=1&client_id=x", "userId"),
+    ] {
+        assert_eq!(names("POST", "/user/login", form, body, false), [its]);
+    }
+    assert!(names("POST", "/login/7", form, "lang=en", false).is_empty());
+    let query = "email=a&password=b&lang=en";
+    assert_eq!(get(&format!("/login?{query}")), ["email"]);
+    // A page to sign in on is none.
+    assert_eq!(get("/login?next=/account&lang=en"), ["next", "lang"]);
     assert!(names("POST", "/a", "application/json", r#"{"a": "x""#, false).is_empty());
     assert!(names("POST", "/a", "multipart/form-data", "q=1", false).is_empty());
     // The stack of a thread has no room for each level of such a body.
@@ -633,7 +777,7 @@ async fn nothing_is_written_in_doubt() {
                 shoes.sort_by_key(|it| it.0);
                 Json(json!(shoes.map(|it| it.1))).into_response()
             },
-            nothing,
+            "1 value unclear: the request as it is gets another answer now.",
         ),
         (
             "an advertisement now and then",
@@ -719,7 +863,8 @@ async fn nothing_is_written_in_doubt() {
                 })
                 .into_response()
             },
-            nothing,
+            "Stopped after 0 of 1 value: the request as it is gets another answer now. 1 value \
+             unclear.",
         ),
         (
             "a balancer with two versions",
@@ -1063,6 +1208,45 @@ pub(super) async fn post(app: &App, method: &str, kind: &'static str, body: &str
     id
 }
 
+// Four wrong ones, and the right one opens nothing any more.
+#[tokio::test]
+async fn no_check_locks_an_account() {
+    let router = axum::Router::new().fallback(|body: String| async move {
+        static WRONG: AtomicUsize = AtomicUsize::new(0);
+        let fields: std::collections::HashMap<_, _> = form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        let of = |name: &str| fields.get(name).map(String::as_str);
+        match (of("name"), of("pass"), of("certNo")) {
+            _ if WRONG.load(Ordering::SeqCst) > 3 => page("Blocked".to_string()),
+            (Some("bob"), Some("s3"), _) => page("Hello bob".to_string()),
+            (.., Some("483920")) => page("Verified".to_string()),
+            (Some(name), ..) if name != "bob" => page("Unknown".to_string()),
+            _ => {
+                WRONG.fetch_add(1, Ordering::SeqCst);
+                page("Wrong".to_string())
+            }
+        }
+    });
+    let app = App::with(router).await;
+    for (path, body) in [
+        ("/user/login", "name=bob&pass=s3&form_id=user_login_form"),
+        ("/cert/check.do", "certNo=483920&phone=010"),
+    ] {
+        let id = post(&app, "POST", "application/x-www-form-urlencoded", body).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.path) = (Uuid::new_v4(), path.to_string());
+        let id = record.id;
+        app.session.store.insert(record).await;
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        assert_eq!(answer["says"], "Nothing reacted.", "{answer}");
+        for (row, _) in app.sent().await {
+            let shown = row.response.unwrap().body_preview;
+            assert!(!shown.contains("Blocked"), "{path}: {shown}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn what_can_change_data_needs_a_yes() {
     let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;
@@ -1145,17 +1329,25 @@ async fn a_request_of_another_session_is_not_called_gone() {
 async fn only_a_request_in_scope_with_a_value_goes_out() {
     let app = serve(|q, _| results(q)).await;
     let id = app.walk("/search?sid=1", &[]).await;
+    let none = "400 This request has no value to check: sid is left out, as a wrong one can sign \
+                out or lock an account.";
+    assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
+    let id = app.walk("/login/7?password=a&lang=en", &[]).await;
+    let none = "400 This request has no value to check: login/{number}, password, lang are left \
+                out, as a wrong one can sign out or lock an account.";
+    assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
+    let id = app.walk("/search", &[]).await;
     let none = "400 This request has no value to check.";
     assert_eq!(run(&app, id, json!({})).await.unwrap_err(), none);
 
     // The most values, and what is counted for them.
     let many: Vec<_> = (0..12).map(|at| format!("v{at}=x")).collect();
-    let id = app.walk(&format!("/a?{}", many.join("&")), &[]).await;
+    let id = app.walk(&format!("/search?{}", many.join("&")), &[]).await;
     let counts = run(&app, id, json!({ "preview": true })).await.unwrap();
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(
         (told, counts["values"].as_array().unwrap().len()),
-        ([2, 93, 206], 10)
+        ([2, 93, 216], 10)
     );
 
     let id = app.walk("/search?q=shoe", &[]).await;
@@ -1204,6 +1396,136 @@ async fn it_ends_where_the_server_has_enough() {
         assert_eq!((&*told, reacted.len()), (expected, 0));
         assert_eq!(app.sent().await.len(), sent);
         assert!(listed(&app).await.is_empty());
+    }
+}
+
+/// A page whose third value alone stands in a query. The server has enough after `from`
+/// requests, until `to`.
+async fn has_enough(blocked: fn() -> Response, from: usize, to: usize) -> (Value, usize) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let app = App::with(axum::Router::new().fallback(move |uri: Uri| {
+        let at = asked.fetch_add(1, Ordering::SeqCst);
+        let query = uri.query().unwrap_or_default().as_bytes();
+        let name = form_urlencoded::parse(query).find(|(name, _)| name == "name");
+        let name = name
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        async move {
+            match between_quotes(&name, '\'') {
+                _ if (from..to).contains(&at) => blocked(),
+                Some(name) => results(&name),
+                None => sql_error(),
+            }
+        }
+    }))
+    .await;
+    let id = app.walk("/list?cat=shoes&kind=ab&name=shoe", &[]).await;
+    let planned = run(&app, id, json!({ "preview": true })).await.unwrap()["planned"].clone();
+    let answer = run(&app, id, json!({})).await.unwrap();
+    let sent = app.sent().await.len();
+    assert_eq!(answer["sent"], sent, "{answer}");
+    assert!(sent as u64 <= planned.as_u64().unwrap(), "{answer}");
+    (answer, sent)
+}
+
+// It said "Nothing reacted" of a value whose every answer was that of the block.
+#[tokio::test]
+async fn a_server_that_has_enough_in_the_middle_leaves_what_came_since_unclear() {
+    let blocks: [(fn() -> Response, &str); 3] = [
+        (
+            || status(403, "Your address was blocked"),
+            "the request as it is answers 403 now",
+        ),
+        (
+            || page("Are you a robot?".to_string()),
+            "the request as it is gets another answer now",
+        ),
+        (|| leads("/login"), SIGNED_OUT),
+    ];
+    for (blocked, why) in blocks {
+        // Without it the third value reacts.
+        let (answer, all) = has_enough(blocked, 999, 999).await;
+        assert_eq!(answer["says"], "1 of 3 values reacted.", "{answer}");
+        for from in 2..all - TURNS {
+            let (answer, sent) = has_enough(blocked, from, 999).await;
+            let says = answer["says"].as_str().unwrap();
+            let values = answer["values"].to_string();
+            assert!(
+                (says.to_string() + &values).contains(why),
+                "from {from}: {answer}"
+            );
+            assert!(!says.contains("Nothing"), "from {from}: {answer}");
+            // Three of the same, and the request as it is.
+            assert!(sent <= from + 6, "from {from}: {answer}");
+            let values = answer["values"].as_array().unwrap();
+            for value in values.iter().filter(|it| it["came"] == "nothing") {
+                assert_ne!(value["name"], "name", "from {from}: {answer}");
+            }
+        }
+        // It has forgotten by the time that the check ends.
+        let (answer, _) = has_enough(blocked, 20, 30).await;
+        assert!(answer["says"].as_str().unwrap().contains(why), "{answer}");
+    }
+}
+
+thread_local! {
+    /// Whether a check lets a second pass, as it does outside of tests.
+    pub(super) static WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// The first two requests came within one second, and the next ones did not: so nothing
+// that a sign did was ever the same twice.
+#[tokio::test]
+async fn a_page_that_shows_its_time_in_seconds_is_checked_too() {
+    WAITS.set(true);
+    let pages: [(&str, fn(Option<String>, u64) -> Response); 5] = [
+        ("JSON", |name, now| {
+            let names = name.map_or(json!({ "error": "syntax" }), |it| json!({ "names": [it] }));
+            Json(json!({ "found": names, "server_time": now })).into_response()
+        }),
+        ("JSON with an error of its own", |name, now| {
+            let status = match name {
+                Some(_) => StatusCode::OK,
+                None => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            let found = json!({ "ok": name.is_some(), "server_time": now });
+            (status, Json(found)).into_response()
+        }),
+        ("a page with the seconds", |name, now| match name {
+            Some(_) => page(format!("<h1>Shoes</h1><p>Red</p><i>{now}</i>")),
+            None => page(format!("<h1>Syntax error</h1><i>{now}</i>")),
+        }),
+        ("a page with a clock", |name, now| {
+            let (hours, minutes, seconds) = (now / 3600 % 24, now / 60 % 60, now % 60);
+            let clock = format!("Server time {hours:02}:{minutes:02}:{seconds:02}");
+            match name {
+                Some(_) => page(format!("<h1>Shoes</h1><p>Red</p><i>{clock}</i>")),
+                None => page(format!("<h1>Syntax error</h1><i>{clock}</i>")),
+            }
+        }),
+        ("a token and the time", |name, now| {
+            let token = random_name();
+            Json(json!({ "ok": name.is_some(), "token": token, "at": now })).into_response()
+        }),
+    ];
+    for (what, shows) in pages {
+        // Each answer takes 100 ms more of its time than it does here.
+        let (began, asked) = (std::time::Instant::now(), Arc::new(AtomicUsize::new(0)));
+        let router = axum::Router::new().fallback(move |uri: Uri| {
+            let at = asked.fetch_add(1, Ordering::SeqCst) as u64;
+            let now = 1_767_000_000_000 + at * 100 + began.elapsed().as_millis() as u64;
+            let query = uri.query().unwrap_or_default().as_bytes();
+            let name = form_urlencoded::parse(query).next().unwrap().1;
+            let answer = shows(between_quotes(&name, '\''), now / 1000);
+            async move { answer }
+        });
+        let app = App::with(router).await;
+        let (told, reacted) = says(&app, "/list?name=shoe").await;
+        assert_eq!(reacted.len(), 1, "{what}: {told}");
+        assert!(
+            reacted[0].starts_with("name reacts to a quote"),
+            "{reacted:?}"
+        );
     }
 }
 

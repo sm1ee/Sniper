@@ -1066,6 +1066,60 @@ test("a click on a group's + asks for a session in that group, and on its name f
   // A row's pin is beside the row, not in it: the session is not opened.
   click(on(".session-sidebar-pin", { pin: "b" }));
   assert.deepEqual(calls, [["new in", "acme"], ["fold", "acme"], ["new in", null], ["fold section", "default"], ["pin", "b"]]);
+  const rows = ["a", "b"].map(id => ({ dataset: { id } }));
+  context.els.sessionSidebarList.querySelectorAll = () => rows;
+  context.openSessionOfList = (row, id, inList) => calls.push(["open", id, inList() === rows[1]]);
+  click(on(".session-sidebar-row", { id: "shown" }));
+  click(on(".session-sidebar-row", { id: "b" }));
+  assert.deepEqual(calls.slice(5), [["open", "b", true]]);
+  // Its Open in All sessions goes the same way: that button is gone too.
+  assert.match(appSource, /openSessionOfList\(btn, id, \(\) => [^;]*"\.session-select-button"\)\);/);
+});
+
+// The list is drawn anew when a session opens, so the row that was pressed is gone:
+// the focus went into the tool on screen, and what was typed next changed its request.
+test("a session that is pressed in the list leaves the focus on its row", async () => {
+  const body = { name: "body" }, field = { name: "field" };
+  const document = { body, activeElement: body };
+  const row = (id) => ({ name: `row ${id}`, dataset: { id }, classList: { add() {}, remove() {} }, isConnected: true,
+    blur() { if (document.activeElement === this) document.activeElement = body; }, focus() { document.activeElement = this; } });
+  let rows = [row("a"), row("b"), row("c")], opened = [], carets = 1;
+  const { openSessionOfList } = loadFunctions(["openSessionOfList", "withButtonProgress"], {
+    document, setTimeout: () => 0, clearTimeout() {}, BUTTON_PROGRESS_DELAY_MS: 180, pressedSession: null,
+    leaveCaret: () => { carets = 0; },
+    goOnHere: () => assert.fail("the tool on screen has no part in it"),
+    viewSessionById: (id) => new Promise((done, failed) => { opened.push({ done, failed }); }), handleWorkspaceActionError() {},
+  });
+  const press = (index) => { rows[index].focus(); return openSessionOfList(rows[index], ["a", "b", "c"][index], () => rows[index]); };
+  const drawn = () => { rows.forEach((item) => { item.isConnected = false; }); rows = ["a", "b", "c"].map(row); };
+  const has = () => document.activeElement.name;
+
+  let opens = press(1);
+  assert.deepEqual([has(), carets], ["body", 0], "nor does a caret stay in an editor meanwhile");
+  drawn();
+  opened.pop().done();
+  await opens;
+  assert.equal(has(), "row b");
+  assert.equal(document.activeElement, rows[1], "the one that is there now");
+
+  opens = press(2);
+  opened.pop().failed(new Error("gone"));
+  await opens;
+  assert.equal(has(), "row c", "one that does not open can be pressed again");
+
+  opens = press(0);
+  document.activeElement = field;
+  opened.pop().done();
+  await opens;
+  assert.equal(has(), "field", "who went on elsewhere stays there");
+
+  const [first, second] = [press(0), press(1)];
+  opened[0].done();
+  await first;
+  assert.equal(has(), "body");
+  opened[1].done();
+  await second;
+  assert.equal(has(), "row b", "of two it is the last one's");
 });
 
 test("what is pinned and how the list is sorted are read from the settings and written back", () => {

@@ -853,9 +853,9 @@ async fn what_reaches_nothing_costs_nothing_more() {
         "q: also with a line break and a header behind it",
     ]);
     let all = [
-        (json!(26), Value::Null),
-        (json!(42), file),
-        (json!(40), both),
+        (json!(23), Value::Null),
+        (json!(39), file),
+        (json!(37), both),
     ];
     assert_eq!(counts, all);
 }

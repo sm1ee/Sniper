@@ -348,42 +348,84 @@ function goOnHere(from) {
   next?.focus({ preventScroll: true });
 }
 
+// The editor that has the caret, which is also one that a click on a button took the
+// focus from.
+function caretEditor() {
+  const { anchorNode: at } = window.getSelection();
+  return (at?.closest ? at : at?.parentElement)?.closest('[contenteditable]:not([contenteditable="false"])') || null;
+}
+
+// The editors that `leaveCaret` took it from, each with its text and its place then.
+const caretsLeft = new Map();
+
 // WebKit types on where the caret of an editor is, backwards, also with that editor
 // out of view and the focus gone from it.
 function leaveCaret() {
+  const editor = caretEditor();
+  if (!editor) return;
+  caretsLeft.delete(editor);
+  if (!editor.matches("[aria-readonly], [data-readonly-editable]")) {
+    const text = window.CM?.EditorView.findFromDOM(editor)?.state.doc ?? editor.textContent;
+    caretsLeft.set(editor, { text, place: saveContentEditableCaret(editor) });
+  }
+  window.getSelection().removeAllRanges();
+}
+
+// The person is back at a screen, and what they type goes on where it was. Not in a
+// text that is another one by now: that of another session, or of another tab.
+function takeCaretBack() {
   const now = document.activeElement;
-  if (!now || now === document.body || now.isContentEditable) window.getSelection().removeAllRanges();
+  if (now && now !== document.body && now.getClientRects().length) return;
+  const here = [...caretsLeft].filter(([editor]) => editor.getClientRects().length);
+  here.forEach(([editor]) => caretsLeft.delete(editor));
+  if (!here.length) return;
+  const [editor, { text, place }] = here.pop(), view = window.CM?.EditorView.findFromDOM(editor);
+  if (view ? !view.state.doc.eq(text) : editor.textContent !== text) return;
+  editor.focus({ preventScroll: true });
+  if (!view) restoreContentEditableCaret(editor, place);
 }
 
 // What is on screen changes, and not by an act of the person: what they go on
 // typing goes into no other field, and their Enter or Delete does nothing to what
 // came, until they go on somewhere. A focus outside `places` that is still in view
-// stays.
+// stays: one in a field with all its keys, a button's with its own Enter.
 function letGoOfKeys(...places) {
-  const now = document.activeElement;
-  if (!now || now === document.body) return;
-  if (now.getClientRects().length && !places.some((place) => place?.contains(now))) return;
-  now.blur();
-  leaveCaret();
+  state.ledToScreen = null;
+  const inView = (item) => item?.getClientRects().length, isHere = !places.length || places.some(inView);
+  const focused = document.activeElement, now = focused && focused !== document.body ? focused : caretEditor();
+  const types = isSelectableTextTarget(now), stays = now && inView(now) && !places.some((place) => place?.contains(now));
+  if (stays ? types || !isHere : !now && !isHere) return;
+  if (!stays) {
+    now?.blur();
+    leaveCaret();
+  }
   const over = new AbortController(), until = { capture: true, signal: over.signal };
   const press = (event) => {
     if (!["Enter", "Backspace", "Delete"].includes(event.key)) return;
+    if (stays && event.key === "Enter" && !event.metaKey && !event.ctrlKey) return;
     event.preventDefault();
     event.stopImmediatePropagation();
   };
   document.addEventListener("keydown", press, until);
   for (const type of ["focusin", "pointerdown"]) document.addEventListener(type, () => over.abort(), until);
+  // An arrow that moves in what came goes on there as well, but not that of who
+  // typed: they look at it no more than at the letters.
+  if (!types) window.addEventListener("keydown", (event) => { if (event.defaultPrevented) over.abort(); }, { signal: over.signal });
 }
 
 function letGoOfReplayKeys() {
   letGoOfKeys(els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel);
 }
 
-// Once the screen is drawn that an act led to.
+// Once the screen is drawn that an act led to, or a press of its tab: `letGoOfKeys`
+// says before then that it came by itself.
 function goOnWhereLed() {
-  if (!state.ledToScreen) return;
-  state.ledToScreen = false;
-  Promise.resolve().then(() => goOnHere());
+  Promise.resolve().then(() => {
+    const by = state.ledToScreen;
+    state.ledToScreen = null;
+    if (by === "act") goOnHere();
+    else if (by === "tab") takeCaretBack();
+  });
 }
 
 // An error says why, which takes longer to read than "Saved".
@@ -1409,7 +1451,7 @@ function setActiveTool(tool, options = {}) {
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeTool = next;
   leaveCaret();
-  state.ledToScreen = !options.byTab;
+  state.ledToScreen = options.byTab ? "tab" : "act";
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_tool = next;
@@ -1428,7 +1470,7 @@ function setActiveProxyTab(tab, options = {}) {
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeProxyTab = next;
   leaveCaret();
-  state.ledToScreen = !options.byTab;
+  state.ledToScreen = options.byTab ? "tab" : "act";
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_proxy_tab = next;
@@ -2163,7 +2205,8 @@ function bindEvents() {
     const row = event.target.closest?.(".session-sidebar-row");
     const id = row?.dataset.id;
     if (!id || id === currentSessionId()) return;
-    withButtonProgress(row, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+    openSessionOfList(row, id, () => Array.from(els.sessionSidebarList.querySelectorAll(".session-sidebar-row"))
+      .find((item) => item.dataset.id === id));
   });
   // "Not receiving" opens the two actions that change it.
   els.proxyStatusIndicator?.addEventListener("click", (event) => {
@@ -7975,8 +8018,11 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
     keepInterceptDraft(q.kind);
-    // It was taken out elsewhere, or its client gave up.
-    if (state[q.selectedIdKey] && state.interceptQueueTab === q.kind) letGoOfKeys(els.interceptDetailPanel);
+    // It was taken out elsewhere, or its client gave up. One with an edit is on
+    // screen until the server has said that it took it.
+    if (state[q.selectedIdKey] && state.interceptQueueTab === q.kind && !state.interceptEditSending.has(state[q.selectedIdKey])) {
+      letGoOfKeys(els.interceptDetailPanel);
+    }
     state[q.draftKey] = null;
     state[q.selectedIdKey] = heldMessageAfter(preserveSelection ? shown : [], state[q.selectedIdKey], visible);
     state[q.detailReadKey] = null;
@@ -11884,7 +11930,8 @@ function renderDashboard({ selectedRow = null } = {}) {
       if (!row) return;
       const { id } = row.dataset;
       if (!id) return;
-      withButtonProgress(btn, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+      openSessionOfList(btn, id, () => Array.from(els.dashboardSessionsBody.querySelectorAll("tr[data-id]"))
+        .find((item) => item.dataset.id === id)?.querySelector(".session-select-button"));
     });
   });
 
@@ -12081,6 +12128,17 @@ function renderSessionSidebar(changedIds = null) {
   }
   // After the row: a rename just started takes the focus from it.
   if (editing) wireSessionRenameInput(selection, list);
+}
+
+let pressedSession = null;
+// The keys stay in the list, whatever the tool on screen shows of the session. The
+// list is drawn anew while it opens, so what `inList` finds is another element then.
+async function openSessionOfList(button, id, inList) {
+  pressedSession = button;
+  button.blur();
+  leaveCaret();
+  await withButtonProgress(button, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+  if (pressedSession === button && document.activeElement === document.body) inList()?.focus({ preventScroll: true });
 }
 
 function sessionCapturePaused(sessionId) {
@@ -13241,6 +13299,7 @@ const AGENT_SCREENS = {
 
 // `byItself` in these: the agent shows it, and nobody pressed anything.
 function openAgentScreen(name, itemId, byItself = false) {
+  const shown = () => `${state.activeTool} ${state.activeProxyTab}`, before = shown();
   if (name === "sessions") {
     if (state.activeTool !== "dashboard") toggleSessionPage();
     setSessionPageView("all");
@@ -13251,8 +13310,8 @@ function openAgentScreen(name, itemId, byItself = false) {
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
-  if (byItself) letGoOfKeys();
-  else goOnHere();
+  if (!byItself) goOnHere();
+  else if (shown() !== before) letGoOfKeys();
   if (itemId && name === "access") accessController?.openCheck(itemId);
   else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId, byItself).catch(handleSequenceActionError);
 }
@@ -13307,10 +13366,11 @@ function openReplayTab(id, byItself = false) {
     state.replayRenamingTabId = null;
     scheduleWorkspaceStateSave();
   }
+  const wasShown = state.activeTool === "replay";
   setActiveTool("replay", { byTab: byItself });
   renderToolPanels();
   renderReplay({ forceToolbarSync: true });
-  if (byItself) letGoOfKeys();
+  if (byItself && !wasShown) letGoOfKeys();
 }
 
 function closeSessionContextMenu() {
@@ -29183,7 +29243,7 @@ function checkReplayTabChange(tab) {
   if (tab === getActiveReplayTab() && !replayTargetFieldsAreValid()) return;
   try {
     const send = replayTabSend(tab);
-    SniperCheckChange.open(replayDialogHost(), { send, summary: replaySendLine(send) });
+    SniperCheckChange.open({ ...replayDialogHost(), openFinding }, { send, summary: replaySendLine(send) });
   } catch (error) {
     showToast(error.message || "Could not parse the request.", "error");
   }

@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::{Regex, RegexSet};
 
 use super::{
-    evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
+    credentials, evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
     location_for_line, make_finding, next_char_boundary, percent_decode, previous_char_boundary,
     quoted::{is_kept_for_others, Answer},
     response_can_contain_html_comments, response_mime_essence,
@@ -30,10 +30,12 @@ const AN_EXPRESSION: &str = r"\{\{|\{%|[$#*@]\{|<%|__";
 const A_COMMAND_BY_NAME: &str = r"(?i)(?:^|[;|&`\n]|\$\()\s*(?:/[\w/]+/)?(?:cmd(?:\.exe)? +/c +)?(?:id|ls|dir|cat|type|whoami|uname|ver|ps|netstat|ss|env|printenv|set|ip|ipconfig|ifconfig|systeminfo|hostname|pwd|net|tasklist|powershell|sh|bash)\b";
 /// A folder of the system, by its whole path or out of another one.
 const A_SYSTEM_FOLDER: &str = r"(?i)^(?:file:/+)?/?(?:etc|proc)/|^file:/|^[a-z]:[/\\]|\.\.[/\\](?:.*[/\\])?(?:etc|proc|var|usr|root|home|windows|winnt)[/\\]";
+/// The same, by a path that no document of a site has: `etc/fstab` and
+/// `C:/docs/readme.txt` can be ones.
+const A_FOLDER_OF_THE_SYSTEM: &str = r"(?i)^(?:file:/+)?/(?:etc|proc)/|^(?:file:/+)?[a-z]:[/\\]+(?:windows|winnt|inetpub|users|program)|\.\.[/\\](?:.*[/\\])?(?:etc|proc|var|usr|root|home|windows|winnt)[/\\]";
 /// The address at which a cloud tells a server about itself, as it is also
 /// written.
-const A_CLOUD: &str =
-    r"(?i)169\.254\.|metadata\.\w+\.|100\.100\.100\.200|2852039166|0xa9fea9fe|a9fe:a9fe|fd00:ec2";
+const A_CLOUD: &str = r"(?i)169\.254\.|metadata\.\w+\.|100\.100\.100\.200|2852039166|0xa9fea9fe|a9fe:a9fe|fd00:ec2|://[^/]+/[\w./-]*(?:meta-?data|user-data)(?:/|$)";
 /// An address that only the server reaches, as a URL or with its port: a
 /// private one, itself, or a name without a domain.
 const AN_ADDRESS_INSIDE: &str = r"(?i)(?:://(?:[^/@]*@)?|^)(?:(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|0)\.[\d.]+|0x[0-9a-f]+|localhost|\[[0-9a-f:.]+\]):\d|://(?:[^/@]*@)?(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01])|0)\.\d|(?:https?|gopher|dict|ftp|tcp|ldap)://(?:[^/@]*@)?(?:[\w-]+|\[[0-9a-f:.]+\])(?:[:/]|$)";
@@ -58,6 +60,15 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             A_FILE,
             true,
             "This is the list of accounts of the server. Whatever gave it reads any file that the app can: look for its settings, and for its source code.",
+        ),
+        // The first line alone, which a program could not read.
+        (
+            "/etc/passwd in response",
+            &["root:"],
+            r"(root:[x*!]?:0:0:[^:\n<]{0,80}:/[^:\n<]{0,80}:/[\w/]{1,40})",
+            r"(?i)(?:^|/)etc/passwd(?:$|[%?#\x00])",
+            false,
+            "The server read /etc/passwd, the list of its accounts, and its error has the first line. Whatever read it reads any file that the app can: look for its settings, and for its source code.",
         ),
         (
             "Password hash file exposed",
@@ -144,6 +155,15 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             false,
             CLOUD_IS,
         ),
+        // What a node of a cluster signs in with.
+        (
+            CLOUD,
+            &["KUBELET_CERT: ", "KUBELET_KEY: ", "KUBE_PROXY_TOKEN: "],
+            r"(?m)^(KUBE(?:LET_CERT|LET_KEY|_PROXY_TOKEN)): \S",
+            A_CLOUD,
+            false,
+            CLOUD_IS,
+        ),
         // What a server runs when it starts, which has its passwords.
         (
             CLOUD,
@@ -215,7 +235,7 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             SYSTEM_FILE,
             &["# "],
             r"(?:\A|[\n>])[ \t]*(# +[A-Za-z/][^\n<{]{4,80})",
-            A_SYSTEM_FOLDER,
+            A_FOLDER_OF_THE_SYSTEM,
             false,
             SYSTEM_FILE_IS,
         ),
@@ -334,15 +354,17 @@ fn plain(value: &str) -> String {
             plain = percent_decode(&plain);
         }
     }
-    plain
+    // Jolokia writes a slash in a value so.
+    plain.replace("!/", "/")
 }
 
 /// What of the request asked for a file, as the end of a finding's detail: the
 /// value of this name, or an address that leaves its folder. An address that
 /// does not is only where the file is.
 pub(super) fn brought_by(name: Option<&str>, file: &str) -> Option<String> {
-    static LEAVES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\.\.[/\\]|\{\{|\$\{|://|[;|&`(]\s*id\b").expect("valid"));
+    static LEAVES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\.\.[/\\]|\{\{|\$\{|://|//(?:etc|proc)/|[;|&`(]\s*id\b").expect("valid")
+    });
     match name {
         None if !LEAVES.is_match(&plain(file)) => None,
         None => Some(" The address of the request brought it.".to_string()),
@@ -391,6 +413,34 @@ fn string_at(body: &str, at: usize) -> Option<String> {
     strings.next()?.ok()
 }
 
+/// Whether a value of the request is a command, and no language or topic that
+/// a page is about: it has a sign that ends another one, or only a command is
+/// called so, or its field runs one. Where the output stands in a sample, the
+/// name alone says too little.
+fn is_a_command(name: &str, value: &str, sample: bool) -> bool {
+    static SIGNED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;|&`\n]|\$\(").expect("valid"));
+    static RUNS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)cmd|command|exec|shell|^(?:c|code|do|ping|proc|process|run|sh|x)$")
+            .expect("valid")
+    });
+    // The others are words too: `type`, `set`, `net`, `bash`.
+    static OWN_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:/[\w/]+/)?(?:(?:cat|dir|env|hostname|ifconfig|ipconfig|ls|netstat|powershell|printenv|ps|pwd|ss|systeminfo|tasklist|uname|ver|whoami)\b|\w+(?:\.exe)?\s+\S)")
+            .expect("valid")
+    });
+    SIGNED.is_match(value) || RUNS.is_match(name) || !sample && OWN_NAME.is_match(value)
+}
+
+/// Whether a sentence follows the first heading, as in Markdown.
+fn is_a_document(after: &str) -> bool {
+    let next = after.lines().map(str::trim).find(|line| !line.is_empty());
+    next.is_some_and(|line| {
+        line.contains(' ')
+            && line.starts_with(char::is_uppercase)
+            && line.ends_with(['.', ':', '!', '?'])
+    })
+}
+
 /// A file of the system in an answer, or what a command printed. A page about
 /// Linux has the same lines, so in a page the request must have asked for them.
 fn given(
@@ -414,7 +464,17 @@ fn given(
     });
     rows.into_iter().find_map(|(row, at)| {
         let (title, _, looks, asks, alone, means) = row;
-        let asked = brought(files, asks);
+        // The first line in the error of a program, which is no page and short.
+        let in_an_error = !*alone && title.starts_with("/etc/passwd");
+        if in_an_error && (body.len() > 64 * 1024 || body.trim_start().starts_with('<')) {
+            return None;
+        }
+        // A page about a command shows what it prints in a sample.
+        let sample = !json && answer.is_in_a_sample(at);
+        let mut asking = files.iter().filter(|(name, value)| {
+            *title != COMMAND || is_a_command(name.as_deref().unwrap_or(""), &plain(value), sample)
+        });
+        let asked = asking.find_map(|it| brought(std::slice::from_ref(it), asks));
         if asked.is_none() && !alone {
             return None;
         }
@@ -431,6 +491,13 @@ fn given(
                     || line.matches(':').count() == 6
             });
         if (asked.is_none() && !begins) || answer.was_sent(shown.as_str()) {
+            return None;
+        }
+        // One line of a file in a sentence, and the heading of a document.
+        let is_told = *title == SYSTEM_FILE
+            && (!json && answer.is_in_a_line_of_code(at)
+                || shown.as_str().starts_with("# ") && is_a_document(&text[shown.end()..]));
+        if is_told {
             return None;
         }
         // As the map says of the page.
@@ -552,7 +619,7 @@ const BY_NAME: &[(&str, &str, &str, &str, bool)] = &[
     (
         "Node.js",
         r"\.(?:[cm]?js|ts)",
-        r#"^(?:(?:const|let|var) [\w${}, :]+ = require\(|import (?:[^'"\n]{1,300} from )?)['"](?:express(?:-session)?|koa|fastify|@nestjs/[\w-]+|@hapi/hapi|mysql2?(?:/promise)?|pg|mongoose|sequelize|typeorm|knex|@prisma/client|ioredis|bcrypt(?:js)?|dotenv(?:/config)?|h3|jsonwebtoken|mongodb|next/(?:headers|server)|nodemailer|passport|stripe|child_process|node:child_process)['"]"#,
+        r#"^(?:(?:const|let|var) [\w${}, :]+ = require\(|import (?:[^'"\n]{1,300} from )?)['"](?:express(?:-session)?|koa|fastify|@nestjs/[\w-]+|@hapi/hapi|mysql2?(?:/promise)?|pg|mongoose|sequelize|typeorm|knex|@prisma/client|ioredis|bcrypt(?:js)?|dotenv(?:/config)?|h3|jsonwebtoken|mongodb|next/(?:headers|server)|nodemailer|passport|stripe|child_process|node:child_process)['"]|^\s*(?:async )?fetch\(req(?:uest)?, ?env\b"#,
         r"^(?:const|let|var) [\w${}, :]+ = require\(|^module\.exports\b|\bprocess\.env\.[A-Z]",
         false,
     ),
@@ -694,13 +761,15 @@ fn named_source(
             let find = |sign: &Regex| {
                 let in_a_string = name.as_ref().and_then(|_| {
                     let mut strings = strings.iter();
-                    strings.find_map(|text| Some((code_at(text, sign.find(text)?.range()), 0)))
+                    strings.find_map(|text| {
+                        Some((code_at(text, sign.find(text)?.range(), language), 0))
+                    })
                 });
                 in_a_string.or_else(|| {
                     let mut signs = sign.find_iter(head);
                     let sign = signs.find(|it| !answer.is_quoted(it.range()))?;
                     let line = head[..sign.start()].matches('\n').count();
-                    Some((code_at(head, sign.range()), line))
+                    Some((code_at(head, sign.range(), language), line))
                 })
             };
             let [of_an_app, any] = &lines;
@@ -735,12 +804,12 @@ fn files_in_json(body: &str) -> Vec<String> {
 
 /// A piece of code as a finding shows it: from its sign on, without what a
 /// password or a key stands in.
-fn code_at(text: &str, sign: Range<usize>) -> String {
+fn code_at(text: &str, sign: Range<usize>, language: &str) -> String {
     // Of 120 letters, and more than that: a password is known by what stands
     // behind it too.
     let end = (sign.start + 2000).min(text.len());
     let text = &text[sign.start..next_char_boundary(text, end)];
-    let mut secrets = secrets(text, " source code in response");
+    let mut secrets = secrets(text, &format!("{language} source code in response"));
     secrets.sort_by_key(|it| it.start);
     let (mut shown, mut from) = (String::new(), 0);
     for secret in secrets.iter().filter(|it| !it.is_empty()) {
@@ -759,6 +828,10 @@ fn code_at(text: &str, sign: Range<usize>) -> String {
 /// more than the secret.
 pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     let mut found = secrets_as_written(text, title);
+    // Whatever the finding is about, a table has them in it.
+    if !title.ends_with(" source code in response") {
+        found.extend(credentials::secret_cells(text));
+    }
     // Out of `string.rot13`. Each letter stays as long as it was, so a place is
     // the same in both. A text can have both tags, and is turned once.
     if title.ends_with(" source code in response") && text.contains("<?cuc") {
@@ -769,14 +842,18 @@ pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
 
 fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|(?-u:\b)_?auth(?:orization)?(?-u:\b)").expect("valid")
+        Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:(?-u:\b)|_)|secret|token|salt|credential|(?-u:\b)psk|masterauth|_pw(?-u:\b)|(?-u:\b)pw(?-u:\b)|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|(?-u:\b)_?auth(?:orization)?(?-u:\b)").expect("valid")
     });
     // What stands between a name and its value. `highlight_file` has tags
     // there, and `phpinfo()` cells.
     static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
         let blank = r"(?:[ \t]|&nbsp;|</?span[^>]*>)*";
-        let sign = format!("(?:value *)?(?:=&gt;|=>|[=:,>]){blank}|</td><td[^>]*>");
+        let sign = format!("(?:value *)?(?:=&gt;|=>|!?={{1,3}}|[:,>]){blank}|</td><td[^>]*>");
         Regex::new(&format!(r#"\A\\?["']?\]?{blank}(?:{sign})"#)).expect("valid")
+    });
+    // `password: string = "`, `PASSWORD: &str = "` and `(def password "`.
+    static TYPED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\A(?:[ \t:][^=\n"'`;,(){}/]{0,40}=[ \t]*|[ \t]+)["'`]"#).expect("valid")
     });
     static ENDS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"["'<;&\n]|\\u0000|\\[nr]"#).expect("valid"));
@@ -789,6 +866,8 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
             r"(?-u:\b)sshpass\s+-p\s*(\S+)",
             r#"\s(?:-u|--user)[ =]["']?[^\s:"']+:([^\s"']+)"#,
             r#"(\$(?:2[aby]|argon2\w+|[156y]|apr1)\$[^\s:'",<]{8,})"#,
+            // `/etc/ipsec.secrets`
+            r#"(?m)^[^\n":]*:\s*(?:PSK|EAP|XAUTH|NTLM|RSA|ECDSA|PKCS\d+|P12|PKCS8)\s[^\n"]{0,200}"([^"\n]*)"#,
         ];
         let others = others.iter().map(|it| Regex::new(it));
         others.collect::<Result<_, _>>().expect("valid")
@@ -828,7 +907,10 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         let next = rest.trim_start_matches([' ', '\t']);
         // Tags can have names in them, so it looks no further than two tags go.
         let near = &rest[..previous_char_boundary(rest, rest.len().min(300))];
-        let from = match BETWEEN.find(near) {
+        let from = match TYPED.find(near).or_else(|| BETWEEN.find(near)) {
+            Some(typed) if near[..typed.end()].ends_with(['"', '\'', '`']) => {
+                name.end() + typed.end() - 1
+            }
             Some(between) => name.end() + between.end(),
             // `SetEnv PASSWORD word`, but no `<machineKey validationKey="..."`.
             None if !is_code && next.len() < rest.len() => {
@@ -843,7 +925,7 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         let value = &text[from..];
         let escaped = usize::from(value.starts_with('\\'));
         let quote = value[escaped..].chars().next();
-        if let Some(quote @ ('"' | '\'')) = quote {
+        if let Some(quote @ ('"' | '\'' | '`')) = quote {
             let inside = from + escaped + 1;
             let mut is_one = false;
             let end = text[inside..].find(|it: char| {
@@ -867,6 +949,9 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
             ended = from + end.unwrap_or(value.len());
             found.push(from..from + text[from..ended].trim_end().len());
         }
+    }
+    if !is_code {
+        found.extend(credentials::secret_fields(text));
     }
     let mut add = |sign: &Regex, start: usize| {
         let signs = sign.captures_iter(&text[start..]);
@@ -1107,7 +1192,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
             Some((language, sign)) => {
                 let shown = match file.len() == body.len() {
                     // ROT13 keeps the length.
-                    true => code_at(&file, sign.range()),
+                    true => code_at(&file, sign.range(), language),
                     false => format!("{}...", &body[at..at + 20]),
                 };
                 Some(source(
@@ -1142,7 +1227,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
                     let sign = sign.find(file).filter(|it| it.start() == 0)?;
                     Some((language, sign))
                 })?;
-                let shown = code_at(file, sign.range());
+                let shown = code_at(file, sign.range(), language);
                 Some(source(record, language, asked.clone(), &shown, 0))
             }));
         }
@@ -1215,7 +1300,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     }
     if let Some((language, sign)) = code {
         let line = body[..sign.start()].matches('\n').count();
-        let shown = code_at(body, sign.range());
+        let shown = code_at(body, sign.range(), language);
         findings.push(source(record, language, asked.clone(), &shown, line));
     } else if body.contains("<!--") {
         if let Some(m) = SERVER_SIDE_INCLUDE
@@ -1367,6 +1452,14 @@ mod tests {
             ("/a", html, environ, "Environment of a process in response"),
             // A page about it has the same lines: the request decides.
             ("/a", html, &page, ""),
+            // The first line, in the error of a program that could not read it.
+            ("/themes?file=/etc/passwd", json, r#"{"ok":false,"message":"no section headers: 'root:x:0:0:root:/root:/bin/bash\\n'"}"#, passwd),
+            ("/themes?file=shop", json, r#"{"ok":false,"message":"no section headers: 'root:x:0:0:root:/root:/bin/bash\\n'"}"#, ""),
+            ("/man?page=/etc/passwd", html, "<p>As in <code>root:x:0:0:root:/root:/bin/bash</code>.</p>", ""),
+            ("/jolokia/exec/a:type=DiagnosticCommand/add/!/etc!/passwd", text, r#"{"value":"At 'root:x:0:0:root:\/root:\/bin\/bash'.\nroot:x:0:0:root:\/root:\/bin\/bash\nbin:x:1:1:bin:\/bin:\/sbin\/nologin\n"}"#, passwd),
+            // What a node of a cluster is given, by a name that leads there.
+            ("/preview?src=http://rebind.example.com/0.1/meta-data/attributes/kube-env", text, "CLUSTER_NAME: shop\nKUBE_PROXY_TOKEN: bWFkZS11cA==\n", "Metadata of a cloud server in response"),
+            ("/docs/kube-env", text, "CLUSTER_NAME: shop\nKUBE_PROXY_TOKEN: bWFkZS11cA==\n", ""),
             ("/a?f=../../etc/passwd", html, &page, passwd),
             ("/a?f=..%252f..%252fetc%252fpasswd", html, &page, passwd),
             ("/a?f=file:///etc/passwd", html, &page, passwd),
@@ -1582,6 +1675,31 @@ mod tests {
                 "",
             ),
             ("/a?f=ldap.conf", html, conf, ""),
+            // A document about one.
+            (
+                "/docs?page=etc/fstab",
+                text,
+                "# The file fstab\nIt lists the disks.\n",
+                "",
+            ),
+            (
+                "/docs?file=/etc/fstab",
+                text,
+                "# The file fstab\n\nIt lists the disks.\n",
+                "",
+            ),
+            (
+                "/view?file=C:/docs/readme.txt",
+                text,
+                "# Read me first\nx\n",
+                "",
+            ),
+            (
+                "/docs?file=/etc/hosts",
+                html,
+                "<p>Write <code>127.0.0.1 localhost</code> in it.</p>",
+                "",
+            ),
             ("/a?f=etc", text, "# Notes\nBuy milk\n", ""),
         ]);
     }
@@ -1645,6 +1763,23 @@ mod tests {
                 "<pre>\nMicrosoft Windows [Versi\u{f3}n 10.0.20348.2322]\n</pre>",
                 command,
             ),
+            (
+                "/run?command=set",
+                html,
+                &format!("<pre>{variables}</pre>"),
+                command,
+            ),
+            ("/run?a=ls+-la", text, files, command),
+            // A page about it, by its language or its topic.
+            (
+                "/docs/install?lang=bash",
+                html,
+                &format!("<pre>$ ls -l\n{files}</pre>"),
+                "",
+            ),
+            ("/docs?topic=ls", html, &format!("<pre>{files}</pre>"), ""),
+            ("/docs?section=net", html, &format!("<p>{sockets}</p>"), ""),
+            ("/files?type=set", text, files, ""),
             // Nobody asked: a manual, a list of files, a build log.
             ("/docs/dir", html, &format!("<pre>{french}</pre>"), ""),
             ("/files?sort=name", text, files, ""),
@@ -1773,6 +1908,9 @@ mod tests {
             ("/server.js", script, "'use strict';\nconst express = require('express');\n", "Node.js source code in response"),
             ("/app.mjs", script, "import mysql from 'mysql2/promise';\n", "Node.js source code in response"),
             ("/src/a.controller.ts", "video/mp2t", "import { Get } from '@nestjs/common';\n", "Node.js source code in response"),
+            // A worker of Cloudflare, which the folder of the site has beside it.
+            ("/_worker.js", script, "var src = {\n  async fetch(request, env, ctx) {\n    return env.DB.prepare('select 1').all();\n  }\n};\n", "Node.js source code in response"),
+            ("/sw.js", script, "self.addEventListener('fetch', (event) => {\n  event.respondWith(fetch(event.request));\n});\n", ""),
             ("/a.js", script, "import { ref } from 'vue';\nconst a = \"const e = require('express')\\n\";\n", ""),
             ("/a.lua", file, "ngx.say(\"hello\")\n", "Lua source code in response"),
             ("/a.lua", file, "print(\"hello\")\n", ""),
@@ -2040,6 +2178,43 @@ mod tests {
             ("/static../settings.py", "text/plain", python, true),
             (filter, "text/html", &base64, true),
             ("/a?file=a.php", "application/json", &string, true),
+            // Without quotes, behind a type, and in another kind of quotes.
+            (
+                "/a?f=../a.sh",
+                "text/plain",
+                "#!/bin/sh\nexport DB_PASS=made-up-word\n",
+                true,
+            ),
+            (
+                "/a?f=../a.sh",
+                "text/plain",
+                "export DB_PASS=made-up-word\n",
+                true,
+            ),
+            (
+                "/a?f=../a.ts",
+                "text/plain",
+                "export const password: string = 'made-up-word'\n",
+                true,
+            ),
+            (
+                "/a?f=../a.ts",
+                "text/plain",
+                "export const DB_PASSWORD = `made-up-word`\n",
+                true,
+            ),
+            (
+                "/a?f=../a.rs",
+                "text/plain",
+                "pub const PASSWORD: &str = \"made-up-word\";\n",
+                true,
+            ),
+            (
+                "/a?f=../a.clj",
+                "text/plain",
+                "(ns shop.db) (def password \"made-up-word\")\n",
+                true,
+            ),
         ] {
             let found = listed(&record(path, kind, body.as_bytes()));
             let severity = if brought {

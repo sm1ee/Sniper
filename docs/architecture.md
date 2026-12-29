@@ -94,7 +94,9 @@ works.
   as the owner, one write as another account, and a look: what the owner is given
   tells whether the write took effect, not what the write answered. With
   `src/access/change/also.rs` the write also has fields that the look shows and it
-  lacks, such as a role, and the verdict is about those.
+  lacks, such as a role, and the verdict is about those. With
+  `src/access/change/forged.rs` it goes out as a page of another site can have a
+  browser send it, and a change that has something of what was sent is a finding.
 - `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
   with its path written in other ways, and so does a path that does not exist: only
   where the two get something else is it a way through.
@@ -109,7 +111,7 @@ works.
   goes out with one sign and with two of it. Only what reads the sign as more than
   text answers the first in another way than the second. Where a value is read as a
   path, `/etc/passwd` is asked for, and the file in the answer is the proof. An operator
-  such as `{"$ne":""}` counts beside one that no database knows. Where the
+  such as `{"$eq":"bob"}` counts beside one that no database knows. Where the
   answer leads to a value, the proof is that a browser would go to another host, and
   where a header has it, that a line break makes a new header. With OAST on, a value
   that can be an address goes out with one at the OAST server, and a callback shows

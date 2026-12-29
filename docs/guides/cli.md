@@ -211,6 +211,10 @@ guesses headers. `values` has the names that did something, and `came` is `chang
 or a WebSocket. `came` is `found`, `not_found` or `unclear`, and `says` is the result.
 `shown_by` is the request that shows it, and `finding` the one that it wrote.
 
+`access change --tab-id <tab-id> --as-another-site` is **Another site** in
+[Check change](http-debugging.md#as-another-site), for a POST that a cookie signs in.
+`went` says what stayed behind, and `finding` is the one that it wrote.
+
 `access token --request <id or number>` is **Check token…** in the
 [same menu](http-debugging.md#checking-the-token-of-a-request), for a GET or HEAD that a
 JWT signs in. It answers with the same fields.
