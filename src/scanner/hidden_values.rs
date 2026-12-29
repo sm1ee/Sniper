@@ -18,6 +18,7 @@ const HARMLESS: &[&str] = &[
     "api",
     "apiversion",
     "arch",
+    "args",
     "bind",
     "branch",
     "bucket",
@@ -95,6 +96,7 @@ const HARMLESS: &[&str] = &[
     "namespace",
     "network",
     "networks",
+    "on",
     "origin",
     "os",
     "owner",
@@ -110,6 +112,7 @@ const HARMLESS: &[&str] = &[
     "provider",
     "queue",
     "region",
+    "registry",
     "replicas",
     "restart",
     "retries",
@@ -262,6 +265,42 @@ pub(super) fn of_settings(text: &str) -> Vec<Range<usize>> {
         }
     }
     found.extend(of_options(text));
+    found.extend(below_their_names(text));
+    found
+}
+
+/// The lines below a name in YAML that has its value there: a text behind `>`
+/// or `|`, and the words of a list.
+fn below_their_names(text: &str) -> Vec<Range<usize>> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"^( *(?:- +)?)["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?:[ \t]*([|>]?)[-+0-9]*[ \t\r]*$"#,
+        )
+        .expect("valid name")
+    });
+    let mut found = Vec::new();
+    let (mut at, mut below) = (0, None);
+    for line in text.split('\n') {
+        let start = at;
+        at += line.len() + 1;
+        let word = line.trim_start_matches(' ');
+        let depth = line.len() - word.len();
+        if word.trim().is_empty() {
+            continue;
+        }
+        if let Some((of_the_name, is_a_text)) = below {
+            let is_a_word = word.starts_with("- ") && !word.contains([':', '=']);
+            if is_a_text && depth > of_the_name || is_a_word && depth >= of_the_name {
+                let from = depth + if is_a_text { 0 } else { 2 };
+                found.push(start + from..start + line.trim_end().len().max(from));
+                continue;
+            }
+        }
+        below = NAME.captures(line).and_then(|it| {
+            let is_open = !is_harmless(&it[2], "a word");
+            is_open.then(|| (it[1].len(), !it[3].is_empty()))
+        });
+    }
     found
 }
 
@@ -290,11 +329,12 @@ pub(super) fn of_options(text: &str) -> Vec<Range<usize>> {
 /// What the history of a shell or of an editor has: the passwords that a
 /// command takes without an option, or on its input.
 pub(super) fn of_a_history(text: &str) -> Vec<Range<usize>> {
-    static WITHOUT: LazyLock<[Regex; 4]> = LazyLock::new(|| {
+    static WITHOUT: LazyLock<[Regex; 5]> = LazyLock::new(|| {
         [
             r#"\bhtpasswd +(?:-\w+ +)*\S+ +\S+ +["']?([^\s"']+)"#,
             r#"\b(?:echo|printf) +(?:-\w+ +)*["']?([^"'|\n]*[^"'|\s])["']? *\| *(?:sudo +)?[^\n]*(?:-S\b|passwd|stdin|cryptsetup|gpg)"#,
             r#"\bmysqladmin\b[^\n]* password +["']?([^\s"']+)"#,
+            r#"\bopenssl\b[^\n]* -(?:k|K|pass|passin|passout) +(?:pass:)?["']?([^\s"']+)"#,
             r#"\b(?:useradd|usermod)\b[^\n]* -p +["']?([^\s"']+)"#,
         ]
         .map(|it| Regex::new(it).expect("valid command"))

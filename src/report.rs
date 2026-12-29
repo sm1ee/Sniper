@@ -869,6 +869,13 @@ Check the owner.
             ("C# source code in response", "var password = @\"«made-up»\";\nvar token = $\"«made-up»\";\nvar name = @\"orders\";"),
             ("Go source code in response", "const dsn = \"root:«made-up»@tcp(db:3306)/shop\"\nvar jwtKey = []byte(\"«made-up»\")\nvar local = \"shop:«made/up»@unix(/tmp/a.sock)/shop\""),
             ("PHP source code in response", "$auth = base64_encode('«ann:made-up»');\nlogin('ann', '«Made-Up-9»');\n$dsn = 'host=db01;password=«made-up»';"),
+            // In several lines.
+            ("PHP source code in response", "$password = <<<EOT\n«kettle\n»EOT;\n$name = 'orders';"),
+            ("Python source code in response", "PASSWORD = \"\"\"«\nkettle\n»\"\"\"\nSECRET = ('«kettle»'\n          '«teapot»')\nNAME = 'orders'"),
+            ("Settings with a password exposed", "app:\n  api-key: «|»\n    «kettle»\n  signers:\n    - «teapot»\n  hosts:\n    - db01"),
+            ("appsettings.json file exposed", "{\"Default\":\"Server=db01;Password=«kettle»\",\"Jwt\":{\"Issuer\":\"«shop»\",\"Key\":\"«teapot»\"},\"Host\":\"db01\"}"),
+            ("History of a shell exposed", "openssl enc -aes-256-cbc -k «kettle» -in a"),
+            ("MongoDB connection string detected in response", "const app = express();\nconst secret = Buffer.from('«kettle»');\nconst name = 'orders';"),
             ("Ruby source code in response", "TOKEN = %q(«Made-Up-9»)\nNAME = %q(orders)"),
             // What no word of a list tells: in the settings of a server the
             // values that are known to be harmless are those that stay.
@@ -880,6 +887,8 @@ Check the owner.
             ("Settings of a network device exposed", "version 15.2\nhostname edge-r1\nenable secret «5 $1$mERr$LONG»\nusername ann privilege 15 password «0 kettle»\nradius-server key «kettle»\ncrypto isakmp key «monkey» address 203.0.113.7\nsnmp-server community «kettle» RO\nsnmp-server host 10.0.0.9 version 2c «kettle»\ninterface GigabitEthernet0/1\n ip ospf message-digest-key «1 md5 kettle»\nend"),
             ("Settings of a network device exposed", "hostname \"sw1\"\nsnmp-server community \"«kettle»\" unrestricted\nradius-server host 10.0.0.9 key \"«kettle»\""),
             ("Settings of a network device exposed", "/interface ovpn-server server\nset enabled=yes ipsec-secret=«kettle use-ipsec=yes»\n/snmp community\nset [ find default=yes ] name=«kettle»\n/ip address\nadd address=10.0.0.1/24 interface=ether1"),
+            ("Settings of a network device exposed", "#\nsysname core1\nsnmp-agent community read cipher «kettle»\nospf 1\n authentication-mode md5 1 cipher «teapot»"),
+            ("Settings of a network device exposed", "config system snmp community\n    edit 1\n        set name \"«kettle»\"\n    next\nend\nconfig wireless-controller vap\n    set ssid \"shop\"\n    set passphrase «teapot»\nend"),
             ("Settings of a network device exposed", "<pfsense>\n<version>21.7</version>\n<rocommunity>«kettle»</rocommunity>\n<prv>«LONG»</prv>\n<tls>«kettle»</tls>\n</pfsense>"),
             ("Settings of a network device exposed", "set system host-name edge\nset snmp community «kettle» authorization «read-only»\nset security ike policy p pre-shared-key «ascii-text \"kettle\"»"),
             ("History of a shell exposed", "cd /srv\nredis-cli -a «made-up» ping\nldapsearch -x -w «made-up» -b dc=x\nsmbclient //fs/a -U ann%«made-up»\nsqlplus ann/«made-up»@db01\necho \"«kettle»\" | sudo -S ls\n./deploy --token «kettle --host db01»\nmysqladmin -u root password «kettle»"),

@@ -865,6 +865,9 @@ const OF_SETTINGS: &[&str] = &[
     "with a password",
 ];
 
+/// How the title of a finding of source code ends.
+const SOURCE: &str = " source code in response";
+
 /// What it has in it where the finding is one secret among others.
 const OF_A_SECRET: &[&str] = &[
     "API Key/Secret pattern",
@@ -881,8 +884,12 @@ pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     let is_one_of = |parts: &[&str]| parts.iter().any(|it| title.contains(it));
     let is_code = title.ends_with(" source code in response");
     // A script that no rule knows for one has the same strings.
-    if is_code || title == "Database dump exposed" || is_one_of(OF_A_SECRET) {
+    let is_a_secret = is_one_of(OF_A_SECRET);
+    if is_code || is_a_secret || title == "Database dump exposed" {
         found.extend(chosen_in_strings(text));
+    }
+    if is_a_secret {
+        found.extend(secrets_as_written(text, SOURCE));
     }
     if !is_code {
         // Whatever the finding is about, a table has them in it.
@@ -955,7 +962,7 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         Regex::new(r"Private-Lines: \d+\s+((?:[A-Za-z0-9+/=]+\s+)+)").expect("valid")
     });
 
-    let is_code = title.ends_with(" source code in response");
+    let is_code = title.ends_with(SOURCE);
     let is_given = GIVEN.iter().any(|row| row.0 == title);
     if !is_code && !is_given && !title.ends_with(" exposed") {
         return vec![];
@@ -992,6 +999,10 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
             None => continue,
         };
         let value = &text[from..];
+        if let Some(long) = is_code.then(|| a_long_string(value)).flatten() {
+            found.push(from + long.start..from + long.end);
+            continue;
+        }
         let escaped = usize::from(value.starts_with('\\'));
         let quote = value[escaped..].chars().next();
         if let Some(quote @ ('"' | '\'' | '`')) = quote {
@@ -1014,13 +1025,13 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
             // `getenv("DB_PASSWORD", "...")`. Behind `password=` in a string of
             // code it is the value.
             let is_none = is_code && !title.starts_with("Shell");
-            if is_none {
-                found.extend(strings_of_a_value(text, from));
-            }
             let is_in_a_string = rest.starts_with('=') && from == name.end() + 1 && {
                 let end = ENDS.find(value).map_or("", |it| it.as_str());
                 matches!(end, "\"" | "'" | ";" | "&")
             };
+            if is_none && !is_in_a_string {
+                found.extend(strings_of_a_value(text, from));
+            }
             if is_none && !is_in_a_string
                 || from < ended
                 || value.starts_with(['{', '[', '<', '=', '$'])
@@ -1060,6 +1071,30 @@ fn secrets_as_written(text: &str, title: &str) -> Vec<Range<usize>> {
         _ => {}
     }
     found
+}
+
+/// A string of several lines at the start of a value: `"""..."""`, `<<<END`.
+fn a_long_string(value: &str) -> Option<Range<usize>> {
+    static OPENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\A(?-u:\w){0,2}(?:("""|''\')|<<<?[-~]?["']?((?-u:\w)+)["']?[^\n]*\n)"#)
+            .expect("valid string")
+    });
+    let opens = OPENS.captures(value)?;
+    let from = opens.get(0)?.end();
+    let end = match opens.get(1) {
+        Some(quotes) => value[from..].find(quotes.as_str()),
+        None => {
+            let mut lines = value[from..].split_inclusive('\n');
+            let mut length = 0;
+            let is_open = |line: &&str| !line.trim_start().starts_with(&opens[2]);
+            lines
+                .by_ref()
+                .take_while(is_open)
+                .for_each(|it| length += it.len());
+            Some(length)
+        }
+    };
+    Some(from..end.map_or(value.len(), |it| from + it))
 }
 
 /// The strings of code in the value that begins here, up to where the next one
