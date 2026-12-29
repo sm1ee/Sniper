@@ -3785,6 +3785,15 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 {
                     continue;
                 }
+                // GitLab writes the token of the reader's own feed, and of mail to a
+                // project, in each page of issues.
+                if label == "GitLab Token"
+                    && ["glft-", "glimt-"]
+                        .iter()
+                        .any(|it| m.as_str().starts_with(it))
+                {
+                    continue;
+                }
                 // As the documentation of AWS writes its samples.
                 if label == "AWS Secret Access Key" && m.as_str().contains("EXAMPLE") {
                     continue;
@@ -14370,7 +14379,7 @@ mod tests {
         }
     }
 
-    // The form of Square has these for whoever looks at it.
+    // The form of Square and the pages of GitLab have these for whoever looks at them.
     #[test]
     fn what_a_page_has_for_its_own_reader_is_no_leaked_token() {
         let value = "A1b2C3d4E5f6G7h8I9j0Kl";
@@ -14379,6 +14388,9 @@ mod tests {
             ("sandbox-sq0idb-", ""),
             ("sq0atp-", "Square Access Token detected in response"),
             ("sq0csp-", "Square Access Token detected in response"),
+            ("glft-", ""),
+            ("glimt-", ""),
+            ("glrt-", "GitLab Token detected in response"),
         ] {
             let body = format!("<a href=\"/pay?key={before}{value}&amp;a=1\">a</a>");
             let record = make_record(vec![], vec![("content-type", "text/html")], &body, 200);
