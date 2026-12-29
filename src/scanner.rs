@@ -38,6 +38,7 @@ mod signed;
 mod source_code;
 
 use quoted::Answer;
+pub(crate) use source_code::secrets as secrets_of_a_file;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
@@ -3053,7 +3054,6 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
     }
     found.extend(whole);
     found.extend(credentials::secrets(text, title));
-    found.extend(source_code::secrets(text, title));
     found
 }
 

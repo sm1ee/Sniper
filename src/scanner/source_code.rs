@@ -472,7 +472,7 @@ fn code_at(text: &str, sign: Range<usize>) -> String {
 /// Where a file that a server gave out has its passwords and keys, for a
 /// finding of this title. A name of the file is no secret, so in doubt it is
 /// more than the secret.
-pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
+pub(crate) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:\b|_)|secret|token|salt|credential|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|\b_?auth(?:orization)?\b").expect("valid")
     });
@@ -488,7 +488,7 @@ pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
     // Each has the secret in its group.
     static OTHERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         let others = [
-            r#"(?i)\b(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^)\n]*["'][^)\n]*)"#,
+            r#"(?i)\b(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^)\n]*,[^)\n]*["'][^)\n]*)"#,
             r#"\w://[^\s:/@"'<]*:([^\s@/"'<]+)@"#,
             r"\bmysql\w*\b[^\n]*?\s-p(\S+)",
             r"\bsshpass\s+-p\s*(\S+)",

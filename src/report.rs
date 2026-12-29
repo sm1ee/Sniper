@@ -139,6 +139,13 @@ async fn markdown(
             let at = place(&text, line.unwrap_or(1), finding);
             let at = keep_around(&mut text, start, at);
             let shown = hide(text, start).await;
+            // Of the file alone: a summary with the word "password" says none.
+            let secrets = scanner::secrets_of_a_file(&shown[start..], &finding.title);
+            let mut shown = shown.into_bytes();
+            for secret in secrets {
+                shown[start..][secret].fill(0);
+            }
+            let shown = String::from_utf8(shown).expect("whole letters");
             rest += &format!(
                 "\n2. The response{}:\n\n{}",
                 if location.is_some() { " shows it" } else { "" },
@@ -778,7 +785,7 @@ Check the owner.
             (php, "{\"text\":\"<?php\\n$pass = \\\"«made-up»\\\";\\n\"}"),
             (php, "<div>Qm9vCg7xYz3Kq8LwQm9v«LONG»</div>"),
             (php, "<?cuc\n$cnff = '«znqr-hc»';"),
-            ("Python source code in response", "SECRET_KEY = \"«made-up»\"\nURL = 'mysq«l://shop:made-up@db01/shop»'\ntoken = request.args.get('token')"),
+            ("Python source code in response", "SECRET_KEY = \"«made-up»\"\nURL = 'mysq«l://shop:made-up@db01/shop»'\ntoken = request.args.get('token')\ndb = sqlite3.connect('orders.db')"),
             ("Shell source code in response", "export PGPASSWORD=«made-up»\nmysqldump -u shop -p«made-up» shop"),
             (env, "DB_PASSWORD=«made-up 9»\nAPP_KEY=«base64:made+up/9=»\nDB_HOST=db01"),
             (env, "DB_PASSWORD=\"«made-up 9»\"\nDB_PASS='«made-up 9»'\nDB_HOST=db01"),
@@ -810,12 +817,18 @@ Check the owner.
             let answer = message(&[("content-type", "text/plain")], body.as_bytes());
             let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
                 finding.title = title.into();
+                finding.detail = "It has the passwords of the server.".into();
                 // Two of one kind on a host are one finding.
                 finding.host = format!("{}.example.com", finding.id);
             })
             .await;
             let (_, report) = report_of(&state, &[id]).await;
             assert!(report.contains(&shown), "{title}: {report}\nnot as {shown}");
+            // What Sniper says of it, and the request, are not the file.
+            let (says, _) = report.split_once("\n2. ").unwrap();
+            assert!(says.starts_with(&format!("# {title}\n")), "{says}");
+            assert!(says.contains("It has the passwords of the server."), "{says}");
+            assert!(says.contains("=[hidden] HTTP/1.1\n"), "{says}");
         }
     }
 
