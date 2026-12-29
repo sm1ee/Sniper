@@ -402,19 +402,24 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
         "Whole Java app exposed",
         "This file is the app as it is put on the server: its classes, which turn back into source code, and its settings.",
     ),
-    // The names in it tell it: in a ZIP and in a TAR they are not packed.
+    // The names in it tell it, see `has_the_app`.
     (
         r"[^/]*\.(?:zip|tar)",
-        r"(?:PK\x03\x04(?s-u:.{26})|\A|\x00)[\w. /-]*(?:\.env|\.git/[\w]|\.htpasswd|wp-config\.php|web\.config|appsettings(?:\.\w+)?\.json|(?:config|conf|settings)/[\w/-]+\.(?:inc|php|py|rb|ya?ml)|settings\.py|(?:config|configuration)\.(?:inc|php)|id_rsa|[\w-]+\.sql)",
+        r"\A(?s-u:PK\x03\x04|.{257}ustar)",
         Severity::High,
-        "Archive of the app exposed",
+        ARCHIVE,
         "This archive has the app as it stands on the server. By the names in it, its settings are there with their passwords, or a dump of its database.",
     ),
     (
-        r"(?:www|wwwroot|htdocs|httpdocs|public_html|web_?root|website|back-?ups?|bak|database|dump)(?:[-_.][\w-]+)*\.(?:zip|tar|tgz|7z|rar|(?:tar\.)?(?:gz|bz2|xz))|[^/]*\.sql\.(?:zip|gz|bz2|xz)",
+        // A word and a day. `backup-1.0.3.tgz` is a library of that name.
+        concat!(
+            r"(?:www|wwwroot|htdocs|httpdocs|public_html|web_?root|website|back-?ups?|bak|database|db-?dump|dump)",
+            r"(?:[-_.]?\d{4,14}(?:[-_.T]\d{1,6})*|[-_.](?:backup|bak|db|dump|files|full|latest|old|prod|production|site))*",
+            r"\.(?:zip|tar|tgz|7z|rar|(?:tar\.)?(?:gz|bz2|xz))|[^/]*\.sql\.(?:zip|gz|bz2|xz)",
+        ),
         r"\A(?s-u:PK\x03\x04|\x1F\x8B\x08|BZh[1-9]|\xFD7zXZ|7z\xBC\xAF|Rar!\x1A\x07)",
         Severity::Medium,
-        "Archive of the app exposed",
+        ARCHIVE,
         "By its name, this archive has the files of the site or its database as they stand on the server: the source code, the settings with their passwords, the rows of each table.",
     ),
     (
@@ -736,6 +741,7 @@ const FOR_DEVELOPERS: &[(&str, &str, Severity, &str, &str)] = &[
         ENVIRONMENT_IS,
     ),
 ];
+const ARCHIVE: &str = "Archive of the app exposed";
 const DEVICE: &str = "Settings of a network device exposed";
 const DEVICE_IS: &str = "This file sets up a firewall, a router or a switch. It has the addresses and the rules of the network, the names of its administrators with their passwords, and the keys of its VPN. Most of these are only encoded, or are hashes that can be guessed offline.";
 const DEBUGGER: &str = "Debugger exposed";
@@ -818,6 +824,72 @@ pub(super) fn is_a_sample_of_data(record: &TransactionRecord, body: &str) -> boo
     FOLDER.is_match(path) && !OF_PEOPLE.is_match(body)
 }
 
+/// The names at the beginning of a ZIP or a TAR: neither packs them.
+fn names_in_an_archive(head: &[u8]) -> Vec<Cow<'_, str>> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    if head.starts_with(b"PK") {
+        while let Some(next) = head[at..].windows(4).position(|it| it == b"PK\x03\x04") {
+            at += next + 30;
+            let Some(length) = head.get(at - 4..at - 2) else {
+                break;
+            };
+            let length = usize::from(u16::from_le_bytes([length[0], length[1]]));
+            names.extend(head.get(at..at + length).map(String::from_utf8_lossy));
+            at = (at + length).min(head.len());
+        }
+        return names;
+    }
+    while let Some(block) = head.get(at..at + 512) {
+        if &block[257..262] != b"ustar" {
+            break;
+        }
+        let end = block[..100].iter().position(|it| *it == 0).unwrap_or(100);
+        names.push(String::from_utf8_lossy(&block[..end]));
+        let size = std::str::from_utf8(&block[124..135]).unwrap_or("");
+        let size = usize::from_str_radix(size.trim(), 8).unwrap_or(0);
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    names
+}
+
+/// Whether the names in an archive are those of an app as it stands on a
+/// server. A release has a folder of settings and an example of them too, so
+/// they count below the folder that a server gives out, or by a name that no
+/// release has.
+fn has_the_app(file: &str, head: &[u8]) -> bool {
+    static OF_A_SERVER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|/)(?:wp-config\.php|\.htpasswd|\.git/(?:HEAD|config|index)|id_(?:rsa|ed25519|ecdsa)|",
+            r"[\w-]*(?:backup|dump)\.sql|[\w-]*\d{4}[-_]?\d\d[-_]?\d\d[\w-]*\.sql|",
+            r"(?:www|wwwroot|htdocs|httpdocs|public_html)/(?:.*/)?(?:web\.config|settings\.py|",
+            r"(?:config|configuration)\.(?:inc|php)|(?:config|conf|settings)/[^/]+\.(?:inc|php|py|rb|ya?ml)|[\w-]+\.sql))$",
+        ))
+        .expect("valid names")
+    });
+    static OF_A_RELEASE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[-_.]v?\d+\.\d+[^/]*$").expect("valid version"));
+    const SETTINGS: &[&str] = &[".env", ".env.local", ".env.prod", ".env.production"];
+    let is_a_release = OF_A_RELEASE.is_match(file);
+    names_in_an_archive(head).iter().any(|name| {
+        let is_a_sample = name.split('/').any(|it| {
+            [
+                "example",
+                "examples",
+                "fixtures",
+                "node_modules",
+                "sample",
+                "samples",
+                "test",
+                "tests",
+            ]
+            .contains(&it)
+        });
+        let last = name.rsplit('/').next().unwrap_or("");
+        !is_a_sample && (OF_A_SERVER.is_match(name) || !is_a_release && SETTINGS.contains(&last))
+    })
+}
+
 /// A file of `FILES`, by its address or by the name that the request asked
 /// for, as `/download?file=../web.config` does.
 fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
@@ -844,11 +916,19 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
             return None;
         }
         let mut rows = rows.iter().filter(|row| tried.insert(*row));
-        let row = rows.find(|row| !A_PAGE.is_match(&head) && texts[*row].is_match(&head))?;
+        let row = rows.find(|row| {
+            !A_PAGE.is_match(&head)
+                && texts[*row].is_match(&head)
+                && (FILES[*row].3 != ARCHIVE
+                    || FILES[*row].2 != Severity::High
+                    || has_the_app(&file, &head))
+        })?;
         Some((row, name, file))
     })?;
     let (_, _, severity, title, detail) = &FILES[row];
-    if title.starts_with("Database ") && is_a_sample_of_data(record, &response.body_preview) {
+    if (title.starts_with("Database ") || *title == ARCHIVE)
+        && is_a_sample_of_data(record, &response.body_preview)
+    {
         return None;
     }
     let detail = format!(
@@ -1963,6 +2043,181 @@ mod tests {
                     ..ASKED
                 },
                 expected,
+            );
+        }
+    }
+
+    // A release, a theme or a course is a ZIP too, and has a folder of settings.
+    #[test]
+    fn an_archive_is_told_from_a_download_by_the_names_in_it() {
+        use Severity::{High, Medium};
+        let title = "Archive of the app exposed";
+        let response = &[("content-type", "application/octet-stream")];
+        let zip = |names: &[&str]| {
+            let mut all = Vec::new();
+            for name in names {
+                all.extend(b"PK\x03\x04\x14\0\0\0\x08\0\x39\x9c\x9d]\x07\xb2,rr\0\0\0z\0\0\0");
+                all.extend((name.len() as u16).to_le_bytes());
+                all.extend(b"\0\0");
+                all.extend(name.as_bytes());
+                all.extend([0x4b; 90]);
+            }
+            all
+        };
+        let tar = |names: &[&str]| {
+            let mut all = Vec::new();
+            for name in names {
+                let mut head = [0; 1024];
+                head[..name.len()].copy_from_slice(name.as_bytes());
+                head[124..135].copy_from_slice(b"00000000012");
+                head[257..262].copy_from_slice(b"ustar");
+                all.extend(head);
+            }
+            all
+        };
+        let packed = |_: &[&str]| b"\x1f\x8b\x08\0\0\0\0\0".to_vec();
+        type Pack<'a> = &'a dyn Fn(&[&str]) -> Vec<u8>;
+        let (zip, tar, packed): (Pack, Pack, Pack) = (&zip, &tar, &packed);
+        let nothing = [
+            (
+                "/releases/shop-kit-1.2.0.zip",
+                zip,
+                &["shop-kit/.env.example", "shop-kit/README.md"][..],
+            ),
+            (
+                "/downloads/plugin-forms.zip",
+                zip,
+                &[
+                    "plugin-forms/config/settings.php",
+                    "plugin-forms/plugin.php",
+                ],
+            ),
+            (
+                "/downloads/laravel-starter.zip",
+                zip,
+                &[
+                    "laravel-starter/config/app.php",
+                    "laravel-starter/config/auth.php",
+                ],
+            ),
+            (
+                "/downloads/flask-tutorial.zip",
+                zip,
+                &["flaskr/settings.py", "flaskr/app.py"],
+            ),
+            (
+                "/downloads/theme.zip",
+                zip,
+                &["theme/style.css", "theme/config/theme.yml"],
+            ),
+            (
+                "/downloads/aspnet-sample.zip",
+                zip,
+                &["sample/appsettings.json", "sample/web.config"],
+            ),
+            (
+                "/downloads/helm-chart.tar",
+                tar,
+                &["chart/Chart.yaml", "chart/config/values.yaml"],
+            ),
+            (
+                "/downloads/cms-4.1.zip",
+                zip,
+                &["cms/configuration.php", "cms/install/schema.sql"],
+            ),
+            (
+                "/kits/next-1.4.0.zip",
+                zip,
+                &["next-1.4.0/.env", "next-1.4.0/package.json"],
+            ),
+            (
+                "/downloads/ssh2.zip",
+                zip,
+                &["ssh2/test/fixtures/id_rsa", "ssh2/lib/index.js"],
+            ),
+            (
+                "/downloads/cms.zip",
+                zip,
+                &["wordpress/wp-config-sample.php", "wordpress/.gitignore"],
+            ),
+            ("/npm/backup/-/backup-1.0.3.tgz", packed, &[]),
+            (
+                "/download/website-builder-2.1.zip",
+                zip,
+                &["builder/index.js"],
+            ),
+            ("/files/database-design-course.zip", zip, &["course/1.pdf"]),
+            ("/downloads/database-7.4.tar.gz", packed, &[]),
+            ("/dump/-/dump-1.13.0.tgz", packed, &[]),
+            (
+                "/downloads/backup-buddy-1.2.zip",
+                zip,
+                &["buddy/readme.txt"],
+            ),
+            ("/downloads/website-templates.zip", zip, &["one/index.html"]),
+            ("/samples/northwind.sql.gz", packed, &[]),
+        ];
+        for (path, pack, names) in nothing {
+            let body = &pack(names);
+            check(
+                Asked {
+                    path,
+                    body,
+                    response,
+                    ..ASKED
+                },
+                None,
+            );
+        }
+        for (path, pack, names, severity) in [
+            ("/site.zip", zip, &["index.php", "wp-config.php"][..], High),
+            ("/files/1.zip", zip, &["shop/index.php", "shop/.env"], High),
+            (
+                "/files/1.tar",
+                tar,
+                &["a/index.js", "a/.env.production"],
+                High,
+            ),
+            ("/old.zip", zip, &["shop/.git/HEAD", "shop/index.php"], High),
+            ("/a.zip", zip, &["public_html/includes/config.php"], High),
+            (
+                "/a.zip",
+                zip,
+                &["httpdocs/web.config", "httpdocs/default.aspx"],
+                High,
+            ),
+            (
+                "/a.tar",
+                tar,
+                &["htdocs/index.php", "htdocs/.htpasswd"],
+                High,
+            ),
+            ("/a.zip", zip, &["keys/id_rsa"], High),
+            ("/a.zip", zip, &["shop_2026-12-29.sql"], High),
+            ("/a.zip", zip, &["var/shop-backup.sql"], High),
+            ("/backup.zip", zip, &["a/index.html"], Medium),
+            ("/backup-2026-12-29.tar.gz", packed, &[], Medium),
+            ("/backup_20261229_0310.tgz", packed, &[], Medium),
+            ("/www.tar.gz", packed, &[], Medium),
+            ("/website_backup.zip", zip, &["a/index.html"], Medium),
+            (
+                "/db-dump.7z",
+                &|_| b"7z\xBC\xAF\x27\x1C\0".to_vec(),
+                &[],
+                Medium,
+            ),
+            ("/database_full.tar.gz", packed, &[], Medium),
+            ("/shop.sql.gz", packed, &[], Medium),
+        ] {
+            let body = &pack(names);
+            check(
+                Asked {
+                    path,
+                    body,
+                    response,
+                    ..ASKED
+                },
+                Some((title, severity)),
             );
         }
     }
