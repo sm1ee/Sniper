@@ -144,10 +144,11 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     return { querySelector: (selector) => (chosen && selector.includes(marks[name] || "tr.selected") ? row : null), row };
   };
   let opened = [];
-  const press = (els, { key = "ContextMenu", shiftKey = false, target = "body", dialog = null, extra = {} } = {}) => {
+  const press = (els, { key = "ContextMenu", shiftKey = false, target = "body", dialog = null, extra = {}, wsKeyboardFocus = "frames" } = {}) => {
     opened = [];
     const names = ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody"];
     const c = loadFunctions(["onRowMenuKey"], {
+      state: { wsKeyboardFocus },
       els: { ...Object.fromEntries(names.map((name) => [name, list(name, { drawn: false })])), ...els },
       getActiveModalAction: () => dialog, isEditableTarget: (at) => at === "field" || !!at.closest,
       MouseEvent: class { constructor(type, init) { Object.assign(this, { type }, init); } },
@@ -156,8 +157,13 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     c.onRowMenuKey(event);
     return [opened, event.taken];
   };
-  for (const name of ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows", "interceptTableBody", "responseInterceptTableBody", "eventLogList"]) {
+  for (const name of ["historyTableBody", "websocketTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody", "accessRows", "interceptTableBody", "responseInterceptTableBody", "eventLogList"]) {
     assert.deepEqual(press({ [name]: list(name) }), [[[name, "contextmenu", 26, 40]], true]);
+  }
+  // A connection and one of its frames can both be chosen: the arrows say which is meant.
+  const both = { websocketTableBody: list("websocketTableBody"), websocketFramesBody: list("websocketFramesBody") };
+  for (const [wsKeyboardFocus, name] of [["sessions", "websocketTableBody"], ["frames", "websocketFramesBody"]]) {
+    assert.deepEqual(press(both, { wsKeyboardFocus })[0].map(([opener]) => opener), [name]);
   }
   const http = { historyTableBody: list("http") };
   assert.equal(press(http, { key: "F10", shiftKey: true })[1], true);

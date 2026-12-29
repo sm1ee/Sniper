@@ -609,6 +609,10 @@
                 <section class="panel-card websocket-frames-column" id="websocketFramesColumn" tabindex="-1" aria-label="WebSocket frames">
                   <header class="panel-toolbar panel-toolbar-compact">
                     <h2>Frames</h2>
+                    <span id="websocketFrameMeta" aria-live="polite"></span>
+                    <label class="search-box">
+                      <input id="websocketFrameSearch" type="search" placeholder="Search frames" autocomplete="off" spellcheck="false" aria-label="Search the frames of this connection" />
+                    </label>
                   </header>
                   <div class="history-table-shell">
                     <table class="mini-table frame-table">
@@ -2525,6 +2529,7 @@
 
     <div class="context-menu hidden" id="wsFrameContextMenu">
       <button class="context-menu-item" id="wsFrameToReplayBtn" data-shortcut="mod+r" type="button">Send to Replay</button>
+      <button class="context-menu-item" id="wsFrameCopyBtn" type="button">Copy</button>
     </div>
 
     <div class="context-menu hidden" id="fuzzerContextMenu">

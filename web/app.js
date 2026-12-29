@@ -872,6 +872,7 @@ const state = {
   selectedWebsocketDetailError: "",
   selectedFrameIdx: null,
   wsKeyboardFocus: "sessions",
+  websocketFrameQuery: "",
   replayTabs: [],
   workspaceRevision: 0,
   activeReplayTabId: null,
@@ -1060,7 +1061,7 @@ for (const id of `
   interceptRequestEditorPanel interceptResponseEditorPanel interceptResponseHighlight
   interceptResponseEditor interceptRequestActions responseInterceptActions
   forwardResponseInterceptButton dropResponseInterceptButton interceptQueueTabRequest
-  interceptQueueTabResponse websocketMeta wsHideClosed websocketSearchInput websocketTableBody
+  interceptQueueTabResponse websocketMeta wsHideClosed websocketSearchInput websocketTableBody websocketFrameSearch websocketFrameMeta
   websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
   frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
@@ -1736,6 +1737,10 @@ function bindEvents() {
     });
     loadWebsocketDetail(row.dataset.id).catch((error) => console.error(error));
   });
+  els.websocketTableBody?.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".history-row");
+    if (row) showWebsocketConnectionMenu(event, row.dataset.id);
+  });
   els.websocketFramesBody?.addEventListener("click", (event) => {
     const loadOlderButton = event.target.closest("[data-ws-load-older-frames]");
     if (loadOlderButton && els.websocketFramesBody.contains(loadOlderButton)) {
@@ -1758,6 +1763,9 @@ function bindEvents() {
       openWsFrameContextMenu(event.clientX, event.clientY);
     }
   });
+  // "search" is the button in the field that empties it.
+  for (const kind of ["input", "search"]) els.websocketFrameSearch.addEventListener(kind, searchWebsocketFrames);
+  els.websocketFrameSearch.addEventListener("keydown", onWebsocketFrameSearchKeydown);
   let websocketFrameScrollRaf = 0;
   els.websocketFramesBody?.closest(".history-table-shell")?.addEventListener("scroll", () => {
     if (state.activeProxyTab !== "websockets-history" || !state.selectedWebsocketRecord) {
@@ -6427,13 +6435,14 @@ function keepUnsavedEdits() {
   const kept = currentUnsavedEdits();
   if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
   // The last key of a search reaches the state a moment after it is typed.
-  if (sessionId) sessionSearches.set(sessionId, [els.searchInput.value, els.websocketSearchInput.value]);
+  if (sessionId) sessionSearches.set(sessionId, [els.searchInput.value, els.websocketSearchInput.value, state.websocketFrameQuery]);
 }
 
 function showSearches(sessionId) {
-  const [http, websocket] = sessionSearches.get(sessionId) || ["", ""];
+  const [http, websocket, frames] = sessionSearches.get(sessionId) || ["", "", ""];
   els.searchInput.value = http;
   els.websocketSearchInput.value = websocket;
+  els.websocketFrameSearch.value = state.websocketFrameQuery = frames;
   state.query = http.trim();
   state.websocketQuery = websocket.trim();
   scheduleUiSettingsSave();
@@ -17299,7 +17308,7 @@ function ensureWebsocketSessionInView(targetId, sortedEntries = getSortedWebsock
 
 function moveFrameSelection(offset) {
   const session = state.selectedWebsocketRecord;
-  const frames = getWebsocketFrames(session);
+  const frames = shownWebsocketFrames(session);
   if (!frames.length) return;
 
   const current = state.selectedFrameIdx;
@@ -19097,14 +19106,57 @@ function renderWebsocketSessions(options = {}) {
   renderWebsocketFrameTable();
 }
 
+// The loaded frames that have the text of the search. They are kept for the next
+// call, since a scroll draws the list again and a frame can have 64 KB of text.
+let foundWebsocketFrames = {};
+function shownWebsocketFrames(session) {
+  const frames = getWebsocketFrames(session);
+  const typed = state.websocketFrameQuery;
+  if (!typed) return frames;
+  if (foundWebsocketFrames.of !== session?.frames || foundWebsocketFrames.typed !== typed) {
+    const query = typed.toLowerCase();
+    foundWebsocketFrames = { of: session?.frames, typed, frames: frames.filter((frame) => {
+      const bytes = frame.body_encoding === "base64" ? base64ToBytes(frame.body_preview) : null;
+      const text = bytes ? new TextDecoder().decode(bytes) : frame.body_preview;
+      // The row of a binary frame shows Base64, which has upper and lower case.
+      return text.toLowerCase().includes(query) || renderFramePreview(frame).includes(typed);
+    }) };
+  }
+  return foundWebsocketFrames.frames;
+}
+
+function searchWebsocketFrames() {
+  const typed = els.websocketFrameSearch.value.trim();
+  if (typed === state.websocketFrameQuery) return;
+  state.websocketFrameQuery = typed;
+  resetWebsocketFrameScroll();
+  renderWebsocketFrameTable();
+  // A frame that was found stays in sight among all the others.
+  ensureWebsocketFramePositionInView(
+    shownWebsocketFrames(state.selectedWebsocketRecord).findIndex((frame) => frame.index === state.selectedFrameIdx), { center: true });
+}
+
+function onWebsocketFrameSearchKeydown(event) {
+  if (!["Enter", "ArrowDown"].includes(event.key) || event.isComposing || event.keyCode === 229
+    || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  event.preventDefault();
+  if (!shownWebsocketFrames(state.selectedWebsocketRecord).length) return;
+  if (state.selectedFrameIdx == null) moveFrameSelection(1);
+  state.wsKeyboardFocus = "frames";
+  els.websocketFramesColumn.focus({ preventScroll: true });
+}
+
 function renderWebsocketFrameTable(options = {}) {
   const session = state.selectedWebsocketRecord;
   if (!session) return;
 
   const frames = getWebsocketFrames(session);
+  const shownFrames = shownWebsocketFrames(session);
+  els.websocketFrameMeta.textContent = state.websocketFrameQuery
+    ? `${shownFrames.length.toLocaleString()} of ${frames.length.toLocaleString()}` : "";
   if (
     state.selectedFrameIdx != null
-    && !frames.some((frame) => frame.index === state.selectedFrameIdx)
+    && !shownFrames.some((frame) => frame.index === state.selectedFrameIdx)
   ) {
     state.selectedFrameIdx = null;
     hideFrameDetail();
@@ -19140,7 +19192,7 @@ function renderWebsocketFrameTable(options = {}) {
       ? existingNoticeHeight
       : (measuredWebsocketFrameRowHeight || WEBSOCKET_FRAME_ROW_HEIGHT))
     : 0;
-  const frameWindow = websocketRenderedFrameWindow(frames, {
+  const frameWindow = websocketRenderedFrameWindow(shownFrames, {
     leadingHeight,
     scrollTop: intendedScrollTop,
   });
@@ -19156,7 +19208,7 @@ function renderWebsocketFrameTable(options = {}) {
     ? `
           <tr class="ws-frame-window-row">
             <td colspan="5">
-              Showing ${frames.length} loaded frame${frames.length === 1 ? "" : "s"} (${olderFrameNotice}).
+              ${state.websocketFrameQuery ? "Searching" : "Showing"} ${frames.length} loaded frame${frames.length === 1 ? "" : "s"} (${olderFrameNotice}).
               ${canLoadOlderFrames
                 ? `<button type="button" class="link-button${olderFramesLoading ? " disabled" : ""}" data-ws-load-older-frames ${olderFramesLoading ? "disabled" : ""}>${olderFramesLoading ? "Loading…" : "Load older frames"}</button>`
                 : ""}
@@ -19169,7 +19221,7 @@ function renderWebsocketFrameTable(options = {}) {
   const frameBottomSpacer = frameWindow.bottomPadding > 0
     ? `<tr class="virtual-spacer"><td colspan="5" style="height:${frameWindow.bottomPadding}px;padding:0;border:none"></td></tr>`
     : "";
-  els.websocketFramesBody.innerHTML = frames.length
+  els.websocketFramesBody.innerHTML = shownFrames.length
     ? frameWindowNotice + frameTopSpacer + renderedFrames
         .map((frame) => {
           const dir = frame.direction === "client_to_server" ? "\u2192" : "\u2190";
@@ -19184,9 +19236,9 @@ function renderWebsocketFrameTable(options = {}) {
           </tr>`;
         })
         .join("") + frameBottomSpacer
-    : `
+    : `${frameWindowNotice}
         <tr class="empty-row">
-          <td colspan="5">No frames recorded yet</td>
+          <td colspan="5">${frames.length ? "No loaded frame has this text" : "No frames recorded yet"}</td>
         </tr>
       `;
 
@@ -35674,7 +35726,7 @@ function resolveActiveSearchInput(target) {
       "http-history": "searchInput",
       intercept: "interceptSearchInput",
       "tcp-history": "tcpSearch",
-      "websockets-history": "websocketSearchInput",
+      "websockets-history": state.wsKeyboardFocus === "frames" ? "websocketFrameSearch" : "websocketSearchInput",
       findings: "findingsFilterSearch",
     };
     const id = byProxyTab[state.activeProxyTab];
@@ -39661,7 +39713,8 @@ function onRowMenuKey(event) {
   let row = event.target.closest?.(".session-sidebar-row, .session-sidebar-group-toggle");
   if (!row) {
     if (isEditableTarget(event.target)) return;
-    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows,
+    // A connection can be chosen, and one of its frames too.
+    row = [els.historyTableBody, state.wsKeyboardFocus === "frames" ? els.websocketFramesBody : null, els.websocketTableBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows,
       els.interceptTableBody, els.responseInterceptTableBody, els.eventLogList]
       .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected, .event-log-row.selected"))
       .find((chosen) => chosen?.getClientRects().length);
@@ -39910,6 +39963,65 @@ document.getElementById("wsFrameToReplayBtn").addEventListener("click", () => {
   }
   sendWsFrameToReplay(target.frameIdx);
 });
+
+document.getElementById("wsFrameCopyBtn").addEventListener("click", () => {
+  const target = wsFrameContextMenuTarget;
+  closeWsFrameContextMenu();
+  if (target && target.sessionId === state.selectedWebsocketRecord?.id) copyWebsocketFrame(target.frameIdx);
+});
+
+function copyWebsocketFrame(frameIdx) {
+  const frame = getWebsocketFrames(state.selectedWebsocketRecord).find((candidate) => candidate.index === frameIdx);
+  if (!frame?.body_preview) {
+    showToast(frame ? "The frame is empty." : "That WebSocket frame is no longer loaded.", "error");
+    return;
+  }
+  const cut = frame.preview_truncated;
+  const text = frame.body_encoding === "base64" ? renderBinaryFrameDetailText(frame)
+    : `${frame.body_preview}${cut ? "\n\n[frame incomplete]" : ""}`;
+  return copyTextToClipboard(text)
+    .then(() => showToast(cut ? "Copied frame preview" : "Copied frame"))
+    .catch(() => showToast("Could not copy.", "error"));
+}
+
+/* ─── The menu of a connection ─── */
+
+function showWebsocketConnectionMenu(event, id) {
+  event.preventDefault();
+  event.stopPropagation();
+  const connection = state.websocketSessions.find((item) => item.id === id);
+  if (!connection) return;
+  state.wsKeyboardFocus = "sessions";
+  const loaded = selectWebsocketSession(id).catch((error) => console.error(error));
+  const isCurrent = createRecordClipboardOwner();
+  const scheme = connection.scheme === "http" ? "ws" : connection.scheme === "https" ? "wss" : connection.scheme;
+  const target = { id, sessionId: currentSessionId(), record: { ...connection, scheme } };
+  openReplayStripMenu(event, [
+    ["Send to Replay", async () => {
+      await loaded;
+      if (!isCurrent()) return;
+      const record = state.selectedWebsocketRecord;
+      if (record?.id === id) openTransactionRecordInReplay(record);
+      else showToast("Could not load the WebSocket connection.", "error");
+    }],
+    ["Show in HTTP", () => showWebsocketHandshakeInHttp(connection, isCurrent).catch((error) => {
+      if (isCurrent()) showToast(error?.message || "Could not load the handshake.", "error");
+    })],
+    ["Copy URL", () => copyMenuTargetUrl(target)],
+  ]);
+}
+
+// The row of HTTP that opened a connection has another ID, and the same start.
+async function showWebsocketHandshakeInHttp(connection, isCurrent) {
+  const params = new URLSearchParams({ status: "101", since: connection.started_at, sort_key: "started_at", sort_direction: "asc", limit: "20", session_id: currentSessionId() });
+  const response = await fetch(`/api/transactions?${params}`);
+  await requireOkResponse(response, "Could not load the handshake.");
+  const rows = await response.json();
+  if (!isCurrent()) return;
+  const row = rows.find((item) => ["started_at", "host", "path"].every((key) => item[key] === connection[key]));
+  if (row) jumpToTransaction(row.id);
+  else showToast("HTTP has no row for this connection.", "error");
+}
 
 document.addEventListener("click", (event) => {
   if (!els.wsFrameContextMenu.contains(event.target)) {

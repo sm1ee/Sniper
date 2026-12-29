@@ -47,6 +47,12 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["answerIsOpen", "followOpenAnswer"].filter(name => !(name in globals))])];
     context._openAnswerTimer ??= 0;
   }
+  // The frames of a connection can be searched. A fixture without a field for it has no search.
+  if (names.some(name => ["renderWebsocketFrameTable", "moveFrameSelection"].includes(name))) {
+    names = [...new Set([...names, ...["shownWebsocketFrames"].filter(name => !(name in globals))])];
+    context.foundWebsocketFrames ??= {};
+    if (globals.els) globals.els.websocketFrameMeta ??= {};
+  }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {
     names = [...new Set([...names, ...["clamp", "sanitizeReplayRequestPercent", "applyReplayArrangement", "centreWithin"].filter(name => !(name in globals))])];
