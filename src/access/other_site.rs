@@ -30,7 +30,7 @@ use super::{
     credentials, ended_early, has_random_name,
     inputs::to_send_again,
     is_kept, random_name, session_load_error,
-    verdict::{judge, Verdict, CUT_OFF},
+    verdict::{holds, in_body, judge, Verdict, CUT_OFF},
     wait_for, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
@@ -39,7 +39,7 @@ use crate::{
     model::{EditableRequest, HeaderRecord, TransactionRecord, CHANGE_NOTE, OTHER_SITE_NOTE},
     proxy::{is_websocket_upgrade_editable, HUNG_UP},
     recheck::{self, is_cut, FindingCheck, Shows},
-    response_changes::{is_random, text},
+    response_changes::{compare, is_random, text, Change},
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
     service_map_auth::{credentials as scheme_of, has_key_in_url, signs_in},
     session::SessionContext,
@@ -843,6 +843,34 @@ async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<S
     judged.await.unwrap_or((Verdict::Unclear, None))
 }
 
+/// Whether an answer says little more than that somebody is signed in: all that
+/// the one signed out has in another way is `false` for `true`, or that way round.
+async fn only_says_who_is_in(own: [&Row; 2], nobody: &Row) -> bool {
+    let ([first, again], nobody) = (own.map(Arc::clone), Arc::clone(nobody));
+    let look = move || {
+        let to_first = |row: &Row| compare((&**row).into(), (&*first).into());
+        let (by_itself, this) = (to_first(&again), to_first(&nobody));
+        let by_itself: Vec<_> = in_body(&by_itself)
+            .filter_map(|it| it.range.as_ref())
+            .collect();
+        let moves = |it: &Change| {
+            let range = it.range.as_ref();
+            range.is_some_and(|range| by_itself.iter().any(|own| holds(own, range)))
+        };
+        let is_flag = |it: &Change| {
+            let both = (it.old.as_deref(), it.new.as_deref());
+            matches!(
+                both,
+                (Some("true"), Some("false")) | (Some("false"), Some("true"))
+            )
+        };
+        let left: Vec<_> = in_body(&this).filter(|it| !moves(it)).collect();
+        let is_all = this.stopped.is_none() && nobody.status == first.status;
+        is_all && !left.is_empty() && left.into_iter().all(is_flag)
+    };
+    tokio::task::spawn_blocking(look).await.unwrap_or(false)
+}
+
 /// Whether the answer signed out is not the data, by the person's `own` two.
 async fn is_kept_from(nobody: &Row, own: [&Row; 2]) -> (bool, Verdict, Option<String>) {
     let (verdict, why) = judged(own, nobody, true).await;
@@ -1157,14 +1185,20 @@ impl Run {
             }
             false => ("read this answer", String::new()),
         };
+        let is_little = !is_socket && only_says_who_is_in(own, &nobody).await;
         let severity = match (origin.whose, open) {
+            _ if is_little => Severity::Low,
             (Whose::Subdomain | Whose::Http, _) => Severity::Low,
             (_, Some(_)) => Severity::Medium,
             (_, None) => Severity::High,
         };
         let says = format!(
-            "{page} can {does} with the person's cookies: {got}{beside}.{}",
+            "{page} can {does} with the person's cookies: {got}{beside}.{}{}",
             open.and_then(|it| it.says()).unwrap_or_default(),
+            match is_little {
+                true => " Signed out, only a true or false in it differs.",
+                false => "",
+            },
         );
         let (shows, evidence) = match how {
             How::Reads => {

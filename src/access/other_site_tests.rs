@@ -1534,6 +1534,131 @@ async fn a_finding_has_what_is_known_of_the_cookie_now() {
     );
 }
 
+/// That somebody is signed in is all that such an answer tells another site.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_only_says_whether_somebody_is_signed_in_is_low() {
+    const SAYS: &str = " Signed out, only a true or false in it differs.";
+    /// The answer in place of `?`, and what stands there signed out.
+    fn gives(asked: &Asked, body: &str, own: &str, nobody: &str) -> Response {
+        let body = body.replace('?', if asked.is_in() { own } else { nobody });
+        (allowed(asked.origin(), "true"), body).into_response()
+    }
+    let table: [(&str, Shop, bool); 9] = [
+        (
+            "a field beside the version",
+            |it| {
+                gives(
+                    it,
+                    r#"{"authenticated":?,"version":"4.2.1"}"#,
+                    "true",
+                    "false",
+                )
+            },
+            true,
+        ),
+        (
+            "a script",
+            |it| {
+                gives(
+                    it,
+                    r#"var env = {"loggedIn":?,"api":"/api","build":"4.2.1"};"#,
+                    "true",
+                    "false",
+                )
+            },
+            true,
+        ),
+        (
+            "the other way round, twice",
+            |it| {
+                gives(
+                    it,
+                    r#"{"guest":?,"anonymous":?,"version":"4.2.1"}"#,
+                    "false",
+                    "true",
+                )
+            },
+            true,
+        ),
+        (
+            "beside a clock",
+            |it| {
+                let body = format!(
+                    r#"{{"authenticated":?,"version":"4.2.1","at":{}}}"#,
+                    7001 + it.count
+                );
+                gives(it, &body, "true", "false")
+            },
+            true,
+        ),
+        // It says more than that.
+        (
+            "a name beside it",
+            |it| {
+                gives(
+                    it,
+                    r#"{"authenticated":?,"version":"4.2.1"}"#,
+                    r#"true,"name":"ada""#,
+                    r#"false,"name":"""#,
+                )
+            },
+            false,
+        ),
+        (
+            "a number",
+            |it| {
+                gives(
+                    it,
+                    r#"{"authenticated":true,"orders":?,"version":"4.2.1"}"#,
+                    "17",
+                    "0",
+                )
+            },
+            false,
+        ),
+        (
+            "a field that nobody gets",
+            |it| gives(it, r#"{"version":"4.2.1"?}"#, r#","admin":true"#, ""),
+            false,
+        ),
+        (
+            "what somebody has bought",
+            |it| {
+                gives(
+                    it,
+                    r#"{"plans":{"team":?,"solo":false},"version":"4.2.1"}"#,
+                    r#"{"on":true}"#,
+                    "null",
+                )
+            },
+            false,
+        ),
+        (
+            "a refusal",
+            |it| match it.is_in() {
+                true => (
+                    allowed(it.origin(), "true"),
+                    r#"{"authenticated":true,"version":"4.2.1"}"#,
+                )
+                    .into_response(),
+                false => StatusCode::UNAUTHORIZED.into_response(),
+            },
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, shop, is_low) in table {
+        let site = Site::with(shop).await;
+        let answer = site.tried("/env", &[("cookie", ADA)], Some(NONE)).await;
+        let says = answer["says"].as_str().unwrap();
+        let severity = if is_low { "low" } else { "high" };
+        if answer["severity"] != severity || says.ends_with(SAYS) != is_low {
+            wrong.push(format!("{name}: {}: {says}", answer["severity"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Opens a WebSocket, for who may.
 fn socket(asked: &Asked, is_let_in: bool) -> Response {
     use tokio_tungstenite::tungstenite::handshake::derive_accept_key;

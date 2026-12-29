@@ -947,7 +947,7 @@ it: without the headers that the app adds, and with one of these origins at a ti
 
 It is found when the answer allows that origin and credentials, is the person's own, and
 is not given to who is signed out. The finding can be retested. A subdomain and a page
-over http are Low.
+over http are Low, and so is an answer that differs signed out by a true or false alone.
 
 Any page can run a script, whoever allows its origin. An answer that calls a function,
 as JSONP does, or that sets a variable, as in `var user = {…}`, is therefore asked for as
