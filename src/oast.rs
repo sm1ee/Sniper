@@ -3472,7 +3472,8 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(30), register_started_rx)
+        // A debug build takes seconds to make the RSA key that is registered.
+        tokio::time::timeout(Duration::from_secs(120), register_started_rx)
             .await
             .expect("registration request should start")
             .expect("registration signal should be delivered");

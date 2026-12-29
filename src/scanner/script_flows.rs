@@ -721,7 +721,8 @@ mod tests {
             let kind = if unit.starts_with('<') { HTML } else { JS };
             assert!(listed("/a.js", kind, &unit.repeat(1_000_000 / unit.len())).is_empty());
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        // 7 s in a debug build that has the machine to itself: every rule reads it.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
         // What an ordinary bundle has does not come near that.
         let script = "var h=location.hash;show(h);".repeat(100) + "el.innerHTML=location.hash";
         assert_eq!(listed("/a.js", JS, &script).len(), 1);
