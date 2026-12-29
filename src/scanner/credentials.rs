@@ -279,6 +279,9 @@ fn is_a_password(value: &str) -> bool {
         // Where a vault or an app has it, and a label.
         && !["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
         && !value.ends_with(':')
+        // `Adgangskode*`, `Passwort/PIN-Nr`.
+        && (value.contains(|it: char| it.is_ascii_digit())
+            || !value.ends_with('*') && !PASSWORDS.iter().any(|it| value.to_lowercase().contains(it)))
 }
 
 /// Whether a value is what a server keeps in place of a password.
@@ -298,7 +301,7 @@ fn is_a_hash(value: &str) -> bool {
 
 /// `has_password`, `resetPassword`, `hint_password`: a flag, a link or a label.
 fn is_about_a_password(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase().replace("exchange", "");
     [
         "chang",
         "confirm",
@@ -313,6 +316,7 @@ fn is_about_a_password(name: &str) -> bool {
         "input",
         "invalid",
         "label",
+        "lost",
         "must",
         "requir",
         "reset",
@@ -321,6 +325,106 @@ fn is_about_a_password(name: &str) -> bool {
     ]
     .iter()
     .any(|it| name.contains(it))
+}
+
+/// The words of a name in lower case: `minPassword`, `min_password`.
+fn words_of(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut before = ' ';
+    for it in name.chars() {
+        if !it.is_alphanumeric() || !before.is_uppercase() && it.is_uppercase() {
+            words.push(String::new());
+        }
+        if let (true, Some(word)) = (it.is_alphanumeric(), words.last_mut()) {
+            word.extend(it.to_lowercase());
+        }
+        before = it;
+    }
+    words.retain(|it| !it.is_empty());
+    words
+}
+
+/// Whether a field of this name has a password in it, and not what one looks
+/// like, a rule for one, or a word of a page about one.
+fn names_a_password(name: &str) -> bool {
+    const OF_ELSE: &[&str] = &[
+        "algorithm",
+        "button",
+        "count",
+        "demo",
+        "dummy",
+        "element",
+        "enable",
+        "enabled",
+        "encoder",
+        "encoding",
+        "error",
+        "example",
+        "fake",
+        "field",
+        "flag",
+        "format",
+        "icon",
+        "id",
+        "len",
+        "length",
+        "link",
+        "max",
+        "message",
+        "method",
+        "min",
+        "mock",
+        "mode",
+        "msg",
+        "next",
+        "page",
+        "pattern",
+        "placeholder",
+        "policy",
+        "recover",
+        "recovery",
+        "regex",
+        "repeat",
+        "retype",
+        "route",
+        "rule",
+        "sample",
+        "screen",
+        "step",
+        "strength",
+        "strongest",
+        "template",
+        "text",
+        "title",
+        "toggle",
+        "tooltip",
+        "type",
+        "url",
+        "validate",
+        "validation",
+        "validator",
+        "visible",
+        "with",
+        "without",
+    ];
+    let words = words_of(name);
+    let mut before = words
+        .iter()
+        .take_while(|it| !it.contains("pass") && *it != "pwd");
+    !is_about_a_password(name) && !before.any(|it| OF_ELSE.contains(&it.as_str()))
+}
+
+/// `icon-eye-2`, `state.form.f2`, `3f9a1c07be`: what a program calls something,
+/// in small letters. A password can look so too, so the name has to tell more.
+fn is_a_slug(value: &str) -> bool {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| {
+        let part = r"(?:[a-z]+[0-9]{0,4}|v?[0-9]{1,4}[a-z]{0,3})";
+        Regex::new(&format!(
+            r"^(?:{part}(?:[-_./:+]{part})+|(?:[A-Za-z]{{1,6}}[-_.])?[0-9a-f-]{{8,}})$"
+        ))
+        .expect("valid form")
+    });
+    FORM.is_match(value)
 }
 
 /// The cells of a table under the names that count, and whether their row has
@@ -725,10 +829,8 @@ fn password_of_a_file(
 fn fields_of_a_form(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
     static FIELD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)<input\s[^<>]{0,1000}>").expect("valid field"));
-    static OF_A_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\stype\s*=\s*["']?password\b|\s(?:name|id)\s*=\s*["']?[^\s"'>]*(?:passwd|password|pwd)\b"#)
-            .expect("valid field")
-    });
+    static OF_A_PASSWORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)\stype\s*=\s*["']?password\b"#).expect("valid field"));
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\svalue\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))"#).expect("valid value")
     });
@@ -739,13 +841,31 @@ fn fields_of_a_form(text: &str) -> impl Iterator<Item = (Range<usize>, Range<usi
     static CALLED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\s(?:name|id)\s*=\s*["']?([^\s"'>]*)"#).expect("valid name")
     });
-    FIELD.find_iter(text).filter_map(|field| {
-        let mut names = CALLED.captures_iter(field.as_str());
+    let says_password = |name: &str| {
+        let name = name.trim_end_matches(['[', ']']).to_ascii_lowercase();
+        let words = ["passwd", "password", "pwd"];
+        // `lost-password-nonce` is about one, and has none.
+        words
+            .iter()
+            .any(|it| name.contains(it))
+            .then(|| words.iter().any(|it| name.ends_with(it)))
+    };
+    FIELD.find_iter(text).filter_map(move |field| {
+        let names = CALLED.captures_iter(field.as_str());
+        let names: Vec<&str> = names.filter_map(|it| Some(it.get(1)?.as_str())).collect();
+        let is_hidden_by_dots = OF_A_PASSWORD.is_match(field.as_str());
+        let mut said = names.iter().filter_map(|it| says_password(it)).peekable();
         let is_one = !PRESSED.is_match(field.as_str())
-            && OF_A_PASSWORD.is_match(field.as_str())
-            && !names.any(|name| is_about_a_password(&name[1]));
+            // One without a name is sent nowhere: a page shows how it looks.
+            && !names.is_empty()
+            && (is_hidden_by_dots || said.peek().is_some() && said.all(|it| it))
+            && names.iter().all(|it| names_a_password(it));
         let value = VALUE.captures(is_one.then_some(field.as_str())?)?;
-        let value = value.iter().skip(1).flatten().next()?.range();
+        let value = value.iter().skip(1).flatten().next()?;
+        if !is_hidden_by_dots && is_a_slug(value.as_str()) {
+            return None;
+        }
+        let value = value.range();
         let (from, value) = (
             field.start(),
             field.start() + value.start..field.start() + value.end,
@@ -2044,6 +2164,48 @@ mod tests {
                 "",
             ),
         ]);
+        // What proves that a page sent the form, and what else a page keeps in a
+        // field with that word: none is the password.
+        for field in [
+            r#"type="hidden" id="shop-lost-password-nonce" name="shop-lost-password-nonce" value="3f9a1c07be""#,
+            r#"type="hidden" id="um-password-nonce" name="um-password-nonce" value="3f9a1c07be""#,
+            r#"type="hidden" name="ctl00$Main$Password-state" value="Kx71Zq02Lm""#,
+            r#"type="hidden" name="ctl00$Main$txtPassword_ClientState" value="|0|01Kx71||""#,
+            r#"type="hidden" name="password_token" value="Kx71Zq02LmPv""#,
+            r#"type="hidden" name="user[password][strength]" value="Level-3x""#,
+            r#"type="hidden" name="form_fields[password]" value="fld-3f9a1c07""#,
+            r#"type="hidden" name="field_id_pwd" value="Field-17-b""#,
+            r#"type="hidden" name="lost_password" value="Kx71Zq02Lm""#,
+            r#"type="hidden" name="next-password" value="step-2-of-4""#,
+            r#"type="hidden" name="min_password" value="12-chars-1A""#,
+            r#"type="hidden" name="passwordFieldType" value="Input-v2""#,
+            r#"type="text" id="fake-password" name="fake-password" value="Mot-de-passe-1""#,
+            r#"type="password" value="p4ssW0rd!" aria-label="Error""#,
+            r#"type="text" name="wifi_password" value="WLAN-Kennwort*""#,
+        ] {
+            let page = format!("<form method=post><input {field}></form>");
+            let found = listed(("GET", "/a", ""), HTML, &page);
+            let found: Vec<_> = found.iter().map(|it| &it.title).collect();
+            assert!(!found.contains(&&IN_A_FORM.to_string()), "{page}");
+        }
+        for field in [
+            r#"type="password" name="smtp_password" value="kettle-77-blue""#,
+            r#"type="password" id="password1" value="Birch-Rain-63""#,
+            r#"type="password" name="passwordField" value="Birch-Rain-63""#,
+            r#"type="password" name="settings[mail][password]" value="Birch-Rain-63""#,
+            r#"type="password" name="secret" value="Birch-Rain-63""#,
+            r#"type="hidden" name="ctl00$Main$txtPassword" value="Birch-Rain-63""#,
+            r#"type="hidden" name="user[password]" value="Birch-Rain-63""#,
+            r#"type="hidden" name="db_pwd" value="xK9mQ2vL7pR4""#,
+            r#"type="text" name="wifiPassword" value="xK9mQ2vL7pR4""#,
+            r#"type="text" id="exchange_password" value="Birch-Rain-63""#,
+            r#"name="proxy.passwd" value="Birch-Rain-63""#,
+        ] {
+            let page = format!("<form method=post><input {field}></form>");
+            let found = listed(("GET", "/a", ""), HTML, &page);
+            let found: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            assert!(found.contains(&IN_A_FORM), "{page}");
+        }
         // Back to who sent it.
         let page = r#"<input type="password" name="pw" value="Birch-Rain-63">"#;
         let found = listed(("POST", "/a", "pw=Birch-Rain-63"), HTML, page);
