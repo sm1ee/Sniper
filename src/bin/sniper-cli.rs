@@ -16118,7 +16118,14 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 }
                 // The editor keeps the list of a position that was taken away. Where
                 // none is marked, the server says that.
-                lists_of_each.truncate(count_positions(&template));
+                let positions = count_positions(&template);
+                let lists = lists_of_each.iter().rposition(|it| !it.is_empty());
+                let lists = lists.map_or(0, |last| last + 1);
+                if positions > 0 && lists > positions {
+                    let s = if positions == 1 { "" } else { "s" };
+                    bail!("There are {lists} payload lists for {positions} marked position{s}, and nothing was sent. Mark another position with `fuzzer set-template`, or set a list for each with `fuzzer set-payloads`.");
+                }
+                lists_of_each.truncate(positions);
                 Ok(FuzzerRunPayload {
                     session_id: workspace.session_id,
                     expected_active_session_id: expected_active_session_for_implicit_write(

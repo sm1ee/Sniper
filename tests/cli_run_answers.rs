@@ -570,6 +570,17 @@ async fn a_file_for_each_position_is_sent_line_by_line() {
         sent.contains("/ann/pw1") && sent.contains("/ben/pw2"),
         "{sent}"
     );
+    // A list more than there are positions was left out without a word.
+    let more = [&set[..], &["--file", files[0].as_str()]].concat();
+    assert_eq!(fixture.command(&more).await.0, 0);
+    let (exit, refused) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_ne!(exit, 0, "{refused}");
+    let why = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        why.contains("3 payload lists for 2 marked positions"),
+        "{why}"
+    );
+    assert_eq!(fixture.command(&set).await.0, 0);
     // Another way to attack has the first list.
     let ram = ["fuzzer", "run", "--attack-type", "battering-ram", "--yes"];
     let (_, record) = fixture.command(&ram).await;
