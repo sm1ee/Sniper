@@ -70,6 +70,10 @@ give out is one finding too. Its description ends with **Also at**, which lists
 up to 20 of the other addresses, and **In scope only** keeps it while one of
 them is in Scope.
 
+A password is one finding for each host, on however many of its pages it stands,
+and two passwords are two, also where the same address gives them. The finding
+keeps the name of the password and not the password.
+
 A severity says what the captured traffic shows. What is only a hint, such as a
 missing header, an internal address or a JWT without `exp`, is **Info**.
 

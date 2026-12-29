@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     model::{BodyEncoding, MessageRecord, TransactionRecord},
     recheck::{Checked, FindingCheck, Outcome},
+    recon_sources::entity_decode,
     source_maps::is_map_path,
 };
 
@@ -328,6 +329,10 @@ pub struct ScannerFinding {
     /// Where else the same document, key or token was seen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_at: Vec<String>,
+    /// Which password it is about, for its key alone: `ScannerStore::get` leaves
+    /// it out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub digest: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -368,12 +373,19 @@ impl ScannerFinding {
             .any(|prefix| self.rule_id.starts_with(prefix))
     }
 
+    /// Says which password the finding is about.
+    fn about(mut self, password: &str) -> Self {
+        self.digest = digest(Uuid::nil(), &entity_decode(password));
+        self
+    }
+
     /// Where the finding is, as `also_at` has it: the host, and for a document
-    /// its path.
+    /// and a password its path.
     fn address(&self) -> String {
         let host = crate::store::host_without_default_port(&self.host, &self.scheme);
         let path = match self.title.as_str() {
             API_DESCRIPTION => plain_path(&self.path),
+            title if PASSWORDS_BY_NAME.contains(&title) => plain_path(&self.path),
             _ => String::new(),
         };
         format!("{}{path}", host.to_ascii_lowercase())
@@ -548,7 +560,7 @@ impl ScannerStore {
     /// Notes on the listed finding of the same cause that `finding` is about
     /// another address. False when that says nothing new.
     pub async fn add_address(&self, finding: &ScannerFinding, generation: u64) -> bool {
-        if !is_one_cause_for_a_site(finding) {
+        if !lists_addresses(finding) {
             return false;
         }
         let mut entries = self.entries.write().await;
@@ -634,7 +646,11 @@ impl ScannerStore {
 
     pub async fn get(&self, id: Uuid) -> Option<ScannerFinding> {
         let entries = self.entries.read().await;
-        entries.iter().find(|f| f.id == id).cloned()
+        let mut finding = entries.iter().find(|f| f.id == id).cloned();
+        if let Some(finding) = &mut finding {
+            finding.digest.clear();
+        }
+        finding
     }
 
     /// Keeps what a check of `finding` has shown. False when the finding is gone
@@ -813,8 +829,8 @@ struct FindingDedupKey {
 const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
 const INTERNAL_IP: &str = "Internal IP address detected in response";
 const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
-/// Findings of a password whose evidence is the name before it alone. Another
-/// answer with the same name has another password.
+/// Findings of a password whose evidence is the name before it alone. Its digest
+/// tells it from another one.
 const PASSWORDS_BY_NAME: &[&str] = &[
     credentials::IN_XML,
     credentials::IN_A_TABLE,
@@ -847,6 +863,20 @@ fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
         }
 }
 
+/// Whether the finding says where else the same was seen.
+fn lists_addresses(finding: &ScannerFinding) -> bool {
+    is_one_cause_for_a_site(finding) || !finding.digest.is_empty()
+}
+
+/// Tells a password from others without a word of it. Each session has another
+/// one for the same password.
+fn digest(session: Uuid, text: &str) -> String {
+    let digest = Sha256::new_with_prefix(session)
+        .chain_update(text)
+        .finalize();
+    digest[..8].iter().map(|it| format!("{it:02x}")).collect()
+}
+
 /// A path as a server reads it: decoded, without parameters of a segment, `.`,
 /// `..` and empty segments. A person tries `//admin`, `/%61dmin` and `/x/../admin`,
 /// and each reaches the same endpoint.
@@ -877,7 +907,11 @@ fn finding_dedup_key(finding: &ScannerFinding) -> FindingDedupKey {
         },
         rule_id: finding.rule_id.clone(),
         category: finding.category.clone(),
-        title: finding.title.clone(),
+        // The same password in a form and in a setting is one.
+        title: match finding.digest.is_empty() {
+            true => finding.title.clone(),
+            false => String::new(),
+        },
         scope: finding_scope(finding),
     }
 }
@@ -890,7 +924,6 @@ const KEY_DIGEST: &str = "\nsha256:";
 /// The digest of the private key that `body` has at `span`, however its lines
 /// are broken there. Nothing for what is no such key, or has no end.
 fn key_digest(body: &str, span: std::ops::Range<usize>) -> String {
-    use rsa::sha2::{Digest, Sha256};
     let Some(key) = body[span.start..].strip_prefix("-----BEGIN ") else {
         return String::new();
     };
@@ -906,14 +939,22 @@ fn key_digest(body: &str, span: std::ops::Range<usize>) -> String {
 }
 
 /// The key that `seen` has the issue of `finding` under. An earlier version saved
-/// a private key by its first letters alone. Such a one stands for each key
-/// that begins with them, or what a person hid would come back.
+/// a private key by its first letters alone, and a password by its name. Such a
+/// one stands for each key that begins with them, or what a person hid would
+/// come back.
 fn listed_key<T>(seen: &HashMap<FindingDedupKey, T>, finding: &ScannerFinding) -> FindingDedupKey {
     let mut key = finding_dedup_key(finding);
     if let Some((letters, _)) = finding.evidence.rsplit_once(KEY_DIGEST) {
         let digest = std::mem::replace(&mut key.scope, letters.to_string());
         if !seen.contains_key(&key) {
             key.scope = digest;
+        }
+    } else if !finding.digest.is_empty() && !seen.contains_key(&key) {
+        let mut earlier = finding.clone();
+        earlier.digest.clear();
+        let earlier = finding_dedup_key(&earlier);
+        if seen.contains_key(&earlier) {
+            return earlier;
         }
     }
     key
@@ -936,6 +977,9 @@ fn finding_scope(finding: &ScannerFinding) -> String {
     if finding.outlives_rescan() {
         return endpoint();
     }
+    if !finding.digest.is_empty() {
+        return finding.digest.clone();
+    }
     if !finding.rule_id.is_empty() {
         return finding.evidence.clone();
     }
@@ -953,7 +997,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         | ("info", "Email address in response") => endpoint(),
         // Each answer signs another link.
         ("disclosure", title) if signed::TITLES.contains(&title) => endpoint(),
-        // Its detail names the file in the map too.
+        // As an earlier version saved it. Its detail names the file in the map too.
         ("disclosure", credentials::IN_A_MAP) => format!("{}\n{}", endpoint(), finding.detail),
         ("disclosure", title) if PASSWORDS_BY_NAME.contains(&title) => {
             format!("{}\n{}", endpoint(), finding.evidence)
@@ -1033,11 +1077,6 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "Log file exposed",
 ];
 
-/// Whether a finding is of a comment in a page: an include directive, or
-/// the code or the query a comment holds. A comment in a shared template is
-/// on every page of a site. It is one issue wherever it is seen, as a comment
-/// the keyword rule reports is, so the finding's evidence is the comment and
-/// nothing of the page after it.
 /// Whether a rule found a file, a secret, code or an error, whose answer has
 /// more secrets than those that a report could hide.
 pub(crate) fn is_of_a_file(finding: &ScannerFinding) -> bool {
@@ -1051,6 +1090,11 @@ pub(crate) fn evidence_of(finding: &ScannerFinding) -> &str {
     &finding.evidence[..digest.unwrap_or(finding.evidence.len())]
 }
 
+/// Whether a finding is of a comment in a page: an include directive, or
+/// the code or the query a comment holds. A comment in a shared template is
+/// on every page of a site. It is one issue wherever it is seen, as a comment
+/// the keyword rule reports is, so the finding's evidence is the comment and
+/// nothing of the page after it.
 fn is_comment_finding(title: &str) -> bool {
     title.ends_with("in HTML comment") || title == "Server-side include directive in response"
 }
@@ -1072,6 +1116,7 @@ pub struct Rescan {
 /// the same time.
 #[derive(Clone)]
 pub struct RescanRules {
+    session: Uuid,
     config: ScannerConfig,
     templates: Option<RescanTemplates>,
     known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
@@ -1091,6 +1136,7 @@ impl Rescan {
     pub fn new(config: ScannerConfig) -> Self {
         Self {
             rules: RescanRules {
+                session: Uuid::nil(),
                 config,
                 templates: None,
                 known: None,
@@ -1102,6 +1148,12 @@ impl Rescan {
             jwt_secrets: Default::default(),
             history: None,
         }
+    }
+
+    /// Whose findings these are, see `scan_for_session`.
+    pub fn for_session(mut self, session: Uuid) -> Self {
+        self.rules.session = session;
+        self
     }
 
     /// Leaves out the issues that `listed` has.
@@ -1164,7 +1216,7 @@ impl RescanRules {
         // A rule that panics on one row must not end the rescan; that row just
         // gets no findings.
         let Ok(mut found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scan_transaction(record, &self.config)
+            scan_for_session(self.session, record, &self.config)
         })) else {
             return None;
         };
@@ -1236,7 +1288,7 @@ impl Rescan {
                     self.findings.push(finding);
                 }
                 Entry::Occupied(listed) => {
-                    if let Some(at) = listed.get().filter(|_| is_one_cause_for_a_site(&finding)) {
+                    if let Some(at) = listed.get().filter(|_| lists_addresses(&finding)) {
                         self.findings[at].seen_also_at(&finding);
                     }
                 }
@@ -1289,7 +1341,7 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
                 // An earlier version listed it for each host: what the person
                 // put away on one of them must not come back with another.
                 first.hidden |= finding.hidden;
-                if is_one_cause_for_a_site(&finding) {
+                if lists_addresses(&finding) {
                     first.seen_also_at(&finding);
                 }
             }
@@ -1398,6 +1450,19 @@ pub fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     // dozen places, each in its own words: a dropped response, a WebSocket
     // handshake it refused, a method or an encoding it cannot pass on.
     record.notes.iter().any(|note| note.contains(body))
+}
+
+/// The findings of a record as a session keeps them.
+pub fn scan_for_session(
+    session: Uuid,
+    record: &TransactionRecord,
+    config: &ScannerConfig,
+) -> Vec<ScannerFinding> {
+    let mut findings = scan_transaction(record, config);
+    for finding in findings.iter_mut().filter(|it| !it.digest.is_empty()) {
+        finding.digest = digest(session, &finding.digest);
+    }
+    findings
 }
 
 /// Run all passive scan rules against a transaction record, respecting config.
@@ -1666,6 +1731,7 @@ fn make_finding(
         check: None,
         hidden: false,
         also_at: Vec::new(),
+        digest: String::new(),
     }
 }
 
@@ -8292,6 +8358,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         }
     }
 
@@ -17364,6 +17431,110 @@ mod tests {
         store.replace_all(kept.chain(again).collect()).await;
         assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
         assert_eq!(store.list(None).await[0].host, "shop.example.org");
+    }
+
+    // Forty pages with one password are one finding, and two at one address two.
+    #[tokio::test]
+    async fn a_password_is_one_finding_of_a_host_wherever_it_stands() {
+        let field =
+            |value: &str| format!(r#"<input type="password" name="password" value="{value}">"#);
+        let setting = |value: &str| format!(r#"[{{"name":"DB_PASSWORD","value":"{value}"}}]"#);
+        let page = |host: &str, path: &str, kind: &str, body: &str| {
+            let mut record = at(
+                host,
+                path,
+                make_record(vec![], vec![("content-type", kind)], body, 200),
+            );
+            record.id = Uuid::new_v4();
+            record
+        };
+        let html =
+            |path: &str, value: &str| page("a.example.com", path, "text/html", &field(value));
+        let json = |path: &str, value: &str| {
+            page("a.example.com", path, "application/json", &setting(value))
+        };
+        let (one, two, three) = ("Gr33n-Kettle-77", "Blue.Teapot.88", "Red&Spoon-99");
+        let mut records = vec![
+            json("/api/config?env=dev", one),
+            json("/api/config?env=prod", two),
+            json("/projects/1/env", three),
+            // The same ones on more pages, by another rule too, and as HTML
+            // writes a sign.
+            json("/projects/2/env", two),
+            html("/ftp", "Red&amp;Spoon-99"),
+            page("b.example.com", "/ftp", "text/html", &field(one)),
+        ];
+        records.extend((0..40).map(|it| html(&format!("/blog/post-{it}"), one)));
+        let session = Uuid::new_v4();
+        let of_a_password = |it: &ScannerFinding| PASSWORDS_BY_NAME.contains(&&*it.title);
+        let mut rescan = Rescan::new(ScannerConfig::default()).for_session(session);
+        let live = ScannerStore::new(100);
+        for record in &records {
+            rescan.scan(record);
+            for finding in scan_for_session(session, record, &ScannerConfig::default()) {
+                if of_a_password(&finding) && !live.push(finding.clone()).await {
+                    live.add_address(&finding, 0).await;
+                }
+            }
+        }
+        let (mut again, _) = rescan.finish();
+        again.retain(of_a_password);
+        let kept = live.snapshot(None).await;
+        for found in [&again, &kept] {
+            let told: Vec<_> = found
+                .iter()
+                .map(|it| (&*it.host, &*it.path, it.also_at.len()))
+                .collect();
+            assert_eq!(
+                told,
+                [
+                    ("b.example.com", "/ftp", 0),
+                    ("a.example.com", "/projects/1/env", 1),
+                    ("a.example.com", "/api/config?env=prod", 1),
+                    ("a.example.com", "/api/config?env=dev", 40),
+                ]
+            );
+            assert_eq!(found[1].also_at, ["a.example.com/ftp"]);
+        }
+
+        // Hidden, it stays so after a rescan and a restart. The other one with
+        // the same name does not go with it.
+        let hidden = kept.last().unwrap().id;
+        live.set_hidden(&[hidden], true).await;
+        let mut all: Vec<_> = live.snapshot(None).await;
+        all.retain(|it| it.hidden);
+        all.extend(again);
+        live.replace_all(all).await;
+        assert_eq!((live.count().await, live.hidden_count().await), (3, 1));
+        let saved = serde_json::to_string(&live.snapshot(None).await).unwrap();
+        let loaded = ScannerStore::from_findings(100, serde_json::from_str(&saved).unwrap());
+        assert_eq!((loaded.count().await, loaded.hidden_count().await), (3, 1));
+        let push = |record: &TransactionRecord| {
+            let mut found = scan_for_session(session, record, &ScannerConfig::default());
+            found.retain(of_a_password);
+            loaded.push(found.remove(0))
+        };
+        assert!(!push(&records[0]).await);
+        assert!(push(&json("/api/config?env=dev", "White-Fork-66")).await);
+
+        // Nobody reads a word of one, nor what tells it from others.
+        let read = serde_json::to_string(&loaded.get(hidden).await).unwrap();
+        assert!(!read.contains("digest"), "{read}");
+        for password in [one, two, three] {
+            assert!(!saved.contains(password) && !saved.contains(&digest(Uuid::nil(), password)));
+        }
+        // Another session has another one.
+        let digest_in = |session| {
+            let found = scan_for_session(session, &records[0], &ScannerConfig::default());
+            found.into_iter().find(of_a_password).unwrap().digest
+        };
+        assert_ne!(digest_in(session), digest_in(Uuid::new_v4()));
+
+        // What an earlier version hid, without a digest, stays hidden.
+        let mut earlier = kept.last().unwrap().clone();
+        (earlier.digest, earlier.hidden) = (String::new(), true);
+        let store = ScannerStore::from_findings(100, vec![earlier]);
+        assert!(!store.push(kept.last().unwrap().clone()).await);
     }
 
     // The evidence is the name before a password, so it says nothing of whether

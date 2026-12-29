@@ -7830,7 +7830,7 @@ fn scan_record_for_session(
             return;
         }
         let config = scanner.get_config().await;
-        let mut findings = crate::scanner::scan_transaction(&record, &config);
+        let mut findings = crate::scanner::scan_for_session(scan_session.id(), &record, &config);
         if config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
             findings.extend(known_vulnerability_findings(&vulndata, &record).await);
         }

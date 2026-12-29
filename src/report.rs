@@ -491,6 +491,7 @@ mod tests {
             location: None,
             check: None,
             also_at: Vec::new(),
+            digest: String::new(),
             hidden: false,
         };
         finding(&mut found);

@@ -978,24 +978,23 @@ fn password_of_a_file(
             if !told && is_a_hash(value.as_str()) {
                 hash.get_or_insert(shown.clone());
             }
-            (!told && is_real(&value.range())).then_some(shown)
+            (!told && is_real(&value.range())).then_some((shown, value.as_str()))
         });
-        let is_a_hash = shown.is_none();
-        let shown = shown.or(hash)?;
         if answer.is_of_others() {
             return None;
         }
-        if is_a_hash {
-            return Some(hashes_of(record, hashes, &body[shown]));
-        }
-        return Some(make_finding(
+        let Some((shown, password)) = shown else {
+            return Some(hashes_of(record, hashes, &body[hash?]));
+        };
+        let finding = make_finding(
             record,
             Severity::High,
             "disclosure",
             IN_XML,
             "The answer has a password under its name. Whoever reads it signs in with it.",
             &body[shown],
-        ));
+        );
+        return Some(finding.about(password));
     }
     if starts.starts_with(['{', '[']) {
         return None;
@@ -1032,14 +1031,18 @@ fn password_of_a_file(
         return Some(hashes_of(record, hashes, &names));
     };
     let row = body[..first.start].matches('\n').count();
-    Some(make_finding(
+    let finding = make_finding(
         record,
         Severity::High,
         "disclosure",
         IN_A_TABLE,
         format!("The first line names a column of passwords, and line {} has one that can be read. Whoever has the table signs in as those users.", row + 1),
         names,
-    ))
+    );
+    // Whatever the order of the rows, which is that of the last sign-in in some.
+    let passwords = cells.iter().filter(|at| !is_a_state(at));
+    let passwords = passwords.map(|at| &body[at.clone()]);
+    Some(finding.about(passwords.filter(|it| is_a_password(it)).min()?))
 }
 
 /// The fields of a form that have a password already: what shows of each, and
@@ -1109,27 +1112,29 @@ fn password_of_a_form(
         return None;
     }
     let mut left = MOST_SEARCHED;
-    let (field, is_a_hash) = fields_of_a_form(body)
+    let (field, password) = fields_of_a_form(body)
         .take(200)
         .find_map(|(field, value)| {
             let value = &body[value];
             let is_a_hash = is_a_hash(value) || OF_DOMINO.is_match(value);
+            let password = (!is_a_hash).then_some(value);
             let counts = (is_a_hash || is_a_password(value))
                 && !shown(field.start)
                 && !request_names(record, value, &mut left);
-            counts.then_some((field, is_a_hash))
+            counts.then_some((field, password))
         })?;
-    if is_a_hash {
+    let Some(password) = password else {
         return Some(hashes_of(record, 1, &body[field]));
-    }
-    Some(make_finding(
+    };
+    let finding = make_finding(
         record,
         Severity::High,
         "disclosure",
         IN_A_FORM,
         "A field of this form has the password that was saved, behind the dots that a browser shows. Whoever opens the page reads it in its source.",
         &body[field],
-    ))
+    );
+    Some(finding.about(password))
 }
 
 /// A setting with its name in one field and a password in the next.
@@ -1139,10 +1144,11 @@ fn password_beside_its_name(
     answer: &Answer,
 ) -> Option<ScannerFinding> {
     let mut left = MOST_SEARCHED;
-    let shown = named_beside(body).take(200).find_map(|(name, at)| {
+    let (shown, password) = named_beside(body).take(200).find_map(|(name, at)| {
         // Some write `&`, `/` and `<` with a backslash.
         let value = format!("\"{}\"", &body[at.clone()]);
-        let value = &serde_json::from_str::<String>(&value).ok()?;
+        let password = serde_json::from_str::<String>(&value).ok()?;
+        let value = &password;
         let named = body[name.clone()].rsplit('"').nth(1)?;
         // Without the place it is for, a name is that of a field or of a text
         // too: the value has to look like nothing else.
@@ -1156,16 +1162,17 @@ fn password_beside_its_name(
             && !is_a_place(value)
             && !answer.is_quoted(at)
             && !request_names(record, value, &mut left);
-        counts.then_some(name)
+        counts.then_some((name, password))
     })?;
-    Some(make_finding(
+    let finding = make_finding(
         record,
         Severity::High,
         "disclosure",
         IN_A_SETTING,
         "The answer has a setting of the server with its password. Whoever reads it signs in where the setting belongs.",
         &body[shown],
-    ))
+    );
+    Some(finding.about(&password))
 }
 
 /// Where a password is, in place of one: a variable, a reference or a file.
@@ -1368,7 +1375,7 @@ fn password_of_a_command(
             })
         });
     }
-    let (shown, _) = commands.into_iter().find(|(shown, value)| {
+    let (shown, password) = commands.into_iter().find(|(shown, value)| {
         let text = &body[value.clone()];
         is_a_password(text)
             && !is_a_place(text)
@@ -1380,14 +1387,15 @@ fn password_of_a_command(
             && !answer.is_in_a_fence(value.start)
             && !request_names(record, text, &mut left)
     })?;
-    Some(make_finding(
+    let finding = make_finding(
         record,
         Severity::High,
         "disclosure",
         OF_A_COMMAND,
         "The answer has a command with a password as its option. Whoever reads it signs in where the command did.",
         &body[shown],
-    ))
+    );
+    Some(finding.about(&body[password]))
 }
 
 /// A PEM file in Base64, as Kubernetes and the settings of a build keep it.
@@ -1402,14 +1410,15 @@ fn key_in_base64(
         .find(|it| !shown(it.start()))?;
     let line = body[..key.start()].rfind('\n').map_or(0, |at| at + 1);
     let from = previous_char_boundary(body, line.max(key.start().saturating_sub(60)));
-    Some(make_finding(
+    let finding = make_finding(
         record,
         Severity::High,
         "disclosure",
         IN_BASE64,
         "The answer has a private key. Base64 hides it from the eye alone: decoded, it is the PEM file that a server or a person proves who they are with.",
         &body[from..key.start() + 4],
-    ))
+    );
+    Some(finding.about(key.as_str()))
 }
 
 /// The key of a VPN, in a file or in the string of a router's API.
@@ -1738,14 +1747,15 @@ pub(super) fn in_a_source_map(
             if !counts || OPEN.is_match(name) || value.as_str().contains("${") {
                 continue;
             }
-            found.push(make_finding(
+            let finding = make_finding(
                 record,
                 Severity::Medium,
                 "disclosure",
                 IN_A_MAP,
                 format!("{} gives {name} a value in the code. The name says that it is a secret, and whoever loads the map has it.", file.name),
                 upto_value,
-            ));
+            );
+            found.push(finding.about(value.as_str()));
             if found.len() == 20 {
                 return found;
             }

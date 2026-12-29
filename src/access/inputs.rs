@@ -2041,6 +2041,7 @@ impl Run {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         }
     }
 

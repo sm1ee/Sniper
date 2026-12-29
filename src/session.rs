@@ -946,6 +946,7 @@ impl SessionContext {
             crate::scanner::sanitize_scanner_config(snapshot.scanner_config.clone());
         let scanner_findings = if snapshot.replayed_transaction_journal {
             recover_missing_scanner_findings(
+                metadata.id,
                 snapshot.scanner_findings,
                 &snapshot.transactions,
                 &snapshot.replayed_transaction_ids,
@@ -2350,6 +2351,7 @@ fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnaps
 /// oldest go, but not those that no scan makes again: an agent's and an Active
 /// Scan's.
 fn recover_missing_scanner_findings(
+    session: Uuid,
     findings: Vec<ScannerFinding>,
     transactions: &[TransactionRecord],
     recovered_record_ids: &HashSet<Uuid>,
@@ -2359,7 +2361,9 @@ fn recover_missing_scanner_findings(
 ) -> Vec<ScannerFinding> {
     let covered_records: HashSet<Uuid> = findings.iter().map(|finding| finding.record_id).collect();
     let findings = crate::scanner::distinct_findings(findings);
-    let mut recovery = crate::scanner::Rescan::new(config.clone()).beside(&findings);
+    let mut recovery = crate::scanner::Rescan::new(config.clone())
+        .for_session(session)
+        .beside(&findings);
     for record in transactions {
         if (cleared_through == 0 || record.sequence > cleared_through)
             && recovered_record_ids.contains(&record.id)
@@ -3285,6 +3289,7 @@ impl SessionRegistry {
         snapshot.findings_cleared_through = snapshot.findings_cleared_through.min(last_row);
         if replayed_transaction_journal && !snapshot.replayed_transaction_ids.is_empty() {
             snapshot.scanner_findings = recover_missing_scanner_findings(
+                id,
                 std::mem::take(&mut snapshot.scanner_findings),
                 &snapshot.transactions,
                 &snapshot.replayed_transaction_ids,
@@ -12763,6 +12768,7 @@ mod tests {
 
         let recovered_record_ids = HashSet::from([record.id]);
         let findings = super::recover_missing_scanner_findings(
+            Uuid::nil(),
             Vec::new(),
             &[record],
             &recovered_record_ids,
@@ -12944,6 +12950,7 @@ mod tests {
         findings.extend([agent.clone(), old.clone(), active.clone()]);
         let recover = |max_entries| -> Vec<Uuid> {
             super::recover_missing_scanner_findings(
+                Uuid::nil(),
                 findings.clone(),
                 &pages,
                 &ids,
@@ -12965,6 +12972,7 @@ mod tests {
         pages.push(html_page("example.org"));
         let ids: HashSet<_> = pages.iter().map(|page| page.id).collect();
         let cut = super::recover_missing_scanner_findings(
+            Uuid::nil(),
             findings.clone(),
             &pages,
             &ids,
@@ -13038,10 +13046,12 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
         let findings = super::recover_missing_scanner_findings(
+            Uuid::nil(),
             vec![old_finding],
             &[restored_record],
             &recovered_record_ids,
@@ -17684,6 +17694,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         }
     }
 

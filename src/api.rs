@@ -5742,6 +5742,7 @@ async fn add_finding(
         check,
         hidden: false,
         also_at: Vec::new(),
+        digest: String::new(),
     };
     let generation = session.scanner.clear_generation();
     let Some(id) = session.list_finding(finding, generation).await else {
@@ -5917,6 +5918,7 @@ async fn rescan_findings(
         None => None,
     };
     let rescan = crate::scanner::Rescan::new(config)
+        .for_session(session.id())
         .with_templates(rescan_templates)
         .with_known_vulnerabilities(known)
         .with_history(Some(Arc::clone(&session.store)))
@@ -12016,6 +12018,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         let tagged = record(1, Some("green"));
         let low = record(2, None);
@@ -19899,6 +19902,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         session.scanner.push(finding.clone()).await;
         let baseline: crate::scanner::ScannerConfigSnapshot = response_json(
@@ -27630,6 +27634,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         let inactive_finding = ScannerFinding {
             id: Uuid::new_v4(),
@@ -27648,6 +27653,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         active.scanner.replace_all(vec![active_finding]).await;
         inactive
@@ -28025,6 +28031,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         session
             .scanner
@@ -28754,6 +28761,7 @@ mod tests {
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         let mut legacy_cache = stale.clone();
         legacy_cache.id = Uuid::new_v4();
@@ -28913,6 +28921,7 @@ mod tests {
                     check: None,
                     hidden: false,
                     also_at: Vec::new(),
+                    digest: String::new(),
                 })
                 .await;
         }
@@ -28998,6 +29007,7 @@ mod tests {
                 check: None,
                 hidden: false,
                 also_at: Vec::new(),
+                digest: String::new(),
             };
             session.scanner.push(finding).await;
         }
