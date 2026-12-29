@@ -19453,6 +19453,8 @@ function websocketRenderedFrameWindow(frames, options = {}) {
   if (!shell || frames.length <= WEBSOCKET_MAX_RENDERED_FRAME_ROWS) {
     return {
       renderedFrames: frames,
+      // WebKit goes to the top when the row of "Load older frames" is drawn again.
+      scrollTop: options.scrollTop,
       startIdx: 0,
       endIdx: frames.length,
       topPadding: 0,
