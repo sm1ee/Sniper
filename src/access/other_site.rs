@@ -37,17 +37,18 @@ use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
     model::{EditableRequest, HeaderRecord, TransactionRecord, CHANGE_NOTE, OTHER_SITE_NOTE},
+    proxy::is_websocket_upgrade_editable,
     recheck::{self, is_cut, FindingCheck, Shows},
     response_changes::{is_random, text},
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
     service_map_auth::{credentials as scheme_of, has_key_in_url, signs_in},
     session::SessionContext,
-    sign_ins::{self, is_against_forgery, may_sign_in, place_of, who},
+    sign_ins::{self, is_against_forgery, looks_signed_out, may_sign_in, place_of, who},
     state::AppState,
 };
 
 /// The category of what it found, and the end of its rule.
-pub(super) const OTHER_SITE: &str = "other_site";
+pub(crate) const OTHER_SITE: &str = "other_site";
 /// How the finding of an origin that is allowed says which.
 const ALLOWS: &str = "Access-Control-Allow-Origin: ";
 
@@ -461,6 +462,30 @@ pub(super) fn is_secret(name: &str, value: &str) -> bool {
         || is_random(value) && Uuid::parse_str(value).is_err()
 }
 
+/// How a request asks that such a page sent, and from where, as `sent_from`
+/// wrote it.
+fn asked_from(request: &EditableRequest) -> (How, Origin) {
+    let header = |name: &str| {
+        let mut headers = request.headers.iter();
+        let it = headers.find(|it| it.name.trim().eq_ignore_ascii_case(name));
+        it.map(|it| it.value.trim_end_matches('/').to_string())
+    };
+    let (how, value) = match (is_websocket_upgrade_editable(request), header("origin")) {
+        (true, value) => (How::Opens, value),
+        (_, Some(value)) => (How::Reads, Some(value)),
+        (_, None) => (How::Runs, header("referer")),
+    };
+    let value = value.unwrap_or_else(|| "null".to_string());
+    let host = without_port(&request.host);
+    let is_same_site = origin_is_same_site(&value, &request.scheme, host);
+    let origin = Origin {
+        whose: Whose::Anybody,
+        value,
+        is_same_site,
+    };
+    (how, origin)
+}
+
 /// The request as a page of another site makes a browser send it, with the
 /// cookies that `has` lets through, and what it has to do without.
 pub(super) fn sent_from(
@@ -719,7 +744,7 @@ pub(super) struct Found {
     pub shows: Vec<Shows>,
 }
 
-pub(super) type Row = Arc<TransactionRecord>;
+pub(crate) type Row = Arc<TransactionRecord>;
 
 /// Why a check ends before it can say anything.
 pub(super) type Ended = String;
@@ -728,6 +753,8 @@ struct Run {
     sender: Sender,
     plan: Plan,
     sent: usize,
+    /// The request as it is, which a Retest sends too.
+    own: Option<Uuid>,
 }
 
 /// `judge`, for bodies that take a while to read. A handshake has its status
@@ -746,6 +773,17 @@ async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<S
     judged.await.unwrap_or((Verdict::Unclear, None))
 }
 
+/// Whether the answer signed out is not the data, by the person's `own` two.
+async fn is_kept_from(nobody: &Row, own: [&Row; 2]) -> (bool, Verdict, Option<String>) {
+    let (verdict, why) = judged(own, nobody, true).await;
+    let is_kept = is_kept(&AccessAnswer {
+        verdict: Some(verdict),
+        status: nobody.status,
+        ..AccessAnswer::default()
+    });
+    (is_kept, verdict, why)
+}
+
 /// Why nothing can be said by the answer that a request gets as it is.
 pub(super) fn no_measure(row: &Row) -> Option<String> {
     let sent = Sent {
@@ -754,6 +792,67 @@ pub(super) fn no_measure(row: &Row) -> Option<String> {
     };
     let cut = || is_cut(row).then(|| CUT_OFF.to_string());
     sent.no_measure().or_else(cut)
+}
+
+/// The same of a WebSocket, whose handshake has to open.
+fn no_measure_of(row: &Row, is_socket: bool) -> Option<String> {
+    match is_socket {
+        true => (!is_open(row)).then(|| format!("The handshake gets {} now", status(row))),
+        false => no_measure(row),
+    }
+}
+
+/// What a Retest reads in the answers to the request of a finding, as the check
+/// does: by the person's `own` before and after them, and by the one signed out,
+/// which was another one when it was found. Each answer that shows the bug still
+/// is marked. True when the session has ended, and an error is why nothing can
+/// be said.
+pub(crate) async fn read_again(
+    asks: &EditableRequest,
+    own: [&Row; 2],
+    [was, nobody]: [&Row; 2],
+    answers: &mut [(Row, bool)],
+) -> Result<bool, String> {
+    let nothing = |why: String| format!("{why}, which says nothing of the finding.");
+    let (how, origin) = asked_from(asks);
+    let turns_away =
+        matches!(nobody.status, Some(status) if (300..500).contains(&status) && status != 429);
+    let is_ended = |it: &Row| looks_signed_out(it) || turns_away && it.status == nobody.status;
+    if own.into_iter().any(is_ended) {
+        return Ok(true);
+    }
+    let is_socket = how == How::Opens;
+    if let Some(why) = own.iter().find_map(|it| no_measure_of(it, is_socket)) {
+        return Err(nothing(why));
+    }
+    let (is_kept, verdict, _) = is_kept_from(nobody, own).await;
+    if !is_kept && verdict != Verdict::Same {
+        let status = status(nobody);
+        return Err(nothing(format!("Signed out the answer is {status}")));
+    }
+    if !is_kept {
+        // The person gets what nobody got before, or everybody gets the data.
+        let is_nobodys = was.status == nobody.status
+            && judged([nobody, nobody], was, true).await.0 == Verdict::Same;
+        let why = "The answer is the same signed out".to_string();
+        return is_nobodys.then_some(true).ok_or_else(|| nothing(why));
+    }
+    let mut is_another = false;
+    for (row, shows) in answers.iter_mut() {
+        *shows = false;
+        if gets(how, row, &origin).is_none() {
+            continue;
+        }
+        match judged(own, row, false).await.0 {
+            Verdict::Same => *shows = true,
+            Verdict::Refused => {}
+            _ => is_another |= judged([nobody, nobody], row, false).await.0 != Verdict::Same,
+        }
+    }
+    if is_another && !answers.iter().any(|it| it.1) {
+        return Err(nothing("The answer is another one now".to_string()));
+    }
+    Ok(false)
 }
 
 impl Run {
@@ -794,11 +893,7 @@ impl Run {
     /// The request as it is, whose answer has to be the person's own.
     async fn send_as_it_is(&mut self) -> Result<Result<Row, Said>, Ended> {
         let row = self.send(self.plan.request.request.clone()).await?;
-        let why = match self.plan.is_socket {
-            true => (!is_open(&row)).then(|| format!("The handshake gets {} now", status(&row))),
-            false => no_measure(&row),
-        };
-        Ok(match why {
+        Ok(match no_measure_of(&row, self.plan.is_socket) {
             Some(why) => Err(Said::new(Came::Unclear, format!("{why}.")).by(&row)),
             None => Ok(row),
         })
@@ -903,12 +998,7 @@ impl Run {
             Err(said) => return Ok(said),
         };
         let own = [&first, &last];
-        let (verdict, why) = judged(own, &nobody, true).await;
-        let is_kept = is_kept(&AccessAnswer {
-            verdict: Some(verdict),
-            status: nobody.status,
-            ..AccessAnswer::default()
-        });
+        let (is_kept, verdict, why) = is_kept_from(&nobody, own).await;
         let gets = capital(&got);
         if !is_kept {
             let says = match (verdict, why) {
@@ -954,7 +1044,7 @@ impl Run {
             "{page} can {does} with the person's cookies: {got}{beside}.{}",
             open.and_then(|it| it.says()).unwrap_or_default(),
         );
-        let (control, shows, evidence) = match how {
+        let (shows, evidence) = match how {
             How::Reads => {
                 let header = |name: &str, value: &str| Shows::Header {
                     name: name.to_string(),
@@ -966,17 +1056,18 @@ impl Run {
                     header("Access-Control-Allow-Credentials", "true"),
                 ];
                 let evidence = format!("{ALLOWS}{}", origin.value);
-                (first.id, shows, evidence)
+                (shows, evidence)
             }
             How::Runs => {
                 let text = only_in(&row, own, &nobody).unwrap_or_default();
-                (nobody.id, vec![Shows::Text(text.clone())], text)
+                (vec![Shows::Text(text.clone())], text)
             }
             How::Opens => {
                 let evidence = format!("Origin: {}", origin.value);
-                (nobody.id, vec![Shows::Status(101)], evidence)
+                (vec![Shows::Status(101)], evidence)
             }
         };
+        self.own = Some(first.id);
         let title = format!("{page} can {does}");
         let mut said = Said::new(Came::Found, says.clone()).by(&row);
         said.found = Some(Found {
@@ -984,7 +1075,7 @@ impl Run {
                 path: self.plan.request.request.path.clone(),
                 ..finding(OTHER_SITE, title, severity, says, evidence, &row)
             },
-            control,
+            control: nobody.id,
             shows,
             row,
         });
@@ -1001,7 +1092,10 @@ impl Run {
             shows,
         } = found;
         let check = FindingCheck::new(state, session, &row, Some(control), Some(shows));
-        finding.check = check.await.ok().flatten();
+        finding.check = check.await.ok().flatten().map(|check| FindingCheck {
+            signed_id: self.own,
+            ..check
+        });
         let generation = session.scanner.clear_generation();
         let mut id = session.list_finding(finding.clone(), generation).await;
         if id.is_none() {
@@ -1157,6 +1251,7 @@ async fn checked(
                 sender,
                 plan,
                 sent: 0,
+                own: None,
             };
             let outcome = serde_json::json!(run.go().await?);
             for (name, value) in outcome.as_object().into_iter().flatten() {

@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    access::change::is_an_error,
+    access::{
+        change::is_an_error,
+        other_site::{self, OTHER_SITE},
+    },
     agent::{
         acts::{self, is_as_allowed, Allowed},
         hidden::CUT,
@@ -62,9 +65,9 @@ pub struct FindingCheck {
     /// finding, and sees that one alone.
     #[serde(default)]
     pub control: String,
-    /// The request with the token that the attack was made of. A refusal of the
-    /// attack is the repair while this one is answered still, and no end of the
-    /// token.
+    /// The request that signs in as it is, which the attack was made of. A refusal
+    /// of the attack is the repair while this one is answered still, and no end
+    /// of the token or of the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_id: Option<Uuid>,
     /// All of it has to be in a response that shows the bug.
@@ -305,7 +308,7 @@ pub(crate) struct Plan {
     pub(crate) control: Option<Going>,
     /// The control as it was captured.
     control_was: Option<TransactionRecord>,
-    /// What tells a repair from a token that has ended.
+    /// What tells a repair from a token or a session that has ended.
     pub(crate) signed: Option<Going>,
 }
 
@@ -336,17 +339,20 @@ impl Plan {
         };
         let captured = session.store.get(check.control_id).await;
         let signed = match check.signed_id {
-            Some(id) => session.store.get(id).await,
+            // Both have the newest cookies.
+            Some(id) if finding.category == OTHER_SITE => {
+                Some(going(id, check.sign_in.as_ref()).await?)
+            }
+            // With the same token, and no newer one: the attack has no newer one.
+            Some(id) => session.store.get(id).await.map(|was| Going {
+                request: was.editable_request(),
+                source: was.id,
+                http_version: version_to_send_again(was.http_version.as_deref()),
+                asks_password: asks_password(&was),
+                sign_in: None,
+            }),
             None => None,
         };
-        // With the same token, and no newer one: the attack has no newer one.
-        let signed = signed.map(|was| Going {
-            request: was.editable_request(),
-            source: was.id,
-            http_version: version_to_send_again(was.http_version.as_deref()),
-            asks_password: asks_password(&was),
-            sign_in: None,
-        });
         Ok(Self {
             attack,
             signed,
@@ -355,6 +361,12 @@ impl Plan {
             control_was: captured,
             finding,
         })
+    }
+
+    /// Whether its answers are read as Try as another site reads them, between two
+    /// of the person's own.
+    pub(crate) fn is_other_site(&self) -> bool {
+        self.finding.category == OTHER_SITE && self.signed.is_some()
     }
 
     /// The requests that go out, and whose sign-ins they get: the values can be
@@ -488,29 +500,54 @@ async fn check(
             Ok((record, shows))
         }
     };
-    let (mut reproduced, mut signed_out, mut status) = (0, false, None);
-    let mut attack_id = plan.attack.source;
+    let send_as_it_is = || async {
+        let Some(going) = plan.signed.as_ref().filter(|_| plan.is_other_site()) else {
+            return Ok(None);
+        };
+        let (record, _) = send(going).await?;
+        match plan.says_nothing(&record) {
+            Some(why) => Err(why),
+            None => Ok(Some(Arc::new(record))),
+        }
+    };
+    let own = send_as_it_is().await?;
+    let mut answers = Vec::new();
     for _ in 0..plan.times {
         let (record, shows) = send(&plan.attack).await?;
         if let Some(why) = plan.says_nothing(&record).filter(|_| !shows) {
             return Err(why);
         }
-        reproduced += usize::from(shows);
-        signed_out |= sign_ins::looks_signed_out(&record)
-            || asks_password(&record) && !plan.attack.asks_password;
-        status = record.status;
-        // The one to look at is one that shows the bug.
-        if shows || reproduced == 0 {
-            attack_id = record.id;
-        }
+        answers.push((Arc::new(record), shows));
     }
-    let control = match &plan.control {
+    let mut control = match &plan.control {
         Some(going) => Some(send(going).await?),
         None => None,
     };
+    let again = send_as_it_is().await?;
+    let mut is_read_again = None;
+    if let (Some(own), Some(again), Some((nobody, shows))) = (own, again, &mut control) {
+        // By what the answers are, whatever text both of them have.
+        *shows = false;
+        let was = Arc::new(plan.control_was.clone().unwrap_or_else(|| nobody.clone()));
+        let nobodys = [&was, &Arc::new(nobody.clone())];
+        let asks = &plan.attack.request;
+        let read = other_site::read_again(asks, [&own, &again], nobodys, &mut answers);
+        is_read_again = Some(read.await?);
+    }
+    let reproduced = answers.iter().filter(|(_, shows)| *shows).count();
+    let status = answers.last().and_then(|(record, _)| record.status);
+    // The one to look at is one that shows the bug.
+    let shown = answers.iter().rfind(|(_, shows)| *shows).or(answers.last());
+    let attack_id = shown.map_or(plan.attack.source, |(record, _)| record.id);
+    let looks_signed_out = |(record, _): &(Arc<TransactionRecord>, bool)| {
+        sign_ins::looks_signed_out(record) || asks_password(record) && !plan.attack.asks_password
+    };
     // Nobody has to sign in again for a request that was signed in as nobody.
-    let mut signed_out = signed_out && sign_ins::says_who(&plan.attack.request.headers);
-    if let Some(going) = plan.signed.as_ref().filter(|_| reproduced == 0) {
+    let mut signed_out =
+        answers.iter().any(looks_signed_out) && sign_ins::says_who(&plan.attack.request.headers);
+    if let Some(is_ended) = is_read_again {
+        signed_out = is_ended;
+    } else if let Some(going) = plan.signed.as_ref().filter(|_| reproduced == 0) {
         let (record, shows) = send(going).await?;
         if let Some(status @ (429 | 500..)) = record.status {
             return Err(format!(
@@ -526,7 +563,8 @@ async fn check(
             .as_ref()
             .is_some_and(|was| is_like(was, answer))
     };
-    if reproduced == 0 && !signed_out && !control.iter().all(answers_as_it_did) {
+    let is_told = signed_out || is_read_again.is_some();
+    if reproduced == 0 && !is_told && !control.iter().all(answers_as_it_did) {
         let why = "The control no longer answers as it did, which says nothing of the finding.";
         return Err(why.to_string());
     }

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::http::Uri;
 use serde_json::json;
@@ -18,11 +18,13 @@ const HOST: &str = "app.example.com";
 const NONE: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; Secure; HttpOnly; SameSite=None";
 const LAX: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; SameSite=Lax";
 
-/// What a server gets, and how many came before it.
+/// What a server gets, how many came before it, and whether it is after the
+/// change that a test makes to the server.
 struct Asked<'a> {
     headers: &'a HeaderMap,
     path: &'a str,
     count: usize,
+    later: bool,
 }
 
 impl Asked<'_> {
@@ -84,19 +86,24 @@ fn host_of(origin: &str) -> &str {
 struct Site {
     app: App,
     shop: Shop,
+    later: Arc<AtomicBool>,
 }
 
 impl Site {
     /// A site at app.example.com, which is led to this server.
     async fn with(shop: Shop) -> Self {
         let count = Arc::new(AtomicUsize::new(0));
+        let later = Arc::new(AtomicBool::new(false));
+        let is_later = Arc::clone(&later);
         let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
             let count = count.fetch_add(1, Ordering::SeqCst);
+            let later = is_later.load(Ordering::SeqCst);
             async move {
                 shop(&Asked {
                     headers: &headers,
                     path: uri.path_and_query().map_or("/", |it| it.as_str()),
                     count,
+                    later,
                 })
             }
         });
@@ -110,7 +117,7 @@ impl Site {
             ..Default::default()
         };
         app.session.runtime.update(update).await.unwrap();
-        Self { app, shop }
+        Self { app, shop, later }
     }
 
     /// Puts a request of a browser in History, with the cookie that its answer
@@ -121,6 +128,7 @@ impl Site {
             headers: &sent,
             path,
             count: 0,
+            later: false,
         };
         let (mut answer, body) = (self.shop)(&asked).into_parts();
         if let Some(set) = set {
@@ -1308,6 +1316,237 @@ async fn a_websocket_that_another_site_can_open() {
             assert_eq!(check.shows, [Shows::Status(101)], "{name}");
             let checked = site.retested(finding.id).await;
             assert_eq!(checked["result"], "still_there", "{name}: {checked}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a server is asked, for the table of what a Retest says.
+struct Again {
+    name: &'static str,
+    shop: Shop,
+    /// The headers that sign in, and more of a WebSocket.
+    is_socket: bool,
+    result: &'static str,
+    says: &'static str,
+}
+
+/// A Retest reads what the check reads, so the end of a session, a server that
+/// is down and an answer that moves on are no repair, and a repair is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_retest_says_after_a_change() {
+    const JS: &str = "text/javascript";
+    const NOTHING: &str = "The answer is another one now, which says nothing of the finding.";
+    fn user(is_in: bool, nobody: &str) -> Response {
+        let data = r#"{"id":1042,"email":"ada@example.com"}"#;
+        let data = if is_in { data } else { nobody };
+        let js = [("content-type", "text/javascript")];
+        (js, format!("window.__USER__ = {data};")).into_response()
+    }
+    fn is_own(asked: &Asked) -> bool {
+        ["", "http://app.example.com"].contains(&asked.origin())
+            && !asked.header("referer").contains("example.net")
+    }
+    let row = |name, shop, result, says| Again {
+        name,
+        shop,
+        is_socket: false,
+        result,
+        says,
+    };
+    let socket_row = |name, shop, result, says| Again {
+        is_socket: true,
+        ..row(name, shop, result, says)
+    };
+    let table = [
+        // The session has ended, and nothing is repaired.
+        row(
+            "a script that says null to nobody",
+            |it| user(it.is_in() && !it.later, "null"),
+            "signed_out",
+            "Signed out",
+        ),
+        row(
+            "a script with empty fields for nobody",
+            |it| user(it.is_in() && !it.later, r#"{"id":0,"email":""}"#),
+            "signed_out",
+            "Signed out",
+        ),
+        row(
+            "a script that nobody gets",
+            |it| match it.is_in() && !it.later {
+                true => user(true, ""),
+                false => StatusCode::UNAUTHORIZED.into_response(),
+            },
+            "signed_out",
+            "Signed out",
+        ),
+        row(
+            "an answer that is allowed",
+            |it| match it.later {
+                true => (allowed(it.origin(), "true"), StatusCode::UNAUTHORIZED).into_response(),
+                false => me(it, true),
+            },
+            "signed_out",
+            "Signed out",
+        ),
+        socket_row(
+            "a WebSocket that answers nobody 403",
+            |it| match it.is_in() && !it.later {
+                true => socket(it, true),
+                false => StatusCode::FORBIDDEN.into_response(),
+            },
+            "signed_out",
+            "Signed out",
+        ),
+        socket_row(
+            "a WebSocket that answers nobody 401",
+            |it| socket(it, it.is_in() && !it.later),
+            "signed_out",
+            "Signed out",
+        ),
+        // It is there still.
+        row(
+            "a balance that has changed",
+            |it| {
+                let balance = if it.later { 1310 } else { 1250 };
+                let body = match it.is_in() {
+                    true => format!(
+                        r#"var account = {{"balance":{balance},"email":"ada@example.com"}};"#
+                    ),
+                    false => r#"var account = {"balance":0,"email":""};"#.to_string(),
+                };
+                ([("content-type", JS)], body).into_response()
+            },
+            "still_there",
+            "Still there",
+        ),
+        row(
+            "a clock",
+            |it| {
+                let mail = if it.is_in() { "ada@example.com" } else { "" };
+                format!(
+                    "var user = {{\"at\":{},\"email\":\"{mail}\"}};",
+                    7001 + it.count
+                )
+                .into_response()
+            },
+            "still_there",
+            "Still there",
+        ),
+        // It is repaired.
+        row(
+            "JSON in place of a script",
+            |it| match it.later {
+                true => session(
+                    it,
+                    "application/json",
+                    &[("x-content-type-options", "nosniff")],
+                ),
+                false => session(it, JS, &[]),
+            },
+            "gone",
+            "Gone (200)",
+        ),
+        row(
+            "a script of its own origin alone",
+            |it| match it.later {
+                true => session(it, JS, &[("cross-origin-resource-policy", "same-origin")]),
+                false => session(it, JS, &[]),
+            },
+            "gone",
+            "Gone (200)",
+        ),
+        row(
+            "a script that gives another site what nobody gets",
+            |it| {
+                user(
+                    it.is_in() && (is_own(it) || !it.later),
+                    r#"{"id":0,"email":""}"#,
+                )
+            },
+            "gone",
+            "Gone (200)",
+        ),
+        row(
+            "a list of origins",
+            |it| me(it, is_own(it) || !it.later),
+            "gone",
+            "Gone (200)",
+        ),
+        socket_row(
+            "a WebSocket of its own origin alone",
+            |it| match is_own(it) || !it.later {
+                true => socket(it, it.is_in()),
+                false => StatusCode::FORBIDDEN.into_response(),
+            },
+            "gone",
+            "Gone (403)",
+        ),
+        // Nothing can be said.
+        row(
+            "another site gets something else",
+            |it| match it.later && !is_own(it) {
+                true => (
+                    allowed(it.origin(), "true"),
+                    r#"{"id":7,"email":"guest@example.com","plan":"none"}"#,
+                )
+                    .into_response(),
+                false => me(it, true),
+            },
+            "",
+            NOTHING,
+        ),
+        row(
+            "a script for another site with something else in it",
+            |it| match it.later && !is_own(it) {
+                true => {
+                    r#"window.__USER__ = {"id":7,"email":"guest@example.com"};"#.into_response()
+                }
+                false => user(it.is_in(), "null"),
+            },
+            "",
+            NOTHING,
+        ),
+        row(
+            "it is down",
+            |it| match it.later {
+                true => StatusCode::BAD_GATEWAY.into_response(),
+                false => user(it.is_in(), "null"),
+            },
+            "",
+            "The server answered 502, which says nothing of the finding.",
+        ),
+        row(
+            "it is for all now",
+            |it| user(it.is_in() || it.later, "null"),
+            "",
+            "The answer is the same signed out, which says nothing of the finding.",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for it in table {
+        let site = Site::with(it.shop).await;
+        let sent = match it.is_socket {
+            true => &HANDSHAKE[..],
+            false => &[("cookie", ADA)],
+        };
+        let answer = site
+            .tried("/session.js?callback=onSession", sent, Some(NONE))
+            .await;
+        assert_eq!(answer["came"], "found", "{}: {answer}", it.name);
+        let id = site.findings().await[0].id;
+        let before = site.retested(id).await;
+        assert_eq!(before["result"], "still_there", "{}: {before}", it.name);
+        site.later.store(true, Ordering::SeqCst);
+        let after = site.retested(id).await;
+        let result = after["result"].as_str().unwrap_or_default();
+        let says = after["says"]
+            .as_str()
+            .or(after.as_str())
+            .unwrap_or_default();
+        if (result, says) != (it.result, it.says) {
+            wrong.push(format!("{}: {result}: {says}", it.name));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

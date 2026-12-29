@@ -1065,7 +1065,10 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
     let attack = (&plan.attack, plan.times, "");
     let control = control.map(|it| (it, 1, ", the control"));
     let signed = plan.signed.as_ref();
-    let signed = signed.map(|it| (it, 1, ", with the signed token if that is refused"));
+    let signed = signed.map(|it| match plan.is_other_site() {
+        true => (it, 2, ", as it is"),
+        false => (it, 1, ", with the signed token if that is refused"),
+    });
     let all = || std::iter::once(attack).chain(control).chain(signed);
     let bodies = bodies(state, session, all().map(|(it, ..)| &it.request)).await;
     let (mut detail, mut sends) = (String::new(), Vec::new());
@@ -1080,7 +1083,7 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
         sends.extend(Destination::all(request, None));
     }
     let title = short(&plan.finding.title, 80);
-    let count = plan.times + 1 + usize::from(signed.is_some());
+    let count: usize = all().map(|(_, times, _)| times).sum();
     let mut act = Act::asks(
         format!("Send {count} requests to check “{title}”?"),
         "Send",
