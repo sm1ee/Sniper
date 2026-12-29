@@ -4490,6 +4490,9 @@ fn database_connection_string_has_credentials(candidate: &str) -> bool {
     !password.is_empty()
         && !password.starts_with("&lt")
         && !(password.starts_with('<') && password.ends_with('>'))
+        // `${DB_PASSWORD}`, `$DB_PASSWORD` and `$(DB_PASSWORD)` of a file for a tool.
+        && !["${", "$(", "{"].iter().any(|it| password.starts_with(it))
+        && !names_the_place_of_a_value(&password)
         // As an image comes, on the reader's own machine: `guest:guest`.
         && !(password == url.username()
             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
@@ -7133,7 +7136,8 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
 }
 
 /// Whether variables of an app have a value there. `.env.example` is what a
-/// person fills in, and what stands in it was made up.
+/// person fills in, and what stands in it was made up. A README that shows one
+/// begins with other lines.
 fn has_settings(record: &TransactionRecord, body: &str) -> bool {
     static VALUE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?m)^\w*(?:KEY|PASSWORD|SECRET|URL)=["']?[^\s"'#]"#).expect("valid setting")
@@ -7142,7 +7146,15 @@ fn has_settings(record: &TransactionRecord, body: &str) -> bool {
     let is_an_example = [".dist", ".example", ".sample", ".template"]
         .iter()
         .any(|end| path.ends_with(end));
-    !is_an_example && VALUE.is_match(body)
+    let mut lines = body.trim_start_matches('\u{feff}').lines().map(str::trim);
+    let begins = lines.find(|line| !line.is_empty() && !line.starts_with('#'));
+    let is_a_file = begins
+        .and_then(|line| line.split_once('='))
+        .is_some_and(|(name, _)| {
+            name.bytes()
+                .all(|it| it.is_ascii_alphanumeric() || matches!(it, b'_' | b'.' | b' '))
+        });
+    !is_an_example && is_a_file && VALUE.is_match(body)
 }
 
 /// Spring Boot Actuator's endpoints by how their answers begin, how much each
@@ -10844,6 +10856,11 @@ mod tests {
         for body in [
             r#"const example = "postgresql://user:pass@localhost:5432/db";"#,
             r#"const example = "mysql://root:pwd@localhost:3306/app";"#,
+            // A file for Compose or Terraform says where the value is.
+            "DATABASE_URL: postgres://notes:${POSTGRES_PASSWORD}@db/notes",
+            "DATABASE_URL=mysql://notes:$DB_PASSWORD@db.example.com/notes",
+            "url = redis://:${var.redis_auth}@cache.example.com:6379/0",
+            "url = amqp://app:$(RABBIT_PW)@queue.example.com:5672/app",
         ] {
             assert_eq!(titles(body), Vec::<String>::new(), "{body}");
         }
@@ -14063,6 +14080,13 @@ mod tests {
             ("/.env", "APP_KEY=\nDB_PASSWORD=\"\"\n", false),
             ("/.env.example", "APP_KEY=\nDB_PASSWORD=secret\n", false),
             ("/shop/env.txt", "APP_KEY=\nDB_PASSWORD='x'\n", true),
+            ("/shop/env", "# Shop\n\nAPP_KEY=x\n", true),
+            // A page that tells how to fill one in.
+            (
+                "/raw/README.md",
+                "# Garden\n\nFill in `.env`:\n\nAPP_KEY=\nAPP_URL=http://localhost\n",
+                false,
+            ),
         ] {
             let mut record = make_record(vec![], vec![("content-type", "text/plain")], body, 200);
             record.path = path.into();
