@@ -7939,7 +7939,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
             "severity":{"type":"string","enum":["info","low","medium","high","critical"]},
             "category":{"type":"string"}, "title":{"type":"string"},
             "scheme":{"type":"string"}, "host":{"type":"string"}, "path":{"type":"string"},
-            "also_at":{"type":"array","items":{"type":"string"},"description":"Other hosts of the site, with the path of a document, where the same was seen: a document, a key, a missing header. At most 20."},
+            "also_at":{"type":"array","items":{"type":"string"},"description":"Other hosts of the site, with the path of a document, where the same was seen: a document, a key, a missing header. At most 200."},
             "location":{
                 "type":"object","required":["side"],
                 "properties":{

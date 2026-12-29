@@ -33,7 +33,7 @@ mod sign_in_flow;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
-const MAX_ADDRESSES: usize = 20;
+const MAX_ADDRESSES: usize = 200;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
 pub const AGENT_CATEGORY: &str = "agent";
@@ -16801,10 +16801,12 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert!(list[0].hidden);
         assert_eq!(list[0].also_at, ["m.example.com", "api.example.com"]);
-        for number in 0..40 {
-            store
-                .add_address(&key(&format!("s{number}.example.com")), 0)
-                .await;
+        // One host in Scope must be found among those of a large site.
+        for number in 0..MAX_ADDRESSES + 10 {
+            let host = format!("s{number}.example.com");
+            let added = store.add_address(&key(&host), 0).await;
+            assert_eq!(added, number < MAX_ADDRESSES - 2, "{number}");
+            assert!(added || number >= 100, "{number}");
         }
         assert_eq!(store.snapshot(None).await[0].also_at.len(), MAX_ADDRESSES);
     }
