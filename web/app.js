@@ -355,10 +355,34 @@ function caretEditor() {
   return (at?.closest ? at : at?.parentElement)?.closest('[contenteditable]:not([contenteditable="false"])') || null;
 }
 
+// The editors that `leaveCaret` took it from, each with its text and its place then.
+const caretsLeft = new Map();
+
 // WebKit types on where the caret of an editor is, backwards, also with that editor
 // out of view and the focus gone from it.
 function leaveCaret() {
-  if (caretEditor()) window.getSelection().removeAllRanges();
+  const editor = caretEditor();
+  if (!editor) return;
+  caretsLeft.delete(editor);
+  if (!editor.matches("[aria-readonly], [data-readonly-editable]")) {
+    const text = window.CM?.EditorView.findFromDOM(editor)?.state.doc ?? editor.textContent;
+    caretsLeft.set(editor, { text, place: saveContentEditableCaret(editor) });
+  }
+  window.getSelection().removeAllRanges();
+}
+
+// The person is back at a screen, and what they type goes on where it was. Not in a
+// text that is another one by now: that of another session, or of another tab.
+function takeCaretBack() {
+  const now = document.activeElement;
+  if (now && now !== document.body && now.getClientRects().length) return;
+  const here = [...caretsLeft].filter(([editor]) => editor.getClientRects().length);
+  here.forEach(([editor]) => caretsLeft.delete(editor));
+  if (!here.length) return;
+  const [editor, { text, place }] = here.pop(), view = window.CM?.EditorView.findFromDOM(editor);
+  if (view ? !view.state.doc.eq(text) : editor.textContent !== text) return;
+  editor.focus({ preventScroll: true });
+  if (!view) restoreContentEditableCaret(editor, place);
 }
 
 // What is on screen changes, and not by an act of the person: what they go on
@@ -366,7 +390,7 @@ function leaveCaret() {
 // came, until they go on somewhere. A focus outside `places` that is still in view
 // stays: one in a field with all its keys, a button's with its own Enter.
 function letGoOfKeys(...places) {
-  state.ledToScreen = false;
+  state.ledToScreen = null;
   const inView = (item) => item?.getClientRects().length, isHere = !places.length || places.some(inView);
   const focused = document.activeElement, now = focused && focused !== document.body ? focused : caretEditor();
   const types = isSelectableTextTarget(now), stays = now && inView(now) && !places.some((place) => place?.contains(now));
@@ -393,13 +417,14 @@ function letGoOfReplayKeys() {
   letGoOfKeys(els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel);
 }
 
-// Once the screen is drawn that an act led to: `letGoOfKeys` says before then that
-// it came by itself.
+// Once the screen is drawn that an act led to, or a press of its tab: `letGoOfKeys`
+// says before then that it came by itself.
 function goOnWhereLed() {
   Promise.resolve().then(() => {
-    if (!state.ledToScreen) return;
-    state.ledToScreen = false;
-    goOnHere();
+    const by = state.ledToScreen;
+    state.ledToScreen = null;
+    if (by === "act") goOnHere();
+    else if (by === "tab") takeCaretBack();
   });
 }
 
@@ -1426,7 +1451,7 @@ function setActiveTool(tool, options = {}) {
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeTool = next;
   leaveCaret();
-  state.ledToScreen = !options.byTab;
+  state.ledToScreen = options.byTab ? "tab" : "act";
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_tool = next;
@@ -1445,7 +1470,7 @@ function setActiveProxyTab(tab, options = {}) {
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeProxyTab = next;
   leaveCaret();
-  state.ledToScreen = !options.byTab;
+  state.ledToScreen = options.byTab ? "tab" : "act";
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_proxy_tab = next;

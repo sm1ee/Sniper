@@ -153,7 +153,8 @@ Changes that must land in more than one place:
 - **A screen that changes without an act of the person** (the agent shows it, a
   session or a rule is deleted elsewhere, a held message leaves by itself) calls
   `letGoOfKeys` (`web/app.js`), or what somebody types goes on in the field that
-  took the place of theirs.
+  took the place of theirs. Call it before anything is awaited: it also stops
+  `goOnWhereLed`, which gives the new screen the focus, or its editor the caret.
 - **Scope semantics** are shared by the history filter, intercept, and the site
   map. Change `src/scope.rs` and all three follow.
 - **A new way for a session to send** must go through
