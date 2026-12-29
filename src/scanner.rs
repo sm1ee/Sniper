@@ -1217,7 +1217,18 @@ impl Rescan {
 pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFinding> {
     let mut seen = HashMap::new();
     let mut distinct: Vec<ScannerFinding> = Vec::new();
+    // An answer has one finding about its error. A new version can give it
+    // another title, and what the person put away must not come back with that.
+    let is_an_error = |it: &ScannerFinding| it.category == "error" && it.rule_id.is_empty();
+    let put_away: HashSet<Uuid> = findings
+        .iter()
+        .filter(|it| it.hidden && is_an_error(it))
+        .map(|it| it.record_id)
+        .collect();
     for finding in findings {
+        if !finding.hidden && is_an_error(&finding) && put_away.contains(&finding.record_id) {
+            continue;
+        }
         let key = listed_key(&seen, &finding);
         // A private key of an earlier version that was found again.
         let is_found_again = |it: &ScannerFinding| {
@@ -17808,6 +17819,38 @@ mod tests {
             let listed = found(&[json_answer(body)], title);
             assert!(listed[0].evidence.starts_with(evidence), "{:?}", listed[0]);
         }
+    }
+
+    // Version 0.5.1 gave the same page another title.
+    #[tokio::test]
+    async fn an_error_that_was_hidden_stays_so_under_another_title() {
+        let body = "<title>KeyError: 'id' // Werkzeug Debugger</title><script>EVALEX = true,";
+        let mut page = at("example.com", "/orders/7", json_answer(body));
+        page.status = Some(500);
+        page.response.as_mut().unwrap().headers[0].value = "text/html".into();
+        let mut rescan = Rescan::new(ScannerConfig::default());
+        rescan.scan(&page);
+        let is_an_error = |it: &ScannerFinding| it.category == "error";
+        let found: Vec<_> = (rescan.finish().0.into_iter())
+            .filter(is_an_error)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Werkzeug console exposed");
+        let mut older = found[0].clone();
+        older.id = Uuid::new_v4();
+        older.title = "Flask/Werkzeug debugger exposed in error response".into();
+        older.hidden = true;
+        let store = ScannerStore::from_findings(10, vec![older.clone()]);
+        // A rescan puts what is hidden before what it found.
+        store
+            .replace_all(vec![older.clone(), found[0].clone()])
+            .await;
+        assert_eq!((store.count().await, store.hidden_count().await), (0, 1));
+        // One of another page is another matter.
+        let mut other = found[0].clone();
+        other.record_id = Uuid::new_v4();
+        store.replace_all(vec![older, other]).await;
+        assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
     }
 
     #[test]
