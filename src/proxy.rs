@@ -11088,8 +11088,89 @@ pub(crate) fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
     is_websocket_upgrade_headers(&headers)
 }
 
+/// How long a server gets to speak behind its 101. Many look at the cookie and
+/// at the origin only there, and hang up on who may not.
+const LISTENS_FOR: Duration = Duration::from_secs(1);
+/// And behind its first message, which can say why it hangs up.
+const LISTENS_ON_FOR: Duration = Duration::from_millis(200);
+/// The most that is read of what it says.
+const MOST_HEARD: usize = 1 << 20;
+/// How the note of a row begins whose WebSocket the server hung up on. The code
+/// and the reason of a close frame stand behind it.
+pub(crate) const HUNG_UP: &str = "The server closed the WebSocket at once";
+
+/// What a server says by itself behind its 101.
+#[derive(Default)]
+struct Spoken {
+    message: Vec<u8>,
+    is_whole: bool,
+    hung_up: Option<String>,
+}
+
+/// Reads its first message in the frames that came so far, and its close.
+fn heard_in(read: &[u8]) -> Spoken {
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        coding::{Control, OpCode},
+        FrameHeader,
+    };
+    let mut heard = Spoken::default();
+    let mut rest = std::io::Cursor::new(read);
+    while let Ok(Some((head, length))) = FrameHeader::parse(&mut rest) {
+        let from = rest.position() as usize;
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        let end = from.saturating_add(length);
+        let payload = &read[from..end.min(read.len())];
+        let is_all = end <= read.len();
+        match head.opcode {
+            OpCode::Control(Control::Close) if is_all => {
+                let code = payload.first_chunk().map(|code| u16::from_be_bytes(*code));
+                let why = String::from_utf8_lossy(payload.get(2..).unwrap_or_default());
+                let said = code.map_or(String::new(), |code| format!(": {code} {why}"));
+                heard.hung_up = Some(said.trim_end().to_string());
+                break;
+            }
+            OpCode::Data(_) if !heard.is_whole => {
+                heard.message.extend_from_slice(payload);
+                heard.is_whole = is_all && head.is_final;
+            }
+            _ => {}
+        }
+        if !is_all {
+            break;
+        }
+        rest.set_position(end as u64);
+    }
+    heard
+}
+
+/// Listens to a WebSocket that has just opened. Nothing is written, no answer to
+/// a ping either.
+async fn listen(mut opened: ConnectedWebSocket) -> Spoken {
+    use tokio::io::AsyncReadExt as _;
+    let mut until = tokio::time::Instant::now() + LISTENS_FOR;
+    loop {
+        let mut heard = heard_in(&opened.read);
+        if heard.hung_up.is_some() || opened.read.len() >= MOST_HEARD {
+            return heard;
+        }
+        if heard.is_whole {
+            until = until.min(tokio::time::Instant::now() + LISTENS_ON_FOR);
+        }
+        let more = opened.stream.read_buf(&mut opened.read);
+        match tokio::time::timeout_at(until, more).await {
+            Err(_) => return heard,
+            Ok(Ok(0) | Err(_)) => {
+                heard.hung_up = Some(String::new());
+                return heard;
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
 /// Sends the handshake of a WebSocket as Replay sends a request, with the same
-/// guards, and hangs up before any frame. Its row has what the server answered.
+/// guards, and no frame. Its row has what the server answered, and what it said
+/// by itself then.
 pub(crate) async fn send_handshake(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
@@ -11131,7 +11212,7 @@ pub(crate) async fn send_handshake(
     sent.headers.clone_from(&handshake);
     let path = normalize_request_path(&request.path);
     let version = Some(Version::HTTP_11);
-    let meta =
+    let mut meta =
         ExchangeMeta::from_request(&request, path, started_at, started, sent, original, version);
     let opened = open_upstream_websocket(
         &url,
@@ -11146,12 +11227,20 @@ pub(crate) async fn send_handshake(
         notes.extend(led_tunnel_note(session, &request.scheme, &request.host).await);
     }
     let (status, headers, body, is_whole) = match opened {
-        Ok(it) => (
-            StatusCode::SWITCHING_PROTOCOLS,
-            it.upstream_headers,
-            Bytes::new(),
-            true,
-        ),
+        Ok(it) => {
+            let headers = it.upstream_headers.clone();
+            let from = Instant::now();
+            let heard = listen(it).await;
+            // The row has the time of the answer.
+            meta.started += from.elapsed();
+            if !heard.message.is_empty() {
+                notes.push("The body is the first message of the server.".to_string());
+            }
+            notes.extend(heard.hung_up.map(|why| format!("{HUNG_UP}{why}.")));
+            let is_whole = heard.is_whole || heard.message.is_empty();
+            let status = StatusCode::SWITCHING_PROTOCOLS;
+            (status, headers, heard.message.into(), is_whole)
+        }
         Err(UpstreamWebSocketConnectError::Http {
             status,
             headers,
@@ -18636,6 +18725,36 @@ mod tests {
         );
         assert_eq!(websocket.next().await.unwrap().unwrap().len(), 17 << 20);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn what_a_server_says_behind_its_101() {
+        // The frames, the first message, whether it is whole, and the close.
+        let table: [(&[u8], &str, bool, Option<&str>); 10] = [
+            (b"", "", false, None),
+            (b"\x81\x05hello", "hello", true, None),
+            (b"\x81\x05hel", "hel", false, None),
+            (b"\x81", "", false, None),
+            (b"\x81\x02hi\x81\x02ho", "hi", true, None),
+            // In two parts, with a ping between them.
+            (b"\x01\x02he\x89\x01x\x80\x03llo", "hello", true, None),
+            (b"\x88\x06\x11\x31wait", "", false, Some(": 4401 wait")),
+            (b"\x88\x00", "", false, Some("")),
+            (b"\x81\x02no\x88\x02\x03\xf0", "no", true, Some(": 1008")),
+            // A length that no memory has.
+            (
+                b"\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xffab",
+                "ab",
+                false,
+                None,
+            ),
+        ];
+        for (read, message, is_whole, hung_up) in table {
+            let said = heard_in(read);
+            assert_eq!(said.message, message.as_bytes(), "{read:x?}");
+            assert_eq!(said.is_whole, is_whole, "{read:x?}");
+            assert_eq!(said.hung_up.as_deref(), hung_up, "{read:x?}");
+        }
     }
 
     #[test]

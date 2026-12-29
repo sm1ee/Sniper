@@ -182,20 +182,31 @@ impl FindingCheck {
         if holds(state, session, &shows, &control).await {
             return Err("The control request gives the same.".into());
         }
+        Ok(Some(Self::proved(state, attack, &control, shows)))
+    }
+
+    /// The check of a finding that Sniper has proved by itself, by more than
+    /// `shows` can say.
+    pub(crate) fn proved(
+        state: &AppState,
+        attack: &TransactionRecord,
+        control: &TransactionRecord,
+        shows: Vec<Shows>,
+    ) -> Self {
         let carried = |record: &TransactionRecord| {
             let place = sign_ins::place_of(record).ok()?;
             state.sign_ins.carried(&record.request.headers, &place)
         };
-        Ok(Some(Self {
-            control_id,
+        Self {
+            control_id: control.id,
             control: acts::line(&control.editable_request(), None),
             signed_id: None,
             shows,
             sign_in: carried(attack),
-            control_sign_in: carried(&control),
+            control_sign_in: carried(control),
             was_there: false,
             last: None,
-        }))
+        }
     }
 
     /// The requests of History that it is about.
@@ -423,13 +434,13 @@ fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
         && !is_an_error(was, now)
 }
 
-/// `status` is the one of the last answer to the attack: 403 can be the repair,
-/// and a token of the request that has run out.
+/// `answer` is what the last one to the attack was: 403 can be the repair, and a
+/// token of the request that has run out.
 fn outcome(
     first: bool,
     can_be_gone: bool,
     (reproduced, sent): (usize, usize),
-    status: Option<u16>,
+    answer: Option<String>,
     control: bool,
     signed_out: bool,
 ) -> (Outcome, String) {
@@ -438,8 +449,8 @@ fn outcome(
         (0, _) if signed_out => (Outcome::SignedOut, "Signed out".into()),
         (0, _) if !can_be_gone => (Outcome::NotReproduced, format!("Reproduced {count}")),
         (0, _) => {
-            let status = status.map_or(String::new(), |status| format!(" ({status})"));
-            (Outcome::Gone, format!("Gone{status}"))
+            let answer = answer.map_or(String::new(), |answer| format!(" ({answer})"));
+            (Outcome::Gone, format!("Gone{answer}"))
         }
         _ if control => (Outcome::ControlSame, "The control gives the same".into()),
         (_, true) => (Outcome::StillThere, format!("Reproduced {count}")),
@@ -535,7 +546,10 @@ async fn check(
         is_read_again = Some(read.await?);
     }
     let reproduced = answers.iter().filter(|(_, shows)| *shows).count();
-    let status = answers.last().and_then(|(record, _)| record.status);
+    let answer = answers.last().and_then(|(record, _)| {
+        let status = record.status.map(|status| status.to_string());
+        other_site::closes(record).or(status)
+    });
     // The one to look at is one that shows the bug.
     let shown = answers.iter().rfind(|(_, shows)| *shows).or(answers.last());
     let attack_id = shown.map_or(plan.attack.source, |(record, _)| record.id);
@@ -574,7 +588,7 @@ async fn check(
         // Before any check, the captured response has shown it.
         known.was_there || known.last.is_none() && !first,
         (reproduced, plan.times),
-        status,
+        answer,
         control.as_ref().is_some_and(|(_, shows)| *shows),
         signed_out,
     );

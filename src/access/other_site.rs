@@ -37,7 +37,7 @@ use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
     model::{EditableRequest, HeaderRecord, TransactionRecord, CHANGE_NOTE, OTHER_SITE_NOTE},
-    proxy::is_websocket_upgrade_editable,
+    proxy::{is_websocket_upgrade_editable, HUNG_UP},
     recheck::{self, is_cut, FindingCheck, Shows},
     response_changes::{is_random, text},
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
@@ -264,7 +264,22 @@ pub(super) enum How {
 }
 
 fn is_open(answer: &TransactionRecord) -> bool {
-    answer.status == Some(101)
+    answer.status == Some(101) && closes(answer).is_none()
+}
+
+/// How a server hung up behind its 101, by the note of the row.
+pub(crate) fn closes(answer: &TransactionRecord) -> Option<String> {
+    let mut notes = answer.notes.iter();
+    let why = notes.find_map(|it| it.strip_prefix(HUNG_UP))?;
+    let code = why.trim_start_matches(": ").split([' ', '.']).next();
+    let code = code.filter(|it| !it.is_empty());
+    let with = code.map_or(String::new(), |code| format!(" with {code}"));
+    Some(format!("closes at once{with}"))
+}
+
+/// What a server did with a request that got no data, behind "it".
+fn answers(answer: &TransactionRecord) -> String {
+    closes(answer).unwrap_or_else(|| format!("answers {}", status(answer)))
 }
 
 /// What a page of this origin gets by an answer, in words behind "can read this
@@ -769,18 +784,41 @@ struct Run {
     own: Option<Uuid>,
 }
 
-/// `judge`, for bodies that take a while to read. A handshake has its status
-/// alone.
-async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<String>) {
-    if is_open(own[0]) {
-        let verdict = match other.status {
-            Some(101) => Verdict::Same,
-            Some(300..=499) => Verdict::Refused,
-            _ => Verdict::Unclear,
-        };
-        return (verdict, None);
+/// Whether a server turned somebody away, and did not only fail.
+fn is_turned_away(row: &Row) -> bool {
+    match row.status {
+        Some(101) => !is_open(row),
+        status => status.is_some_and(|it| (300..500).contains(&it) && it != 429),
     }
-    let ([first, again], other) = (own.map(Arc::clone), Arc::clone(other));
+}
+
+/// `judge`, for bodies that take a while to read, and for WebSockets: whether it
+/// opens and stays open, and the first message where the server sends one.
+async fn judged(own: [&Row; 2], other: &Row, nobody: bool) -> (Verdict, Option<String>) {
+    let ([mut first, mut again], mut other) = (own.map(Arc::clone), Arc::clone(other));
+    if first.status == Some(101) {
+        let verdict = match (is_open(&first), is_open(&other)) {
+            (true, true) => None,
+            (true, false) if is_turned_away(&other) => Some(Verdict::Refused),
+            (false, false) if other.status == first.status => Some(Verdict::Same),
+            _ => Some(Verdict::Unclear),
+        };
+        if let Some(verdict) = verdict {
+            return (verdict, None);
+        }
+        let speaks = |row: &Row| row.response.as_ref().is_some_and(|it| it.body_size > 0);
+        match ([&first, &again].map(speaks), speaks(&other)) {
+            ([false, false], false) => return (Verdict::Same, None),
+            ([true, true], true) => {}
+            (_, speaks) => {
+                let what = if speaks { "something" } else { "nothing" };
+                return (Verdict::Unclear, Some(format!("it says {what} at once")));
+            }
+        }
+        for row in [&mut first, &mut again, &mut other] {
+            Arc::make_mut(row).status = Some(200);
+        }
+    }
     let judged = tokio::task::spawn_blocking(move || judge(&first, &again, &other, nobody));
     judged.await.unwrap_or((Verdict::Unclear, None))
 }
@@ -809,7 +847,11 @@ pub(super) fn no_measure(row: &Row) -> Option<String> {
 /// The same of a WebSocket, whose handshake has to open.
 fn no_measure_of(row: &Row, is_socket: bool) -> Option<String> {
     match is_socket {
-        true => (!is_open(row)).then(|| format!("The handshake gets {} now", status(row))),
+        true if is_open(row) => None,
+        true => Some(match closes(row) {
+            Some(closes) => format!("The WebSocket {closes} now"),
+            None => format!("The handshake gets {} now", status(row)),
+        }),
         false => no_measure(row),
     }
 }
@@ -826,10 +868,11 @@ pub(crate) async fn read_again(
     answers: &mut [(Row, bool)],
 ) -> Result<bool, String> {
     let nothing = |why: String| format!("{why}, which says nothing of the finding.");
+    answers.iter_mut().for_each(|(_, shows)| *shows = false);
     let (how, origin) = asked_from(asks);
-    let turns_away =
-        matches!(nobody.status, Some(status) if (300..500).contains(&status) && status != 429);
-    let is_ended = |it: &Row| looks_signed_out(it) || turns_away && it.status == nobody.status;
+    let is_as_nobody =
+        |it: &Row| it.status == nobody.status && is_turned_away(it) && is_turned_away(nobody);
+    let is_ended = |it: &Row| looks_signed_out(it) || is_as_nobody(it);
     if own.into_iter().any(is_ended) {
         return Ok(true);
     }
@@ -851,7 +894,6 @@ pub(crate) async fn read_again(
     }
     let mut is_another = false;
     for (row, shows) in answers.iter_mut() {
-        *shows = false;
         if gets(how, row, &origin).is_none() {
             continue;
         }
@@ -939,7 +981,7 @@ impl Run {
     async fn look(&mut self) -> Result<Said, Ended> {
         let is_socket = self.plan.is_socket;
         let same = match is_socket {
-            true => "It opens without cookies too: it is public, or it signs in by its address or its first message.",
+            true => "It opens signed out too: it is public, or it signs in by its address, its first message, or the cookie once it is open.",
             false => "The answer is the same signed out.",
         };
         let first = match self.send_as_it_is().await? {
@@ -950,7 +992,8 @@ impl Run {
         let (state, session) = (&self.sender.state, &self.sender.session);
         sign_ins::put_as(state, session, &mut nobody, None, &self.plan.place).await?;
         let nobody = self.send(nobody).await?;
-        if judged([&first, &first], &nobody, true).await.0 == Verdict::Same {
+        // Of a WebSocket that says little, and an origin can be refused still.
+        if !is_socket && judged([&first, &first], &nobody, true).await.0 == Verdict::Same {
             return Ok(Said::new(Came::NotFound, same).by(&nobody));
         }
         let origins = self.plan.origins.clone();
@@ -1054,7 +1097,7 @@ impl Run {
                 (_, None) => format!("{gets}. Signed out the answer is {}.", status(&nobody)),
             };
             let came = match verdict {
-                Verdict::Same => Came::NotFound,
+                Verdict::Same if !is_socket => Came::NotFound,
                 _ => Came::Unclear,
             };
             return Ok(Said::new(came, says).by(&row));
@@ -1076,7 +1119,10 @@ impl Run {
         let page = origin.whose.page();
         let (does, beside) = match is_socket {
             true => {
-                let beside = format!(", and signed out it answers {}", status(&nobody));
+                let beside = match is_open(&nobody) {
+                    true => ", and signed out its first message is another one".to_string(),
+                    false => format!(", and signed out it {}", answers(&nobody)),
+                };
                 ("open this WebSocket", beside)
             }
             false => ("read this answer", String::new()),
@@ -1137,10 +1183,10 @@ impl Run {
             control,
             shows,
         } = found;
-        let check = FindingCheck::new(state, session, &row, Some(control), Some(shows));
-        finding.check = check.await.ok().flatten().map(|check| FindingCheck {
+        let nobody = session.store.get(control).await;
+        finding.check = nobody.map(|nobody| FindingCheck {
             signed_id: self.own,
-            ..check
+            ..FindingCheck::proved(state, &row, &nobody, shows)
         });
         let generation = session.scanner.clear_generation();
         let mut id = session.list_finding(finding.clone(), generation).await;

@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::http::Uri;
 use serde_json::json;
 
 use super::{
@@ -83,6 +82,53 @@ fn host_of(origin: &str) -> &str {
     origin.split("://").nth(1).unwrap_or_default()
 }
 
+/// What a server sends by itself behind its 101, and whether it hangs up then
+/// without a word.
+#[derive(Clone, Default)]
+struct Speaks {
+    frames: Vec<u8>,
+    hangs_up: bool,
+}
+
+impl Speaks {
+    async fn to(self, request: axum::extract::Request) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let stream = hyper::upgrade::on(request).await.unwrap();
+        let mut stream = hyper_util::rt::TokioIo::new(stream);
+        stream.write_all(&self.frames).await.unwrap();
+        if !self.hangs_up {
+            // As long as the other side is there.
+            let _ = stream.read_to_end(&mut Vec::new()).await;
+        }
+    }
+
+    /// A WebSocket that opens, for who may, and speaks.
+    fn on(self, asked: &Asked) -> Response {
+        let mut answer = socket(asked, true);
+        answer.extensions_mut().insert(self);
+        answer
+    }
+}
+
+/// A short message.
+fn said(text: &str) -> Speaks {
+    let head = [0x81, u8::try_from(text.len()).unwrap()];
+    assert!(head[1] < 126);
+    Speaks {
+        frames: [&head, text.as_bytes()].concat(),
+        hangs_up: false,
+    }
+}
+
+/// A close with its code.
+fn closed(code: u16) -> Speaks {
+    let frames = [&[0x88, 6][..], &code.to_be_bytes(), b"wait"].concat();
+    Speaks {
+        frames,
+        hangs_up: false,
+    }
+}
+
 struct Site {
     app: App,
     shop: Shop,
@@ -95,16 +141,21 @@ impl Site {
         let count = Arc::new(AtomicUsize::new(0));
         let later = Arc::new(AtomicBool::new(false));
         let is_later = Arc::clone(&later);
-        let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
             let count = count.fetch_add(1, Ordering::SeqCst);
             let later = is_later.load(Ordering::SeqCst);
             async move {
-                shop(&Asked {
-                    headers: &headers,
-                    path: uri.path_and_query().map_or("/", |it| it.as_str()),
+                let answer = shop(&Asked {
+                    headers: request.headers(),
+                    path: request.uri().path_and_query().map_or("/", |it| it.as_str()),
                     count,
                     later,
-                })
+                });
+                if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    let speaks = answer.extensions().get::<Speaks>().cloned();
+                    tokio::spawn(speaks.unwrap_or_default().to(request));
+                }
+                answer
             }
         });
         let app = App::with(router).await;
@@ -1344,19 +1395,21 @@ const HANDSHAKE: [(&str, &str); 7] = [
 #[tokio::test(flavor = "multi_thread")]
 async fn a_websocket_that_another_site_can_open() {
     const COUNT: &str = "None of 6 origins of another site opens it.";
-    const PUBLIC: &str = "It opens without cookies too: it is public, or it signs in by its address or its first message.";
+    const PUBLIC: &str = "It opens signed out too: it is public, or it signs in by its address, its first message, or the cookie once it is open.";
+    const HELLO: &str = r#"{"type":"hello","email":"ada@example.com"}"#;
+    const GUEST: &str = r#"{"type":"hello","email":"guest@example.com"}"#;
     const ANY: &str = "Any site can open this WebSocket with the person's cookies: it opens for http://{random}.example.net, and signed out it answers 401.";
     fn is_own(asked: &Asked) -> bool {
         asked.origin() == "http://app.example.com"
     }
-    let table: [(&str, Shop, &str, &str, Option<&str>, &str); 12] = [
-        ("any", |it| socket(it, it.is_in()), "/live", NONE, Some("high"), ANY),
+    let table: [(&str, Shop, &str, &str, &str, &str); 23] = [
+        ("any", |it| socket(it, it.is_in()), "/live", NONE, "high", ANY),
         (
             "begins as its own",
             |it| socket(it, it.is_in() && it.origin().starts_with("http://app.example.com")),
             "/live",
             NONE,
-            Some("high"),
+            "high",
             "Another site can open this WebSocket with the person's cookies: it opens for http://app.example.com.{random}.example.net, and signed out it answers 401.",
         ),
         (
@@ -1364,11 +1417,123 @@ async fn a_websocket_that_another_site_can_open() {
             |it| socket(it, it.is_in()),
             "/live",
             LAX,
-            Some("low"),
+            "low",
             "A page on another subdomain can open this WebSocket with the person's cookies: it opens for http://{random}.example.com, and signed out it answers 401. The cookie sid is SameSite=Lax, so a browser does not send it from another site.",
         ),
+        // Many servers read who it is only once it is open.
+        (
+            "it reads the cookie behind the 101",
+            |it| match it.is_in() {
+                true => said(HELLO).on(it),
+                false => closed(4401).on(it),
+            },
+            "/live",
+            NONE,
+            "high",
+            "Any site can open this WebSocket with the person's cookies: it opens for http://{random}.example.net, and signed out it closes at once with 4401.",
+        ),
+        (
+            "it is quiet, and hangs up on nobody without a word",
+            |it| match it.is_in() {
+                true => socket(it, true),
+                false => Speaks { hangs_up: true, ..Speaks::default() }.on(it),
+            },
+            "/live",
+            NONE,
+            "high",
+            "Any site can open this WebSocket with the person's cookies: it opens for http://{random}.example.net, and signed out it closes at once.",
+        ),
+        (
+            "it greets a guest",
+            |it| said(if it.is_in() { HELLO } else { GUEST }).on(it),
+            "/live",
+            NONE,
+            "high",
+            "Any site can open this WebSocket with the person's cookies: it opens for http://{random}.example.net, and signed out its first message is another one.",
+        ),
+        (
+            "a clock for who is signed in",
+            |it| match it.is_in() {
+                true => said(&format!(r#"{{"type":"tick","at":{}}}"#, 7001 + it.count)).on(it),
+                false => socket(it, false),
+            },
+            "/live",
+            NONE,
+            "high",
+            ANY,
+        ),
         // The ways to be wrong.
-        ("its own origin alone", |it| socket(it, it.is_in() && is_own(it)), "/live", NONE, None, COUNT),
+        (
+            "it reads the origin behind the 101",
+            |it| match (it.is_in(), is_own(it)) {
+                (false, _) => socket(it, false),
+                (_, true) => said(HELLO).on(it),
+                (_, false) => closed(1008).on(it),
+            },
+            "/live",
+            NONE,
+            "not_found",
+            COUNT,
+        ),
+        (
+            "it hangs up on another origin without a word",
+            |it| match (it.is_in(), is_own(it)) {
+                (false, _) => socket(it, false),
+                (_, true) => socket(it, true),
+                (_, false) => Speaks { hangs_up: true, ..Speaks::default() }.on(it),
+            },
+            "/live",
+            NONE,
+            "not_found",
+            COUNT,
+        ),
+        (
+            "another origin is a guest",
+            |it| match it.is_in() {
+                true => said(if is_own(it) { HELLO } else { GUEST }).on(it),
+                false => socket(it, false),
+            },
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net, and gives another answer there.",
+        ),
+        (
+            "everybody has to send a token first",
+            |it| said(r#"{"type":"auth_required"}"#).on(it),
+            "/live",
+            NONE,
+            "unclear",
+            PUBLIC,
+        ),
+        (
+            "a session of the socket for everybody",
+            |it| said(&format!(r#"0{{"sid":"{}","upgrades":[],"pingInterval":25000}}"#, crate::access::random_name())).on(it),
+            "/live",
+            NONE,
+            "unclear",
+            PUBLIC,
+        ),
+        (
+            "it is quiet signed out",
+            |it| match it.is_in() {
+                true => said(HELLO).on(it),
+                false => socket(it, true),
+            },
+            "/live",
+            NONE,
+            "unclear",
+            "It opens for http://{random}.example.net. Signed out: it says nothing at once.",
+        ),
+        (
+            "it hangs up on everybody now",
+            |it| closed(4401).on(it),
+            "/live",
+            NONE,
+            "unclear",
+            "The WebSocket closes at once with 4401 now.",
+        ),
+        ("its own origin alone", |it| socket(it, it.is_in() && is_own(it)), "/live", NONE, "not_found", COUNT),
         (
             "it hangs up on another origin",
             |it| match is_own(it) {
@@ -1377,24 +1542,24 @@ async fn a_websocket_that_another_site_can_open() {
             },
             "/live",
             NONE,
-            None,
+            "not_found",
             COUNT,
         ),
-        ("public", |it| socket(it, true), "/live", NONE, None, PUBLIC),
+        ("public", |it| socket(it, true), "/live", NONE, "unclear", PUBLIC),
         (
             "a ticket in the address",
             |it| socket(it, it.path.contains("ticket=")),
             "/live?ticket=k3f9a8b7c6d5e4f3a2b1c0d9e8",
             NONE,
-            None,
-            PUBLIC,
+            "not_found",
+            COUNT,
         ),
         (
             "a ticket beside the cookie",
             |it| socket(it, it.is_in() && it.path.contains("ticket=")),
             "/live?ticket=k3f9a8b7c6d5e4f3a2b1c0d9e8",
             NONE,
-            None,
+            "not_found",
             COUNT,
         ),
         (
@@ -1402,7 +1567,7 @@ async fn a_websocket_that_another_site_can_open() {
             |it| socket(it, it.header("sec-websocket-key") == HANDSHAKE[4].1),
             "/live",
             NONE,
-            None,
+            "unclear",
             "The handshake gets 401 now.",
         ),
         (
@@ -1413,7 +1578,7 @@ async fn a_websocket_that_another_site_can_open() {
             },
             "/live",
             NONE,
-            None,
+            "unclear",
             "It opens for http://{random}.example.net. Signed out the answer is 502.",
         ),
         (
@@ -1424,7 +1589,7 @@ async fn a_websocket_that_another_site_can_open() {
             },
             "/live",
             NONE,
-            None,
+            "unclear",
             "The handshake gets 502 now.",
         ),
         (
@@ -1435,25 +1600,30 @@ async fn a_websocket_that_another_site_can_open() {
             },
             "/live",
             NONE,
-            None,
+            "unclear",
             "The handshake gets 200 now.",
         ),
     ];
-    let mut wrong = Vec::new();
-    for (name, shop, path, set, severity, says) in table {
+    // A quiet one is listened to for a while, so they are asked at the same time.
+    let rows = table.map(|(name, shop, path, set, came, says)| async move {
         let site = Site::with(shop).await;
         let answer = site.tried(path, &HANDSHAKE, Some(set)).await;
         let said = answer["says"].as_str().unwrap();
-        if !matches(said, says) || answer["severity"].as_str() != severity {
-            wrong.push(format!("{name}: {}: {said}", answer["severity"]));
-        }
+        let severity = answer["severity"].as_str();
+        let is = severity.or(answer["came"].as_str()).unwrap();
         for finding in site.findings().await {
             let check = finding.check.expect("Retest can check it");
             assert_eq!(check.shows, [Shows::Status(101)], "{name}");
             let checked = site.retested(finding.id).await;
             assert_eq!(checked["result"], "still_there", "{name}: {checked}");
         }
-    }
+        (!matches(said, says) || is != came).then(|| format!("{name}: {is}: {said}"))
+    });
+    let wrong: Vec<_> = futures_util::future::join_all(rows)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1541,6 +1711,15 @@ async fn what_a_retest_says_after_a_change() {
             "signed_out",
             "Signed out",
         ),
+        socket_row(
+            "a WebSocket that reads the cookie behind the 101",
+            |it| match it.is_in() && !it.later {
+                true => said("hello, ada").on(it),
+                false => closed(4401).on(it),
+            },
+            "signed_out",
+            "Signed out",
+        ),
         // It is there still.
         row(
             "a balance that has changed",
@@ -1619,7 +1798,22 @@ async fn what_a_retest_says_after_a_change() {
             "gone",
             "Gone (403)",
         ),
+        socket_row(
+            "a WebSocket that hangs up on another origin",
+            |it| match is_own(it) || !it.later {
+                true => socket(it, it.is_in()),
+                false => closed(1008).on(it),
+            },
+            "gone",
+            "Gone (closes at once with 1008)",
+        ),
         // Nothing can be said.
+        socket_row(
+            "a WebSocket that opens for everybody now",
+            |it| socket(it, it.is_in() || it.later),
+            "",
+            "The answer is the same signed out, which says nothing of the finding.",
+        ),
         row(
             "another site gets something else",
             |it| match it.later && !is_own(it) {
@@ -1660,8 +1854,7 @@ async fn what_a_retest_says_after_a_change() {
             "The answer is the same signed out, which says nothing of the finding.",
         ),
     ];
-    let mut wrong = Vec::new();
-    for it in table {
+    let rows = table.map(|it| async move {
         let site = Site::with(it.shop).await;
         let sent = match it.is_socket {
             true => &HANDSHAKE[..],
@@ -1681,10 +1874,14 @@ async fn what_a_retest_says_after_a_change() {
             .as_str()
             .or(after.as_str())
             .unwrap_or_default();
-        if (result, says) != (it.result, it.says) {
-            wrong.push(format!("{}: {result}: {says}", it.name));
-        }
-    }
+        let is_right = (result, says) == (it.result, it.says);
+        (!is_right).then(|| format!("{}: {result}: {says}", it.name))
+    });
+    let wrong: Vec<_> = futures_util::future::join_all(rows)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1728,6 +1925,10 @@ async fn no_frame_goes_out() {
                 None => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string(),
             };
             stream.write_all(answer.as_bytes()).await.unwrap();
+            if line("cookie").is_some() {
+                // A ping, which nobody answers.
+                stream.write_all(&[0x89, 2, b'h', b'i']).await.unwrap();
+            }
             let mut rest = Vec::new();
             stream.read_to_end(&mut rest).await.unwrap();
             assert!(rest.is_empty(), "{} bytes behind the handshake", rest.len());
