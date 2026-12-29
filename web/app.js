@@ -18263,10 +18263,11 @@ function historySources() {
 }
 
 function replaySources() {
-  return _replaySources ??= createResponseSources(els.replayResponseCM, () => renderReplayViewContent("response"));
+  return _replaySources ??= createResponseSources(els.replayResponseCM, () => renderReplayViewContent("response"),
+    (id) => state.replayTabs.some((tab) => [tab, ...(tab.historyEntries || [])].some((it) => it.responseRecord?.id === id)));
 }
 
-function createResponseSources(editor, changed) {
+function createResponseSources(editor, changed, inTab) {
   // Of the row whose files are listed: a file of it can be asked for later, when
   // the window shows another session.
   let session;
@@ -18280,6 +18281,7 @@ function createResponseSources(editor, changed) {
       return answer.json();
     },
     changed,
+    inTab,
   });
 }
 
@@ -20945,8 +20947,8 @@ function renderReplayResponseView(text) {
   // Use CodeMirror if container exists
   if (els.replayResponseCM) {
     const mode = state.replayMessageViews.response;
-    const record = getActiveReplayTab()?.responseRecord;
-    const source = shownReplayResponseView(record) === "sources" ? replaySources().show(record) : null;
+    const tab = getActiveReplayTab(), record = tab?.responseRecord;
+    const source = shownReplayResponseView(record) === "sources" ? replaySources().show(record, tab.id) : null;
     if (source) text = shownStart(source.text);
     else _replaySources?.hide();
     // Each file has an editor of its own, which begins at the first line.

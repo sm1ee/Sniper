@@ -65,9 +65,10 @@ function fixture(t, answers) {
   const before = globalThis.document;
   globalThis.document = { createElement: element };
   t.after(() => { globalThis.document = before; });
-  const f = { shell: element(), asked: [], drawn: 0, waiting: [] };
+  const f = { shell: element(), asked: [], drawn: 0, waiting: [], tabs: {} };
   f.controller = createController({
     shell: f.shell,
+    inTab: (id) => Object.values(f.tabs).flat().includes(id),
     changed: () => { f.drawn += 1; },
     load: (id, name) => {
       f.asked.push(name ? `${id} ${name}` : id);
@@ -75,7 +76,7 @@ function fixture(t, answers) {
       return Promise.resolve().then(() => answers(id, name));
     },
   });
-  f.show = (id) => f.controller.show({ id });
+  f.show = (id, tab) => f.controller.show({ id }, tab);
   const part = (className) => f.shell.all((node) => node.className === className);
   // The name can be in two parts, with nothing between them.
   const words = ({ children: [name, folder] }) => `${name.children.map((it) => it.text()).join("")} ${folder.text()}`;
@@ -316,6 +317,61 @@ test("another view takes the list away, and it comes back as it was", async (t) 
   assert.equal(f.controller.file(), null, "Copy file is not offered for another view");
   assert.equal(f.show("m").name, "src/api/orders.ts");
   assert.equal(f.chosen(), "orders.ts src/api");
+});
+
+test("a response that is in a tab opens at the file that was chosen last", async (t) => {
+  const many = Array.from({ length: 20 }, (_, at) => file(`src/f${at}.ts`));
+  const f = fixture(t, answer([...many, file("node_modules/a.js", true)]));
+  const go = async (id, tab) => { f.show(id, tab); await settle(); };
+  f.tabs = { one: ["a", "b"], two: ["c"], copy: ["a"] };
+  await go("a", "one");
+  f.click(5);
+  const filter = f.input("search");
+  filter.value = "f1";
+  filter.listeners.input();
+  await go("c", "two");
+  assert.equal(filter.value, "", "it is of the other tab");
+  assert.equal(f.chosen(), "f0.ts src");
+  f.click(7);
+  await go("a", "one");
+  assert.deepEqual([f.chosen(), f.controller.file().name, filter.value], ["f5.ts src", "src/f5.ts", ""]);
+  filter.value = "f1";
+  await go("a", "copy");
+  assert.deepEqual([f.chosen(), filter.value], ["f5.ts src", ""], "a copy of the tab has the same response");
+  // An earlier send of the same tab.
+  await go("b", "one");
+  assert.equal(f.chosen(), "f0.ts src");
+  await go("c", "two");
+  assert.equal(f.chosen(), "f7.ts src");
+  // It is behind the switch now.
+  const libraries = f.input("checkbox");
+  libraries.checked = true;
+  libraries.listeners.change();
+  f.key("End");
+  assert.equal(f.chosen(), "a.js node_modules");
+  await go("a", "one");
+  libraries.checked = false;
+  libraries.listeners.change();
+  await go("c", "two");
+  assert.equal(f.chosen(), "f0.ts src");
+  // The tab is closed, or a row of HTTP is left, which is in none.
+  f.click(7);
+  f.tabs = { one: ["a"] };
+  await go("a", "one");
+  await go("c", "two");
+  assert.equal(f.chosen(), "f0.ts src");
+});
+
+test("Replay's tabs say which responses they have still", () => {
+  let given;
+  const [a, b, c] = ["a", "b", "c"].map((id) => ({ id }));
+  const app = loadFunctions(["replaySources"], {
+    _replaySources: null, renderReplayViewContent() {}, els: { replayResponseCM: { closest: () => null } },
+    state: { replayTabs: [{ type: "websocket" }, { responseRecord: a, historyEntries: [{ responseRecord: b }, { responseRecord: null }] }] },
+    SniperSources: { createController: (options) => { given = options; return given; } },
+  });
+  app.replaySources();
+  assert.deepEqual([a, b, c].map(({ id }) => given.inTab(id)), [true, true, false]);
 });
 
 test("Replay's response has the same list, only where the answer has a source map", () => {

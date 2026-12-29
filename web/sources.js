@@ -49,8 +49,9 @@
   }
 
   // `load(id, name)` asks the server for the files, or for one with its text.
-  // `changed()` draws the pane again.
-  function createController({ shell, load, changed }) {
+  // `changed()` draws the pane again. `inTab(id)` says whether a tab still has a
+  // response, which then opens at the file that was chosen last.
+  function createController({ shell, load, changed, inTab = () => false }) {
     const make = (tag, className, attributes = {}) => {
       const element = Object.assign(document.createElement(tag), { className });
       for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
@@ -73,7 +74,9 @@
     panel.append(head, partial, list);
 
     const part = `sourceFile${lists += 1}-`;
-    let id = "", files = [], found = [], chosen = null, reading = false;
+    let id = "", tab, files = [], found = [], chosen = null, reading = false;
+    // The name of the file that was chosen last, by response.
+    const last = new Map();
     // What the editor has: the text of a file, or why there is none.
     let shown = { text: "", name: "" };
     let rowHeight = 24;
@@ -141,6 +144,7 @@
       // One that could not be read is asked for again.
       if (!file || file === chosen && (reading || shown.name)) return;
       chosen = file;
+      last.set(id, file.name);
       reveal();
       draw();
       if (!reading) read();
@@ -177,6 +181,7 @@
     }
 
     async function open(of) {
+      for (const it of last.keys()) if (!inTab(it)) last.delete(it);
       id = of;
       files = [];
       chosen = null;
@@ -196,7 +201,7 @@
       find();
       list.scrollTop = 0;
       draw();
-      if (files.length) return choose(found[0]);
+      if (files.length) return choose(found.find((file) => file.name === last.get(of)) ?? found[0]);
       shown = { text: map.says || "The source map has no source in it.", name: "" };
       redraw();
     }
@@ -220,9 +225,13 @@
     if (root.ResizeObserver) new root.ResizeObserver(() => { if (list.clientHeight) draw(); }).observe(list);
 
     return {
-      // What the editor shows for this record; the list comes beside it.
-      show(record) {
-        if (record.id !== id) open(record.id);
+      // What the editor shows for this record; the list comes beside it. Another
+      // tab can have the same one, and what was typed in the filter is not of it.
+      show(record, of) {
+        if (record.id !== id || of !== tab) {
+          tab = of;
+          open(record.id);
+        }
         if (panel.parentElement !== shell) {
           shell.classList.add("has-source-files");
           shell.prepend(panel);
