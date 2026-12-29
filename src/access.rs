@@ -764,7 +764,11 @@ impl Run {
         );
         request.headers.retain(|header| !is_conditional(header));
 
-        let as_owner = || renewed(&self.state, endpoint.who, place, &request);
+        // A token can be renewed while a request waits for its turn.
+        let as_owner = || async {
+            self.turn().await;
+            renewed(&self.state, endpoint.who, place, &request).await
+        };
         let owner = self.send(&as_owner().await, record.id).await;
         row.not_judged = owner.no_measure();
         row.owner_answer = Some(owner.answer.clone());
@@ -777,6 +781,7 @@ impl Run {
         for who in whom {
             let (state, mut request) = (&self.state, request.clone());
             let name = who.map(String::as_str);
+            self.turn().await;
             let (sent, token) = match put_as(state, &self.session, &mut request, name, place).await
             {
                 Ok(token) => (self.send(&request, record.id).await, token),
@@ -825,13 +830,17 @@ impl Run {
         row
     }
 
-    async fn send(&self, request: &EditableRequest, source: Uuid) -> Sent {
+    /// Waits until the next request may go out. One starts at a time, the delay
+    /// after the one before it.
+    async fn turn(&self) {
         if let Some(delay) = self.delay {
-            // One request starts at a time, the delay after the one before it.
             let mut next = self.next_start.lock().await;
             tokio::time::sleep_until(*next).await;
             *next = Instant::now() + delay.sample();
         }
+    }
+
+    async fn send(&self, request: &EditableRequest, source: Uuid) -> Sent {
         let by_agent = self.by_agent;
         let sent = try_send_replay_request_for_session(
             Arc::clone(&self.state),

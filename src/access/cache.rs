@@ -260,6 +260,7 @@ impl Run {
     ) -> AccessAnswer {
         let mut asks = request.clone();
         asks.path = address.to_string();
+        self.turn().await;
         let Sent { mut answer, record } = self.send(&asks, source).await;
         if record.as_ref().is_some_and(|it| it.path != asks.path) {
             (answer.verdict, answer.why) = (Some(Verdict::Unclear), Some(RULE.to_string()));

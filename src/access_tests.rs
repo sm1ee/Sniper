@@ -299,6 +299,24 @@ async fn the_owner_is_asked_with_the_token_that_the_browser_has_by_now() {
     assert_eq!(*seen.lock().unwrap(), [token(1), String::new(), token(301)]);
 }
 
+// Several endpoints are asked at the same time, and wait for each other.
+#[tokio::test]
+async fn a_request_that_waits_its_turn_gets_the_token_of_then() {
+    let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();
+    let (app, seen) = renewing(1, order).await;
+    let mut ids = Vec::new();
+    for path in ["/orders/1001", "/invoices/1001"] {
+        ids.push(app.walk(path, &[("cookie", &token(1))]).await);
+    }
+    let delay = json!({ "min_ms": 300, "max_ms": 300 });
+    app.check(json!({ "requests": ids, "signed_out": true, "delay": delay }))
+        .await;
+    let mut seen = seen.lock().unwrap().clone();
+    seen.retain(|it| !it.is_empty());
+    let new = token(301);
+    assert_eq!(seen, [token(1), new.clone(), new.clone(), new]);
+}
+
 // Nothing in a session cookie tells whose it is, so only the person can say so.
 #[tokio::test]
 async fn a_check_goes_on_with_what_the_person_updated_and_with_nobody_else() {
