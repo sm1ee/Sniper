@@ -174,6 +174,19 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     await f.context[f.config.forward]();
     assert.equal(f.state[f.config.selected], "held-c");
     assert.equal(lost.length, 1, "who sends one on goes on with the next");
+    // The queue can say that it is gone before the answer does.
+    f.server[mode].push(record("held-d"));
+    await f.load();
+    f.edit(f.draft);
+    const { requireOkResponse } = f.context;
+    f.context.requireOkResponse = async response => {
+      f.context.requireOkResponse = requireOkResponse;
+      await f.load();
+      return requireOkResponse(response);
+    };
+    await f.context[f.config.forward]();
+    assert.equal(f.state[f.config.selected], "held-d");
+    assert.equal(lost.length, 1, "nor is one with an edit taken from who sends it on");
   });
 
   test(`${label}: repeated same-ID polling preserves a draft after focus moves to search`, async () => {

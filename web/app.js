@@ -348,31 +348,44 @@ function goOnHere(from) {
   next?.focus({ preventScroll: true });
 }
 
+// The editor that has the caret, which is also one that a click on a button took the
+// focus from.
+function caretEditor() {
+  const { anchorNode: at } = window.getSelection();
+  return (at?.closest ? at : at?.parentElement)?.closest('[contenteditable]:not([contenteditable="false"])') || null;
+}
+
 // WebKit types on where the caret of an editor is, backwards, also with that editor
 // out of view and the focus gone from it.
 function leaveCaret() {
-  const now = document.activeElement;
-  if (!now || now === document.body || now.isContentEditable) window.getSelection().removeAllRanges();
+  if (caretEditor()) window.getSelection().removeAllRanges();
 }
 
 // What is on screen changes, and not by an act of the person: what they go on
 // typing goes into no other field, and their Enter or Delete does nothing to what
 // came, until they go on somewhere. A focus outside `places` that is still in view
-// stays.
+// stays: one in a field with all its keys, a button's with its own Enter.
 function letGoOfKeys(...places) {
-  const now = document.activeElement;
-  if (!now || now === document.body) return;
-  if (now.getClientRects().length && !places.some((place) => place?.contains(now))) return;
-  now.blur();
-  leaveCaret();
+  const inView = (item) => item?.getClientRects().length, isHere = !places.length || places.some(inView);
+  const focused = document.activeElement, now = focused && focused !== document.body ? focused : caretEditor();
+  const types = isSelectableTextTarget(now), stays = now && inView(now) && !places.some((place) => place?.contains(now));
+  if (stays ? types || !isHere : !now && !isHere) return;
+  if (!stays) {
+    now?.blur();
+    leaveCaret();
+  }
   const over = new AbortController(), until = { capture: true, signal: over.signal };
   const press = (event) => {
     if (!["Enter", "Backspace", "Delete"].includes(event.key)) return;
+    if (stays && event.key === "Enter" && !event.metaKey && !event.ctrlKey) return;
     event.preventDefault();
     event.stopImmediatePropagation();
   };
   document.addEventListener("keydown", press, until);
   for (const type of ["focusin", "pointerdown"]) document.addEventListener(type, () => over.abort(), until);
+  // An arrow that moves in what came goes on there as well, but not that of who
+  // typed: they look at it no more than at the letters.
+  if (!types) window.addEventListener("keydown", (event) => { if (event.defaultPrevented) over.abort(); }, { signal: over.signal });
 }
 
 function letGoOfReplayKeys() {
@@ -7976,8 +7989,11 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
     keepInterceptDraft(q.kind);
-    // It was taken out elsewhere, or its client gave up.
-    if (state[q.selectedIdKey] && state.interceptQueueTab === q.kind) letGoOfKeys(els.interceptDetailPanel);
+    // It was taken out elsewhere, or its client gave up. One with an edit is on
+    // screen until the server has said that it took it.
+    if (state[q.selectedIdKey] && state.interceptQueueTab === q.kind && !state.interceptEditSending.has(state[q.selectedIdKey])) {
+      letGoOfKeys(els.interceptDetailPanel);
+    }
     state[q.draftKey] = null;
     state[q.selectedIdKey] = heldMessageAfter(preserveSelection ? shown : [], state[q.selectedIdKey], visible);
     state[q.detailReadKey] = null;
@@ -13254,6 +13270,7 @@ const AGENT_SCREENS = {
 
 // `byItself` in these: the agent shows it, and nobody pressed anything.
 function openAgentScreen(name, itemId, byItself = false) {
+  const shown = () => `${state.activeTool} ${state.activeProxyTab}`, before = shown();
   if (name === "sessions") {
     if (state.activeTool !== "dashboard") toggleSessionPage();
     setSessionPageView("all");
@@ -13264,8 +13281,8 @@ function openAgentScreen(name, itemId, byItself = false) {
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
-  if (byItself) letGoOfKeys();
-  else goOnHere();
+  if (!byItself) goOnHere();
+  else if (shown() !== before) letGoOfKeys();
   if (itemId && name === "access") accessController?.openCheck(itemId);
   else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId, byItself).catch(handleSequenceActionError);
 }
@@ -13320,10 +13337,11 @@ function openReplayTab(id, byItself = false) {
     state.replayRenamingTabId = null;
     scheduleWorkspaceStateSave();
   }
+  const wasShown = state.activeTool === "replay";
   setActiveTool("replay", { byTab: byItself });
   renderToolPanels();
   renderReplay({ forceToolbarSync: true });
-  if (byItself) letGoOfKeys();
+  if (byItself && !wasShown) letGoOfKeys();
 }
 
 function closeSessionContextMenu() {

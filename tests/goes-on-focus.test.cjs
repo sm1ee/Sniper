@@ -133,46 +133,114 @@ test("what a screen is for is marked, one time where a screen has one", () => {
 
 // What a person typed in Replay went on in the Fuzzer's request when the agent
 // showed that, and a Space or an Enter pressed what had the focus there.
-test("a screen that changes by itself takes the keys of who types there", () => {
+function typing() {
   const f = screen(), listeners = new Set();
-  let carets = 1;
-  f.document.addEventListener = (type, act, { signal }) => {
+  const listen = (type, act, { signal }) => {
     const listener = { type, act };
     listeners.add(listener);
     signal.addEventListener("abort", () => listeners.delete(listener));
   };
-  const { letGoOfKeys } = loadFunctions(["letGoOfKeys", "leaveCaret"], { document: f.document, AbortController, window: { getSelection: () => ({ removeAllRanges() { carets = 0; } }) } });
-  const press = (key) => {
-    const event = { key, preventDefault() { event.held = true; }, stopImmediatePropagation() { event.stopped = true; } };
-    for (const { type, act } of [...listeners]) if (type === "keydown") act(event);
-    return !!(event.held && event.stopped);
+  f.document.addEventListener = listen;
+  let anchorNode = null;
+  const c = loadFunctions(["letGoOfKeys", "leaveCaret", "caretEditor"], {
+    document: f.document, AbortController, Node: { ELEMENT_NODE: 1 }, isSelectableTextTarget: (item) => !!item?.types,
+    window: { getSelection: () => ({ anchorNode, removeAllRanges() { anchorNode = null; } }), addEventListener: (type, act, options) => listen(`${type} after all`, act, options) },
+  });
+  const tell = (type, event) => { for (const listener of [...listeners]) if (listener.type === type) listener.act(event); };
+  const part = (name, parent, types = false) => Object.assign(f.make(name, parent), {
+    types, blur() { f.document.activeElement = f.document.body; },
+    contains(other) { return other === this || !!other?.isIn?.(this); },
+  });
+  return {
+    ...f, part, listeners, letGoOfKeys: c.letGoOfKeys,
+    // What a text stands in: `editor` is the editor around it, if there is one.
+    caretIn(editor) { anchorNode = { nodeType: 3, parentElement: { closest: () => editor } }; },
+    caret: () => !!anchorNode,
+    // Whether the key is held back. The page takes the arrows.
+    press(key, { taken = key.startsWith("Arrow"), ...more } = {}) {
+      const event = { key, ...more, defaultPrevented: taken, preventDefault() { event.held = true; }, stopImmediatePropagation() { event.stopped = true; } };
+      tell("keydown", event);
+      if (!event.stopped) tell("keydown after all", event);
+      return !!(event.held && event.stopped);
+    },
+    goes: (type) => tell(type),
   };
-  const pane = f.make("pane", f.main), field = f.make("field", pane);
-  field.blur = () => { f.document.activeElement = f.document.body; };
-  field.contains = pane.contains = (other) => other === field;
+}
+
+test("a screen that changes by itself takes the keys of who types there", () => {
+  const f = typing(), pane = f.part("pane", f.main), field = f.part("field", pane, true);
+  f.caretIn(field);
   f.document.activeElement = field;
-  letGoOfKeys();
-  assert.deepEqual([f.document.activeElement.name, carets, listeners.size], ["field", 1, 0], "in view, and what it is in stayed");
-  letGoOfKeys(pane);
-  assert.deepEqual([f.document.activeElement.name, carets], ["body", 0], "in view, and something else is in it");
-  assert.deepEqual(["Enter", "Delete", "Backspace", "a", "Tab", "Escape"].map(press), [true, true, true, false, false, false]);
-  for (const { type, act } of [...listeners]) if (type === "focusin") act();
-  assert.deepEqual([press("Enter"), listeners.size], [false, 0], "who goes on somewhere has the keys back");
+  f.letGoOfKeys();
+  assert.deepEqual([f.document.activeElement.name, f.caret(), f.listeners.size], ["field", true, 0], "in view, and what it is in stayed");
+  f.letGoOfKeys(pane);
+  assert.deepEqual([f.document.activeElement.name, f.caret()], ["body", false], "in view, and something else is in it");
+  assert.deepEqual(["Enter", "Delete", "Backspace", "a", "Tab", "Escape"].map((key) => f.press(key)), [true, true, true, false, false, false]);
+  assert.deepEqual([f.press("ArrowDown"), f.press("Backspace")], [false, true], "an arrow is typed as unseeing as a letter");
+  f.goes("focusin");
+  assert.deepEqual([f.press("Enter"), f.listeners.size], [false, 0], "who goes on somewhere has the keys back");
 
   f.document.activeElement = field;
   field.gone = true;
-  letGoOfKeys();
-  assert.deepEqual([f.document.activeElement.name, press("Enter")], ["body", true]);
-  for (const { type, act } of [...listeners]) if (type === "pointerdown") act();
-  letGoOfKeys(f.main);
-  assert.equal(listeners.size, 0, "nobody had the focus");
+  f.letGoOfKeys();
+  assert.deepEqual([f.document.activeElement.name, f.press("Enter")], ["body", true]);
+  f.goes("pointerdown");
+  assert.equal(f.listeners.size, 0);
+});
+
+// WebKit leaves the focus on nothing after a click on Send: Cmd+Enter then
+// forwarded the held message that the agent had just shown, and Backspace hid a finding.
+test("a screen that changes by itself takes the keys of who has the focus on nothing", () => {
+  const f = typing(), pane = f.part("pane", f.main);
+  f.letGoOfKeys();
+  assert.deepEqual([f.press("Enter", { metaKey: true }), f.press("Backspace"), f.press("a"), f.press("Meta")], [true, true, false, false]);
+  assert.equal(f.press("Enter", { metaKey: true }), true, "the second time too");
+  f.press("ArrowDown", { taken: false });
+  assert.equal(f.press("Backspace"), true, "nothing there took that arrow");
+  f.press("ArrowDown");
+  assert.deepEqual([f.press("Backspace"), f.listeners.size], [false, 0], "who goes down the new list sees what they hide");
+
+  f.letGoOfKeys(pane);
+  assert.equal(f.press("Backspace"), true);
+  f.goes("pointerdown");
+  assert.equal(f.press("Backspace"), false);
+  pane.gone = true;
+  f.letGoOfKeys(pane);
+  assert.equal(f.listeners.size, 0, "what changed is not on screen");
+
+  // After that click, WebKit writes on in the editor that has the caret.
+  pane.gone = false;
+  const editor = f.part("editor", pane, true);
+  f.caretIn(editor);
+  f.letGoOfKeys();
+  assert.deepEqual([f.caret(), f.listeners.size], [true, 0], "the same text is on screen");
+  f.letGoOfKeys(pane);
+  assert.deepEqual([f.caret(), f.press("Backspace")], [false, true], "another text is there");
+  f.goes("focusin");
+  // A text that is only selected can still be copied.
+  f.caretIn(null);
+  f.letGoOfKeys();
+  assert.equal(f.caret(), true);
+});
+
+test("a button or a list that keeps the focus keeps its own keys, and no other", () => {
+  const f = typing(), pane = f.part("pane", f.main), list = f.part("list", f.main);
+  f.document.activeElement = list;
+  f.letGoOfKeys(pane);
+  assert.equal(f.document.activeElement.name, "list");
+  assert.deepEqual([f.press("Enter"), f.press("Enter", { metaKey: true }), f.press("Enter", { ctrlKey: true }), f.press("Delete")], [false, true, true, true]);
+  f.press("ArrowDown");
+  assert.equal(f.press("Enter", { metaKey: true }), false);
+  pane.gone = true;
+  f.letGoOfKeys(pane);
+  assert.equal(f.listeners.size, 0, "what changed is not on screen");
 });
 
 test("what the agent shows by itself takes no focus along, and a press of its step does", async () => {
   for (const byItself of [true, false]) {
     const did = [], state = { activeTool: "fuzzer", activeProxyTab: "intercept", activeReplayTabId: "a", selectedSequenceId: "q1", sequenceDefinitions: [{ id: "q2" }] };
     const card = { name: "sequence" };
-    const tab = (dataset) => ({ dataset, click: () => did.push("click") });
+    const tab = (dataset) => ({ dataset, click: () => { did.push("click"); state.activeTool = dataset.tool; } });
     const c = loadFunctions(["openAgentScreen", "openAgentTab", "openAgentSequence", "openReplayTab", "jumpToTransaction", "setActiveTool", "setActiveProxyTab", "goOnWhereLed"], {
       state, els: {}, workspaceStateGeneration: 0, mainTabs: [tab({ tool: "sequence" })], AGENT_SCREENS: { sequence: ["sequence"] }, accessController: null,
       document: { querySelector: () => card }, handleSequenceActionError: assert.fail,
@@ -187,6 +255,12 @@ test("what the agent shows by itself takes no focus along, and a press of its st
     assert.equal(await after(() => c.openAgentTab("b", byItself)), byItself ? "lets go of Replay, lets go" : "goes on");
     assert.equal(await after(() => c.jumpToTransaction("r1", byItself)), byItself ? "lets go" : "goes on");
     assert.equal(await after(() => c.openAgentScreen("sequence", "q2", byItself)), byItself ? "click, lets go, lets go of sequence, sequence" : "click, goes on, sequence");
+    if (!byItself) continue;
+    // Cmd+Enter goes on where nothing changed for it.
+    assert.equal(await after(() => c.openAgentScreen("sequence", null, true)), "click");
+    await c.openAgentTab("b", true);
+    assert.equal(await after(() => c.openAgentTab("b", true)), "");
+    assert.equal(await after(() => c.openAgentTab("a", true)), "lets go of Replay");
   }
 });
 
@@ -207,16 +281,18 @@ test("a rule that is deleted elsewhere leaves the keys to no other rule", async 
 });
 
 test("a tab that is pressed leaves no caret in the editor that goes out of view", () => {
-  const body = {}, document = { body };
-  let gone = 0;
-  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "leaveCaret"], {
-    state: { activeTool: "replay", activeProxyTab: "http-history" }, document, window: { getSelection: () => ({ removeAllRanges() { gone += 1; } }) },
+  const document = { body: {} }, editor = {}, text = { nodeType: 3 };
+  let at, gone = 0;
+  const c = loadFunctions(["setActiveTool", "setActiveProxyTab", "leaveCaret", "caretEditor"], {
+    state: { activeTool: "replay", activeProxyTab: "http-history" }, document, Node: { ELEMENT_NODE: 1 },
+    window: { getSelection: () => ({ anchorNode: at, removeAllRanges() { gone += 1; } }) },
     sanitizeActiveTool: (tool) => tool, sanitizeActiveProxyTab: (tab) => tab,
     closeScannerSettings() {}, invalidateFindingNavigation() {}, scheduleUiSettingsSave() {},
   });
-  // A press by mouse leaves the focus on nothing, a shortcut in the editor.
-  for (const [at, left] of [[body, 1], [{ isContentEditable: true }, 1], [{ name: "the field of the agent" }, 0]]) {
-    document.activeElement = at;
+  const inside = (parent) => ({ ...text, parentElement: { closest: () => parent } });
+  // A text that is only selected, in the conversation of the agent for one, stays selected.
+  for (const [anchorNode, left] of [[inside(editor), 1], [{ nodeType: 1, closest: () => editor }, 1], [inside(null), 0], [null, 0]]) {
+    at = anchorNode;
     for (const [set, to, back] of [["setActiveTool", "fuzzer", "replay"], ["setActiveProxyTab", "intercept", "http-history"]]) {
       gone = 0;
       c[set](to, { byTab: true });
