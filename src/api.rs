@@ -6000,6 +6000,7 @@ async fn pin_upstream_peer_settings_session(
     // must not hydrate retained history or activate background work. A session
     // with an open port is loaded, and records peers as the active one does.
     let session = match query.session_id {
+        Some(id) if !state.sessions.contains_session(id) => return Err(there_is_no("session", id)),
         Some(id) => resolve_live_service_map_session(state, id).await,
         None => Some(state.active_session_for_read().await),
     };
@@ -7266,6 +7267,9 @@ async fn get_target_service_map_openapi(
             .into_response();
     }
     let Some(session) = resolve_live_service_map_session(&state, query.session_id).await else {
+        if !state.sessions.contains_session(query.session_id) {
+            return there_is_no("session", query.session_id);
+        }
         return (
             StatusCode::CONFLICT,
             "Rows are read here only for the session the proxy listener records into",
@@ -18520,23 +18524,45 @@ mod tests {
                 "WebSocket connection",
             ),
             ("GET /api/replay/ws-frames/{id}", "", "WebSocket connection"),
+            ("GET /api/tcp/connections/{id}", "", "connection"),
+            (
+                "GET /api/tcp/connections/{id}/raw?direction=client_to_server",
+                "",
+                "connection",
+            ),
         ];
         let ask = |route: &str, query: String, body: &str| {
             let (method, path) = route.split_once(' ').unwrap();
-            let path = path.replace("{id}", &id.to_string()) + &query;
+            let mark = if path.contains('?') { "&" } else { "?" };
+            let path = path.replace("{id}", &id.to_string()) + mark + &query;
             let (state, method) = (state.clone(), method.parse().unwrap());
             let body = serde_json::from_str(body).ok();
             async move { api_route_response(state, method, &path, body).await }
         };
         for (route, body, what) in of_a_session {
-            let (status, told) = ask(route, format!("?session_id={session}"), body).await;
+            let (status, told) = ask(route, format!("session_id={session}"), body).await;
             assert_eq!(status, 404, "{route}: {told}");
             assert_eq!(told, format!("There is no {what} {id}."), "{route}");
             let other = Uuid::new_v4();
-            let (status, told) = ask(route, format!("?session_id={other}"), body).await;
+            let (status, told) = ask(route, format!("session_id={other}"), body).await;
             assert_eq!(status, 404, "{route}: {told}");
             assert_eq!(told, format!("There is no session {other}."), "{route}");
         }
+        // These were told that the session receives no traffic.
+        for route in [
+            "GET /api/target/service-map/openapi?origin=https://example.com",
+            "GET /api/transactions/upstream-peer-settings",
+        ] {
+            let (status, told) = ask(route, format!("session_id={id}"), "").await;
+            assert_eq!(status, 404, "{route}: {told}");
+            assert_eq!(told, format!("There is no session {id}."), "{route}");
+        }
+        let (status, told) = ask("GET /api/templates/{id}", String::new(), "").await;
+        assert_eq!(status, 404, "{told}");
+        assert!(
+            told.contains(&format!("There is no template {id}.")),
+            "{told}"
+        );
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -36886,7 +36912,7 @@ async fn tcp_connection_raw(
         .raw(id, query.direction)
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response())?
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .ok_or_else(|| there_is_no("connection", id))?;
     let side = match query.direction {
         crate::tcp_capture::Direction::ClientToServer => "client",
         crate::tcp_capture::Direction::ServerToClient => "server",
@@ -36939,7 +36965,7 @@ async fn tcp_connection(
                 .into_response()
         })?
         .map(Json)
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())
+        .ok_or_else(|| there_is_no("connection", id))
 }
 
 async fn tcp_intercept_policy(

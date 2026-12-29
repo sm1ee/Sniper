@@ -13604,6 +13604,9 @@ async fn service_map_get_and_waiting<T: DeserializeOwned>(
             .strip_prefix("/api/target/service-map/")
             .and_then(|read| read.split_once('?'))
             .map_or("", |(read, _)| read);
+        if let Some(missing) = ReadHttpStatusError::of_a_missing_session(response).await {
+            return Err(missing.into());
+        }
         if status == StatusCode::NOT_FOUND {
             if let Some((_, message)) = SERVICE_MAP_READS_OF_NEWER_APPS
                 .into_iter()
@@ -15684,6 +15687,9 @@ async fn saved_replay_get(
         )
     })?;
     if !response.status().is_success() {
+        if let Some(missing) = ReadHttpStatusError::of_a_missing_session(response).await {
+            return Err(missing.into());
+        }
         return Err(replay_tab_error(
             "HTTP_STATUS_ERROR",
             "Saved tab read was rejected; no mutation was sent",
@@ -17326,13 +17332,20 @@ async fn handle_upstream_peer(api: ApiClient, command: UpstreamPeerCommand) -> R
     })?;
     let status = response.status();
     if !status.is_success() {
+        if let Some(missing) = ReadHttpStatusError::of_a_missing_session(response).await {
+            return Err(missing.into());
+        }
         return Err(upstream_peer_error(
             if status.is_redirection() {
                 "REDIRECT_REFUSED"
             } else {
                 "HTTP_STATUS_ERROR"
             },
-            "Socket peer settings read failed; no mutation was sent",
+            if status == StatusCode::CONFLICT {
+                "Socket peer settings are there for a session that receives traffic now: the active one, or one after `session port open`; no mutation was sent"
+            } else {
+                "Socket peer settings read failed; no mutation was sent"
+            },
             "not_applied",
             session_id,
             Some(status),
@@ -17612,6 +17625,9 @@ async fn history_retention_get(
     })?;
     let status = response.status();
     if !status.is_success() {
+        if let Some(missing) = ReadHttpStatusError::of_a_missing_session(response).await {
+            return Err(missing.into());
+        }
         return Err(history_retention_error(
             if status.is_redirection() {
                 "REDIRECT_REFUSED"
@@ -21302,10 +21318,29 @@ struct ReadHttpStatusError {
 
 impl ReadHttpStatusError {
     async fn of(response: reqwest::Response) -> Self {
+        // The routes of templates say it as Recon's do.
+        let kind = if response.url().path().starts_with("/api/templates/") {
+            "application/json"
+        } else {
+            "text/plain"
+        };
         Self {
             status: response.status(),
-            refusal: read_refusal(response, "text/plain").await,
+            refusal: read_refusal(response, kind).await,
         }
+    }
+
+    /// A 404 for a session that is not there. The reads that keep the server's
+    /// words to themselves tell this one: a wrong ID passed for an app that is
+    /// too old, or for no reason at all.
+    async fn of_a_missing_session(response: reqwest::Response) -> Option<Self> {
+        if response.status() != StatusCode::NOT_FOUND {
+            return None;
+        }
+        let read = Self::of(response).await;
+        let id = read.refusal.as_deref()?;
+        let id = id.strip_prefix("There is no session ")?.strip_suffix('.')?;
+        Uuid::parse_str(id).is_ok().then_some(read)
     }
 }
 

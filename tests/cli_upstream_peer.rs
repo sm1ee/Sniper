@@ -715,6 +715,21 @@ async fn settings_get_failure_never_mutates_and_post_failure_never_retries_or_re
     }
 }
 
+// "Socket peer settings read failed" gave no way on, though the server says it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_get_says_that_the_session_receives_no_traffic() {
+    let fixture = Fixture::new(false, 0).await;
+    for enabled in [None, Some(true)] {
+        fixture.faults.lock().unwrap().get = Some(Reply::Http(409, PRIVATE.into()));
+        let result = fixture
+            .invoke(true, enabled, enabled.map(|_| "--yes"))
+            .await;
+        let message = result.1["error"]["message"].as_str().unwrap().to_owned();
+        assert!(message.contains("session port open"), "{message}");
+        assert_failure(result, "HTTP_STATUS_ERROR", "not_applied");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_post_rejects_wrong_acknowledgement_and_preserves_decimal_max_noop() {
     let fixture = Fixture::new(false, 0).await;

@@ -1888,9 +1888,14 @@ pub async fn list(State(state): State<Arc<AppState>>, Query(query): Query<ListQu
 
 pub async fn get(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
     let library = Arc::clone(&state.templates);
+    let error = format!("There is no template {id}.");
     match tokio::task::spawn_blocking(move || library.get(&id)).await {
         Ok(Some(detail)) => Json(detail).into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
     }
 }
 

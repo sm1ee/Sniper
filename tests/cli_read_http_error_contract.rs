@@ -88,7 +88,16 @@ impl MockApi {
                 } else {
                     assert!(matches!(
                         path.split('?').next().unwrap(),
-                        "/api/sessions" | "/api/findings/count" | "/api/event-log"
+                        "/api/sessions"
+                            | "/api/findings/count"
+                            | "/api/event-log"
+                            | "/api/workspace-state"
+                            | "/api/transactions/retention"
+                            | "/api/transactions/upstream-peer-settings"
+                            | "/api/templates/scans"
+                            | "/api/target/service-map"
+                            | "/api/target/service-map/flow"
+                            | "/api/target/service-map/evidence"
                     ));
                     server_reply.lock().unwrap().clone()
                 };
@@ -148,6 +157,29 @@ impl MockApi {
         } else {
             vec![command.as_str(), action, "--session-id", SESSION_ID]
         };
+        let (exit, value) = self.run(&args).await;
+        let requests = std::mem::take(&mut *self.requests.lock().unwrap());
+        assert_eq!(
+            requests.len(),
+            2,
+            "no fallback reads or retries: operation={operation}, call={call}, exit={exit}, envelope={value}"
+        );
+        assert!(requests.iter().all(|(method, _)| method == "GET"));
+        assert_eq!(requests[0].1, "/api/settings");
+        let resource = match operation {
+            "session.list" => "/api/sessions",
+            "findings.count" => "/api/findings/count",
+            "event_log.list" => "/api/event-log",
+            _ => unreachable!(),
+        };
+        assert_eq!(requests[1].1.split('?').next().unwrap(), resource);
+        for name in ["home", "codex-home", "data"] {
+            assert!(!self.root.join(name).exists(), "CLI created {name}");
+        }
+        (exit, value)
+    }
+
+    async fn run(&self, args: &[&str]) -> (i32, Value) {
         let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"));
         cli.env_clear()
             .env("HOME", self.root.join("home"))
@@ -174,26 +206,7 @@ impl MockApi {
             1
         );
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let exit = output.status.code().unwrap();
-        let requests = std::mem::take(&mut *self.requests.lock().unwrap());
-        assert_eq!(
-            requests.len(),
-            2,
-            "no fallback reads or retries: operation={operation}, call={call}, exit={exit}, envelope={value}"
-        );
-        assert!(requests.iter().all(|(method, _)| method == "GET"));
-        assert_eq!(requests[0].1, "/api/settings");
-        let resource = match operation {
-            "session.list" => "/api/sessions",
-            "findings.count" => "/api/findings/count",
-            "event_log.list" => "/api/event-log",
-            _ => unreachable!(),
-        };
-        assert_eq!(requests[1].1.split('?').next().unwrap(), resource);
-        for name in ["home", "codex-home", "data"] {
-            assert!(!self.root.join(name).exists(), "CLI created {name}");
-        }
-        (exit, value)
+        (output.status.code().unwrap(), value)
     }
 
     fn blocked_discovery_data(&self, name: &str) -> (PathBuf, Vec<u8>) {
@@ -548,6 +561,51 @@ async fn a_refused_read_says_the_sentence_the_server_wrote_and_no_other_body() {
         let result = mock.command("session.list", false).await;
         mock.body_release.notify_one();
         assert_http_error(400, "session.list", &result);
+    }
+}
+
+// A wrong session ID was "The selected API does not draw flows; update the app
+// to use this feature", and "Saved tab read was rejected" named no reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_is_not_there_is_no_older_app() {
+    let mock = MockApi::new().await;
+    let token = format!("v1.{SESSION_ID}.{SESSION_ID}.1.{SESSION_ID}.{SESSION_ID}");
+    let origin = "https://example.com";
+    let commands: [&[&str]; 8] = [
+        &["scope", "service-map"],
+        &["scope", "service-map", "flow", "--origin", origin],
+        &["scope", "service-map-evidence", "--evidence-id", &token],
+        &["capture", "http", "retention", "get"],
+        &["capture", "http", "retention", "set", "--off", "--yes"],
+        &["capture", "http", "upstream-peer", "get"],
+        &["replay", "close", "--tab-id", "tab-1", "--yes"],
+        &["templates", "scan", "list"],
+    ];
+    let gone = format!("There is no session {SESSION_ID}.");
+    for command in commands {
+        let args = [command, &["--session-id", SESSION_ID]].concat();
+        // These routes have their own words, in a JSON object.
+        let by_json = command[0] == "templates";
+        let gone = if by_json { "Session not found." } else { &gone };
+        if by_json {
+            mock.respond(404, json!({ "error": gone }).to_string(), false);
+        } else {
+            mock.refuse(404, gone);
+        }
+        let (exit, value) = mock.run(&args).await;
+        assert_eq!(exit, 5, "{command:?}: {value}");
+        assert_eq!(value["error"]["code"], "HTTP_STATUS_ERROR", "{command:?}");
+        assert_eq!(
+            value["error"]["message"],
+            format!("API read failed (404 Not Found): {gone}"),
+            "{command:?}"
+        );
+        // Whatever else a 404 has to say stays out, as it did.
+        if !by_json {
+            mock.refuse(404, &format!("There is no session {PRIVATE_MARKER}."));
+            let (_, value) = mock.run(&args).await;
+            assert!(!value.to_string().contains(PRIVATE_MARKER), "{value}");
+        }
     }
 }
 
