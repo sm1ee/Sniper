@@ -169,7 +169,8 @@ A password is found by its name, also where a settings API has the name in one f
 the value in another, in a form that shows the one it was saved with, in a table whose
 column says so in one of a dozen languages, and behind the option of a command in the log
 of a build (`mysql -p…`, `curl -u …`, `sshpass -p …`). A place such as
-`os.environ["DB_PASSWORD"]` or the ARN of a secret is none. A code or a reset link that
+`os.environ["DB_PASSWORD"]` or the ARN of a secret is none. Nor is what an answer of 400
+to 499 says of a password that the request sent, such as `too_short`. A code or a reset link that
 belongs in a message to the person is **High**, but not the token that the server gives to
 whoever sent the right code.
 
@@ -184,9 +185,11 @@ The `info` rule lists what a server should run or keep:
   beginners has none. Where a value of the request left its folder (`../`) or begins at
   the root of the server, any line of the language is enough, of TypeScript as well.
 - **Files of the system**, and what a command printed: `/etc/passwd`, `/etc/shadow`,
-  `win.ini`, `boot.ini`, `/proc/self/environ`, the answer of `id`, and the result of
-  a template expression that the request sent. The same for what the request reached
-  behind the server: the metadata of a cloud, Redis, Elasticsearch or a cluster.
+  `win.ini`, `boot.ini`, `/proc/self/environ`, the answer of `id`, and an object of
+  Python that a template expression in the request asked for, such as `{{config}}`. The
+  result of a sum, such as `{{7*7}}`, is for **Check inputs**. The same for what the
+  request reached behind the server: the metadata of a cloud, Redis, Elasticsearch or a
+  cluster.
 - **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, Docker
   Compose and Kubernetes files, Terraform state, the logins of npm, Docker, Git, AWS
   and a database, the settings of Redis, a mail server or a VPN, the keys of PuTTY and
