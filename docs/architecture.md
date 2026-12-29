@@ -96,7 +96,7 @@ works.
   `src/access/change/also.rs` the write also has fields that the look shows and it
   lacks, such as a role, and the verdict is about those. With
   `src/access/change/forged.rs` it goes out as a page of another site can have a
-  browser send it, and a change that has something of what was sent, and stays, is a
+  browser send it, and a change that has a whole value of what was sent, and stays, is a
   finding.
 - `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
   with its path written in other ways, and so does a path that does not exist: only

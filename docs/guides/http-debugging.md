@@ -868,8 +868,7 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 ```
 
 `--dry-run` lists the requests to look at. Without `--look` it is the first of them. With
-`--also` it says where each field goes, and with `--as-another-site` what the write goes
-without.
+`--also` it says where each field goes, and with `--as-another-site` how the write goes.
 
 #### As another site
 
@@ -880,11 +879,9 @@ The write goes out once, as such a page can send it: with the cookies that a bro
 sends from there, an `Origin` of another site and no `Referer`. JSON goes as
 `text/plain`, with the same bytes. An `Authorization` of Basic, Digest, NTLM or Negotiate
 goes along, as a browser keeps it and sends it by itself with a form that opens the page. The
-app's own headers stay behind, and so do tokens
-against forgery in the query and the body. The result names them. Such a token has a name
-like `csrf_token`, or HTTP has its value in a header, a cookie or a field of such a name, or
-as the `_token` of a page. All else goes out as you wrote it, also a plain `token`, which can
-be the share that the write deletes. A token of another account is not tried.
+query and the body go as you wrote them, with a token against forgery too: without a part
+of it, a delete can be one of all. Only the app's own headers stay behind. The dialog names
+them before the write goes out, and says that JSON goes as `text/plain`.
 
 Nothing goes out for a PUT, PATCH or DELETE or a body of another type, since a browser
 asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `Strict`.
@@ -893,14 +890,18 @@ asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `
 Medium where it has no `Set-Cookie` of it or one without `SameSite`, which Chrome sends
 from another site only with a form, for two minutes after it was set. The change has to be
 there two seconds later too, since a page can show once what it refused, in its form or in a
-message. These are **Unclear**:
+message. It has to have a whole value that was sent, such as the address in its field or a
+new comment, or the thing is gone, or a word such as "open" gave way to what the path or
+the body asks for. These are **Unclear**:
 
 - a change that has nothing of what was sent, as somebody else can have made it;
-- a text that quotes what was sent, where the write was refused;
-- no change, where the look has a header or a cookie that the write went without;
-- the change of a write with a password, a code, a `token` or another value that looks made
-  up. The result names them, and another site can do the same only if it can know or choose
-  them.
+- a longer text that quotes what was sent, as a log does with what was refused;
+- a change after an answer that says no;
+- no change, where a header or a cookie stayed behind or JSON went as `text/plain`;
+- the change of a write with a password, a code, a token or another value that looks made
+  up, and that no page shows. The result names them: another site can do the same only if
+  it can know or choose them. Take a token out of the request to see whether the server
+  asks for it.
 
 **Retest** is not there for this finding: it would send the write again.
 
