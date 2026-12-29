@@ -8,6 +8,7 @@ use super::super::{
     tests::{escaped, leads, listed, page, post, run, status},
     *,
 };
+use crate::model::HeaderRecord;
 
 /// What an app does with the fields that it got, for which request in a row.
 type Shop = fn(&Value, usize) -> Response;
@@ -256,12 +257,7 @@ async fn no_operator_is_told_in_doubt() {
     for (what, shop) in cases {
         for (method, path, kind, body) in [
             ("GET", "/users?email=bob@example.com", "text/plain", ""),
-            (
-                "POST",
-                "/login",
-                "application/json",
-                r#"{"email":"bob@example.com"}"#,
-            ),
+            ("POST", "/login", JSON, LOGIN),
         ] {
             let app = serve(shop).await;
             let id = asks(&app, method, path, kind, body).await;
@@ -273,42 +269,229 @@ async fn no_operator_is_told_in_doubt() {
     }
 }
 
-// `$ne` means each row but one, so such a request can delete them all.
+/// Whether an operator went out in a check of this request.
+async fn goes_out(
+    (method, path, kind, body): (&str, &str, &'static str, &str),
+    header: Option<(&str, &str)>,
+) -> bool {
+    let app = serve(|_, _| status(404, "Nobody")).await;
+    let mut id = asks(&app, method, path, kind, body).await;
+    if let Some((name, value)) = header {
+        let mut record = app.session.store.get(id).await.unwrap();
+        let (name, value) = (name.to_string(), value.to_string());
+        record.id = Uuid::new_v4();
+        record.request.headers.push(HeaderRecord { name, value });
+        id = record.id;
+        app.session.store.insert(record).await;
+    }
+    told(&app, id).await;
+    let sent = app.sent().await;
+    assert!(sent.len() > 5, "{method} {path} {body}");
+    let has = |text: &str| text.contains("%5B%24") || text.contains(r#"{"$"#);
+    let has = |(it, _): &(TransactionRecord, _)| has(&it.path) || has(&it.request.body_preview);
+    sent.iter().any(has)
+}
+
+const JSON: &str = "application/json";
+
+// `$ne` means each row but one, so such a request can delete them all. No list of what a
+// request can do is ever complete: these end in a word that nobody knows too.
 #[tokio::test]
 async fn no_operator_goes_out_where_it_can_change_more_than_one_row() {
-    let (body, json) = (r#"{"id":"b7"}"#, "application/json");
+    let id = r#"{"id":"b7"}"#;
     let cases = [
-        ("GET", "/users?id=b7", json, "", true),
-        ("POST", "/users/search", json, body, true),
-        ("POST", "/api/findOrders", json, body, true),
-        ("POST", "/api/login", json, body, true),
-        // It can store or change, and the path does not say.
-        ("POST", "/users", json, body, false),
-        ("POST", "/newsletter/settings", json, body, false),
-        ("POST", "/users/block", json, body, false),
-        ("POST", "/search/delete", json, body, false),
-        ("PUT", "/users", json, body, false),
-        ("PATCH", "/users", json, body, false),
-        ("DELETE", "/users?id=b7", json, "", false),
-        ("POST", "/users/delete", json, body, false),
-        ("POST", "/deleteUsers", json, body, false),
-        ("GET", "/users/remove?id=b7", json, "", false),
-        ("GET", "/users?id=b7&action=delete", json, "", false),
-        ("POST", "/users", FORM, "_method=DELETE&id=b7", false),
-        ("POST", "/password/reset", json, body, false),
-        ("POST", "/forgot-password", json, body, false),
+        ("POST", "/users", JSON, id),
+        ("POST", "/newsletter/settings", JSON, id),
+        ("POST", "/users/block", JSON, id),
+        ("POST", "/search/delete", JSON, id),
+        ("PUT", "/users", JSON, id),
+        ("PATCH", "/users", JSON, id),
+        ("DELETE", "/users?id=b7", JSON, ""),
+        ("POST", "/users/delete", JSON, id),
+        ("POST", "/deleteUsers", JSON, id),
+        ("GET", "/users/remove?id=b7", JSON, ""),
+        ("GET", "/users?id=b7&action=delete", JSON, ""),
+        ("POST", "/users", FORM, "_method=DELETE&id=b7"),
+        ("POST", "/password/reset", JSON, id),
+        ("POST", "/forgot-password", JSON, id),
+        // By these a server lost all of its accounts, or closed them.
+        ("GET", "/ajax.php?action=delete_user&id=u3", JSON, ""),
+        ("GET", "/users?action=deleteUser&id=u3", JSON, ""),
+        ("GET", "/users?method=users.remove&id=u3", JSON, ""),
+        ("GET", "/users?act=del&id=u3", JSON, ""),
+        ("GET", "/admin/user_del.php?id=u3", JSON, ""),
+        ("GET", "/user/del?id=u3", JSON, ""),
+        (
+            "POST",
+            "/rpc/query",
+            JSON,
+            r#"{"method":"deleteUser","id":"u3"}"#,
+        ),
+        (
+            "POST",
+            "/api/find",
+            JSON,
+            r#"{"op":"users.remove","id":"u3"}"#,
+        ),
+        ("GET", "/users/ban?id=u3", JSON, ""),
+        ("GET", "/user/archive?email=ada@example.com", JSON, ""),
+        ("POST", "/user/find-and-ban", JSON, id),
+        ("POST", "/users/list/disable", JSON, id),
+        ("POST", "/api/get-and-lock", JSON, id),
+        ("POST", "/api/login/lock", JSON, LOGIN),
+        ("POST", "/todo-list/complete", JSON, id),
+        (
+            "POST",
+            "/api/users/search",
+            JSON,
+            r#"{"delete":true,"id":"u3"}"#,
+        ),
+        ("GET", "/users?delete=1&id=u3", JSON, ""),
+        ("GET", "/users/deactivate?id=u3", JSON, ""),
+        ("GET", "/users/3/block?reason=spam", JSON, ""),
+        ("GET", "/api/getAndDelete?id=u3", JSON, ""),
+        ("POST", "/search/save", JSON, id),
+        // These send a link to whoever comes first.
+        ("POST", "/api/auth/signin/email", JSON, LOGIN),
+        (
+            "POST",
+            "/login/magic-link",
+            JSON,
+            r#"{"email":"bob@example.com"}"#,
+        ),
+        ("POST", "/login", JSON, r#"{"email":"bob@example.com"}"#),
+        // A word that no list has.
+        ("GET", "/users/zap?id=u3", JSON, ""),
+        ("GET", "/zapUsers?id=u3", JSON, ""),
+        ("GET", "/users:zap?id=u3", JSON, ""),
+        ("GET", "/zap.php?id=u3", JSON, ""),
+        ("POST", "/users/search/zap", JSON, id),
+        ("POST", "/users/findAndZap", JSON, id),
+        ("GET", "/users?do=zap&id=u3", JSON, ""),
+        ("GET", "/users?id=u3&task=7", JSON, ""),
+        (
+            "POST",
+            "/users/search",
+            JSON,
+            r#"{"id":"u3","then":{"op":"zap"}}"#,
+        ),
+        (
+            "POST",
+            "/users/search",
+            JSON,
+            r#"[{"jsonrpc":"2.0","method":"zap","params":{"id":"u3"}}]"#,
+        ),
+        ("POST", "/users/search", JSON, r#"{"id":"u3","command":4}"#),
+        ("POST", "/users/search", FORM, "id=u3&formaction=zap"),
+        ("GET", "/users?id=u3&handler=Zap", JSON, ""),
+        // However a word is written, and whatever stands around it.
+        ("GET", "/api/deleteuser?id=u3", JSON, ""),
+        ("GET", "/api/userdelete/list?id=u3", JSON, ""),
+        ("GET", "/DELETEUsers?id=u3", JSON, ""),
+        ("GET", "/users/%64elete?id=u3", JSON, ""),
+        ("GET", "/users/removeAll/list?id=u3", JSON, ""),
+        ("GET", "/users2delete/list?id=u3", JSON, ""),
+        ("GET", "/users?id=u3;purge=1", JSON, ""),
+        ("GET", "/users?id=u3&purge", JSON, ""),
+        ("GET", "/users?id=u3&state=toBeDeleted", JSON, ""),
+        ("GET", "/users?id=u3&work=%EC%82%AD%EC%A0%9C", JSON, ""),
+        (
+            "POST",
+            "/users/search",
+            JSON,
+            r#"{"id":"u3","options":{"dropAfter":{}}}"#,
+        ),
+        // It puts something into a list, sends a text or closes a message.
+        ("POST", "/todo-list", JSON, id),
+        ("POST", "/mailing-list", JSON, r#"{"email":"b"}"#),
+        ("POST", "/lists/3/items", JSON, id),
+        ("GET", "/sms?phone=b7", JSON, ""),
+        ("GET", "/messages/read?id=b7", JSON, ""),
+        // Nobody can tell what this one says.
+        ("POST", "/users/search?id=u3", "text/xml", "<a>zap</a>"),
+        (
+            "POST",
+            "/users/search?id=u3",
+            "multipart/form-data; boundary=x",
+            "--x",
+        ),
+        ("GET", "/?id=u3", JSON, ""),
+        ("GET", "/users/%EC%82%AD%EC%A0%9C?id=u3", JSON, ""),
     ];
-    for (method, path, kind, body, goes) in cases {
-        let app = serve(|_, _| status(404, "Nobody")).await;
-        let id = asks(&app, method, path, kind, body).await;
-        told(&app, id).await;
-        let sent = app.sent().await;
-        assert!(sent.len() > 5, "{method} {path} {body}");
-        let operator = ["%5B%24ne%5D=", r#"{"$ne":""}"#];
-        let has = |text: &str| operator.iter().any(|it| text.contains(it));
-        let has = |(it, _): &(TransactionRecord, _)| has(&it.path) || has(&it.request.body_preview);
-        assert_eq!(sent.iter().any(has), goes, "{method} {path} {body}");
+    let mut went = Vec::new();
+    for case in cases {
+        if goes_out(case, None).await {
+            went.push(format!("{case:?}"));
+        }
     }
+    let search = ("POST", "/api/orders/search", JSON, id);
+    for header in [
+        ("X-HTTP-Method-Override", "DELETE"),
+        ("x-http-method", "PATCH"),
+        ("X-Method-Override", "ZAP"),
+        ("SOAPAction", "\"urn:Zap\""),
+        ("next-action", "7f3a9c"),
+    ] {
+        if goes_out(search, Some(header)).await {
+            went.push(format!("{header:?}"));
+        }
+    }
+    assert!(went.is_empty(), "{went:#?}");
+}
+
+#[tokio::test]
+async fn an_operator_goes_out_where_a_request_reads_or_signs_in() {
+    let id = r#"{"id":"b7"}"#;
+    let cases = [
+        ("POST", "/api/login", JSON, LOGIN),
+        ("POST", "/login.do", FORM, "userId=bob&userPwd=s3"),
+        (
+            "POST",
+            "/auth/signin",
+            FORM,
+            "email=mark@example.com&password=Reset7&submit=Submit&action=login",
+        ),
+        ("POST", "/v1/auth", JSON, LOGIN),
+        ("GET", "/users?id=b7", JSON, ""),
+        ("GET", "/api/v2/user?id=b7&lang=en", JSON, ""),
+        ("GET", "/user.php?id=b7", JSON, ""),
+        ("GET", "/search?q=shoe", JSON, ""),
+        ("GET", "/orders/1002/items?color=red", JSON, ""),
+        ("GET", "/userList.do?dept=b7", JSON, ""),
+        ("GET", "/getUserById?id=b7", JSON, ""),
+        ("GET", "/users?id=b7&action=view_list&mode=search", JSON, ""),
+        ("GET", "/users?id=64add7c3f29b1d0e8f5a6b7c&x=b7", JSON, ""),
+        ("GET", "/products?kind=b7&sort=created_at", JSON, ""),
+        ("GET", "/customers?address=b7", JSON, ""),
+        ("GET", "/payments?of=b7", JSON, ""),
+        ("POST", "/users/search", JSON, id),
+        ("POST", "/orders/search", FORM, "id=b7"),
+        ("POST", "/api/findOrders", JSON, id),
+        ("POST", "/users/_search", JSON, id),
+        ("POST", "/users/list", JSON, id),
+        (
+            "POST",
+            "/rpc/query",
+            JSON,
+            r#"{"method":"users.get","id":"b7"}"#,
+        ),
+    ];
+    let mut stayed = Vec::new();
+    for case in cases {
+        if !goes_out(case, None).await {
+            stayed.push(format!("{case:?}"));
+        }
+    }
+    let search = ("POST", "/api/orders/search", JSON, id);
+    for header in [
+        ("X-HTTP-Method-Override", "GET"),
+        ("Sec-Fetch-Mode", "cors"),
+    ] {
+        if !goes_out(search, Some(header)).await {
+            stayed.push(format!("{header:?}"));
+        }
+    }
+    assert!(stayed.is_empty(), "{stayed:#?}");
 }
 
 #[tokio::test]

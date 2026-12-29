@@ -1150,7 +1150,7 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
 
     // The most values, and what is counted for them.
     let many: Vec<_> = (0..12).map(|at| format!("v{at}=x")).collect();
-    let id = app.walk(&format!("/a?{}", many.join("&")), &[]).await;
+    let id = app.walk(&format!("/search?{}", many.join("&")), &[]).await;
     let counts = run(&app, id, json!({ "preview": true })).await.unwrap();
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(

@@ -156,7 +156,7 @@ impl Input {
     }
 
     fn is_id(&self) -> bool {
-        path_group(&self.value).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
+        is_an_id(&self.value)
     }
 
     /// The request with these texts before and after the value, which stays as
@@ -199,6 +199,10 @@ impl Input {
     fn usual(&self) -> usize {
         6 + usize::from(self.is_id()) + usize::from(self.part != Part::Path)
     }
+}
+
+fn is_an_id(text: &str) -> bool {
+    path_group(text).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -260,10 +264,12 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
 /// locks an account.
 pub(super) fn is_secret(name: &str, value: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    names_a_session(&name, value)
-        || is_against_forgery(&name)
-        || name.contains("passw")
-        || name.contains("pwd")
+    names_a_session(&name, value) || is_against_forgery(&name) || is_a_password(&name)
+}
+
+fn is_a_password(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("passw") || name.contains("pwd")
 }
 
 fn pairs(text: &str, from: usize, part: Part, found: &mut Vec<Input>) {
@@ -376,7 +382,7 @@ impl CheckInputs {
             return Err("This request has no value to check.".to_string());
         }
         // The types of GraphQL let no object stand for a text.
-        let operators = !is_graphql && Self::takes_operators(&request.request, &inputs);
+        let operators = !is_graphql && Self::takes_operators(&request.request);
         let left_out = inputs.len().saturating_sub(MOST_VALUES);
         inputs.truncate(MOST_VALUES);
         Ok(Plan {

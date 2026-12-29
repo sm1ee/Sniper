@@ -1048,9 +1048,10 @@ written.
 An operator counts only where `$zz`, which no database knows, gets another answer, and
 `$eq` with a wrong value the same as that value. In a sign-in it is a High finding, since
 nobody has to know the value there, and elsewhere a Medium one. As it means each row but
-one, it goes out in a GET, and in a POST only on a sign-in or where the path says that it
-reads, such as `/orders/search`. It does not go out in GraphQL, or where the path or a value
-is a word such as `delete`, `update` or `send`.
+one, it goes out only in a GET or POST that says that it reads, by a path such as `/users`,
+`/user/list` or `/orders/search`, and in a sign-in with a password. It does not go out in
+GraphQL, or where a word of the path, of a name or of a value can change or send something,
+such as `delete_user`, `ban` or `action=close`.
 
 A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
 says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up
