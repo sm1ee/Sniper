@@ -1327,7 +1327,6 @@ struct CachedSummary {
     quick_haystack: String,
     advanced_haystack: String,
     advanced_haystack_lower: String,
-    header_haystack: String,
 }
 
 impl CachedSummary {
@@ -1385,7 +1384,8 @@ impl CachedSummary {
             summary.content_type.as_deref().unwrap_or("")
         );
         let advanced_haystack_lower = advanced_haystack.to_ascii_lowercase();
-        let header_haystack = std::mem::take(&mut summary.header_search_text);
+        // Its row has the headers.
+        summary.header_search_text = String::new();
 
         Self {
             summary,
@@ -1400,32 +1400,38 @@ impl CachedSummary {
             quick_haystack,
             advanced_haystack,
             advanced_haystack_lower,
-            header_haystack,
         }
     }
 
-    /// The headers of a browser's request are kilobytes, so they are not kept in
-    /// lower case too. A search puts them in one buffer, row after row.
-    fn lowercase_headers_contain(&self, needle: &str) -> bool {
-        thread_local! {
-            static LOWERCASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-        }
-        LOWERCASE.with_borrow_mut(|lowercase| {
-            lowercase.clear();
-            lowercase.push_str(&self.header_haystack);
-            lowercase.make_ascii_lowercase();
-            lowercase.contains(needle)
-        })
-    }
-
-    fn list_summary(&self, search_headers: bool) -> TransactionSummary {
+    /// With the headers of its row, where they are searched.
+    fn list_summary(&self, row: Option<&TransactionRecord>) -> TransactionSummary {
         let mut summary = self.summary.clone();
-        if search_headers {
+        if let Some(row) = row {
             // Keep default CLI/selection payloads and allocations metadata-only.
-            summary.header_search_text = self.header_haystack.clone();
+            row.add_header_search_text(&mut summary.header_search_text);
         }
         summary
     }
+}
+
+/// The headers of a browser's request are kilobytes, so no row keeps them as one
+/// text too. A search puts them in one buffer, row after row.
+fn headers_match(row: &TransactionRecord, matches: impl FnOnce(&mut String) -> bool) -> bool {
+    thread_local! {
+        static HEADERS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    HEADERS.with_borrow_mut(|headers| {
+        headers.clear();
+        row.add_header_search_text(headers);
+        matches(headers)
+    })
+}
+
+fn lowercase_headers_contain(row: &TransactionRecord, needle: &str) -> bool {
+    headers_match(row, |headers| {
+        headers.make_ascii_lowercase();
+        headers.contains(needle)
+    })
 }
 
 impl StoreInner {
@@ -2067,20 +2073,27 @@ impl TransactionStore {
             // From the cursor up, so that the page has no gap to the rows a
             // list already holds, however many came since.
             let upwards = descending && filters.after_sequence.is_some();
-            let iter: Box<dyn Iterator<Item = &CachedSummary> + '_> = if upwards {
+            let iter: Box<dyn Iterator<Item = _> + '_> = if upwards {
                 let after = filters.after_sequence.map(|after| after.saturating_add(1));
                 let start = newest_scan_end(summaries, after).min(scan_end);
-                Box::new(summaries.range(start..scan_end))
+                Box::new(
+                    (summaries.range(start..scan_end)).zip(inner.entries.range(start..scan_end)),
+                )
             } else if descending {
-                Box::new(summaries.range(..scan_end).rev())
+                Box::new(
+                    (summaries.range(..scan_end))
+                        .zip(inner.entries.range(..scan_end))
+                        .rev(),
+                )
             } else {
-                Box::new(summaries.iter())
+                Box::new(summaries.iter().zip(&inner.entries))
             };
-            for cached in iter {
+            for (cached, row) in iter {
                 if filters.hide_connect
                     && cached.summary.method == "CONNECT"
                     && matches_filters(
                         cached,
+                        row,
                         query.as_deref(),
                         method.as_deref(),
                         host.as_deref(),
@@ -2098,6 +2111,7 @@ impl TransactionStore {
                 }
                 if !matches_filters(
                     cached,
+                    row,
                     query.as_deref(),
                     method.as_deref(),
                     host.as_deref(),
@@ -2116,7 +2130,7 @@ impl TransactionStore {
                 let matched_index = matched_count;
                 matched_count += 1;
                 if matched_index >= offset && (limit == 0 || items.len() < limit) {
-                    items.push(cached.list_summary(filters.search_headers));
+                    items.push(cached.list_summary(filters.search_headers.then_some(&**row)));
                 }
                 if stop_after.is_some_and(|threshold| matched_count >= threshold) {
                     exhausted = false;
@@ -2143,12 +2157,13 @@ impl TransactionStore {
 
         let mut hidden_connect_count = 0usize;
         let mut filtered = Vec::new();
-        for cached in summaries.iter().rev() {
+        for (cached, row) in summaries.iter().zip(&inner.entries).rev() {
             if filters.hide_connect
                 && before_sequence.is_none()
                 && cached.summary.method == "CONNECT"
                 && matches_filters(
                     cached,
+                    row,
                     query.as_deref(),
                     method.as_deref(),
                     host.as_deref(),
@@ -2166,6 +2181,7 @@ impl TransactionStore {
             }
             if matches_filters(
                 cached,
+                row,
                 query.as_deref(),
                 method.as_deref(),
                 host.as_deref(),
@@ -2182,6 +2198,12 @@ impl TransactionStore {
             }
         }
         let filtered_total = filtered.len();
+        let in_list = |cached: &CachedSummary| {
+            cached.list_summary(filters.search_headers.then(|| {
+                let number = cached.summary.sequence;
+                &*inner.entries[inner.entries.partition_point(|row| row.sequence < number)]
+            }))
+        };
 
         let items: Vec<TransactionSummary> = if limit == 0 {
             // limit=0 means unlimited
@@ -2189,7 +2211,7 @@ impl TransactionStore {
             filtered
                 .into_iter()
                 .skip(offset)
-                .map(|cached| cached.list_summary(filters.search_headers))
+                .map(|cached| in_list(cached))
                 .collect()
         } else if offset >= filtered_total {
             Vec::new()
@@ -2198,7 +2220,7 @@ impl TransactionStore {
             sort_filtered_records_window(&mut filtered, filters, offset, page_end);
             filtered[offset..page_end]
                 .iter()
-                .map(|cached| cached.list_summary(filters.search_headers))
+                .map(|cached| in_list(cached))
                 .collect()
         };
 
@@ -2449,6 +2471,7 @@ impl TransactionStore {
                 if record.method == "CONNECT"
                     || !matches_filters(
                         &inner.summaries[index],
+                        record,
                         None,
                         None,
                         None,
@@ -2606,6 +2629,7 @@ impl TransactionStore {
                 });
                 if !matches_filters(
                     &inner.summaries[index],
+                    record,
                     None,
                     None,
                     None,
@@ -2876,6 +2900,7 @@ impl TransactionStore {
             });
             if !matches_filters(
                 cached,
+                record,
                 None,
                 None,
                 None,
@@ -4323,9 +4348,10 @@ impl TransactionStore {
                         .before_sequence
                         .is_none_or(|before| cached.summary.sequence < before)
                 })
-                .filter(|(_, cached)| {
+                .filter(|(index, cached)| {
                     matches_filters(
                         cached,
+                        &inner.entries[*index],
                         query.as_deref(),
                         method.as_deref(),
                         host.as_deref(),
@@ -6041,6 +6067,7 @@ fn collect_record_matches(
 
 fn matches_filters<'a>(
     cached: &'a CachedSummary,
+    row: &TransactionRecord,
     query: Option<&str>,
     method: Option<&str>,
     host: Option<&str>,
@@ -6162,7 +6189,7 @@ fn matches_filters<'a>(
     }
 
     if let Some(matcher) = advanced_matcher {
-        if !matcher.matches(cached, filters.search_headers) {
+        if !matcher.matches(cached, filters.search_headers.then_some(row)) {
             return false;
         }
     }
@@ -6171,7 +6198,7 @@ fn matches_filters<'a>(
     let quick = &cached.quick_haystack;
     let is_seen = |unseen: &Unseen| unseen.row(quick, &summary.path).contains(value);
     (quick.contains(value) && filters.unseen.as_ref().is_none_or(is_seen))
-        || (filters.search_headers && cached.lowercase_headers_contain(value))
+        || (filters.search_headers && lowercase_headers_contain(row, value))
         || filters.body_hits.contains(&summary.sequence)
 }
 
@@ -6499,7 +6526,8 @@ impl AdvancedSearchMatcher {
         })
     }
 
-    fn matches(&self, cached: &CachedSummary, search_headers: bool) -> bool {
+    /// `row` is given where its headers are searched too.
+    fn matches(&self, cached: &CachedSummary, row: Option<&TransactionRecord>) -> bool {
         match self {
             Self::Plain {
                 needle,
@@ -6508,10 +6536,10 @@ impl AdvancedSearchMatcher {
             } => {
                 let matched = if *case_sensitive {
                     cached.advanced_haystack.contains(needle)
-                        || (search_headers && cached.header_haystack.contains(needle))
+                        || row.is_some_and(|row| headers_match(row, |it| it.contains(needle)))
                 } else {
                     cached.advanced_haystack_lower.contains(needle)
-                        || (search_headers && cached.lowercase_headers_contain(needle))
+                        || row.is_some_and(|row| lowercase_headers_contain(row, needle))
                 };
                 if *negative {
                     !matched
@@ -6525,17 +6553,18 @@ impl AdvancedSearchMatcher {
                 // that holds them all stays, for a pattern that spans two.
                 let summary = &cached.summary;
                 let request_line = format!("{} {}", summary.method, summary.path);
-                let headers = search_headers.then_some(cached.header_haystack.as_str());
                 let matched = [
                     summary.host.as_str(),
                     &request_line,
                     &summary.path,
                     summary.content_type.as_deref().unwrap_or(""),
                     &cached.advanced_haystack,
-                    headers.unwrap_or(""),
                 ]
                 .into_iter()
-                .any(|text| !text.is_empty() && regex.is_match(text));
+                .any(|text| !text.is_empty() && regex.is_match(text))
+                    || row.is_some_and(|row| {
+                        headers_match(row, |it| !it.is_empty() && regex.is_match(it))
+                    });
                 if *negative {
                     !matched
                 } else {
@@ -6600,7 +6629,8 @@ pub(crate) mod tests {
                 ["G", "H", "I", "J", "K", "L"].map(header).into();
             store.insert(row).await;
         }
-        let text = store.inner.read().await.summaries[0].header_haystack.len();
+        let row = store.newest(|_| true).await.unwrap();
+        let text = row.summary().header_search_text.len();
         for advanced in [false, true] {
             let needle = Some("no such header".to_string());
             let mut filters = ListFilters {
@@ -6664,12 +6694,14 @@ pub(crate) mod tests {
     #[test]
     fn history_size_search_matches_displayed_half_unit_values() {
         for (bytes, displayed) in [(1280, "1.3 KB"), (10752, "11 KB"), (512, "512 B")] {
-            let mut summary = test_record("example.com").summary();
+            let record = test_record("example.com");
+            let mut summary = record.summary();
             summary.request_bytes = 0;
             summary.response_bytes = bytes;
             let cached = CachedSummary::new(summary);
             assert!(matches_filters(
                 &cached,
+                &record,
                 Some(&displayed.to_ascii_lowercase()),
                 None,
                 None,
@@ -6755,13 +6787,15 @@ pub(crate) mod tests {
         let old = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let mut summary = test_record("example.com").summary();
+        let record = test_record("example.com");
+        let mut summary = record.summary();
         summary.started_at = old;
         let cached = CachedSummary::new(summary);
         for since in ["1h", "30m", "2d", "60s", " 1h ", "01h", "2026-01-01"] {
             let cutoff = parse_history_since(since).expect(since);
             assert!(!matches_filters(
                 &cached,
+                &record,
                 None,
                 None,
                 None,

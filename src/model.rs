@@ -968,6 +968,11 @@ impl TransactionRecord {
 
     fn header_search_text(&self) -> String {
         let mut text = String::new();
+        self.add_header_search_text(&mut text);
+        text
+    }
+
+    pub(crate) fn add_header_search_text(&self, text: &mut String) {
         for header in self.request.headers.iter().chain(
             self.response
                 .iter()
@@ -980,7 +985,6 @@ impl TransactionRecord {
             text.push_str(": ");
             text.push_str(&header.value);
         }
-        text
     }
 
     pub fn editable_request(&self) -> EditableRequest {

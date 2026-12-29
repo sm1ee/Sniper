@@ -1,4 +1,5 @@
-//! How often a captured body is copied on its way from the server to the disk.
+//! How often a captured body is copied on its way from the server to the disk,
+//! and how often a row holds its headers.
 //! macOS keeps what a burst of large answers took, so each copy that is held at
 //! the same time as another shows in the memory of Sniper for hours.
 
@@ -11,7 +12,12 @@ use std::{
     time::Duration,
 };
 
-use sniper::{config::AppConfig, proxy::serve_proxy, state::AppState};
+use sniper::{
+    config::AppConfig,
+    proxy::serve_proxy,
+    state::AppState,
+    store::{ListFilters, TransactionStore},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -167,4 +173,27 @@ async fn a_large_answer_is_not_copied_again_and_again() {
     let (asked, _) = since_the_last();
     assert_eq!(asked, 0.0, "bodies asked for by a length alone");
     let _ = std::fs::remove_dir_all(&data_dir);
+
+    // The headers of a row are for as long as its session is open, and a
+    // browser's are more than all the rest of it.
+    let mut row = state
+        .session()
+        .await
+        .store
+        .snapshot(Some(1))
+        .await
+        .remove(0);
+    row.request.headers[0].value = "c".repeat(BODY);
+    let store = TransactionStore::new();
+    let before = HELD.load(Relaxed);
+    store.insert(row).await;
+    let more = HELD.load(Relaxed) - before;
+    assert_eq!(more, 0, "the headers are held once more");
+    let found = |query: &str| ListFilters {
+        query: Some(query.into()),
+        search_headers: true,
+        ..Default::default()
+    };
+    assert_eq!(store.list(&found("ccccc")).await.len(), 1);
+    assert_eq!(store.list(&found("ccccd")).await.len(), 0);
 }
