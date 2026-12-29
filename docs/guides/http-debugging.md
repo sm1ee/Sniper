@@ -477,6 +477,19 @@ found on: `×42` says how many. Press the count, or `→` on the selected row, t
 open them below it, and `←` to close it. The most severe one stands for the row,
 of those the newest. What the agent or you added is never put together.
 
+**Error messages** is what a server says when it fails. How grave one is follows from
+what can be done with it:
+
+| Severity | What was in the response |
+| --- | --- |
+| High | a console that runs code (Werkzeug, Rails, Struts in development mode), or a page with the requests of other visitors (`trace.axd`, ELMAH, the Symfony profiler) |
+| Medium | the page of a framework with the source around the error, a toolbar for developers, a server for development (Vite, webpack, Next.js), a stack trace, or an error of a database or a template engine |
+| Low | an error message with a path of the server in it |
+
+An error that says it could not open a file which the request names is Medium, and the
+finding names the parameter. An article, an issue or an assistant that only shows such a
+text gets no finding, and neither does a page that gives back what the request sent.
+
 **Hide**, or `Delete`, takes a finding that means nothing here out of the list, the
 count and the marks in HTTP; on a closed row, all of them. **Rescan** does not bring
 it back. **⋯ ▸ Hidden** lists the hidden ones, with **Show again**. **Clear
