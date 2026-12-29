@@ -4,7 +4,7 @@
 //! decode to. The evidence is that name, and at most the first signs of the
 //! secret.
 
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{cell::LazyCell, collections::HashMap, ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1009,10 +1009,13 @@ fn password_of_a_file(
     }
     let names = truncate_evidence(body.lines().next().unwrap_or(""), 120);
     let cells = in_a_table(body);
-    let mut rows = HashMap::new();
-    for cell in &cells {
-        *rows.entry(&body[cell.clone()]).or_insert(0) += 1;
-    }
+    let rows = LazyCell::new(|| {
+        let mut rows = HashMap::new();
+        for cell in &cells {
+            *rows.entry(&body[cell.clone()]).or_insert(0) += 1;
+        }
+        rows
+    });
     // A state repeats, and passwords do not. A single row cannot tell, and one
     // word with a number is a state too: `set-2024`.
     let is_a_state = |at: &Range<usize>| {
@@ -1048,9 +1051,14 @@ fn password_of_a_file(
         names,
     );
     // Whatever the order of the rows, which is that of the last sign-in in some.
-    let passwords = cells.iter().filter(|at| !is_a_state(at));
-    let passwords = passwords.map(|at| &body[at.clone()]);
-    Some(finding.about(passwords.filter(|it| is_a_password(it)).min()?))
+    let mut least = &body[first.clone()];
+    for at in &cells {
+        let value = &body[at.clone()];
+        if value < least && is_a_password(value) && !is_a_state(at) {
+            least = value;
+        }
+    }
+    Some(finding.about(least))
 }
 
 /// The fields of a form that have a password already: what shows of each, and
