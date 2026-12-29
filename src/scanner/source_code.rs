@@ -775,8 +775,8 @@ fn is_the_answer(record: &TransactionRecord, body: &str, at: usize) -> bool {
             .next()
             .is_some_and(|it| it.ends_with(".phps"))
         || path.split_once('?').is_some_and(|(_, query)| {
-            let mut names = query.split(['&', '=']);
-            names.any(|it| {
+            query.split('&').any(|it| {
+                let it = it.split('=').next().unwrap_or(it);
                 ["source", "src", "show_source", "view_source", "highlight"].contains(&it)
             })
         })
@@ -1163,6 +1163,8 @@ mod tests {
             // In colours: the whole answer, or what the request asked for.
             ("/a", html, "<code><span style=\"color: #000000\">\n<span style=\"color: #0000BB\">&lt;?php<br /></span></code>", "PHP source code in response"),
             ("/a?source", html, "<p>a</p><pre><code style=\"color: #000000\"><span style=\"color: #0000BB\">&lt;?php\n</span></code></pre>", "PHP source code in response"),
+            // The page of a contest, which shows it with words around it.
+            ("/a?view=source", html, "<p>a</p><pre><code style=\"color: #000000\"><span style=\"color: #0000BB\">&lt;?php\n</span></code></pre>", ""),
             ("/manual/a.php", html, "<p>a</p><pre><code style=\"color: #000000\"><span style=\"color: #0000BB\">&lt;?php\n</span></code></pre>", ""),
             ("/a", html, "<table><c:forEach items=\"${orders}\" var=\"o\"></c:forEach>", "JSP source code in response"),
             ("/a.jsp", html, "<p>Try <%= guess.getHint() %></p>", "JSP source code in response"),

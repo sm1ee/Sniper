@@ -7048,7 +7048,8 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
             // A page about a project quotes these files in its code blocks; the
             // files themselves are served as text.
             if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv")
-                || record.status != Some(200) && detection.product_id == "spring_actuator"
+                || detection.product_id == "spring_actuator"
+                    && (record.status != Some(200) || !actuator_index_says_more(head))
             {
                 continue;
             }
@@ -7141,6 +7142,16 @@ static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLo
     .into()
 });
 
+/// Whether the index of Actuator has more than its links to `health` and
+/// `info`. It has those by default, and they say that the server is up.
+fn actuator_index_says_more(index: &str) -> bool {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""([a-z]+)(?:-[^"]*)?"\s*:\s*\{\s*"href""#).expect("valid link of an index")
+    });
+    LINK.captures_iter(index)
+        .any(|link| !matches!(&link[1], "self" | "health" | "info"))
+}
+
 fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let Some(response) = &record.response else {
         return;
@@ -7176,7 +7187,9 @@ fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>
         return;
     };
     // A health check that is down answers 503, and nothing else does.
-    if record.status == Some(503) && *name != "health" {
+    if record.status == Some(503) && *name != "health"
+        || name.is_empty() && !actuator_index_says_more(head)
+    {
         return;
     }
     let title = format!("Spring Boot Actuator {name} exposed").replace("  ", " ");
@@ -12433,19 +12446,6 @@ mod tests {
         );
     }
 
-    // A 404 page names the URL it could not find: in its text, and in a
-    // breadcrumb's JSON with escaped slashes.
-    fn not_found_page(path: &str) -> String {
-        format!(
-            r#"<p>The requested URL {path} was not found on this server.</p><script type="application/ld+json">{{"@id":"https:\/\/news.example.com{}#breadcrumblist","name":"404 - Page Not Found"}}</script>"#,
-            path.replace('/', "\\/")
-        )
-    }
-
-    #[test]
-    fn rules_do_not_read_the_url_a_not_found_page_repeats() {
-        for path in [
-            "/error_mysql",
     /// A rule of a firewall, a sentence and the example of a configuration name
     /// these files too, and none of them is on this server.
     #[test]
@@ -12561,6 +12561,19 @@ mod tests {
         }
     }
 
+    // A 404 page names the URL it could not find: in its text, and in a
+    // breadcrumb's JSON with escaped slashes.
+    fn not_found_page(path: &str) -> String {
+        format!(
+            r#"<p>The requested URL {path} was not found on this server.</p><script type="application/ld+json">{{"@id":"https:\/\/news.example.com{}#breadcrumblist","name":"404 - Page Not Found"}}</script>"#,
+            path.replace('/', "\\/")
+        )
+    }
+
+    #[test]
+    fn rules_do_not_read_the_url_a_not_found_page_repeats() {
+        for path in [
+            "/error_mysql",
             "/database.sqlite",
             "/.svn/entries",
             "/.DS_Store",
@@ -13977,7 +13990,7 @@ mod tests {
             (
                 "/actuator",
                 "application/json",
-                r#"{"_links":{"self":{"href":"https://example.com/actuator","templated":false}}}"#,
+                r#"{"_links":{"self":{"href":"https://example.com/actuator","templated":false},"env":{"href":"https://example.com/actuator/env","templated":false}}}"#,
                 "Spring Boot Actuator exposed",
                 r#""_links":{"self":{"href":"https://example.com/actuator""#,
             ),
@@ -14075,6 +14088,13 @@ mod tests {
         assert_eq!(found[0].0, "Spring Boot Actuator exposed");
         let index = index.replace("/shop/manage", "/actuator");
         assert_eq!(scan(200, json, &index).len(), 1, "named once");
+        // By default it has these two alone, which say nothing.
+        for at in ["/shop/manage", "/actuator"] {
+            let index = format!(
+                r#"{{"_links":{{"self":{{"href":"https://example.com{at}","templated":false}},"health":{{"href":"https://example.com{at}/health","templated":false}},"health-path":{{"href":"https://example.com{at}/health/{{*path}}","templated":true}},"info":{{"href":"https://example.com{at}/info","templated":false}}}}}}"#
+            );
+            assert_eq!(scan(200, json, &index), [], "{at}");
+        }
 
         let mut headers = http::HeaderMap::new();
         let kind = http::header::CONTENT_TYPE;
@@ -16776,7 +16796,7 @@ mod tests {
         let title = "Spring Boot Actuator exposed";
         let index = |path: &str| {
             let body = format!(
-                r#"{{"_links":{{"self":{{"href":"https://example.com{path}","templated":false}},"health":{{"href":"https://example.com{path}/health","templated":false}}}}}}"#
+                r#"{{"_links":{{"self":{{"href":"https://example.com{path}","templated":false}},"env":{{"href":"https://example.com{path}/env","templated":false}}}}}}"#
             );
             at("example.com", path, json_answer(&body))
         };
