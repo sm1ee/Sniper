@@ -53,6 +53,9 @@ use crate::{
 };
 
 mod addresses;
+mod reaches;
+
+use reaches::Reach;
 
 const MOST_VALUES: usize = 10;
 /// The most requests for the signs in one value.
@@ -120,6 +123,16 @@ struct Input {
 impl Input {
     fn is_number(&self) -> bool {
         !self.value.is_empty() && self.value.bytes().all(|it| it.is_ascii_digit())
+    }
+
+    /// Those of its name: `imageUrl` has two.
+    fn words(&self) -> impl Iterator<Item = String> {
+        static HUMP: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").expect("valid"));
+        let name = self.name.rsplit('.').next().unwrap_or_default();
+        let name = HUMP.replace_all(name, "$1 $2").to_ascii_lowercase();
+        let words = name.split(|it: char| !it.is_ascii_alphabetic());
+        words.map(str::to_string).collect::<Vec<_>>().into_iter()
     }
 
     fn is_id(&self) -> bool {
@@ -271,6 +284,8 @@ pub(crate) struct Plan {
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
     inputs: Vec<Input>,
+    /// What else is tried in each of them.
+    reaches: Vec<Vec<Reach>>,
     /// How many values are more than one check takes.
     left_out: usize,
     /// The captured answer was one to somebody signed out.
@@ -335,6 +350,7 @@ impl CheckInputs {
             request,
             number: captured.sequence,
             sign_in,
+            reaches: inputs.iter().map(Input::reaches).collect(),
             inputs,
             left_out,
             is_signed_out: looks_signed_out(&captured),
@@ -362,13 +378,14 @@ impl Plan {
 
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
-        AS_IT_IS + MOST_FOR_A_VALUE * self.inputs.len() + self.address_sends()
+        let signs = MOST_FOR_A_VALUE * self.inputs.len();
+        AS_IT_IS + signs + self.reach_sends() + self.address_sends()
     }
 
     /// How many go out where nothing reacts.
     fn usual(&self) -> usize {
         let signs = self.inputs.iter().map(Input::usual).sum::<usize>();
-        AS_IT_IS + signs + self.address_sends()
+        AS_IT_IS + signs + self.usual_reach_sends() + self.address_sends()
     }
 
     /// Why it does not go out: the agent sends nothing that can change data, and
@@ -524,6 +541,8 @@ struct Found {
 
 enum Judged {
     Reacts(Box<Found>),
+    /// It is worth to know, and no fault by itself: the words, and the answer.
+    Told(String, Answer),
     Unclear(String),
 }
 
@@ -746,7 +765,10 @@ impl Run {
             }
         };
         let (mut values, mut stopped) = (Vec::new(), None);
-        for input in self.plan.inputs.clone() {
+        // What is proven by itself: no page has to keep still for it.
+        let (mut proven, mut checked) = (Vec::new(), 0);
+        let inputs = self.plan.inputs.clone().into_iter();
+        for (input, reaches) in inputs.zip(self.plan.reaches.clone()) {
             self.asker.doubt = None;
             let name = input.name.clone();
             let (base, word) = (Arc::clone(&base), short());
@@ -758,18 +780,33 @@ impl Run {
                 plain,
             };
             match self.check(&mut asked).await {
-                Ok(Some(judged)) => values.push((name, Some(judged))),
+                Ok(Some(judged)) => values.push((name.clone(), Some(judged))),
                 Ok(None) => {
                     let why = self.asker.by_status.map(str::to_string);
-                    values.push((name, self.asker.doubt.take().or(why).map(Judged::Unclear)));
+                    let judged = self.asker.doubt.take().or(why).map(Judged::Unclear);
+                    values.push((name.clone(), judged));
                 }
                 Err(why) => {
                     stopped = Some(why);
                     break;
                 }
             }
+            let mut reached = Vec::new();
+            let went = self.reaches(&asked, &reaches, &mut reached).await;
+            for judged in reached {
+                match judged {
+                    Judged::Reacts(_) => proven.push((name.clone(), judged)),
+                    _ => values.push((name.clone(), Some(judged))),
+                }
+            }
+            if let Err(why) = went {
+                stopped = Some(why);
+                break;
+            }
+            checked += 1;
         }
-        let is_one = |(_, judged): &(_, _)| matches!(judged, Some(Judged::Reacts(_)));
+        let is_one =
+            |(_, judged): &(_, _)| matches!(judged, Some(Judged::Reacts(_) | Judged::Told(..)));
         let reacts = values.iter().any(is_one);
         let mut last = match stopped {
             Some(_) => Err(NOT_SURE.to_string()),
@@ -780,19 +817,17 @@ impl Run {
             stopped = last.err();
             last = Err(NOT_SURE.to_string());
         }
-        let checked = values.len();
-        let mut called = Vec::new();
         if stopped.is_none() {
             let (found, went) = self.addresses().await;
-            (called, stopped) = (found, went.err());
+            proven.extend(found);
+            stopped = went.err();
         }
         let mut told: Vec<Checked> = Vec::new();
-        // The proof of a call is the call: no page has to keep still for it.
-        let called = called
+        let proven = proven
             .into_iter()
             .map(|(name, it)| (name, Some(it), &Ok(())));
         let values = values.into_iter().map(|(name, it)| (name, it, &last));
-        for (name, judged, last) in values.chain(called) {
+        for (name, judged, last) in values.chain(proven) {
             let mut value = Checked {
                 name,
                 came: Came::Nothing,
@@ -809,7 +844,12 @@ impl Run {
                     (value.came, value.says) = (Came::Reacts, Some(found.says));
                     value.request = id;
                 }
-                (Some(Judged::Reacts(_)), Err(why)) => {
+                (Some(Judged::Told(says, shown_by)), Ok(())) => {
+                    value.request = Some(shown_by.id);
+                    value.number = number_of(&self.asker.sender.session, value.request).await;
+                    (value.came, value.says) = (Came::Reacts, Some(says));
+                }
+                (Some(Judged::Reacts(_) | Judged::Told(..)), Err(why)) => {
                     (value.came, value.says) = (Came::Unclear, Some(why.clone()));
                 }
                 (Some(Judged::Unclear(why)), _) => {
@@ -1296,6 +1336,10 @@ async fn checked(
     });
     if let Some(says) = plan.addresses() {
         answer["addresses"] = says.into();
+    }
+    let tries = plan.tries();
+    if !tries.is_empty() {
+        answer["tries"] = tries.into();
     }
     if asked.preview {
         answer["preview"] = true.into();

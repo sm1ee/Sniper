@@ -98,8 +98,10 @@ works.
   where the two get something else is it a way through.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
-  text answers the first in another way than the second. With OAST on, a value that can
-  be an address goes out with one at the OAST server, and a callback shows the call.
+  text answers the first in another way than the second. Where a value is read as a
+  path, `/etc/passwd` is asked for, and the file in the answer is the proof. With OAST
+  on, a value that can be an address goes out with one at the OAST server, and a
+  callback shows the call.
 - `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
   go out in one request, and a group that is answered in another way is halved until
   one is left. A made-up name beside it shows that any name does not do the same.

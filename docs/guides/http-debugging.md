@@ -874,7 +874,8 @@ sniper-cli access around --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, and at most 16 for each value. The host has to be in Scope.
+many requests go out: three, at most 16 for each value, and more for a value that is tried
+as a path. The host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords and tokens against forgery are left out. For each
@@ -888,6 +889,7 @@ value **Check** sends, one after the other:
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
 | `<`, `"` and `'` | They come back in the page unescaped |
+| `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
 | An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
 
 A value that reacts is asked again with other signs, and has to react in the same way
@@ -897,6 +899,15 @@ out as it is once more, up to eight times after a reaction. Then the value is in
 statuses, **Retest** works too, and a later check that finds the fault again puts
 **Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
 written.
+
+A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
+says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up
+folder go in front of the name. Only where the server reads the value as a path does the
+check ask for `/etc/passwd`, or for `win.ini` where a backslash parts folders too: with
+`../`, from the root, with `....//`, with `../` encoded once more, and with `file://`.
+That is at most 11 requests. The text of the file in an answer is a High finding, unless a
+folder that does not exist gives it too. Without the file, the dialog says that the value
+is read as a path, and nothing is written.
 
 An address goes out in place of a value that is a URL or a host name, or whose name
 says so, such as `url`, `imageUrl` or `webhook`. That is one request, or two where the
@@ -914,8 +925,8 @@ OAST**, with the request that caused it. **Retest** cannot check such a finding:
 by itself. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503
 ends the check, and so do three requests in a row without an answer.
 
-Each request of a POST, PUT, PATCH or DELETE can change data, up to 163 times, or 184
-with addresses. The dialog says so before you press **Check**.
+Each request of a POST, PUT, PATCH or DELETE can change data. The dialog says so, and how
+often it goes out, before you press **Check**.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run

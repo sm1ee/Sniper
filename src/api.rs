@@ -14393,10 +14393,11 @@ mod tests {
         assert!(text.contains("Nothing reacted."), "{text}");
         assert_eq!(it.last_step().1.as_deref(), Some("history"));
 
-        // The OAST server hears of the request too, so the card names it.
+        // The OAST server hears of the request too, so the card names it, and a
+        // file of the server is asked for.
         let oast = "https://oast.example.com";
         session.oast.pretend_interactsh(oast, &"c".repeat(20)).await;
-        let mut record = test_replay_response_record("/get?url=https://example.com/", 200);
+        let mut record = test_replay_response_record("/get?url=https://example.com/&lang=en", 200);
         (record.id, record.host) = (Uuid::new_v4(), host.to_string());
         record.scheme = "http".to_string();
         record.request.headers.clear();
@@ -14404,8 +14405,9 @@ mod tests {
         session.store.insert(record).await;
         let card = it.asked("POST", path, asked(&id), super::Answer::Skip);
         let (_, detail, ..) = card.await;
-        let says = "url: also with an address at the OAST server oast.example.com, and 10 \
-                    seconds for its callbacks\nAt most 21 requests, one after the other";
+        let says = "lang: also as a path, up to /etc/passwd or win.ini\n\
+                    url: also with an address at the OAST server oast.example.com, and 10 \
+                    seconds for its callbacks\nAt most 48 requests, one after the other";
         assert!(detail.ends_with(says), "{detail}");
 
         let scope = crate::runtime::RuntimeSettingsUpdate {

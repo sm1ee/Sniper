@@ -117,6 +117,12 @@ test("it says where an address goes, or that none does, also beside the result",
   assert.deepEqual(it.lines(), ["GET /search: q, sort, page", addresses, "Nothing reacted."]);
 });
 
+test("it says what else is tried in which values, a line for each", async () => {
+  const tries = ["file: also as a path, up to /etc/passwd or win.ini"], addresses = "url: also with an address";
+  const it = await dialog(() => ({ ...plan, tries, says: "Nothing reacted.", values: [] }), () => ({ ...plan, tries, addresses }));
+  assert.deepEqual(it.lines().slice(1, 3), [...tries, addresses]);
+});
+
 test("what is unclear for one reason is said once", async () => {
   const why = "the page changes by itself";
   const values = plan.values.map((name) => ({ name, came: "unclear", says: why }));

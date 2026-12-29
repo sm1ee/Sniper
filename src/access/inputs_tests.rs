@@ -18,18 +18,18 @@ use super::{
     *,
 };
 use crate::{
-    model::{HeaderRecord, INPUTS_NOTE},
+    model::{HeaderRecord, MessageRecord, INPUTS_NOTE},
     runtime::RuntimeSettingsUpdate,
 };
 
 /// What a page answers to a value, and to which request in a row.
-type Page = fn(&str, usize) -> Response;
+pub(super) type Page = fn(&str, usize) -> Response;
 
 pub(super) fn page(body: String) -> Response {
     Html(format!("<title>Shop</title><main>{body}</main>")).into_response()
 }
 
-fn status(status: u16, body: &str) -> Response {
+pub(super) fn status(status: u16, body: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap();
     (status, body.to_string()).into_response()
 }
@@ -58,6 +58,9 @@ fn between_quotes(text: &str, quote: char) -> Option<String> {
     let is_closed = !text.replace(&two, "").contains(quote);
     is_closed.then(|| text.replace(&two, &quote.to_string()))
 }
+
+pub(super) const ACCOUNTS: &str =
+    "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n";
 
 fn sql_error() -> Response {
     status(
@@ -117,7 +120,7 @@ fn other_app(id: &str) -> Response {
     }
 }
 
-async fn serve(page: Page) -> App {
+pub(super) async fn serve(page: Page) -> App {
     let asked = Arc::new(AtomicUsize::new(0));
     let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: Bytes| {
         let at = asked.fetch_add(1, Ordering::SeqCst);
@@ -170,9 +173,31 @@ pub(super) async fn run_as(
     }
 }
 
+/// The captured answer is that to this request in a row.
+const CAPTURED: usize = 999;
+
+/// A request of a browser, with what the page answered to it.
+pub(super) async fn browsed(app: &App, path: &str, page: Page) -> Uuid {
+    let id = app.walk(path, &[("cookie", ADA)]).await;
+    let query = path.split_once('?').map_or("", |it| it.1);
+    let q = form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "q");
+    let (parts, body) = page(&q.unwrap().1, CAPTURED).into_parts();
+    let body = axum::body::to_bytes(body, 4096).await.unwrap();
+    let mut record = app.session.store.get(id).await.unwrap();
+    (record.id, record.status) = (Uuid::new_v4(), Some(parts.status.as_u16()));
+    let answer = MessageRecord::from_headers_and_body(&parts.headers, &body, body.len());
+    record.response = Some(answer);
+    let id = record.id;
+    app.session.store.insert(record).await;
+    id
+}
+
 /// What a check of `path` says, and that it kept to what it counted.
 async fn says(app: &App, path: &str) -> (String, Vec<String>) {
-    let id = app.walk(path, &[("cookie", ADA)]).await;
+    says_of(app, app.walk(path, &[("cookie", ADA)]).await).await
+}
+
+pub(super) async fn says_of(app: &App, id: Uuid) -> (String, Vec<String>) {
     let planned = run(app, id, json!({ "preview": true })).await.unwrap()["planned"].clone();
     let before = app.sent().await.len();
     let answer = run(app, id, json!({})).await.unwrap();
@@ -466,7 +491,7 @@ async fn nothing_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let moves = "1 value unclear: the page changes by itself.";
-    let cases: [(&str, &str, Page, &str); 19] = [
+    let cases: [(&str, &str, Page, &str); 27] = [
         (
             "a search that echoes",
             "/search?q=shoe",
@@ -619,13 +644,90 @@ async fn nothing_is_written_in_doubt() {
         (
             "it signs out",
             "/a?q=shoe",
-            |_, _| axum::response::Redirect::to("/login").into_response(),
+            |_, at| match at {
+                CAPTURED => page("Shoe".to_string()),
+                _ => axum::response::Redirect::to("/login").into_response(),
+            },
             "Stopped: Looks signed out.",
+        ),
+        (
+            "a file that nobody asks for",
+            "/file?q=invoice.pdf",
+            |_, _| page("Invoice 7".to_string()),
+            nothing,
+        ),
+        (
+            "the name of a file without its folder",
+            "/file?q=invoice.pdf",
+            |q, _| match q.rsplit(['/', '\\']).next() {
+                Some("invoice.pdf") => page("Invoice 7".to_string()),
+                _ => status(404, "nothing"),
+            },
+            nothing,
+        ),
+        (
+            "a list of allowed files",
+            "/file?q=mail/welcome",
+            |q, _| match q {
+                "mail/welcome" => page("Welcome".to_string()),
+                _ => status(404, &format!("There is no {q}")),
+            },
+            nothing,
+        ),
+        (
+            "a filter in front of ../",
+            "/file?q=invoice.pdf",
+            |q, _| match percent_decode(q) {
+                it if it.contains("..") || it.contains("etc/passwd") => status(403, "Blocked"),
+                it if it.trim_start_matches("./") == "invoice.pdf" => page("Invoice 7".into()),
+                _ => status(404, "nothing"),
+            },
+            nothing,
+        ),
+        // It steps over the signs, and a word more finds nothing.
+        (
+            "a search for a file",
+            "/file?q=invoice.pdf",
+            |q, _| {
+                let words = q.split(|it: char| !it.is_ascii_alphanumeric());
+                let words: Vec<_> = words.filter(|it| !it.is_empty()).collect();
+                page(match &words[..] {
+                    ["invoice", "pdf"] => format!("{}: 1 result", escaped(q)),
+                    _ => format!("{}: no results", escaped(q)),
+                })
+            },
+            nothing,
+        ),
+        (
+            "a page about the file",
+            "/wiki?q=mail/welcome",
+            |q, _| match q {
+                _ if percent_decode(q).contains("passwd") => page(format!("<pre>{ACCOUNTS}</pre>")),
+                "mail/welcome" | "mail/./welcome" => page("Welcome".to_string()),
+                _ => status(404, "nothing"),
+            },
+            nothing,
+        ),
+        (
+            "a page about the file, for whatever has ../ in it",
+            "/wiki?q=mail/welcome",
+            |q, _| match q.contains("..") {
+                true => page(format!("<pre>{ACCOUNTS}</pre>")),
+                false if q.ends_with("/welcome") && q.len() < 15 => page("Welcome".to_string()),
+                false => status(404, "nothing"),
+            },
+            nothing,
+        ),
+        (
+            "a file that counts its visitors",
+            "/file?q=invoice.pdf",
+            |_, at| page(clock(at)),
+            moves,
         ),
     ];
     for (what, path, page, expected) in cases {
         let app = serve(page).await;
-        let (told, reacted) = says(&app, path).await;
+        let (told, reacted) = says_of(&app, browsed(&app, path, page).await).await;
         assert!(reacted.is_empty(), "{what}: {reacted:?}");
         assert_eq!(told, expected, "{what}");
         assert!(listed(&app).await.is_empty(), "{what}");
@@ -633,7 +735,7 @@ async fn nothing_is_written_in_doubt() {
 }
 
 /// A request with a body, as a browser would have sent it.
-async fn post(app: &App, method: &str, kind: &'static str, body: &str) -> Uuid {
+pub(super) async fn post(app: &App, method: &str, kind: &'static str, body: &str) -> Uuid {
     let id = app.walk("/search", &[("content-type", kind)]).await;
     let mut record = app.session.store.get(id).await.unwrap();
     (record.id, record.method) = (Uuid::new_v4(), method.to_string());

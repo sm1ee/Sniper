@@ -65,9 +65,6 @@ impl Input {
             let host = r"localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-z0-9_-]+\.)+[a-z]{2,}";
             Regex::new(&format!(r"(?i)^(?:{host})(?::\d{{1,5}})?(?:/\S*)?$")).expect("valid")
         });
-        // `imageUrl`
-        static HUMP: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").expect("valid"));
         if self.part == Part::Path {
             return &[];
         }
@@ -83,10 +80,7 @@ impl Input {
             return form;
         }
         // `image=a.png` looks like a host too, so the name comes first.
-        let name = self.name.rsplit('.').next().unwrap_or_default();
-        let name = HUMP.replace_all(name, "$1 $2").to_ascii_lowercase();
-        let mut words = name.split(|it: char| !it.is_ascii_alphabetic());
-        match words.any(|it| WORDS.contains(&it)) {
+        match self.words().any(|it| WORDS.contains(&&*it)) {
             true => &[Form::Url("https://"), Form::Host],
             false if HOST.is_match(&value) => &[Form::Host],
             false => &[],

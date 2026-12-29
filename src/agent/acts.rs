@@ -1360,15 +1360,16 @@ async fn check_inputs(
         return Err(why);
     }
     let request = line(&plan.request.request, None);
+    let more = plan.tries().into_iter().chain(plan.addresses());
+    let more: String = more.map(|it| it + "\n").collect();
     let mut act = Act::asks(
         format!("Check inputs at {}?", plan.place),
         "Send",
         format!("Checked the inputs of {}", short(&request, 200)),
     )
     .detail(format!(
-        "{request}\n{}\n{}At most {}, one after the other",
+        "{request}\n{}\n{more}At most {}, one after the other",
         plan.names().join(", "),
-        plan.addresses().map_or(String::new(), |it| it + "\n"),
         count_of(plan.sends(), "request")
     ))
     .on("history")
