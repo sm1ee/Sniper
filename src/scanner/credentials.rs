@@ -393,8 +393,9 @@ fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFindin
 /// The code or the link that proves who has the phone or the address, in the
 /// answer to whoever asked for it.
 fn one_time(record: &TransactionRecord, body: &str) -> Option<ScannerFinding> {
+    // Not `/certificates`: a document has a number too.
     static OF_A_CODE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)otp|sms|verif|2fa|mfa|passcode|forgot|reset|(?:^|[/_-])cert")
+        Regex::new(r"(?i)otp|sms|verif|2fa|mfa|passcode|forgot|reset|(?:^|[/_-])cert(?:[^i]|$|ification|ify)")
             .expect("valid path")
     });
     let mut left = MOST_SEARCHED;
@@ -858,6 +859,12 @@ mod tests {
                 r#"{"id":7,"smsCode":"4829"}"#.to_string(),
             ),
             (
+                "/certification/send",
+                phone,
+                r#"{"certNo":"482913"}"#.to_string(),
+            ),
+            ("/member/cert", phone, r#"{"certNum":"482913"}"#.to_string()),
+            (
                 "/password/forgot",
                 phone,
                 format!(r#"{{"resetToken":"{token}"}}"#),
@@ -908,6 +915,13 @@ mod tests {
             // The approval of a card, and a meeting.
             ("/v1/payments/7", "", r#"{"authNo":"482913","card":"****"}"#),
             ("/v1/meetings/7", "", r#"{"passcode":"482913"}"#),
+            // The number of a document.
+            (
+                "/api/certificates?page=1",
+                "",
+                r#"{"items":[{"id":7,"certNo":"20240017"}]}"#,
+            ),
+            ("/api/certificate/7", "", r#"{"certNo":"20240017"}"#),
             (
                 "/v1/settings",
                 "",
