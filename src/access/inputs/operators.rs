@@ -1,6 +1,8 @@
 //! Whether a value can be an operator of a document database. An app that hands on
 //! the JSON that it got, or `email[$ne]=` of a form, which Express and PHP read as an
-//! object, asks its database for each row that does not have the value.
+//! object, finds each row that does not have the value. What goes out is `$eq` alone,
+//! which finds what the captured value does: whatever the request does, it does it to
+//! no more than that.
 
 use super::*;
 use crate::{access::params::ACTS, sign_ins::signs_in_on};
@@ -156,9 +158,9 @@ const CHANGES_NOTHING: [&str; 16] = [
 ];
 
 impl CheckInputs {
-    /// Whether an operator can go out. It means many rows, so only where all that the
-    /// request says is known to read, or to sign in: no list of what deletes, blocks or
-    /// sends is ever complete.
+    /// Whether an operator can go out. An app that wants a text can drop the filter for an
+    /// object, and then it finds each row. So only where all that the request says is known
+    /// to read, or to sign in: no list of what deletes, blocks or sends is ever complete.
     pub(super) fn takes_operators(request: &EditableRequest) -> bool {
         let (parts, Some(said)) = (parts(request), said(request)) else {
             return false;
@@ -316,7 +318,8 @@ fn leads(part: &str) -> bool {
 }
 
 impl Input {
-    /// The request with an operator in place of the value, and how that is written.
+    /// The request with an operator in place of the value, and how that is written: the
+    /// value can be long, and somebody's name.
     fn operator(
         &self,
         request: &AtOnceRequest,
@@ -329,14 +332,15 @@ impl Input {
             Part::Json => {
                 let written = serde_json::json!({ sign: value }).to_string();
                 text.replace_range(at.start - 1..at.end + 1, &written);
-                written
+                format!("{{\"{sign}\":…}}")
             }
             _ => {
                 let name = format!("[{sign}]");
-                text.replace_range(at.clone(), value);
+                let plain = |it: u8| it.is_ascii_alphanumeric() || b"-._~".contains(&it);
+                text.replace_range(at.clone(), &percent_encode(value, plain));
                 let encoded = percent_encode(&name, |it| it.is_ascii_alphanumeric());
                 text.insert_str(at.start - 1, &encoded);
-                format!("{}{name}={value}", self.name)
+                format!("{}{name}=…", self.name)
             }
         };
         asks.request.normalize_content_length();
@@ -345,21 +349,21 @@ impl Input {
 }
 
 impl Run {
-    /// Whether `$ne` finds what a wrong value does not.
+    /// Whether `$eq` finds with the captured value what a wrong value does not.
     pub(super) async fn operator(&mut self, asked: &mut Asked) -> Result<Option<Judged>, Ended> {
         let by_status = self.asker.by_status;
-        let judged = self.not_equal(asked).await;
+        let judged = self.equal(asked).await;
         self.asker.by_status = by_status;
         judged
     }
 
-    async fn not_equal(&mut self, asked: &mut Asked) -> Result<Option<Judged>, Ended> {
+    async fn equal(&mut self, asked: &mut Asked) -> Result<Option<Judged>, Ended> {
         let (input, request) = (asked.input.clone(), self.plan.request.clone());
-        let word = asked.word.clone();
-        let echo = echo(&["$ne", "$zz", "$eq", &word]);
-        let (attack, written) = input.operator(&request, "$ne", "");
+        let (word, value) = (asked.word.clone(), &input.value);
+        let echo = echo(&["$zz", "$eq", &word]);
+        let (attack, written) = input.operator(&request, "$eq", value);
         // An app that takes any object, or none, answers one of no database in the same way.
-        let (other, _) = input.operator(&request, "$zz", "");
+        let (other, _) = input.operator(&request, "$zz", value);
         let Some(shown) = self.asker.send(&attack).await? else {
             return Ok(None);
         };
@@ -402,13 +406,13 @@ impl Run {
         let (severity, why) = match signs_in(&request.request) {
             true => (
                 Severity::High,
-                "The app hands the value to its database as it came, so an operator signs in \
-                 without the value.",
+                "The app hands the value to its database as it came, so an operator such \
+                 as $ne signs in without it.",
             ),
             false => (
                 Severity::Medium,
-                "The app hands the value to its database as it came, so an operator finds what \
-                 has another value.",
+                "The app hands the value to its database as it came, so an operator such \
+                 as $ne finds what has another value.",
             ),
         };
         let title = format!("{} takes an operator", input.name);

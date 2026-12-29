@@ -81,7 +81,7 @@ async fn told(app: &App, id: Uuid) -> (String, Vec<String>) {
 #[tokio::test]
 async fn an_operator_that_a_database_reads_is_told() {
     let json: (&str, &str, &str) = ("POST", "application/json", LOGIN);
-    let cases: [(&str, (&str, &str, &str), &str, Shop, &str, Severity); 6] = [
+    let cases: [(&str, (&str, &str, &str), &str, Shop, &str, Severity); 5] = [
         (
             "a sign-in that gives a new token each time",
             json,
@@ -90,7 +90,7 @@ async fn an_operator_that_a_database_reads_is_told() {
                 Some(who) => Json(json!({ "user": who, "token": token(at) })).into_response(),
                 None => status(401, "Wrong email or password"),
             },
-            r#"email takes an operator: {"$ne":""} gives 200, a wrong value 401"#,
+            r#"email takes an operator: {"$eq":…} gives 200, a wrong value 401"#,
             Severity::High,
         ),
         (
@@ -101,7 +101,7 @@ async fn an_operator_that_a_database_reads_is_told() {
                 Some(_) => Json(json!({ "ok": true, "token": token(at) })).into_response(),
                 None => Json(json!({ "ok": false, "error": "Wrong" })).into_response(),
             },
-            r#"email takes an operator: {"$ne":""} gives another answer than a wrong value"#,
+            r#"email takes an operator: {"$eq":…} gives another answer than a wrong value"#,
             Severity::High,
         ),
         (
@@ -112,7 +112,7 @@ async fn an_operator_that_a_database_reads_is_told() {
                 Some(_) => leads(&format!("/home?s={}", token(at))),
                 None => leads("/login?failed=1"),
             },
-            "email takes an operator: email[$ne]= gives another answer than a wrong value",
+            "email takes an operator: email[$eq]=… gives another answer than a wrong value",
             Severity::High,
         ),
         (
@@ -126,7 +126,7 @@ async fn an_operator_that_a_database_reads_is_told() {
                 Some(it) => Json(json!({ "email": it })).into_response(),
                 None => status(404, "Nobody"),
             },
-            "email takes an operator: email[$ne]= gives 200, a wrong value 404",
+            "email takes an operator: email[$eq]=… gives 200, a wrong value 404",
             Severity::Medium,
         ),
         // The error goes out as an answer without a user.
@@ -139,22 +139,7 @@ async fn an_operator_that_a_database_reads_is_told() {
                 let found: Vec<_> = EMAILS.iter().filter(is_it).collect();
                 Json(json!({ "users": found })).into_response()
             },
-            "email takes an operator: email[$ne]= gives another answer than a wrong value",
-            Severity::Medium,
-        ),
-        // Who has signed in once is known by nobody, and the captured value was wrong.
-        (
-            "the captured request had no answer either",
-            ("GET", "text/plain", ""),
-            "/users?email=carol@example.com",
-            |got, _| match EMAILS
-                .iter()
-                .find(|it| meets(&got["email"], it) == Ok(true))
-            {
-                Some(it) => Json(json!({ "email": it })).into_response(),
-                None => status(404, "Nobody"),
-            },
-            "email takes an operator: email[$ne]= gives 200, a wrong value 404",
+            "email takes an operator: email[$eq]=… gives another answer than a wrong value",
             Severity::Medium,
         ),
     ];
@@ -192,7 +177,7 @@ async fn no_operator_is_told_in_doubt() {
         let object = got["email"].as_object()?;
         object.keys().next().map(|it| &**it)
     }
-    let cases: [(&str, Shop); 14] = [
+    let cases: [(&str, Shop); 15] = [
         ("it makes a text of what it gets", |got, _| {
             found(got["email"] == EMAILS[1])
         }),
@@ -222,6 +207,10 @@ async fn no_operator_is_told_in_doubt() {
         ("a filter that leads away", |got, _| match operator(got) {
             Some("$ne" | "$eq" | "$gt") => leads("/blocked"),
             _ => found(got["email"] == EMAILS[1]),
+        }),
+        ("it takes whatever the object has", |got, _| {
+            let inner = got["email"].as_object().and_then(|it| it.values().next());
+            found(inner.unwrap_or(&got["email"]) == EMAILS[1])
         }),
         ("it fails with each operator", |got, _| {
             match operator(got) {
@@ -294,8 +283,9 @@ async fn goes_out(
 
 const JSON: &str = "application/json";
 
-// `$ne` means each row but one, so such a request can delete them all. No list of what a
-// request can do is ever complete: these end in a word that nobody knows too.
+// An app that wants a text can drop the filter for an object, and then such a request
+// deletes every row. No list of what a request can do is ever complete: some of these
+// have a word that nobody knows.
 #[tokio::test]
 async fn no_operator_goes_out_where_it_can_change_more_than_one_row() {
     let id = r#"{"id":"b7"}"#;
@@ -501,7 +491,7 @@ async fn the_requests_for_it_are_counted() {
         let sign = asks.matches(['\'', '"', '\\']).count();
         match () {
             () if sign > 0 => status(500, &"no ".repeat(sign)),
-            () if asks.ends_with(['/', '=']) && asks.contains("$ne") => page("All".into()),
+            () if asks.ends_with("[$eq]=1002") => page("All".into()),
             () if asks.ends_with("/1002") || asks == "/items?q=1002" => page(String::new()),
             () => page("None".into()),
         }
@@ -517,4 +507,28 @@ async fn the_requests_for_it_are_counted() {
         (most + 1..=most + 1 + IF_IT_MOVES).contains(&sent),
         "{answer}"
     );
+}
+
+// Whatever a request does, `$eq` does it to what the captured one named.
+#[tokio::test]
+async fn no_operator_finds_more_than_the_captured_request() {
+    let shop: Shop = |got, _| {
+        let found = EMAILS
+            .iter()
+            .filter(|it| meets(&got["email"], it) == Ok(true));
+        Json(json!({ "users": found.collect::<Vec<_>>() })).into_response()
+    };
+    for (path, body) in [
+        ("/api/login", LOGIN),
+        ("/users/search", r#"{"email":"bob@example.com"}"#),
+    ] {
+        let app = serve(shop).await;
+        let id = asks(&app, "POST", path, JSON, body).await;
+        let (says, reacted) = told(&app, id).await;
+        assert_eq!(reacted.len(), 1, "{path}: {says}");
+        for (row, _) in app.sent().await {
+            let answer = row.response.unwrap().body_preview;
+            assert!(!answer.contains(EMAILS[0]), "{path}: {answer}");
+        }
+    }
 }
