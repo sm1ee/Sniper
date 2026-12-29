@@ -801,7 +801,8 @@ write and say 200, and some do it and say 404. **Check change…**, in the menu 
 Type the values to send in the Replay tab. **Send as** is a sign-in saved for the
 host, **Signed out**, or **As written** for a field you added yourself, such as
 `is_admin`. **Look at** is a GET that shows the thing: the newest ones in HTTP of the
-same path, then of the path above. Those of the account in **Send as** are not listed:
+same path, then of the path above. For a mutation of GraphQL it is a query of the same
+address, by its name. Those of the account in **Send as** are not listed:
 what it could see before says nothing of what is somebody else's. When there is none,
 open the page that shows it.
 
@@ -828,7 +829,7 @@ sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
 sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 ```
 
-`--dry-run` lists the GETs to look at. Without `--look` it is the first of them.
+`--dry-run` lists the requests to look at. Without `--look` it is the first of them.
 
 ### Trying ways around a 403
 

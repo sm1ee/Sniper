@@ -183,7 +183,7 @@ impl App {
     }
 
     /// The same for a request of GraphQL.
-    async fn ask_graphql(&self, asks: Value, headers: &[(&'static str, &str)]) -> Uuid {
+    pub(super) async fn ask_graphql(&self, asks: Value, headers: &[(&'static str, &str)]) -> Uuid {
         let id = self.walk("/", headers).await;
         let mut record = self.session.store.get(id).await.unwrap();
         record.id = Uuid::new_v4();

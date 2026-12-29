@@ -121,6 +121,13 @@ test("it starts with another account than the request's, and with a look at what
   assert.equal(it.asked.at(-1)[1].signed_out, true);
 });
 
+// All of GraphQL has one path.
+test("a query of GraphQL is offered by its name", async () => {
+  const look = { request: "r5", number: 5, path: "/graphql", operation: "query Member", owner: "user A" };
+  const it = await dialog(() => changed, () => ({ ...plan({}), looks: [look] }));
+  assert.deepEqual(it.choices(it.look), ["#5 query Member · user A"]);
+});
+
 test("the write goes out once, and what it changed opens and becomes a finding", async () => {
   const it = await dialog(() => changed);
   await it.submit();
@@ -185,7 +192,7 @@ test("only a change is offered as a finding, and what did not go out can be sent
 });
 
 test("without a GET that shows it nothing goes out, and a closed dialog ends the check", async () => {
-  const nothing = "HTTP has no GET that shows this. Open the page that does, then try again.";
+  const nothing = "HTTP has no request that reads this. Open the page that does, then try again.";
   const none = await dialog(() => changed, () => ({ accounts: [], planned: 5, looks: [], no_look: nothing }));
   assert.equal(none.as.value, "written");
   assert.equal(none.says().textContent, nothing);
@@ -230,7 +237,7 @@ test("after Stop the window says what went, and the write goes again only if it 
 
 // It said that HTTP has no GET of it, beside those that the choice before had.
 test("an account that would look at its own is told to choose another", async () => {
-  const own = "HTTP has only user A's own GETs of this. Send it as another account.";
+  const own = "HTTP has only user A's own requests that read this. Send it as another account.";
   const it = await dialog(() => changed, (asked) => {
     const all = plan(asked);
     return asked.as === "user A" ? { ...all, looks: [], no_look: own } : { ...all, no_look: null };

@@ -37,7 +37,17 @@ async fn shop(
     let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
     let done = || Json(json!({ "ok": true })).into_response();
     let queued = || (StatusCode::ACCEPTED, Json(json!({ "queued": true }))).into_response();
+    if path == "/graphql" && !body.contains("mutation") {
+        let role = match shop.changed.get(&path) {
+            _ if cookie != Some(ADA) => return refused(StatusCode::UNAUTHORIZED),
+            Some(1..) => "ADMIN",
+            _ => "MEMBER",
+        };
+        let member = json!({ "id": 7, "role": role, "views": at });
+        return Json(json!({ "data": { "member": member } })).into_response();
+    }
     if method != Method::GET {
+        let is_admin = body.contains("ADMIN");
         shop.writes.push((path.clone(), body));
         shop.is_seen = false;
         let of = path.trim_end_matches("/cancel").to_string();
@@ -45,6 +55,7 @@ async fn shop(
         let (does, answer) = match &*of {
             "/orders/asks" => (false, refused(StatusCode::FORBIDDEN)),
             "/orders/says" => (false, done()),
+            "/graphql" => (is_admin, done()),
             "/orders/queue" => (true, queued()),
             "/orders/never" => (false, queued()),
             "/orders/lies" => (true, refused(StatusCode::NOT_FOUND)),
@@ -398,6 +409,70 @@ async fn a_token_of_the_owner_leaves_a_refusal_unclear() {
     assert_eq!(answer["verdict"], "changed", "{answer}");
 }
 
+/// All of GraphQL is a POST to one path, so that no GET shows what a mutation does.
+#[tokio::test]
+async fn a_query_of_graphql_shows_what_a_mutation_does() {
+    let (app, _) = app().await;
+    let ada = [("cookie", ADA)];
+    let member = |id: usize| {
+        json!({
+            "query": "query Member($id: ID!) { member(id: $id) { id role } }",
+            "variables": { "id": id },
+        })
+    };
+    let orders = json!({ "query": "query Orders { orders { id } }" });
+    app.ask_graphql(member(8), &ada).await;
+    let orders = app.ask_graphql(orders, &ada).await;
+    // The page asks for one thing again and again, and for another one of its kind.
+    app.ask_graphql(member(7), &ada).await;
+    let eight = app.ask_graphql(member(8), &ada).await;
+    let seven = app.ask_graphql(member(7), &ada).await;
+    let set = |role: &str| {
+        json!({
+            "query": "mutation Set($id: ID!, $role: Role!) { setRole(id: $id, role: $role) }",
+            "variables": { "id": 7, "role": role },
+        })
+    };
+    app.ask_graphql(set("MEMBER"), &ada).await;
+    app.ask_graphql(member(7), &[]).await;
+
+    let mut asked = asks(&app, "POST", "/graphql", set("MEMBER"));
+    (asked["as"], asked["preview"]) = ("bob".into(), true.into());
+    let answer = run(&app, asked.clone()).await.unwrap();
+    let looks = answer["looks"].as_array().unwrap().iter();
+    let looks: Vec<_> = looks
+        .map(|it| (it["request"].clone(), it["operation"].clone()))
+        .collect();
+    let looks_at = |id: Uuid, name: &str| (json!(id), json!(name));
+    // Then the GETs of the path above.
+    assert_eq!(
+        looks[..3],
+        [
+            looks_at(seven, "query Member"),
+            looks_at(eight, "query Member"),
+            looks_at(orders, "query Orders")
+        ]
+    );
+    // It is none for a path below that of GraphQL.
+    asked["request"]["path"] = "/graphql/7".into();
+    let below = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(below["looks"], json!([]));
+
+    // The text of the mutation stands in no answer, but its values do.
+    let stood = "Every value sent stood there before. Type another value.";
+    let role = json!([{ "at": "data.member.role", "old": "\"MEMBER\"", "new": "\"ADMIN\"" }]);
+    for (sent, verdict, why, changes) in [
+        ("MEMBER", "unclear", json!(stood), json!([])),
+        ("ADMIN", "changed", Value::Null, role),
+    ] {
+        let mut asked = asks(&app, "POST", "/graphql", set(sent));
+        asked["as"] = "bob".into();
+        let answer = run(&app, asked).await.unwrap();
+        let is = (&answer["verdict"], &answer["why"], &answer["changes"]);
+        assert_eq!(is, (&json!(verdict), &why, &changes), "{sent}");
+    }
+}
+
 #[tokio::test]
 async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     let (app, shop) = app().await;
@@ -436,7 +511,7 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     let mut own = asked.clone();
     own["request"]["path"] = "/carts/7".into();
     own["as"] = "ada".into();
-    let alone = "HTTP has only ada's own GETs of this. Send it as another account.";
+    let alone = "HTTP has only ada's own requests that read this. Send it as another account.";
     let answer = run(&app, own.clone()).await.unwrap();
     assert_eq!(
         (looks(&answer), &answer["no_look"]),

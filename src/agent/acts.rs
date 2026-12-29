@@ -1294,7 +1294,10 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     }
     let owner = look.owner.iter().map(|name| format!(" as {name}"));
     detail += &format!(
-        "Looks at GET {}{}{}, twice before and at most twice after",
+        "Looks at {} {}{}{}, twice before and at most twice after",
+        look.operation
+            .as_deref()
+            .map_or("GET".into(), |it| cut(it, 200)),
         plan.place,
         cut(&look.path, VALUE),
         owner.collect::<String>(),

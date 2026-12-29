@@ -1,11 +1,17 @@
 //! Check change: whether a request that can change something does so when
 //! another account sends it. What the server answers proves nothing: some say
-//! 200 and do nothing, and some say 404 and do it. So a GET that shows the thing
-//! goes out as its owner, twice before the write and once after it, and what
-//! differs by then tells. Where nothing does it goes out again, a moment later.
+//! 200 and do nothing, and some say 404 and do it. So a GET that shows the thing,
+//! or a query of GraphQL, goes out as its owner, twice before the write and once
+//! after it, and what differs by then tells. Where nothing does it goes out
+//! again, a moment later.
 //! The write goes out once, whatever comes of it.
 
-use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::State,
@@ -30,6 +36,7 @@ use crate::{
     agent::acts::{is_as_allowed, Allowed},
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
+    graphql,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord, CHANGE_NOTE},
     recheck::{asks_password, is_cut},
     response_changes::{compare, is_a_moment, text, Change, Stopped},
@@ -41,6 +48,8 @@ use crate::{
 };
 
 const MOST_LOOKS: usize = 10;
+/// The queries of GraphQL whose bodies are read to list each once.
+const MOST_QUERIES: usize = 200;
 /// Two looks, the write, and a look, and another where that shows no change.
 const SENDS: usize = 5;
 /// A queue or a cache can take a moment after the server has said yes.
@@ -50,7 +59,7 @@ const MOST_CHANGES: usize = 20;
 const LONGEST_VALUE: usize = 200;
 
 pub(crate) const NO_LOOK: &str =
-    "HTTP has no GET that shows this. Open the page that does, then try again.";
+    "HTTP has no request that reads this. Open the page that does, then try again.";
 /// Stands for a value that signs somebody in.
 const HIDDEN: &str = "(hidden)";
 const RULE: &str = "A Replace rule changed the sign-in";
@@ -83,12 +92,15 @@ pub struct CheckChange {
     pub preview: bool,
 }
 
-/// A GET of History that shows what the write is about.
+/// A GET of History, or a query of GraphQL, that shows what the write is about.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Look {
     pub request: Uuid,
     pub number: u64,
     pub path: String,
+    /// `query GetMember`: all of GraphQL have one path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     pub status: Option<u16>,
     /// The saved sign-in whose own request it is, which it goes out as.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,7 +124,8 @@ impl Plan {
     /// The page it looks at, and as whom. Not which request of it is the
     /// newest: a page that loads itself again would never be let through.
     pub(crate) fn reads(&self) -> Value {
-        let look = self.looks.first().map(|it| (&it.path, &it.owner));
+        let look = self.looks.first();
+        let look = look.map(|it| (&it.path, &it.operation, &it.owner));
         serde_json::json!((&self.place, look))
     }
 }
@@ -153,7 +166,7 @@ impl CheckChange {
                 let look = session.store.read_without_bodies(&[Some(id)], read).await;
                 let look = look.into_iter().next().flatten();
                 vec![look.ok_or_else(|| {
-                    format!("Look at a signed-in GET of {place} that was answered with 2xx.")
+                    format!("Look at a signed-in GET or GraphQL query of {place} that was answered with 2xx.")
                 })?]
             }
             None => looks_of(name).await,
@@ -163,7 +176,7 @@ impl CheckChange {
         } else if name.is_some() && !looks_of(None).await.is_empty() {
             let name = name.unwrap_or_default();
             Some(format!(
-                "HTTP has only {name}'s own GETs of this. Send it as another account."
+                "HTTP has only {name}'s own requests that read this. Send it as another account."
             ))
         } else {
             Some(NO_LOOK.to_string())
@@ -184,10 +197,13 @@ impl CheckChange {
 impl Look {
     fn of(record: &TransactionRecord, sign_ins: &SignIns, place: &str) -> Option<Self> {
         let headers = &record.request.headers;
+        let only_reads = match &record.graphql {
+            Some(graphql) => graphql.does == graphql::Kind::Query,
+            None => record.method == "GET",
+        };
         let shows = matches!(record.kind, TrafficKind::Http)
-            && record.method == "GET"
+            && only_reads
             && matches!(record.status, Some(200..=299))
-            && record.graphql.is_none()
             && record.cut_off().is_none()
             && !record.is_a_guess()
             && may_sign_in(headers)
@@ -196,15 +212,16 @@ impl Look {
             request: record.id,
             number: record.sequence,
             path: record.path.clone(),
+            operation: record.graphql.as_ref().and_then(|it| it.title()),
             status: record.status,
             owner: sign_ins.owner(headers, place),
         })
     }
 }
 
-/// The GETs of the path itself, then those of the path above it, the newest
-/// first. `sender` sends the write, so what it was shown before says nothing of
-/// what is somebody else's.
+/// The GETs of the path itself and the queries of its GraphQL, then the GETs of
+/// the path above it, the newest first. `sender` sends the write, so what it was
+/// shown before says nothing of what is somebody else's.
 async fn looks(
     session: &SessionContext,
     sign_ins: &SignIns,
@@ -220,7 +237,7 @@ async fn looks(
     let above = path.rsplit_once('/').map_or("", |(above, _)| above);
     let read = |record: &TransactionRecord| {
         let at = without_query(&record.path);
-        if at != path && at != above {
+        if at != path && (at != above || record.graphql.is_some()) {
             return None;
         }
         Look::of(record, sign_ins, place).map(|look| (at != path, look))
@@ -230,10 +247,29 @@ async fn looks(
     let found = session.store.read_without_bodies(&ids, read).await;
     let mut found: Vec<_> = found.into_iter().flatten().collect();
     found.sort_by_key(|(is_above, _)| *is_above);
+    // Two queries of one name can be about two things, which their bodies tell.
+    let queries = found.iter().filter(|(_, look)| look.operation.is_some());
+    let queries = queries.map(|(_, look)| look.request).take(MOST_QUERIES);
+    let asks = |asks: &mut HashMap<Uuid, String>, record: &TransactionRecord| {
+        asks.insert(
+            record.id,
+            record.request.text().unwrap_or_default().into_owned(),
+        );
+    };
+    let visited = session
+        .store
+        .visit_these(queries.collect(), HashMap::new(), asks);
+    let mut asks = visited.await.unwrap_or_default().0;
     let mut seen = HashSet::new();
     let found = found.into_iter().map(|(_, look)| look).filter(|look| {
+        let asks = asks.remove(&look.request);
         (sender.is_none() || look.owner.as_deref() != sender)
-            && seen.insert((look.path.clone(), look.owner.clone()))
+            && seen.insert((
+                look.path.clone(),
+                look.operation.clone(),
+                asks,
+                look.owner.clone(),
+            ))
     });
     found.take(MOST_LOOKS).collect()
 }
@@ -506,7 +542,7 @@ struct Lists(HashSet<Leaf>);
 
 impl Lists {
     fn of(one: &Value, other: &Value) -> Self {
-        let mut count = std::collections::HashMap::<Leaf, isize>::new();
+        let mut count = HashMap::<Leaf, isize>::new();
         for (body, each) in [(one, 1), (other, -1)] {
             let mut found = Vec::new();
             leaves("", body, &mut found);
@@ -567,8 +603,9 @@ fn is_time(value: &str) -> bool {
     }
 }
 
-// shortcut: JSON and plain forms, add multipart when somebody meets one that
-// says "Unchanged" for a value that stood there.
+// shortcut: JSON, plain forms and the variables of GraphQL, add multipart, or what
+// stands in the text of a mutation, when somebody meets one that says "Unchanged"
+// for a value that stood there.
 fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     let body = write.body_bytes();
     let mut found = Vec::new();
@@ -579,7 +616,11 @@ fn values_sent(write: &EditableRequest) -> Vec<Leaf> {
     if is_form {
         let pairs = url::form_urlencoded::parse(&body);
         found.extend(pairs.map(|(name, value)| (name.to_string(), value.to_string())));
-    } else if let Ok(body) = serde_json::from_slice(&body) {
+    } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
+        // Its text stands in no answer.
+        if body["query"].is_string() && body["variables"].is_object() {
+            body = body["variables"].take();
+        }
         leaves("", &body, &mut found);
     }
     found.retain(|(name, _)| name != "_method" && !is_against_forgery(name));

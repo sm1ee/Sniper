@@ -1,6 +1,6 @@
 // Check change: the dialog of Replay for one write as another account, with a
-// GET before and after it that tells whether it took effect. The server sends
-// them and judges (src/access/change.rs).
+// GET, or a query of GraphQL, before and after it that tells whether it took
+// effect. The server sends them and judges (src/access/change.rs).
 (function (root) {
   "use strict";
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
@@ -18,7 +18,7 @@
     return now === undefined ? `${what}: ${old} is gone` : `${what}: ${old} → ${now}`;
   }
 
-  const lookLabel = ({ number, path, owner }) => [`#${number} ${path}`, owner].filter(Boolean).join(" · ");
+  const lookLabel = ({ number, path, operation, owner }) => [`#${number} ${operation || path}`, owner].filter(Boolean).join(" · ");
 
   // The rows as they went: "Look 1 · 200", "Look 2 · 200", "Write · 403".
   function rowLabels(sent) {
