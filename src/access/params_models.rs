@@ -131,6 +131,7 @@ fn blocked(look: &Look, is_for_good: bool) -> bool {
 const ROBOT: &str = "<h1>Are you a robot?</h1><p>Please wait</p>";
 
 const NOTHING: &str = "Nothing found.";
+const NOT_THERE: &str = "Each request got 404, so nothing can be said.";
 const ONE: &str = "1 name found.";
 const MOVED: &str = "Nothing found. What the page changes by itself was left out.";
 const ONE_MOVED: &str = "1 name found. What the page changes by itself was left out.";
@@ -298,7 +299,7 @@ const MODELS: &[Model] = &[
             None => with_status(404, "<h1>Not found</h1>"),
         },
     ),
-    query("not there at all", (0, 0), 12, &[NOTHING], |_| {
+    query("not there at all", (0, 0), 12, &[NOT_THERE], |_| {
         with_status(404, "<h1>Not found</h1>")
     }),
     // ── What a page changes by itself ──

@@ -1093,7 +1093,7 @@ async fn nothing_is_written_in_doubt() {
             "it leads to a page to sign in on, which has the address",
             "/cart?q=/account",
             |q, _| leads(&format!("/login?next={q}")),
-            nothing,
+            "Each request got 302, so nothing can be said.",
         ),
         (
             "a list of hosts that it may lead to",
@@ -1433,6 +1433,46 @@ async fn a_request_that_gets_another_answer_by_now_ends_the_check() {
         assert_eq!(answer["says"], expected, "{what}: {answer}");
         assert!(sent == 0 || answer["sent"] == sent, "{what}: {answer}");
     }
+}
+
+// Who is refused before a value is read learns nothing of it.
+#[tokio::test]
+async fn a_server_that_refuses_each_request_says_nothing_of_a_value() {
+    let cases: [(Page, u16); 5] = [
+        (|_, _| status(401, "Who is it?"), 401),
+        (|_, _| status(403, "Not for you"), 403),
+        (|_, _| status(404, "Not here"), 404),
+        (|_, _| status(422, "No"), 422),
+        (|_, _| leads("/login?next=%2Forder"), 302),
+    ];
+    for (page, status) in cases {
+        let app = serve(page).await;
+        let id = browsed(&app, "/order?q=ada&sort=price", page).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        let says = format!("Each request got {status}, so nothing can be said");
+        assert_eq!(answer["says"], format!("{says}."));
+        for value in answer["values"].as_array().unwrap() {
+            assert_eq!(
+                (&value["came"], &value["says"]),
+                (&json!("unclear"), &json!(says))
+            );
+        }
+    }
+    // One value is refused in another way, which is no fault by itself.
+    let page: Page = |q, _| status(if q.contains('\'') { 400 } else { 401 }, "No");
+    let app = serve(page).await;
+    let id = browsed(&app, "/order?q=ada", page).await;
+    let says = run(&app, id, json!({})).await.unwrap()["says"].clone();
+    assert!(!says.to_string().contains("Each request"), "{says}");
+    assert!(!says.to_string().contains("Nothing reacted"), "{says}");
+    // What leads elsewhere, and a page that is there, say it as before.
+    let page: Page = |_, _| leads("/orders/12");
+    let app = serve(page).await;
+    let id = browsed(&app, "/order?q=ada", page).await;
+    assert_eq!(
+        run(&app, id, json!({})).await.unwrap()["says"],
+        "Nothing reacted."
+    );
 }
 
 // Ten wrong ones under a name that nobody knows lock an account in a GET too.

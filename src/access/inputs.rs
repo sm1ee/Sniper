@@ -1045,6 +1045,8 @@ pub(super) struct Asker {
     pub(super) silent: usize,
     /// The row of the last one, which it has without an answer too.
     last: Option<Uuid>,
+    /// With which statuses the server answered.
+    statuses: HashSet<Option<u16>>,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
     /// The same for the request as it is, whatever is asked for between two of them.
@@ -1106,6 +1108,7 @@ impl Asker {
             sent: 0,
             silent: 0,
             last: None,
+            statuses: HashSet::new(),
             by_status: None,
             settled: None,
             moves: None,
@@ -1320,6 +1323,7 @@ impl Asker {
         asks: &AtOnceRequest,
         record: TransactionRecord,
     ) -> Result<Option<Answer>, Ended> {
+        self.statuses.insert(record.status);
         if let Some(status @ (429 | 503)) = record.status {
             return Err(format!("the server answers {status}"));
         }
@@ -1331,6 +1335,17 @@ impl Asker {
             return Ok(None);
         }
         Ok(Some(Arc::new(record)))
+    }
+
+    /// What is to say where nothing came of a request whose own answer is `base`: a server
+    /// that refuses it has not read its values.
+    pub(super) fn refusal(&self, base: &Answer) -> Option<String> {
+        let is_one = |it: &u16| *it >= 400 || looks_signed_out(base);
+        let status = base.status.filter(is_one)?;
+        Some(match self.statuses.len() {
+            1 => format!("Each request got {status}, so nothing can be said"),
+            _ => format!("The request as it is gets {status}, so nothing can be said"),
+        })
     }
 
     /// Whether two answers are alike. None when nobody can tell, so ask for the
@@ -1594,11 +1609,18 @@ impl Run {
                 _ => told.push(value),
             }
         }
+        let refusal = self.asker.refusal(&base);
+        let refusal = refusal.filter(|_| told.iter().all(|it| it.came != Came::Reacts));
+        for value in told.iter_mut().filter(|it| it.came == Came::Nothing) {
+            if let Some(why) = &refusal {
+                (value.came, value.says) = (Came::Unclear, Some(why.clone()));
+            }
+        }
         told.sort_by_key(|it| it.came);
         let of = count_of(self.plan.inputs.len(), "value");
         let done = format!("{checked} of {of}");
         let stopped = stopped.map(|why| ended_early(&done, &why, self.asker.sent));
-        let mut says = in_words(self.plan.inputs.len(), &told, stopped);
+        let mut says = in_words(self.plan.inputs.len(), &told, stopped, refusal);
         if let Some(it) = self.plan.not_tried() {
             says += &format!(" {it}.");
         }
@@ -2055,8 +2077,14 @@ impl Run {
     }
 }
 
-fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String {
-    let whys: Vec<_> = told.iter().filter(|it| it.came == Came::Unclear).collect();
+fn in_words(
+    values: usize,
+    told: &[Checked],
+    stopped: Option<String>,
+    refusal: Option<String>,
+) -> String {
+    let is_unclear = |it: &&Checked| it.came == Came::Unclear && it.says != refusal;
+    let whys: Vec<_> = told.iter().filter(is_unclear).collect();
     let reacted = told.iter().filter(|it| it.came == Came::Reacts);
     let reacted = reacted.map(|it| &it.name).collect::<HashSet<_>>().len();
     let of = count_of(values, "value");
@@ -2064,7 +2092,13 @@ fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String 
     match (stopped, reacted) {
         (Some(stopped), _) => says.push(stopped),
         (None, 0) if whys.len() == values => {}
-        (None, 0) => says.push("Nothing reacted".to_string()),
+        (None, 0) => {
+            says.push(
+                refusal
+                    .clone()
+                    .unwrap_or_else(|| "Nothing reacted".to_string()),
+            );
+        }
         (None, _) => says.push(format!("{reacted} of {of} reacted")),
     }
     if let Some(first) = whys.first() {

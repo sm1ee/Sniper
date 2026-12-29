@@ -1426,7 +1426,10 @@ impl Run {
         }
         match found {
             0 if !says.is_empty() => {}
-            0 => says.push("Nothing found".to_string()),
+            0 => {
+                let refusal = self.asker.refusal(&self.base);
+                says.push(refusal.unwrap_or_else(|| "Nothing found".to_string()));
+            }
             _ => says.push(format!("{} found", count_of(found, "name"))),
         }
         if let Some((_, first)) = self.unclear.first() {

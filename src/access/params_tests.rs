@@ -1285,6 +1285,26 @@ async fn only_a_get_or_head_in_scope_goes_out() {
     assert!(sent(&app).await.is_empty());
 }
 
+// Who is refused before a name is read learns nothing of it.
+#[tokio::test]
+async fn a_server_that_refuses_each_request_says_nothing_of_a_name() {
+    let cases: [(Page, u16); 2] = [
+        (|_| status(401, "Who is it?"), 401),
+        (|_| status(404, "Not here"), 404),
+    ];
+    for (page, refused) in cases {
+        let app = serve(page).await;
+        let id = app.walk("/search?q=shoe", &[]).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.status) = (Uuid::new_v4(), Some(refused));
+        let id = record.id;
+        app.session.store.insert(record).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        let says = format!("Each request got {refused}, so nothing can be said.");
+        assert_eq!(answer["says"], says);
+    }
+}
+
 // Hundreds of requests with a wrong one lock an account.
 #[tokio::test]
 async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
