@@ -951,7 +951,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("error", "Internal server error detail in error response") => String::new(),
         ("error", title) if title.ends_with("debug page in response") => String::new(),
         // Each file of a repository says the same: all of it is there.
-        ("info", served::REPOSITORY) => String::new(),
+        ("info", served::REPOSITORY | served::PACKAGES) => String::new(),
         // One host signs people in to many apps.
         ("auth", title) if sign_in_flow::TITLES.contains(&title) => finding.evidence.clone(),
         ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),

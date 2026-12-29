@@ -6,16 +6,15 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 
 use super::{
     element_spans, evidence_window, is_binary_body, is_comment_finding, javascript_or_css_response,
     location_for_line, make_finding, percent_decode, previous_char_boundary, request_names,
-    response_can_contain_html_comments, response_mime_essence, returned_input::values,
+    response_can_contain_html_comments, response_mime_essence, returned_input::values, served,
     truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
-use crate::model::{MessageRecord, TransactionRecord};
+use crate::model::TransactionRecord;
 
 /// What a value looks like that asks for a file of the system.
 const A_FILE: &str =
@@ -103,17 +102,45 @@ static NEAR: LazyLock<(AhoCorasick, Vec<&str>)> = LazyLock::new(|| {
     (AhoCorasick::new(&texts).expect("valid"), texts)
 });
 
-/// What of a request has `sign` in it, as the end of a finding's detail. The
-/// words of a search ask for nothing: its results quote what articles say.
+/// Hosts and addresses that give the files of a project to everybody: a
+/// repository, and what serves the packages of one.
+pub(super) fn is_public_code(record: &TransactionRecord) -> bool {
+    static PUBLIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:[\w-]+\.)*(?:github(?:usercontent)?\.com|gitlab\.com|bitbucket\.org|codeberg\.org|gitee\.com|googlesource\.com|jsdelivr\.net|unpkg\.com|esm\.sh|npmjs\.org|pythonhosted\.org)(?::\d+)?/",
+            // GitLab, Gitea, cgit and gitweb of anybody, a package with its
+            // version, and a Maven repository.
+            r"|/-/(?:raw|blob|blame)/|/(?:raw|src)/(?:branch|commit|tag)/|/plain/.*[?&]h=|[?&;]a=blob|/repos/.+/contents/|/repository/files/|/_apis/git/|@v?\d+\.\d+[^/]*/|/node_modules/|/maven2?/",
+        ))
+        .expect("valid")
+    });
+    PUBLIC.is_match(&format!("{}{}", record.host, record.path))
+}
+
+/// Whether a value has the words of a search. They ask for no file: the
+/// results quote what articles say about it.
+pub(super) fn is_a_search(name: &str, value: &str) -> bool {
+    let words = ["q", "s", "search", "query", "keyword", "term", "title"];
+    words.contains(&name.to_ascii_lowercase().as_str())
+        && !value.contains("..")
+        && !value.contains(|it: char| it.is_ascii_punctuation() && !"/._-".contains(it))
+}
+
+/// The value of the request that asked for something, as the end of a detail.
+pub(super) fn brought_by(name: &str) -> String {
+    match name {
+        "" => " The body of the request brought it.".to_string(),
+        name => format!(
+            " The value `{}` of the request brought it.",
+            truncate_evidence(name, 60)
+        ),
+    }
+}
+
+/// What of a request has `sign` in it, as the end of a finding's detail.
 fn brought(record: &TransactionRecord, sign: &Regex) -> Option<String> {
     static IN_AN_ADDRESS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\.\.[/\\]|\{\{|\$\{|[;|&`(]\s*id\b").expect("valid"));
-    let is_a_word = |name: &str, value: &str| {
-        let words = ["q", "s", "search", "query", "keyword", "term", "title"];
-        words.contains(&name.to_ascii_lowercase().as_str())
-            && !value.contains("..")
-            && !value.contains(|it: char| it.is_ascii_punctuation() && !"/._-".contains(it))
-    };
     let address = percent_decode(record.path.split('?').next().unwrap_or(""));
     if IN_AN_ADDRESS.is_match(&address) && sign.is_match(&address) {
         return Some(" The address of the request brought it.".to_string());
@@ -121,12 +148,9 @@ fn brought(record: &TransactionRecord, sign: &Regex) -> Option<String> {
     let mut sent = values(&record.path, &record.request).into_iter();
     let (name, _) = sent.find(|(name, value)| {
         let value = percent_decode(value);
-        sign.is_match(&value) && !is_a_word(name, &value)
+        sign.is_match(&value) && !is_a_search(name, &value)
     })?;
-    Some(match truncate_evidence(&name, 60) {
-        name if name.is_empty() => " The body of the request brought it.".to_string(),
-        name => format!(" The value `{name}` of the request brought it."),
-    })
+    Some(brought_by(&name))
 }
 
 /// The string of JSON that this place is in, as it reads.
@@ -179,15 +203,6 @@ fn given(record: &TransactionRecord, body: &str, near: &[(&str, usize)]) -> Opti
         finding.location = Some(location_for_line(record, "response", headers + 3 + line));
         Some(finding)
     })
-}
-
-/// The beginning of a body that is kept as Base64, as text: that of
-/// /proc/self/environ has a NUL behind each variable.
-fn beginning_of_a_binary(response: &MessageRecord) -> String {
-    let body = &response.body_preview;
-    let head = body.get(..body.len().min(16 * 1024) / 4 * 4);
-    let head = head.and_then(|head| STANDARD.decode(head).ok());
-    String::from_utf8_lossy(&head.unwrap_or_default()).into_owned()
 }
 
 /// Server-side code that reached the client as text: a page whose PHP, JSP,
@@ -270,7 +285,9 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     if javascript_or_css_response(record, response) {
         return;
     }
-    let binary = is_binary_body(response).then(|| beginning_of_a_binary(response));
+    // That of /proc/self/environ has a NUL behind each variable.
+    let binary = is_binary_body(response)
+        .then(|| String::from_utf8_lossy(&served::head(response)).into_owned());
     let body = binary.as_ref().unwrap_or(&response.body_preview);
     let (needles, texts) = &*NEAR;
     // A list of a thousand accounts says no more with its last.
@@ -492,6 +509,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::MessageRecord;
     use crate::scanner::{scan_transaction, ScannerConfig};
 
     /// An answer of 200 to a GET.

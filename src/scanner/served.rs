@@ -2,16 +2,20 @@
 //! sources of the app, a database or a bucket that is open, an answer for one
 //! person out of a cache that all share, and a host whose service is gone.
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use regex::Regex;
+use regex::{bytes, Regex, RegexSet};
 use serde_json::Value;
 
 use super::{
     answer_as_json, is_binary_body, is_html_page_response, json_key_has_email_context,
-    make_finding, next_char_boundary, request_has_auth_cookie, response_sets_auth_cookie,
-    should_ignore_structured_email, truncate_evidence, AnswerAsJson, ScannerFinding, Severity,
+    make_finding, next_char_boundary, percent_decode, request_has_auth_cookie,
+    response_sets_auth_cookie,
+    returned_input::values,
+    should_ignore_structured_email,
+    source_code::{brought_by, is_a_search, is_public_code},
+    truncate_evidence, AnswerAsJson, ScannerFinding, Severity,
 };
 use crate::{
     model::{MessageRecord, TransactionRecord},
@@ -24,52 +28,416 @@ pub(super) const COUNTED: &str = "Personal data behind a number that can be coun
 /// An answer about one person, and an error, are small.
 const MAX_JSON_BYTES: usize = 128 * 1024;
 
-/// A file that a deployment leaves behind: the end of its address, how it
-/// begins, and what it gives.
-static FILES: &[(&str, &[&[u8]], Severity, &str, &str)] = &[
+pub(super) const PACKAGES: &str = "List of packages exposed";
+const PACKAGES_ARE: &str = "It names the libraries of the app with their versions: look up which have known bugs. The folder of the project is served, so ask for its settings and its source code too.";
+const DEPLOYMENT: &str = "Deployment file exposed";
+const DEPLOYMENT_IS: &str = "It shows how the app is built and put on its servers: their names, the commands, and which secrets there are. The folder of the project is served, so ask for its settings and its source code too.";
+const ENV: &str = r"\.env(?:\.(?:local|prod|production|dev|development|stage|staging|test|testing|qa|live|docker))?";
+const SPRING: &str = r"(?:application|bootstrap)(?:-[\w-]+)?\.(?:properties|ya?ml)";
+const COMPOSE: &str = r"(?:docker-)?compose(?:[.-][\w-]+)*\.ya?ml";
+
+/// A file that no page names: the end of its name, a text that is near its
+/// beginning, how much it matters, the title, and what it means. In the text,
+/// SECRET is a name such as DB_PASS, and LITERAL a value that somebody wrote
+/// there, which `${DB_PASS}` and `<your password>` are not. The first row that
+/// fits counts, so the graver one of two is first.
+const FILES: &[(&str, &str, Severity, &str, &str)] = &[
     (
-        "/.git/head",
-        &[b"ref: refs/"],
+        r"\.git/(?:head|orig_head|fetch_head|packed-refs|refs/.+)",
+        r"\A(?:ref: refs/|# pack-refs|[0-9a-f]{40}\s)",
         Severity::High,
         REPOSITORY,
         "The repository of the site is served with it. Its objects give the source code and the history, with what was ever committed.",
     ),
     (
-        "/.git/index",
-        &[b"DIRC"],
+        r"\.git/logs/.+",
+        r"\A[0-9a-f]{40} [0-9a-f]{40} ",
+        Severity::High,
+        REPOSITORY,
+        "The repository of the site is served with it. This file has each commit with the name and the address of who made it, and the objects give the source code.",
+    ),
+    (
+        r"\.git/index",
+        r"\ADIRC",
         Severity::High,
         REPOSITORY,
         "The repository of the site is served with it. This file names each file, and the objects give their content.",
     ),
     (
-        "/.svn/wc.db",
-        &[b"SQLite format 3"],
+        r"\.svn/wc\.db",
+        r"\ASQLite format 3",
         Severity::High,
         "Subversion repository exposed",
         "The working copy of the site is served with it. This file names each file, and `.svn/pristine` gives their content.",
     ),
     (
-        "/.hg/requires",
-        &[b"dotencode", b"revlogv1", b"fncache", b"generaldelta"],
+        r"\.svn/entries",
+        r"\A\d{1,2}\r?\n(?:\z|\r?\ndir\r?\n)",
+        Severity::High,
+        "Subversion repository exposed",
+        "The working copy of the site is served with it. `.svn/wc.db` names each file, in an old one this file does, and the rest of the folder gives their content.",
+    ),
+    (
+        r"\.hg/requires",
+        r"\A(?:dotencode|revlogv1|fncache|generaldelta)",
         Severity::High,
         "Mercurial repository exposed",
         "The repository of the site is served with it, with the source code and the history.",
     ),
     (
-        "/.ds_store",
-        &[b"\0\0\0\x01Bud1"],
+        r"\.ds_store",
+        r"\A\x00\x00\x00\x01Bud1",
         Severity::Low,
         ".DS_Store file exposed",
         "macOS lists the files of a folder in this file, those that no page names too.",
     ),
     (
-        "/web.config",
-        &[b"<?xml", b"<configuration", b"\xef\xbb\xbf<"],
+        r"thumbs\.db",
+        r"\A(?-u:\xD0\xCF\x11\xE0)",
+        Severity::Low,
+        "Thumbs.db file exposed",
+        "Windows keeps small copies of the pictures of a folder in this file, those that were deleted too.",
+    ),
+    // Logins.
+    (
+        r"web\.config",
+        r"\A(?:\x{FEFF}\s*)?<(?:\?xml|configuration)\b",
         Severity::High,
         "web.config file exposed",
         "This file has the settings of an IIS site, often with connection strings and the key that signs its sign-in cookies.",
     ),
+    (
+        ENV,
+        r"(?m)\A[^<{]*^\s*(?:export )?SECRET\s*=\s*LITERAL",
+        Severity::High,
+        ".env file exposed",
+        "This file has the settings of the app as variables, with passwords or keys among them. Try them where they belong, and sign a session with the key of the app.",
+    ),
+    (
+        ENV,
+        r"\A(?:\s*(?:#[^\n]*)?\n)*(?:(?:export )?[A-Za-z_]\w*\s*=[^\n]*(?:\n|\z)(?:\s*(?:#[^\n]*)?\n)*){2}",
+        Severity::Medium,
+        ".env file exposed",
+        "This file has the settings of the app as variables: the names of its servers, and what it is run with.",
+    ),
+    (
+        r"\.npmrc|\.yarnrc(?:\.yml)?",
+        r#"(?m)(?:_authToken|_auth|_password|npmAuthToken)"?\s*[=:]\s*LITERAL"#,
+        Severity::High,
+        "Login of a package registry exposed",
+        "This file signs in to the registry of the packages. Whoever has it reads the private ones, and can often publish one that the app then runs.",
+    ),
+    (
+        r"\.docker/config\.json|\.dockercfg|\.dockerconfigjson",
+        r#""auth"\s*:\s*"[A-Za-z0-9+/=]{8}"#,
+        Severity::High,
+        "Login of a Docker registry exposed",
+        "`auth` is the name and the password in Base64. Whoever has it reads the images of the app, and can often replace them.",
+    ),
+    (
+        r"\.kube/config|kubeconfig(?:\.ya?ml)?|kubernetes/admin\.conf",
+        r"(?s)kind:\s*Config\b.*(?:token|client-key-data|password):\s*LITERAL",
+        Severity::High,
+        "Login of a Kubernetes cluster exposed",
+        "This file names the server of the cluster and signs in to it, with a token or a key.",
+    ),
+    (
+        r"\.git-credentials",
+        r"(?m)^https?://[^\s:/@]+:[^\s/@]+@",
+        Severity::High,
+        "Login of a Git server exposed",
+        "This file has a name and a password or a token. Whoever has it reads the repositories of that person, and can often write to them.",
+    ),
+    (
+        r"[._]netrc",
+        r"(?s)machine\s+\S+.*password\s+LITERAL",
+        Severity::High,
+        ".netrc file exposed",
+        "This file has the names and passwords that a person of the server signs in to other servers with.",
+    ),
+    (
+        r"\.my\.cnf|\.pgpass",
+        r"(?m)^\s*password\s*=\s*LITERAL|\A[^\s:]+:(?:\d+|\*):[^\s:]*:[^\s:]+:LITERAL",
+        Severity::High,
+        "Login of a database exposed",
+        "This file signs the command line tools in to the database.",
+    ),
+    (
+        r"\.aws/credentials",
+        r"(?i)aws_secret_access_key\s*=",
+        Severity::High,
+        "AWS credentials file exposed",
+        "This file has the keys of an account of AWS.",
+    ),
+    (
+        r"\.vscode/(?:sftp|ftp-sync)\.json|sftp-config\.json|\.ftpconfig|\.remote-sync\.json",
+        r#""(?:password|passphrase|pass)"\s*:\s*"LITERAL"#,
+        Severity::High,
+        "Login of the web server exposed",
+        "An editor puts files on the server with this login. Whoever has it can put a script there.",
+    ),
+    (
+        r"tomcat-users\.xml",
+        r#"<user\b[^>]*\bpassword="LITERAL"#,
+        Severity::High,
+        "tomcat-users.xml file exposed",
+        "This file has names and passwords of Tomcat. One with the role `manager-gui` or `manager-script` can put an app on the server.",
+    ),
+    (
+        r"[^/]*\.tfstate(?:\.backup)?",
+        r#""terraform_version"\s*:"#,
+        Severity::High,
+        "Terraform state exposed",
+        "This file has all that Terraform made, with its addresses, and the passwords of it in clear text.",
+    ),
+    (
+        r"[^/]*\.tfvars",
+        r"(?m)^\s*SECRET\s*=\s*LITERAL",
+        Severity::High,
+        "Terraform variables exposed",
+        "This file has the values that Terraform makes the servers with, a password or a key among them.",
+    ),
+    (
+        r"[^/]*\.ya?ml|vault|vault_pass[^/]*",
+        r"\A\$ANSIBLE_VAULT;",
+        Severity::Medium,
+        "Ansible vault exposed",
+        "This file has secrets that one password encrypts. It can be guessed offline.",
+    ),
+    (
+        r"[^/]*\.ya?ml",
+        r"(?m)^kind:\s*Secret\s*$(?s:.*)^(?:data|stringData):\s*\n\s+[\w.-]+:\s*LITERAL",
+        Severity::High,
+        "Kubernetes secret exposed",
+        "The values below `data` are Base64 and not encrypted.",
+    ),
+    (
+        r"[^/]*\.ya?ml",
+        r"(?m)\A(?s:.*)^\s*apiVersion:(?s:.*)-\s*name:\s*SECRET\s*\n\s*value:\s*LITERAL",
+        Severity::High,
+        "Kubernetes manifest with a password exposed",
+        "It shows how the app runs in its cluster, and a password or a key stands in it.",
+    ),
+    (
+        COMPOSE,
+        r#"(?m)^\s+-?\s*"?SECRET"?\s*[=:]\s*LITERAL"#,
+        Severity::High,
+        "Docker Compose file with a password exposed",
+        "It names the services behind the app and their ports, and a password or a key stands in it.",
+    ),
+    (
+        r"database\.ya?ml",
+        r"(?m)^\s+password:[ \t]*LITERAL",
+        Severity::High,
+        "database.yml file exposed",
+        "This file of a Ruby app has the name and the password of its database.",
+    ),
+    (
+        SPRING,
+        r"(?m)^\s*SECRET\s*[=:][ \t]*LITERAL",
+        Severity::High,
+        "Settings of a Spring app exposed",
+        "This file has the settings of the app, with a password or a key among them.",
+    ),
+    (
+        SPRING,
+        r"(?m)^\s*(?:spring|server|management|logging)[.:]",
+        Severity::Medium,
+        "Settings of a Spring app exposed",
+        "This file has the settings of the app: the names of its servers, and which endpoints of Actuator are open.",
+    ),
+    (
+        r"appsettings(?:\.[\w-]+)?\.json",
+        r#""ConnectionStrings"\s*:\s*\{\s*""#,
+        Severity::High,
+        "appsettings.json file exposed",
+        "This file has the settings of an ASP.NET app, with the servers and the logins of its databases.",
+    ),
+    (
+        r"\.(?:bash|zsh|sh|mysql|psql|python)_history",
+        r"(?m)\A[^<{](?s:.*)^(?:sudo|cd|ls|ll|vim?|nano|git|ssh|scp|mysql|psql|docker|kubectl|cat|rm|mkdir|exit|curl|wget|export|systemctl|apt|apt-get|yum|npm|php|python3?|SELECT|select)\b|\A(?:cd|ls|git|sudo|ssh|vim?) ",
+        Severity::High,
+        "History of a shell exposed",
+        "This file has the commands that somebody ran on the server: its paths, other servers, and the passwords that were typed as an option.",
+    ),
+    (
+        r"\.idea/(?:datasources(?:\.local)?|webservers)\.xml|datasources\.xml",
+        r"<data-source\b|<webServer\b",
+        Severity::Medium,
+        "Settings of an IDE exposed",
+        "This file names a database or a server of the developers and who signs in there. The folder of the project is served, so ask for its other files.",
+    ),
+    // What the server is run with.
+    (
+        r"web-inf/[\w-]+\.xml",
+        r"<(?:web-app|beans|faces-config|struts-config|servlet)\b",
+        Severity::High,
+        "Folder WEB-INF exposed",
+        "Tomcat never gives this folder out. This file names the classes of the app: ask for them below `WEB-INF/classes/`, and for its settings there.",
+    ),
+    (
+        r"nginx\.conf|(?:conf\.d|sites-enabled|sites-available)/[^/]+",
+        r"(?m)^\s*(?:server|http|events|upstream|location\s[^\n;{]+)\s*\{",
+        Severity::Medium,
+        "Settings of nginx exposed",
+        "This file names the servers behind nginx, and the paths that it keeps closed.",
+    ),
+    (
+        r"(?:httpd|apache2|httpd-[\w-]+|000-default|default-ssl)\.conf",
+        r"(?m)^\s*(?:LoadModule|ServerRoot|DocumentRoot|<VirtualHost|<Directory)\b",
+        Severity::Medium,
+        "Settings of Apache exposed",
+        "This file names the folders of the server, its modules, and what it keeps closed.",
+    ),
+    (
+        r"php\.ini|\.user\.ini",
+        r"(?m)^\s*(?:\[PHP\]|(?:engine|short_open_tag|disable_functions|open_basedir|expose_php|memory_limit|display_errors|upload_max_filesize|auto_prepend_file)\s*=)",
+        Severity::Low,
+        "Settings of PHP exposed",
+        "This file says which functions are closed and which folders PHP may read.",
+    ),
+    (
+        r"\.htaccess",
+        r"(?m)^\s*(?:RewriteEngine|RewriteRule|RewriteCond|AuthUserFile|AuthType|Require|Order|Deny|Options|Header|ErrorDocument|AddType|AddHandler|php_value|php_flag|<IfModule|<Files)\b",
+        Severity::Low,
+        ".htaccess file exposed",
+        "This file has the rules of Apache for a folder: hidden addresses, who may see them, and where the file with the passwords is.",
+    ),
+    // The app itself.
+    (
+        r"[^/]*\.(?:war|ear|jar)",
+        r"\APK\x03\x04(?s-u:.)*(?:WEB|BOOT)-INF/",
+        Severity::High,
+        "Whole Java app exposed",
+        "This file is the app as it is put on the server: its classes, which turn back into source code, and its settings.",
+    ),
+    (
+        r"[^/]*\.class",
+        r"\A(?-u:\xCA\xFE\xBA\xBE\x00.\x00[\x2D-\xFF])",
+        Severity::Medium,
+        "Compiled Java code exposed",
+        "A class turns back into source code, with the constants in it.",
+    ),
+    (
+        r"bin/[^/]+\.dll",
+        r"\AMZ",
+        Severity::Medium,
+        "Compiled .NET code exposed",
+        "An assembly turns back into source code, with the constants in it.",
+    ),
+    (
+        r"[^/]*\.pyc",
+        r"\A(?s-u:..)\r\n",
+        Severity::Medium,
+        "Compiled Python code exposed",
+        "This file turns back into source code, with the constants in it.",
+    ),
+    (
+        r"[^/]*\.(?:db|db3|sqlite3?|s3db)",
+        r"\ASQLite format 3\x00",
+        Severity::High,
+        "Database file exposed",
+        "This is a whole database of SQLite, with every table and row.",
+    ),
+    (
+        r"[^/]*\.sql",
+        r"(?mi)^(?:INSERT INTO\s.*\bVALUES\b|COPY\s.*\sFROM stdin;)",
+        Severity::High,
+        "Database dump exposed",
+        "A file with the rows of a database is served at this path. It can hold every table's rows, including users and their password hashes.",
+    ),
+    (
+        r"[^/]*\.sw[a-p]",
+        r"\Ab0VIM",
+        Severity::Medium,
+        "Backup copy of a file exposed",
+        "vim keeps the lines of an open file in this one, with its whole path and the name of who edits it. `vim -r` gives the file back.",
+    ),
+    (
+        r"[^/]*\.log(?:[.-]\d+)*|error_log",
+        r#"(?m)^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[[a-z]+\] \d+#\d+: |(?:[DIWEF], \[[^\]\n]*\]\s+[A-Z]+ -- : (?:\[[\w-]+\] )*)?Started [A-Z]+ "/|\[\d{4}-\d\d-\d\d[ T][^\]\n]*\] [\w-]+\.[A-Z]+: |\[\d\d-[A-Z][a-z]{2}-\d{4} [^\]\n]*\] PHP |0 (?:info it worked|verbose cli) )"#,
+        Severity::Medium,
+        "Log file exposed",
+        "A server or application log is served at this path. Logs hold client addresses, requested URLs, errors and often tokens.",
+    ),
+    // What the app is built from.
+    (
+        r"\.gitlab-ci\.yml|\.travis\.yml|bitbucket-pipelines\.yml|azure-pipelines\.yml|\.circleci/config\.yml|\.github/workflows/[^/]+\.ya?ml",
+        r"(?m)^\s*(?:stages|script|image|jobs|pipelines|steps|before_script):",
+        Severity::Low,
+        DEPLOYMENT,
+        DEPLOYMENT_IS,
+    ),
+    (
+        r"dockerfile(?:\.[\w-]+)?|jenkinsfile|vagrantfile|[^/]+\.tf",
+        r#"(?m)^(?:FROM \S+|(?:pipeline|node(?:\([^)\n]*\))?) \{|Vagrant\.configure|(?:provider|resource|module|data|terraform)\b[ "\w-]*\{)"#,
+        Severity::Low,
+        DEPLOYMENT,
+        DEPLOYMENT_IS,
+    ),
+    (
+        r"[^/]*\.ya?ml",
+        r"(?m)^- (?:name|hosts):[^\n]*\n(?:\s+[^\n]*\n)*?(?:- |\s+)(?:hosts|roles|tasks|become):|\A(?s:.*)^- hosts:",
+        Severity::Low,
+        DEPLOYMENT,
+        DEPLOYMENT_IS,
+    ),
+    (
+        r"ecosystem\.config\.c?js",
+        r"\bapps\s*:\s*\[",
+        Severity::Low,
+        DEPLOYMENT,
+        DEPLOYMENT_IS,
+    ),
+    (
+        r"package\.json",
+        r#""(?:express|koa|fastify|hapi|@hapi/hapi|@nestjs/core|mysql2?|pg|mongoose|mongodb|sequelize|typeorm|knex|jsonwebtoken|passport|nodemailer)"\s*:\s*""#,
+        Severity::Low,
+        PACKAGES,
+        PACKAGES_ARE,
+    ),
+    (
+        r"composer\.(?:json|lock)|vendor/composer/installed\.json",
+        r#""(?:require|content-hash|version_normalized)"\s*:"#,
+        Severity::Low,
+        PACKAGES,
+        PACKAGES_ARE,
+    ),
+    (
+        r"gemfile(?:\.lock)?|yarn\.lock|pnpm-lock\.yaml|package-lock\.json|pipfile(?:\.lock)?|poetry\.lock|cargo\.lock|go\.mod",
+        r#"(?m)^(?:GEM\r?$|source ['"]https?://|# yarn lockfile|__metadata:|lockfileVersion:|\s+"lockfileVersion"|\[\[?(?:source|package|packages)\]|\s+"_meta"|module \S+\r?$)"#,
+        Severity::Low,
+        PACKAGES,
+        PACKAGES_ARE,
+    ),
+    (
+        r"requirements\.txt",
+        r"(?m)^[A-Za-z][\w.\[\]-]*\s*==\s*\d",
+        Severity::Low,
+        PACKAGES,
+        PACKAGES_ARE,
+    ),
+    (
+        r"build\.gradle(?:\.kts)?|pom\.xml",
+        r"(?m)^\s*(?:plugins|dependencies)\s*\{|<project\b[^>]*maven",
+        Severity::Low,
+        PACKAGES,
+        PACKAGES_ARE,
+    ),
 ];
+
+/// The names of `FILES` in one set, and the text of each.
+static FILE_RULES: LazyLock<(RegexSet, Vec<bytes::Regex>)> = LazyLock::new(|| {
+    const SECRET: &str =
+        r"[\w.-]*(?i:passw|passwd|pwd|_pass\b|\bpass\b|secret|token|api_?key|private_?key)[\w.-]*";
+    const LITERAL: &str = r#"["']?[^\s"'{$<#*]"#;
+    let names = FILES.iter().map(|(name, ..)| format!(r"/(?:{name})\z"));
+    let texts = FILES.iter().map(|(_, text, ..)| {
+        let text = text.replace("SECRET", SECRET).replace("LITERAL", LITERAL);
+        bytes::Regex::new(&text).expect("valid")
+    });
+    (RegexSet::new(names).expect("valid"), texts.collect())
+});
 
 /// The page of a hosting service for a host that nobody has there: what it
 /// says, and the hosts of the service itself.
@@ -106,16 +474,61 @@ fn beginning(body: &str) -> &str {
     &body[..next_char_boundary(body, body.len().min(1024))]
 }
 
-/// How a body begins, also of one that is kept as Base64.
-fn begins_with(response: &MessageRecord, start: &[u8]) -> bool {
+/// The first 16 KB of a body, also of one that is kept as Base64.
+pub(super) fn head(response: &MessageRecord) -> Cow<'_, [u8]> {
+    const HEAD: usize = 16 * 1024;
     let body = &response.body_preview;
     if !is_binary_body(response) {
-        return body.as_bytes().starts_with(start);
+        return body.as_bytes()[..body.len().min(HEAD)].into();
     }
-    let head = body.get(..24).unwrap_or("");
-    STANDARD
-        .decode(head)
-        .is_ok_and(|head| head.starts_with(start))
+    let head = body.get(..body.len().min(HEAD) / 4 * 4).unwrap_or("");
+    STANDARD.decode(head).unwrap_or_default().into()
+}
+
+/// A file of `FILES`, by its address or by the name that the request asked
+/// for, as `/download?file=../web.config` does.
+fn left_behind(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    path: &str,
+) -> Option<ScannerFinding> {
+    static A_PAGE: LazyLock<bytes::Regex> = LazyLock::new(|| {
+        bytes::Regex::new(r"(?i)\A\s*<(?:!doctype html|html|head|body|title|h1|div|p|script)\b")
+            .expect("valid")
+    });
+    // A login that is only shown as an example.
+    static COMMENT: LazyLock<bytes::Regex> =
+        LazyLock::new(|| bytes::Regex::new(r"(?s)<!--.*?-->").expect("valid"));
+    let (names, texts) = &*FILE_RULES;
+    let mut asked = vec![(None, path.to_string())];
+    for (name, value) in values(&record.path, &record.request) {
+        if value.len() < 1024 && !is_a_search(&name, &value) {
+            asked.push((Some(name), value));
+        }
+    }
+    let (row, name, file) = asked.into_iter().find_map(|(name, file)| {
+        let plain = percent_decode(&file).replace('\\', "/");
+        let rows = names.matches(&format!("/{}", plain.to_ascii_lowercase()));
+        if !rows.matched_any() || is_public_code(record) {
+            return None;
+        }
+        let head = head(response);
+        let head = COMMENT.replace_all(&head, b"");
+        let row = rows
+            .iter()
+            .find(|row| !A_PAGE.is_match(&head) && texts[*row].is_match(&head))?;
+        Some((row, name, file))
+    })?;
+    let (_, _, severity, title, detail) = &FILES[row];
+    let detail = format!(
+        "{detail}{}",
+        name.map(|it| brought_by(&it)).unwrap_or_default()
+    );
+    let severity = severity.clone();
+    let evidence = truncate_evidence(&file, 120);
+    Some(make_finding(
+        record, severity, "info", *title, detail, evidence,
+    ))
 }
 
 pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
@@ -124,17 +537,14 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     };
     let status = record.status.unwrap_or(0);
     let path = record.path.split(['?', '#']).next().unwrap_or("");
-    let lower = path.to_ascii_lowercase();
     if status == 200 {
-        let file = FILES.iter().find(|(end, starts, ..)| {
-            lower.ends_with(end) && starts.iter().any(|start| begins_with(response, start))
-        });
-        if let Some((_, _, severity, title, detail)) = file {
-            let severity = severity.clone();
-            findings.push(make_finding(
-                record, severity, "info", *title, *detail, path,
-            ));
-        } else if is_a_backup(&lower) && !is_html_page_response(response) {
+        if let Some(file) = left_behind(record, response, path) {
+            // Two rules know a dump and a log by what they have, and the map
+            // knows some of these files.
+            if !findings.iter().any(|it| it.title == file.title) {
+                findings.push(file);
+            }
+        } else if is_a_backup(&path.to_ascii_lowercase()) && !is_html_page_response(response) {
             findings.extend(backup(record, path, findings));
         }
     }
@@ -651,6 +1061,422 @@ mod tests {
         });
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].0.contains("source code"), "{found:?}");
+    }
+
+    #[test]
+    fn a_file_of_a_project_or_of_a_server_is_told_by_its_name_and_its_text() {
+        use Severity::{High, Low, Medium};
+        const HASH: &str = "5962c2695666fa77e2144327cc045c11fb629a21";
+        let zero = "0".repeat(40);
+        let (env, web) = (".env file exposed", "web.config file exposed");
+        let (compose, spring) = (
+            "Docker Compose file with a password exposed",
+            "Settings of a Spring app exposed",
+        );
+        let (log, copy) = ("Log file exposed", "Backup copy of a file exposed");
+        let logs = format!("{zero} {HASH} ann <ann@example.com> 1 +0900\tcommit: a\n");
+        let head = format!("{HASH}\n");
+        let config = "<?xml version=\"1.0\"?>\n<configuration/>";
+        let user = "<user username=\"ann\" password=\"made-up-word\" roles=\"manager-gui\"/>";
+        let commented = format!("<tomcat-users>\n<!-- {user} -->\n</tomcat-users>");
+        let (user, kube) = (
+            format!("<tomcat-users>\n{user}\n</tomcat-users>"),
+            "apiVersion: v1\nkind: Config\nusers:\n- name: ann\n  user:\n    token: ",
+        );
+        let secret = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db\ndata:\n  password: ";
+        let deployment =
+            "apiVersion: apps/v1\nkind: Deployment\nenv:\n- name: DB_PASSWORD\n  value: ";
+        let service = "services:\n  db:\n    environment:\n      MYSQL_ROOT_PASSWORD: ";
+        let with = |start: &str, value: &str| format!("{start}{value}\n");
+        for (path, body, expected) in [
+            ("/.git/HEAD", &*head, Some((REPOSITORY, High))),
+            ("/.git/logs/HEAD", &logs, Some((REPOSITORY, High))),
+            ("/.git/HEAD", "main\n", None),
+            (
+                "/.svn/entries",
+                "12\n",
+                Some(("Subversion repository exposed", High)),
+            ),
+            ("/.svn/entries", "12 entries\n", None),
+            ("/thumbs.db", "not one\n", None),
+            // Settings.
+            (
+                "/.env",
+                "PORT=3000\nDB_PASS=made-up-word\n",
+                Some((env, High)),
+            ),
+            (
+                "/.env.local",
+                "# mine\nPORT=3000\nHOST=db01\n",
+                Some((env, Medium)),
+            ),
+            ("/.env.example", "PORT=3000\nDB_PASS=made-up-word\n", None),
+            ("/.env", "PORT=3000\n", None),
+            ("/a?file=..%5Cweb.config", config, Some((web, High))),
+            ("/a?q=web.config", config, None),
+            (
+                "/.npmrc",
+                "//npm.example.com/:_authToken=made-up-word\n",
+                Some(("Login of a package registry exposed", High)),
+            ),
+            (
+                "/.npmrc",
+                "//npm.example.com/:_authToken=${NPM_TOKEN}\nalways-auth=true\n",
+                None,
+            ),
+            (
+                "/.docker/config.json",
+                r#"{"auths":{"r.example.com":{"auth":"YW5uOm1hZGUtdXA="}}}"#,
+                Some(("Login of a Docker registry exposed", High)),
+            ),
+            (
+                "/.docker/config.json",
+                r#"{"auths":{"r.example.com":{"auth":""}},"credsStore":"desktop"}"#,
+                None,
+            ),
+            (
+                "/.kube/config",
+                &with(kube, "made-up-word"),
+                Some(("Login of a Kubernetes cluster exposed", High)),
+            ),
+            ("/.kube/config", "kind: Config\nusers: []\n", None),
+            (
+                "/.git-credentials",
+                "https://ann:made-up-word@git.example.com\n",
+                Some(("Login of a Git server exposed", High)),
+            ),
+            ("/.git-credentials", "https://git.example.com\n", None),
+            (
+                "/.netrc",
+                "machine git.example.com\nlogin ann\npassword made-up-word\n",
+                Some((".netrc file exposed", High)),
+            ),
+            ("/.netrc", "machine git.example.com login ann\n", None),
+            (
+                "/.my.cnf",
+                "[client]\nuser=shop\npassword=made-up-word\n",
+                Some(("Login of a database exposed", High)),
+            ),
+            (
+                "/.pgpass",
+                "db01:5432:shop:ann:made-up-word\n",
+                Some(("Login of a database exposed", High)),
+            ),
+            ("/.my.cnf", "[client]\nuser=shop\n", None),
+            (
+                "/.aws/credentials",
+                "[default]\naws_secret_access_key = made-up-word\n",
+                Some(("AWS credentials file exposed", High)),
+            ),
+            ("/.aws/credentials", "[default]\nregion = eu-west-1\n", None),
+            (
+                "/.vscode/sftp.json",
+                r#"{"host":"web01","password":"made-up-word"}"#,
+                Some(("Login of the web server exposed", High)),
+            ),
+            (
+                "/.vscode/sftp.json",
+                r#"{"host":"web01","agent":"pageant"}"#,
+                None,
+            ),
+            (
+                "/conf/tomcat-users.xml",
+                &user,
+                Some(("tomcat-users.xml file exposed", High)),
+            ),
+            ("/conf/tomcat-users.xml", &commented, None),
+            (
+                "/terraform.tfstate",
+                r#"{"version":4,"terraform_version":"1.9.0"}"#,
+                Some(("Terraform state exposed", High)),
+            ),
+            ("/terraform.tfstate", r#"{"version":4}"#, None),
+            (
+                "/prod.tfvars",
+                "region = \"eu\"\ndb_password = \"made-up-word\"\n",
+                Some(("Terraform variables exposed", High)),
+            ),
+            ("/prod.tfvars", "region = \"eu\"\n", None),
+            (
+                "/group_vars/vault.yml",
+                "$ANSIBLE_VAULT;1.1;AES256\n3132\n",
+                Some(("Ansible vault exposed", Medium)),
+            ),
+            (
+                "/group_vars/vault.yml",
+                "How to use $ANSIBLE_VAULT;\n",
+                None,
+            ),
+            (
+                "/deploy/db.yaml",
+                &with(secret, "bWFkZS11cA=="),
+                Some(("Kubernetes secret exposed", High)),
+            ),
+            (
+                "/deploy/db.yaml",
+                &with(secret, "{{ .Values.password }}"),
+                None,
+            ),
+            (
+                "/deploy/app.yaml",
+                &with(deployment, "made-up-word"),
+                Some(("Kubernetes manifest with a password exposed", High)),
+            ),
+            (
+                "/deploy/app.yaml",
+                &with(deployment, "$(DB_PASSWORD)"),
+                None,
+            ),
+            (
+                "/docker-compose.prod.yml",
+                &with(service, "made-up-word"),
+                Some((compose, High)),
+            ),
+            (
+                "/docker-compose.yml",
+                &with(service, "${DB_PASSWORD:?set it}"),
+                None,
+            ),
+            (
+                "/config/database.yml",
+                "production:\n  adapter: pg\n  password: made-up-word\n",
+                Some(("database.yml file exposed", High)),
+            ),
+            (
+                "/config/database.yml",
+                "production:\n  password: <%= ENV['DB'] %>\n",
+                None,
+            ),
+            (
+                "/application.properties",
+                "spring.datasource.password=made-up-word\n",
+                Some((spring, High)),
+            ),
+            (
+                "/a?name=application-prod.yml",
+                "server:\n  port: 8080\n",
+                Some((spring, Medium)),
+            ),
+            ("/application.yml", "openapi: 3.0.1\n", None),
+            (
+                "/appsettings.Production.json",
+                r#"{"ConnectionStrings":{"Shop":"Host=db01"}}"#,
+                Some(("appsettings.json file exposed", High)),
+            ),
+            (
+                "/appsettings.json",
+                r#"{"ApiUrl":"https://api.example.com"}"#,
+                None,
+            ),
+            (
+                "/.bash_history",
+                "cd /srv/app\nmysql -u shop -pmade-up-word\n",
+                Some(("History of a shell exposed", High)),
+            ),
+            ("/.bash_history", "The page is not here.\nGo back.\n", None),
+            (
+                "/.idea/dataSources.xml",
+                "<project><data-source name=\"shop@db01\"/></project>",
+                Some(("Settings of an IDE exposed", Medium)),
+            ),
+            ("/.idea/dataSources.xml", "<project/>", None),
+            (
+                "/a?file=/WEB-INF/web.xml",
+                "<?xml version=\"1.0\"?>\n<web-app/>",
+                Some(("Folder WEB-INF exposed", High)),
+            ),
+            (
+                "/WEB-INF/web.xml",
+                "<?xml version=\"1.0\"?>\n<error/>",
+                None,
+            ),
+            (
+                "/files../etc/nginx/nginx.conf",
+                "events {\n}\nhttp {\n}\n",
+                Some(("Settings of nginx exposed", Medium)),
+            ),
+            ("/nginx.conf", "Where is it?\n", None),
+            (
+                "/a?file=/etc/apache2/apache2.conf",
+                "ServerRoot \"/etc/apache2\"\n",
+                Some(("Settings of Apache exposed", Medium)),
+            ),
+            ("/httpd.conf", "Where is it?\n", None),
+            (
+                "/php.ini",
+                "; mine\nexpose_php = On\n",
+                Some(("Settings of PHP exposed", Low)),
+            ),
+            ("/php.ini", "Where is it?\n", None),
+            (
+                "/.htaccess",
+                "RewriteEngine On\n",
+                Some((".htaccess file exposed", Low)),
+            ),
+            ("/.htaccess", "Where is it?\n", None),
+            // The app.
+            (
+                "/shop.jar",
+                "PK\u{3}\u{4}..BOOT-INF/classes/",
+                Some(("Whole Java app exposed", High)),
+            ),
+            ("/shop.jar", "PK\u{3}\u{4}..META-INF/MANIFEST.MF", None),
+            (
+                "/data/shop.db",
+                "SQLite format 3\0\u{10}",
+                Some(("Database file exposed", High)),
+            ),
+            ("/data/shop.db", "SQLite format 2", None),
+            (
+                "/import/users.sql",
+                "INSERT INTO users (id) VALUES (1);\n",
+                Some(("Database dump exposed", High)),
+            ),
+            (
+                "/import/users.sql",
+                "ALTER TABLE users ADD mail text;\n",
+                None,
+            ),
+            ("/.login.jsp.swo", "b0VIM 9.1\0", Some((copy, Medium))),
+            ("/.login.jsp.swo", "no swap\0", None),
+            (
+                "/logs/error.log",
+                "2026/12/29 10:23:29 [error] 35#0: *2 lua entry\n",
+                Some((log, Medium)),
+            ),
+            (
+                "/log/production.log",
+                "Started GET \"/orders\" for 127.0.0.1\n",
+                Some((log, Medium)),
+            ),
+            (
+                "/npm-debug.log",
+                "0 info it worked if it ends with ok\n",
+                Some((log, Medium)),
+            ),
+            (
+                "/error_log",
+                "[29-Dec-2026 10:28:11 UTC] PHP Warning:  a\n",
+                Some((log, Medium)),
+            ),
+            ("/changes.log", "1.2 Started on the new shop\n", None),
+            // How it is built.
+            (
+                "/.gitlab-ci.yml",
+                "stages:\n  - test\n",
+                Some((DEPLOYMENT, Low)),
+            ),
+            (
+                "/.github/workflows/ci.yml",
+                "on: push\njobs:\n  a:\n",
+                Some((DEPLOYMENT, Low)),
+            ),
+            (
+                "/Dockerfile",
+                "# mine\nFROM python:3.14\n",
+                Some((DEPLOYMENT, Low)),
+            ),
+            ("/Jenkinsfile", "pipeline {\n}\n", Some((DEPLOYMENT, Low))),
+            (
+                "/main.tf",
+                "provider \"aws\" {\n}\n",
+                Some((DEPLOYMENT, Low)),
+            ),
+            (
+                "/site.yml",
+                "- name: all\n  hosts: all\n  roles:\n    - web\n",
+                Some((DEPLOYMENT, Low)),
+            ),
+            (
+                "/ecosystem.config.js",
+                "module.exports = {\n  apps : [{\n",
+                Some((DEPLOYMENT, Low)),
+            ),
+            ("/Dockerfile", "From here on, read the guide.\n", None),
+            ("/news.yml", "- name: all\n  text: hosts\n", None),
+            (
+                "/package.json",
+                r#"{"dependencies":{"express":"^4.18.2"}}"#,
+                Some((PACKAGES, Low)),
+            ),
+            (
+                "/package.json",
+                r#"{"dependencies":{"vue":"^3.4.0"}}"#,
+                None,
+            ),
+            (
+                "/shop-ui@3.4.0/package.json",
+                r#"{"dependencies":{"pg":"^8.11.0"}}"#,
+                None,
+            ),
+            (
+                "/composer.json",
+                r#"{"require":{"php":"^8.2"}}"#,
+                Some((PACKAGES, Low)),
+            ),
+            (
+                "/Gemfile.lock",
+                "GEM\n  remote: https://rubygems.org/\n",
+                Some((PACKAGES, Low)),
+            ),
+            ("/yarn.lock", "# yarn lockfile v1\n", Some((PACKAGES, Low))),
+            (
+                "/requirements.txt",
+                "Django==4.2.7\n",
+                Some((PACKAGES, Low)),
+            ),
+            ("/requirements.txt", "A computer with a browser.\n", None),
+            ("/build.gradle", "plugins {\n}\n", Some((PACKAGES, Low))),
+        ] {
+            let response = &[("content-type", "application/octet-stream")];
+            let asked = |path, body| Asked {
+                path,
+                response,
+                body,
+                ..ASKED
+            };
+            check(asked(path, body.as_bytes()), expected);
+            // A page that a server gives for any address names no such file.
+            let page = format!("<html><body><pre>{body}</pre></body></html>");
+            check(asked(path, page.as_bytes()), None);
+        }
+        // Compiled files, and what begins or is named as one does.
+        let class = "Compiled Java code exposed";
+        for (path, body, expected) in [
+            (
+                "/WEB-INF/classes/A.class",
+                &b"\xCA\xFE\xBA\xBE\0\0\0\x46\0"[..],
+                Some((class, Medium)),
+            ),
+            ("/A.class", b"\xCA\xFE\xBA\xBE\0\0\0\x02\x01", None),
+            (
+                "/bin/Shop.dll",
+                b"MZ\x90\0\x03",
+                Some(("Compiled .NET code exposed", Medium)),
+            ),
+            ("/_framework/Shop.dll", b"MZ\x90\0\x03", None),
+            (
+                "/__pycache__/a.cpython-314.pyc",
+                b"\x2B\x0E\r\n\0",
+                Some(("Compiled Python code exposed", Medium)),
+            ),
+            (
+                "/images/Thumbs.db",
+                b"\xD0\xCF\x11\xE0\xA1\xB1",
+                Some(("Thumbs.db file exposed", Low)),
+            ),
+        ] {
+            let response = &[("content-type", "application/octet-stream")];
+            check(
+                Asked {
+                    path,
+                    response,
+                    body,
+                    ..ASKED
+                },
+                expected,
+            );
+        }
     }
 
     #[test]
