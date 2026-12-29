@@ -95,7 +95,10 @@
       going?.abort();
       const mine = going = new AbortController();
       if (more.preview) lock();
-      else draw({ line: "Sending…" });
+      else {
+        cancel.textContent = "Stop";
+        draw({ line: "Sending…" });
+      }
       let answer = null, error = null, status = 0;
       try {
         const response = await app.request("/api/access/change", {

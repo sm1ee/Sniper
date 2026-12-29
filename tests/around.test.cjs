@@ -112,7 +112,7 @@ test("nothing is offered where nothing got through, and an error is said", async
   }));
   await it.submit();
   assert.equal(it.lines()[1], "Sending…");
-  it.button("Cancel").listeners.click();
+  it.button("Stop").listeners.click();
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.lines()[1], "Sending…");

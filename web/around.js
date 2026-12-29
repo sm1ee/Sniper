@@ -86,6 +86,7 @@
       event.preventDefault();
       if (send.disabled) return;
       send.disabled = true;
+      cancel.textContent = "Stop";
       say("Sending…");
       const result = await ask(false);
       if (going.signal.aborted) return;

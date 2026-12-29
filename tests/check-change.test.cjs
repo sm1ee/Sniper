@@ -166,7 +166,7 @@ test("without a GET that shows it nothing goes out, and a closed dialog ends the
   const { length } = it.asked;
   await it.submit();
   assert.equal(it.asked.length, length);
-  it.button("Cancel").listeners.click();
+  it.button("Stop").listeners.click();
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.says().textContent, "Sending…");

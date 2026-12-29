@@ -95,6 +95,7 @@
         return;
       }
       const mine = sending = new AbortController();
+      cancel.textContent = "Stop";
       draw({ line: "Sending…" });
       let shown;
       try {

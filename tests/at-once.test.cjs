@@ -38,7 +38,7 @@ class Node {
 function dialog(what, answer) {
   const it = { asked: [], opened: [], closes: 0 };
   open({
-    document: { createElement: (tag) => new Node(tag) },
+    document: { createElement: (tag) => new Node(tag), get activeElement() { return Node.focused; } },
     sessionId: () => "s1",
     request: async (path, { body, signal }) => {
       it.asked.push([path, JSON.parse(body)]);
@@ -95,7 +95,7 @@ test("each tab of a group goes once, and closing the dialog ends the send", asyn
   assert.equal(it.button("Send").disabled, true);
   await it.submit();
   assert.equal(it.asked.length, 1);
-  it.button("Cancel").listeners.click();
+  it.button("Stop").listeners.click();
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.says().textContent, "Sending…");
