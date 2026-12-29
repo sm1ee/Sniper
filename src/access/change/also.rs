@@ -81,6 +81,83 @@ impl Shape {
     }
 }
 
+/// How a plain form writes what is more than one text, as far as its own names
+/// show it. One server reads `tags[]`, another one `tags` twice, and each drops
+/// what comes in the way of the other.
+#[derive(Default)]
+struct Names {
+    /// `tags[]`
+    has_lists: bool,
+    /// `user[name]`
+    has_keys: bool,
+    /// `tags` twice, with another value each time.
+    has_twice: bool,
+}
+
+impl Names {
+    fn of(body: &str) -> Self {
+        // A box that is ticked can come after what stands for one that is not.
+        const FLAGS: [&str; 9] = ["", "0", "1", "true", "false", "on", "off", "yes", "no"];
+        let mut names = Self::default();
+        let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
+        for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
+            match name.strip_suffix(']').and_then(|it| it.rsplit_once('[')) {
+                Some((_, "")) => names.has_lists = true,
+                Some((_, key)) => names.has_keys |= !key.bytes().all(|it| it.is_ascii_digit()),
+                None => _ = seen.entry(name.into()).or_default().insert(value.into()),
+            }
+        }
+        names.has_twice = seen.values().any(|values| {
+            let is_flag = |it: &String| FLAGS.contains(&&*it.to_ascii_lowercase());
+            let texts = values.iter().filter(|it| !it.is_empty()).count();
+            texts > 1 && !values.iter().all(is_flag)
+        });
+        names
+    }
+
+    /// The pairs of a value at its place. The error is what the form does not show.
+    fn pairs(
+        &self,
+        place: &str,
+        value: &Value,
+        found: &mut Vec<(String, String)>,
+    ) -> Result<(), &'static str> {
+        match value {
+            Value::Null => return Err("null"),
+            Value::String(text) => found.push((place.to_string(), text.clone())),
+            Value::Array(items) if items.is_empty() => return Err("an empty list"),
+            Value::Array(items) if items.iter().any(|it| it.is_array() || it.is_object()) => {
+                return Err("a list of lists or objects");
+            }
+            Value::Array(items) => {
+                let place = self.of_a_list(place).ok_or("a list")?;
+                for item in items {
+                    self.pairs(&place, item, found)?;
+                }
+            }
+            Value::Object(fields) if fields.is_empty() => return Err("an empty object"),
+            Value::Object(_) if !self.has_keys => return Err("an object"),
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    self.pairs(&format!("{place}[{key}]"), value, found)?;
+                }
+            }
+            _ => found.push((place.to_string(), value.to_string())),
+        }
+        Ok(())
+    }
+
+    /// The name that each item of a list has.
+    fn of_a_list(&self, place: &str) -> Option<String> {
+        match (self.has_lists || self.has_keys, self.has_twice) {
+            _ if place.ends_with("[]") => Some(place.to_string()),
+            (true, false) => Some(format!("{place}[]")),
+            (false, true) => Some(place.to_string()),
+            _ => None,
+        }
+    }
+}
+
 /// The steps of JSON Patch: the object that each changes, the field, and the
 /// value as it is typed.
 pub(super) fn steps(body: &str) -> Option<Vec<(String, String, &str)>> {
@@ -403,10 +480,13 @@ pub(super) fn add(
             ));
         }
         let object = object.or(objects.first()).ok_or(NO_PLACE)?;
-        let place = match name == typed {
+        let mut place = match name == typed {
             true => shape.place(&object.at, name),
             false => typed.clone(),
         };
+        let mut shown = pairs.iter().filter(|it| it.one.at == object.at);
+        let mut stands = shown.clone().flat_map(|it| &it.other.members);
+        let is_list = |it: &(String, &str)| plain(&it.0) == plain(name) && it.1.starts_with('[');
         let end = match object.members.last() {
             _ if shape == Shape::Form => write.body.len(),
             _ if shape == Shape::Patch => write
@@ -419,16 +499,29 @@ pub(super) fn add(
         let new = match shape {
             Shape::Form => {
                 let kept = |it: u8| it.is_ascii_alphanumeric() || b"-._~".contains(&it);
-                let value = value
-                    .as_str()
-                    .map_or_else(|| value.to_string(), str::to_string);
-                let [name, value] = [&place, &value].map(|it| percent_encode(it, kept));
-                format!("{name}={value}")
+                let own = percent_encode(&place, kept);
+                let names = Names::of(&format!("{}&{own}=", write.body));
+                let is_one = !(value.is_array() || value.is_object());
+                let value = match is_one && stands.any(is_list) {
+                    true => Value::from(vec![value.clone()]),
+                    false => value.clone(),
+                };
+                let mut found = Vec::new();
+                names.pairs(&place, &value, &mut found).map_err(|what| {
+                    format!("This form does not show how it writes {what}, so add {typed} to the request itself.")
+                })?;
+                if value.is_array() {
+                    place.clone_from(&found[0].0);
+                }
+                let pairs = found.iter().map(|(name, value)| {
+                    let [name, value] = [name, value].map(|it| percent_encode(it, kept));
+                    format!("{name}={value}")
+                });
+                pairs.collect::<Vec<_>>().join("&")
             }
             Shape::Json => format!("{}:{value}", Value::from(name)),
             Shape::Patch => {
-                let mut stands = pairs.iter().filter(|it| it.one.at == object.at);
-                let does = match stands.any(|it| it.other.has(name)) {
+                let does = match shown.any(|it| it.other.has(name)) {
                     true => "replace",
                     false => "add",
                 };

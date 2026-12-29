@@ -847,7 +847,9 @@ Some servers store whatever they are sent, also a role that no form of the app h
 not have, such as `role` or `price`, or `user.role` where it goes into an object of the
 body. Type another value for one, and the write goes out once with it added beside the
 fields of the same thing: in its JSON, the input of its GraphQL mutation, its form (as
-`user[role]` beside `user[name]`), or as a step of its own in JSON Patch. **Look at** goes
+`user[role]` beside `user[name]`), or as a step of its own in JSON Patch. A list goes into a
+form as the form writes one: `roles[]` for each item beside a `tags[]`, or `roles` for each
+beside a `tags` that is there twice. A form that shows neither is refused. **Look at** goes
 to a page of the account that sends the write, if HTTP has one: another account's shows
 nothing of what the sender got. The verdict is then about these fields alone:
 

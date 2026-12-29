@@ -22,6 +22,8 @@ struct Site {
     sent: HashMap<String, Vec<String>>,
     /// What a slow one does after it was looked at once more.
     later: HashMap<String, (Value, usize)>,
+    /// The lists of a form that have an item of it.
+    begun: Vec<String>,
 }
 
 fn page(path: &str) -> Value {
@@ -37,6 +39,10 @@ fn page(path: &str) -> Value {
         "/me/drifts" => json!({ "id": 7, "name": "Ada", "credit": 1 }),
         "/me/deep" => json!({ "data": { "user": ada } }),
         "/me/wrapped" | "/me/rails" => json!({ "user": ada }),
+        "/me/php" => {
+            json!({ "user": { "id": 7, "name": "Ada", "roles": ["member"], "prefs": { "plan": "free", "tags": [] } } })
+        }
+        "/me/flask" => json!({ "id": 7, "name": "Ada", "tags": ["x"], "roles": ["member"] }),
         "/me/float" => json!({ "id": 7, "name": "Ada", "balance": 100.0 }),
         "/me/decimal" | "/me/same" => json!({ "id": 7, "name": "Ada", "balance": "100.00" }),
         "/members/8" => {
@@ -153,6 +159,37 @@ async fn site(
                     .and_then(|it| it.strip_suffix(']'));
                 if let Some(name) = name {
                     now["user"][name] = value.clone();
+                }
+            }
+        }
+        // As PHP and Rails read a form.
+        "/me/php" => {
+            for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
+                let mut at = &mut now;
+                for key in name.split('[').map(|it| it.trim_end_matches(']')) {
+                    if key.is_empty() {
+                        let items = at.as_array_mut().unwrap();
+                        items.push(Value::Null);
+                        at = items.last_mut().unwrap();
+                        continue;
+                    }
+                    at = &mut at[key];
+                    // The first of a list begins it anew.
+                    if at.is_array() && !site.begun.iter().any(|it| it == key) {
+                        site.begun.push(key.to_string());
+                        *at = json!([]);
+                    }
+                }
+                *at = Value::from(&*value);
+            }
+        }
+        // `request.form.getlist("roles")`: what comes under the very name.
+        "/me/flask" => {
+            for name in ["tags", "roles"] {
+                let all = url::form_urlencoded::parse(body.as_bytes());
+                let all: Vec<_> = all.filter(|it| it.0 == name).map(|it| it.1).collect();
+                if !all.is_empty() {
+                    now[name] = json!(all);
                 }
             }
         }
@@ -282,7 +319,7 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
     let (app, site) = app().await;
     let role = json!({ "role": "admin" });
     let paid = json!({ "status": "paid" });
-    let cases = [
+    let cases = vec![
         // Taken.
         (
             "/me/takes",
@@ -445,6 +482,19 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             role.clone(),
             r#"changed; user.role "member" > "admin"; user.name "Ada" > "Ada L""#,
         ),
+        // Each server reads a list as its own forms write one.
+        (
+            "/me/php",
+            "user%5Bname%5D=Ada",
+            json!({ "roles": ["member", "admin"] }),
+            r#"changed; user.roles[1] - > "admin""#,
+        ),
+        (
+            "/me/flask",
+            "tags=x&tags=y",
+            json!({ "roles": ["member", "admin"] }),
+            r#"changed; roles[1] - > "admin"; tags[1] - > "y""#,
+        ),
         (
             "/me/patch",
             r#"[{"op":"replace","path":"/name","value":"Ada L"}]"#,
@@ -548,7 +598,7 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             r#"unclear: status "paid" stood there before. Type another value.; [2] - > {"id":3,"price":10,"sku":"B","status":"new"}"#,
         ),
     ];
-    let all = cases.map(|(path, body, also, expected)| {
+    let all = cases.into_iter().map(|(path, body, also, expected)| {
         let (app, site) = (&app, &site);
         async move {
             let look = open(app, path).await;
@@ -961,6 +1011,74 @@ fn a_field_goes_beside_the_others_and_the_rest_stays_as_it_was_typed() {
         let at = at.values().map(|it| it.as_str().unwrap());
         assert_eq!(at.collect::<Vec<_>>().join(" "), places, "{expected}");
     }
+    // Where the form shows how it writes such a value it goes in like that, and
+    // else a server would drop it, and "Unchanged" would be wrong.
+    let ada = r#"{"id":7,"name":"Ada","roles":["member"],"prefs":{"plan":"free"}}"#;
+    let list = json!({ "roles": ["a", "b"] });
+    let prefs = json!({ "prefs": { "plan": "pro", "tags": ["x", "y"] } });
+    let by_brackets = "ids%5B%5D=1&name=A";
+    let by_key = "user%5Bname%5D=A";
+    let twice = "name=A&tags=x&tags=y";
+    let cases = [
+        (by_brackets, &list, "&roles%5B%5D=a&roles%5B%5D=b"),
+        (by_key, &list, "&user%5Broles%5D%5B%5D=a&user%5Broles%5D%5B%5D=b"),
+        (twice, &list, "&roles=a&roles=b"),
+        // A box that is ticked, with what stands for one that is not.
+        ("name=A&news=0&news=1", &list, "a list"),
+        ("name=A&news=no&news=yes", &list, "a list"),
+        ("name=A&step=&step=two", &list, "a list"),
+        ("name=A&same=x&same=x", &list, "a list"),
+        ("name=A", &list, "a list"),
+        ("items%5B0%5D=x&name=A", &list, "a list"),
+        ("items%5B0%5D.id=x&name=A", &list, "a list"),
+        ("name=A&tags=x&tags=y&ids%5B%5D=1", &list, "a list"),
+        // The person says it with the name.
+        ("name=A", &json!({ "roles[]": ["a", "b"] }), "&roles%5B%5D=a&roles%5B%5D=b"),
+        ("name=A", &json!({ "roles[]": "a" }), "&roles%5B%5D=a"),
+        ("name=A", &json!({ "user[roles]": ["a"] }), "&user%5Broles%5D%5B%5D=a"),
+        // The look shows that it is a list.
+        (by_brackets, &json!({ "roles": "a" }), "&roles%5B%5D=a"),
+        ("name=A", &json!({ "roles": "a" }), "a list"),
+        (
+            by_key,
+            &prefs,
+            "&user%5Bprefs%5D%5Bplan%5D=pro&user%5Bprefs%5D%5Btags%5D%5B%5D=x&user%5Bprefs%5D%5Btags%5D%5B%5D=y",
+        ),
+        ("name=A", &prefs, "an object"),
+        // It can be the whole name of a field for the app.
+        (by_brackets, &prefs, "an object"),
+        (twice, &prefs, "an object"),
+        (by_key, &json!({ "roles": [] }), "an empty list"),
+        (by_key, &json!({ "prefs": {} }), "an empty object"),
+        (by_key, &json!({ "roles": [{ "id": 1 }] }), "a list of lists or objects"),
+        (by_key, &json!({ "nickname": null }), "null"),
+        (by_key, &json!({ "prefs": { "plan": null } }), "null"),
+        (by_key, &json!({ "n": 1.50, "is_on": true, "bio": "" }), "&user%5Bbio%5D=&user%5Bis_on%5D=true&user%5Bn%5D=1.5"),
+    ];
+    for (body, also, expected) in cases {
+        let mut asked = write(FORM, "/me", body);
+        let also: Also = serde_json::from_value(also.clone()).unwrap();
+        let shown = match body == by_key {
+            true => format!(r#"{{"user":{ada}}}"#),
+            false => ada.to_string(),
+        };
+        let added = add(&mut asked, &also, Some(&shows(&shown)));
+        let name = also.keys().next().unwrap();
+        match added {
+            Ok(_) => assert_eq!(asked.body, format!("{body}{expected}")),
+            Err(why) => {
+                let says = format!(
+                    "This form does not show how it writes {expected}, so add {name} to the request itself."
+                );
+                assert_eq!((why, &*asked.body), (says, body));
+            }
+        }
+    }
+    let mut asked = write(FORM, "/me", by_key);
+    let also: Also = serde_json::from_value(list).unwrap();
+    let at = add(&mut asked, &also, None).unwrap();
+    assert_eq!(at["roles"], "user[roles][]");
+
     let mut asked = write(FORM, "/me", "user[role]=member");
     let also: Also = serde_json::from_value(json!({ "user[role]": "admin" })).unwrap();
     let there = "user[role] is in the request already. Change it there.";
