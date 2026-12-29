@@ -4,7 +4,7 @@
 //! nothing: a page that shows the address, or leads to it, makes no call of the
 //! server, and Sniper follows no redirect.
 
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use super::*;
 use crate::{
@@ -160,9 +160,7 @@ impl Run {
         let (Some(beside), true) = (went.first(), went.len() > 1) else {
             return (Vec::new(), ended);
         };
-        if let Err(why) = self.wait().await {
-            return (Vec::new(), Err(why));
-        }
+        let cut_off = self.wait().await;
         let any = self.call(&beside.payload).await.map(|(kind, _)| kind);
         let oast = &self.asker.sender.session.oast;
         // Then nobody knows whether something was called.
@@ -185,7 +183,11 @@ impl Run {
             } else if self.was_opened_here(&it.payload, since).await {
                 Judged::Unclear("this machine opened its address through Sniper".to_string())
             } else if let Some(found) = self.called(it, kind, &call).await {
-                found
+                match cut_off {
+                    // The call for what no app reads can still come.
+                    Err(_) => Judged::Unclear(NOT_SURE.to_string()),
+                    Ok(()) => found,
+                }
             } else {
                 continue;
             };
@@ -195,7 +197,7 @@ impl Run {
             }
         }
         let found = found.into_iter().map(|(name, _, judged)| (name, judged));
-        (found.collect(), ended)
+        (found.collect(), cut_off.and(ended))
     }
 
     /// First one in places that no app reads: a filter that calls each address
@@ -253,6 +255,7 @@ impl Run {
     /// session alone, and as often as the settings say.
     async fn wait(&self) -> Result<(), Ended> {
         let sender = &self.asker.sender;
+        sender.going.progress.waits.store(true, Ordering::Relaxed);
         let client = crate::oast::client();
         let heard = async {
             for _ in 0..POLLS {

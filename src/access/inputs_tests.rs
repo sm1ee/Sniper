@@ -5,7 +5,7 @@ use serde_json::json;
 use url::form_urlencoded;
 
 use super::{
-    super::tests::{renewing, token, App, ADA},
+    super::tests::{renewing, token, App, Stops, ADA},
     *,
 };
 use crate::{
@@ -137,11 +137,20 @@ async fn serve(page: Page) -> App {
 }
 
 pub(super) async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), request, more).await
+}
+
+pub(super) async fn run_as(
+    app: &App,
+    headers: &HeaderMap,
+    request: Uuid,
+    more: Value,
+) -> Result<Value, String> {
     let mut asked = json!({ "session_id": app.session.id(), "request": request.to_string() });
     let fields = asked.as_object_mut().unwrap();
     fields.extend(more.as_object().unwrap().clone());
     let asked = serde_json::from_value(asked).unwrap();
-    match checked(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+    match checked(Arc::clone(&app.state), &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let status = response.status().as_u16();
@@ -767,6 +776,30 @@ async fn it_ends_where_the_server_has_enough() {
         assert_eq!((&*told, reacted.len()), (expected, 0));
         assert_eq!(app.sent().await.len(), sent);
         assert!(listed(&app).await.is_empty());
+    }
+}
+
+// What a value did is sure once the page has kept still to the end.
+#[tokio::test]
+async fn a_stop_writes_nothing_that_is_not_sure() {
+    // While the second value is checked, and in the last look at the page.
+    for path in ["/search?q=shoe&w=shoe", "/search?q=shoe"] {
+        let its = Stops::at(14, |_, uri, _| {
+            let query = uri.query().unwrap().as_bytes();
+            let (_, q) = form_urlencoded::parse(query).next().unwrap();
+            between_quotes(&q, '\'').map_or_else(sql_error, |q| results(&q))
+        })
+        .await;
+        let id = its.app.walk(path, &[]).await;
+        let answer = run_as(&its.app, &its.headers, id, json!({}));
+        let answer = answer.await.unwrap();
+        let why = "the check ended before it was sure";
+        let says = format!("Stopped after 14 requests. 1 value unclear: {why}.");
+        assert_eq!(answer["says"], says, "{path}: {answer}");
+        let first = &answer["values"][0];
+        assert_eq!((&first["name"], &first["says"]), (&json!("q"), &json!(why)));
+        assert!(listed(&its.app).await.is_empty(), "{path}");
+        its.went().await;
     }
 }
 

@@ -25,11 +25,11 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    is_conditional, named, number_of,
+    ended_early, is_conditional, named, number_of,
     params::without_sent,
     random_name, session_load_error,
     verdict::{in_body, is_time_spent, SIGNED_OUT},
-    wait_for, with_why, Sender,
+    wait_for, with_why, Sender, STOPPED,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
@@ -547,6 +547,7 @@ struct Asked {
 
 pub(super) const DIFFER: &str = "its answers do not agree";
 pub(super) const MOVES: &str = "the page changes by itself";
+const NOT_SURE: &str = "the check ended before it was sure";
 
 fn short() -> String {
     random_name()[..5].to_string()
@@ -737,7 +738,7 @@ impl Run {
             Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
-                    says: with_why("Stopped", &why),
+                    says: format!("{}.", ended_early("", &why, self.asker.sent)),
                     checked: 0,
                     sent: self.asker.sent,
                     values: Vec::new(),
@@ -770,10 +771,15 @@ impl Run {
         }
         let is_one = |(_, judged): &(_, _)| matches!(judged, Some(Judged::Reacts(_)));
         let reacts = values.iter().any(is_one);
-        let last = match stopped {
-            Some(_) => Err("the check ended before it was sure".to_string()),
+        let mut last = match stopped {
+            Some(_) => Err(NOT_SURE.to_string()),
             None => self.last(&base, reacts).await,
         };
+        // Then it was not sure of the page yet.
+        if last.as_ref().is_err_and(|why| why == STOPPED) {
+            stopped = last.err();
+            last = Err(NOT_SURE.to_string());
+        }
         let checked = values.len();
         let mut called = Vec::new();
         if stopped.is_none() {
@@ -819,8 +825,11 @@ impl Run {
             }
         }
         told.sort_by_key(|it| it.came);
+        let of = count_of(self.plan.inputs.len(), "value");
+        let done = format!("{checked} of {of}");
+        let stopped = stopped.map(|why| ended_early(&done, &why, self.asker.sent));
         Ok(Outcome {
-            says: in_words(self.plan.inputs.len(), checked, &told, stopped),
+            says: in_words(self.plan.inputs.len(), &told, stopped),
             checked,
             sent: self.asker.sent,
             values: told,
@@ -1228,14 +1237,14 @@ impl Run {
     }
 }
 
-fn in_words(values: usize, checked: usize, told: &[Checked], stopped: Option<String>) -> String {
+fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String {
     let whys: Vec<_> = told.iter().filter(|it| it.came == Came::Unclear).collect();
     let reacted = told.iter().filter(|it| it.came == Came::Reacts);
     let reacted = reacted.map(|it| &it.name).collect::<HashSet<_>>().len();
     let of = count_of(values, "value");
     let mut says = Vec::new();
     match (stopped, reacted) {
-        (Some(why), _) => says.push(format!("Stopped after {checked} of {of}: {why}")),
+        (Some(stopped), _) => says.push(stopped),
         (None, 0) if whys.len() == values => {}
         (None, 0) => says.push("Nothing reacted".to_string()),
         (None, _) => says.push(format!("{reacted} of {of} reacted")),

@@ -7,7 +7,7 @@ use axum::{http::Uri, response::Html};
 use serde_json::json;
 
 use super::{
-    super::tests::{renewing, token, App, ADA, BOB},
+    super::tests::{renewing, token, App, Stops, ADA, BOB},
     *,
 };
 use crate::{model::AROUND_NOTE, runtime::RuntimeSettingsUpdate};
@@ -118,11 +118,20 @@ async fn refused(app: &App, path: &str, status: u16, headers: &[(&'static str, &
 }
 
 async fn run(app: &App, request: Uuid, preview: bool) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), request, preview).await
+}
+
+async fn run_as(
+    app: &App,
+    headers: &HeaderMap,
+    request: Uuid,
+    preview: bool,
+) -> Result<Value, String> {
     let asked = json!({
         "session_id": app.session.id(), "request": request.to_string(), "preview": preview,
     });
     let asked = serde_json::from_value(asked).unwrap();
-    match checked(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+    match checked(Arc::clone(&app.state), &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let status = response.status().as_u16();
@@ -394,6 +403,20 @@ async fn what_is_no_way_around() {
         let most = usize::from(what == "a server that wants no more");
         assert_eq!(through(&answer).len(), most, "{what}: {answer}");
     }
+}
+
+#[tokio::test]
+async fn a_stop_tells_what_got_through_by_then() {
+    let its = Stops::at(10, |_, uri, _| match is_seen(uri.path()) {
+        true => forbidden(),
+        false => app_at(uri.path()),
+    })
+    .await;
+    let id = refused(&its.app, PATH, 403, &[("cookie", BOB)]).await;
+    let answer = run_as(&its.app, &its.headers, id, false).await.unwrap();
+    assert_eq!(answer["says"], "Stopped after 10 requests. 1 got through.");
+    assert_eq!((&answer["sent"], through(&answer).len()), (&json!(10), 1));
+    its.went().await;
 }
 
 // Sniper's own row of a request that got no answer says 502, and each of the 23

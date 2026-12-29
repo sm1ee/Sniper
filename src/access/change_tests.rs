@@ -4,7 +4,7 @@ use axum::http::{Method, Uri};
 use serde_json::json;
 
 use super::{
-    super::tests::{token, App, ADA, BOB},
+    super::tests::{token, App, Stops, ADA, BOB},
     *,
 };
 use crate::model::{MessageRecord, CHANGE_NOTE};
@@ -116,9 +116,13 @@ fn asks(app: &App, method: &str, path: &str, body: Value) -> Value {
 }
 
 async fn run(app: &App, asked: Value) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), asked).await
+}
+
+async fn run_as(app: &App, headers: &HeaderMap, asked: Value) -> Result<Value, String> {
     let asked = serde_json::from_value(asked).unwrap();
     let state = Arc::clone(&app.state);
-    match checked(state, &None, &HeaderMap::new(), asked).await {
+    match checked(state, &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let body = axum::body::to_bytes(response.into_body(), 4096).await;
@@ -243,6 +247,57 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             assert_eq!(sent.1[0].1, as_who, "{path}");
             assert_eq!(row["number"], sent.0.sequence);
         }
+    }
+}
+
+// Whether the write went out is what the person must know, so no row stands
+// there for a request that did not go.
+#[tokio::test]
+async fn a_stop_says_whether_the_write_went_out() {
+    let after = |sent: usize| format!("Stopped after {sent} requests");
+    for (at, verdict, why, does) in [
+        (
+            1,
+            "not_sent",
+            "Not sent: it was stopped.".to_string(),
+            vec!["look"],
+        ),
+        (
+            2,
+            "not_sent",
+            "Not sent: it was stopped.".to_string(),
+            vec!["look"; 2],
+        ),
+        (3, "unclear", after(3), vec!["look", "look", "write"]),
+        // It looked, and waits for a moment to look again.
+        (
+            4,
+            "unclear",
+            after(4),
+            vec!["look", "look", "write", "look"],
+        ),
+    ] {
+        let its = Stops::at(at, |method, _, _| match *method {
+            Method::GET => Json(json!({ "id": 7, "status": "open" })).into_response(),
+            _ => Json(json!({ "ok": true })).into_response(),
+        })
+        .await;
+        let app = &its.app;
+        app.save("ada", ADA).await;
+        app.save("bob", BOB).await;
+        app.walk("/orders/7", &[("cookie", ADA)]).await;
+        let sent = json!({ "status": "cancelled" });
+        let mut asked = asks(app, "PATCH", "/orders/7", sent);
+        asked["as"] = "bob".into();
+        let answer = run_as(app, &its.headers, asked).await.unwrap();
+        assert_eq!(
+            (&answer["verdict"], &answer["why"]),
+            (&json!(verdict), &json!(why))
+        );
+        let rows = answer["sent"].as_array().unwrap().iter();
+        let rows: Vec<_> = rows.map(|row| row["does"].as_str().unwrap()).collect();
+        assert_eq!(rows, does, "{answer}");
+        its.went().await;
     }
 }
 

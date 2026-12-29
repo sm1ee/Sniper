@@ -5,15 +5,18 @@
 //! in HTTP history.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -658,9 +661,20 @@ fn is_kept(it: &AccessAnswer) -> bool {
     is_turned_away || matches!(it.verdict, Some(Verdict::Refused | Verdict::Different))
 }
 
-/// "Not sent: …." of a check, or "Stopped: ….". A refusal is a sentence already.
+/// "Not sent: …." of a check. A refusal is a sentence already.
 fn with_why(what: &str, why: &str) -> String {
     format!("{what}: {}.", why.trim_end_matches('.'))
+}
+
+/// How the result of a check begins that ended early: "Stopped after 8 of 23
+/// ways: the server answers 429". `done` is empty where it had only begun.
+fn ended_early(done: &str, why: &str, sent: usize) -> String {
+    let why = why.trim_end_matches('.');
+    match done {
+        _ if why == STOPPED => format!("Stopped after {}", count_of(sent, "request")),
+        "" => format!("Stopped: {why}"),
+        _ => format!("Stopped after {done}: {why}"),
+    }
 }
 
 /// Without these the server would say that nothing has changed, and no more.
@@ -911,6 +925,77 @@ impl Run {
 
 // ── A check that its caller waits for ──
 
+/// The id that a window gives its run, to ask how far it is and to stop it.
+const RUN_HEADER: &str = "x-sniper-run";
+/// Why a run ends that the person stopped.
+const STOPPED: &str = "it was stopped";
+
+/// How far a run is.
+#[derive(Default)]
+pub(crate) struct Progress {
+    sent: AtomicUsize,
+    /// All of it went out, and it waits for callbacks.
+    waits: AtomicBool,
+    stopped: AtomicBool,
+}
+
+/// The runs that a window follows.
+pub(crate) type Runs = Mutex<HashMap<Uuid, Arc<Progress>>>;
+
+/// A run while it goes on. Nobody can ask for it once this is gone.
+pub(crate) struct Going {
+    state: Arc<AppState>,
+    id: Option<Uuid>,
+    progress: Arc<Progress>,
+}
+
+impl Going {
+    pub(crate) fn begin(state: &Arc<AppState>, headers: &HeaderMap) -> Self {
+        let id = headers.get(RUN_HEADER).and_then(|it| it.to_str().ok());
+        let id = id.and_then(|it| it.parse().ok());
+        let progress = Arc::<Progress>::default();
+        if let Some(id) = id {
+            let mut runs = state.runs.lock().unwrap();
+            runs.insert(id, Arc::clone(&progress));
+        }
+        Self {
+            state: Arc::clone(state),
+            id,
+            progress,
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.progress.stopped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.state.runs.lock().unwrap().remove(id);
+        }
+    }
+}
+
+/// How far a run is. A POST stops it first: whoever started it then gets what
+/// was found by then.
+pub async fn follow(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let run = state.runs.lock().unwrap().get(&id).cloned();
+    let run = run.ok_or_else(|| (StatusCode::NOT_FOUND, "This run has ended.".to_string()))?;
+    if method == Method::POST {
+        run.stopped.store(true, Ordering::Relaxed);
+    }
+    Ok(Json(serde_json::json!({
+        "sent": run.sent.load(Ordering::Relaxed),
+        "waits": run.waits.load(Ordering::Relaxed),
+    })))
+}
+
 /// Sends the requests of such a check, one after the other.
 struct Sender {
     state: Arc<AppState>,
@@ -921,11 +1006,16 @@ struct Sender {
     caller: Weak<()>,
     /// Says on each row which check sent it.
     note: &'static str,
+    going: Going,
 }
 
 impl Sender {
-    /// Why nobody waits for the check any more.
+    /// Why nothing more goes out: the person stopped it, or nobody waits for it
+    /// any more.
     fn is_over(&self) -> Option<String> {
+        if self.going.is_stopped() {
+            return Some(STOPPED.to_string());
+        }
         let agents = &self.state.agents;
         if self.agent.as_ref().is_some_and(|it| !agents.may_send(it)) {
             return Some("the person stopped the agent".to_string());
@@ -958,6 +1048,8 @@ impl Sender {
             Err(error) => (error.record().cloned(), Some(error.to_string())),
         };
         let request = record.as_ref().map(|it| it.id);
+        let count = &self.going.progress.sent;
+        count.fetch_add(usize::from(request.is_some()), Ordering::Relaxed);
         Sent {
             answer: AccessAnswer {
                 verdict: None,
@@ -990,6 +1082,7 @@ async fn wait_for<F>(
 where
     F: Future<Output = Result<serde_json::Value, String>> + Send + 'static,
 {
+    let going = Going::begin(&state, headers);
     let owner = begin_session_proxy_operation(&state, &session, None, None).await?;
     // It can have ended while the session was waited for. Without its run a call
     // of the agent would count as one of the person.
@@ -1002,16 +1095,17 @@ where
         return Err((StatusCode::CONFLICT, why).into_response());
     }
     let waits = Arc::new(());
-    let going = check(Sender {
+    let check = check(Sender {
         state,
         session,
         agent,
         caller: Arc::downgrade(&waits),
         note,
+        going,
     });
     let went = tokio::spawn(async move {
         let _owner = owner;
-        going.await
+        check.await
     });
     match went.await {
         Ok(went) => went.map_err(|why| (StatusCode::CONFLICT, why).into_response()),

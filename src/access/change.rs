@@ -19,12 +19,12 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    credentials, is_conditional, named, session_load_error,
+    credentials, ended_early, is_conditional, named, session_load_error,
     verdict::{
         graphql_error, holds, in_body, is_of_a_form, is_time_spent, may_be_the_token, plain,
         OWNERS_TOKEN, OWN_DIFFER,
     },
-    wait_for, with_why, Sender, Sent,
+    wait_for, with_why, Sender, Sent, STOPPED,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
@@ -731,10 +731,11 @@ impl Run {
             rows.push(row);
             let Some(last) = last else {
                 let why = last_failed.unwrap_or_default();
-                return (
-                    Judged::unclear(format!("The last look failed: {why}")),
-                    rows,
-                );
+                let why = match &*why {
+                    STOPPED => ended_early("", STOPPED, rows.len() - 1),
+                    _ => format!("The last look failed: {why}"),
+                };
+                return (Judged::unclear(why), rows);
             };
             if !is_as(&asks, &last) || !is_as_written && !kept {
                 return (Judged::unclear(RULE), rows);
@@ -839,7 +840,9 @@ async fn checked(
             plan,
         };
         let (asks, captured, renewed) = run.look().await?;
-        let (judged, rows) = run.go(asks, &captured).await;
+        let (judged, mut rows) = run.go(asks, &captured).await;
+        // "Write · no answer" would say that it went out.
+        rows.retain(|row| row.why.as_deref() != Some(STOPPED));
         let mut answer = serde_json::json!(judged);
         if let Some(renewed) = renewed {
             answer["renewed"] = renewed.into();

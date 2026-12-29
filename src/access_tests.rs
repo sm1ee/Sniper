@@ -243,6 +243,58 @@ impl App {
     }
 }
 
+type StopsAt = fn(&Method, &Uri, usize) -> axum::response::Response;
+
+/// A run that a window follows and stops while the shop has the request with
+/// the number `at`.
+pub(super) struct Stops {
+    pub(super) app: App,
+    /// Those of the window.
+    pub(super) headers: HeaderMap,
+    at: usize,
+    was: Arc<Mutex<Option<Value>>>,
+}
+
+impl Stops {
+    pub(super) async fn at(at: usize, shop: StopsAt) -> Self {
+        let (id, was) = (Uuid::new_v4(), Arc::<Mutex<Option<Value>>>::default());
+        let state = Arc::new(std::sync::OnceLock::<Arc<AppState>>::new());
+        let (its, count) = (Arc::clone(&state), Arc::new(AtomicUsize::new(0)));
+        let then = Arc::clone(&was);
+        let router = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let now = count.fetch_add(1, Ordering::SeqCst) + 1;
+            let (its, then) = (Arc::clone(&its), Arc::clone(&then));
+            async move {
+                if now == at {
+                    let state = State(Arc::clone(its.get().unwrap()));
+                    let run = follow(state, Method::POST, Path(id)).await;
+                    *then.lock().unwrap() = Some(run.unwrap().0);
+                }
+                shop(&method, &uri, now)
+            }
+        });
+        let app = App::with(router).await;
+        state.set(Arc::clone(&app.state)).ok().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RUN_HEADER, id.to_string().parse().unwrap());
+        Self {
+            app,
+            headers,
+            at,
+            was,
+        }
+    }
+
+    /// Nothing went after the request that was out, the window was told how
+    /// many went before it, and of a run that is over nothing is left.
+    pub(super) async fn went(&self) {
+        let was = self.was.lock().unwrap().clone();
+        assert_eq!(was, Some(json!({ "sent": self.at - 1, "waits": false })));
+        assert_eq!(self.app.sent().await.len(), self.at);
+        assert!(self.app.state.runs.lock().unwrap().is_empty());
+    }
+}
+
 /// The cookie of an account whose token is a new one each few minutes.
 pub(super) fn token(at: u32) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};

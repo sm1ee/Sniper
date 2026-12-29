@@ -24,6 +24,7 @@ use uuid::Uuid;
 use super::{
     around::RULE,
     cache::shows_a_cache,
+    ended_early,
     inputs::{is_secret, to_send_again, Answer, Asker, Ended, MOVES},
     number_of, random_name, session_load_error, wait_for, with_why,
 };
@@ -758,7 +759,7 @@ impl Run {
             Err(why) if asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
-                    says: with_why("Stopped", &why),
+                    says: format!("{}.", ended_early("", &why, asker.sent)),
                     asked: 0,
                     sent: asker.sent,
                     finding: None,
@@ -1310,10 +1311,12 @@ impl Run {
     fn in_words(&self, stopped: Option<String>) -> String {
         let (names, found) = (count_of(self.plan.names.len(), "name"), self.found.len());
         let mut says = Vec::new();
-        match stopped {
-            Some(why) if self.asked == 0 && found == 0 => says.push(format!("Stopped: {why}")),
-            Some(why) => says.push(format!("Stopped after {} of {names}: {why}", self.asked)),
-            None => {}
+        if let Some(why) = stopped {
+            let done = match self.asked == 0 && found == 0 {
+                true => String::new(),
+                false => format!("{} of {names}", self.asked),
+            };
+            says.push(ended_early(&done, &why, self.asker.sent));
         }
         match found {
             0 if !says.is_empty() => {}

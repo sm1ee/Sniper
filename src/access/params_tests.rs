@@ -5,7 +5,7 @@ use rand::{prelude::SliceRandom, rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA},
+    super::tests::{App, Stops, ADA},
     *,
 };
 use crate::{model::MessageRecord, runtime::RuntimeSettingsUpdate};
@@ -68,11 +68,20 @@ async fn serve(page: Page) -> App {
 }
 
 async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+    run_as(app, &HeaderMap::new(), request, more).await
+}
+
+async fn run_as(
+    app: &App,
+    headers: &HeaderMap,
+    request: Uuid,
+    more: Value,
+) -> Result<Value, String> {
     let mut asked = json!({ "session_id": app.session.id(), "request": request.to_string() });
     let fields = asked.as_object_mut().unwrap();
     fields.extend(more.as_object().unwrap().clone());
     let asked = serde_json::from_value(asked).unwrap();
-    match guessed(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+    match guessed(Arc::clone(&app.state), &None, headers, asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let status = response.status().as_u16();
@@ -884,6 +893,7 @@ async fn run_until<R: Into<Reply>>(
         agent: None,
         caller: Arc::downgrade(&waits),
         note: PARAMS_NOTE,
+        going: super::super::Going::begin(&app.state, &HeaderMap::new()),
     };
     let (place, most) = (&plan.place, plan.sends().min(end));
     let mut asker = Asker::new(sender, &None, place, &plan.request, false, most);
@@ -1197,6 +1207,31 @@ async fn a_second_run_takes_the_place_of_the_first() {
     assert!(!three["values"].as_array().unwrap().is_empty(), "{three}");
     assert!(three["finding"].is_null(), "{three}");
     assert_eq!(listed(&app).await[0].evidence, "lang\ninclude_deleted");
+}
+
+#[tokio::test]
+async fn a_stop_lists_the_names_that_were_sure_by_then() {
+    for (at, says) in [
+        (2, "Stopped after 2 requests."),
+        (30, "Stopped after 30 requests. 1 name found."),
+    ] {
+        let its = Stops::at(at, |_, uri, at| {
+            page(&shoes(&Asked {
+                uri,
+                headers: &HeaderMap::new(),
+                at,
+            }))
+        })
+        .await;
+        let id = its.app.walk("/search?q=shoe", &[]).await;
+        let answer = run_as(&its.app, &its.headers, id, json!({}));
+        let answer = answer.await.unwrap();
+        assert_eq!(answer["says"], says, "{answer}");
+        let found = listed(&its.app).await;
+        assert_eq!(found.len(), usize::from(at > 2), "{found:?}");
+        assert!(found.iter().all(|it| it.evidence == "include_deleted"));
+        its.went().await;
+    }
 }
 
 #[tokio::test]

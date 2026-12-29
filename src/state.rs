@@ -242,6 +242,7 @@ pub struct AppState {
     pub drives: Arc<crate::browser::drive::Drives>,
     /// The sign-ins that have a name, of every session.
     pub sign_ins: Arc<crate::sign_ins::SignIns>,
+    pub(crate) runs: Arc<crate::access::Runs>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
     /// Before any session was loaded.
@@ -417,6 +418,7 @@ impl AppState {
             agents,
             drives: Arc::default(),
             sign_ins,
+            runs: Arc::default(),
             runtime_instance_id,
             started_at,
             workspace_retention_uncertain: Arc::new(Default::default()),

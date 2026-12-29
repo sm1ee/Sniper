@@ -6,15 +6,20 @@ use std::{
     },
 };
 
-use axum::{http::Uri, response::Redirect, routing::get};
+use axum::{
+    extract::Path,
+    http::{Method, Uri},
+    response::Redirect,
+    routing::get,
+};
 use serde_json::json;
 use tokio::sync::Semaphore;
 use url::form_urlencoded;
 
 use super::{
     super::{
-        super::tests::App,
-        tests::{escaped, listed, page, run},
+        super::{follow, tests::App, RUN_HEADER},
+        tests::{escaped, listed, page, run, run_as},
     },
     *,
 };
@@ -441,6 +446,42 @@ async fn stop_ends_the_wait_and_nothing_is_written() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     tokio::time::sleep(PAUSE * 10).await;
+    assert!(listed(&app).await.is_empty());
+}
+
+// A filter that calls each address it sees can call the one in no value later.
+#[tokio::test]
+async fn a_stop_while_it_waits_tells_a_call_as_one_that_is_not_sure() {
+    let shop: Shop = |values, _| (opens(&values["url"]), hello());
+    let (app, heard) = serve(shop, false).await;
+    let (app, run) = (Arc::new(app), Uuid::new_v4());
+    let id = app.walk(FETCH, &[]).await;
+    // The second poll gets no answer, so that it waits until it is stopped.
+    heard.polls.acquire_many(99).await.unwrap().forget();
+    let mut headers = HeaderMap::new();
+    headers.insert(RUN_HEADER, run.to_string().parse().unwrap());
+    let its = Arc::clone(&app);
+    let going = tokio::spawn(async move { run_as(&its, &headers, id, json!({})).await });
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while app.session.oast.count().await == 0 {
+        assert!(std::time::Instant::now() < until, "nobody polled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let state = State(Arc::clone(&app.state));
+    let stopped = follow(state, Method::POST, Path(run)).await.unwrap().0;
+    let answer = going.await.unwrap().unwrap();
+    assert_eq!(stopped, json!({ "sent": answer["sent"], "waits": true }));
+    let why = "the check ended before it was sure";
+    let says = format!(
+        "Stopped after {} requests. 1 value unclear: {why}.",
+        answer["sent"]
+    );
+    assert_eq!(answer["says"], says, "{answer}");
+    let first = &answer["values"][0];
+    assert_eq!(
+        (&first["name"], &first["says"]),
+        (&json!("url"), &json!(why))
+    );
     assert!(listed(&app).await.is_empty());
 }
 
