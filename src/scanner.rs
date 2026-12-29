@@ -41,6 +41,14 @@ mod source_code;
 use quoted::Answer;
 pub(crate) use source_code::{given_to, secrets as secrets_of_a_file};
 
+/// A pattern of a rule that asks for other words first, built once an answer
+/// has them. All of them together take 50 MB, and most sessions need a few.
+type Late<T> = LazyLock<T, Box<dyn FnOnce() -> T + Send>>;
+
+fn late<T: std::str::FromStr<Err = regex::Error>>(pattern: String) -> Late<T> {
+    LazyLock::new(Box::new(move || pattern.parse().expect("valid pattern")))
+}
+
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
 const MAX_ADDRESSES: usize = 200;

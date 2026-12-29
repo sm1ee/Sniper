@@ -11,12 +11,12 @@ use regex::{Regex, RegexSet};
 
 use super::{
     credentials, evidence_window, hidden_values, is_binary_body, is_comment_finding,
-    javascript_or_css_response, location_for_line, make_finding, next_char_boundary,
+    javascript_or_css_response, late, location_for_line, make_finding, next_char_boundary,
     percent_decode, previous_char_boundary,
     quoted::{is_kept_for_others, Answer},
     response_can_contain_html_comments, response_mime_essence,
     returned_input::values,
-    served, truncate_evidence, FindingLocation, ScannerFinding, Severity,
+    served, truncate_evidence, FindingLocation, Late, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -52,8 +52,25 @@ const COMMAND_IS: &str = "The server ran a command that the request sent.";
 /// that each of them has, how it looks, what in a request asks for it, whether
 /// the file alone is enough when nothing did, and what it means. The first
 /// group of a pattern is all that a finding shows of it.
-static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLock::new(|| {
-    let rows: &[(&str, &[&str], &str, &str, bool, &str)] = &[
+type Given = (
+    &'static str,
+    &'static [&'static str],
+    Late<Regex>,
+    Asks,
+    bool,
+    &'static str,
+);
+type Asks = (&'static str, Late<Regex>);
+static GIVEN: LazyLock<Vec<Given>> = LazyLock::new(|| {
+    type Row = (
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        &'static str,
+        bool,
+        &'static str,
+    );
+    let rows: &[Row] = &[
         (
             "/etc/passwd in response",
             &["root:"],
@@ -292,10 +309,10 @@ static GIVEN: LazyLock<Vec<(&str, &[&str], Regex, Regex, bool, &str)>> = LazyLoc
             COMMAND_IS,
         ),
     ];
-    let of = |pattern: &str| Regex::new(pattern).expect("valid");
+    let of = |pattern: &str| late(pattern.to_string());
     rows.iter()
         .map(|&(title, near, looks, asks, alone, means)| {
-            (title, near, of(looks), of(asks), alone, means)
+            (title, near, of(looks), (asks, of(asks)), alone, means)
         })
         .collect()
 });
@@ -452,7 +469,10 @@ fn given(
 ) -> Option<ScannerFinding> {
     static ASKS: LazyLock<RegexSet> = LazyLock::new(|| {
         let rows = GIVEN.iter().filter(|row| !row.4);
-        RegexSet::new(rows.map(|row| row.3.as_str())).expect("valid")
+        let mut asks: Vec<&str> = rows.map(|row| row.3 .0).collect();
+        asks.sort();
+        asks.dedup();
+        RegexSet::new(asks).expect("valid")
     });
     let json = is_data(body);
     let all = files.iter().any(|(_, file)| ASKS.is_match(&plain(file)));
@@ -464,7 +484,7 @@ fn given(
         rows.map(move |row| (row, at))
     });
     rows.into_iter().find_map(|(row, at)| {
-        let (title, _, looks, asks, alone, means) = row;
+        let (title, _, looks, (_, asks), alone, means) = row;
         // The first line in the error of a program, which is no page and short.
         let in_an_error = !*alone && title.starts_with("/etc/passwd");
         if in_an_error && (body.len() > 64 * 1024 || body.trim_start().starts_with('<')) {
@@ -711,12 +731,10 @@ fn named_source(
     answer: &Answer,
     response: &MessageRecord,
 ) -> Option<ScannerFinding> {
-    type Lines = Vec<Option<Regex>>;
+    type Lines = Vec<Option<Late<Regex>>>;
     static RULES: LazyLock<(RegexSet, [Lines; 2])> = LazyLock::new(|| {
         let names = BY_NAME.iter().map(|it| format!(r"(?:{})\z", it.1));
-        let line = |form: &str| {
-            (!form.is_empty()).then(|| Regex::new(&format!("(?m){form}")).expect("valid"))
-        };
+        let line = |form: &str| (!form.is_empty()).then(|| late(format!("(?m){form}")));
         let of_an_app = BY_NAME.iter().map(|it| line(it.2)).collect();
         let any = BY_NAME.iter().map(|it| line(it.3)).collect();
         let names = RegexSet::new(names).expect("valid");
@@ -774,9 +792,9 @@ fn named_source(
                 })
             };
             let [of_an_app, any] = &lines;
-            let any = any[row].as_ref().filter(|_| out);
+            let any = any[row].as_deref().filter(|_| out);
             let (shown, line) = of_an_app[row]
-                .as_ref()
+                .as_deref()
                 .and_then(find)
                 .or_else(|| any.and_then(find))?;
             let asked = brought_by(name.as_deref(), file);
@@ -1542,6 +1560,17 @@ mod tests {
 
     const TWO_ACCOUNTS: &str =
         "root:x:0:0:root:/root:/bin/bash\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\n";
+
+    /// One that is not is only told once an answer has the words before it.
+    #[test]
+    fn every_late_pattern_is_valid() {
+        for (.., looks, (_, asks), _, _) in GIVEN.iter() {
+            assert!(!looks.is_match("") && !asks.is_match(""));
+        }
+        for (_, _, of_an_app, any, _) in BY_NAME {
+            assert!([of_an_app, any].iter().all(|it| Regex::new(it).is_ok()));
+        }
+    }
 
     #[test]
     fn a_file_of_the_system_or_the_output_of_a_command_is_a_finding() {

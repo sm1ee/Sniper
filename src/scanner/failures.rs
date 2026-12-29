@@ -11,8 +11,9 @@ use regex::Regex;
 
 use super::{
     blanked, debug_pages, evidence_window, find_ascii_ci, is_binary_body, is_html_page_response,
-    location_for_line, make_finding, next_char_boundary, previous_char_boundary, quoted::Answer,
-    returned_input::values, stack_trace, truncate_evidence, ScannerFinding, Severity,
+    late, location_for_line, make_finding, next_char_boundary, previous_char_boundary,
+    quoted::Answer, returned_input::values, stack_trace, truncate_evidence, Late, ScannerFinding,
+    Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -28,7 +29,7 @@ struct Print {
     title: &'static str,
     severity: Severity,
     near: &'static str,
-    form: Regex,
+    form: Late<Regex>,
     one: bool,
 }
 
@@ -325,7 +326,7 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         title,
         severity,
         near,
-        form: Regex::new(&form).expect("valid form of an error"),
+        form: late(form),
         one,
     })
     .collect()
@@ -659,7 +660,9 @@ pub(super) fn finding(
         let shows = |m: &regex::Match| {
             shows(m) && !(print.title == DATABASE && (is_told(m.start()) || is_a_form(m.as_str())))
         };
-        let mut found = print.form.find_iter(is_near(print.near).then_some(body)?);
+        // Before the form, which is built where it is named.
+        let body = is_near(print.near).then_some(body)?;
+        let mut found = print.form.find_iter(body);
         let first = found.by_ref().find(shows)?;
         (print.one || found.any(|m| shows(&m))).then_some((print, first))
     })?;
@@ -1859,7 +1862,7 @@ pub(super) mod tests {
                 PRINTED.iter().any(|row| print.form.is_match(row.2)),
                 "no test of {} {}",
                 print.title,
-                print.form
+                print.form.as_str()
             );
         }
     }

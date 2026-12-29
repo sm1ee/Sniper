@@ -11,12 +11,12 @@ use serde_json::Value;
 
 use super::{
     answer_as_json, credentials, is_binary_body, is_html_page_response, json_key_has_email_context,
-    make_finding, next_char_boundary,
+    late, make_finding, next_char_boundary,
     quoted::is_kept_for_others,
     request_has_auth_cookie, response_mime_essence, response_sets_auth_cookie,
     should_ignore_structured_email,
     source_code::{brought_by, file_name, files_asked},
-    truncate_evidence, AnswerAsJson, ScannerFinding, Severity,
+    truncate_evidence, AnswerAsJson, Late, ScannerFinding, Severity,
 };
 use crate::{
     model::{MessageRecord, TransactionRecord},
@@ -751,14 +751,14 @@ const ENVIRONMENT_IS: &str =
     "These are the variables that the app was started with. They often have its passwords and keys.";
 
 /// The names of `FILES` in one set, and the text of each.
-static FILE_RULES: LazyLock<(RegexSet, Vec<bytes::Regex>)> = LazyLock::new(|| {
+static FILE_RULES: LazyLock<(RegexSet, Vec<Late<bytes::Regex>>)> = LazyLock::new(|| {
     const SECRET: &str =
         r"[\w.-]*(?i:passw|passwd|pwd|_pass\b|\bpass\b|secret|token|api_?key|private_?key)[\w.-]*";
     const LITERAL: &str = r#"["']?[^\s"'{$<#*]"#;
     let names = FILES.iter().map(|(name, ..)| format!(r"/(?:{name})\z"));
     let texts = FILES.iter().map(|(_, text, ..)| {
         let text = text.replace("SECRET", SECRET).replace("LITERAL", LITERAL);
-        bytes::Regex::new(&text).expect("valid")
+        late(text)
     });
     (RegexSet::new(names).expect("valid"), texts.collect())
 });
@@ -944,13 +944,10 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
 
 /// An endpoint of `FOR_DEVELOPERS`.
 fn for_developers(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
-    static RULES: LazyLock<(AhoCorasick, Vec<bytes::Regex>)> = LazyLock::new(|| {
+    static RULES: LazyLock<(AhoCorasick, Vec<Late<bytes::Regex>>)> = LazyLock::new(|| {
         let near = FOR_DEVELOPERS.iter().map(|(near, ..)| *near);
-        let forms = FOR_DEVELOPERS
-            .iter()
-            .map(|(_, form, ..)| bytes::Regex::new(form));
-        let forms = forms.collect::<Result<_, _>>().expect("valid");
-        (AhoCorasick::new(near).expect("valid"), forms)
+        let forms = FOR_DEVELOPERS.iter().map(|it| late(it.1.to_string()));
+        (AhoCorasick::new(near).expect("valid"), forms.collect())
     });
     if is_html_page_response(response) || is_kept_for_others(record) {
         return None;
@@ -1477,6 +1474,17 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(listed(asked), expected, "{why} {body}");
+    }
+
+    /// One that is not is only told once an answer has the words before it.
+    #[test]
+    fn every_late_pattern_is_valid() {
+        FILE_RULES.1.iter().for_each(|it| {
+            it.is_match(b"");
+        });
+        for (_, form, ..) in FOR_DEVELOPERS {
+            assert!(bytes::Regex::new(form).is_ok(), "{form}");
+        }
     }
 
     #[test]
