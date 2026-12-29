@@ -3886,12 +3886,19 @@ fn password_response_matches(
     legacy: &Regex,
     excluded: &[std::ops::Range<usize>],
 ) -> Vec<std::ops::Range<usize>> {
+    // The name of a variable in `${DB_PASSWORD:postgres}`, and what stands in
+    // for its value.
+    let is_a_variable = |start: usize| {
+        let before = &body[previous_char_boundary(body, start.saturating_sub(64))..start];
+        let name = |it: char| it.is_ascii_alphanumeric() || matches!(it, '_' | '.' | '-');
+        before.trim_end_matches(name).ends_with("${")
+    };
     // A key inside the connection string is the string's own. Where its
     // value ends says nothing: the string's password stops at a `;`, and
     // this pattern reads on through `;Encrypt=True`, past the string's end.
     let is_excluded = |start: usize| {
         let next = excluded.partition_point(|range| range.end <= start);
-        excluded.get(next).is_some_and(|range| range.start <= start)
+        excluded.get(next).is_some_and(|range| range.start <= start) || is_a_variable(start)
     };
     let legacy_matches = legacy.captures_iter(body).filter_map(|captures| {
         let m = captures.get(0)?;
@@ -5330,7 +5337,7 @@ fn check_success_error_signatures(
         finding.location = Some(location_for_line(record, "response", line));
         findings.push(finding);
     };
-    let shows = |m: &regex::Match| !answer.is_quoted(m.range());
+    let shows = |m: &regex::Match| !answer.is_quoted_or_data(m.range());
     if let Some(error) = php_error(record, response, shows) {
         findings.push(error);
         return;
@@ -5446,6 +5453,22 @@ fn error_pattern_is_too_generic(pattern: &str, body_lower: &str) -> bool {
                 || aspnet_hides_the_error(body_lower)
         }
         "stack trace" => stack_trace_pattern_is_suppressed(body_lower),
+        // A firewall says that it saw some.
+        "sql syntax" => !body_lower.match_indices(pattern).any(|(at, _)| {
+            let from = previous_char_boundary(body_lower, at.saturating_sub(24));
+            let to = next_char_boundary(body_lower, (at + 40).min(body_lower.len()));
+            [
+                "error",
+                "invalid",
+                "bad ",
+                "incorrect",
+                "wrong",
+                "near",
+                "manual",
+            ]
+            .iter()
+            .any(|word| body_lower[from..to].contains(word))
+        }),
         "internal server error" => !internal_server_error_has_details(body_lower),
         "mysql"
         | "postgresql"
@@ -12515,6 +12538,8 @@ mod tests {
             ("text/plain", "password: ENC(G6N718UuyPE5bHyWKyuLQSm02auQPUtm)\n"),
             ("text/plain", "password=${DB_PW:-secret-word}\n"),
             ("text/plain", "password: op://shop/db/pw\n"),
+            ("text/plain", "db.url=${DB_URL}\ndb.pw=${DB_PASSWORD:postgres77}\n"),
+            ("text/plain", "password: ${env.SMTP_PASSWORD:-postgres77}\n"),
             // What an assistant writes a few letters at a time.
             ("text/event-stream", "data: {\"delta\":{\"content\":\"MYSQL_PASSWORD=made-up-\"}}\n\ndata: {\"delta\":{\"content\":\"7\\n\"}}\n"),
             ("application/x-ndjson", "{\"response\":\"POSTGRES_PASSWORD: Tr0ub4dor\"}\n{\"response\":\"\\n\"}\n"),

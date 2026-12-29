@@ -84,21 +84,19 @@ const PATHS: &[&str] = &[
 ];
 
 /// Fields of JSON under which everything is somebody's text or an example:
-/// Discourse, a package registry, a search in Elasticsearch or Splunk, and
-/// OpenAPI.
+/// Discourse, a package registry, and OpenAPI. Then those of a search in
+/// Elasticsearch or Splunk, which has data of others.
 const OF_OTHERS: &[&str] = &[
-    "_raw",
-    "_source",
     "body_markdown",
     "bodytext",
     "cooked",
     "example",
     "examples",
-    "hits",
     "readme",
     "sample",
     "samples",
 ];
+const FOUND: &[&str] = &["_raw", "_source", "hits"];
 
 /// Fields with a text that a person wrote, unless the object is an answer or
 /// an error itself, as `{"code":500,"description":…}` is.
@@ -128,28 +126,44 @@ const PROSE_OF_A_WRITER: &[&str] = &[
 ];
 const WRITERS: &[&str] = &[
     "author",
+    "author_id",
+    "by",
     "created_by",
     "creator",
+    "from",
+    "owner",
+    "reporter",
     "role",
     "sender",
     "user",
+    "user_id",
     "username",
 ];
+/// What a thing that is kept is found by, and called.
+const IDS: &[&str] = &["_id", "id", "key", "uid", "uuid"];
+const NAMES: &[&str] = &[
+    "@type", "content", "kind", "name", "object", "slug", "subject", "title",
+];
 
-/// Fields of an object that is an answer or an error.
-const OF_AN_ANSWER: &[&str] = &[
-    "code",
+/// Fields of an object that is an answer or an error. Of those, and only if
+/// they are not empty, the first say that something failed.
+const OF_AN_ERROR: &[&str] = &[
+    "backtrace",
+    "debug",
+    "debugmessage",
     "error",
+    "errormessage",
+    "error_message",
     "errors",
     "exception",
-    "headers",
+    "exceptionmessage",
     "stack",
     "stacktrace",
-    "status",
-    "status_code",
-    "statuscode",
+    "stack_trace",
     "trace",
+    "traceback",
 ];
+const OF_AN_ANSWER: &[&str] = &["code", "headers", "status", "status_code", "statuscode"];
 
 /// What an object with one of these keeps: errors that somebody counts, the
 /// traffic of a browser, the cell of a notebook, and a test.
@@ -161,7 +175,9 @@ const KEPT: &[&str] = &[
     "fulltitle",
     "last_seen",
     "lastseen",
+    "occurrences",
     "starteddatetime",
+    "total_occurrences",
 ];
 /// The time of one line in many, and what else a log says of each.
 const TIMES: &[&str] = &[
@@ -199,7 +215,7 @@ const PARTS_OF_A_TEXT: &[&str] = &[
 pub(super) struct Answer<'a> {
     record: &'a TransactionRecord,
     response: &'a MessageRecord,
-    quoted: OnceCell<Vec<Range<usize>>>,
+    quoted: OnceCell<Quoted>,
     samples: OnceCell<Vec<Range<usize>>>,
     links: OnceCell<Vec<Range<usize>>>,
     sent: OnceCell<String>,
@@ -242,6 +258,7 @@ impl<'a> Answer<'a> {
             // A report of tests: of JUnit, NUnit, Visual Studio, xUnit, TestNG.
             || [
                 "<testsuite",
+                "<test-results",
                 "<test-run",
                 "<TestRun",
                 "<assemblies",
@@ -268,6 +285,7 @@ impl<'a> Answer<'a> {
                 .any(|label| HOST_LABELS.contains(&label))
             || (response_mime_essence(self.response) == "text/plain"
                 && [
+                    "TAP version ",
                     "[Pipeline] ",
                     "##[group]",
                     "section_start:",
@@ -287,6 +305,8 @@ impl<'a> Answer<'a> {
             .any(|kind| essence.ends_with(kind))
             || head.starts_with("data: {")
             || head.starts_with("event: ")
+            // An object in each line, as a log comes from a cluster.
+            || (essence == "application/json" && head.starts_with('{') && head.contains("}\n{"))
     }
 
     /// Documentation quotes code: a plugin's README or changelog shows how to
@@ -320,29 +340,41 @@ impl<'a> Answer<'a> {
     }
 
     /// Whether this part is what somebody else wrote: in a fence of Markdown,
-    /// in a field of JSON for a person's text or for an example, in a log or
-    /// the run of a program that it keeps, in a field of a table, in a script
+    /// in a field of JSON for a person's text or for an example, in a script
     /// or a text field of a page, or what the request itself sent.
     pub(super) fn is_quoted(&self, part: Range<usize>) -> bool {
-        self.is_of_somebody(part.start) || self.was_sent(&self.response.body_preview[part])
+        // A sign can begin at the quote before the text.
+        holds(&self.quoted().texts, part.start + 1)
+            || self.was_sent(&self.response.body_preview[part])
     }
 
-    fn is_of_somebody(&self, at: usize) -> bool {
+    /// The same, or data that the answer keeps: a line of a log, a thing of a
+    /// list, the run of a program, a field of a table.
+    pub(super) fn is_quoted_or_data(&self, part: Range<usize>) -> bool {
+        holds(&self.quoted().data, part.start + 1) || self.is_quoted(part)
+    }
+
+    fn quoted(&self) -> &Quoted {
         let body = &self.response.body_preview;
-        let quoted = self.quoted.get_or_init(|| {
+        self.quoted.get_or_init(|| {
             if body.trim_start().starts_with(['{', '[']) {
                 return in_json(body);
             }
             if response_mime_essence(self.response).ends_with("csv") {
-                return in_a_table(body);
+                return Quoted {
+                    data: in_a_table(body),
+                    ..Quoted::default()
+                };
             }
             let mut spans = element_spans(body, &["textarea", "script"]);
             if !is_html_page_response(self.response) {
                 spans.extend(in_fences(body));
             }
-            joined(spans)
-        });
-        holds(quoted, at)
+            Quoted {
+                texts: joined(spans),
+                ..Quoted::default()
+            }
+        })
     }
 
     /// Whether this place is there to be read: in a sample of a page, or in
@@ -350,7 +382,7 @@ impl<'a> Answer<'a> {
     pub(super) fn is_for_a_reader(&self, at: usize) -> bool {
         match is_html_page_response(self.response) {
             true => self.is_in_a_sample(at),
-            false => self.is_of_somebody(at),
+            false => holds(&self.quoted().texts, at),
         }
     }
 
@@ -510,21 +542,34 @@ fn in_a_table(body: &str) -> Vec<Range<usize>> {
     spans
 }
 
+/// What of an answer others wrote: texts for a reader, and data that it keeps.
+#[derive(Default)]
+struct Quoted {
+    texts: Vec<Range<usize>>,
+    data: Vec<Range<usize>>,
+}
+
 /// An object or a list of JSON that is being read.
 #[derive(Default)]
 struct Level {
     from: usize,
     list: bool,
-    /// One of many: it stands in a list, or alone in an object that does.
+    /// One of many: it stands in a list, or in an object that does.
     of_many: bool,
-    /// Everything in it is of others.
-    others: bool,
-    /// It is an answer or an error itself. `failed`: by where it stands.
-    answer: bool,
+    /// By the field that has it: a text or an example, what a search found, or
+    /// an error.
+    text: bool,
+    found: bool,
     failed: bool,
+    /// What its own fields say: it is an answer, and it has an error.
+    answer: bool,
+    error: bool,
+    /// It names a writer, or has an ID and a name.
     written: bool,
-    /// What its fields say it is: a line of a log, the output of a program, a
-    /// test, a command of the server, or what somebody keeps.
+    id: bool,
+    named: bool,
+    /// A line of a log, the output of a program, a test, a command of the
+    /// server, or what somebody keeps.
     timed: bool,
     level: bool,
     took: bool,
@@ -537,36 +582,46 @@ struct Level {
     key: Range<usize>,
     /// Texts that a person wrote if it is no answer, and if it names a writer.
     prose: Vec<(Range<usize>, bool)>,
-}
-
-impl Level {
-    /// What others wrote in it, which `to` ends.
-    fn of_others(self, to: usize) -> Vec<Range<usize>> {
-        let logged = self.of_many && self.timed;
-        if self.kept
-            || self.outputs == 3 && !self.command
-            || self.of_many && self.took && self.ended
-            || logged && self.level && !self.failed
-        {
-            return vec![self.from..to];
-        }
-        let texts = self.prose.into_iter().filter(|_| !self.answer);
-        texts
-            .filter(|(_, by_a_writer)| !by_a_writer || self.written || logged)
-            .map(|(text, _)| text)
-            .collect()
-    }
+    /// Where the strings in it begin among all.
+    first: usize,
 }
 
 /// The strings of JSON that others wrote, and the samples in the rest. It is no
 /// check of the JSON: a body that was cut off is read up to there.
-fn in_json(body: &str) -> Vec<Range<usize>> {
+fn in_json(body: &str) -> Quoted {
     let bytes = body.as_bytes();
     let is = |key: &Range<usize>, names: &[&str]| {
         let key = &body[key.clone()];
-        key.len() <= 16 && names.iter().any(|name| key.eq_ignore_ascii_case(name))
+        key.len() <= 17 && names.iter().any(|name| key.eq_ignore_ascii_case(name))
     };
-    let mut spans = Vec::new();
+    let mut quoted = Quoted::default();
+    // The strings whose object did not tell yet whether they are data. Those
+    // that are wait for an object around them that says it failed.
+    let mut strings: Vec<(Range<usize>, bool)> = Vec::new();
+    let close = |level: Level, to, quoted: &mut Quoted, strings: &mut Vec<_>| {
+        let logged = level.of_many && level.timed;
+        let kept = level.kept
+            || level.outputs == 3 && !level.command
+            || level.of_many && level.took && level.ended
+            || logged && level.level && !level.failed;
+        if kept {
+            quoted.data.push(level.from..to);
+        }
+        if kept || level.failed || level.error {
+            strings.truncate(level.first);
+        } else if level.answer {
+            let its_own = strings.split_off(level.first).into_iter();
+            strings.extend(its_own.filter(|(_, is_data)| *is_data));
+        } else if !level.list && (level.of_many || level.written || level.id && level.named) {
+            let its_own = strings[level.first..].iter_mut();
+            its_own.for_each(|(_, is_data)| *is_data = true);
+        }
+        if !(level.answer || level.error || level.failed) {
+            let of_somebody = |by_a_writer: bool| !by_a_writer || level.written || logged;
+            let texts = level.prose.into_iter().filter(|it| of_somebody(it.1));
+            quoted.texts.extend(texts.map(|(text, _)| text));
+        }
+    };
     let mut levels: Vec<Level> = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
@@ -577,29 +632,28 @@ fn in_json(body: &str) -> Vec<Range<usize>> {
                     break;
                 }
                 let list = open == b'[';
-                let level = levels.last();
-                let under = level.map_or(0..0, |level| level.key.clone());
-                let failed = is(&under, &["error", "errors", "exception"])
-                    || level.is_some_and(|level| level.list && level.failed);
-                levels.push(Level {
+                let mut inner = Level {
                     from: at,
                     list,
-                    of_many: level.is_some_and(|level| level.list || (!list && level.of_many)),
-                    others: level.is_some_and(|level| {
-                        level.others
-                            || is(&under, OF_OTHERS)
-                            // The lines of Loki, and the columns of Grafana.
-                            || (list && level.list && is(&level.under, &["values"]))
-                    }),
-                    answer: failed,
-                    failed,
-                    under,
+                    first: strings.len(),
                     ..Level::default()
-                });
+                };
+                if let Some(level) = levels.last() {
+                    let under = level.key.clone();
+                    inner.of_many = level.list || level.of_many;
+                    inner.text = level.text || is(&under, OF_OTHERS);
+                    inner.found = level.found
+                        || is(&under, FOUND)
+                        // The lines of Loki, and the columns of Grafana.
+                        || (list && level.list && is(&level.under, &["values"]));
+                    inner.failed = level.failed || is(&under, &["error", "errors", "exception"]);
+                    inner.under = under;
+                }
+                levels.push(inner);
             }
             b'}' | b']' => {
                 if let Some(level) = levels.pop() {
-                    spans.extend(level.of_others(at));
+                    close(level, at, &mut quoted, &mut strings);
                 }
             }
             b'"' => {
@@ -618,14 +672,32 @@ fn in_json(body: &str) -> Vec<Range<usize>> {
                     continue;
                 };
                 if !level.list && next.next() == Some(&b':') {
-                    // `"error":null` is no error, and `"status":"open"` no
-                    // status of an answer.
-                    let value = next.next().copied().unwrap_or(b' ');
-                    let says = !matches!(value, b'n' | b'f')
-                        && (value.is_ascii_digit() || !is(&string, &["status"]));
-                    level.answer |= (says && is(&string, OF_AN_ANSWER))
-                        || (value == b'f' && is(&string, &["success", "ok"]));
+                    // `"error":null` and `"errors":[]` are no error, and
+                    // `"status":"open"` is no status of an answer.
+                    let mut value = || next.next().copied().unwrap_or(b' ');
+                    let (value, second, third) = (value(), value(), value());
+                    let says = !matches!(value, b'n' | b'f');
+                    let empty = !says
+                        || matches!(
+                            (value, second),
+                            (b'"', b'"') | (b'[', b']') | (b'{', b'}') | (b'0', b',' | b'}')
+                        );
+                    let number = value.is_ascii_digit();
+                    level.error |= (!empty && is(&string, OF_AN_ERROR))
+                        || (value == b'f' && is(&string, &["success", "ok"]))
+                        || (value == b't' && is(&string, &["iserror"]))
+                        // `404`, and no number of a kind of its own.
+                        || (matches!(value, b'4' | b'5')
+                            && second.is_ascii_digit()
+                            && third.is_ascii_digit()
+                            && is(&string, &["code", "status", "status_code", "statuscode"]));
+                    level.answer |= level.error
+                        || (says
+                            && (number || !is(&string, &["status"]))
+                            && is(&string, OF_AN_ANSWER));
                     level.written |= says && is(&string, WRITERS);
+                    level.id |= says && is(&string, IDS);
+                    level.named |= says && is(&string, NAMES);
                     level.timed |= is(&string, TIMES);
                     level.level |= is(&string, LEVELS);
                     level.took |= is(&string, TOOK);
@@ -634,23 +706,29 @@ fn in_json(body: &str) -> Vec<Range<usize>> {
                     level.outputs |= u8::from(is(&string, &["stdout"]));
                     level.outputs |= 2 * u8::from(is(&string, &["stderr"]));
                     // What a text is called by is no error itself.
-                    if string.len() > 16 {
-                        spans.push(string.clone());
+                    if string.len() > 17 {
+                        quoted.data.push(string.clone());
                     }
                     level.key = string;
-                } else if level.others || is(&level.key, OF_OTHERS) {
-                    spans.push(string);
+                } else if level.text || is(&level.key, OF_OTHERS) {
+                    quoted.texts.push(string);
+                } else if level.found || is(&level.key, FOUND) {
+                    quoted.data.push(string);
                 } else {
                     level.kept |= is(&string, &["stdout", "stderr"])
                         || (is(&level.key, &["type", "_type", "nodetype"])
                             && (is(&string, PARTS_OF_A_TEXT)
                                 || body[string.clone()].starts_with("rich_text_")));
                     level.ended |= is(&string, ENDS);
-                    in_samples(body, string.clone(), &mut spans);
+                    in_samples(body, string.clone(), &mut quoted.texts);
                     if is(&level.key, PROSE) {
-                        level.prose.push((string, false));
+                        level.prose.push((string.clone(), false));
                     } else if is(&level.key, PROSE_OF_A_WRITER) {
-                        level.prose.push((string, true));
+                        level.prose.push((string.clone(), true));
+                    }
+                    // No error is shorter.
+                    if string.len() > 17 {
+                        strings.push((string, false));
                     }
                 }
             }
@@ -658,10 +736,14 @@ fn in_json(body: &str) -> Vec<Range<usize>> {
         }
         at += 1;
     }
-    for level in levels.into_iter().rev() {
-        spans.extend(level.of_others(body.len()));
+    while let Some(level) = levels.pop() {
+        close(level, body.len(), &mut quoted, &mut strings);
     }
-    joined(spans)
+    let data = strings.into_iter().filter(|(_, is_data)| *is_data);
+    quoted.data.extend(data.map(|(string, _)| string));
+    quoted.texts = joined(quoted.texts);
+    quoted.data = joined(quoted.data);
+    quoted
 }
 
 /// The samples of code in one string of JSON, as Markdown, Jira, a forum and
@@ -855,6 +937,7 @@ mod tests {
             ("/v2/entries", json, json!({ "entries": [{ "textPayload": JAVA, "timestamp": ago, "severity": "ERROR" }] }).to_string()),
             ("/lines", json, json!([{ "level": 50, "time": 1735030814001_i64, "err": { "stack": NODE }, "msg": "x" }]).to_string()),
             ("/v2/events", json, json!({ "data": [{ "id": "7", "attributes": { "timestamp": ago, "status": "error", "message": JAVA } }] }).to_string()),
+            ("/pods/a/log", json, format!("{}\n{}\n", json!({ "result": { "content": "starts" } }), json!({ "result": { "content": PYTHON } }))),
             // Errors that a tracker counts, and the traffic that somebody kept.
             ("/groups", json, json!([{ "title": "KeyError: 7", "count": 12, "firstSeen": ago, "lastSeen": ago, "stacktrace": PYTHON }]).to_string()),
             ("/group/7", json, json!({ "error": "NullPointerException", "occurrences": 12, "last_seen": ago, "sample": { "trace": JAVA } }).to_string()),
@@ -867,12 +950,21 @@ mod tests {
             // Reports of tests.
             ("/junit.xml", "text/xml", format!("<?xml version=\"1.0\"?>\n<testsuites><testsuite name=\"a\"><testcase name=\"pays\"><failure>{JAVA}</failure></testcase></testsuite></testsuites>")),
             ("/a.trx", "application/xml", format!("<?xml version=\"1.0\"?>\n<TestRun id=\"7\"><Results><StackTrace>{JAVA}</StackTrace></Results></TestRun>")),
+            ("/a.xml", "text/xml", format!("<?xml version=\"1.0\"?>\n<!--Of a run of the tests-->\n<test-results name=\"a\"><stack-trace>{JAVA}</stack-trace></test-results>")),
+            ("/tap", "text/plain", format!("TAP version 13\n1..1\nnot ok 1 - pays\n  ---\n{NODE}")),
             ("/report.json", json, json!({ "tests": [{ "title": "pays", "fullTitle": "Shop pays", "duration": 12, "err": { "stack": NODE } }] }).to_string()),
             ("/results.json", json, json!({ "suites": [{ "results": [{ "status": "failed", "duration": 12, "error": { "stack": NODE } }] }] }).to_string()),
             ("/jest.json", json, json!({ "testResults": [{ "assertionResults": [{ "status": "failed", "failureMessages": [NODE] }] }] }).to_string()),
             // A field of a table, and a name in a list of texts.
-            ("/tickets.csv", "text/csv", format!("id,title,text\n7,Pay,\"It says \"\"x\"\":\n{PYTHON}\",ann\n")),
+            ("/tickets.csv", "text/csv", format!("id,title,text\n7,Pay,\"It says \"\"x\"\":\n{JAVA}\",ann\n")),
             ("/texts", json, json!({ MYSQL: "The report is broken." }).to_string()),
+            // The things of a list, one that has an ID and a name, and one of
+            // somebody, whatever the field of the text is called.
+            ("/items", json, json!({ "success": true, "errors": [], "data": [{ "id": 7, "notes": JAVA }] }).to_string()),
+            ("/items", json, json!({ "code": 0, "data": { "rows": [{ "a": { "b": { "seen": NODE } } }] } }).to_string()),
+            ("/cards/7", json, json!({ "id": "7", "name": "Pay", "desc": NODE }).to_string()),
+            ("/chat/7", json, json!({ "posts": { "a": { "user_id": 7, "parts": [PYTHON] } } }).to_string()),
+            ("/v1/item", json, json!({ "data": { "item": { "name": "Mug", "description": "Warning: Undefined variable $cup in /home/ann/morning.php on line 7" } } }).to_string()),
         ] {
             assert_eq!(listed("example.com", 200, path, kind, &body), [""; 0], "{path} {body}");
         }
@@ -880,6 +972,8 @@ mod tests {
         for (kind, body) in [
             (json, json!({ "content": text(PYTHON), "isError": true }).to_string()),
             (json, json!({ "timestamp": ago, "message": JAVA }).to_string()),
+            // A file with one object in each line is a log that is served.
+            ("text/plain", format!("{}\n{}\n", json!({ "message": "starts" }), json!({ "message": JAVA }))),
             (json, json!([{ "timestamp": ago, "status": 500, "trace": JAVA }]).to_string()),
             (json, json!({ "errors": [{ "timestamp": ago, "severity": "error", "message": JAVA }] }).to_string()),
             (json, json!({ "code": 1, "killed": false, "signal": null, "cmd": "python export.py", "stdout": "", "stderr": PYTHON }).to_string()),
@@ -887,6 +981,12 @@ mod tests {
             (json, json!({ "status": "failed", "duration": 12, "error": NODE }).to_string()),
             (json, json!({ "widgets": [{ "name": "Orders", "updated_at": ago, "error": MYSQL }] }).to_string()),
             (json, json!({ "type": "error", "content": PYTHON }).to_string()),
+            (json, json!({ "result": { "content": [{ "text": PYTHON }], "isError": true }, "id": 7 }).to_string()),
+            (json, json!({ "success": false, "results": [{ "id": 7, "message": JAVA }] }).to_string()),
+            (json, json!({ "items": [{ "id": 7, "name": "Pay", "error": NODE }] }).to_string()),
+            (json, json!({ "error": { "details": [{ "id": 7, "text": NODE }] } }).to_string()),
+            (json, json!({ "status": "error", "message": MYSQL }).to_string()),
+            (json, json!({ "code": 500, "data": { "id": 7, "name": "Pay", "detail": JAVA } }).to_string()),
             ("text/csv", format!("id,total\n7,12\n{PYTHON}")),
             ("text/csv", format!("id,\"to,tal\"\n7,\"1,2\"\n{PYTHON}")),
             ("application/xml", format!("<answer><failure>{JAVA}</failure></answer>")),

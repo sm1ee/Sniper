@@ -360,7 +360,7 @@ pub(super) fn finding(
     // person can have written it.
     let written = !failed && odd.is_none();
     let quoted = |m: &aho_corasick::Match| match written {
-        true => answer.is_quoted(m.range()) || answer.is_behind_words(m.start()),
+        true => answer.is_quoted_or_data(m.range()) || answer.is_behind_words(m.start()),
         false => answer.was_sent(&body[m.range()]) || answer.is_in_a_link(m.start()),
     };
     let mut error: Option<aho_corasick::Match> = None;
@@ -419,7 +419,7 @@ pub(super) fn finding(
     };
     let shows = |m: &regex::Match| match failed {
         true => !answer.was_sent(m.as_str()),
-        false => !answer.is_quoted(m.range()),
+        false => !answer.is_quoted_or_data(m.range()),
     };
     let (print, m) = PRINTS.iter().find_map(|print| {
         let mut found = print.form.find_iter(is_near(print.near).then_some(body)?);
@@ -788,6 +788,25 @@ pub(super) mod tests {
                 "<p>It failed.</p>".repeat(40)
             );
             assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_names_the_syntax_of_sql_has_no_error_of_a_database() {
+        for text in [
+            "Your request looked like an attack (SQL syntax).",
+            "Blocked: the value has SQL syntax in it. Ray 7f3a",
+        ] {
+            let page = format!("<h1>Blocked</h1><p>{text}</p>");
+            assert_eq!(listed(403, "/?q=%27", HTML, &page), [], "{text}");
+        }
+        for text in [
+            "Invalid SQL syntax",
+            "SQL syntax error",
+            "Bad SQL syntax near q",
+        ] {
+            let found = listed(500, "/?q=a", HTML, &format!("<p>{text}</p>"));
+            assert_eq!(found.len(), 1, "{text}");
         }
     }
 
