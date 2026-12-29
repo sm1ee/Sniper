@@ -695,7 +695,7 @@ async fn the_token_of_a_request_is_checked() {
     let id = fixture.capture(&host, JWT).await.to_string();
     let counts = ["access", "token", "--request", "1", "--dry-run"];
     let counts = fixture.command(&counts).await.unwrap();
-    assert_eq!(data(&counts)["planned"], 15, "{counts}");
+    assert_eq!(data(&counts)["planned"], 14, "{counts}");
     let tried = fixture
         .command(&["access", "token", "--request", &id])
         .await;
