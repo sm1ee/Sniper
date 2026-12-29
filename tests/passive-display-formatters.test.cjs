@@ -113,6 +113,9 @@ test("history cells use the shared labels and refresh their derived time and siz
   item.status = 204;
   c.prepareHistoryItem(item);
   assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.0 KB</td>');
+  // Its size is not known before its end, and "0 B" said that nothing came.
+  assert.equal(c.renderHistoryCell("length", { ...item, answer_open: true }, {}),
+    '<td class="col-center" title="The answer has not ended yet"><span class="note-preview is-own">Open</span></td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row ok">204</span></td>');
   assert.equal(c.renderHistoryCell("started_at", item, {}), time());
 });

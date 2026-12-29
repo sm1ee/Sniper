@@ -447,8 +447,8 @@ fn page_continuation_constraint() -> Value {
 }
 
 /// Mirrors serialized TransactionSummary, including omitted versus null fields.
-/// `browser_request` and `operation` came after this schema was closed, and
-/// saved.v1 omits them.
+/// `browser_request`, `operation` and `answer_open` came after this schema was
+/// closed, and saved.v1 omits them.
 pub fn transaction_summary_schema() -> Value {
     let number = unsigned_schema(0, u64::MAX);
     object(
@@ -860,7 +860,7 @@ mod tests {
             json!({"host":"\u{85}"}),
             json!({"host":null}),
             json!({"query":""}),
-            json!({"status":600}),
+            json!({"status":1000}),
             json!({"status":99}),
             json!({"status":200,"status_range":"2xx"}),
             json!({"status_range":"599-200"}),
@@ -1070,6 +1070,7 @@ mod tests {
             annotation_revision: 0,
             browser_request: false,
             operation: None,
+            answer_open: false,
             header_search_text: String::new(),
         };
         for annotated in [false, true] {

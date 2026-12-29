@@ -970,6 +970,7 @@ impl TransactionRecord {
                 .or_else(|| self.request.content_type.clone()),
             is_websocket: self.is_websocket(),
             has_match_replace: self.original_request.is_some() || self.original_response.is_some(),
+            answer_open: (self.notes.iter()).any(|note| note == crate::session::STREAMING_NOTE),
             color_tag: self.color_tag.clone(),
             has_user_note: self.user_note.is_some(),
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
@@ -1087,6 +1088,9 @@ pub struct TransactionSummary {
     /// `query GetOrder +3`: what a GraphQL request asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// The answer still comes, and `response_bytes` is not its size yet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub answer_open: bool,
     /// Complete current request/response header lines for history filtering.
     /// This is derived from the record, never persisted as a second header copy.
     /// A preview cap would silently hide matches in long or later headers.
@@ -1685,6 +1689,22 @@ mod tests {
         let mut answered = row(&[]);
         answered.response = Some(own.request);
         assert!(!answered.is_a_browser_request());
+    }
+
+    #[test]
+    fn a_summary_says_that_an_answer_still_comes() {
+        let mut row: TransactionRecord = serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(1), "started_at": "2026-01-01T00:00:00Z",
+            "method": "GET", "scheme": "https", "host": "example.com", "path": "/events",
+            "request": {"headers": []}, "response": {"headers": []},
+            // The preview of the notes has the first one alone.
+            "notes": ["Sent from Replay.", crate::session::STREAMING_NOTE],
+        }))
+        .unwrap();
+        assert!(row.summary().answer_open);
+        row.notes.pop();
+        let ended = serde_json::to_value(row.summary()).unwrap();
+        assert!(ended.get("answer_open").is_none(), "{ended}");
     }
 
     #[test]

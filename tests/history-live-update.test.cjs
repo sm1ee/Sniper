@@ -62,6 +62,13 @@ test("a streamed response that finishes updates its row", () => {
   assert.equal(row.note_preview, null, "the omitted preview clears the streaming note");
 });
 
+test("a row is no longer open once its answer has ended", () => {
+  const f = fixture([provisional({ answer_open: true })]);
+  // The summary leaves the field out then.
+  f.deliver(completed());
+  assert.equal(f.c.getHistoryItem("stream-1").answer_open, false);
+});
+
 test("an update leaves the operator's annotations to their own save path", () => {
   const f = fixture([provisional({
     color_tag: "red", has_user_note: true, note_preview: "check this", annotation_revision: 7,

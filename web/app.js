@@ -10952,7 +10952,7 @@ function applyLiveSummaryUpdate(item, summary) {
     header_search_text: headerSearchText,
     ...record
   } = summary;
-  Object.assign(item, record);
+  Object.assign(item, { answer_open: false }, record);
   if (annotationRevision > (item.annotation_revision || 0)
     && !state._pendingAnnotations?.has(item.id) && !state._annotationInFlight?.has(item.id)) {
     observeAnnotationRevision(summary);
@@ -32182,6 +32182,8 @@ function renderHistoryCell(colKey, item, entry) {
     case "status":
       return `<td><span class="status-pill-row ${statusTone(item.status)}">${escapeHtml(formatStatus(item.status))}</span></td>`;
     case "length":
+      // Its size is not known before its end.
+      if (item.answer_open) return '<td class="col-center" title="The answer has not ended yet"><span class="note-preview is-own">Open</span></td>';
       return `<td class="col-center">${escapeHtml(item._sizeLabel || formatSize(item.response_bytes ?? 0))}</td>`;
     case "mime":
       return `<td class="col-center">${escapeHtml(item._mime || inferMimeType(item))}</td>`;

@@ -7851,6 +7851,7 @@ fn history_list_output_schema(operation: &str) -> Option<Value> {
     // Not in the schema that saved.v1 has too: that one is closed.
     item["properties"]["browser_request"] = json!({"type":"boolean","description":"True where a browser sent the request by itself; omitted otherwise."});
     item["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`, or `query GetOrder +3` for several; omitted otherwise."});
+    item["properties"]["answer_open"] = json!({"type":"boolean","description":"True while the answer still comes, whose size response_bytes is not yet; omitted otherwise."});
     item["required"].as_array_mut()?.push(json!("label"));
     let items = json!({"type":"array","items":item});
     let count = json!({"type":["integer","null"],"minimum":0});
