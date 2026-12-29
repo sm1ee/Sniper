@@ -196,6 +196,9 @@ change something, such as a POST, needs `--once` and is sent once.
 [menu of a request](http-debugging.md#checking-the-values-of-a-request). `says` is the
 result, and each of `values` has `came`: `reacts`, with the `finding` it wrote,
 `nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
+While OAST is on, a value that can be an address goes out with one at the OAST server
+too. `addresses` names those values and the server, also with `--dry-run`, or says why
+none went out.
 
 `findings guess-parameters --request <id or number>` is **Guess parameters…** in the
 [same menu](http-debugging.md#guessing-parameters), for a GET or HEAD. `--in headers`

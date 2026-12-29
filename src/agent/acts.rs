@@ -1366,8 +1366,9 @@ async fn check_inputs(
         format!("Checked the inputs of {}", short(&request, 200)),
     )
     .detail(format!(
-        "{request}\n{}\nAt most {}, one after the other",
+        "{request}\n{}\n{}At most {}, one after the other",
         plan.names().join(", "),
+        plan.addresses().map_or(String::new(), |it| it + "\n"),
         count_of(plan.sends(), "request")
     ))
     .on("history")

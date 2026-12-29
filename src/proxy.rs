@@ -2029,7 +2029,18 @@ pub(crate) async fn fetch_render_resource(
         .build()
         .context("failed to build render resource client")?;
     let mut current_url = url::Url::parse(url).context("invalid render resource URL")?;
-    proxy.check_destination(current_url.host_str().unwrap_or_default())?;
+    // No row tells this call from one of the server under test, and Check inputs
+    // would take it for that.
+    let oast = session.oast.payload_domain().await.ok();
+    let check_destination = |url: &url::Url| -> Result<()> {
+        let host = url.host_str().unwrap_or_default();
+        let is_at = |oast: &String| host == oast || host.ends_with(&format!(".{oast}"));
+        if oast.as_ref().is_some_and(is_at) {
+            bail!("Render does not call the OAST server");
+        }
+        Ok(proxy.check_destination(host)?)
+    };
+    check_destination(&current_url)?;
     let mut response = client
         .get(current_url.as_str())
         .send()
@@ -2069,7 +2080,7 @@ pub(crate) async fn fetch_render_resource(
         if loops_back {
             break;
         }
-        proxy.check_destination(next_url.host_str().unwrap_or_default())?;
+        check_destination(&next_url)?;
         current_url = next_url;
         response = client
             .get(current_url.as_str())

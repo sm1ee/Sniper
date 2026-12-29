@@ -462,8 +462,8 @@ The **Render** tab in HTTP history, Replay and the Fuzzer's results draws HTML
 and images in a sandboxed frame, with scripts, forms, links and network access
 off. **Settings ▸ Display ▸ Load images, styles and fonts in Render** lets it fetch
 the images, stylesheets and fonts a page names, through Sniper and the proxy
-chain. Those requests go to the target and any other host the page names, and
-HTTP history does not record them. Scripts never run.
+chain. Those requests go to the target and any other host the page names, but not to
+your OAST server, and HTTP history does not record them. Scripts never run.
 
 ## Findings in the history
 
@@ -872,6 +872,7 @@ value **Check** sends, one after the other:
 | `x/../1002` for an ID | The value is put in the address of another request |
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
 | `<`, `"` and `'` | They come back in the page unescaped |
+| An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
 
 A value that reacts is asked again with other signs, and has to react in the same way
 each time. What comes back unescaped is seen in one answer. At the end the request goes
@@ -881,12 +882,24 @@ statuses, **Retest** works too, and a later check that finds the fault again put
 **Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
 written.
 
+An address goes out in place of a value that is a URL or a host name, or whose name
+says so, such as `url`, `imageUrl` or `webhook`. That is one request, or two where the
+name says so and the value is no URL, and one more for the check: it has an address where
+no app reads one, so that a filter which opens each address it sees counts for nothing.
+Then the check asks
+the OAST server for callbacks for 10 seconds. An HTTP callback is a High finding, and a
+DNS callback alone a Low one, since a proxy or a mail check looks up hosts too. A redirect
+to the address is none, and neither is a call that went through Sniper from this machine,
+as from a browser that shows the page. A callback that comes later is in **Capture ▸
+OAST**, with the request that caused it. **Retest** cannot check such a finding: choose
+**Check inputs…** again. While OAST is off, the dialog says which values were not tried.
+
 `2 values unclear` means that nothing is written, for example because the page changes
 by itself. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503
 ends the check, and so do three requests in a row without an answer.
 
-Each request of a POST, PUT, PATCH or DELETE can change data, up to 163 times. The dialog
-says so before you press **Check**.
+Each request of a POST, PUT, PATCH or DELETE can change data, up to 163 times, or 184
+with addresses. The dialog says so before you press **Check**.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run

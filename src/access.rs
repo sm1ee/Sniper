@@ -924,15 +924,20 @@ struct Sender {
 }
 
 impl Sender {
-    /// Sends one request, once. The answer has a row in History if it left.
-    async fn send(&self, sent: &AtOnceRequest) -> Sent {
+    /// Why nobody waits for the check any more.
+    fn is_over(&self) -> Option<String> {
         let agents = &self.state.agents;
         if self.agent.as_ref().is_some_and(|it| !agents.may_send(it)) {
-            return Sent::nothing("the person stopped the agent".to_string());
+            return Some("the person stopped the agent".to_string());
         }
-        if self.caller.strong_count() == 0 {
-            let why = "the program or window that started the check went away";
-            return Sent::nothing(why.to_string());
+        let why = "the program or window that started the check went away";
+        (self.caller.strong_count() == 0).then(|| why.to_string())
+    }
+
+    /// Sends one request, once. The answer has a row in History if it left.
+    async fn send(&self, sent: &AtOnceRequest) -> Sent {
+        if let Some(why) = self.is_over() {
+            return Sent::nothing(why);
         }
         let by_agent = self.agent.is_some();
         let sent = try_send_replay_request_for_session(

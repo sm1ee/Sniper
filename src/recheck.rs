@@ -28,7 +28,7 @@ use crate::{
     },
     model::{EditableRequest, TransactionRecord},
     proxy::{self, SentFrom},
-    scanner::{ScannerFinding, MAX_SCANNER_FIELD_BYTES},
+    scanner::{ScannerFinding, INPUTS, MAX_SCANNER_FIELD_BYTES},
     session::SessionContext,
     sign_ins,
     state::AppState,
@@ -309,7 +309,12 @@ impl Plan {
         let finding = session.scanner.get(finding).await;
         let finding = finding.ok_or("There is no such finding.")?;
         let check = finding.check.as_ref();
-        let check = check.ok_or("This finding has no control request to check it with.")?;
+        // Such as a call of the server, which no answer shows.
+        let why = match finding.category == INPUTS {
+            true => "Retest cannot check this finding. Use Check inputs on its request again.",
+            false => "This finding has no control request to check it with.",
+        };
+        let check = check.ok_or(why)?;
         let going = |id, saved| Going::of(state, session, id, saved);
         let attack = going(finding.record_id, check.sign_in.as_ref()).await?;
         let method = Method::from_bytes(attack.request.method.as_bytes());

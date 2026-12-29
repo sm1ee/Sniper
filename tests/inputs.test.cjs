@@ -86,6 +86,14 @@ test("it counts first, sends once, and a line opens its finding", async () => {
   assert.equal(it.asked.length, 2);
 });
 
+test("it says where an address goes, or that none does, also beside the result", async () => {
+  const addresses = "url: not tried with an address, as OAST is off in Capture ▸ Settings";
+  const it = await dialog(() => ({ ...plan, addresses, says: "Nothing reacted.", values: [] }), () => ({ ...plan, addresses }));
+  assert.equal(it.lines()[1], addresses);
+  await it.submit();
+  assert.deepEqual(it.lines(), ["GET /search: q, sort, page", addresses, "Nothing reacted."]);
+});
+
 test("what is unclear for one reason is said once", async () => {
   const why = "the page changes by itself";
   const values = ["q", "sort"].map((name) => ({ name, came: "unclear", says: why }));

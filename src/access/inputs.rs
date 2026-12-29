@@ -52,8 +52,10 @@ use crate::{
     state::AppState,
 };
 
+mod addresses;
+
 const MOST_VALUES: usize = 10;
-/// The most requests for one value.
+/// The most requests for the signs in one value.
 const MOST_FOR_A_VALUE: usize = 16;
 /// The request as it is, twice first and once last.
 const AS_IT_IS: usize = 3;
@@ -273,6 +275,8 @@ pub(crate) struct Plan {
     left_out: usize,
     /// The captured answer was one to somebody signed out.
     is_signed_out: bool,
+    /// The OAST server that an address can lead to, or why none does.
+    oast: Result<String, &'static str>,
 }
 
 /// The captured request with this id or number, as it goes out again, with the
@@ -334,15 +338,17 @@ impl CheckInputs {
             inputs,
             left_out,
             is_signed_out: looks_signed_out(&captured),
+            oast: session.oast.payload_domain().await,
         })
     }
 }
 
 impl Plan {
     /// The request that is checked, and whose sign-in it gets: the values can
-    /// be newer by the time it goes out.
+    /// be newer by the time it goes out. And the server that hears of it.
     pub(crate) fn reads(&self) -> Value {
-        serde_json::json!((self.request.source_transaction_id, &self.sign_in))
+        let oast = self.oast.as_ref().ok();
+        serde_json::json!((self.request.source_transaction_id, &self.sign_in, oast))
     }
 
     /// Whether each request can change data.
@@ -356,12 +362,13 @@ impl Plan {
 
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
-        AS_IT_IS + MOST_FOR_A_VALUE * self.inputs.len()
+        AS_IT_IS + MOST_FOR_A_VALUE * self.inputs.len() + self.address_sends()
     }
 
     /// How many go out where nothing reacts.
     fn usual(&self) -> usize {
-        AS_IT_IS + self.inputs.iter().map(Input::usual).sum::<usize>()
+        let signs = self.inputs.iter().map(Input::usual).sum::<usize>();
+        AS_IT_IS + signs + self.address_sends()
     }
 
     /// Why it does not go out: the agent sends nothing that can change data, and
@@ -560,6 +567,8 @@ pub(super) struct Asker {
     most: usize,
     pub(super) sent: usize,
     pub(super) silent: usize,
+    /// The row of the last one, which it has without an answer too.
+    last: Option<Uuid>,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
     /// Why nothing can be said of what is asked for now.
@@ -594,6 +603,7 @@ impl Asker {
             most,
             sent: 0,
             silent: 0,
+            last: None,
             by_status: None,
             doubt: None,
             #[cfg(test)]
@@ -617,6 +627,7 @@ impl Asker {
         let state = &self.sender.state;
         newest.request = sign_ins::renewed(state, self.who, &self.place, &asks.request).await;
         let sent = self.sender.send(&newest).await;
+        self.last = sent.answer.request;
         if sent.answer.request.is_none() {
             return Err(sent.answer.why.unwrap_or_default());
         }
@@ -754,8 +765,18 @@ impl Run {
             None => self.last(&base, reacts).await,
         };
         let checked = values.len();
-        let mut told = Vec::new();
-        for (name, judged) in values {
+        let mut called = Vec::new();
+        if stopped.is_none() {
+            let (found, went) = self.addresses().await;
+            (called, stopped) = (found, went.err());
+        }
+        let mut told: Vec<Checked> = Vec::new();
+        // The proof of a call is the call: no page has to keep still for it.
+        let called = called
+            .into_iter()
+            .map(|(name, it)| (name, Some(it), &Ok(())));
+        let values = values.into_iter().map(|(name, it)| (name, it, &last));
+        for (name, judged, last) in values.chain(called) {
             let mut value = Checked {
                 name,
                 came: Came::Nothing,
@@ -764,7 +785,7 @@ impl Run {
                 request: None,
                 number: None,
             };
-            match (judged, &last) {
+            match (judged, last) {
                 (Some(Judged::Reacts(found)), Ok(())) => {
                     let id = Some(found.shown_by.id);
                     value.number = number_of(&self.asker.sender.session, id).await;
@@ -780,7 +801,12 @@ impl Run {
                 }
                 (None, _) => {}
             }
-            told.push(value);
+            match told.iter_mut().find(|it| it.name == value.name) {
+                Some(listed) if listed.came == Came::Nothing => *listed = value,
+                // Of a value that is told already, only a finding is news.
+                Some(_) if value.came != Came::Reacts => {}
+                _ => told.push(value),
+            }
         }
         told.sort_by_key(|it| it.came);
         Ok(Outcome {
@@ -796,7 +822,8 @@ impl Run {
     async fn last(&mut self, base: &Answer, reacts: bool) -> Result<(), String> {
         let asks = self.plan.request.clone();
         let times = if reacts { TURNS } else { 1 };
-        for _ in 0..times.min(self.plan.sends() - self.asker.sent) {
+        let left = self.plan.sends() - self.plan.address_sends() - self.asker.sent;
+        for _ in 0..times.min(left) {
             let answer = self.asker.send(&asks).await?;
             let answer = answer.ok_or_else(|| self.asker.unclear())?;
             if self.asker.alike(base, &answer, &NOTHING).await != Some(true) {
@@ -1193,7 +1220,8 @@ impl Run {
 
 fn in_words(values: usize, checked: usize, told: &[Checked], stopped: Option<String>) -> String {
     let whys: Vec<_> = told.iter().filter(|it| it.came == Came::Unclear).collect();
-    let reacted = told.iter().filter(|it| it.came == Came::Reacts).count();
+    let reacted = told.iter().filter(|it| it.came == Came::Reacts);
+    let reacted = reacted.map(|it| &it.name).collect::<HashSet<_>>().len();
     let of = count_of(values, "value");
     let mut says = Vec::new();
     match (stopped, reacted) {
@@ -1247,6 +1275,9 @@ async fn checked(
         "host": plan.place,
         "path": request.path,
     });
+    if let Some(says) = plan.addresses() {
+        answer["addresses"] = says.into();
+    }
     if asked.preview {
         answer["preview"] = true.into();
         answer["values"] = plan.names().into();

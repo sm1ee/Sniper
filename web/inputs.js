@@ -27,6 +27,7 @@
     const session = app.sessionId();
     const { backdrop, form, body, footer, element, button, warning } = root.SniperAtOnce.frame(app.document, kind.title);
     const what = element("p", "recon-help at-once-what");
+    const addresses = element("p", "recon-help at-once-what");
     const places = element("div", "at-once-answers");
     let place = kind.places[0]?.[0];
     places.setAttribute("role", "radiogroup");
@@ -47,7 +48,7 @@
     const says = element("p", "recon-help"), values = element("div", "at-once-answers around-ways");
     says.setAttribute("role", "status");
     values.hidden = true;
-    body.append(what, ...(place ? [places] : []), says, values);
+    body.append(what, ...(place ? [places] : []), addresses, says, values);
     const send = button("primary-action", kind.start), cancel = button("secondary-action", "Cancel", () => close());
     send.type = "submit";
     send.disabled = true;
@@ -110,6 +111,8 @@
       if (!answer || answer.in !== place) return;
       plan = answer;
       what.textContent = kind.line(plan);
+      // Which values go out as an address too, or why none does.
+      addresses.textContent = plan.addresses || "";
       say(sendsLine(plan));
       if (plan.can_change) says.append(warning());
       send.disabled = false;

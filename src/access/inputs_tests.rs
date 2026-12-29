@@ -16,7 +16,7 @@ use crate::{
 /// What a page answers to a value, and to which request in a row.
 type Page = fn(&str, usize) -> Response;
 
-fn page(body: String) -> Response {
+pub(super) fn page(body: String) -> Response {
     Html(format!("<title>Shop</title><main>{body}</main>")).into_response()
 }
 
@@ -25,7 +25,7 @@ fn status(status: u16, body: &str) -> Response {
     (status, body.to_string()).into_response()
 }
 
-fn escaped(text: &str) -> String {
+pub(super) fn escaped(text: &str) -> String {
     let text = text.replace('&', "&amp;").replace('<', "&lt;");
     text.replace('"', "&quot;").replace('\'', "&#39;")
 }
@@ -136,7 +136,7 @@ async fn serve(page: Page) -> App {
     App::with(router).await
 }
 
-async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+pub(super) async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
     let mut asked = json!({ "session_id": app.session.id(), "request": request.to_string() });
     let fields = asked.as_object_mut().unwrap();
     fields.extend(more.as_object().unwrap().clone());
@@ -171,7 +171,7 @@ async fn says(app: &App, path: &str) -> (String, Vec<String>) {
 }
 
 /// The findings of Check inputs, and those of the rule for a page.
-async fn listed(app: &App) -> Vec<ScannerFinding> {
+pub(super) async fn listed(app: &App) -> Vec<ScannerFinding> {
     let mut found = app.session.scanner.snapshot(None).await;
     found.retain(|it| it.category == INPUTS || it.category == returned_input::CATEGORY);
     found
