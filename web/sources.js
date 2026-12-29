@@ -6,6 +6,8 @@
   "use strict";
   // A few files are found without looking for them.
   const FILTERED_FROM = 12;
+  // Signs: `.stories.tsx`, or the hash of a chunk.
+  const KEPT_AT_END = 12;
 
   const known = new WeakMap();
   let lists = 0;
@@ -74,13 +76,24 @@
     let shown = { text: "", name: "" };
     let rowHeight = 24;
 
+    // The end of a name tells files apart too, so what does not fit goes out of
+    // the middle: the start gives way (styles.css), and the end stays.
+    function fileName(text) {
+      const name = make("span", "source-name");
+      // Half a sign stays with its other half.
+      const end = text.slice(-KEPT_AT_END).replace(/^[\uDC00-\uDFFF]/, "");
+      const parts = text.length > KEPT_AT_END ? [text.slice(0, -end.length), end] : [text];
+      // A space at the cut would not be drawn.
+      name.append(...parts.map((part) => Object.assign(make("span", ""), { textContent: part.replace(/\s/g, "\u00a0") })));
+      return name;
+    }
+
     function row(file, at) {
       const slash = file.name.lastIndexOf("/");
       const element = make("div", "source-file", {
         role: "option", id: part + at, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, title: file.source,
       });
-      const name = make("span", ""), folder = make("span", "source-folder");
-      name.textContent = file.name.slice(slash + 1);
+      const name = fileName(file.name.slice(slash + 1)), folder = make("span", "source-folder");
       folder.textContent = file.name.slice(0, Math.max(0, slash));
       element.append(name, folder);
       element.dataset.at = at;

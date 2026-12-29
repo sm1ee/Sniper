@@ -200,6 +200,18 @@ test("a map of 5,000 files draws the rows in view and can be filtered", async (t
   f.key("ArrowDown", filter);
 });
 
+test("a long name keeps its end, and the title of its row has all of it", async (t) => {
+  const long = `${"a-screen-of-the-settings-".repeat(12)}10.stories.tsx`;
+  const names = [long, "0123456789ab", "summary of-today.ts", "x🧪3456789.tsx"];
+  const f = fixture(t, answer(names.map((name) => file(`src/${name}`))));
+  f.show("m");
+  await settle();
+  const rows = f.shell.all((node) => node.className === "source-file");
+  assert.deepEqual(rows.map(({ children: [name] }) => name.children.map((part) => part.textContent)),
+    [[long.slice(0, -12), ".stories.tsx"], ["0123456789ab"], ["summary", "\u00a0of-today.ts"], ["x🧪", "3456789.tsx"]]);
+  assert.equal(rows[0].attributes.title, `webpack://shop/./src/${long}`);
+});
+
 test("the pane says why there are no files, and what is missing", async (t) => {
   const failed = fixture(t, () => { throw new Error("The session is not there."); });
   failed.show("m");

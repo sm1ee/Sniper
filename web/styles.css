@@ -9844,15 +9844,23 @@ button.utility-button.replay-tab-add {
   background: var(--point-soft);
 }
 
-.source-file > span {
+.source-file span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.source-file > :first-child {
+/* What does not fit goes out of the middle, and an end that is too long for a
+   narrow list by itself loses its first signs. */
+.source-name {
+  display: flex;
   flex-shrink: 0;
+  justify-content: flex-end;
   max-width: 75%;
+}
+
+.source-name > :last-child {
+  flex-shrink: 0;
 }
 
 .source-folder,
