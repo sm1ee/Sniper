@@ -33,6 +33,8 @@ use crate::{
 /// The pages whose hidden fields are read, the newest.
 const MOST_PAGES: usize = 200;
 const NOT_ITS: &str = "What changed has nothing of what was sent";
+const QUOTED: &str = "What changed only quotes what was sent";
+const ONCE: &str = "The page showed it once";
 
 /// What is left to say of a write that went out as another site.
 #[derive(Clone)]
@@ -447,96 +449,179 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
-/// Whether a change has something of what was sent.
-fn is_of(sent: &[Leaf], path: &str, change: &Seen) -> bool {
-    if change.at == "HTTP status" {
-        return true;
-    }
-    let low = |value: &str| unquoted(value).trim().to_lowercase();
-    let name = change.at.split('[').next().unwrap_or_default();
-    let name = name.rsplit('.').next().unwrap_or_default();
-    let its = |value: &Option<String>| {
-        let mut found = Vec::new();
-        let text = value.as_deref().unwrap_or_default();
-        match serde_json::from_str(text) {
-            Ok(value) => leaves(name, &value, &mut found),
-            Err(_) => found.push((name.to_string(), text.to_string())),
-        }
-        found
-    };
-    let (old, new) = (its(&change.old), its(&change.new));
-    let was = low(change.old.as_deref().unwrap_or_default());
-    // `true` and `1` are of anything.
-    let tells = |it: &str| it.len() >= 3 && !matches!(it, "true" | "false" | "null");
-    let number = |leaves: &[Leaf]| match leaves {
-        [(_, value)] => unquoted(value).parse::<f64>().ok(),
-        _ => None,
-    };
-    let moved = number(&old).zip(number(&new));
-    let moved = moved
-        .map(|(old, new)| (new - old).abs())
-        .filter(|it| *it > 1.0);
-
-    let words = path.split('?').next().unwrap_or_default().split('/');
-    let words: Vec<_> = words.filter(|it| !it.is_empty()).collect();
-    let is_verb = |it: &&&str| it.len() >= 4 && it.bytes().all(|it| it.is_ascii_alphabetic());
-    let verb = words.last().filter(is_verb);
-    let verb = verb.map(|it| (String::new(), it.to_string()));
-    let is_sent = |(field, it): &Leaf| {
-        let it = low(it);
-        let is_new = |(name, new): &Leaf| {
-            let new = low(new);
-            new == it && (plain(name) == plain(field) || tells(&it))
-                || tells(&it) && has_word(&new, &it) && !has_word(&was, &it)
-                // The text of a mutation has it.
-                || tells(&new) && has_word(&it, &new)
-        };
-        let by = it.parse::<f64>().ok();
-        new.iter().any(is_new)
-            || by.is_some_and(|by| moved.is_some_and(|it| (it - by).abs() < 0.005))
-    };
-    let is_gone = |(_, it): &Leaf| {
-        let it = low(it);
-        words.iter().any(|word| *word == it) || sent.iter().any(|(_, sent)| low(sent) == it)
-    };
-    sent.iter().chain(&verb).any(is_sent) || change.new.is_none() && old.iter().any(is_gone)
+/// How much of what was sent a change has.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord)]
+enum Has {
+    Nothing,
+    /// A text says it, among other words: also one of what was refused.
+    Quoted,
+    /// Something new has the very value.
+    New,
+    /// It stands in place of another one.
+    Placed,
 }
 
-/// What the looks say, held to what was sent.
+impl Has {
+    fn of(sent: &[Leaf], path: &str, change: &Seen) -> Self {
+        if change.at == "HTTP status" {
+            return Self::Placed;
+        }
+        let low = |value: &str| unquoted(value).trim().to_lowercase();
+        let name = change.at.split('[').next().unwrap_or_default();
+        let name = name.rsplit('.').next().unwrap_or_default();
+        let its = |value: &Option<String>| {
+            let mut found = Vec::new();
+            let text = value.as_deref().unwrap_or_default();
+            match serde_json::from_str(text) {
+                Ok(value) => leaves(name, &value, &mut found),
+                Err(_) => {
+                    // A line of a page has a value between its tags.
+                    let between = text.split('<').filter_map(|it| it.rsplit('>').next());
+                    let all = std::iter::once(text).chain(between);
+                    found.extend(all.map(|it| (name.to_string(), it.to_string())));
+                }
+            }
+            found
+        };
+        let (old, new) = (its(&change.old), its(&change.new));
+        let was = low(change.old.as_deref().unwrap_or_default());
+        // `true` and `1` are of anything.
+        let tells = |it: &str| it.len() >= 3 && !matches!(it, "true" | "false" | "null");
+        let number = |it: &Option<String>| unquoted(it.as_deref()?).parse::<f64>().ok();
+        let moved = number(&change.old).zip(number(&change.new));
+        let moved = moved
+            .map(|(old, new)| (new - old).abs())
+            .filter(|it| *it > 1.0);
+
+        let words = path.split('?').next().unwrap_or_default().split('/');
+        let words: Vec<_> = words.filter(|it| !it.is_empty()).collect();
+        let is_gone = |(_, it): &Leaf| {
+            let it = low(it);
+            words.iter().any(|word| *word == it) || sent.iter().any(|(_, sent)| low(sent) == it)
+        };
+        if change.new.is_none() && old.iter().any(is_gone) {
+            return Self::Placed;
+        }
+        let of_one = |(field, it): &Leaf| {
+            let it = low(it);
+            let by = it.parse::<f64>().ok();
+            if by.is_some_and(|by| moved.is_some_and(|it| (it - by).abs() < 0.005)) {
+                return Self::Placed;
+            }
+            let has = |(name, new): &Leaf| {
+                let new = low(new);
+                if new == it && (plain(name) == plain(field) || tells(&it)) {
+                    return match change.old {
+                        Some(_) => Self::Placed,
+                        None => Self::New,
+                    };
+                }
+                let is_quoted = tells(&it) && has_word(&new, &it) && !has_word(&was, &it)
+                    // The text of a mutation has it.
+                    || tells(&new) && has_word(&it, &new);
+                match is_quoted {
+                    true => Self::Quoted,
+                    false => Self::Nothing,
+                }
+            };
+            new.iter().map(has).max().unwrap_or(Self::Nothing)
+        };
+        // `cancel` makes "open" of an order "cancelled", and a message can say
+        // that nothing was cancelled.
+        let is_verb = |it: &&&str| it.len() >= 4 && it.bytes().all(|it| it.is_ascii_alphabetic());
+        let is_done = |verb: &&str| {
+            let now = low(change.new.as_deref().unwrap_or_default());
+            let is_word = !now.contains(|it: char| !it.is_alphanumeric());
+            change.old.is_some() && is_word && has_word(&now, verb) && !has_word(&was, verb)
+        };
+        if words.last().filter(is_verb).is_some_and(is_done) {
+            return Self::Placed;
+        }
+        sent.iter().map(of_one).max().unwrap_or(Self::Nothing)
+    }
+}
+
+/// Whether an answer does not say that the write was done, whatever its status.
+fn is_refusal(answer: Option<&TransactionRecord>) -> bool {
+    let Some(answer) = answer else {
+        return true;
+    };
+    let body = json(answer).unwrap_or_default();
+    !matches!(answer.status, Some(200..=399))
+        || looks_signed_out(answer)
+        || asks_password(answer)
+        || graphql_error(answer).is_some()
+        || ["ok", "success"].iter().any(|it| body[*it] == false)
+        || ["error", "errors"].iter().any(|it| is_told(body.get(it)))
+}
+
+/// What a look says, held to what was sent, and to what the `first` one said.
+/// The page of the person who sent the write can show it once though the server
+/// refused it: in the form that it leads back to, or in a message.
 pub(super) fn held(
     judged: Judged,
+    first: Option<&Judged>,
     owner: &[HeaderRecord],
     answer: Option<&TransactionRecord>,
     write: &EditableRequest,
     forged: &Forged,
 ) -> Judged {
+    let unclear = |why: &str, judged: Judged| Judged {
+        verdict: Outcome::Unclear,
+        why: Some(why.to_string()),
+        ..judged
+    };
     let sent = values_sent(write);
     let is_out = |it: &TransactionRecord| looks_signed_out(it) || asks_password(it);
-    let why = match judged.verdict {
-        Outcome::Changed => {
-            let mut changes = judged.changes.iter();
-            match changes.any(|it| is_of(&sent, &write.path, it)) {
-                false => Some(NOT_ITS.to_string()),
-                true if forged.unsure.is_empty() => None,
-                true => Some(format!(
-                    "It took effect. Another site can do the same if it can know or choose {}",
-                    forged.unsure.join(", ")
-                )),
-            }
+    // One that has no change came from a cache.
+    let held = first.filter(|it| it.may_come);
+    let shown = held.filter(|it| !it.changes.is_empty());
+    let changes = judged.changes.iter();
+    let has = changes.map(|it| Has::of(&sent, &write.path, it)).max();
+    let has = has.unwrap_or(Has::Nothing);
+    if has == Has::Nothing {
+        if let Some(shown) = shown {
+            return unclear(ONCE, shown.clone());
         }
+    }
+    match judged.verdict {
+        Outcome::Changed => {}
         // The look shows that its own cookies are good, not those of the write.
-        Outcome::Refused => (answer.is_some_and(is_out)
-            && !who(&write.headers).is_subset(&who(owner)))
-        .then(|| "The write looks signed out: its cookies may have ended".to_string()),
-        _ => None,
+        Outcome::Refused
+            if answer.is_some_and(is_out) && !who(&write.headers).is_subset(&who(owner)) =>
+        {
+            return unclear(
+                "The write looks signed out: its cookies may have ended",
+                judged,
+            );
+        }
+        _ => return judged,
+    }
+    let needs = match answer.and_then(|it| it.status) {
+        _ if is_refusal(answer) => Has::Placed,
+        // It leads back to the page, also with an error.
+        Some(300..=399) => Has::New,
+        _ => Has::Quoted,
     };
-    match why {
-        Some(why) => Judged {
-            verdict: Outcome::Unclear,
-            why: Some(why),
-            ..judged
-        },
-        None => judged,
+    if has == Has::Nothing {
+        unclear(NOT_ITS, judged)
+    } else if has < needs {
+        unclear(QUOTED, judged)
+    } else if held.is_some() && shown.is_none() {
+        unclear(ONCE, judged)
+    } else {
+        let mut judged = match forged.unsure.is_empty() {
+            true => judged,
+            false => {
+                let unsure = forged.unsure.join(", ");
+                let why = format!(
+                    "It took effect. Another site can do the same if it can know or choose {unsure}"
+                );
+                unclear(&why, judged)
+            }
+        };
+        judged.may_come = true;
+        judged
     }
 }
 

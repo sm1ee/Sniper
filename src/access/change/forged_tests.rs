@@ -33,6 +33,9 @@ struct Me {
     status: &'static str,
     balance: i64,
     views: usize,
+    /// What a page shows once: a message, and what was typed into its form.
+    flash: Option<(&'static str, Option<&'static str>)>,
+    notices: Vec<Value>,
     /// The writes that came: how often counts more than what came of them.
     writes: Vec<(HeaderMap, String, String)>,
 }
@@ -79,8 +82,30 @@ impl Asked<'_> {
             "status": self.me.status,
             "balance": self.me.balance,
             "views": self.me.views,
+            "notices": self.me.notices,
         }))
         .into_response()
+    }
+
+    /// The same as a page, with a form.
+    fn shows_a_page(&mut self) -> Response {
+        let (flash, typed) = self.me.flash.take().unwrap_or_default();
+        let name = typed.unwrap_or(self.me.name);
+        let notices = self.me.notices.iter();
+        let notices = notices.map(|it| format!("<li>{}</li>\n", it.as_str().unwrap()));
+        let body = format!(
+            "<!doctype html>\n<h1>Profile</h1>\n<p class=\"alert\">{flash}</p>\n<form method=\"post\">\n\
+            <input name=\"name\" value=\"{name}\">\n<p>Status: {}</p>\n</form>\n<ul>\n{}</ul>",
+            self.me.status,
+            notices.collect::<String>(),
+        );
+        ([("content-type", "text/html; charset=utf-8")], body).into_response()
+    }
+
+    /// Leads back to the page, with a message.
+    fn back(&mut self, flash: &'static str, typed: Option<&'static str>) -> Response {
+        self.me.flash = Some((flash, typed));
+        (StatusCode::FOUND, [("location", "/me")]).into_response()
     }
 }
 
@@ -98,6 +123,8 @@ impl Site {
             status: "open",
             balance: 100,
             views: 0,
+            flash: None,
+            notices: Vec::new(),
             writes: Vec::new(),
         }));
         let its = Arc::clone(&me);
@@ -707,6 +734,282 @@ async fn a_write_that_no_other_site_can_send() {
             wrong.push(format!("{name}: {answer}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A page shows what it refused, and a list says what was tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_shown_once_or_only_quoted_is_no_finding() {
+    let page: Shop = |it| it.shows_a_page();
+    let shows: Shop = |it| it.shows();
+    let once = "The page showed it once";
+    let quoted = "What changed only quotes what was sent";
+    let not_its = "What changed has nothing of what was sent";
+    let table: Vec<(&str, Shop, Shop, Write, &str, &str)> = vec![
+        (
+            "it is gone, and nobody knows whether the site can send it",
+            |it| {
+                it.me.status = "gone";
+                StatusCode::OK.into_response()
+            },
+            |it| match it.me.status {
+                "gone" => StatusCode::NOT_FOUND.into_response(),
+                _ => it.shows(),
+            },
+            form("page_key=4f3a8b1c0d9e8f7a"),
+            "unclear",
+            "It took effect. Another site can do the same if it can know or choose page_key",
+        ),
+        // As Laravel does it with `back()->withInput()`, and Flask.
+        (
+            "what was typed comes back in the form",
+            |it| it.back("The page has expired. Please try again.", Some("eve")),
+            page,
+            form(NAME),
+            "unclear",
+            once,
+        ),
+        (
+            "the same, and nobody knows whether the site can send it",
+            |it| it.back("The page has expired. Please try again.", Some("eve")),
+            page,
+            form("name=eve&page_key=4f3a8b1c0d9e8f7a"),
+            "unclear",
+            once,
+        ),
+        (
+            "it says yes",
+            |it| {
+                it.me.flash = Some(("Not saved", Some("eve")));
+                StatusCode::OK.into_response()
+            },
+            page,
+            form(NAME),
+            "unclear",
+            once,
+        ),
+        (
+            "the message has the last word of the path",
+            |it| it.back("Email not changed: invalid form token.", None),
+            page,
+            to(form("address=eve%40example.org"), "/me/email"),
+            "unclear",
+            not_its,
+        ),
+        (
+            "a message that stays has it",
+            |it| {
+                it.me.notices.push(json!("Cancel was refused"));
+                StatusCode::FORBIDDEN.into_response()
+            },
+            page,
+            to(form(""), "/me/cancel"),
+            "unclear",
+            not_its,
+        ),
+        (
+            "a message in place of another one has it",
+            |it| {
+                it.me.status = "cancel refused";
+                StatusCode::OK.into_response()
+            },
+            shows,
+            to(form(""), "/me/cancel"),
+            "unclear",
+            not_its,
+        ),
+        (
+            "a list says what was blocked",
+            |it| {
+                let tried = "Blocked: another site tried to change your name to eve";
+                it.me.notices.push(tried.into());
+                StatusCode::FORBIDDEN.into_response()
+            },
+            shows,
+            form(NAME),
+            "unclear",
+            quoted,
+        ),
+        (
+            "a list has the very value that was blocked",
+            |it| {
+                it.me
+                    .notices
+                    .push(json!({ "did": "blocked", "name": "eve" }));
+                StatusCode::FORBIDDEN.into_response()
+            },
+            shows,
+            form(NAME),
+            "unclear",
+            quoted,
+        ),
+        (
+            "a list says it with a 200 that says no",
+            |it| {
+                let tried = "Blocked: another site tried to change your name to eve";
+                it.me.notices.push(tried.into());
+                Json(json!({ "ok": false, "error": "cross-site request" })).into_response()
+            },
+            shows,
+            form(NAME),
+            "unclear",
+            quoted,
+        ),
+        (
+            "it leads back with an error, and a list says what was tried",
+            |it| {
+                let tried = "Blocked: another site tried to change your name to eve";
+                it.me.notices.push(tried.into());
+                it.back("The page has expired. Please try again.", None)
+            },
+            page,
+            form(NAME),
+            "unclear",
+            quoted,
+        ),
+        (
+            "the address says that it failed, and a list what was tried",
+            |it| {
+                let tried = "Blocked: another site tried to change your name to eve";
+                it.me.notices.push(tried.into());
+                (StatusCode::SEE_OTHER, [("location", "/me?error=expired")]).into_response()
+            },
+            page,
+            form(NAME),
+            "unclear",
+            quoted,
+        ),
+        // The first look did not get the message, so nobody knows that it stays.
+        (
+            "the page comes out of a cache once",
+            |it| {
+                it.me.views = 0;
+                it.me.flash = Some(("Not saved", Some("eve")));
+                StatusCode::OK.into_response()
+            },
+            |it| {
+                it.me.views += 1;
+                if it.me.flash.is_none() || it.me.views > 1 {
+                    return it.shows_a_page();
+                }
+                let flash = it.me.flash.take();
+                let mut page = it.shows_a_page();
+                it.me.flash = flash;
+                page.headers_mut().insert("age", "1".parse().unwrap());
+                page
+            },
+            form(NAME),
+            "unclear",
+            once,
+        ),
+    ];
+    let all = table
+        .into_iter()
+        .map(|(name, writes, looks, write, verdict, why)| async move {
+            let site = Site::with(writes, looks).await;
+            let kind = [("content-type", "text/html; charset=utf-8")];
+            let key = r#"<input type="hidden" name="page_key" value="4f3a8b1c0d9e8f7a">"#;
+            site.captured("/form", &[], &kind, key).await;
+            site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+                .await;
+            let answer = site.asked(&write, false).await.unwrap();
+            let is_right = answer["verdict"] == verdict
+                && answer["why"] == why
+                && !answer["changes"].as_array().unwrap().is_empty()
+                && answer.get("finding").is_none()
+                && site.findings().await.is_empty()
+                && site.writes().len() == 1;
+            (!is_right).then(|| format!("{name}: {answer}"))
+        });
+    let wrong = futures_util::future::join_all(all).await;
+    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is still there when the page is looked at again took effect, whatever
+/// the write was answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_stays_is_a_finding() {
+    let page: Shop = |it| it.shows_a_page();
+    let shows: Shop = |it| it.shows();
+    let table: Vec<(&str, Shop, Shop, Write, &[&str])> = vec![
+        (
+            "it leads back with a message that all is well",
+            |it| {
+                it.me.name = "eve";
+                it.back("Saved for eve", None)
+            },
+            page,
+            form(NAME),
+            &["ada", "eve"],
+        ),
+        (
+            "it says 403 and does it",
+            |it| {
+                it.does(true);
+                StatusCode::FORBIDDEN.into_response()
+            },
+            shows,
+            form(NAME),
+            &["\"ada\"", "\"eve\""],
+        ),
+        (
+            "the thing is gone",
+            |it| {
+                it.me.status = "gone";
+                StatusCode::OK.into_response()
+            },
+            |it| match it.me.status {
+                "gone" => StatusCode::NOT_FOUND.into_response(),
+                _ => it.shows(),
+            },
+            form("order=7"),
+            &["200", "404"],
+        ),
+        (
+            "one more in a list, and it leads back with a message",
+            |it| {
+                it.me
+                    .notices
+                    .push("<b>deploy key</b> <i>just now</i>".into());
+                it.back("Key added", None)
+            },
+            page,
+            form("title=deploy+key"),
+            &["", "<li><b>deploy key</b> <i>just now</i></li>"],
+        ),
+        (
+            "one more in a list that says more",
+            |it| {
+                it.me.notices.push(json!({ "text": "Ada: hello there" }));
+                StatusCode::CREATED.into_response()
+            },
+            shows,
+            form("comment=hello+there"),
+            &["", r#"{"text":"Ada: hello there"}"#],
+        ),
+    ];
+    let all = table
+        .into_iter()
+        .map(|(name, writes, looks, write, change)| async move {
+            let site = Site::with(writes, looks).await;
+            site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+                .await;
+            let answer = site.asked(&write, false).await.unwrap();
+            let changes = answer["changes"].as_array().unwrap().iter();
+            let side = |it: &Value, side: &str| it[side].as_str().unwrap_or_default().to_string();
+            let changes: Vec<_> = changes
+                .flat_map(|it| [side(it, "old"), side(it, "new")])
+                .collect();
+            let is_right = answer["verdict"] == "changed"
+                && answer["severity"] == "high"
+                && changes == change
+                && site.findings().await.len() == 1
+                && site.writes().len() == 1;
+            (!is_right).then(|| format!("{name}: {answer}"))
+        });
+    let wrong = futures_util::future::join_all(all).await;
+    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

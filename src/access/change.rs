@@ -59,7 +59,8 @@ const MOST_LOOKS: usize = 10;
 const MOST_OTHERS: usize = 50;
 /// The queries of GraphQL whose bodies are read to list each once.
 const MOST_QUERIES: usize = 200;
-/// Two looks, the write, and a look, and another where that shows no change.
+/// Two looks, the write, and a look, and another where that shows no change, or
+/// one that has to be there still.
 const SENDS: usize = 5;
 /// A queue or a cache can take a moment after the server has said yes.
 const LATER: Duration = Duration::from_secs(2);
@@ -424,7 +425,7 @@ struct Moved {
     now: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct Judged {
     verdict: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,7 +436,8 @@ struct Judged {
     /// The fields of `also` that took effect.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     set: Vec<String>,
-    /// The look shows nothing of the write yet, and a later one can.
+    /// What it says is held to a later look: this one can be an old page, or show
+    /// what another site did, which can be there once.
     #[serde(skip)]
     may_come: bool,
 }
@@ -475,6 +477,10 @@ impl Judged {
     }
 }
 
+fn is_gone(look: &TransactionRecord) -> bool {
+    matches!(look.status, Some(404 | 410))
+}
+
 /// Why the owner's GET shows nothing, by an answer to it from before.
 fn shows_nothing(look: &TransactionRecord, before: &TransactionRecord) -> Option<String> {
     let says = |what: &str| Some(format!("the owner's GET {what}"));
@@ -509,11 +515,6 @@ pub(crate) fn is_an_error(before: &TransactionRecord, after: &TransactionRecord)
     let (Some(before), Some(after)) = (fields(before), fields(after)) else {
         return false;
     };
-    let is_told = |value: Option<&Value>| match value {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(_) => true,
-    };
     let errs = ["error", "errors"].map(String::from);
     let mut errs = errs.iter();
     let errs = errs.any(|name| is_told(after.get(name)) && !is_told(before.get(name)));
@@ -521,6 +522,15 @@ pub(crate) fn is_an_error(before: &TransactionRecord, after: &TransactionRecord)
     let is_lost = |name: &String| after.get(name).is_none_or(Value::is_null);
     errs && had.any(|(name, _)| is_lost(name))
         || !before.is_empty() && !before.keys().any(|name| after.contains_key(name))
+}
+
+/// Whether a field of an answer has an error in it.
+fn is_told(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
 }
 
 fn json(record: &TransactionRecord) -> Option<Value> {
@@ -531,7 +541,7 @@ fn json(record: &TransactionRecord) -> Option<Value> {
 /// None when nothing changed. Beside it are the numbers that change by themselves.
 fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> (Option<Judged>, Vec<Moved>) {
     let [_, before, after] = looks;
-    if matches!(after.status, Some(404 | 410)) {
+    if is_gone(after) {
         let status = |record: &TransactionRecord| record.status.map(|it| it.to_string());
         let gone = Judged::changed(vec![Seen {
             at: "HTTP status".to_string(),
@@ -1128,7 +1138,7 @@ impl CheckChange {
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
         let also = Arc::new(self.also.clone());
         let owner = forged.map(|it| Arc::new((looking.asks.request.headers.clone(), it)));
-        let judge = move |looks: [&TransactionRecord; 3]| {
+        let judge = move |looks: [&TransactionRecord; 3], first: Option<&Judged>| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
             let judged = match kept {
                 true if also.is_empty() => judge(looks, answer, &write, has_token),
@@ -1136,21 +1146,29 @@ impl CheckChange {
                 false => return Judged::unclear(rule),
             };
             match &owner {
-                Some(its) => forged::held(judged, &its.0, answer, &write, &its.1),
-                None => judged,
+                Some(its) if shows_nothing(looks[2], looks[1]).is_none() || is_gone(looks[2]) => {
+                    forged::held(judged, first, &its.0, answer, &write, &its.1)
+                }
+                // A look that failed has its own reason.
+                _ => judged,
             }
         };
-        let judged = looking.after(&before, judge.clone()).await;
+        let again = judge.clone();
+        let judged = looking
+            .after(&before, move |looks| judge(looks, None))
+            .await;
         let may_come = match judged.verdict {
             Outcome::Unchanged => true,
             Outcome::Unclear => is_accepted || judged.may_come,
-            _ => false,
+            _ => judged.may_come,
         };
         if !may_come {
             return judged;
         }
         tokio::time::sleep(LATER).await;
-        looking.after(&before, judge).await
+        looking
+            .after(&before, move |looks| again(looks, Some(&judged)))
+            .await
     }
 }
 
