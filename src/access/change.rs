@@ -860,7 +860,10 @@ fn is_time(value: &str) -> bool {
 fn every_value(write: &EditableRequest) -> Vec<Leaf> {
     let body = write.body_bytes();
     let mut found = Vec::new();
-    if is_form(write) {
+    let json = serde_json::from_slice::<Value>(&body).ok();
+    // `$.post(url, JSON.stringify(it))` sends JSON with the type of a form.
+    let is_json = matches!(json, Some(Value::Object(_) | Value::Array(_)));
+    if is_form(write) && !is_json {
         let pairs = url::form_urlencoded::parse(&body);
         let named = |name: &str| also::in_form(name).1.to_string();
         found.extend(pairs.map(|(name, value)| (named(&name), value.to_string())));
@@ -869,7 +872,7 @@ fn every_value(write: &EditableRequest) -> Vec<Leaf> {
             let value = serde_json::from_str(value).ok();
             value.iter().for_each(|it| leaves(&name, it, &mut found));
         }
-    } else if let Ok(mut body) = serde_json::from_slice::<Value>(&body) {
+    } else if let Some(mut body) = json {
         // Its text stands in no answer.
         if body["query"].is_string() && body["variables"].is_object() {
             body = body["variables"].take();

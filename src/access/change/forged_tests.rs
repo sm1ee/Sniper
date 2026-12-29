@@ -686,6 +686,14 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             "The write answers 200. Nothing changed in /me. Every value sent stood there before. Type another value.",
             &[],
         ),
+        (
+            "JSON with the type of a form",
+            yes,
+            page,
+            form(r#"{"name":"eve"}"#),
+            "The write answers 200. Nothing changed in /me.",
+            &[],
+        ),
     ];
     let all = table
         .into_iter()
@@ -1169,6 +1177,23 @@ fn what_another_site_has_to_know() {
         ["part 1 of the path"]
     );
     assert!(path("/api/v1/oauth2/getUserByName/1042").is_empty());
+    // jQuery and curl send JSON with the type of a form.
+    let body = |body: &str| {
+        let kind = json!([{ "name": "Content-Type", "value": FORM }]);
+        let write = json!({ "scheme": "http", "host": HOST, "method": "POST", "path": "/me", "headers": kind, "body": body });
+        needs(&serde_json::from_value(write).unwrap())
+    };
+    assert_eq!(
+        body(
+            r#"{"api_key":"ak_live_7Lm2Np8Rs5","link":"https://example.com/?v=dQw4w9WgXcQ","name":"Eve"}"#
+        ),
+        ["api_key"]
+    );
+    // It is cut off, and its text is no name of a field.
+    assert_eq!(
+        body(r#"{"password":"sunny day","link":"https://example.com/?v=dQw4w9WgXcQ"#),
+        ["the name of a field"]
+    );
     // Joomla has it as the name of a field.
     assert_eq!(named(hex, "1"), ["the name of a field"]);
     for (name, value) in [

@@ -242,7 +242,7 @@ pub(super) fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
         leaves("", &beside, &mut own);
     } else if own.is_empty() && !body.is_empty() {
         let body = String::from_utf8_lossy(&body).into_owned();
-        all.push(("the body".to_string(), body));
+        all.push((THE_BODY.to_string(), body));
     }
     let plain = own.into_iter().map(|(name, value)| (name, plainly(&value)));
     all.extend(plain);
@@ -287,6 +287,9 @@ fn is_token_part(part: &str) -> bool {
     part.len() >= 8 && digits >= 3 && is_made_up(part)
 }
 
+/// The name of a body that has none.
+const THE_BODY: &str = "the body";
+
 /// The names of what the write has that such a page has to know. One too many does no
 /// harm, as this is no verdict.
 fn needs(write: &EditableRequest) -> Vec<String> {
@@ -295,12 +298,15 @@ fn needs(write: &EditableRequest) -> Vec<String> {
     let parts = parts.filter(|(_, it)| is_token_part(it));
     let parts = parts.map(|(nth, _)| format!("part {nth} of the path"));
     let named = all_sent(write).into_iter().filter_map(|(name, value)| {
-        // Joomla has the token as the name of a field.
-        if is_random(&name) {
-            return Some("the name of a field".to_string());
-        }
         let is_code = value.len() > 5 && value.bytes().all(|it| it.is_ascii_digit());
-        (is_code || is_made_up(&value) || hidden::tells(&name, &value, true)).then_some(name)
+        let is_known = !is_code && !is_made_up(&value) && !hidden::tells(&name, &value, true);
+        // Joomla has the token as the name of a field, and a body that is read as a form
+        // without being one has its text there.
+        let is_text = name != THE_BODY && name.contains(['"', '{', '}', ' ']);
+        match is_random(&name) || is_text && !is_known {
+            true => Some("the name of a field".to_string()),
+            false => (!is_known).then_some(name),
+        }
     });
     distinct(parts.chain(named))
 }
