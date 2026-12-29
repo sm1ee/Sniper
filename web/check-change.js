@@ -1,16 +1,19 @@
-// Check change: the dialog of Replay for one write as another account, with a
-// GET, or a query of GraphQL, before and after it that tells whether it took
-// effect. The server sends them and judges (src/access/change.rs). "Also send"
+// Check change: the dialog of Replay for one write as another account or as
+// another site, with a GET, or a query of GraphQL, before and after it that tells
+// whether it took effect. The server sends them and judges (src/access/change.rs),
+// and lists by itself what another site can change. "Also send"
 // has the fields that the look shows and the write does not have.
 (function (root) {
   "use strict";
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
   const VERDICTS = { changed: "Changed", unchanged: "Unchanged", refused: "Refused", unclear: "Unclear" };
 
-  // `renewed` is a sentence of its own: the GET went out with newer values.
-  function resultLine({ verdict, why, renewed }) {
+  // `went` is how it went as another site, and `renewed` that the GET went out
+  // with newer values.
+  function resultLine({ verdict, why, went, renewed }) {
     const line = [VERDICTS[verdict], why].filter(Boolean).join(": ");
-    return renewed ? `${line.replace(/\.$/, "")}. ${renewed}` : line;
+    const more = [went, renewed].filter(Boolean).join(" ");
+    return more ? `${line.replace(/\.$/, "")}. ${more}` : line;
   }
 
   function changeLine({ at, old, new: now }) {
@@ -112,6 +115,7 @@
     // once the server has said it.
     const whom = () => {
       if (as.value.startsWith("as:")) return { as: as.value.slice(3) };
+      if (as.value === "another-site") return { another_site: true };
       return as.value === "signed-out" ? { signed_out: true } : {};
     };
 
@@ -150,7 +154,8 @@
       plan = got.answer;
       if (first) {
         const { accounts, carries } = plan;
-        as.replaceChildren(...accounts.map((name) => option(`as:${name}`, name)), option("signed-out", "Signed out"), option("written", "As written"));
+        as.replaceChildren(...accounts.map((name) => option(`as:${name}`, name)), option("signed-out", "Signed out"), option("written", "As written"),
+          ...(plan.another_site ? [option("another-site", "Another site")] : []));
         const other = accounts.find((name) => name !== carries);
         as.value = other === undefined ? "written" : `as:${other}`;
         // What that account was shown itself is no look at somebody else's.
@@ -222,7 +227,11 @@
       if (isDone) cancel.focus();
       if (error) return draw({ line: error.message, warns: true });
       draw({ line: resultLine(result), warns: result.verdict === "not_sent", result });
-      if (result.verdict !== "changed") return;
+      if (result.finding) footer.append(button("primary-action", "Open in Findings", () => {
+        close();
+        app.openFinding(result.finding);
+      }));
+      if (result.verdict !== "changed" || name.another_site) return;
       const write = result.sent.find((row) => row.does === "write").request;
       const sender = name.as ? ` as ${name.as}` : name.signed_out ? " signed out" : "";
       footer.append(button("primary-action", "Add finding…", () => {

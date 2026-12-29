@@ -29183,7 +29183,7 @@ function checkReplayTabChange(tab) {
   if (tab === getActiveReplayTab() && !replayTargetFieldsAreValid()) return;
   try {
     const send = replayTabSend(tab);
-    SniperCheckChange.open(replayDialogHost(), { send, summary: replaySendLine(send) });
+    SniperCheckChange.open({ ...replayDialogHost(), openFinding }, { send, summary: replaySendLine(send) });
   } catch (error) {
     showToast(error.message || "Could not parse the request.", "error");
   }
