@@ -3387,10 +3387,11 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     let value = text.split_once([':', '=']).map_or(text, |it| it.1);
                     let value = value.trim_matches([' ', '\t', '"', '\'', '\\']);
                     let value = value.split('\\').next().unwrap_or(value);
-                    // An assistant streams what it writes, and nobody shows a
-                    // reader a word that is in use.
+                    // An assistant streams what it writes, and a sample has a
+                    // word that nobody uses. A note of a person can have one.
                     if !is_a_field && answer.is_a_stream_of_an_assistant()
                         || shown
+                            && (page || answer.is_in_a_fence(span.start))
                             && (reads_as_words(value)
                                 || value.bytes().all(|it| it.is_ascii_lowercase()))
                     {
@@ -7230,7 +7231,8 @@ static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLo
 /// `info`. It has those by default, and they say that the server is up.
 fn actuator_index_says_more(index: &str) -> bool {
     static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""([a-z]+)(?:-[^"]*)?"\s*:\s*\{\s*"href""#).expect("valid link of an index")
+        Regex::new(r#""([A-Za-z][\w.]*)(?:-[^"]*)?"\s*:\s*\{\s*"href""#)
+            .expect("valid link of an index")
     });
     LINK.captures_iter(index)
         .any(|link| !matches!(&link[1], "self" | "health" | "info"))
@@ -12619,8 +12621,13 @@ mod tests {
         ] {
             assert_eq!(listed("/a", kind, body), [], "{body}");
         }
-        // A sample can hold a real one all the same.
+        // A sample can hold a real one all the same, and a note of a person has
+        // the word that they use.
         for (kind, body) in [
+            (
+                "application/json",
+                r#"{"id":7,"description":"Sign in as shop, password: bluehorse"}"#,
+            ),
             ("text/html", "<pre>password = Tr0ub4dor&3</pre>"),
             (
                 "application/json",
@@ -14224,6 +14231,11 @@ mod tests {
                 r#"{{"_links":{{"self":{{"href":"https://example.com{at}","templated":false}},"health":{{"href":"https://example.com{at}/health","templated":false}},"health-path":{{"href":"https://example.com{at}/health/{{*path}}","templated":true}},"info":{{"href":"https://example.com{at}/info","templated":false}}}}}}"#
             );
             assert_eq!(scan(200, json, &index), [], "{at}");
+            // One of the app's own, whatever it is called.
+            for own in ["featureFlags", "log4j2", "shop.jobs"] {
+                let index = index.replace("\"info\":", &format!("\"{own}\":"));
+                assert_eq!(scan(200, json, &index).len(), 1, "{own}");
+            }
         }
 
         let mut headers = http::HeaderMap::new();

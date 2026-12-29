@@ -74,20 +74,20 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
     let denied = format!(r"Access denied for user {ONE}[^\n]{{0,100}}?{ONE}@{ONE}");
     let unknown_user = format!(r"password authentication failed for user {TWO}");
     let violates = format!(
-        r"violates (?:check|exclusion|foreign key|not-null|unique) constraint(?: {TWO}|[^\w ]|\z)"
+        r"violates (?:check|exclusion|foreign key|not-null|unique) constraint(?: {TWO}|[^\w :]|\z)"
     );
     let serial = format!(r"for type with serial name {ONE}{CLASS}");
     let missing = format!(r"Table {ONE}[\w$-]+\.[\w$-]+{ONE} doesn{ONE}t exist");
     const ENDS: &str = r#"(?:\z|[^\w ]|\s*LINE \d| at char| \()"#;
     let relation = format!(r"\brelation {TWO}[\w.$]+{TWO} does not exist{ENDS}");
     let column = format!(
-        r#"(?:ERROR: +|\berror: |\bpq: |\A|["'>(]|\\n)column (?:{TWO}[\w.$ ]+{TWO}|\w+\.\w+) does not exist{ENDS}"#
+        r#"(?:ERROR: +|\bpq: |(?:\A|["'>(\n]|\\n)(?:error: )?)column (?:{TWO}[\w.$ ]+{TWO}|\w+\.\w+) does not exist{ENDS}"#
     );
     let instance = format!(r"(?:instance|value) of (?:type )?`{CLASS}");
     let subtype = format!(r"as a subtype of `{CLASS}");
     let field = format!(r#"Unrecognized field [^\n]{{1,100}} \(class {CLASS}"#);
     let required = format!(r"to required type (?:\[|{ONE}){CLASS}");
-    let converted = format!(r"could not be converted to {NET_CLASS}");
+    let converted = format!(r"could not be converted to {NET_CLASS}[^\n ]{{0,200}} Path: ");
     let converting = format!(r"Error converting value [^\n]{{0,200}}? to type {ONE}{NET_CLASS}");
     [
         // What a database says, where its words alone do not tell it.
@@ -102,9 +102,9 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         one(DATABASE, "Access denied for user ", &denied),
         one(DATABASE, "password authentication failed", &unknown_user),
         one(DATABASE, "violates ", &violates),
-        one(DATABASE, " at [", r"Syntax error: [^\n]{1,300} at \[\d+:\d+\]"),
-        one(DATABASE, "line 1:", r"line 1:\d+: (?:Column|mismatched input|Schema|Table) "),
-        one(DATABASE, "Msg ", r"\bMsg \d+, Level \d+, State \d+"),
+        one(DATABASE, " at [", r"Syntax error: [A-Z][^\n]{1,300} at \[\d+:\d+\]"),
+        one(DATABASE, "line 1:", r#"line 1:\d+: (?:Column|mismatched input|Schema|Table) (?:'|\\?"|&)"#),
+        one(DATABASE, "Msg ", r"\bMsg \d{3,}, Level \d+, State \d+"),
         one(DATABASE, "DBD::", r"\bDBD::\w+::\w+ \w+ failed: "),
         one(DATABASE, "\"exec_status\":", r#""exec_status":\s*"\w"#),
         // The objects of the drivers for PostgreSQL and MySQL.
@@ -119,12 +119,8 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             "Stacktrace:",
             r"Stacktrace:(?:\n|\\n)\s*\[1\] ",
         ),
-        one(
-            "Nim stack trace in response",
-            "Error: unhandled exception: ",
-            r#"(?:\A|[\n>"]|\\n)Error: unhandled exception: [^\n]{1,300} \[\w+\]"#,
-        ),
-        one("Zig panic in response", " panic: ", r"(?:^|\n)thread \d+ panic: "),
+        one("Nim stack trace in response", ".nim(", r"[\w./-]+\.nim\(\d+\)\s+\w"),
+        one("Zig stack trace in response", ".zig:", r"\.zig:\d+:\d+: 0x[0-9a-f]+ in "),
         one(
             "WebAssembly trap in response",
             "wasm backtrace:",
@@ -218,6 +214,12 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         ),
         message(RUST, "panicked at ", r"panicked at (?:'[^\n]{0,400}', )?[\w./@\\-]+\.rs:\d+:\d+"),
         message(RUST, "called `Result::unwrap()` on an `Err` value: ", "called `Result::unwrap"),
+        message(
+            "Nim error message in response",
+            "Error: unhandled exception: ",
+            r#"(?:\A|[\n>"]|\\n)Error: unhandled exception: [^\n]{1,300} \[\w+\]"#,
+        ),
+        message("Zig panic in response", " panic: ", r"(?:^|\n)thread \d+ panic: "),
         message("Swift fatal error in response", ": Fatal error: ", r"\.swift:\d+: Fatal error: "),
         message(
             "C++ exception in response",
@@ -454,6 +456,14 @@ pub(super) fn around_the_page(response: &MessageRecord) -> Option<String> {
     let to = match ends {
         Some(at) => last + at + "</html>".len(),
         None if response.preview_truncated => body.len(),
+        // Who leaves out `</p>` everywhere ends with the last paragraph.
+        None if ["p", "li"].iter().any(|tag| {
+            body.matches(&format!("<{tag}>")).nth(1).is_some()
+                && !body.contains(&format!("</{tag}>"))
+        }) =>
+        {
+            return None;
+        }
         None => {
             let tag = end.rfind("</")?;
             last + tag + end[tag..].find('>')? + 1
@@ -1420,6 +1430,8 @@ pub(super) mod tests {
             for body in [
                 format!("<!doctype html><html><body>{article}<pre>{text}</pre></body></html>"),
                 format!("<html><body>{article}<pre>{text}</pre>"),
+                // `</p>` can be left out.
+                format!("<html><title>Notes</title><h1>Errors</h1><p>We saw many.<p>If it says {text} then ask."),
                 format!("{article}<pre>{text}</pre>"),
                 format!(
                     "<!-- a page -->\n<html><body><pre>{text}</pre></body></html>\n<!-- 0.1 s -->"
@@ -1745,7 +1757,10 @@ pub(super) mod tests {
         (200, JSON, r#"{"errors":[{"extensions":{"internal":{"error":{"exec_status":"FatalError"}}}}]}"#, "SQL error message"),
         (500, "text/plain", "ERROR: KeyError: key \"id\" not found\nStacktrace:\n [1] pay(id::Int64)\n   @ Main /srv/shop/pay.jl:12\n", "Julia stack trace"),
         (500, "text/plain", "/srv/shop/pay.nim(7) pay\nError: unhandled exception: key not found: id [KeyError]\n", "Nim stack trace"),
-        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig panic"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig stack trace"),
+        // A line without a frame is a message.
+        (500, "text/plain", "Error: unhandled exception: no such order [ValueError]", "Nim error message"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n", "Zig panic"),
         (500, "text/plain", "error while executing at wasm backtrace:\n    0:  0x1a2b - shop.wasm!shop::pay\n", "WebAssembly trap"),
         (500, HTML, "<h1>500 SAP Internal Server Error</h1>x (termination: RABAX_STATE)", "ABAP error message"),
         (500, HTML, "<body>DFHAC2206 10:15:30 Transaction PAY1 failed with abend AEI0.", "CICS error message"),
@@ -1829,6 +1844,13 @@ pub(super) mod tests {
                 "main.go:12 is too long, and so is /srv/main.go:13",
             ),
             (500, "text/plain", "see a/order.rb:12:in `find'"),
+            // An import and a filter that say what the person got wrong.
+            (400, JSON, r#"{"message":"line 1:8: Column 3 is empty"}"#),
+            (400, JSON, r#"{"message":"CSV error: column user.email does not exist"}"#),
+            (400, JSON, r#"{"message":"Syntax error: expected a number at [1:3]"}"#),
+            (400, JSON, r#"{"message":"violates check constraint: must be 1 to 5"}"#),
+            (400, JSON, r#"{"message":"Msg 1, Level 2, State 3"}"#),
+            (400, JSON, r#"{"message":"a.docx could not be converted to Adobe.PDF"}"#),
             (500, "text/plain", "see lib/order.ex:12: a note"),
             (500, "text/plain", "#0 /srv/a/Order.php(12): find()"),
             (

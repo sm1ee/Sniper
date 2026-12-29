@@ -553,6 +553,29 @@ impl<'a> Answer<'a> {
         left == 0 || sent.contains(text) || plain.is_some_and(|plain| sent.contains(&plain))
     }
 
+    /// Whether a sample of code is open before this place in a text or in its
+    /// string of JSON.
+    pub(super) fn is_in_a_fence(&self, at: usize) -> bool {
+        let string = self.string_before(at);
+        string.matches("```").count() % 2 == 1
+            || ["<pre", "<code", "{code", "{noformat", "[code"]
+                .iter()
+                .any(|it| string.contains(it))
+    }
+
+    /// The string of JSON, or the text, up to this place.
+    fn string_before(&self, at: usize) -> &str {
+        let before = &self.response.body_preview[..at];
+        let from = previous_char_boundary(before, at.saturating_sub(2000));
+        if !before.trim_start().starts_with(['{', '[']) {
+            return &before[from..];
+        }
+        before[from..]
+            .rmatch_indices('"')
+            .find(|(at, _)| !before[from..from + at].ends_with('\\'))
+            .map_or(&before[from..], |(at, _)| &before[from + at + 1..])
+    }
+
     /// Whether words of a person stand before this place in the same string of
     /// JSON: a sentence and a new paragraph, a backtick that is still open, or
     /// `If you see `. What a driver says begins with the query or the call.
@@ -562,11 +585,7 @@ impl<'a> Answer<'a> {
         if !before.trim_start().starts_with(['{', '[']) {
             return false;
         }
-        let from = previous_char_boundary(before, at.saturating_sub(2000));
-        let string = before[from..]
-            .rmatch_indices('"')
-            .find(|(at, _)| !before[from..from + at].ends_with('\\'))
-            .map_or(&before[from..], |(at, _)| &before[from + at + 1..]);
+        let string = self.string_before(at);
         let begins = string.trim_start_matches([' ', '\\', 'n', 'r']);
         let call = string
             .split_once("Invalid `prisma.")
