@@ -38,6 +38,8 @@ pub(super) struct Field {
 struct Object<'a> {
     text: &'a str,
     members: Vec<(String, &'a str)>,
+    /// It is one of a list, or in one.
+    is_listed: bool,
 }
 
 impl<'a> Object<'a> {
@@ -47,7 +49,7 @@ impl<'a> Object<'a> {
 
     /// The objects of a JSON body, each before those in it. A request of GraphQL
     /// is no data, and what stands beside its variables is one of them.
-    fn all(text: &'a str, found: &mut Vec<Self>) {
+    fn all(text: &'a str, is_listed: bool, found: &mut Vec<Self>) {
         let is_list = text.starts_with('[');
         let named = |((name, _), value)| (name, value);
         let own: Vec<_> = members(text).into_iter().map(named).collect();
@@ -66,11 +68,15 @@ impl<'a> Object<'a> {
             own.iter().map(|(_, value)| *value).collect()
         };
         if !is_list && !is_graphql {
-            found.push(Self { text, members: own });
+            found.push(Self {
+                text,
+                members: own,
+                is_listed,
+            });
         }
         for value in within {
             if value.starts_with(['{', '[']) {
-                Self::all(value, found);
+                Self::all(value, is_listed || is_list, found);
             }
         }
     }
@@ -79,7 +85,7 @@ impl<'a> Object<'a> {
         let text = text.trim();
         let mut found = Vec::new();
         if text.starts_with(['{', '[']) && serde_json::from_str::<Value>(text).is_ok() {
-            Self::all(text, &mut found);
+            Self::all(text, false, &mut found);
         }
         found
     }
@@ -100,6 +106,7 @@ impl<'a> Object<'a> {
         vec![Self {
             text: &write.body,
             members: pairs.collect(),
+            is_listed: false,
         }]
     }
 }
@@ -112,7 +119,6 @@ fn pair<'a, 'b>(
     objects: &'a [Object<'a>],
     look: &'b [Object<'b>],
 ) -> Option<(&'a Object<'a>, &'b Object<'b>)> {
-    let is_word = |value: &str| matches!(value, "" | "true" | "false" | "null");
     let of_body = objects.iter().flat_map(|it| &it.members);
     let sent = of_body.map(|(_, value)| unquoted(value));
     let sent = sent.chain(write.path.split(['/', '?', '&', '=']));
@@ -310,6 +316,85 @@ fn shown_in(change: &Seen, (name, value): &Leaf) -> Vec<String> {
     inside.into_iter().map(|(path, _)| path).collect()
 }
 
+/// Whether a value tells nothing: any two things can have it.
+fn is_word(value: &str) -> bool {
+    matches!(unquoted(value), "" | "true" | "false" | "null")
+}
+
+/// A value as a reason has it.
+fn said(name: &str, value: &str) -> String {
+    match value.chars().count() > LONGEST_SAID || is_secret(name, unquoted(value)) {
+        true => String::new(),
+        false => format!(" {value}"),
+    }
+}
+
+fn stood_before(name: &str, value: &str) -> String {
+    let said = said(name, value);
+    format!("{name}{said} stood there before. Type another value.")
+}
+
+/// Whether the look is the page of the very thing that the write is about, by
+/// its address and its id: what goes out by POST or to a list can be a new one.
+fn is_page_of(
+    write: &EditableRequest,
+    look: &TransactionRecord,
+    also: &Also,
+    others: &[&Leaf],
+) -> bool {
+    let is_there = |object: &Object, (name, value): &Leaf| {
+        let mut members = object.members.iter();
+        members.any(|it| plain(&it.0) == plain(name) && unquoted(it.1) == unquoted(value))
+    };
+    if !matches!(&*write.method, "PUT" | "PATCH") || look.graphql.is_some() {
+        return false;
+    }
+    let [(sent_to, asks), (shown_at, shows)] = [&write.path, &look.path].map(|it| address(it));
+    let is_at_it = sent_to == shown_at && (asks.is_empty() || asks == shows);
+    let (above, id) = sent_to.rsplit_once('/').unwrap_or_default();
+    let body = body_of(look).unwrap_or_default();
+    let is_it = |object: &Object| {
+        let mut members = object.members.iter();
+        let has_id = members.any(|(name, value)| {
+            matches!(&*plain(name), "id" | "uuid") && unquoted(value) == id && !id.is_empty()
+        });
+        let has_all = !others.is_empty() && others.iter().all(|it| is_there(object, it));
+        is_at_it && !object.is_listed || has_id && (is_at_it || above == shown_at || has_all)
+    };
+    let shown = Object::of_json(&body);
+    also.keys()
+        .all(|name| shown.iter().any(|it| it.has(name) && is_it(it)))
+}
+
+/// Why the last look does not show what came of the write, if it does not: that
+/// of somebody else never does, nor that of the sender once the thing is no
+/// longer theirs.
+fn hides(
+    write: &EditableRequest,
+    look: &TransactionRecord,
+    also: &Also,
+    sent: &[Leaf],
+    [had, has]: [&Shown; 2],
+    is_own: bool,
+) -> Option<String> {
+    let others = sent.iter();
+    let others = others.filter(|it| !also.contains_key(&it.0) && !is_word(&it.1));
+    let others: Vec<_> = others.collect();
+    if others.iter().any(|it| has.has(it) && !had.has(it)) {
+        return None;
+    }
+    let is_another = |it: &&Leaf| !has.has(it) && !has.named(&it.0).is_empty();
+    if is_own && !others.iter().any(is_another) && is_page_of(write, look, also, &others) {
+        return None;
+    }
+    // Another id would be another thing.
+    let mut told = others.iter().filter(|it| !plain(&it.0).ends_with("id"));
+    Some(match told.next() {
+        Some((name, value)) if others.iter().all(|it| had.has(it)) => stood_before(name, value),
+        _ => NOTHING_SHOWN.to_string(),
+    })
+}
+
 /// Whether a change puts this value in place of another one.
 fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf) -> bool {
     // Two things in one place of a list, where a new one came in.
@@ -382,21 +467,18 @@ pub(super) fn judge(
         };
     }
 
-    // Where nothing else of the write shows, it can be somebody else's page.
-    let is_word = |value: &str| matches!(value, "true" | "false" | "null" | "\"\"");
-    let mut others = all.iter().filter(|it| !also.contains_key(&it.0));
-    let is_shown = is_own || others.any(|it| !is_word(&it.1) && has.has(it));
+    let hidden = hides(write, after, also, &all, [&had, &has], is_own);
     let why = |name: &str, value: &Value, sent: &[Leaf]| {
-        let is_long = |value: &str| value.chars().count() > LONGEST_SAID;
-        let typed = Some(value.to_string()).filter(|it| !is_long(it));
-        let typed = typed.map(|it| format!(" {it}")).unwrap_or_default();
+        let value = value.to_string();
+        let typed = said(name, &value);
         let (old, new) = (had.named(name), has.named(name));
         let (is_there, stood_there) = (
             sent.iter().all(|it| has.has(it)),
             sent.iter().all(|it| had.has(it)),
         );
+        let is_in = |values: &[&str], it: &&str| values.contains(it);
         Err(if is_there && stood_there {
-            format!("{name}{typed} stood there before. Type another value.")
+            stood_before(name, &value)
         } else if is_there {
             let has_it = |it: &Seen| sent.iter().any(|leaf| !shown_in(it, leaf).is_empty());
             match changes.iter().any(has_it) {
@@ -405,7 +487,10 @@ pub(super) fn judge(
             }
         } else if new.is_empty() {
             format!("The look does not show {name}")
-        } else if old != new {
+        } else if old.is_empty() {
+            format!("What is new has another {name}")
+        // One more of a list can have the value that the others have.
+        } else if !(new.iter().all(|it| is_in(&old, it)) && old.iter().all(|it| is_in(&new, it))) {
             format!(
                 "{name} changed, but not to{}",
                 if typed.is_empty() {
@@ -414,14 +499,14 @@ pub(super) fn judge(
                     &typed
                 }
             )
-        } else if !is_shown {
-            NOTHING_SHOWN.to_string()
+        } else if let Some(why) = &hidden {
+            why.clone()
         } else {
-            let is_said = |it: &&&str| !is_secret(name, unquoted(it)) && !is_long(it);
-            return match new.first().filter(is_said) {
-                Some(only) if new.len() == 1 => Ok(format!("{name} is still {only}")),
-                _ => Ok(format!("{name} did not change")),
-            };
+            let is_one = new.iter().all(|it| *it == new[0]);
+            return Ok(match said(name, new[0]) {
+                still if is_one && !still.is_empty() => format!("{name} is still{still}"),
+                _ => format!("{name} did not change"),
+            });
         })
     };
     let told = left
@@ -433,6 +518,7 @@ pub(super) fn judge(
     };
     Judged {
         verdict: judged.verdict,
+        may_come: hidden.is_some() && judged.why == hidden,
         why: judged.why,
         ..Judged::changed(changes)
     }

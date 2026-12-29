@@ -267,6 +267,13 @@ impl Look {
     }
 }
 
+/// A path without the slash at its end, and its query.
+fn address(path: &str) -> (&str, &str) {
+    let path = path.split('#').next().unwrap_or_default();
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    (path.trim_end_matches('/'), query)
+}
+
 /// The GETs of the path itself and the queries of its GraphQL, then the GETs of
 /// the path above it, the newest first, or without a path all but files.
 async fn looks(
@@ -276,10 +283,7 @@ async fn looks(
     path: Option<&str>,
     wanted: impl Fn(&TransactionRecord, &Look) -> bool,
 ) -> Vec<Look> {
-    let without_query = |path: &str| {
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        path.trim_end_matches('/').to_string()
-    };
+    let without_query = |path: &str| address(path).0.to_string();
     let most = path.map_or(MOST_OTHERS, |_| MOST_LOOKS);
     let path = path.map(without_query);
     let of = |record: &TransactionRecord| {
@@ -369,6 +373,9 @@ struct Judged {
     /// The fields of `also` that took effect.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     set: Vec<String>,
+    /// The look shows nothing of the write yet, and a later one can.
+    #[serde(skip)]
+    may_come: bool,
 }
 
 impl Judged {
@@ -379,6 +386,7 @@ impl Judged {
             changes: Vec::new(),
             more: 0,
             set: Vec::new(),
+            may_come: false,
         }
     }
 
@@ -941,7 +949,7 @@ impl CheckChange {
         let judged = looking.after(&before, judge.clone()).await;
         let may_come = match judged.verdict {
             Outcome::Unchanged => true,
-            Outcome::Unclear => is_accepted,
+            Outcome::Unclear => is_accepted || judged.may_come,
             _ => false,
         };
         if !may_come {

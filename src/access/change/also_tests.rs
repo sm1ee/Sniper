@@ -27,6 +27,7 @@ fn page(path: &str) -> Value {
     let ada = json!({ "id": 7, "name": "Ada", "role": "member", "is_admin": false });
     let order =
         |id: i64, status: &str| json!({ "id": id, "sku": "A", "status": status, "price": 10 });
+    let note = |id: i64, text: &str, owner: i64| json!({ "id": id, "text": text, "kind": "note", "owner_id": owner });
     match path {
         "/me/hides" => json!({ "id": 7, "name": "Ada" }),
         "/me/logs" => json!({ "user": ada, "events": [{ "did": "signed in" }] }),
@@ -40,6 +41,8 @@ fn page(path: &str) -> Value {
         "/orders" | "/orders/keeps" | "/orders/old" => json!([order(1, "paid"), order(2, "open")]),
         "/orders/first" => json!([]),
         "/orders/last" => json!([order(1, "paid")]),
+        "/notes/first" => json!([]),
+        _ if path.starts_with("/notes") => json!([note(1, "first", 7)]),
         _ => ada,
     }
 }
@@ -67,6 +70,11 @@ async fn site(
             }
             "/me/two" if !is_ada => now = json!({ "id": 8, "name": "Bob", "role": "member" }),
             "/me/drifts" if now["credit"] == 1 => now["credit"] = at.into(),
+            // Each is shown the own ones.
+            _ if path.starts_with("/notes") => {
+                let notes = now.as_array_mut().unwrap();
+                notes.retain(|it| it["owner_id"] == if is_ada { 7 } else { 8 });
+            }
             _ => {}
         }
         if let Some((then, looks)) = site.later.get_mut(&path) {
@@ -103,7 +111,7 @@ async fn site(
     };
     match &*path {
         "/me/ignores" | "/me/hides" => take(&mut now, &["name"]),
-        "/me/says" => {}
+        "/me/says" | "/me/says-so" | "/me/nothing" => {}
         "/me/refuses" => return StatusCode::FORBIDDEN.into_response(),
         "/me/checks" => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
         "/me/form" | "/me/one" => take(&mut now, &["name", "is_admin"]),
@@ -122,11 +130,14 @@ async fn site(
                 take(&mut now, &[]);
             }
         }
-        "/me/slow" => {
+        "/me/slow" | "/me/later" => {
             let mut then = now.clone();
             take(&mut then, &[]);
-            site.later.insert(path, (then, 0));
-            return StatusCode::ACCEPTED.into_response();
+            site.later.insert(path.clone(), (then, 0));
+            return match &*path {
+                "/me/slow" => StatusCode::ACCEPTED.into_response(),
+                _ => Json(json!({ "ok": true })).into_response(),
+            };
         }
         "/members/8" => take(&mut now[1], &[]),
         // The last one alone is shown.
@@ -135,6 +146,12 @@ async fn site(
             let mut order = json!({ "id": 3, "sku": "", "status": "new", "price": 10 });
             take(&mut order, if path == "/orders" { &[] } else { &["sku"] });
             now.as_array_mut().unwrap().push(order);
+        }
+        _ if path.starts_with("/notes") => {
+            let mut note = json!({ "id": 2, "text": "", "kind": "note", "owner_id": 7 });
+            let is_strict = matches!(&*path, "/notes/strict" | "/notes/first");
+            take(&mut note, if is_strict { &["text"] } else { &[] });
+            now.as_array_mut().unwrap().push(note);
         }
         _ => take(&mut now, &[]),
     }
@@ -175,7 +192,7 @@ fn asks(app: &App, path: &str, body: &str, also: Value) -> Value {
         "request": {
             "scheme": "http",
             "host": app.shop.to_string(),
-            "method": "PATCH",
+            "method": if path.starts_with("/notes") { "POST" } else { "PATCH" },
             "path": path,
             "headers": [
                 { "name": "content-type", "value": kind },
@@ -285,6 +302,13 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             role.clone(),
             r#"changed; role "member" > "admin""#,
         ),
+        // It says 200, and a queue does it.
+        (
+            "/me/later",
+            NAME,
+            role.clone(),
+            r#"changed; role "member" > "admin"; name "Ada" > "Ada L""#,
+        ),
         // Another one of the list is an admin already.
         (
             "/members/8",
@@ -312,7 +336,53 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             r#"unchanged: role is still "member""#,
         ),
         ("/me/refuses", SAME, role.clone(), "refused"),
-        // In doubt.
+        // Nothing else was sent, and it is the page of what the write is about.
+        (
+            "/me/nothing",
+            "{}",
+            role.clone(),
+            r#"unchanged: role is still "member""#,
+        ),
+        // It came to the others of ada.
+        (
+            "/notes/strict",
+            r#"{"text":"for bob"}"#,
+            json!({ "owner_id": 8 }),
+            r#"unchanged: owner_id is still 7; [1] - > {"id":2,"kind":"note","owner_id":7,"text":"for bob"}"#,
+        ),
+        // In doubt. The note is bob's now, so that ada's do not show it.
+        (
+            "/notes",
+            r#"{"text":"for bob"}"#,
+            json!({ "owner_id": 8 }),
+            "unclear: The look shows nothing else of what was sent",
+        ),
+        (
+            "/notes/kind",
+            r#"{"text":"for bob","kind":"note"}"#,
+            json!({ "owner_id": 8 }),
+            "unclear: The look shows nothing else of what was sent",
+        ),
+        // Another one of ada has this text.
+        (
+            "/notes/same",
+            r#"{"text":"first"}"#,
+            json!({ "owner_id": 8 }),
+            r#"unclear: text "first" stood there before. Type another value."#,
+        ),
+        (
+            "/notes/first",
+            r#"{"text":"for bob"}"#,
+            json!({ "owner_id": 8 }),
+            r#"unclear: What is new has another owner_id; [0] - > {"id":2,"kind":"note","owner_id":7,"text":"for bob"}"#,
+        ),
+        // It says 200, and the look does not have the name either.
+        (
+            "/me/says-so",
+            NAME,
+            role.clone(),
+            "unclear: The look shows nothing else of what was sent",
+        ),
         (
             "/me/checks",
             SAME,
@@ -430,12 +500,20 @@ async fn a_page_of_another_account_says_nothing_of_what_the_sender_got() {
     let answer = run(&app, asked.clone()).await.unwrap();
     let expected = "unclear: The look shows nothing else of what was sent";
     assert_eq!(told(&answer), expected);
+    // Ada has this name already, so that her page does not show whose it is now.
+    let mut same = asked.clone();
+    let body = r#"{"name":"Ada"}"#;
+    same["request"]["body"] = body.into();
+    same["request"]["headers"][2]["value"] = body.len().to_string().into();
+    let answer = run(&app, same).await.unwrap();
+    let expected = r#"unclear: name "Ada" stood there before. Type another value."#;
+    assert_eq!(told(&answer), expected);
     // It is the same account by what the request carries.
     asked["as"] = Value::Null;
     let answer = run(&app, asked).await.unwrap();
     let expected = r#"changed; role "member" > "admin"; name "Ada" > "Bob B""#;
     assert_eq!(told(&answer), expected);
-    assert_eq!(site.lock().unwrap().sent["/me/two"].len(), 2);
+    assert_eq!(site.lock().unwrap().sent["/me/two"].len(), 3);
 }
 
 #[tokio::test]
