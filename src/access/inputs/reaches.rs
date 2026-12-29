@@ -9,6 +9,8 @@ use url::{Position, Url};
 use super::*;
 use crate::{recon_sources::entity_decode, scanner::given_to};
 
+use operators::only_reads;
+
 /// The words in a name that say that its value names a file.
 const FILE_WORDS: [&str; 32] = [
     "file",
@@ -49,6 +51,9 @@ const FILE_WORDS: [&str; 32] = [
 const UP: usize = 10;
 /// How the scanner names the files that are asked for.
 const FILES: [&str; 2] = ["/etc/passwd in response", "win.ini in response"];
+/// The one that is asked for where the request may write, empty or delete what it
+/// names. The kernel makes it anew for whoever reads it, and lets nobody change it.
+const NOBODYS: &str = "/proc/version";
 /// How a file outside its folder is named, as a finding says it.
 const WAYS: [&str; 5] = ["../", "/", "....//", "%2e%2e%2f", "file://"];
 /// Those of `elsewhere`.
@@ -74,18 +79,21 @@ const OF_THE_SERVER: [&str; 7] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reach {
     File,
+    /// In a request that can change data.
+    Unchangeable,
     Redirect,
     Header,
 }
 
 impl Reach {
-    const ALL: [Self; 3] = [Self::File, Self::Redirect, Self::Header];
+    const ALL: [Self; 4] = [Self::File, Self::Unchangeable, Self::Redirect, Self::Header];
 
     /// The most requests that it takes.
     fn most(self) -> usize {
         match self {
             // Whether it is a path, both files, and the control and the second time.
             Self::File => 4 + 2 * WAYS.len() + 2,
+            Self::Unchangeable => 4 + WAYS.len() + 2,
             Self::Redirect => MOST_ADDRESSES + 1,
             Self::Header => BREAKS.len() + 1,
         }
@@ -94,7 +102,7 @@ impl Reach {
     /// Those where nothing reacts.
     fn usual(self) -> usize {
         match self {
-            Self::File => 2,
+            Self::File | Self::Unchangeable => 2,
             Self::Redirect => MOST_ADDRESSES,
             Self::Header => BREAKS.len(),
         }
@@ -103,6 +111,7 @@ impl Reach {
     fn says(self) -> &'static str {
         match self {
             Self::File => "also as a path, up to /etc/passwd or win.ini",
+            Self::Unchangeable => "also as a path, up to /proc/version, which nothing can change",
             Self::Redirect => "also as an address at example.com, which Sniper does not open",
             Self::Header => "also with a line break and a header behind it",
         }
@@ -114,7 +123,10 @@ impl Input {
     pub(super) fn reaches(&self, captured: &TransactionRecord) -> Vec<Reach> {
         let is_tried = |reach: &Reach| match reach {
             // No file is in the answer to a HEAD.
-            Reach::File => captured.method != "HEAD" && self.can_name_a_file(),
+            Reach::File => only_reads(captured) && self.can_name_a_file(),
+            Reach::Unchangeable => {
+                captured.method != "HEAD" && !only_reads(captured) && self.can_name_a_file()
+            }
             Reach::Redirect => self.is_where_it_leads(captured),
             Reach::Header => self.is_in_a_header(captured),
         };
@@ -229,7 +241,8 @@ impl Run {
         for reach in reaches {
             self.asker.doubt = None;
             let judged = match reach {
-                Reach::File => self.file(asked).await?,
+                Reach::File => self.file(asked, false).await?,
+                Reach::Unchangeable => self.file(asked, true).await?,
                 Reach::Redirect => self.redirect(asked).await?,
                 Reach::Header => self.header(asked).await?,
             };
@@ -240,7 +253,7 @@ impl Run {
 
     /// Whether the server opens the file that the value names. If so, whether it
     /// opens one that every server has.
-    async fn file(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
+    async fn file(&mut self, asked: &Asked, changes: bool) -> Result<Option<Judged>, Ended> {
         let (name, value, aside) = (&asked.input.name, &asked.input.value, short());
         // What takes the end of a path alone, or no path, has an answer for both.
         if self.same_file(asked, "./").await?.is_none()
@@ -253,16 +266,21 @@ impl Run {
         let windows = self.same_file(asked, ".\\").await?;
         // An app on Linux can read a backslash as a slash too.
         let windows = windows.map(|_| ("Windows/win.ini", "C:/", "win.ini"));
-        let files = windows
-            .into_iter()
-            .chain([("etc/passwd", "/", "/etc/passwd")]);
+        let files = match changes {
+            true => vec![(&NOBODYS[1..], "/", NOBODYS)],
+            false => {
+                let passwd = ("etc/passwd", "/", "/etc/passwd");
+                windows.into_iter().chain([passwd]).collect()
+            }
+        };
         let (folder, end) = asked.input.folder_and_name();
         // The part that was captured can lie behind the end of this file.
         let mut whole = self.plan.request.clone();
         let headers = &mut whole.request.headers;
         headers.retain(|it| !it.name.trim().eq_ignore_ascii_case("range"));
         let folders = folder.matches(['/', '\\']).count();
-        for ((file, disk, known_as), way) in files.flat_map(|it| WAYS.map(|way| (it, way))) {
+        let ways = files.into_iter().flat_map(|it| WAYS.map(|way| (it, way)));
+        for ((file, disk, known_as), way) in ways {
             let written = |way: &str, file: &str| match way {
                 "/" => format!("{disk}{file}"),
                 "file://" => format!("file:///{}{file}", disk.trim_start_matches('/')),
@@ -465,10 +483,22 @@ impl Run {
             return Ok(None);
         };
         let its = Arc::clone(&answer);
-        let look = move || given_to(&its).filter(|it| FILES.contains(&&*it.title));
+        let look = move || {
+            let found = given_to(&its).filter(|it| FILES.contains(&&*it.title));
+            found.map(|it| it.evidence).or_else(|| kernel_in(&its))
+        };
         let found = tokio::task::spawn_blocking(look).await.ok().flatten();
-        Ok(found.map(|it| (answer, it.evidence)))
+        Ok(found.map(|it| (answer, it)))
     }
+}
+
+/// What `NOBODYS` has, as Linux and what stands in for it write it.
+fn kernel_in(record: &TransactionRecord) -> Option<String> {
+    static KERNEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"Linux version \d+\.\d+[\w.+-]* \([^\n<]{1,40}").expect("valid")
+    });
+    let body = record.response.as_ref()?.text_or_bytes();
+    Some(KERNEL.find(&body)?.as_str().to_string())
 }
 
 /// Where an answer sends a browser by itself.

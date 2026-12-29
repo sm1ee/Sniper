@@ -17,6 +17,7 @@ use super::{
 };
 
 const FILES: &str = "srv/files";
+const KERNEL: &str = "Linux version 6.1.0-18-amd64 (builder@example.com) (gcc-12 (Debian 12.2.0-14) 12.2.0) #1 SMP\n";
 const INI: &str = "; for 16-bit app support\r\n[fonts]\r\n";
 
 /// The file at an address below the folder of the app. `is_strict` where the
@@ -34,6 +35,7 @@ fn open(address: &str, is_strict: bool) -> Response {
             "srv/files/mail/welcome",
             "srv/files/invoice.pdf",
             "etc/passwd",
+            "proc/version",
         ];
         if is_strict && !is_there.iter().any(|it| it.starts_with(&at)) {
             return status(404, "nothing");
@@ -41,6 +43,7 @@ fn open(address: &str, is_strict: bool) -> Response {
     }
     match &*parts.join("/") {
         "etc/passwd" => ACCOUNTS.into_response(),
+        "proc/version" => KERNEL.into_response(),
         "srv/files/invoice.pdf" => page("Invoice 7".to_string()),
         "srv/files/mail/welcome" => page("Welcome".to_string()),
         _ => status(404, "nothing"),
@@ -636,8 +639,59 @@ async fn a_path_in_a_body_is_tried_after_a_yes() {
     assert_eq!(asked["can_change"], true);
     assert!(run(&app, id, json!({})).await.is_err());
     let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
-    let says = "filter.q opens /etc/passwd: ../ gives root:x:0:0:root:/root:/bin/bash";
+    let says = "filter.q opens /proc/version: ../ gives Linux version 6.1.0-18-amd64 (builder@example.com) (gcc-12 (Debian 12.";
     assert_eq!(answer["values"][0]["says"], says, "{answer}");
+}
+
+// It can write, empty or delete the file that it names, wherever that is.
+#[tokio::test]
+async fn no_file_that_can_change_is_named_in_what_can_write() {
+    let app = serve(|q, _| open(&below(q), false)).await;
+    let form = "application/x-www-form-urlencoded";
+    let mut captured = Vec::new();
+    for (method, path) in [
+        ("POST", "/files/delete"),
+        ("PUT", "/api/files"),
+        ("DELETE", "/api/files?q=invoice.pdf"),
+        ("GET", "/files/delete?q=invoice.pdf"),
+        ("GET", "/logs/clear?q=invoice.pdf"),
+        ("GET", "/admin/files.php?op=remove&q=invoice.pdf"),
+        ("GET", "/ajax?action=saveTheme&q=invoice.pdf"),
+        ("GET", "/%ec%82%ad%ec%a0%9c?q=invoice.pdf"),
+        ("GET", "/files?q=invoice.pdf"),
+    ] {
+        let body = if path.contains("q=") {
+            ""
+        } else {
+            "q=invoice.pdf"
+        };
+        let id = post(&app, method, form, body).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.path) = (Uuid::new_v4(), path.to_string());
+        captured.push((method, path, record.id));
+        app.session.store.insert(record).await;
+    }
+    for (method, path, id) in captured {
+        let before = app.sent().await.len();
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        // The last one first.
+        let mut sent = app.sent().await;
+        sent.truncate(sent.len() - before);
+        let asked = |file: &str| {
+            sent.iter().any(|(row, _)| {
+                percent_decode(&row.path).contains(file)
+                    || percent_decode(&row.request.body_preview).contains(file)
+            })
+        };
+        let reads = path == "/files?q=invoice.pdf";
+        assert_eq!(asked("etc/passwd"), reads, "{method} {path}: {answer}");
+        assert_eq!(asked("proc/version"), !reads, "{method} {path}: {answer}");
+        assert!(!asked("win.ini"), "{method} {path}");
+        assert_eq!(
+            answer["values"][0]["came"], "reacts",
+            "{method} {path}: {answer}"
+        );
+    }
 }
 
 // The first bytes of the file were all that came back, or none of it.

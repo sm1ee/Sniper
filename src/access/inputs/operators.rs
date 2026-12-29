@@ -171,6 +171,14 @@ impl CheckInputs {
     }
 }
 
+/// Whether a request is a GET without a word that changes something. What it reads can
+/// be asked for in another place. In doubt it is none, which costs a file to look for.
+pub(super) fn only_reads(captured: &TransactionRecord) -> bool {
+    let said = percent_decode(&captured.path);
+    let abroad = CHANGES_ABROAD.iter().any(|it| said.contains(it));
+    captured.method == "GET" && !abroad && !words_in(&said).any(|it| acts(&it))
+}
+
 /// Whether a request signs in with a password. Without one, whoever has the address gets
 /// a link or a code.
 fn signs_in(request: &EditableRequest) -> bool {

@@ -1045,7 +1045,7 @@ the user is tried, and nothing goes out when the captured one was refused. For e
 | A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
 | `{"$eq":"bob"}` in place of `"bob"` in JSON, `name[$eq]=bob` in a query or a form, in a sign-in alone | A document database such as MongoDB reads it as an operator: it finds what `bob` does, and a wrong value does not |
 | `<`, `"` and `'` | They come back in the page unescaped |
-| `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
+| `/etc/passwd`, `win.ini` or `/proc/version` in place of a path | The server opens files outside the folder that is meant |
 | An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
 | A line break and a header behind it | The header comes back as one of the answer |
 | An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
@@ -1073,7 +1073,9 @@ says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a
 folder go in front of the name. Only where the server reads the value as a path does the
 check ask for `/etc/passwd`, and first for `win.ini` where a backslash parts folders too:
 with `../`, from the root, with `....//`, with `../` encoded once more, and with `file://`.
-That is at most 16 requests. The text of the file in an answer is a High finding, unless a
+That is at most 16 requests. Whatever may write, empty or delete the file that it names is
+asked for `/proc/version` instead, which nothing can change: each request but a GET, and a
+GET with a word such as `delete` or `save`. The text of the file in an answer is a High finding, unless a
 folder that does not exist gives it too. Without the file, the dialog says that the value
 is read as a path, and nothing is written.
 

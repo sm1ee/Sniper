@@ -1515,14 +1515,17 @@ impl Run {
 
     /// Whether the server works out what a template would.
     async fn templates(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
-        // Those that no engine reads as a mistake of its own beside each other.
+        // Those that no engine reads as a mistake of its own beside each other. MySQL
+        // takes `#` for a comment up to the end of the line: without a line break behind
+        // it, the statement loses its WHERE and changes each row.
         for marks in [[("{{", "}}"), ("${", "}")], [("#{", "}"), ("<%=", "%>")]] {
             let mut shown = None;
             for round in 0..2 {
                 let number = || rand::thread_rng().gen_range(1_001..10_000_u64);
                 let (one, two) = (number(), number());
                 let text = marks.map(|(open, close)| format!("{open}{one}*{two}{close}"));
-                let asks = asked.input.put(&self.plan.request, "", &text.concat());
+                let text = text.concat() + "\n";
+                let asks = asked.input.put(&self.plan.request, "", &text);
                 let mut product = None;
                 if let Some(answer) = self.asker.send(&asks).await? {
                     let (base, its) = (Arc::clone(&asked.base), Arc::clone(&answer));

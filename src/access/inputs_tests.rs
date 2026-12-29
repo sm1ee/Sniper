@@ -1208,6 +1208,60 @@ pub(super) async fn post(app: &App, method: &str, kind: &'static str, body: &str
     id
 }
 
+/// What MySQL reads of a statement: a comment goes up to the end of its line. None
+/// where a quote stays open, which is an error.
+fn without_comments(statement: &str) -> Option<String> {
+    let mut read = String::new();
+    let mut rest = statement;
+    while let Some(letter) = rest.chars().next() {
+        let end = match letter {
+            '\'' | '"' => 1 + rest[1..].find(letter)? + 1,
+            '#' => rest.find('\n').unwrap_or(rest.len()),
+            '-' if rest.starts_with("-- ") => rest.find('\n').unwrap_or(rest.len()),
+            '/' if rest.starts_with("/*") => rest.find("*/")? + 2,
+            _ => letter.len_utf8(),
+        };
+        if !matches!(&rest[..end], it if it.starts_with(['#']) || it.starts_with("-- ") || it.starts_with("/*"))
+        {
+            read += &rest[..end];
+        }
+        rest = &rest[end..];
+    }
+    Some(read)
+}
+
+// Without its WHERE, a statement that changes one row changes each.
+#[tokio::test]
+async fn no_value_cuts_the_end_off_a_statement() {
+    let app = serve(|_, _| page("Saved".to_string())).await;
+    let form = "application/x-www-form-urlencoded";
+    for value in ["42", "bob", "/cart", "Ada Lovelace"] {
+        let id = post(
+            &app,
+            "POST",
+            form,
+            &format!("q={}", value.replace(' ', "+")),
+        )
+        .await;
+        let before = app.sent().await.len();
+        run(&app, id, json!({ "can_change": true })).await.unwrap();
+        // The last one first.
+        let mut sent = app.sent().await;
+        sent.truncate(sent.len() - before);
+        assert!(sent.len() > 7, "{value}: {}", sent.len());
+        for (row, _) in sent {
+            let body = row.request.body_preview;
+            let (_, q) = form_urlencoded::parse(body.as_bytes()).next().unwrap();
+            for around in ["", "'", "\""] {
+                let statement = format!("UPDATE users SET age={around}{q}{around} WHERE id=7");
+                if let Some(read) = without_comments(&statement) {
+                    assert!(read.contains("WHERE id=7"), "{q:?} makes it {read}");
+                }
+            }
+        }
+    }
+}
+
 // Four wrong ones, and the right one opens nothing any more.
 #[tokio::test]
 async fn no_check_locks_an_account() {
