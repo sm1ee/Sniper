@@ -13,6 +13,7 @@ use url::Url;
 use super::{
     super::{
         around,
+        inputs::is_an_id,
         other_site::{
             cookies, finding, has_no_cookie, is_secret, origins, sent_from, Cookie, Goes, How,
             Whose, NO_SAME_SITE, OTHER_SITE, PARTITIONED,
@@ -39,6 +40,8 @@ pub(super) struct Forged {
     /// As what it went, what it did without, and what is not known of a cookie.
     pub went: String,
     without: Vec<String>,
+    /// The names of what it has that a page of another site may not know.
+    unsure: Vec<String>,
     pub severity: Severity,
 }
 
@@ -137,11 +140,13 @@ pub(super) async fn forge(
             value.map(|value| HeaderRecord { name, value })
         }));
     *write = request;
+    let unsure = all_sent(write).into_iter();
+    let unsure = unsure.filter(|(name, value)| known.is_unsure(name, unquoted(value)));
+    let unsure = distinct(unsure.map(|it| it.0));
 
     let mut went = Vec::new();
     went.extend((kind != was).then(|| format!("as {TEXT}")));
-    let mut seen = HashSet::new();
-    without.retain(|name| seen.insert(name.clone()));
+    let without = distinct(without);
     went.extend((!without.is_empty()).then(|| format!("without {}", without.join(", "))));
     let mut went = match went.is_empty() {
         true => String::new(),
@@ -159,11 +164,26 @@ pub(super) async fn forge(
     Ok(Forged {
         went: went.trim().to_string(),
         without,
+        unsure,
         severity: match going.all(|it| it.goes == Goes::Along) {
             true => Severity::High,
             false => Severity::Medium,
         },
     })
+}
+
+fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let names = names.into_iter();
+    names.filter(|name| seen.insert(name.clone())).collect()
+}
+
+/// The values of the query and of the body, with their names.
+fn all_sent(write: &EditableRequest) -> Vec<Leaf> {
+    let query = write.path.split_once('?').map_or("", |it| it.1);
+    let query = url::form_urlencoded::parse(query.as_bytes());
+    let query = query.map(|(name, value)| (name.into_owned(), value.into_owned()));
+    query.chain(values_sent(write)).collect()
 }
 
 // ── What a page of another site does not know ──
@@ -208,11 +228,8 @@ impl Known {
             .flat_map(|it| [it.to_string(), decoded(it)])
             .collect();
 
-        let query = write.path.split_once('?').map_or("", |it| it.1);
-        let query = url::form_urlencoded::parse(query.as_bytes());
-        let values = query.map(|it| it.1.into_owned());
-        let values = values.chain(values_sent(write).into_iter().map(|it| it.1));
-        let values = values.map(|it| unquoted(&it).to_string());
+        let values = all_sent(write).into_iter();
+        let values = values.map(|it| unquoted(&it.1).to_string());
         let values: HashSet<String> = values.filter(|it| is_made(it, 16)).collect();
         let mut hidden = HashSet::new();
         if !values.is_empty() {
@@ -241,18 +258,26 @@ impl Known {
         Self { cookies, hidden }
     }
 
+    /// Whether it is there against forgery, so that the write goes out without it.
+    /// All else stays: without the note that it names, a delete can be one of all.
     fn is_token(&self, name: &str, value: &str) -> bool {
         let short = plain(name);
         let is_named = short.ends_with("token")
             || short.ends_with("nonce")
             || matches!(&*short, "state" | "formkey" | "sesskey");
-        // An id is what the write is about, however it looks.
-        let is_id = short.trim_end_matches('s').ends_with("id");
         is_against_forgery(name)
-            || is_the_persons(&short, value)
             || is_named && is_made(value, 8)
             || is_made(value, 16) && self.cookies.contains(value)
-            || !is_id && (is_secret(name, value) || self.hidden.contains(value))
+    }
+
+    /// Whether a page of another site may not know it: a password, a code, or what
+    /// looks made up. It can be a token too, or what such a page would choose itself.
+    fn is_unsure(&self, name: &str, value: &str) -> bool {
+        let short = plain(name);
+        // An id is what the write is about, however it looks.
+        let is_id = short.trim_end_matches('s').ends_with("id");
+        let is_made_up = is_secret(name, value) && !is_an_id(value);
+        is_the_persons(&short, value) || !is_id && (is_made_up || self.hidden.contains(value))
     }
 
     /// A query, or the body of a form.
@@ -427,24 +452,32 @@ pub(super) fn held(
     owner: &[HeaderRecord],
     answer: Option<&TransactionRecord>,
     write: &EditableRequest,
+    forged: &Forged,
 ) -> Judged {
     let sent = values_sent(write);
     let is_out = |it: &TransactionRecord| looks_signed_out(it) || asks_password(it);
     let why = match judged.verdict {
         Outcome::Changed => {
             let mut changes = judged.changes.iter();
-            (!changes.any(|it| is_of(&sent, &write.path, it))).then_some(NOT_ITS)
+            match changes.any(|it| is_of(&sent, &write.path, it)) {
+                false => Some(NOT_ITS.to_string()),
+                true if forged.unsure.is_empty() => None,
+                true => Some(format!(
+                    "It took effect. Another site can do the same if it can know or choose {}",
+                    forged.unsure.join(", ")
+                )),
+            }
         }
         // The look shows that its own cookies are good, not those of the write.
         Outcome::Refused => (answer.is_some_and(is_out)
             && !who(&write.headers).is_subset(&who(owner)))
-        .then_some("The write looks signed out: its cookies may have ended"),
+        .then(|| "The write looks signed out: its cookies may have ended".to_string()),
         _ => None,
     };
     match why {
         Some(why) => Judged {
             verdict: Outcome::Unclear,
-            why: Some(why.to_string()),
+            why: Some(why),
             ..judged
         },
         None => judged,

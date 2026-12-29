@@ -1127,7 +1127,7 @@ impl CheckChange {
         let is_own = is_same_account(&looking.asks.request.headers, &write.request.headers);
         let (answer, write) = (Arc::new(answer), Arc::new(write.request));
         let also = Arc::new(self.also.clone());
-        let owner = forged.map(|_| Arc::new(looking.asks.request.headers.clone()));
+        let owner = forged.map(|it| Arc::new((looking.asks.request.headers.clone(), it)));
         let judge = move |looks: [&TransactionRecord; 3]| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
             let judged = match kept {
@@ -1136,7 +1136,7 @@ impl CheckChange {
                 false => return Judged::unclear(rule),
             };
             match &owner {
-                Some(owner) => forged::held(judged, owner, answer, &write),
+                Some(its) => forged::held(judged, &its.0, answer, &write, &its.1),
                 None => judged,
             }
         };

@@ -559,9 +559,9 @@ async fn a_write_that_no_other_site_can_send() {
             },
             shows,
             form("name=eve&page_key=4f3a8b1c0d9e8f7a"),
-            "refused",
+            "unclear",
+            "It took effect. Another site can do the same if it can know or choose page_key",
             "",
-            "It went without page_key.",
         ),
         (
             "the password is asked for",
@@ -571,9 +571,9 @@ async fn a_write_that_no_other_site_can_send() {
             },
             shows,
             form("name=eve&current_password=hunter2&mfa_code=123456"),
-            "refused",
+            "unclear",
+            "It took effect. Another site can do the same if it can know or choose current_password, mfa_code",
             "",
-            "It went without current_password, mfa_code.",
         ),
         (
             "it says yes and does nothing",
@@ -857,8 +857,67 @@ async fn a_stopped_forgery_goes_out_no_second_time() {
     its.went().await;
 }
 
+/// A server that takes a field that is not there for all, as Prisma does with
+/// `id: undefined`, deleted every note for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_goes_out_with_what_it_is_about() {
+    let one = "cm5a1b2c30001qz8xk3f7d9e2";
+    let bodies: [(&str, &str, &str); 6] = [
+        (FORM, "note=cm5a1b2c30001qz8xk3f7d9e2", ""),
+        (
+            FORM,
+            "note=cm5a1b2c30001qz8xk3f7d9e2&_token=9f8e7d6c5b4a",
+            "&_token=9f8e7d6c5b4a",
+        ),
+        (
+            "application/json",
+            r#"{"notes":["507f1f77bcf86cd799439011"],"state":"deleted"}"#,
+            "",
+        ),
+        (FORM, "member=4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c", ""),
+        (
+            FORM,
+            "target=https%3A%2F%2Fhooks.example.org%2Fa1B2c3D4e5F6g7H8i9J0k1",
+            "",
+        ),
+        (
+            FORM,
+            "user%5Bpassword%5D=Evil12345&user%5Bpassword_confirmation%5D=Evil12345",
+            "",
+        ),
+    ];
+    for (kind, body, out) in bodies {
+        let site = Site::with(|it| it.does(true), |it| it.shows()).await;
+        let page = format!(
+            r#"<input type="hidden" name="member" value="{one}">
+            <input type="hidden" name="member" value="4f3a8b1c-0d9e-4f7a-8b1c-0d9e8f7a6b5c">"#
+        );
+        site.captured(
+            "/team",
+            &[("cookie", ADA)],
+            &[("content-type", "text/html")],
+            &page,
+        )
+        .await;
+        site.captured("/login", &[], &[("set-cookie", NONE)], "")
+            .await;
+        site.captured("/me", &[("cookie", ADA)], &[], "").await;
+        let answer = site.asked(&typed(kind, body), false).await.unwrap();
+        let writes = site.writes();
+        assert_eq!(writes.len(), 1, "{body}: {answer}");
+        assert_eq!(writes[0].2, body.replace(out, ""), "{answer}");
+    }
+}
+
 #[test]
 fn what_is_a_token_and_what_is_not() {
+    #[derive(Debug, PartialEq)]
+    enum Way {
+        Out,
+        Unsure,
+        Stays,
+    }
+    use Way::*;
     let known = Known {
         cookies: ["7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", "ada"]
             .map(String::from)
@@ -866,40 +925,53 @@ fn what_is_a_token_and_what_is_not() {
         hidden: ["4f3a8b1c0d9e8f7a"].map(String::from).into(),
     };
     let random = "aB3dE5fG7hJ9kL2mN4pQ6rS8";
-    for (name, value, is_one) in [
-        ("csrf", "1", true),
-        ("csrf_id", "1", true),
-        ("__RequestVerificationToken", "x", true),
-        ("authenticity_token", "x", true),
-        ("_token", "9f8e7d6c5b4a", true),
-        ("user_token", "9f8e7d6c5b4a", true),
-        ("_wpnonce", "a1b2c3d4e5", true),
-        ("state", "9f8e7d6c5b4a", true),
+    for (name, value, expected) in [
+        ("csrf", "1", Out),
+        ("csrf_id", "1", Out),
+        ("__RequestVerificationToken", "x", Out),
+        ("authenticity_token", "x", Out),
+        ("_token", "9f8e7d6c5b4a", Out),
+        ("user_token", "9f8e7d6c5b4a", Out),
+        ("_wpnonce", "a1b2c3d4e5", Out),
+        ("state", "9f8e7d6c5b4a", Out),
         // Words, and what the write is about.
-        ("state", "cancelled", false),
-        ("state", "in transit 2", false),
-        ("token", "12", false),
-        ("name", "eve", false),
-        ("email", "eve2026@example.com", false),
-        ("user_id", "7a6b5c4d1e2f4a3b8c9d0e1f", false),
-        ("item", "0f8e7d6c-5b4a-4f3a-8b1c-0d9e8f7a6b5c", false),
-        ("at", "2026-12-29T10:15:00Z", false),
+        ("state", "cancelled", Stays),
+        ("state", "in transit 2", Stays),
+        ("token", "12", Stays),
+        ("name", "eve", Stays),
+        ("email", "eve2026@example.com", Stays),
+        ("user_id", "7a6b5c4d1e2f4a3b8c9d0e1f", Stays),
+        ("item", "0f8e7d6c-5b4a-4f3a-8b1c-0d9e8f7a6b5c", Stays),
+        ("at", "2026-12-29T10:15:00Z", Stays),
         // Random, or given with the page or in a cookie.
-        ("guard", random, true),
-        ("guard", "4f3a8b1c0d9e8f7a", true),
-        ("order_id", "4f3a8b1c0d9e8f7a", false),
-        ("session_id", "7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", true),
-        ("name", "ada", false),
+        ("guard", random, Unsure),
+        ("guard", "4f3a8b1c0d9e8f7a", Unsure),
+        ("order_id", "4f3a8b1c0d9e8f7a", Stays),
+        ("session_id", "7a6b5c4d-1e2f-4a3b-8c9d-0e1f2a3b4c5d", Out),
+        ("name", "ada", Stays),
+        // The names of things in a database, and a place that anybody can choose.
+        ("order", "507f1f77bcf86cd799439011", Stays),
+        ("note", "cm5a1b2c30001qz8xk3f7d9e2", Unsure),
+        (
+            "target",
+            "https://hooks.example.org/a1B2c3D4e5F6g7H8i9J0k1",
+            Unsure,
+        ),
         // What only the person knows, and a new one that anybody can choose.
-        ("password", "hunter2", true),
-        ("old_pwd", "hunter2", true),
-        ("new_password", "hunter2", false),
-        ("passwordConfirm", "hunter2", false),
-        ("otp", "123456", true),
-        ("smsCode", "1234", true),
-        ("enable_2fa", "false", false),
-        ("zipcode", "12345", false),
+        ("password", "hunter2", Unsure),
+        ("old_pwd", "hunter2", Unsure),
+        ("new_password", "hunter2", Stays),
+        ("passwordConfirm", "hunter2", Stays),
+        ("otp", "123456", Unsure),
+        ("smsCode", "1234", Unsure),
+        ("enable_2fa", "false", Stays),
+        ("zipcode", "12345", Stays),
     ] {
-        assert_eq!(known.is_token(name, value), is_one, "{name}={value}");
+        let came = match known.is_token(name, value) {
+            true => Out,
+            false if known.is_unsure(name, value) => Unsure,
+            false => Stays,
+        };
+        assert_eq!(came, expected, "{name}={value}");
     }
 }

@@ -189,7 +189,7 @@ impl Input {
     }
 }
 
-fn is_an_id(text: &str) -> bool {
+pub(super) fn is_an_id(text: &str) -> bool {
     path_group(text).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
 }
 

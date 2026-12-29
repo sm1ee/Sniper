@@ -876,8 +876,8 @@ browser make the same change (CSRF). It is there for a POST that a cookie signs 
 The write goes out once, as such a page can send it: with the cookies that a browser
 sends from there, an `Origin` of another site and no `Referer`. JSON goes as
 `text/plain`, with the same bytes. The app's own headers stay behind, and so do tokens
-against forgery, passwords and codes in the query and the body. The result names them.
-A token of another account is not tried.
+against forgery in the query and the body. The result names them. All else goes out as you
+wrote it. A token of another account is not tried.
 
 Nothing goes out for a PUT, PATCH or DELETE or a body of another type, since a browser
 asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `Strict`.
@@ -885,7 +885,9 @@ asks the server first, or where HTTP has the cookie set with `SameSite=Lax` or `
 **Changed** is a finding: High where HTTP has the cookie set with `SameSite=None`,
 Medium where it has no `Set-Cookie` of it or one without `SameSite`, which Chrome sends
 from another site only with a form, for two minutes after it was set. A change that has
-nothing of what was sent is **Unclear**, as somebody else can have made it. **Retest** is
+nothing of what was sent is **Unclear**, as somebody else can have made it. So is one of a
+write with a password, a code or a value that looks made up: the result names them, and
+another site can do the same only if it can know or choose them. **Retest** is
 not there for this finding: it would send the write again.
 
 ```bash
