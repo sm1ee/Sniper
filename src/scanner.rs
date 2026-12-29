@@ -329,8 +329,8 @@ pub struct ScannerFinding {
     /// Where else the same document, key or token was seen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_at: Vec<String>,
-    /// Which password it is about, for its key alone: `ScannerStore::get` leaves
-    /// it out.
+    /// Which passwords it is about, for its key alone: `ScannerStore::get`
+    /// leaves it out.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
 }
@@ -386,12 +386,6 @@ impl ScannerFinding {
             "Log file exposed" => Some("log of an app or a server"),
             title => title.strip_suffix(" source code in response"),
         }
-    }
-
-    /// Says which password the finding is about.
-    fn about(mut self, password: &str) -> Self {
-        self.digest = digest(Uuid::nil(), &entity_decode(password));
-        self
     }
 
     /// Where the finding is, as `also_at` has it: the host, and for a document
@@ -530,7 +524,7 @@ impl ScannerStore {
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
-        if seen.contains_key(&dedup_key) {
+        if seen.contains_key(&dedup_key) || has_its_most(entries.iter(), &finding) {
             return false; // duplicate — skip
         }
         seen.insert(dedup_key, finding.record_id);
@@ -884,8 +878,19 @@ fn lists_addresses(finding: &ScannerFinding) -> bool {
     is_one_cause_for_a_site(finding) || !finding.digest.is_empty()
 }
 
-/// Tells a password from others without a word of it. Each session has another
-/// one for the same password.
+/// Whether an address has as many findings of this title as it gets. What it
+/// answers can have another password each time.
+fn has_its_most<'a>(
+    listed: impl Iterator<Item = &'a ScannerFinding>,
+    finding: &ScannerFinding,
+) -> bool {
+    let place = |it: &ScannerFinding| (it.host.clone(), plain_path(&it.path));
+    let is_one = |it: &&ScannerFinding| it.title == finding.title && place(it) == place(finding);
+    !finding.digest.is_empty() && listed.filter(is_one).nth(2).is_some()
+}
+
+/// Tells the passwords of an answer from others without a word of them. Each
+/// session has another one for the same password.
 fn digest(session: Uuid, text: &str) -> String {
     let digest = Sha256::new_with_prefix(session)
         .chain_update(text)
@@ -923,10 +928,11 @@ fn finding_dedup_key(finding: &ScannerFinding) -> FindingDedupKey {
         },
         rule_id: finding.rule_id.clone(),
         category: finding.category.clone(),
-        // The same password in a form and in a setting is one.
+        // The same password in a form and in a setting is one, and in a source
+        // map it is worth less.
         title: match finding.digest.is_empty() {
             true => finding.title.clone(),
-            false => String::new(),
+            false => format!("{:?}", finding.severity),
         },
         scope: finding_scope(finding),
     }
@@ -1309,6 +1315,7 @@ impl Rescan {
         for finding in found {
             let key = listed_key(&self.seen, &finding);
             match self.seen.entry(key) {
+                Entry::Vacant(_) if has_its_most(self.findings.iter(), &finding) => {}
                 Entry::Vacant(new) => {
                     new.insert(Some(self.findings.len()));
                     self.findings.push(finding);
@@ -17572,6 +17579,119 @@ mod tests {
         (earlier.digest, earlier.hidden) = (String::new(), true);
         let store = ScannerStore::from_findings(100, vec![earlier]);
         assert!(!store.push(kept.last().unwrap().clone()).await);
+    }
+
+    // What came first must not hide what is worse, nor one password another.
+    #[tokio::test]
+    async fn a_password_that_is_listed_hides_no_other_finding() {
+        let settings = |values: &[&str]| {
+            let of = |it: (usize, &&str)| serde_json::json!({ "name": format!("DB{}_PASSWORD", it.0), "value": it.1 });
+            let all: Vec<_> = values.iter().enumerate().map(of).collect();
+            serde_json::to_string(&all).unwrap()
+        };
+        let map = serde_json::json!({ "version": 3, "sources": ["webpack://shop/./src/db.ts"],
+                "sourcesContent": ["export const smtpPassword = 'Gr33n-Kettle-77';"],
+                "names": [], "mappings": "AAAA" })
+        .to_string();
+        let log = |values: &[&str]| {
+            let of = |it: &&str| format!("+ sshpass -p {it} ssh a\n");
+            values.iter().map(of).collect::<String>()
+        };
+        let form = |values: &[&str]| {
+            let of =
+                |it: &&str| format!("<input type=\"password\" name=\"password\" value=\"{it}\">");
+            values.iter().map(of).collect::<String>()
+        };
+        let table = |values: &[&str]| {
+            let of = |it: &&str| format!("7,ann@example.com,{it}\n");
+            "id,email,password\n".to_string() + &values.iter().map(of).collect::<String>()
+        };
+        let (json, text, html, csv) = ("application/json", "text/plain", "text/html", "text/csv");
+        let (one, two) = ("Gr33n-Kettle-77", "Blue.Teapot.88");
+        let users =
+            |page: usize| table(&[&format!("Red{page}Spoon!9"), &format!("{page}Fork*White")]);
+        let rows = |path: &str, kind: &'static str, body: String| (path.to_string(), kind, body);
+        // The first finding is put away, and `left` are listed.
+        for (says, answers, left) in [
+            (
+                "a setting after the Medium of a map",
+                vec![
+                    rows("/a.js.map", json, map),
+                    rows("/env", json, settings(&[one])),
+                ],
+                1,
+            ),
+            (
+                "a second setting",
+                vec![
+                    rows("/1/env", json, settings(&[one])),
+                    rows("/2/env", json, settings(&[one, two])),
+                ],
+                1,
+            ),
+            (
+                "a second command",
+                vec![
+                    rows("/1/log", text, log(&[one])),
+                    rows("/2/log", text, log(&[one, two])),
+                ],
+                1,
+            ),
+            (
+                "a second field",
+                vec![
+                    rows("/1", html, form(&[one])),
+                    rows("/2", html, form(&[one, two])),
+                ],
+                1,
+            ),
+            (
+                "the same two in another order",
+                vec![
+                    rows("/1/env", json, settings(&[one, two])),
+                    rows("/2/env", json, settings(&[two, one])),
+                ],
+                0,
+            ),
+            (
+                "the pages of a table",
+                (0..12)
+                    .map(|it| rows(&format!("/users.csv?page={it}"), csv, users(it)))
+                    .collect(),
+                0,
+            ),
+            (
+                "an answer that has another password each time",
+                (0..12)
+                    .map(|it| rows("/env", json, settings(&[&format!("Red{it}Spoon!9")])))
+                    .collect(),
+                2,
+            ),
+        ] {
+            let session = Uuid::new_v4();
+            let of_a_password = |it: &ScannerFinding| PASSWORDS_BY_NAME.contains(&&*it.title);
+            let live = ScannerStore::new(100);
+            let mut rescan = Rescan::new(ScannerConfig::default()).for_session(session);
+            for (path, kind, body) in answers {
+                let answer = make_record(vec![], vec![("content-type", kind)], &body, 200);
+                let mut record = at("a.example.com", &path, answer);
+                record.id = Uuid::new_v4();
+                rescan.scan(&record);
+                for finding in scan_for_session(session, &record, &ScannerConfig::default()) {
+                    if of_a_password(&finding) {
+                        let id = finding.id;
+                        live.push(finding).await;
+                        if live.hidden_count().await == 0 {
+                            live.set_hidden(&[id], true).await;
+                        }
+                    }
+                }
+            }
+            assert_eq!(live.count().await, left, "{says}");
+            let (mut again, _) = rescan.finish();
+            again.retain(of_a_password);
+            assert_eq!(again.len(), left + 1, "{says}, after a rescan");
+        }
     }
 
     // The evidence is the name before a password, so it says nothing of whether

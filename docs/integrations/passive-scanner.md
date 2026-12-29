@@ -70,9 +70,10 @@ give out is one finding too. Its description ends with **Also at**, which lists
 up to 20 of the other addresses, and **In scope only** keeps it while one of
 them is in Scope.
 
-A password is one finding for each host, on however many of its pages it stands,
-and two passwords are two, also where the same address gives them. The finding
-keeps the name of the password and not the password.
+The passwords that a rule finds in an answer are one finding, on however many
+pages of the host they stand. An address that answers with another password each
+time has at most three. The pages of an exported table are one finding. The
+finding keeps the name of the password and not the password.
 
 A severity says what the captured traffic shows. What is only a hint, such as a
 missing header, an internal address or a JWT without `exp`, is **Info**.
@@ -194,7 +195,7 @@ it. **Copy report** has nothing of the body of such an answer.
 
 A file is known by its address and by how it begins, so a server that gives its
 home page for every address causes no finding. The `info` rule also names a source
-map that has the code of the app, with a finding for each secret that this code names,
+map that has the code of the app, with one finding for the secrets that this code names,
 a GraphQL server that suggests the names of
 fields, a Firebase database that answered without a sign-in, a bucket whose access
 list lets anyone write, and a host that leads to a service, such as Amazon S3 or

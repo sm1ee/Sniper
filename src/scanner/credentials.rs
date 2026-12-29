@@ -10,13 +10,15 @@ use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::{
-    contains_ascii_ci, decode_jwt_part, generic_secret_value_looks_like_secret, is_api_description,
-    is_binary_body, javascript_or_css_response, make_finding, next_char_boundary,
-    password_value_looks_like_secret, previous_char_boundary, quoted::Answer, request_names,
-    response_mime_essence, secret_candidate_is_masked, secret_candidate_is_placeholder,
-    stands_in_for_a_secret, truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
+    contains_ascii_ci, decode_jwt_part, digest, generic_secret_value_looks_like_secret,
+    is_api_description, is_binary_body, javascript_or_css_response, make_finding,
+    next_char_boundary, password_value_looks_like_secret, previous_char_boundary, quoted::Answer,
+    request_names, response_mime_essence, secret_candidate_is_masked,
+    secret_candidate_is_placeholder, stands_in_for_a_secret, truncate_evidence, ScannerFinding,
+    Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 use crate::recon_sources::entity_decode;
@@ -917,7 +919,8 @@ fn password_of_a_file(
             opened.is_some_and(|from| !body[from..at].contains(close))
         };
         let mut hash = None;
-        let shown = PASSWORD_IN_XML.captures_iter(body).take(20).find_map(|it| {
+        let found = PASSWORD_IN_XML.captures_iter(body).take(20);
+        let found = found.filter_map(|it| {
             let (whole, value) = (it.get(0)?, it.iter().skip(1).flatten().next()?);
             let shown = whole.start()..value.start();
             let name = NAME.find(&body[shown.clone()])?.as_str();
@@ -931,23 +934,22 @@ fn password_of_a_file(
             if !told && is_a_hash(value.as_str()) {
                 hash.get_or_insert(shown.clone());
             }
-            (!told && is_real(&value.range())).then_some((shown, value.as_str()))
+            (!told && is_real(&value.range())).then(|| (&body[shown], value.as_str().into()))
         });
+        let found: Vec<_> = found.collect();
         if answer.is_of_others() {
             return None;
         }
-        let Some((shown, password)) = shown else {
+        if found.is_empty() {
             return Some(hashes_of(record, hashes, &body[hash?]));
-        };
-        let finding = make_finding(
+        }
+        return of_passwords(
             record,
             Severity::High,
-            "disclosure",
             IN_XML,
             "The answer has a password under its name. Whoever reads it signs in with it.",
-            &body[shown],
+            &found,
         );
-        return Some(finding.about(password));
     }
     if starts.starts_with(['{', '[']) {
         return None;
@@ -1009,23 +1011,37 @@ fn password_of_a_file(
         return Some(hashes_of(record, hashes, &names));
     };
     let row = body[..first.start].matches('\n').count();
-    let finding = make_finding(
+    // Each page of it is the same one.
+    Some(make_finding(
         record,
         Severity::High,
         "disclosure",
         IN_A_TABLE,
         format!("The first line names a column of passwords, and line {} has one that can be read. Whoever has the table signs in as those users.", row + 1),
         names,
-    );
-    // Whatever the order of the rows, which is that of the last sign-in in some.
-    let mut least = &body[first.clone()];
-    for at in &cells {
-        let value = &body[at.clone()];
-        if value < least && is_a_password(value) && !is_a_state(at) {
-            least = value;
-        }
-    }
-    Some(finding.about(least))
+    ))
+}
+
+/// One finding for all the passwords of an answer, each with what shows of it.
+/// The digest of the first alone would put away the others with it.
+fn of_passwords(
+    record: &TransactionRecord,
+    severity: Severity,
+    title: &str,
+    detail: &str,
+    found: &[(&str, String)],
+) -> Option<ScannerFinding> {
+    let (shown, _) = found.first()?;
+    let mut all: Vec<_> = found.iter().map(|it| entity_decode(&it.1)).collect();
+    all.sort();
+    all.dedup();
+    let detail = match all.len() {
+        1 => detail.to_string(),
+        many => format!("{detail} It has {many} of them."),
+    };
+    let mut finding = make_finding(record, severity, "disclosure", title, detail, *shown);
+    finding.digest = digest(Uuid::nil(), &all.join("\n"));
+    Some(finding)
 }
 
 /// The fields of a form that have a password already: what shows of each, and
@@ -1095,29 +1111,31 @@ fn password_of_a_form(
         return None;
     }
     let mut left = MOST_SEARCHED;
-    let (field, password) = fields_of_a_form(body)
-        .take(200)
-        .find_map(|(field, value)| {
-            let value = &body[value];
-            let is_a_hash = is_a_hash(value) || OF_DOMINO.is_match(value);
-            let password = (!is_a_hash).then_some(value);
-            let counts = (is_a_hash || is_a_password(value))
-                && !shown(field.start)
-                && !request_names(record, value, &mut left);
-            counts.then_some((field, password))
-        })?;
-    let Some(password) = password else {
-        return Some(hashes_of(record, 1, &body[field]));
-    };
-    let finding = make_finding(
+    let (mut found, mut hash) = (Vec::new(), None);
+    for (field, value) in fields_of_a_form(body).take(200) {
+        let value = &body[value];
+        let is_a_hash = is_a_hash(value) || OF_DOMINO.is_match(value);
+        if !(is_a_hash || is_a_password(value))
+            || shown(field.start)
+            || request_names(record, value, &mut left)
+        {
+            continue;
+        }
+        match is_a_hash {
+            true => _ = hash.get_or_insert(&body[field]),
+            false => found.push((&body[field], value.to_string())),
+        }
+    }
+    if found.is_empty() {
+        return Some(hashes_of(record, 1, hash?));
+    }
+    of_passwords(
         record,
         Severity::High,
-        "disclosure",
         IN_A_FORM,
         "A field of this form has the password that was saved, behind the dots that a browser shows. Whoever opens the page reads it in its source.",
-        &body[field],
-    );
-    Some(finding.about(password))
+        &found,
+    )
 }
 
 /// A setting with its name in one field and a password in the next.
@@ -1127,7 +1145,7 @@ fn password_beside_its_name(
     answer: &Answer,
 ) -> Option<ScannerFinding> {
     let mut left = MOST_SEARCHED;
-    let (shown, password) = named_beside(body).take(200).find_map(|(name, at)| {
+    let found = named_beside(body).take(200).filter_map(|(name, at)| {
         // Some write `&`, `/` and `<` with a backslash.
         let value = format!("\"{}\"", &body[at.clone()]);
         let password = serde_json::from_str::<String>(&value).ok()?;
@@ -1145,17 +1163,15 @@ fn password_beside_its_name(
             && !is_a_place(value)
             && !answer.is_quoted(at)
             && !request_names(record, value, &mut left);
-        counts.then_some((name, password))
-    })?;
-    let finding = make_finding(
+        counts.then_some((&body[name], password))
+    });
+    of_passwords(
         record,
         Severity::High,
-        "disclosure",
         IN_A_SETTING,
         "The answer has a setting of the server with its password. Whoever reads it signs in where the setting belongs.",
-        &body[shown],
-    );
-    Some(finding.about(&password))
+        &found.collect::<Vec<_>>(),
+    )
 }
 
 /// Where a password is, in place of one: a variable, a reference or a file.
@@ -1361,7 +1377,7 @@ fn password_of_a_command(
             })
         });
     }
-    let (shown, password) = commands.into_iter().find(|(shown, value)| {
+    commands.retain(|(shown, value)| {
         let text = &body[value.clone()];
         is_a_password(text)
             && !is_a_place(text)
@@ -1372,16 +1388,16 @@ fn password_of_a_command(
             && !answer.is_quoted(value.clone())
             && !answer.is_in_a_fence(value.start)
             && !request_names(record, text, &mut left)
-    })?;
-    let finding = make_finding(
+    });
+    let found = commands.into_iter();
+    let found = found.map(|(shown, password)| (&body[shown], body[password].to_string()));
+    of_passwords(
         record,
         Severity::High,
-        "disclosure",
         OF_A_COMMAND,
         "The answer has a command with a password as its option. Whoever reads it signs in where the command did.",
-        &body[shown],
-    );
-    Some(finding.about(&body[password]))
+        &found.collect::<Vec<_>>(),
+    )
 }
 
 /// A PEM file in Base64, as Kubernetes and the settings of a build keep it.
@@ -1390,21 +1406,19 @@ fn key_in_base64(
     body: &str,
     shown: &dyn Fn(usize) -> bool,
 ) -> Option<ScannerFinding> {
-    let keys = KEY_IN_BASE64.captures_iter(body).take(20);
-    let key = keys
-        .filter_map(|it| it.get(0))
-        .find(|it| !shown(it.start()))?;
-    let line = body[..key.start()].rfind('\n').map_or(0, |at| at + 1);
-    let from = previous_char_boundary(body, line.max(key.start().saturating_sub(60)));
-    let finding = make_finding(
+    let keys = KEY_IN_BASE64.find_iter(body).take(20);
+    let found = keys.filter(|it| !shown(it.start())).map(|key| {
+        let line = body[..key.start()].rfind('\n').map_or(0, |at| at + 1);
+        let from = previous_char_boundary(body, line.max(key.start().saturating_sub(60)));
+        (&body[from..key.start() + 4], key.as_str().to_string())
+    });
+    of_passwords(
         record,
         Severity::High,
-        "disclosure",
         IN_BASE64,
         "The answer has a private key. Base64 hides it from the eye alone: decoded, it is the PEM file that a server or a person proves who they are with.",
-        &body[from..key.start() + 4],
-    );
-    Some(finding.about(key.as_str()))
+        &found.collect::<Vec<_>>(),
+    )
 }
 
 /// The key of a VPN, in a file or in the string of a router's API.
@@ -1700,13 +1714,13 @@ fn says_what_it_is(value: &str) -> bool {
 pub(super) fn in_a_source_map(
     record: &TransactionRecord,
     files: &[crate::source_maps::File],
-) -> Vec<ScannerFinding> {
+) -> Option<ScannerFinding> {
     // What a browser may know, and code that runs on nobody's server.
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)public|publishable|csrf|xsrf|captcha|maps|firebase|storage|cookie|header|anon|mock|fake|dummy|test|example")
             .expect("valid")
     });
-    let mut found = Vec::new();
+    let (mut says, mut found) = (Vec::new(), Vec::new());
     for file in files {
         let text = file.text.as_deref().unwrap_or("");
         if OPEN.is_match(&file.name) || file.name.contains(".stories.") {
@@ -1733,21 +1747,19 @@ pub(super) fn in_a_source_map(
             if !counts || OPEN.is_match(name) || value.as_str().contains("${") {
                 continue;
             }
-            let finding = make_finding(
-                record,
-                Severity::Medium,
-                "disclosure",
-                IN_A_MAP,
-                format!("{} gives {name} a value in the code. The name says that it is a secret, and whoever loads the map has it.", file.name),
-                upto_value,
-            );
-            found.push(finding.about(value.as_str()));
-            if found.len() == 20 {
-                return found;
-            }
+            says.push(format!("{} gives {name} a value in the code.", file.name));
+            found.push((upto_value, value.as_str().to_string()));
         }
     }
-    found
+    says.truncate(MOST);
+    let detail = "The name says that it is a secret, and whoever loads the map has it.";
+    of_passwords(
+        record,
+        Severity::Medium,
+        IN_A_MAP,
+        &format!("{} {detail}", says.join(" ")),
+        &found,
+    )
 }
 
 fn is_of_a_name(it: char) -> bool {
