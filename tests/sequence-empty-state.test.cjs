@@ -103,6 +103,21 @@ test("adding the first local step removes the cue and removing the final step re
   assert.equal(f.state.sequenceDraftVersion, 4);
 });
 
+test("a new step is ready to be written: its request has the focus, with its text chosen", () => {
+  const definition = { id: "seq-1", name: "New sequence", steps: [] };
+  const f = fixture([definition], structuredClone(definition)), did = [];
+  const request = (n) => ({ focus: () => did.push(`focus ${n}`), select: () => did.push(`select ${n}`) });
+  f.el("sequenceStepsContainer").querySelectorAll = (query) => query === ".step-request-text" ? f.state.editingSequence.steps.map((_, n) => request(n)) : [];
+  f.c.addSequenceStep();
+  f.c.addSequenceStep();
+  assert.deepEqual(did, ["focus 0", "select 0", "focus 1", "select 1"]);
+});
+
+test("the line of a sequence without steps keeps off the edge of its pane", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(css, /\.sequence-steps-container > \.empty-copy \{ padding: 12px 14px; \}/);
+});
+
 test("Save is there only while something is not saved, and keeps its place", () => {
   const definition = { id: "seq-1", name: "Login", steps: [] };
   const f = fixture([definition], structuredClone(definition));

@@ -25738,6 +25738,13 @@ async function createNewSequence() {
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
   renderSequencePanel();
+  // Its name comes next, unless somebody went on meanwhile. New is off till now.
+  const now = document.activeElement;
+  if (now && (now === document.body || now.disabled)) {
+    const name = document.getElementById("sequenceNameInput");
+    name.focus();
+    name.select();
+  }
   return true;
 }
 
@@ -25815,6 +25822,9 @@ function addSequenceStep() {
   });
   markSequenceDraftDirty();
   renderSequencePanel();
+  const request = [...document.getElementById("sequenceStepsContainer").querySelectorAll(".step-request-text")].pop();
+  request?.focus();
+  request?.select();
 }
 
 function removeSequenceStep(index) {

@@ -19,7 +19,7 @@ function fixture() {
   const nodes = new Map(), requests = [], creates = [], saves = [], loads = [], runs = [];
   const newPromises = [], selections = [], runPromises = [], history = [];
   let rows = [], cards = [], delayLoads = false, uuid = 0;
-  const node = () => ({ innerHTML: '', textContent: '', disabled: false, writes: 0, children: [], style: {},
+  const node = () => ({ innerHTML: '', textContent: '', disabled: false, writes: 0, children: [], style: {}, focus() {}, select() {},
     querySelectorAll: () => [], listeners: {}, classList: { toggle() {}, add() {}, remove() {} },
     addEventListener(type, callback) { this.listeners[type] = callback; },
     appendChild(child) { this.children.push(child); } });

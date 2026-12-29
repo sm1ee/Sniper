@@ -5255,6 +5255,8 @@ body.pane-resizing-y {
   flex-direction: column;
 }
 
+.sequence-steps-container > .empty-copy { padding: 12px 14px; }
+
 .sequence-step-card {
   border-bottom: 1px solid var(--line);
   padding: 12px 14px;
