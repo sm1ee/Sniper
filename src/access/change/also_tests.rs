@@ -43,6 +43,20 @@ fn page(path: &str) -> Value {
             json!({ "user": { "id": 7, "name": "Ada", "roles": ["member"], "prefs": { "plan": "free", "tags": [] } } })
         }
         "/me/flask" => json!({ "id": 7, "name": "Ada", "tags": ["x"], "roles": ["member"] }),
+        "/me/pends" => {
+            json!({ "id": 7, "name": "Ada", "role": "member", "requested": { "role": null, "by": null } })
+        }
+        "/me/pends-again" => {
+            json!({ "id": 7, "name": "Ada", "role": "member", "requested": { "role": "viewer" } })
+        }
+        "/me/pends-alone" => json!({ "id": 7, "name": "Ada", "requested": { "role": null } }),
+        "/me/pends-new" => json!({ "id": 7, "name": "Ada", "requested": {} }),
+        "/me/pends-form" => {
+            json!({ "id": 7, "name": "Ada", "roles": ["member"], "requested": { "roles": ["viewer"] } })
+        }
+        "/me/apart" => {
+            json!({ "user": { "id": 7, "name": "Ada" }, "account": { "role": "member" } })
+        }
         "/me/float" => json!({ "id": 7, "name": "Ada", "balance": 100.0 }),
         "/me/decimal" | "/me/same" => json!({ "id": 7, "name": "Ada", "balance": "100.00" }),
         "/members/8" => {
@@ -146,6 +160,12 @@ async fn site(
             let done = json!({ "did": "changed", "to": sent });
             now["events"].as_array_mut().unwrap().push(done);
         }
+        // Somebody has to say yes to it.
+        "/me/pends" | "/me/pends-again" | "/me/pends-alone" | "/me/pends-new" => {
+            now["requested"] = json!({ "role": sent["role"], "by": "Ada" });
+        }
+        "/me/pends-form" => now["requested"]["roles"] = json!([sent["roles[]"]]),
+        "/me/apart" => now["account"]["role"] = sent["role"].clone(),
         "/me/deep" => take(&mut now["data"]["user"], &[]),
         "/me/wrapped" => {
             for (name, value) in sent["user"].as_object().unwrap() {
@@ -563,6 +583,44 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             NAME,
             role.clone(),
             r#"unclear: Only what is new shows role "admin"; events[1] - > {"did":"changed","to":{"name":"Ada L","role":"admin"}}; user.name "Ada" > "Ada L""#,
+        ),
+        // Nor is what waits for somebody to say yes.
+        (
+            "/me/pends",
+            SAME,
+            role.clone(),
+            r#"unclear: Only what is new shows role "admin"; requested.by null > "Ada"; requested.role null > "admin""#,
+        ),
+        (
+            "/me/pends-again",
+            SAME,
+            role.clone(),
+            r#"unclear: Only what is new shows role "admin"; requested.by - > "Ada"; requested.role "viewer" > "admin""#,
+        ),
+        (
+            "/me/pends-alone",
+            SAME,
+            role.clone(),
+            r#"unclear: Only what is new shows role "admin"; requested.by - > "Ada"; requested.role null > "admin""#,
+        ),
+        (
+            "/me/pends-new",
+            SAME,
+            role.clone(),
+            r#"unclear: Only what is new shows role "admin"; requested.by - > "Ada"; requested.role - > "admin""#,
+        ),
+        (
+            "/me/pends-form",
+            "ids%5B%5D=7&name=Ada",
+            json!({ "roles": ["admin"] }),
+            r#"unclear: Only what is new shows roles ["admin"]; requested.roles[0] "viewer" > "admin""#,
+        ),
+        // The thing has no role, and what stood elsewhere is another one now.
+        (
+            "/me/apart",
+            SAME,
+            role.clone(),
+            r#"changed; account.role "member" > "admin""#,
         ),
         (
             "/me/drifts",

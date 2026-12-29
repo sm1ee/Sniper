@@ -857,7 +857,7 @@ nothing of what the sender got. The verdict is then about these fields alone:
 | --- | --- |
 | **Changed** | The look has the very value you typed, in place of another one: `role: "member" → "admin"` |
 | **Unchanged** | The field has the value it had, and the look shows another value of the write, or is the sender's own page of the thing |
-| **Unclear** | The look does not show the field or nothing else of the write, the server made another value of it, the value stood there before, or only something new shows it, as a new order can be `open` by itself |
+| **Unclear** | The look does not show the field or nothing else of the write, the server made another value of it, the value stood there before, or only something new shows it, as a new order can be `open` by itself, or another place than that of the thing, as `requested.role` beside `role` |
 
 To add a field to a request of your own account choose **As written** in **Send as**.
 

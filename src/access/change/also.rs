@@ -704,8 +704,34 @@ fn hides(
     })
 }
 
+/// Where the look has a field of the thing itself, and whether it is there before
+/// the write.
+struct Own {
+    path: String,
+    stood: bool,
+}
+
+impl Own {
+    fn all(name: &str, pairs: &[Pair]) -> Vec<Self> {
+        let its = pairs.iter().filter(|it| it.one.has(name));
+        let its = its.map(|it| Self {
+            path: without_places(&Shape::Json.place(&it.other.at, name)),
+            stood: it.other.has(name),
+        });
+        its.collect()
+    }
+
+    /// A `requested.role` beside the role waits for somebody to say yes. Where the
+    /// thing has none itself, it can stand elsewhere, and there it had a value.
+    fn is_it(&self, path: &str, change: &Seen) -> bool {
+        let inside = path.strip_prefix(&*self.path);
+        let had = change.old.as_deref().is_some_and(|it| it != "null");
+        inside.is_some_and(|it| it.is_empty() || it.starts_with('.')) || !self.stood && had
+    }
+}
+
 /// Whether a change puts this value in place of another one.
-fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf) -> bool {
+fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf, own: &[Own]) -> bool {
     // Two things in one place of a list, where a new one came in.
     let parent = change.at.rsplit_once('.').map_or("", |(parent, _)| parent);
     let is_another = all.iter().any(|it| {
@@ -713,7 +739,13 @@ fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf) -> bool {
         of == parent && of.ends_with(']') && plain(name).ends_with("id")
     });
     let (place, value) = (without_places(&change.at), unquoted(&sent.1));
-    shown_in(change, sent).iter().any(|path| {
+    let mut shown = shown_in(change, sent);
+    let stood = own.iter().any(|it| it.stood);
+    let mut own = own.iter().filter(|it| it.stood || !stood).peekable();
+    if own.peek().is_some() {
+        shown.retain(|path| own.clone().any(|it| it.is_it(path, change)));
+    }
+    shown.iter().any(|path| {
         let had: Vec<_> = before.0.iter().filter(|it| it.0 == *path).collect();
         let is_new = !had.iter().any(|it| is_same(&it.1, value));
         if *path == place && !is_another {
@@ -751,16 +783,19 @@ pub(super) fn judge(
         leaves(name, value, &mut sent);
         (&**name, value, sent)
     });
+    let body = body_of(before).unwrap_or_default();
+    let (objects, shown) = (Object::of_write(write), Object::of_json(&body));
+    let pairs = pairs(write, &objects, &shown);
     let sent: Vec<_> = sent.collect();
     let (had, has) = (Shown::of(before), Shown::of(after));
-    let sets_one = |change: &Seen, sent: &[Leaf]| {
-        let mut sent = sent.iter();
-        sent.any(|it| sets(change, &changes, &had, it))
+    let sets_one = |change: &Seen, (name, _, sent): &(&str, &Value, Vec<Leaf>)| {
+        let (mut sent, own) = (sent.iter(), Own::all(name, &pairs));
+        sent.any(|it| sets(change, &changes, &had, it, &own))
     };
-    let is_set = |sent: &[Leaf]| {
-        sent.iter().all(|it| has.has(it)) && changes.iter().any(|it| sets_one(it, sent))
+    let is_set = |it: &(&str, &Value, Vec<Leaf>)| {
+        it.2.iter().all(|it| has.has(it)) && changes.iter().any(|change| sets_one(change, it))
     };
-    let (set, left): (Vec<_>, Vec<_>) = sent.iter().partition(|it| is_set(&it.2));
+    let (set, left): (Vec<_>, Vec<_>) = sent.iter().partition(|it| is_set(it));
     if set.is_empty() && changes.is_empty() && doubt.is_none() {
         let sent: Vec<_> = sent.iter().flat_map(|it| it.2.clone()).collect();
         let told = answered(answer, has_others_token, &sent, before);
@@ -769,7 +804,7 @@ pub(super) fn judge(
         }
     }
     if !set.is_empty() {
-        let is_set = |change: &Seen| set.iter().any(|it| sets_one(change, &it.2));
+        let is_set = |change: &Seen| set.iter().any(|it| sets_one(change, it));
         let (mut first, rest): (Vec<_>, Vec<_>) =
             changes.iter().cloned().partition(|it| is_set(it));
         first.extend(rest);
