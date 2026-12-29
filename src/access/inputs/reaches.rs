@@ -113,7 +113,8 @@ impl Input {
     /// What the captured answer does with the value says the rest.
     pub(super) fn reaches(&self, captured: &TransactionRecord) -> Vec<Reach> {
         let is_tried = |reach: &Reach| match reach {
-            Reach::File => self.can_name_a_file(),
+            // No file is in the answer to a HEAD.
+            Reach::File => captured.method != "HEAD" && self.can_name_a_file(),
             Reach::Redirect => self.is_where_it_leads(captured),
             Reach::Header => self.is_in_a_header(captured),
         };
@@ -256,6 +257,10 @@ impl Run {
             .into_iter()
             .chain([("etc/passwd", "/", "/etc/passwd")]);
         let (folder, end) = asked.input.folder_and_name();
+        // The part that was captured can lie behind the end of this file.
+        let mut whole = self.plan.request.clone();
+        let headers = &mut whole.request.headers;
+        headers.retain(|it| !it.name.trim().eq_ignore_ascii_case("range"));
         let folders = folder.matches(['/', '\\']).count();
         for ((file, disk, known_as), way) in files.flat_map(|it| WAYS.map(|way| (it, way))) {
             let written = |way: &str, file: &str| match way {
@@ -267,13 +272,13 @@ impl Run {
             if self.asker.silent > 1 {
                 break;
             }
-            let attack = asked.input.only(&self.plan.request, &written(way, file));
+            let attack = asked.input.only(&whole, &written(way, file));
             let Some((answer, shown)) = self.system_file(&attack).await? else {
                 continue;
             };
             // A page about the file has its text, whatever folder it is in.
             let beside = written(way, &format!("{aside}/{file}"));
-            let beside = asked.input.only(&self.plan.request, &beside);
+            let beside = asked.input.only(&whole, &beside);
             if self.system_file(&beside).await?.is_some() {
                 return Ok(None);
             }

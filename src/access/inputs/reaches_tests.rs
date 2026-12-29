@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use axum::http::Uri;
 use serde_json::json;
 
 use crate::model::MessageRecord;
@@ -604,6 +605,40 @@ async fn a_path_in_a_body_is_tried_after_a_yes() {
     let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
     let says = "filter.q opens /etc/passwd: ../ gives root:x:0:0:root:/root:/bin/bash";
     assert_eq!(answer["values"][0]["says"], says, "{answer}");
+}
+
+// The first bytes of the file were all that came back, or none of it.
+#[tokio::test]
+async fn the_whole_file_is_asked_for_and_not_the_part_that_was_captured() {
+    let router = axum::Router::new().fallback(|uri: Uri, headers: HeaderMap| async move {
+        let q = uri.query().and_then(|it| it.strip_prefix("q="));
+        let mut file = open(&below(&percent_decode(q.unwrap())), false);
+        if headers.contains_key("range") && file.status() == 200 {
+            let all = std::mem::take(file.body_mut());
+            let all = axum::body::to_bytes(all, 4096).await.unwrap();
+            *file.body_mut() = all.slice(..all.len().min(21)).into();
+            *file.status_mut() = StatusCode::PARTIAL_CONTENT;
+        }
+        file
+    });
+    let app = App::with(router).await;
+    let range = [("range", "bytes=0-20")];
+    let id = app.walk("/file?q=invoice.pdf", &range).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    let says = "q opens /etc/passwd: ../ gives root:x:0:0:root:/root:/bin/bash";
+    assert_eq!(answer["values"][0]["says"], says, "{answer}");
+    // Whatever else goes out can be a large file.
+    let sent = app.sent().await;
+    let whole = sent
+        .iter()
+        .filter(|(it, _)| it.request.header_value("range").is_none());
+    assert_eq!(whole.count(), 3);
+
+    let mut head = answered(200, "x-lang", "en");
+    let value = input("q", "invoice.pdf");
+    assert_eq!(value.reaches(&head), [Reach::File]);
+    head.method = "HEAD".to_string();
+    assert_eq!(value.reaches(&head), []);
 }
 
 /// A server that puts `q` in this answer as it is, a byte for each character. An
