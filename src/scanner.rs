@@ -4408,6 +4408,16 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
     if is_version_constraint(value) || is_a_rule_for_a_value(value) {
         return false;
     }
+    // What n8n and Ansible show in its place: `__n8n_BLANK_VALUE_e5362baf`,
+    // `VALUE_SPECIFIED_IN_NO_LOG_PARAMETER`.
+    if value.starts_with("__")
+        || value.contains('_')
+            && value
+                .bytes()
+                .all(|it| it.is_ascii_uppercase() || it == b'_')
+    {
+        return false;
+    }
     // The label of a field that has to be filled in: `Adgangskode*`.
     if value.ends_with('*') && !value.contains(|it: char| it.is_ascii_digit()) {
         return false;
@@ -14380,6 +14390,28 @@ mod tests {
             body,
             200,
         )
+    }
+
+    // n8n and Ansible show these in place of a password.
+    #[test]
+    fn what_an_app_shows_in_place_of_a_password_is_none() {
+        for (value, is_one) in [
+            (
+                "__n8n_BLANK_VALUE_e5362baf-c777-4d57-a609-6eaf1f9e87f6",
+                false,
+            ),
+            ("VALUE_SPECIFIED_IN_NO_LOG_PARAMETER", false),
+            // Each can be one that a person chose.
+            ("blue_house_cat", true),
+            ("too_short", true),
+            ("SUNSHINE", true),
+            ("SUMMER_2026", true),
+            ("_Tr0ub4dor9", true),
+        ] {
+            let body = format!(r#"{{"id":7,"password":"{value}"}}"#);
+            let found = findings_for_rule(&json_of(&body), "disclosure");
+            assert_eq!(found.len(), usize::from(is_one), "{body}");
+        }
     }
 
     fn password_match_for_test(body: &str, script: bool, corrected: bool) -> Option<String> {
