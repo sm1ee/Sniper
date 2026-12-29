@@ -41,6 +41,20 @@ test("the OAST status of a session the proxy does not record into says where cal
   feed = "main";
 });
 
+// "Turn on OAST" hid itself with its tab: the focus was on nothing, and the
+// switch it leads to was one of eight on the page.
+test("the way to a section of Settings ends on its first control", () => {
+  const steps = [];
+  const section = { scrollIntoView: () => steps.push("scroll"), querySelector: () => ({ focus: () => steps.push("focus") }) };
+  const page = loadFunctions(["openCaptureSettings"], {
+    setActiveProxyTab: (tab) => steps.push(tab), renderProxyPanels: () => steps.push("render"),
+    document: { getElementById: (id) => (id === "captureSettingsOast" ? section : null) },
+  });
+  page.openCaptureSettings("captureSettingsOast");
+  assert.deepEqual(steps, ["proxy-settings", "render", "scroll", "focus"]);
+  page.openCaptureSettings("gone");
+});
+
 // It counted the open tab's list alone, so a callback that came while another
 // tab was open, or before a restart, was nowhere to see.
 test("the OAST badge counts what the event stream says, whichever tab is open", () => {

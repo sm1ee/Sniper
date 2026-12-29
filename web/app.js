@@ -15695,7 +15695,9 @@ function oastStatusLine(status, runtime) {
 function openCaptureSettings(sectionId) {
   setActiveProxyTab("proxy-settings");
   renderProxyPanels();
-  document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
+  const section = document.getElementById(sectionId);
+  section?.scrollIntoView({ block: "start" });
+  section?.querySelector("input, button")?.focus({ preventScroll: true });
 }
 
 function showOastStatus({ text, title = text }) {
