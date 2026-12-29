@@ -334,6 +334,24 @@ async fn a_value_that_is_a_path_and_reaches_no_other_folder_is_no_finding() {
     assert!(listed(&app).await.is_empty());
 }
 
+// It said "nothing" of a value that it had not looked at to the end.
+#[tokio::test]
+async fn a_value_that_was_cut_short_as_a_path_is_not_said_to_do_nothing() {
+    let shop: Page = |q, _| match q.contains("../..") {
+        true => status(429, "Slow down"),
+        false => open(&below(q), false),
+    };
+    let app = serve(shop).await;
+    let id = app.walk("/file?q=invoice.pdf", &[]).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    let says = "Stopped after 0 of 1 value: the server answers 429.";
+    assert_eq!(
+        (&answer["says"], &answer["checked"]),
+        (&json!(says), &json!(0))
+    );
+    assert_eq!(answer["values"], json!([]), "{answer}");
+}
+
 #[tokio::test]
 async fn a_redirect_to_another_site_is_told_as_a_browser_reads_it() {
     fn on_the_list(q: &str) -> bool {

@@ -800,6 +800,8 @@ impl Run {
                 }
             }
             if let Err(why) = went {
+                // Nothing came of it by then, which is not all that can.
+                values.retain(|(it, judged)| *it != name || judged.is_some());
                 stopped = Some(why);
                 break;
             }
