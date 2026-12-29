@@ -704,34 +704,28 @@ fn hides(
     })
 }
 
-/// Where the look has a field of the thing itself, and whether it is there before
-/// the write.
-struct Own {
-    path: String,
-    stood: bool,
+/// Where the look has a field of the thing itself. A `requested.role` waits for
+/// somebody to say yes, and a role anywhere else is of something else.
+fn own_places(name: &str, objects: &[Object], pairs: &[Pair]) -> Vec<String> {
+    let has = |it: &&Pair| {
+        objects
+            .iter()
+            .any(|one| one.at == it.one.at && one.has(name))
+    };
+    let its = pairs.iter().filter(has);
+    let (stood, others): (Vec<_>, Vec<_>) = its.partition(|it| it.other.has(name));
+    let its = if stood.is_empty() { others } else { stood };
+    let its = its.iter().map(|it| Shape::Json.place(&it.other.at, name));
+    its.map(|it| without_places(&it)).collect()
 }
 
-impl Own {
-    fn all(name: &str, pairs: &[Pair]) -> Vec<Self> {
-        let its = pairs.iter().filter(|it| it.one.has(name));
-        let its = its.map(|it| Self {
-            path: without_places(&Shape::Json.place(&it.other.at, name)),
-            stood: it.other.has(name),
-        });
-        its.collect()
-    }
-
-    /// A `requested.role` beside the role waits for somebody to say yes. Where the
-    /// thing has none itself, it can stand elsewhere, and there it had a value.
-    fn is_it(&self, path: &str, change: &Seen) -> bool {
-        let inside = path.strip_prefix(&*self.path);
-        let had = change.old.as_deref().is_some_and(|it| it != "null");
-        inside.is_some_and(|it| it.is_empty() || it.starts_with('.')) || !self.stood && had
-    }
+fn is_inside(path: &str, own: &[String]) -> bool {
+    let mut inside = own.iter().filter_map(|it| path.strip_prefix(&**it));
+    inside.any(|it| it.is_empty() || it.starts_with('.'))
 }
 
 /// Whether a change puts this value in place of another one.
-fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf, own: &[Own]) -> bool {
+fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf, own: &[String]) -> bool {
     // Two things in one place of a list, where a new one came in.
     let parent = change.at.rsplit_once('.').map_or("", |(parent, _)| parent);
     let is_another = all.iter().any(|it| {
@@ -740,11 +734,7 @@ fn sets(change: &Seen, all: &[Seen], before: &Shown, sent: &Leaf, own: &[Own]) -
     });
     let (place, value) = (without_places(&change.at), unquoted(&sent.1));
     let mut shown = shown_in(change, sent);
-    let stood = own.iter().any(|it| it.stood);
-    let mut own = own.iter().filter(|it| it.stood || !stood).peekable();
-    if own.peek().is_some() {
-        shown.retain(|path| own.clone().any(|it| it.is_it(path, change)));
-    }
+    shown.retain(|path| is_inside(path, own));
     shown.iter().any(|path| {
         let had: Vec<_> = before.0.iter().filter(|it| it.0 == *path).collect();
         let is_new = !had.iter().any(|it| is_same(&it.1, value));
@@ -785,14 +775,27 @@ pub(super) fn judge(
     });
     let body = body_of(before).unwrap_or_default();
     let (objects, shown) = (Object::of_write(write), Object::of_json(&body));
-    let pairs = pairs(write, &objects, &shown);
-    let sent: Vec<_> = sent.collect();
-    let (had, has) = (Shown::of(before), Shown::of(after));
-    let sets_one = |change: &Seen, (name, _, sent): &(&str, &Value, Vec<Leaf>)| {
-        let (mut sent, own) = (sent.iter(), Own::all(name, &pairs));
-        sent.any(|it| sets(change, &changes, &had, it, &own))
+    // With the fields that were added, a place where they wait can look more like
+    // the thing than the thing itself.
+    let mut typed = Object::of_write(write);
+    for one in &mut typed {
+        one.members.retain(|it| !also.contains_key(&it.0));
+    }
+    let (typed, full) = (pairs(write, &typed, &shown), pairs(write, &objects, &shown));
+    let own = |name: &str| match own_places(name, &objects, &typed) {
+        own if own.is_empty() => own_places(name, &objects, &full),
+        own => own,
     };
-    let is_set = |it: &(&str, &Value, Vec<Leaf>)| {
+    let sent: Vec<_> = sent
+        .map(|(name, value, sent)| (name, value, sent, own(name)))
+        .collect();
+    let (had, has) = (Shown::of(before), Shown::of(after));
+    type Sent<'a> = (&'a str, &'a Value, Vec<Leaf>, Vec<String>);
+    let sets_one = |change: &Seen, (_, _, sent, own): &Sent| {
+        let mut sent = sent.iter();
+        sent.any(|it| sets(change, &changes, &had, it, own))
+    };
+    let is_set = |it: &Sent| {
         it.2.iter().all(|it| has.has(it)) && changes.iter().any(|change| sets_one(change, it))
     };
     let (set, left): (Vec<_>, Vec<_>) = sent.iter().partition(|it| is_set(it));
@@ -816,7 +819,7 @@ pub(super) fn judge(
     }
 
     let hidden = hides(write, after, also, &all, [&had, &has], is_own);
-    let why = |name: &str, value: &Value, sent: &[Leaf]| {
+    let why = |(name, value, sent, own): &Sent| {
         let value = value.to_string();
         let typed = said(name, &value);
         let (old, new) = (had.named(name), has.named(name));
@@ -828,10 +831,16 @@ pub(super) fn judge(
         Err(if is_there && stood_there {
             stood_before(name, &value)
         } else if is_there {
-            let has_it = |it: &Seen| sent.iter().any(|leaf| !shown_in(it, leaf).is_empty());
-            match changes.iter().any(has_it) {
-                true => format!("Only what is new shows {name}{typed}"),
-                false => OWN_DIFFER.to_string(),
+            let places = |it: &Seen| -> Vec<bool> {
+                let had = it.old.as_deref().is_some_and(|it| it != "null");
+                let shown = sent.iter().flat_map(|leaf| shown_in(it, leaf));
+                shown.map(|it| had && !is_inside(&it, own)).collect()
+            };
+            let places: Vec<bool> = changes.iter().flat_map(places).collect();
+            match places.iter().all(|is_another| *is_another) {
+                _ if places.is_empty() => OWN_DIFFER.to_string(),
+                true => format!("Another place shows {name}{typed}"),
+                false => format!("Only what is new shows {name}{typed}"),
             }
         } else if new.is_empty() {
             format!("The look does not show {name}")
@@ -857,9 +866,7 @@ pub(super) fn judge(
             });
         })
     };
-    let told = left
-        .iter()
-        .map(|(name, value, sent)| why(name, value, sent));
+    let told = left.into_iter().map(why);
     let judged = match told.collect::<Result<Vec<_>, _>>() {
         Ok(still) => Judged::new(Outcome::Unchanged, still.join(", ")),
         Err(why) => Judged::unclear(why),

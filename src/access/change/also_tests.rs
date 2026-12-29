@@ -51,6 +51,13 @@ fn page(path: &str) -> Value {
         }
         "/me/pends-alone" => json!({ "id": 7, "name": "Ada", "requested": { "role": null } }),
         "/me/pends-new" => json!({ "id": 7, "name": "Ada", "requested": {} }),
+        "/me/asks" => {
+            json!({ "id": 7, "name": "Ada", "request": { "name": null, "role": null } })
+        }
+        "/me/asks-again" => json!({ "id": 7, "name": "Ada", "pending": { "role": "viewer" } }),
+        "/me/member" => {
+            json!({ "id": 7, "name": "Ada", "role": "Engineer", "in": { "role": "member" } })
+        }
         "/me/pends-form" => {
             json!({ "id": 7, "name": "Ada", "roles": ["member"], "requested": { "roles": ["viewer"] } })
         }
@@ -163,6 +170,16 @@ async fn site(
         // Somebody has to say yes to it.
         "/me/pends" | "/me/pends-again" | "/me/pends-alone" | "/me/pends-new" => {
             now["requested"] = json!({ "role": sent["role"], "by": "Ada" });
+        }
+        "/me/asks" => take(&mut now["request"], &[]),
+        "/me/asks-again" | "/me/member" => {
+            take(&mut now, &["name"]);
+            let of = if path == "/me/member" {
+                "in"
+            } else {
+                "pending"
+            };
+            take(&mut now[of], &["role"]);
         }
         "/me/pends-form" => now["requested"]["roles"] = json!([sent["roles[]"]]),
         "/me/apart" => now["account"]["role"] = sent["role"].clone(),
@@ -595,7 +612,7 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             "/me/pends-again",
             SAME,
             role.clone(),
-            r#"unclear: Only what is new shows role "admin"; requested.by - > "Ada"; requested.role "viewer" > "admin""#,
+            r#"unclear: Another place shows role "admin"; requested.by - > "Ada"; requested.role "viewer" > "admin""#,
         ),
         (
             "/me/pends-alone",
@@ -613,14 +630,33 @@ async fn a_field_counts_only_where_the_look_has_its_value_in_place_of_another() 
             "/me/pends-form",
             "ids%5B%5D=7&name=Ada",
             json!({ "roles": ["admin"] }),
-            r#"unclear: Only what is new shows roles ["admin"]; requested.roles[0] "viewer" > "admin""#,
+            r#"unclear: Another place shows roles ["admin"]; requested.roles[0] "viewer" > "admin""#,
         ),
-        // The thing has no role, and what stood elsewhere is another one now.
+        // It has the name that was sent too, so it looks like the thing itself.
+        (
+            "/me/asks",
+            NAME,
+            role.clone(),
+            r#"unclear: Only what is new shows role "admin"; request.name null > "Ada L"; request.role null > "admin""#,
+        ),
+        // The thing has no role, or its own is another one still.
+        (
+            "/me/asks-again",
+            NAME,
+            role.clone(),
+            r#"unclear: Another place shows role "admin"; name "Ada" > "Ada L"; pending.role "viewer" > "admin""#,
+        ),
+        (
+            "/me/member",
+            NAME,
+            role.clone(),
+            r#"unclear: Another place shows role "admin"; in.role "member" > "admin"; name "Ada" > "Ada L""#,
+        ),
         (
             "/me/apart",
             SAME,
             role.clone(),
-            r#"changed; account.role "member" > "admin""#,
+            r#"unclear: Another place shows role "admin"; account.role "member" > "admin""#,
         ),
         (
             "/me/drifts",
