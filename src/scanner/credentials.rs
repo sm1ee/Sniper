@@ -370,7 +370,10 @@ fn password_hash(record: &TransactionRecord, body: &str) -> Option<ScannerFindin
         else {
             continue;
         };
-        first.get_or_insert(hash.get(0)?.start()..value.start() + 4);
+        // A digest has no form that its first signs tell, and with them each
+        // person's would be a finding of its own.
+        let form = if hash.get(2).is_some() { 4 } else { 0 };
+        first.get_or_insert(hash.get(0)?.start()..value.start() + form);
         found.insert(value.as_str());
     }
     let detail = match found.len() {
@@ -804,6 +807,12 @@ mod tests {
             "{}",
             found[0].detail
         );
+        // So it is for a digest, which has no form that begins it.
+        let digest = |path: &str, hash: &str| {
+            let body = format!(r#"{{"password_hash":"{}"}}"#, hash.repeat(8));
+            crate::scanner::finding_dedup_key(&listed(("GET", path, ""), JSON, &body)[0])
+        };
+        assert_eq!(digest("/u/7", "9f86d081"), digest("/u/8", "4ee0d253"));
         // Listed as a password already.
         let hashed = format!(r#"{{"hashed_password":"{bcrypt}"}}"#);
         assert_eq!(listed(("GET", "/a", ""), JSON, &hashed).len(), 1);
