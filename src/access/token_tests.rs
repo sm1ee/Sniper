@@ -1336,7 +1336,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
         "None of 7 forged tokens in the cookie at is accepted: a broken signature gives 401.";
     let not_without = |others: &str| format!("The token does not sign in without {others}.");
     const RT: &str = "rt=rt-3f9a8b7c6d5e4f3a2b1c";
-    let table: [(&str, Shop, String, &str, String); 13] = [
+    let table: [(&str, Shop, String, &str, String); 14] = [
         (
             "the app wants its team",
             |it| match it.cookie("org") {
@@ -1406,6 +1406,17 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
             format!("at={}; OWMxZjc3ZTBiMjRkNWU5YQ==; org=acme", adas()),
             "unclear",
             not_without("a cookie without a value"),
+        ),
+        // It begins like one that counts visits.
+        (
+            "the session of an app called gallery",
+            |it| match it.cookie("_gallery_session").is_empty() {
+                true => refused(),
+                false => me(read(it.cookie("at"))),
+            },
+            format!("at={}; _gallery_session=5f0b7c1d9e3a4b6c8d2e", adas()),
+            "unclear",
+            not_without("cookie _gallery_session"),
         ),
         // As the filter of a proxy has them: where one is missing, the rest is wrong.
         (
@@ -1519,7 +1530,7 @@ async fn what_may_renew_the_token_is_only_in_the_request_as_it_is() {
                 sent.split("; ")
                     .any(|it| it.starts_with(&format!("{name}=")))
             };
-            let may_renew = ["rt", "remember-me", "hmac", "fgp"]
+            let may_renew = ["rt", "remember-me", "hmac", "fgp", "_gallery_session"]
                 .iter()
                 .any(|name| has(name));
             let is_good = sent.contains(&adas()) || sent.contains(&endless("sub"));

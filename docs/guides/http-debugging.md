@@ -1037,9 +1037,9 @@ end. A 429 or 503 ends the check.
 A cookie or a header beside the token that may sign in too, or renew it, goes out in the
 request as it is and never beside a forged token. That is each value of eight signs or
 more that is no number and no date, but for the headers of browsers and usual libraries,
-the key of an app and the cookies of analytics and firewalls. When the token does not
-sign in without it, or without another token, the result is unclear and no forged token
-goes out.
+the key of an app and the cookies of analytics and firewalls, whose names have no `sess`,
+`auth` or `token` in them. When the token does not sign in without it, or without another
+token, the result is unclear and no forged token goes out.
 
 Of several tokens, the check tries the one that the answer needs, and then each other one
 that gets the answer by itself, three at most. One that ends later may renew the others:

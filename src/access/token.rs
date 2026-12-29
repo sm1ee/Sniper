@@ -547,10 +547,15 @@ impl Beside {
         with_those(request, |name, value| {
             if !tokens.iter().any(|it| it.is_alone_in(value)) {
                 let may_be = match name.strip_prefix("cookie ") {
-                    Some(name) => may_sign_in(&[HeaderRecord {
-                        name: "cookie".to_string(),
-                        value: format!("{name}={value}"),
-                    }]),
+                    // An app called gallery has a `_gallery_session`, and `_ga` counts visits.
+                    Some(name) => {
+                        let says_so = ["sess", "auth", "token"];
+                        says_so.iter().any(|it| plain(name).contains(it))
+                            || may_sign_in(&[HeaderRecord {
+                                name: "cookie".to_string(),
+                                value: format!("{name}={value}"),
+                            }])
+                    }
                     None => !is_a_key_of_the_app(name),
                 };
                 found.push(Self {
