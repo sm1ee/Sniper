@@ -1265,28 +1265,31 @@ fn is_of_a_program(field: &str) -> bool {
         || ["consoletext", "logtext"].contains(&words.concat().as_str())
 }
 
-/// Whether the line of a command has a prompt or the time before it, as a log
-/// has: `content` and `text` are also what a person wrote.
+/// Whether the line of a command begins with a prompt or the time, as that of a
+/// log does: `content` and `text` are also what a person wrote, with `$ ` before
+/// the command.
 fn is_at_a_prompt(body: &str, command: usize) -> bool {
-    static PROMPT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|[^\w.])[+$] |\d\d:\d\d").expect("valid prompt"));
+    static PROMPT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:\+ |\[?(?:[A-Z][a-z]{2} +)*[\dT:.,/ -]*\d\d:\d\d)")
+            .expect("valid prompt")
+    });
     let before = &body[previous_char_boundary(body, command.saturating_sub(300))..command];
     let from = ["\n", "\\n", ":\"", ": \""]
         .iter()
         .filter_map(|it| Some(before.rfind(it)? + it.len()))
         .max();
-    PROMPT.is_match(&before[from.unwrap_or(0)..])
+    from.is_some_and(|from| PROMPT.is_match(&before[from..]))
 }
 
 /// Whether an address says that all of it is there to be learned from. A job
-/// that builds a wiki has a log like any other.
+/// that builds a wiki has a log like any other, and a manual a page about logs:
+/// the first word says which it is.
 fn is_of_a_manual(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or("").to_ascii_lowercase();
     let of_a_log = ["/job/", "/builds/", "/logs", "consoletext"];
-    if of_a_log.iter().any(|it| path.contains(it)) {
-        return false;
-    }
-    path.split(|it: char| !it.is_ascii_alphanumeric())
+    let of_a_log = of_a_log.iter().filter_map(|it| path.find(it)).min();
+    path[..of_a_log.unwrap_or(path.len())]
+        .split(|it: char| !it.is_ascii_alphanumeric())
         .any(|it| {
             [
                 "doc",
@@ -2573,8 +2576,16 @@ mod tests {
             ("/install.txt", TEXT, "INSTALLATION\n\n1. Create the database:\n\n   mysql -u root -pMyN3wP4ss! -e \"CREATE DATABASE shop\"\n"),
             ("/a/install.adoc", TEXT, "= Installation\n\n[source,bash]\n----\nmysql -u root -pMyN3wP4ss! shop\n----\n"),
             ("/notes.txt", TEXT, "Run mysql -u root -pMyN3wP4ss! shop to open it.\n"),
-            // Without a prompt, a text is what somebody wrote.
+            // Without a prompt, a text is what somebody wrote. The index of a
+            // manual puts a page on one line, with `$ ` and the time in it.
             ("/api/messages", JSON, r#"[{"id":1,"text":"mysql -u root -pMyN3wP4ss! shop"}]"#),
+            ("/search/search_index.json", JSON, r#"{"docs":[{"text":"Start the database and log in: $ mysql -h 127.0.0.1 -u root -pMyN3wP4ss! shop"}]}"#),
+            ("/1/indexes/a/query", JSON, r#"{"hits":[{"content":"$ docker login -u ci -p MyN3wP4ss! example.com"}]}"#),
+            ("/index.json", JSON, r#"[{"content":"Back it up at 03:10 with mysqldump -u root -pMyN3wP4ss! shop"}]"#),
+            ("/index.json", JSON, r#"[{"content":"Host + user: 1 + 1\nsudo: + redis-cli -a MyN3wP4ss! ping"}]"#),
+            // A manual about logs.
+            ("/docs/logs/setup.txt", TEXT, "Log to a database\n\ndocker login -u demo -p MyN3wP4ss! example.com\n"),
+            ("/help/builds/docker.txt", TEXT, "Log in\n\ndocker login -u demo -p MyN3wP4ss! example.com\n"),
             // PostgreSQL and MySQL ask for it, and take the word as the database.
             ("/job/9/log", TEXT, "08:01 + psql -h db01 -U shop --password shop_prod1\n+ createdb -U postgres --password orders_2026\n"),
             ("/job/9/log", TEXT, "+ mysql -h db01 -u root --password shop_prod1 < seed.sql\n+ pg_dump -h db01 --password shop_prod1\n"),
@@ -2602,10 +2613,13 @@ mod tests {
             ("/job/9/log", TEXT, "+ psql -f a.sql; ./deploy.sh --password Birch-Kestrel88\n"),
             // The logs of Drone, Buildkite, Airflow, Jenkins, Docker and GitHub.
             ("/api/repos/ann/shop/builds/1/logs/1/2", JSON, r#"[{"pos":0,"out":"+ docker login -u ci -p Birch-Kestrel88 example.com\n"}]"#),
-            ("/v2/jobs/2/log", JSON, r#"{"content":"~~~ Running commands\r\n$ docker login -u ci -p Birch-Kestrel88 example.com\r\n"}"#),
+            ("/v2/jobs/2/log", JSON, r#"{"content":"~~~ Running commands\r\n  + docker login -u ci -p Birch-Kestrel88 example.com\r\n"}"#),
+            ("/api/v1/logs/2", JSON, r#"{"text": "2026-12-29T08:00:00Z docker login -u ci -p Birch-Kestrel88 example.com"}"#),
+            ("/api/v1/logs/3", JSON, r#"{"text": "Dec 29 08:00:01 web CRON[1]: (root) CMD (mysqldump -u root -pBirch-Kestrel88 shop)"}"#),
             ("/api/v1/dags/a/logs/1", JSON, r#"{"content":"[2026-12-29, 08:00:00 UTC] INFO - Running command: ['bash', '-c', 'mysqldump -u root -pBirch-Kestrel88 shop']\n"}"#),
             ("/job/shop/42/wfapi/log", JSON, r#"{"nodeId":"6","text":"+ docker login -u ci -p Birch-Kestrel88 example.com\nLogin Succeeded\n"}"#),
             ("/containers/abc/top", JSON, r#"{"Titles":["PID","CMD"],"Processes":[["1364","mysqldump -u root -pBirch-Kestrel88 shop"]]}"#),
+            ("/job/build-docs/1/logs/setup.txt", TEXT, "docker login -u ci -p Birch-Kestrel88 example.com\n"),
             ("/job/docs/42/consoleText", TEXT, "08:01 + docker login -u ci -p Birch-Kestrel88 example.com\n"),
             ("/job/deploy-wiki/42/consoleText", TEXT, "+ docker login -u ci -p Birch-Kestrel88 example.com\n"),
             ("/logs/2.txt", TEXT, "Run docker login -u ci -p Birch-Kestrel88 example.com\nLogin Succeeded\n"),
