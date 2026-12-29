@@ -178,12 +178,18 @@ test("another site is offered where a page of one can send it, and what it chang
   const held = "The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
   let refuses = null;
   const it = await dialog(() => ({ ...changed, went: "It went as text/plain.", finding: "f1", severity: "high" }),
-    (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : { ...plan(asked), another_site: true }));
+    (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : {
+      ...plan(asked), another_site: true, fields: asked.another_site ? undefined : [{ name: "role", value: "user" }],
+    }));
+  const also = it.page.all("div").find((node) => node.className === "check-change-also");
+  const alsoField = it.page.all("div").find((node) => node.children.includes(also));
+  assert.equal(alsoField.hidden, false);
   assert.deepEqual(it.choices(it.as), ["user A", "user B", "Signed out", "As written", "Another site"]);
   refuses = held;
   it.as.value = "another-site";
   await it.as.listeners.change();
   assert.equal(it.says().textContent, held);
+  assert.equal(alsoField.hidden, true, "there is nothing to add them to");
   await it.submit();
   assert.ok(it.asked.every(([, asked]) => asked.preview), "nothing goes out that a browser holds back");
 

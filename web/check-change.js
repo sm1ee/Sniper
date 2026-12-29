@@ -92,7 +92,7 @@
     function draw({ line = "", warns = false, result } = {}) {
       lock();
       lookField.hidden = !offered().length;
-      alsoField.hidden = !fields.length;
+      alsoField.hidden = !plan || !fields.length;
       says.textContent = line;
       says.classList.toggle("recon-warning", warns);
       const told = result?.changes || [], sent = result?.sent || [], labels = rowLabels(sent);
