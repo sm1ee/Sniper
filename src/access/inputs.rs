@@ -43,7 +43,8 @@ use crate::{
     recheck::{self, FindingCheck, Shows},
     response_changes::{compare, members, text, Change, Stopped},
     scanner::{
-        percent_decode, returned_input, ScannerFinding, Severity, AGENT_RULE_PREFIX, INPUTS,
+        is_proved_by_inputs, percent_decode, returned_input, ScannerFinding, Severity,
+        AGENT_RULE_PREFIX, INPUTS,
     },
     scope::is_host_in_scope,
     service_map::path_group,
@@ -2092,6 +2093,42 @@ impl Run {
         }
         session.schedule_state_persist();
         id
+    }
+}
+
+/// The requests that the findings of this check are of. A Retest sends one again
+/// as the person or the agent, so its row has no note of this check, and the
+/// passive scan would say of it what the finding says.
+pub(crate) struct Retested(HashSet<[String; 5]>);
+
+impl Retested {
+    pub(crate) async fn of(session: &SessionContext) -> Self {
+        let mut asked = HashSet::new();
+        for finding in session.scanner.snapshot(None).await {
+            if finding.category == INPUTS {
+                let record = session.store.get(finding.record_id).await;
+                asked.extend(record.as_ref().map(Self::asked));
+            }
+        }
+        Self(asked)
+    }
+
+    fn asked(record: &TransactionRecord) -> [String; 5] {
+        let body = &record.request.body_preview;
+        [
+            &record.method,
+            &record.scheme,
+            &record.host,
+            &record.path,
+            body,
+        ]
+        .map(String::clone)
+    }
+
+    pub(crate) fn leave_out(&self, record: &TransactionRecord, found: &mut Vec<ScannerFinding>) {
+        if found.iter().any(is_proved_by_inputs) && self.0.contains(&Self::asked(record)) {
+            found.retain(|it| !is_proved_by_inputs(it));
+        }
     }
 }
 

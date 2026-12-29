@@ -7,10 +7,10 @@ use crate::model::MessageRecord;
 
 use super::{
     super::{
-        super::tests::App,
+        super::tests::{App, ADA},
         tests::{
-            browsed, escaped, leads, listed, page, post, run, says_of, serve, status, Page,
-            ACCOUNTS,
+            answered as answered_by, browsed, escaped, leads, listed, page, post, run, says_of,
+            serve, status, Page, ACCOUNTS,
         },
     },
     *,
@@ -971,4 +971,75 @@ async fn what_reaches_nothing_costs_nothing_more() {
         (json!(37), both),
     ];
     assert_eq!(counts, all);
+}
+
+/// The passive scan sees the same in the rows of the check and of a Retest, and
+/// says nothing more of it. What the person sends it tells.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_and_a_redirect_are_told_once() {
+    let app = App::with(axum::Router::new().fallback(|uri: Uri| async move {
+        let query = uri.query().unwrap_or_default().as_bytes();
+        let (name, value) = url::form_urlencoded::parse(query).next().unwrap();
+        match &*name {
+            "next" => leads(&value),
+            _ => open(&below(&value), false),
+        }
+    }))
+    .await;
+    let api = crate::api::router(Arc::clone(&app.state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rescan = format!(
+        "http://{}/api/findings/rescan",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, api).await });
+    let said = || async {
+        let mut all = app.session.scanner.snapshot(None).await;
+        all.retain(|it| it.title.ends_with(" in response") || it.title.contains("redirect"));
+        all.into_iter().map(|it| it.record_id).collect::<Vec<_>>()
+    };
+    let stays = |its: Vec<Uuid>| async move {
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert_eq!(said().await, its);
+        }
+    };
+    let mut own = Vec::new();
+    for (path, its) in [
+        ("/file?file=invoice.pdf", "/file?file=../../etc/passwd"),
+        ("/go?next=/account", "/go?next=https://partner.example.com/"),
+    ] {
+        let id = app.walk(path, &[("cookie", ADA)]).await;
+        let id = answered_by(&app, id).await;
+        let (told, reacted) = says_of(&app, id).await;
+        assert_eq!(reacted.len(), 1, "{told}");
+        stays(own.clone()).await;
+        assert_eq!(retest(&app, listed(&app).await[0].id).await, "Still there");
+        stays(own.clone()).await;
+
+        let mut request = app.session.store.get(id).await.unwrap().editable_request();
+        request.path = its.to_string();
+        let sent = crate::proxy::try_send_replay_request_for_session(
+            Arc::clone(&app.state),
+            Arc::clone(&app.session),
+            request,
+            None,
+            None,
+            None,
+            crate::proxy::SentFrom::Replay,
+            &[],
+        );
+        own.insert(0, sent.await.unwrap().id);
+        let waits = async {
+            while said().await != own {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(30), waits).await;
+        assert!(waited.is_ok(), "{its}: {:?}", said().await);
+    }
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let answer = client.post(rescan).json(&json!({})).send().await.unwrap();
+    assert!(answer.status().is_success(), "{}", answer.status());
+    assert_eq!(said().await, own);
 }

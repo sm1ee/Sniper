@@ -5924,11 +5924,16 @@ async fn rescan_findings(
         .with_history(Some(Arc::clone(&session.store)))
         .with_scope(session.runtime.scope_lists().await);
     let rules = rescan.rules();
+    let retested = crate::access::inputs::Retested::of(&session).await;
     let Some((rescan, unreadable)) = session
         .store
         .visit_records(
             rescan,
-            move |record| rules.look(record),
+            move |record| {
+                let mut found = rules.look(record)?;
+                retested.leave_out(record, &mut found);
+                Some(found)
+            },
             |rescan, record, found| rescan.add(record, found),
         )
         .await

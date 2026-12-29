@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::{
-    model::{BodyEncoding, MessageRecord, TransactionRecord},
+    model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE},
     recheck::{Checked, FindingCheck, Outcome},
     recon_sources::entity_decode,
     source_maps::is_map_path,
@@ -66,6 +66,16 @@ pub const PARAMS: &str = "params";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+/// What Check inputs proves with a control, and has a finding of its own for.
+pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding) -> bool {
+    const TITLES: [&str; 3] = [
+        "/etc/passwd in response",
+        "win.ini in response",
+        "Possible open redirect",
+    ];
+    finding.rule_id.is_empty() && TITLES.contains(&&*finding.title)
+}
 
 // ── Scanner config ──
 
@@ -1501,7 +1511,11 @@ pub fn scan_for_session(
 
 /// Run all passive scan rules against a transaction record, respecting config.
 pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> Vec<ScannerFinding> {
-    scan(record, config, true)
+    let mut findings = scan(record, config, true);
+    if record.notes.iter().any(|it| it == INPUTS_NOTE) {
+        findings.retain(|it| !is_proved_by_inputs(it));
+    }
+    findings
 }
 
 /// What the rules find, with a location only where a rule gave one itself. The
@@ -9710,6 +9724,85 @@ mod tests {
                 .any(|finding| finding.title == "Possible open redirect"),
             "external suffix host should be reported"
         );
+    }
+
+    // Check inputs proves them with a control, and has a finding of its own.
+    #[test]
+    fn what_check_inputs_tells_is_not_told_of_its_rows_again() {
+        use crate::model::{
+            AGENT_NOTE, CHANGE_NOTE, FUZZER_NOTE, IMPORTED_NOTE, INPUTS_NOTE, PARAMS_NOTE,
+            REPLAY_NOTE,
+        };
+        let accounts = "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/bin/sh\n";
+        let text = vec![("content-type", "text/plain")];
+        let site = "https://k3f9a8b7c6d5e4f3.example.com/";
+        let rows = [
+            ("/file?f=../../etc/passwd", text.clone(), accounts, 200),
+            (
+                "/file?f=../../Windows/win.ini",
+                text.clone(),
+                "; for 16-bit app support\r\n[fonts]\r\n",
+                200,
+            ),
+            (
+                "/go?next=https://k3f9a8b7c6d5e4f3.example.com/",
+                vec![("location", site)],
+                "",
+                302,
+            ),
+            // What it does not tell.
+            (
+                "/file?f=../../etc/shadow",
+                text,
+                "root:*:19000:0:99999:7:::\n",
+                200,
+            ),
+        ];
+        let titles = |row: usize, note: Option<&str>| {
+            let (path, headers, body, status) = rows[row].clone();
+            let mut record = make_record(vec![], headers, body, status);
+            (record.host, record.path) = ("127.0.0.1".to_string(), path.to_string());
+            record.notes = note.into_iter().map(str::to_string).collect();
+            let found = scan_transaction(&record, &ScannerConfig::default());
+            found.into_iter().map(|it| it.title).collect::<Vec<_>>()
+        };
+        let told = [
+            "/etc/passwd in response",
+            "win.ini in response",
+            "Possible open redirect",
+            "Password hash file exposed",
+        ];
+        for (row, title) in told.into_iter().enumerate() {
+            let has = |note| titles(row, note).iter().any(|it| it == title);
+            assert_eq!(has(Some(INPUTS_NOTE)), row > 2, "{title}");
+            // Of a person, of the agent, and of the others that send.
+            for note in [
+                None,
+                Some(REPLAY_NOTE),
+                Some(AGENT_NOTE),
+                Some(FUZZER_NOTE),
+                Some(IMPORTED_NOTE),
+                Some(PARAMS_NOTE),
+                Some(CHANGE_NOTE),
+                Some("Sent by Check inputs"),
+            ] {
+                assert!(has(note), "{title} {note:?}: {:?}", titles(row, note));
+            }
+        }
+        // A rule of the person has any name.
+        let mut config = ScannerConfig::default();
+        config.custom_rules = serde_json::from_value(serde_json::json!([{
+            "id": "own", "name": "Possible open redirect", "description": "", "enabled": true,
+            "severity": "low", "category": "auth", "target": "response_body", "pattern": "root:x:",
+        }]))
+        .unwrap();
+        let mut record = make_record(vec![], rows[0].1.clone(), accounts, 200);
+        record.notes = vec![INPUTS_NOTE.to_string()];
+        let found = scan_transaction(&record, &config);
+        let named = found
+            .iter()
+            .filter(|it| it.title == "Possible open redirect");
+        assert_eq!(named.count(), 1);
     }
 
     #[test]

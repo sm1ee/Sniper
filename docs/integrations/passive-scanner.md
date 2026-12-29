@@ -191,6 +191,10 @@ these, nor is a file of a code host or a package registry. The same line in an
 article about Linux is no `/etc/passwd`: in a page the request must have asked for
 it. **Copy report** has nothing of the body of such an answer.
 
+Where [Check inputs](../guides/http-debugging.md#checking-the-values-of-a-request) or a
+**Retest** of its finding brought `/etc/passwd`, `win.ini` or an open redirect, that
+finding stands alone.
+
 ## Files, storage and hosts left behind
 
 A file is known by its address and by how it begins, so a server that gives its
