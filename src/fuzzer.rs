@@ -2770,7 +2770,7 @@ mod tests {
         }
         saved.dedup();
         // On a busy disk the one that is due can end after the attack.
-        assert!(matches!(saved[..], [] | [1..]), "{saved:?}");
+        assert!(matches!(saved[..], [] | [(1..)]), "{saved:?}");
         while session.state_persist_pending() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
