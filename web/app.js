@@ -33027,18 +33027,18 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   if (!pill) return;
   const unconfirmed = state.httpCaptureUnconfirmedSessions?.has(currentSessionId()) || false;
   const capturing = state.runtime?.http_capture_enabled !== false;
-  const idle = capturing && !unconfirmed && sessionFeed(currentSessionId()).kind === "none";
+  // Nothing to capture and nothing to pause in a session that receives nothing.
+  const idle = !unconfirmed && sessionFeed(currentSessionId()).kind === "none";
+  pill.parentElement?.classList.toggle("hidden", idle);
   pill.setAttribute("aria-checked", String(capturing));
-  document.getElementById("httpCaptureState").textContent = unconfirmed ? "Capture unconfirmed" : capturing ? "" : "Paused";
+  document.getElementById("httpCaptureState").textContent = unconfirmed ? "Capture unconfirmed" : capturing || idle ? "" : "Paused";
   if (unconfirmed) {
     pill.title = `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`;
     return;
   }
-  pill.title = idle
-    ? "Recording is on, but no traffic reaches this session. Click to pause."
-    : capturing
-      ? "Recording proxied traffic. Click to pause; traffic still passes through."
-      : "Not recording. Traffic still passes through. Click to resume.";
+  pill.title = capturing
+    ? "Recording proxied traffic. Click to pause; traffic still passes through."
+    : "Not recording. Traffic still passes through. Click to resume.";
   const currentActivity = state.sessionActivity?.get?.(currentSessionId());
   if (currentActivity && !unconfirmed) currentActivity.capturePaused = !capturing;
   if (redrawSidebar && typeof renderSessionSidebar === "function") renderSessionSidebar();
