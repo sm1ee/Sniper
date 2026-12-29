@@ -720,7 +720,7 @@ async fn nothing_is_written_in_doubt() {
                 shoes.sort_by_key(|it| it.0);
                 Json(json!(shoes.map(|it| it.1))).into_response()
             },
-            nothing,
+            "1 value unclear: the request as it is gets another answer now.",
         ),
         (
             "an advertisement now and then",
@@ -806,7 +806,8 @@ async fn nothing_is_written_in_doubt() {
                 })
                 .into_response()
             },
-            nothing,
+            "Stopped after 0 of 1 value: the request as it is gets another answer now. 1 value \
+             unclear.",
         ),
         (
             "a balancer with two versions",
@@ -1281,7 +1282,7 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
     let told = ["left_out", "usual", "planned"].map(|name| counts[name].as_u64().unwrap());
     assert_eq!(
         (told, counts["values"].as_array().unwrap().len()),
-        ([2, 93, 206], 10)
+        ([2, 93, 216], 10)
     );
 
     let id = app.walk("/search?q=shoe", &[]).await;
@@ -1330,6 +1331,75 @@ async fn it_ends_where_the_server_has_enough() {
         assert_eq!((&*told, reacted.len()), (expected, 0));
         assert_eq!(app.sent().await.len(), sent);
         assert!(listed(&app).await.is_empty());
+    }
+}
+
+/// A page whose third value alone stands in a query. The server has enough after `from`
+/// requests, until `to`.
+async fn has_enough(blocked: fn() -> Response, from: usize, to: usize) -> (Value, usize) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let app = App::with(axum::Router::new().fallback(move |uri: Uri| {
+        let at = asked.fetch_add(1, Ordering::SeqCst);
+        let query = uri.query().unwrap_or_default().as_bytes();
+        let name = form_urlencoded::parse(query).find(|(name, _)| name == "name");
+        let name = name
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        async move {
+            match between_quotes(&name, '\'') {
+                _ if (from..to).contains(&at) => blocked(),
+                Some(name) => results(&name),
+                None => sql_error(),
+            }
+        }
+    }))
+    .await;
+    let id = app.walk("/list?cat=shoes&kind=ab&name=shoe", &[]).await;
+    let planned = run(&app, id, json!({ "preview": true })).await.unwrap()["planned"].clone();
+    let answer = run(&app, id, json!({})).await.unwrap();
+    let sent = app.sent().await.len();
+    assert_eq!(answer["sent"], sent, "{answer}");
+    assert!(sent as u64 <= planned.as_u64().unwrap(), "{answer}");
+    (answer, sent)
+}
+
+// It said "Nothing reacted" of a value whose every answer was that of the block.
+#[tokio::test]
+async fn a_server_that_has_enough_in_the_middle_leaves_what_came_since_unclear() {
+    let blocks: [(fn() -> Response, &str); 3] = [
+        (
+            || status(403, "Your address was blocked"),
+            "the request as it is answers 403 now",
+        ),
+        (
+            || page("Are you a robot?".to_string()),
+            "the request as it is gets another answer now",
+        ),
+        (|| leads("/login"), SIGNED_OUT),
+    ];
+    for (blocked, why) in blocks {
+        // Without it the third value reacts.
+        let (answer, all) = has_enough(blocked, 999, 999).await;
+        assert_eq!(answer["says"], "1 of 3 values reacted.", "{answer}");
+        for from in 2..all - TURNS {
+            let (answer, sent) = has_enough(blocked, from, 999).await;
+            let says = answer["says"].as_str().unwrap();
+            let values = answer["values"].to_string();
+            assert!(
+                (says.to_string() + &values).contains(why),
+                "from {from}: {answer}"
+            );
+            assert!(!says.contains("Nothing"), "from {from}: {answer}");
+            // Three of the same, and the request as it is.
+            assert!(sent <= from + 6, "from {from}: {answer}");
+            let values = answer["values"].as_array().unwrap();
+            for value in values.iter().filter(|it| it["came"] == "nothing") {
+                assert_ne!(value["name"], "name", "from {from}: {answer}");
+            }
+        }
+        // It has forgotten by the time that the check ends.
+        let (answer, _) = has_enough(blocked, 20, 30).await;
+        assert!(answer["says"].as_str().unwrap().contains(why), "{answer}");
     }
 }
 

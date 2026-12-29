@@ -62,8 +62,8 @@ use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
 
 const MOST_VALUES: usize = 10;
-/// The most requests for the signs in one value.
-const MOST_FOR_A_VALUE: usize = 16;
+/// The most requests for the signs in one value, with the one of `IN_A_ROW`.
+const MOST_FOR_A_VALUE: usize = 17;
 /// The request as it is, twice first and once last.
 const AS_IT_IS: usize = 3;
 /// And so often more where these show that the page changes by itself.
@@ -72,6 +72,9 @@ const IF_IT_MOVES: usize = 3;
 const ROUNDS: usize = 3;
 /// The requests in a row without an answer that end a check.
 const SILENT: usize = 3;
+/// So many in a row with the same answer, which is not the one of the request as it is,
+/// and that one goes out in between, once for a value: the server can have enough.
+const IN_A_ROW: usize = 3;
 /// How often the request as it is goes out at the end, when a value reacted and
 /// so many of the requests that were counted are left.
 const TURNS: usize = 8;
@@ -730,6 +733,19 @@ pub(super) struct Asker {
     moves: Option<Arc<Moves>>,
     /// Why nothing can be said of what is asked for now.
     pub(super) doubt: Option<String>,
+    /// The answer to the request as it is, while a server is watched that can block or
+    /// sign out the check: whatever came after that says nothing of a value.
+    own: Option<Answer>,
+    /// The last answer that is another one, and how often it came in a row.
+    news: Option<(Answer, usize)>,
+    /// Whether the request as it is went out for this value.
+    looked: bool,
+    /// How many results there are, and how many of them the server gave before it last
+    /// answered the request as it is as ever.
+    results: usize,
+    sure: usize,
+    /// Whether it answers that in another way by now.
+    is_lost: bool,
     /// Answers in the place of a server: a test over many runs would take every
     /// port of the machine.
     #[cfg(test)]
@@ -764,6 +780,12 @@ impl Asker {
             by_status: None,
             moves: None,
             doubt: None,
+            own: None,
+            news: None,
+            looked: false,
+            results: 0,
+            sure: 0,
+            is_lost: false,
             #[cfg(test)]
             stands_in: None,
         }
@@ -772,6 +794,90 @@ impl Asker {
     /// Sends one request, once. It is an end when no more may go out, and None
     /// when it got no answer that counts.
     pub(super) async fn send(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
+        let answer = self.send_once(asks).await?;
+        if let (Some(own), Some(answer)) = (self.own.clone(), &answer) {
+            self.watch(&own, answer).await?;
+        }
+        Ok(answer)
+    }
+
+    /// Asks for the request as it is where the server can have enough of the check.
+    async fn watch(&mut self, own: &Answer, answer: &Answer) -> Result<(), Ended> {
+        if self.is_same(own, answer, own).await {
+            self.news = None;
+            return Ok(());
+        }
+        let times = match self.news.take() {
+            Some((last, times)) if self.is_same(&last, answer, own).await => times + 1,
+            _ => 1,
+        };
+        self.news = Some((Arc::clone(answer), times));
+        if times < IN_A_ROW || self.looked {
+            return Ok(());
+        }
+        self.looked = true;
+        let looked = self.look().await;
+        self.news = None;
+        match looked {
+            // It says nothing of the server, and the end of the check asks again.
+            Err(why) if why == MOVES => {
+                self.is_lost = false;
+                Ok(())
+            }
+            looked => looked,
+        }
+    }
+
+    /// Whether two answers are one, of which nobody has to know why. An error has its
+    /// number and its time, so its status is enough.
+    async fn is_same(&mut self, one: &Answer, other: &Answer, own: &Answer) -> bool {
+        let kept = (self.by_status, self.doubt.take());
+        if one.status != own.status {
+            self.by_status = Some(MOVES);
+        }
+        let is_same = self.alike(one, other, &NOTHING).await == Some(true);
+        (self.by_status, self.doubt) = kept;
+        is_same
+    }
+
+    /// The request as it is once more: whether it still gets its own answer.
+    async fn look(&mut self) -> Result<(), Ended> {
+        let looked = self.look_once().await;
+        match &looked {
+            Ok(()) => self.sure = self.results,
+            Err(why) => self.is_lost = why != STOPPED,
+        }
+        looked
+    }
+
+    async fn look_once(&mut self) -> Result<(), Ended> {
+        let asks = self.request.clone();
+        let answer = self.send_once(&asks).await?;
+        let (Some(answer), Some(own)) = (answer, self.own.clone()) else {
+            return Err(self.unclear());
+        };
+        let is_its_own = self.alike(&own, &answer, &NOTHING).await;
+        match answer.status.unwrap_or_default() {
+            _ if is_its_own == Some(true) => Ok(()),
+            _ if looks_signed_out(&answer) && !self.is_signed_out => Err(SIGNED_OUT.to_string()),
+            status if answer.status != own.status => {
+                Err(format!("the request as it is answers {status} now"))
+            }
+            _ if is_its_own.is_none() => Err(self.unclear()),
+            _ => {
+                let is_news = match self.news.clone() {
+                    Some((last, _)) => self.is_same(&last, &answer, &own).await,
+                    None => false,
+                };
+                Err(match is_news || self.moves.is_none() {
+                    true => "the request as it is gets another answer now".to_string(),
+                    false => MOVES.to_string(),
+                })
+            }
+        }
+    }
+
+    async fn send_once(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
         // Whatever is wrong here, the person said yes to so many.
         if self.sent == self.most {
             return Err("all that was counted went out".to_string());
@@ -933,12 +1039,14 @@ impl Run {
                 })
             }
         };
+        self.asker.own = Some(Arc::clone(&base));
         let (mut values, mut stopped) = (Vec::new(), None);
         // What is proven by itself: no page has to keep still for it.
         let (mut proven, mut checked) = (Vec::new(), 0);
         let inputs = self.plan.inputs.clone().into_iter();
         for (input, reaches) in inputs.zip(self.plan.reaches.clone()) {
             self.asker.doubt = None;
+            (self.asker.looked, self.asker.results) = (false, values.len());
             let name = input.name.clone();
             let (base, word) = (Arc::clone(&base), short());
             let plain = None;
@@ -956,6 +1064,9 @@ impl Run {
                     values.push((name.clone(), judged));
                 }
                 Err(why) => {
+                    if self.asker.is_lost {
+                        values.push((name, None));
+                    }
                     stopped = Some(why);
                     break;
                 }
@@ -970,7 +1081,8 @@ impl Run {
             }
             if let Err(why) = went {
                 // Nothing came of it by then, which is not all that can.
-                values.retain(|(it, judged)| *it != name || judged.is_some());
+                let is_lost = self.asker.is_lost;
+                values.retain(|(it, judged)| *it != name || judged.is_some() || is_lost);
                 stopped = Some(why);
                 break;
             }
@@ -979,10 +1091,20 @@ impl Run {
         let is_one =
             |(_, judged): &(_, _)| matches!(judged, Some(Judged::Reacts(_) | Judged::Told(..)));
         let reacts = values.iter().any(is_one);
-        let mut last = match stopped {
+        self.asker.results = values.len();
+        let mut last = match &stopped {
+            Some(why) if self.asker.is_lost => Err(why.clone()),
             Some(_) => Err(NOT_SURE.to_string()),
-            None => self.last(&base, reacts).await,
+            None => self.last(reacts).await,
         };
+        self.asker.own = None;
+        if let (Err(why), true) = (&last, self.asker.is_lost) {
+            let sure = values.iter().take(self.asker.sure).map(|(name, _)| name);
+            checked = sure.collect::<HashSet<_>>().len();
+            for (_, judged) in values.iter_mut().skip(self.asker.sure) {
+                judged.get_or_insert_with(|| Judged::Unclear(why.clone()));
+            }
+        }
         // Then it was not sure of the page yet.
         if last.as_ref().is_err_and(|why| why == STOPPED) {
             stopped = last.err();
@@ -1049,16 +1171,11 @@ impl Run {
 
     /// The request as it is once more. One server of several can fail, and its
     /// turn comes, or the page is another one by now.
-    async fn last(&mut self, base: &Answer, reacts: bool) -> Result<(), String> {
-        let asks = self.plan.request.clone();
+    async fn last(&mut self, reacts: bool) -> Result<(), String> {
         let times = if reacts { TURNS } else { 1 };
         let left = self.plan.sends() - self.plan.address_sends() - self.asker.sent;
         for _ in 0..times.min(left) {
-            let answer = self.asker.send(&asks).await?;
-            let answer = answer.ok_or_else(|| self.asker.unclear())?;
-            if self.asker.alike(base, &answer, &NOTHING).await != Some(true) {
-                return Err(MOVES.to_string());
-            }
+            self.asker.look().await?;
         }
         Ok(())
     }
@@ -1511,7 +1628,9 @@ fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String 
         let one = first
             .says
             .as_ref()
-            .filter(|_| whys.iter().all(|it| it.says == first.says));
+            .filter(|_| whys.iter().all(|it| it.says == first.says))
+            // It stands there already, as why the check ended.
+            .filter(|why| !says.iter().any(|it| it.ends_with(&***why)));
         says.push(match one {
             Some(why) => format!("{unclear}: {why}"),
             None => unclear,

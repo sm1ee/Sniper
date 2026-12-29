@@ -721,7 +721,7 @@ async fn the_inputs_of_a_request_are_counted_and_checked() {
     assert_eq!(counts["values"], json!(["q"]), "{counts}");
     assert_eq!(
         (&counts["usual"], &counts["planned"]),
-        (&json!(12), &json!(26))
+        (&json!(12), &json!(27))
     );
 
     let checked = command(&["2"]).await.unwrap();

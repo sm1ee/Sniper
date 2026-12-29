@@ -14525,7 +14525,7 @@ mod tests {
         counts["preview"] = true.into();
         let (status, text) = it.at_once("POST", path, counts).await;
         assert_eq!(
-            (status, text.contains("\"planned\":46")),
+            (status, text.contains("\"planned\":48")),
             (200, true),
             "{text}"
         );
@@ -14536,7 +14536,7 @@ mod tests {
             assert_eq!(status, 403);
             assert_eq!(title, format!("Check inputs at http://{host}?"));
             let request = format!("GET http://{host}/search?q=shoe&sort=price");
-            let detail_is = format!("{request}\nq, sort\nAt most 46 requests, one after the other");
+            let detail_is = format!("{request}\nq, sort\nAt most 48 requests, one after the other");
             assert_eq!(detail, detail_is);
         }
         // The agent cannot say yes to that, whatever it is let to do.
@@ -14567,7 +14567,7 @@ mod tests {
         let (_, detail, ..) = card.await;
         let says = "lang: also as a path, up to /etc/passwd or win.ini\n\
                     url: also with an address at the OAST server oast.example.com, and 10 \
-                    seconds for its callbacks\nAt most 64 requests, one after the other";
+                    seconds for its callbacks\nAt most 66 requests, one after the other";
         assert!(detail.ends_with(says), "{detail}");
 
         let scope = crate::runtime::RuntimeSettingsUpdate {

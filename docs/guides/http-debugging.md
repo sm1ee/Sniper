@@ -1039,7 +1039,10 @@ the user is tried. For each value **Check** sends, one after the other:
 
 A value that reacts is asked again with other signs, and has to react in the same way
 each time. What comes back unescaped is seen in one answer. At the end the request goes
-out as it is once more, up to eight times after a reaction. Then the value is in
+out as it is once more, up to eight times after a reaction, and once in between where three
+answers in a row are the same new one. Where it gets another answer by then, as from a
+server that blocks or signs out the check, the values since are unclear and the check ends.
+A value that reacted is then in
 **Findings**, and its line in the dialog opens it. Where the two answers have different
 statuses, **Retest** works too, and a later check that finds the fault again puts
 **Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
