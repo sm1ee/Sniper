@@ -33,6 +33,8 @@ struct Print {
 }
 
 const PLACE: &str = "Source file and line in response";
+/// What a finding says of an error in one thing of a list, or beside a writer.
+pub(super) const IN_DOUBT: &str = " It stands in data, so the app may only keep it.";
 const REFUSED: &str = "A database could not run a query, and the answer has its error.";
 const TRACE: Severity = Severity::Medium;
 /// A message with the path of a file, or none.
@@ -537,6 +539,12 @@ pub(super) fn finding(
     // Where nothing failed, and nothing that was sent could have made it, a
     // person can have written it.
     let written = !failed && odd.is_none() && around.is_none();
+    // In doubt it is listed, and matters less.
+    let weighed = |severity: &Severity, detail: String, at| match written && answer.is_in_doubt(at)
+    {
+        true => (Severity::Low, format!("{detail}{IN_DOUBT}")),
+        false => (severity.clone(), detail),
+    };
     let quoted = |m: &aho_corasick::Match| match written {
         true => answer.is_quoted_or_data(m.range()) || answer.is_behind_words(m.start()),
         false => answer.was_sent(&body[m.range()]) || answer.is_in_a_link(m.start()),
@@ -585,7 +593,8 @@ pub(super) fn finding(
             ),
             None => (DATABASE, format!("{REFUSED}{sent}")),
         };
-        return shown(&Severity::Medium, title, detail, m.start(), m.len());
+        let (severity, detail) = weighed(&Severity::Medium, detail, m.start());
+        return shown(&severity, title, detail, m.start(), m.len());
     }
 
     let is_near = |text: &str| {
@@ -611,21 +620,17 @@ pub(super) fn finding(
         (print.one || found.any(|m| shows(&m))).then_some((print, first))
     })?;
     if print.title == DATABASE {
-        return shown(
-            &print.severity,
-            DATABASE,
-            REFUSED.into(),
-            m.start(),
-            m.len(),
-        );
+        let (severity, detail) = weighed(&print.severity, REFUSED.into(), m.start());
+        return shown(&severity, DATABASE, detail, m.start(), m.len());
     }
     if print.severity == TRACE {
         let detail = format!(
             "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
              and the libraries it uses."
         );
+        let (severity, detail) = weighed(&print.severity, detail, m.start());
         // What follows can be the arguments of a call: a password, for one.
-        return show(&print.severity, print.title, detail, m.start(), m.len(), 0);
+        return show(&severity, print.title, detail, m.start(), m.len(), 0);
     }
     // A trace of Java, .NET or Python says more, and is told by the caller.
     if stack_trace(body, shows).is_some() {

@@ -5162,10 +5162,9 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             return; // One finding per response is enough
         }
     }
-    let shows = |m: &regex::Match| !answer.was_sent(m.as_str());
     findings.extend(
         shown
-            .or_else(|| php_error(record, response, shows))
+            .or_else(|| php_error(record, response, &answer))
             .or_else(|| failures::place_in_code(record, response, &answer)),
     );
 }
@@ -5175,8 +5174,15 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 fn php_error(
     record: &TransactionRecord,
     response: &MessageRecord,
-    shows: impl Fn(&regex::Match) -> bool,
+    answer: &Answer,
 ) -> Option<ScannerFinding> {
+    let failed = record.status.unwrap_or(0) >= 400;
+    // Its own markup is no data, wherever an answer has it.
+    let shows = |m: &regex::Match, in_markup: bool| match (failed, in_markup) {
+        (true, _) => !answer.was_sent(m.as_str()),
+        (_, true) => !answer.is_quoted(m.range()),
+        (_, false) => !answer.is_quoted_or_data(m.range()),
+    };
     // The name of the file is any, as of one that is included. A long trace
     // stands between the message and the last line.
     static HTML: LazyLock<Regex> = LazyLock::new(|| {
@@ -5194,7 +5200,7 @@ fn php_error(
     let html = body.contains("</b>:").then(|| {
         HTML.captures_iter(body).take(100).find(|captures| {
             let m = captures.get(0).expect("whole match");
-            (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m)
+            (m.as_str().contains("</b>:  ") || begins(&m)) && shows(&m, true)
         })
     });
     let page = is_html_page_response(response);
@@ -5211,7 +5217,7 @@ fn php_error(
                 // the code of a visitor.
                 let by_itself =
                     !body[..captures.get(1).map_or(0, |it| it.start())].ends_with("PHP ");
-                (!page && by_itself || begins(&m) || is_around(&m)) && shows(&m)
+                (!page && by_itself || begins(&m) || is_around(&m)) && shows(&m, false)
             })
         })
     };
@@ -5350,13 +5356,17 @@ fn check_success_error_signatures(
     if body.is_empty() {
         return;
     }
-    let mut push = |severity: Severity, title: &str, start: usize, len: usize| {
+    let mut push = |title: &str, start: usize, len: usize| {
+        let (severity, note) = match answer.is_in_doubt(start) {
+            true => (Severity::Low, failures::IN_DOUBT),
+            false => (Severity::Medium, ""),
+        };
         let mut finding = make_finding(
             record,
             severity,
             "error",
             title,
-            "A successful response carries an error message or a stack trace. It shows file paths, code structure and the stack the application runs on.",
+            format!("A successful response carries an error message or a stack trace. It shows file paths, code structure and the stack the application runs on.{note}"),
             truncate_evidence(evidence_window(body, start, len, 0, 0), 160),
         );
         let line = response.headers.len()
@@ -5366,7 +5376,7 @@ fn check_success_error_signatures(
         findings.push(finding);
     };
     let shows = |m: &regex::Match| !answer.is_quoted_or_data(m.range());
-    if let Some(error) = php_error(record, response, shows) {
+    if let Some(error) = php_error(record, response, answer) {
         findings.push(error);
         return;
     }
@@ -5385,12 +5395,7 @@ fn check_success_error_signatures(
         _ => stack_trace(body, shows).filter(|(label, _)| *label != "Java stack trace"),
     };
     if let Some((label, m)) = trace {
-        push(
-            Severity::Medium,
-            &format!("{label} in response"),
-            m.start(),
-            m.len(),
-        );
+        push(&format!("{label} in response"), m.start(), m.len());
     }
 }
 

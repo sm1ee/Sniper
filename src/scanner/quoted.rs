@@ -12,9 +12,9 @@ use std::{
 use aho_corasick::AhoCorasick;
 
 use super::{
-    element_spans, is_api_description, is_html_page_response, javascript_or_css_response,
-    next_char_boundary, percent_decode, previous_char_boundary, response_mime_essence,
-    MOST_SEARCHED,
+    contains_ascii_ci, element_spans, is_api_description, is_html_page_response,
+    javascript_or_css_response, next_char_boundary, percent_decode, previous_char_boundary,
+    response_mime_essence, MOST_SEARCHED,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -108,8 +108,10 @@ const PROSE: &[&str] = &[
     "answer",
     "body",
     "body_html",
+    "completion",
     "description",
     "insert",
+    "prompt",
     "question",
     "summary",
     "title",
@@ -131,22 +133,22 @@ const PROSE_OF_A_WRITER: &[&str] = &[
 const WRITERS: &[&str] = &[
     "author",
     "author_id",
-    "by",
     "created_by",
     "creator",
-    "from",
-    "owner",
     "reporter",
-    "role",
     "sender",
-    "user",
-    "user_id",
-    "username",
 ];
+/// Who it is of. An answer to a sign-in names the user too, so it takes an ID
+/// beside it, or a list.
+const USERS: &[&str] = &["by", "owner", "user", "user_id", "username"];
+/// Who speaks, in a conversation with an assistant.
+const ROLES: &[&str] = &["assistant", "developer", "model", "system", "tool", "user"];
 /// What a thing that is kept is found by, and called.
-const IDS: &[&str] = &["_id", "id", "key", "uid", "uuid"];
+const IDS: &[&str] = &[
+    "_id", "check_id", "id", "key", "rule_id", "ruleid", "uid", "uuid",
+];
 const NAMES: &[&str] = &[
-    "@type", "content", "kind", "name", "object", "slug", "subject", "title",
+    "@type", "kind", "name", "object", "slug", "subject", "title",
 ];
 
 /// Fields of an object that is an answer or an error. Of those, and only if
@@ -168,29 +170,43 @@ const OF_AN_ERROR: &[&str] = &[
     "traceback",
 ];
 const OF_AN_ANSWER: &[&str] = &["code", "headers", "status", "status_code", "statuscode"];
+/// How an object says in one word that it is about a failure: its status, its
+/// level or its type. And what a list of such objects is called.
+const FAILED: &[&str] = &[
+    "danger",
+    "err",
+    "error",
+    "exception",
+    "fail",
+    "failed",
+    "failure",
+    "fatal",
+];
+const FAILURES: &[&str] = &["failed", "failures", "rejected"];
 
 /// What an object with one of these keeps: errors that somebody counts, the
-/// traffic of a browser, the cell of a notebook, a test, a job of a queue and
-/// the steps of a request.
+/// traffic of a browser, the cell of a notebook, a test and a job of a queue.
 const KEPT: &[&str] = &[
-    "attempts",
     "attemptsmade",
     "breadcrumbs",
     "culprit",
     "evalue",
-    "failed_at",
     "failedreason",
     "failuremessages",
+    "fulltitle",
+    "rawstacktrace",
+    "starteddatetime",
+    "total_occurrences",
+];
+/// The same, but a user was seen last as well: it takes two of them, or one in
+/// a list.
+const COUNTED: &[&str] = &[
+    "failed_at",
     "first_seen",
     "firstseen",
-    "fulltitle",
     "last_seen",
     "lastseen",
     "occurrences",
-    "rawstacktrace",
-    "spans",
-    "starteddatetime",
-    "total_occurrences",
 ];
 /// What a check or a hook of many got from another server.
 const GOT: &[&str] = &["response_body", "responsebody"];
@@ -234,6 +250,20 @@ const LEVELS: &[&str] = &["level", "levelname", "logger", "loglevel", "severity"
 /// What a test or a step took, and how it can end.
 const TOOK: &[&str] = &["duration", "duration_ms", "elapsed"];
 const ENDS: &[&str] = &["broken", "failed", "passed", "skipped"];
+/// What the run of a program has beside its language.
+const RAN: &[&str] = &[
+    "compile_output",
+    "exit_code",
+    "exitcode",
+    "run",
+    "run_success",
+    "runtime",
+    "signal",
+    "snippet",
+    "stderr",
+    "stdin",
+    "stdout",
+];
 /// What Node.js says of a command of its own that failed.
 const A_COMMAND: &[&str] = &["cmd", "command", "killed", "spawnargs"];
 /// The parts of a text that an editor keeps as a tree.
@@ -394,7 +424,15 @@ impl<'a> Answer<'a> {
     /// The same, or data that the answer keeps: a line of a log, a thing of a
     /// list, the run of a program, a field of a table.
     pub(super) fn is_quoted_or_data(&self, part: Range<usize>) -> bool {
-        holds(&self.quoted().data, part.start + 1) || self.is_quoted(part)
+        holds(&self.quoted().data, part.start + 1)
+            || self.is_in_doubt(part.start) && self.is_behind_words(part.start)
+            || self.is_quoted(part)
+    }
+
+    /// Whether this part stands in one thing of a list that says nothing of
+    /// itself: data, or what the server says of that one.
+    pub(super) fn is_in_doubt(&self, at: usize) -> bool {
+        holds(&self.quoted().perhaps, at + 1)
     }
 
     fn quoted(&self) -> &Quoted {
@@ -486,8 +524,8 @@ impl<'a> Answer<'a> {
     }
 
     /// Whether words of a person stand before this place in the same string of
-    /// JSON: a sentence and a new paragraph, or a backtick that is still open.
-    /// What a driver says begins with the query or the call.
+    /// JSON: a sentence and a new paragraph, a backtick that is still open, or
+    /// `If you see `. What a driver says begins with the query or the call.
     pub(super) fn is_behind_words(&self, at: usize) -> bool {
         let body = &self.response.body_preview;
         let before = &body[..at];
@@ -510,7 +548,12 @@ impl<'a> Answer<'a> {
                         .split_once(' ')
                         .is_some_and(|(word, _)| word == *verb || word == verb.to_ascii_uppercase())
                 });
-        !call && (string.matches('`').count() % 2 == 1 || string.contains(r"\n\n"))
+        !call
+            && (string.matches('`').count() % 2 == 1
+                || string.contains(r"\n\n")
+                || [" see ", " saw ", " get ", " got ", "What is "]
+                    .iter()
+                    .any(|words| string.ends_with(words)))
     }
 }
 
@@ -616,10 +659,22 @@ fn is_a_log(text: &str) -> bool {
 }
 
 /// What of an answer others wrote: texts for a reader, and data that it keeps.
+/// And what may be such data, or what the server says of one thing in a list.
 #[derive(Default)]
 struct Quoted {
     texts: Vec<Range<usize>>,
     data: Vec<Range<usize>>,
+    perhaps: Vec<Range<usize>>,
+}
+
+/// Whether a string is data that an answer keeps. `Own` is what one thing of
+/// many says of its failure.
+#[derive(Clone, Copy, PartialEq)]
+enum IsData {
+    No,
+    Own,
+    Perhaps,
+    Yes,
 }
 
 /// An object or a list of JSON that is being read.
@@ -634,13 +689,27 @@ struct Level {
     text: bool,
     found: bool,
     failed: bool,
-    /// What its own fields say: it is an answer, and it has an error.
+    /// What its own fields say: it is an answer, it has an error, and it is
+    /// about a failure.
     answer: bool,
     error: bool,
-    /// It names a writer, or has an ID and a name.
+    failing: bool,
+    class: bool,
+    /// One of these says it in words.
+    says_why: bool,
+    /// The answers to a batch of requests.
+    batch: bool,
+    /// It names a writer or a user, or has an ID, a name or a time.
     written: bool,
+    user: bool,
+    role: bool,
+    content: bool,
     id: bool,
     named: bool,
+    dated: bool,
+    /// The two fields of a problem as RFC 9457 has it.
+    title: bool,
+    detail: bool,
     /// A line of a log, the output of a program, a test, a command of the
     /// server, or what somebody keeps.
     timed: bool,
@@ -651,12 +720,17 @@ struct Level {
     /// Sentences with a place to fill in, as `Hello {name}`.
     forms: u8,
     command: bool,
+    /// The language of a program, and a sign that one ran.
+    program: bool,
+    ran: bool,
+    counted: u8,
     kept: bool,
     /// The field under which it stands, and the one that was read last.
     under: Range<usize>,
     key: Range<usize>,
-    /// Texts that a person wrote if it is no answer, and if it names a writer.
-    prose: Vec<(Range<usize>, bool)>,
+    /// Texts that a person wrote, with their field: if it is no answer, and
+    /// some of them if it names a writer.
+    prose: Vec<(Range<usize>, Range<usize>)>,
     /// Where the strings in it begin among all.
     first: usize,
 }
@@ -674,6 +748,32 @@ fn has_a_place_to_fill(text: &str) -> bool {
     text.contains('{') && text.contains(' ') && text.split('{').skip(1).any(name)
 }
 
+/// `errmsg`, `lastError`, `userErrors`.
+fn is_of_an_error(name: &str) -> bool {
+    name.len() < 40
+        && (contains_ascii_ci(name, "error")
+            || ["err", "errmsg", "err_msg"]
+                .iter()
+                .any(|it| name.eq_ignore_ascii_case(it)))
+}
+
+/// `finished_at`, `createdAt`, `lastRunTime`: when a thing that is kept was.
+fn is_a_time(name: &str) -> bool {
+    let name = name.trim_start_matches(['@', '_']);
+    // `update` and `runtime` are none.
+    let ends = |end: &str| {
+        let last = name.len().checked_sub(end.len()).and_then(|from| {
+            let last = name.get(from..)?;
+            let begins = from == 0
+                || name[..from].ends_with(['_', '-'])
+                || last.starts_with(|it: char| it.is_ascii_uppercase());
+            Some(begins && last.eq_ignore_ascii_case(end))
+        });
+        last == Some(true)
+    };
+    name == "ts" || ["at", "date", "time", "timestamp"].into_iter().any(ends)
+}
+
 /// The strings of JSON that others wrote, and the samples in the rest. It is no
 /// check of the JSON: a body that was cut off is read up to there.
 fn in_json(body: &str) -> Quoted {
@@ -685,31 +785,65 @@ fn in_json(body: &str) -> Quoted {
     let mut quoted = Quoted::default();
     // The strings whose object did not tell yet whether they are data. Those
     // that are wait for an object around them that says it failed.
-    let mut strings: Vec<(Range<usize>, bool)> = Vec::new();
-    let close = |level: Level, to, quoted: &mut Quoted, strings: &mut Vec<_>| {
+    let mut strings: Vec<(Range<usize>, IsData)> = Vec::new();
+    let close = |level: Level, to, quoted: &mut Quoted, strings: &mut Vec<(_, IsData)>| {
         let logged = level.of_many && level.timed;
+        let written = level.written || level.role && level.content;
         let kept = level.kept
-            || level.outputs == 3 && !level.command
+            || level.counted > u8::from(!level.of_many)
+            || level.outputs == 3 && !level.command && !level.says_why
+            || level.program && level.ran
             // The messages of an app, in a language.
-            || level.forms > 1
+            || level.forms > if level.error { 3 } else { 1 }
             || level.of_many && level.took && level.ended
             || logged && level.level && !level.failed;
         if kept {
             quoted.data.push(level.from..to);
         }
+        let problem = level.class || level.title && level.detail && !level.of_many;
+        let failing = level.failing || problem;
+        // Of a thing that is kept with its time, so is why it failed.
+        let is_kept = level.of_many && (level.dated || written || level.user);
+        let known = level.id && level.named && !problem;
         if kept || level.failed || level.error {
             strings.truncate(level.first);
         } else if level.answer && !level.of_many {
             let its_own = strings.split_off(level.first).into_iter();
-            strings.extend(its_own.filter(|(_, is_data)| *is_data));
-        } else if !level.list && (level.of_many || level.written || level.id && level.named) {
-            let its_own = strings[level.first..].iter_mut();
-            its_own.for_each(|(_, is_data)| *is_data = true);
+            strings.extend(its_own.filter(|(_, is_data)| *is_data != IsData::No));
+        } else if !level.list {
+            let is_data = match level.of_many {
+                true if is_kept => IsData::Yes,
+                _ if failing && known && level.dated => IsData::Yes,
+                _ if failing && known => IsData::Perhaps,
+                _ if failing => IsData::Own,
+                true if level.id && !level.batch => IsData::Yes,
+                // It can be what the server says of one of many.
+                true => IsData::Perhaps,
+                false if known => IsData::Yes,
+                false if (written || level.user && level.id) && level.content => IsData::Yes,
+                false if level.id && level.content || written || level.program => IsData::Perhaps,
+                false => IsData::No,
+            };
+            for (_, it) in &mut strings[level.first..] {
+                *it = match *it {
+                    IsData::Own if !is_kept => IsData::Own,
+                    IsData::Yes => IsData::Yes,
+                    IsData::Perhaps if is_data != IsData::Yes => IsData::Perhaps,
+                    _ => is_data,
+                };
+            }
         }
-        if !(level.answer || level.error || level.failed) {
-            let of_somebody = |by_a_writer: bool| !by_a_writer || level.written || logged;
-            let texts = level.prose.into_iter().filter(|it| of_somebody(it.1));
-            quoted.texts.extend(texts.map(|(text, _)| text));
+        for (text, field) in level.prose {
+            let of_a_thing = level.of_many && is(&field, &["question", "title"]);
+            let of_somebody = !is(&field, PROSE_OF_A_WRITER)
+                || written
+                || logged
+                || level.user && (level.id || level.of_many);
+            if !(level.failed || level.error || failing)
+                && (of_a_thing || of_somebody && !level.answer)
+            {
+                quoted.texts.push(text);
+            }
         }
     };
     let mut levels: Vec<Level> = Vec::new();
@@ -734,9 +868,15 @@ fn in_json(body: &str) -> Quoted {
                     inner.text = level.text || is(&under, OF_OTHERS);
                     inner.found = level.found
                         || is(&under, FOUND)
+                        // The steps of a request, and the tries of a learner.
+                        || (list && is(&under, &["attempts", "spans", "submissions"]))
                         // The lines of Loki, and the columns of Grafana.
                         || (list && level.list && is(&level.under, &["values"]));
                     inner.failed = level.failed || is(&under, &["error", "errors", "exception"]);
+                    inner.failing = level.list && level.failing
+                        || is(&under, FAILURES)
+                        || is_of_an_error(&body[under.clone()]);
+                    inner.batch = level.batch || is(&under, &["responses"]);
                     inner.under = under;
                 }
                 levels.push(inner);
@@ -781,14 +921,28 @@ fn in_json(body: &str) -> Quoted {
                             && second.is_ascii_digit()
                             && third.is_ascii_digit()
                             && is(&string, &["code", "status", "status_code", "statuscode"]));
+                    level.says_why |= !empty && is(&string, OF_AN_ERROR);
                     level.answer |= level.error
                         || (says
                             && (number || !is(&string, &["status"]))
                             && is(&string, OF_AN_ANSWER));
+                    level.failing |=
+                        !empty && !number && says && is_of_an_error(&body[string.clone()]);
                     level.written |= says && is(&string, WRITERS);
-                    level.id |= says && is(&string, IDS);
+                    level.user |=
+                        says && is(&string, USERS) || value == b'{' && is(&string, &["from"]);
+                    level.content |= says && is(&string, &["content", "parts"]);
+                    level.id |= says && !empty && is(&string, IDS);
                     level.named |= says && is(&string, NAMES);
+                    level.title |= says && is(&string, &["title"]);
+                    level.detail |= says && is(&string, &["detail"]);
                     level.timed |= is(&string, TIMES);
+                    level.dated |= says && is_a_time(&body[string.clone()]);
+                    level.counted = level
+                        .counted
+                        .saturating_add((!empty && is(&string, COUNTED)).into());
+                    level.ran |= is(&string, RAN)
+                        || value == b'"' && is(&string, &["code", "output", "source"]);
                     level.level |= is(&string, LEVELS);
                     level.took |= is(&string, TOOK);
                     level.kept |= is(&string, KEPT);
@@ -800,38 +954,45 @@ fn in_json(body: &str) -> Quoted {
                         quoted.data.push(string.clone());
                     }
                     level.key = string;
-                } else if level.text || is(&level.key, OF_OTHERS) {
-                    quoted.texts.push(string);
-                } else if level.found
-                    || is(&level.key, FOUND)
+                } else if level.text
+                    || is(&level.key, OF_OTHERS)
                     || level.of_many && is(&level.key, GOT)
                 {
+                    quoted.texts.push(string);
+                } else if level.found || is(&level.key, FOUND) {
                     quoted.data.push(string);
                 } else {
+                    let said = &body[string.clone()];
+                    let is_field = |names: &[&str]| is(&level.key, names);
                     level.kept |= is(&string, &["stdout", "stderr"])
-                        || (is(&level.key, &["lang", "language"])
-                            && PROGRAMS.iter().any(|it| {
-                                let name = &body.as_bytes()[string.clone()];
-                                name.get(..it.len())
-                                    .is_some_and(|name| name.eq_ignore_ascii_case(it.as_bytes()))
-                            }))
-                        || (is(&level.key, &["type", "_type", "nodetype"])
-                            && (is(&string, PARTS_OF_A_TEXT)
-                                || body[string.clone()].starts_with("rich_text_")));
+                        || is_field(&["type", "_type", "nodetype"])
+                            && (is(&string, PARTS_OF_A_TEXT) || said.starts_with("rich_text_"));
+                    level.program |= is_field(&["lang", "language"])
+                        && PROGRAMS.iter().any(|it| {
+                            let name = said.as_bytes().get(..it.len());
+                            name.is_some_and(|name| name.eq_ignore_ascii_case(it.as_bytes()))
+                        });
+                    level.role |= is_field(&["role"]) && is(&string, ROLES);
+                    // `SequelizeDatabaseError` is what an error calls itself.
+                    level.class |= is_field(&["name"])
+                        && !said.contains(' ')
+                        && (said.ends_with("Error") || said.ends_with("Exception"));
+                    level.failing |= !level.list && is(&string, FAILED);
                     level.ended |= is(&string, ENDS);
                     level.forms = level
                         .forms
                         .saturating_add(has_a_place_to_fill(&body[string.clone()]).into());
                     in_samples(body, string.clone(), &mut quoted.texts);
-                    if is(&level.key, PROSE) {
-                        level.prose.push((string.clone(), false));
-                    } else if is(&level.key, PROSE_OF_A_WRITER) {
-                        level.prose.push((string.clone(), true));
+                    if is(&level.key, PROSE) || is(&level.key, PROSE_OF_A_WRITER) {
+                        level.prose.push((string.clone(), level.key.clone()));
                     }
                     // No error is shorter.
                     if string.len() > 17 {
-                        let logged = is_a_log(&body[string.clone()]);
-                        strings.push((string, logged));
+                        let is_data = match is_a_log(&body[string.clone()]) {
+                            true => IsData::Yes,
+                            false => IsData::No,
+                        };
+                        strings.push((string, is_data));
                     }
                 }
             }
@@ -842,8 +1003,13 @@ fn in_json(body: &str) -> Quoted {
     while let Some(level) = levels.pop() {
         close(level, body.len(), &mut quoted, &mut strings);
     }
-    let data = strings.into_iter().filter(|(_, is_data)| *is_data);
-    quoted.data.extend(data.map(|(string, _)| string));
+    for (string, is_data) in strings {
+        match is_data {
+            IsData::Yes => quoted.data.push(string),
+            IsData::Perhaps => quoted.perhaps.push(string),
+            IsData::Own | IsData::No => {}
+        }
+    }
     quoted.texts = joined(quoted.texts);
     quoted.data = joined(quoted.data);
     quoted
@@ -895,7 +1061,7 @@ fn in_samples(body: &str, string: Range<usize>, spans: &mut Vec<Range<usize>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::{scan_transaction, ScannerConfig};
+    use crate::scanner::{scan_transaction, ScannerConfig, ScannerFinding, Severity};
     use serde_json::json;
 
     const JAVA: &str = "java.lang.NullPointerException: x\n\tat com.example.Shop.pay(Shop.java:15)\n\tat com.example.Shop.main(Shop.java:36)\n";
@@ -907,6 +1073,17 @@ mod tests {
 
     /// The errors, the traces and the source code that an answer is listed with.
     fn listed(host: &str, status: u16, path: &str, kind: &str, body: &str) -> Vec<String> {
+        let found = findings(host, status, path, kind, body).into_iter();
+        found.map(|it| it.title).collect()
+    }
+
+    fn findings(
+        host: &str,
+        status: u16,
+        path: &str,
+        kind: &str,
+        body: &str,
+    ) -> Vec<ScannerFinding> {
         let answer = json!({
             "headers": [{ "name": "Content-Type", "value": kind }],
             "body_preview": body, "content_type": kind,
@@ -928,7 +1105,6 @@ mod tests {
         scan_transaction(&record, &ScannerConfig::default())
             .into_iter()
             .filter(|it| it.category == "error" || it.title.contains("source code"))
-            .map(|it| it.title)
             .collect()
     }
 
@@ -1083,15 +1259,53 @@ mod tests {
             // The things of a list, one that has an ID and a name, and one of
             // somebody, whatever the field of the text is called.
             ("/items", json, json!({ "success": true, "errors": [], "data": [{ "id": 7, "notes": JAVA }] }).to_string()),
-            ("/items", json, json!({ "code": 0, "data": { "rows": [{ "a": { "b": { "seen": NODE } } }] } }).to_string()),
+            ("/items", json, json!({ "code": 0, "data": { "rows": [{ "id": 7, "a": { "b": { "seen": NODE } } }] } }).to_string()),
             ("/cards/7", json, json!({ "id": "7", "name": "Pay", "desc": NODE }).to_string()),
-            ("/chat/7", json, json!({ "posts": { "a": { "user_id": 7, "parts": [PYTHON] } } }).to_string()),
+            ("/chat/7", json, json!({ "posts": { "a": { "id": "a", "user_id": 7, "parts": [PYTHON] } } }).to_string()),
             ("/v1/item", json, json!({ "data": { "item": { "name": "Mug", "description": "Warning: Undefined variable $cup in /home/ann/morning.php on line 7" } } }).to_string()),
         ] {
             assert_eq!(listed("example.com", 200, path, kind, &body), [""; 0], "{path} {body}");
         }
+        // A job, a run and a message that are kept with their time or writer,
+        // though they failed.
+        for body in [
+            json!({ "id": 7, "name": "Import", "status": "failed", "finished_at": ago, "output": JAVA }),
+            json!({ "runs": [{ "id": 7, "status": "failed", "started_at": ago, "note": PYTHON }, { "id": 6, "status": "done" }] }),
+            json!({ "checks": [{ "checkedAt": ago, "ok": true, "lastError": { "text": NODE } }] }),
+            json!({ "turns": [{ "role": "user", "content": PYTHON }] }),
+            json!({ "threads": [{ "user": "ann", "message": MYSQL }] }),
+            json!({ "attempts": [{ "query": "SELECT nmae", "ok": false, "error": MYSQL }] }),
+        ] {
+            let body = body.to_string();
+            assert_eq!(
+                listed("example.com", 200, "/a", json, &body),
+                [""; 0],
+                "{body}"
+            );
+        }
         // The nearest answers that are the server's own.
         for (kind, body) in [
+            // It failed, whatever else it says: a count, the language of the
+            // page, who asked.
+            (json, json!({ "success": false, "error": MYSQL, "attempts": 2 }).to_string()),
+            (json, json!({ "attempts": 2, "result": { "success": false, "error": MYSQL } }).to_string()),
+            (json, json!({ "error": MYSQL, "spans": [] }).to_string()),
+            (json, json!({ "error": NODE, "last_seen": null }).to_string()),
+            (json, json!({ "error": NODE, "last_seen": ago }).to_string()),
+            (json, json!({ "lang": "java", "error": JAVA }).to_string()),
+            (json, json!({ "user": "ann", "message": MYSQL }).to_string()),
+            (json, json!({ "from": "2026-12-01", "to": "2026-12-24", "message": MYSQL }).to_string()),
+            (json, json!({ "user_id": 7, "owner": "ann", "detail": JAVA }).to_string()),
+            (json, json!({ "by": "name", "msg": MYSQL }).to_string()),
+            // One of a list that failed.
+            (json, json!({ "messages": [{ "type": "error", "text": MYSQL }] }).to_string()),
+            (json, json!({ "results": [{ "row": 7, "status": "failed", "reason": MYSQL }] }).to_string()),
+            (json, json!({ "results": [{ "id": 7, "errmsg": MYSQL }, { "id": 8 }] }).to_string()),
+            (json, json!({ "data": { "pay": { "userErrors": [{ "field": "id", "message": MYSQL }] } } }).to_string()),
+            (json, json!({ "failed": [{ "id": 7, "why": JAVA }] }).to_string()),
+            (json, json!({ "title": "Pay", "detail": MYSQL, "id": 7 }).to_string()),
+            (json, json!({ "name": "SequelizeDatabaseError", "id": 7, "text": MYSQL }).to_string()),
+            (json, json!([{ "command": "insert", "data": "<br />\n<b>Warning</b>:  Undefined variable $a in <b>/srv/shop/a.php</b> on line <b>7</b><br />\n" }]).to_string()),
             (json, json!({ "content": text(PYTHON), "isError": true }).to_string()),
             (json, json!({ "timestamp": ago, "message": JAVA }).to_string()),
             (json, json!({ "lang": "en", "message": PYTHON }).to_string()),
@@ -1120,6 +1334,37 @@ mod tests {
             let found = listed("example.com", 200, "/a", kind, &body);
             assert_eq!(found.len(), 1, "{body}: {found:?}");
         }
+    }
+
+    /// One of a list that says nothing of itself: data, or what the server says
+    /// of that one. It is listed, and matters less.
+    #[test]
+    fn an_error_in_one_thing_of_a_list_is_listed_a_step_lower() {
+        const IN_DOUBT: &str = "It stands in data, so the app may only keep it.";
+        for body in [
+            json!({ "code": 0, "data": { "rows": [{ "a": { "b": { "seen": NODE } } }] } }),
+            json!({ "responses": [{ "id": "7", "body": { "message": MYSQL } }] }),
+            json!({ "id": 7, "name": "Import", "error_msg": MYSQL }),
+            json!([{ "command": "alert", "text": MYSQL }]),
+        ] {
+            let body = body.to_string();
+            let found = findings("example.com", 200, "/a", "application/json", &body);
+            let [it] = &found[..] else {
+                panic!("{body}: {found:?}")
+            };
+            assert!(it.severity == Severity::Low, "{body}: {found:?}");
+            assert!(it.detail.ends_with(IN_DOUBT), "{body}: {found:?}");
+            // Where the answer failed, nothing is in doubt.
+            let found = findings("example.com", 500, "/a", "application/json", &body);
+            assert!(!found[0].detail.contains(IN_DOUBT), "{body}: {found:?}");
+        }
+        // Words of a person before it.
+        let body = json!({ "docs": [{ "text": format!("If you see {MYSQL}, then quote it.") }] });
+        let body = body.to_string();
+        assert_eq!(
+            listed("example.com", 200, "/a", "application/json", &body),
+            [""; 0]
+        );
     }
 
     #[test]
