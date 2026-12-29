@@ -3,11 +3,12 @@
 //! whether that page reads the answer. So a signed-in GET goes out as such a page
 //! would send it, with the origins that a check of them often lets through. One
 //! that is allowed counts only where a browser sends the cookie from there, and
-//! where the answer has what nobody gets who is signed out.
+//! where the answer has what nobody gets who is signed out. An answer that is a
+//! script needs no such word: any page runs it.
 
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use axum::{
@@ -17,6 +18,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -35,7 +37,7 @@ use crate::{
     at_once::AtOnceRequest,
     model::{EditableRequest, HeaderRecord, TransactionRecord, OTHER_SITE_NOTE},
     recheck::{self, is_cut, FindingCheck, Shows},
-    response_changes::is_random,
+    response_changes::{is_random, text},
     scanner::{origin_is_same_site, ScannerFinding, Severity, AGENT_RULE_PREFIX},
     service_map_auth::{credentials as scheme_of, has_key_in_url, signs_in},
     session::SessionContext,
@@ -142,6 +144,118 @@ fn allows(answer: &TransactionRecord, origin: &str) -> bool {
         is_it && all.next().is_none()
     };
     says("access-control-allow-origin", origin) && says("access-control-allow-credentials", "true")
+}
+
+/// What a page has of an answer that it runs as a script.
+#[derive(Clone, Debug, PartialEq)]
+enum Script {
+    /// It calls this function of the page.
+    Calls(String),
+    /// It leaves the data in this variable.
+    Sets(String),
+}
+
+impl Script {
+    /// What a script does first, if a page gets something by it.
+    fn of(body: &str) -> Option<Self> {
+        static FIRST: LazyLock<Regex> = LazyLock::new(|| {
+            let first = r#"(?sx)^(?:\s|\u{feff}|;|/\*.*?\*/|//[^\n]*\n|(?:"use\ strict"|'use\ strict');?)*
+                (?:typeof\s+[\w$.]+\s*===?\s*["']function["']\s*&&\s*)?
+                (?:
+                    (?:var|let|const)\s+(?P<new>[\w$]+)\s*=\s*(?:[\[{"']|JSON\.parse)
+                    | (?P<old>[A-Za-z_$][\w$]*(?:\.[\w$]+|\["?\w+"?\])*)\s*(?:
+                        (?P<calls>\()\s*[\[{"']
+                        | =\s*(?:[\[{"']|JSON\.parse)
+                    )
+                )"#;
+            Regex::new(first).expect("a valid pattern")
+        });
+        let first = FIRST.captures(body)?;
+        let name = first
+            .name("new")
+            .or(first.name("old"))?
+            .as_str()
+            .to_string();
+        Some(match first.name("calls") {
+            Some(_) => Self::Calls(name),
+            None => Self::Sets(name),
+        })
+    }
+
+    /// The same of an answer that a browser lets a page of another site run.
+    fn in_answer(answer: &TransactionRecord, is_same_site: bool) -> Option<Self> {
+        let response = answer.response.as_ref()?;
+        let header = |name: &str| {
+            response
+                .header_value(name)
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let kind = header("content-type");
+        let kind = kind.split(';').next().unwrap_or_default().trim();
+        let is_kept_out = match header("x-content-type-options").trim() {
+            "nosniff" => !kind.ends_with("javascript") && !kind.ends_with("ecmascript"),
+            _ => {
+                kind == "text/csv"
+                    || ["image/", "audio/", "video/"]
+                        .iter()
+                        .any(|it| kind.starts_with(it))
+            }
+        };
+        let is_kept_out = is_kept_out
+            || match header("cross-origin-resource-policy").trim() {
+                "same-origin" => true,
+                "same-site" => !is_same_site,
+                _ => false,
+            };
+        if is_kept_out || !matches!(answer.status, Some(200..=299)) {
+            return None;
+        }
+        Self::of(&text(Some(response))?)
+    }
+
+    fn says(&self) -> String {
+        match self {
+            Self::Calls(name) => format!("as a script it calls {name}"),
+            Self::Sets(name) => format!("as a script it sets {name}"),
+        }
+    }
+}
+
+/// A text of an answer that the one signed out lacks, to know it by: the name of
+/// a field before a value of the person's.
+fn only_in(answer: &TransactionRecord, nobody: &TransactionRecord) -> Option<String> {
+    static NAMES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"["']?[A-Za-z_]\w*["']?\s*:"#).expect("a valid pattern"));
+    static WORDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\w@.-]{3,}").expect("a valid pattern"));
+    let (has, lacks) = (
+        text(answer.response.as_ref())?,
+        text(nobody.response.as_ref()),
+    );
+    let lacks = lacks.unwrap_or_default();
+    let mut all = NAMES.find_iter(&has).chain(WORDS.find_iter(&has));
+    let one = all.find(|it| !lacks.contains(it.as_str()))?;
+    Some(one.as_str().to_string())
+}
+
+/// How a page of another site gets at the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// It asks for it, and the server has to allow its origin.
+    Reads,
+    /// It runs it, and nobody has to allow that.
+    Runs,
+}
+
+/// What a page of this origin gets by an answer, in words behind "can read this
+/// answer with the person's cookies: ".
+fn gets(how: How, answer: &TransactionRecord, origin: &Origin) -> Option<String> {
+    match how {
+        How::Reads => allows(answer, &origin.value)
+            .then(|| format!("it allows {} with credentials", origin.value)),
+        How::Runs => Script::in_answer(answer, origin.is_same_site).map(|it| it.says()),
+    }
 }
 
 // ── The cookies ──
@@ -312,8 +426,13 @@ const OF_ITS_KIND: [&str; 7] = [
     "alt-used",
 ];
 
-/// Whether a parameter has what a page of another site does not know.
+/// Whether a parameter has what a page of another site does not know. What a
+/// page calls its function is its own word.
 fn is_secret(name: &str, value: &str) -> bool {
+    let is_callback = name.to_ascii_lowercase().contains("callback") || name == "jsonp";
+    if is_callback {
+        return false;
+    }
     is_against_forgery(name)
         || has_key_in_url(&format!("/?{name}={value}"))
         || is_random(value) && Uuid::parse_str(value).is_err()
@@ -323,6 +442,7 @@ fn is_secret(name: &str, value: &str) -> bool {
 /// cookies that `has` lets through, and what it has to do without.
 fn sent_from(
     asks: &EditableRequest,
+    how: How,
     origin: &Origin,
     has: impl Fn(&str) -> bool,
 ) -> (EditableRequest, Vec<String>) {
@@ -355,7 +475,9 @@ fn sent_from(
         let name = name.to_string();
         request.headers.push(HeaderRecord { name, value });
     };
-    add("Origin", origin.value.clone());
+    if how == How::Reads {
+        add("Origin", origin.value.clone());
+    }
     if origin.value != "null" {
         add("Referer", format!("{}/", origin.value));
     }
@@ -366,8 +488,12 @@ fn sent_from(
             "cross-site"
         };
         add("Sec-Fetch-Site", site.to_string());
-        add("Sec-Fetch-Mode", "cors".to_string());
-        add("Sec-Fetch-Dest", "empty".to_string());
+        let (mode, dest) = match how {
+            How::Reads => ("cors", "empty"),
+            How::Runs => ("no-cors", "script"),
+        };
+        add("Sec-Fetch-Mode", mode.to_string());
+        add("Sec-Fetch-Dest", dest.to_string());
     }
     if let Some((path, query)) = asks.path.split_once('?') {
         let pairs = query.split('&').filter(|pair| {
@@ -406,6 +532,8 @@ pub(crate) struct Plan {
     sign_in: Option<String>,
     origins: Vec<Origin>,
     cookies: Vec<Cookie>,
+    /// Whether the captured answer is a script that any page can run.
+    is_script: bool,
 }
 
 /// Why a request is of no use to a page of another site: a browser sends
@@ -460,6 +588,7 @@ impl TryOtherSite {
         Ok(Plan {
             origins: origins(own.as_ref().unwrap_or(&to), &to),
             cookies: cookies(session, &request.request).await,
+            is_script: Script::in_answer(&captured, false).is_some(),
             number: captured.sequence,
             place,
             request,
@@ -476,10 +605,10 @@ impl Plan {
     }
 
     /// The most requests that go out: it as it is first and last, once signed
-    /// out, one for each origin, and one more without the cookies that a browser
-    /// holds back.
+    /// out, one for each origin and one as a script, and one more without the
+    /// cookies that a browser holds back.
     pub(crate) fn sends(&self) -> usize {
-        self.origins.len() + 4
+        self.origins.len() + usize::from(self.is_script) + 4
     }
 }
 
@@ -607,10 +736,11 @@ impl Run {
 
     async fn send_from(
         &mut self,
+        how: How,
         origin: &Origin,
         has: impl Fn(&str) -> bool,
     ) -> Result<(Row, Vec<String>), Ended> {
-        let (request, without) = sent_from(&self.plan.request.request, origin, has);
+        let (request, without) = sent_from(&self.plan.request.request, how, origin, has);
         Ok((self.send(request).await?, without))
     }
 
@@ -628,19 +758,26 @@ impl Run {
             return Ok(Said::new(Came::NotFound, SAME).by(&nobody));
         }
         let origins = self.plan.origins.clone();
-        let mut allowed = None;
-        for origin in &origins {
-            let (row, without) = self.send_from(origin, |_| true).await?;
-            if allows(&row, &origin.value) {
-                allowed = Some((origin, row, without));
+        let script = origins.iter().take(usize::from(self.plan.is_script));
+        let script = script.map(|origin| (How::Runs, origin));
+        let tries = script.chain(origins.iter().map(|origin| (How::Reads, origin)));
+        let mut found = None;
+        for (how, origin) in tries {
+            let (row, without) = self.send_from(how, origin, |_| true).await?;
+            let Some(got) = gets(how, &row, origin) else {
+                continue;
+            };
+            // It is a script for everybody, and may have nothing in it.
+            let is_nobodys = how == How::Runs
+                && judged([&nobody, &nobody], &row, false).await.0 == Verdict::Same;
+            if !is_nobodys {
+                found = Some((how, origin, row, without, got));
                 break;
             }
         }
-        let Some((mut origin, mut row, mut without)) = allowed else {
-            let says = format!(
-                "None of {} origins of another site is allowed.",
-                origins.len()
-            );
+        let Some((how, mut origin, mut row, mut without, mut got)) = found else {
+            let count = origins.len();
+            let says = format!("None of {count} origins of another site is allowed.");
             return Ok(Said::new(Came::NotFound, says));
         };
         let signs_in = self.plan.cookies.iter().filter(|it| it.signs_in);
@@ -658,14 +795,15 @@ impl Run {
             left.retain(|it| !kept.contains(&it.name));
             let mut is_enough = false;
             if !left.is_empty() {
-                let (its, _) = self.send_from(origin, |name| !kept.contains(name)).await?;
+                let has = |name: &str| !kept.contains(name);
+                let (its, _) = self.send_from(how, origin, has).await?;
                 let is_same = judged([&first, &first], &its, false).await.0 == Verdict::Same;
-                is_enough = is_same && allows(&its, &origin.value);
+                is_enough = is_same && gets(how, &its, origin).is_some();
                 row = if is_enough { its } else { row };
             }
             if !is_enough {
                 let says = held.says().unwrap_or_default();
-                let says = format!("It allows {} with credentials.{says}", origin.value);
+                let says = format!("{}.{says}", capital(&got));
                 let said = Said::new(Came::NotFound, says).by(&row);
                 let below = origins.iter().find(|it| it.is_same_site);
                 // The ones before it were all refused where a page over http is
@@ -673,11 +811,11 @@ impl Run {
                 let Some(below) = below.filter(|_| origin.whose != Whose::Http) else {
                     return Ok(said);
                 };
-                (row, without) = self.send_from(below, |_| true).await?;
-                if !allows(&row, &below.value) {
+                (row, without) = self.send_from(how, below, |_| true).await?;
+                let Some(its) = gets(how, &row, below) else {
                     return Ok(said);
-                }
-                (origin, left) = (below, vec![held]);
+                };
+                (origin, got, left) = (below, its, vec![held]);
             }
         }
         let last = match self.send_as_it_is().await? {
@@ -691,12 +829,12 @@ impl Run {
             status: nobody.status,
             ..AccessAnswer::default()
         });
-        let allows = format!("It allows {} with credentials", origin.value);
+        let gets = capital(&got);
         if !is_kept {
             let says = match (verdict, why) {
                 (Verdict::Same, _) => SAME.to_string(),
-                (_, Some(why)) => format!("{allows}. Signed out: {why}."),
-                (_, None) => format!("{allows}. Signed out the answer is {}.", status(&nobody)),
+                (_, Some(why)) => format!("{gets}. Signed out: {why}."),
+                (_, None) => format!("{gets}. Signed out the answer is {}.", status(&nobody)),
             };
             let came = match verdict {
                 Verdict::Same => Came::NotFound,
@@ -711,7 +849,7 @@ impl Run {
                 false => format!("answers {}", status(&row)),
             };
             let why = why.map_or(String::new(), |why| format!(": {why}"));
-            let mut says = format!("{allows}, and {answers} there{why}.");
+            let mut says = format!("{gets}, and {answers} there{why}.");
             if !without.is_empty() {
                 let without = without.join(", ");
                 says += &format!(" It went without {without}, which a page of another site does not send by itself.");
@@ -726,25 +864,33 @@ impl Run {
             (_, None) => Severity::High,
         };
         let says = format!(
-            "{page} can read this answer with the person's cookies: it allows {} with credentials.{}",
-            origin.value,
+            "{page} can read this answer with the person's cookies: {got}.{}",
             open.and_then(|it| it.says()).unwrap_or_default(),
         );
-        let header = |name: &str, value: &str| Shows::Header {
-            name: name.to_string(),
-            value: value.to_string(),
+        let (control, shows, evidence) = match how {
+            How::Reads => {
+                let header = |name: &str, value: &str| Shows::Header {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                };
+                let shows = vec![
+                    Shows::Status(row.status.unwrap_or_default()),
+                    header("Access-Control-Allow-Origin", &origin.value),
+                    header("Access-Control-Allow-Credentials", "true"),
+                ];
+                let evidence = format!("Access-Control-Allow-Origin: {}", origin.value);
+                (first.id, shows, evidence)
+            }
+            How::Runs => {
+                let text = only_in(&row, &nobody).unwrap_or_default();
+                (nobody.id, vec![Shows::Text(text.clone())], text)
+            }
         };
-        let shows = vec![
-            Shows::Status(row.status.unwrap_or_default()),
-            header("Access-Control-Allow-Origin", &origin.value),
-            header("Access-Control-Allow-Credentials", "true"),
-        ];
-        let evidence = format!("Access-Control-Allow-Origin: {}", origin.value);
         let title = format!("{page} can read this answer");
         let mut said = Said::new(Came::Found, says.clone()).by(&row);
         said.found = Some(Found {
             finding: self.finding(title, severity, says, evidence, &row),
-            control: first.id,
+            control,
             shows,
             row,
         });
@@ -830,6 +976,11 @@ impl Run {
             finding,
         })
     }
+}
+
+fn capital(says: &str) -> String {
+    let (first, rest) = says.split_at(says.len().min(1));
+    first.to_ascii_uppercase() + rest
 }
 
 fn status(record: &TransactionRecord) -> String {

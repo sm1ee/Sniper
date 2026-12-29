@@ -921,6 +921,12 @@ It is found when the answer allows that origin and credentials, is the person's 
 is not given to who is signed out. The finding can be retested. A subdomain and a page
 over http are Low.
 
+Any page can run a script, whoever allows its origin. An answer that calls a function,
+as JSONP does, or that sets a variable, as in `var user = {…}`, is therefore asked for as
+a script too. It counts for nothing where a browser would not run it: with
+`X-Content-Type-Options: nosniff` and a type such as JSON, or with
+`Cross-Origin-Resource-Policy`.
+
 A browser has to send the cookie, too. Sniper reads that from its `Set-Cookie` in HTTP
 history: with `SameSite=Lax`, `Strict` or none, or `Partitioned`, a browser does not send
 it from another site, and at most a subdomain is left. When HTTP history has no

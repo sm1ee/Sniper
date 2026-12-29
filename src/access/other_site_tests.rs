@@ -82,6 +82,7 @@ fn host_of(origin: &str) -> &str {
 
 struct Site {
     app: App,
+    shop: Shop,
 }
 
 impl Site {
@@ -108,16 +109,26 @@ impl Site {
             ..Default::default()
         };
         app.session.runtime.update(update).await.unwrap();
-        Self { app }
+        Self { app, shop }
     }
 
     /// Puts a request of a browser in History, with the cookie that its answer
     /// sets.
     async fn captured(&self, path: &str, sent: &[(&'static str, &str)], set: Option<&str>) -> Uuid {
-        let message = |pairs: &[(&'static str, &str)]| {
-            MessageRecord::from_headers_and_body(&headers(pairs), &[], 0)
+        let sent = headers(sent);
+        let asked = Asked {
+            headers: &sent,
+            path,
+            count: 0,
         };
-        let set: Vec<_> = set.iter().map(|it| ("set-cookie", *it)).collect();
+        let (mut answer, body) = (self.shop)(&asked).into_parts();
+        if let Some(set) = set {
+            answer.headers.insert("set-cookie", set.parse().unwrap());
+        }
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let message = |headers: &HeaderMap, body: &[u8]| {
+            MessageRecord::from_headers_and_body(headers, body, body.len())
+        };
         let record = TransactionRecord::http(
             Utc::now(),
             "GET".to_string(),
@@ -126,8 +137,8 @@ impl Site {
             path.to_string(),
             Some(200),
             1,
-            message(sent),
-            Some(message(&set)),
+            message(&sent, &[]),
+            Some(message(&answer.headers, &body)),
             Vec::new(),
             None,
             None,
@@ -174,6 +185,19 @@ impl Site {
         assert_eq!(listed, answer["came"] == "found", "{answer}");
         assert_eq!(listed, !self.findings().await.is_empty(), "{answer}");
         answer
+    }
+
+    /// What Retest says of a finding.
+    async fn retested(&self, finding: Uuid) -> Value {
+        let routes = crate::recheck::routes().with_state(Arc::clone(&self.app.state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+        let session = self.app.session.id();
+        let url = format!("http://{at}/api/findings/{finding}/retest?session_id={session}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let answer = client.post(url).send().await.unwrap().text().await.unwrap();
+        serde_json::from_str(&answer).unwrap_or(Value::String(answer))
     }
 
     async fn findings(&self) -> Vec<ScannerFinding> {
@@ -742,6 +766,7 @@ fn the_request_of_a_page_of_another_site() {
     let path = "/api/me?csrf=9f8e7d6c&id=7&access_token=3f9a8b7c6d5e4f3a2b1c&u=0b0e7f9e-6d0f-4d25-9a39-0a7b1c1b2d3e";
     let (went, without) = sent_from(
         &request(path, &sent),
+        How::Reads,
         &from("https://k.example.net", false),
         |_| true,
     );
@@ -771,9 +796,12 @@ fn the_request_of_a_page_of_another_site() {
     ];
     assert_eq!(lines(&went), expected);
     // A cookie that stays, and a frame that has no address to name.
-    let (went, _) = sent_from(&request("/", &sent), &from("null", false), |name| {
-        name != "sid"
-    });
+    let (went, _) = sent_from(
+        &request("/", &sent),
+        How::Reads,
+        &from("null", false),
+        |name| name != "sid",
+    );
     let all = lines(&went);
     assert!(
         all.contains(&"cookie: theme=dark".to_string())
@@ -783,15 +811,222 @@ fn the_request_of_a_page_of_another_site() {
     // Over http a browser says nothing of the site.
     let mut plain = request("/", &sent[..1]);
     plain.scheme = "http".to_string();
-    let (went, without) = sent_from(&plain, &from("http://k.example.com", true), |_| true);
+    let (went, without) = sent_from(
+        &plain,
+        How::Reads,
+        &from("http://k.example.com", true),
+        |_| true,
+    );
     assert_eq!(went.path, "/");
     assert!(without.is_empty() && !lines(&went).iter().any(|it| it.starts_with("sec-")));
     let (went, _) = sent_from(
         &request("/", &sent),
+        How::Reads,
         &from("https://k.example.com", true),
         |_| true,
     );
     assert!(lines(&went).contains(&"sec-fetch-site: same-site".to_string()));
+    // A script has no origin, and calls what the page says.
+    let path = "/me.js?callback=k3f9a8b7c6d5e4f3a2b1c0d9e8";
+    let from = from("https://k.example.net", false);
+    let (went, _) = sent_from(&request(path, &sent), How::Runs, &from, |_| true);
+    let expected = [
+        "referer: https://k.example.net/",
+        "sec-fetch-site: cross-site",
+        "sec-fetch-mode: no-cors",
+        "sec-fetch-dest: script",
+    ];
+    assert_eq!(
+        (&*went.path, &lines(&went)[5..]),
+        (path, &expected.map(String::from)[..])
+    );
+}
+
+#[test]
+fn what_a_page_gets_by_a_script() {
+    use Script::*;
+    let (calls, sets) = (
+        |it: &str| Some(Calls(it.into())),
+        |it: &str| Some(Sets(it.into())),
+    );
+    for (body, expected) in [
+        ("onSession({\"id\":1})", calls("onSession")),
+        ("/**/ typeof cb === 'function' && cb([1]);", calls("cb")),
+        (
+            "\u{feff}// made at noon\nshop.api.done( {id:1} );",
+            calls("shop.api.done"),
+        ),
+        ("var user = {\"id\":1};", sets("user")),
+        (
+            "\"use strict\";\nwindow.__USER__={id:1}",
+            sets("window.__USER__"),
+        ),
+        ("/* a\n b */ const me = JSON.parse('{}')", sets("me")),
+        ("window[\"me\"] = [1]", sets("window[\"me\"]")),
+        ("token = 'abc'", sets("token")),
+        // It has nothing in it, or is no script at all.
+        ("onSession(null)", None),
+        ("onSession()", None),
+        ("{\"id\":1}", None),
+        ("[{\"id\":1}]", None),
+        (")]}',\n{\"id\":1}", None),
+        ("for(;;);{\"id\":1}", None),
+        ("<p>user = [1]</p>", None),
+        ("Hello Ada (you)", None),
+        // Nothing gets out of a function.
+        ("(function(){var user={id:1}})()", None),
+        ("import {a} from './a.js'", None),
+        ("", None),
+    ] {
+        assert_eq!(Script::of(body), expected, "{body}");
+    }
+}
+
+/// A script with the session, for who is signed in.
+fn session(asked: &Asked, kind: &str, more: &[(&'static str, &str)]) -> Response {
+    let mut all = headers(more);
+    all.insert("content-type", kind.parse().unwrap());
+    let body = match asked.is_in() {
+        true => r#"/**/onSession({"id":1042,"email":"ada@example.com"});"#,
+        false => "/**/onSession(null);",
+    };
+    (all, body).into_response()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_with_the_data_of_the_person() {
+    const JS: &str = "text/javascript";
+    const COUNT: &str = "None of 6 origins of another site is allowed.";
+    let calls =
+        "Any site can read this answer with the person's cookies: as a script it calls onSession.";
+    let lax = " The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
+    let below = calls.replace("Any site", "A page on another subdomain") + lax;
+    let table: [(&str, Shop, &str, Option<&str>, &str); 12] = [
+        (
+            "it calls a function",
+            |it| session(it, JS, &[]),
+            NONE,
+            Some("high"),
+            calls,
+        ),
+        (
+            "a cookie that stays",
+            |it| session(it, JS, &[]),
+            LAX,
+            Some("low"),
+            &below,
+        ),
+        // Chrome runs what does not say that it is something else.
+        (
+            "a type that is no script",
+            |it| session(it, "application/json", &[]),
+            NONE,
+            Some("high"),
+            calls,
+        ),
+        (
+            "it leaves a value",
+            |it| match it.is_in() {
+                true => "var user = {\"email\":\"ada@example.com\"};".into_response(),
+                false => "var user = {\"email\":\"\"};".into_response(),
+            },
+            NONE,
+            Some("high"),
+            "Any site can read this answer with the person's cookies: as a script it sets user.",
+        ),
+        // The ways to be wrong.
+        (
+            "a script that all may see",
+            |_| "var shop = {\"stores\":[\"Leeds\"]};".into_response(),
+            NONE,
+            None,
+            "The answer is the same signed out.",
+        ),
+        (
+            "a type that a browser does not run",
+            |it| {
+                session(
+                    it,
+                    "application/json",
+                    &[("x-content-type-options", "nosniff")],
+                )
+            },
+            NONE,
+            None,
+            COUNT,
+        ),
+        (
+            "a script of the same origin alone",
+            |it| session(it, JS, &[("cross-origin-resource-policy", "same-origin")]),
+            NONE,
+            None,
+            COUNT,
+        ),
+        (
+            "a script of the same site alone",
+            |it| session(it, JS, &[("cross-origin-resource-policy", "same-site")]),
+            NONE,
+            None,
+            COUNT,
+        ),
+        (
+            "it looks where a request comes from",
+            |it| match it.header("referer") {
+                "" | "http://app.example.com/" => session(it, JS, &[]),
+                _ => StatusCode::FORBIDDEN.into_response(),
+            },
+            NONE,
+            None,
+            COUNT,
+        ),
+        (
+            "another site gets what nobody gets",
+            |it| match it.header("referer") {
+                "" | "http://app.example.com/" => session(it, JS, &[]),
+                _ => "/**/onSession(null);".into_response(),
+            },
+            NONE,
+            None,
+            COUNT,
+        ),
+        (
+            "another site gets somebody else",
+            |it| match it.header("referer") {
+                "" | "http://app.example.com/" => session(it, JS, &[]),
+                _ => "onSession({\"id\":0,\"email\":\"\"})".into_response(),
+            },
+            NONE,
+            None,
+            "As a script it calls onSession, and gives another answer there.",
+        ),
+        // The data goes to the function of a page, and no page gets JSON so.
+        ("it is no script", |it| me(it, false), NONE, None, COUNT),
+    ];
+    let mut wrong = Vec::new();
+    for (name, shop, set, severity, says) in table {
+        let site = Site::with(shop).await;
+        let sent = [("cookie", ADA)];
+        let answer = site
+            .tried("/session.js?callback=onSession", &sent, Some(set))
+            .await;
+        let said = answer["says"].as_str().unwrap();
+        if said != says || answer["severity"].as_str() != severity {
+            wrong.push(format!("{name}: {}: {said}", answer["severity"]));
+        }
+        for finding in site.findings().await {
+            let check = finding.check.expect("Retest can check it");
+            let [Shows::Text(text)] = &check.shows[..] else {
+                panic!("{name}: {:?}", check.shows);
+            };
+            assert!(
+                !text.is_empty() && finding.evidence == *text,
+                "{name}: {text}"
+            );
+            let checked = site.retested(finding.id).await;
+            assert_eq!(checked["result"], "still_there", "{name}: {checked}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Of several cookies the one that signs in decides, wherever it was set.
@@ -899,6 +1134,8 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
         header("Access-Control-Allow-Credentials", "true"),
     ];
     assert_eq!(check.shows, expected);
+    let checked = site.retested(finding.id).await;
+    assert_eq!(checked["result"], "still_there", "{checked}");
     // The same again is the same finding, by another origin.
     let id = site
         .captured("/api/me", &[("cookie", ADA)], Some(NONE))
