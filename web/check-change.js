@@ -13,10 +13,11 @@
     return renewed ? `${line.replace(/\.$/, "")}. ${renewed}` : line;
   }
 
-  function changeLine({ at, old, new: now }) {
+  function changeLine({ at, old, new: now, by_itself }) {
     const what = at || "body";
     if (old === undefined) return `${what}: ${now} is new`;
-    return now === undefined ? `${what}: ${old} is gone` : `${what}: ${old} → ${now}`;
+    if (now === undefined) return `${what}: ${old} is gone`;
+    return `${what}: ${old} → ${now}${by_itself ? `, by itself ${by_itself} each time` : ""}`;
   }
 
   // The rows as they went: "Look 1 · 200", "Look 2 · 200", "Write · 403".

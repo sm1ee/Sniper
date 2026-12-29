@@ -433,7 +433,7 @@ pub(super) fn judge(
         return Judged::unclear(format!("The last look failed: {why}"));
     }
     let all = values_sent(write);
-    let (changes, doubt) = changes(looks, &all);
+    let (changes, doubt, _) = changes(looks, &all);
     let sent = also.iter().map(|(name, value)| {
         let mut sent = Vec::new();
         leaves(name, value, &mut sent);

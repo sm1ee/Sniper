@@ -12,7 +12,8 @@ use super::{
 /// comes at the same moment.
 #[derive(Default)]
 struct Bank {
-    asked: usize,
+    /// How often each path was looked at.
+    looked: HashMap<String, i64>,
     queued: u64,
     /// How often each path was written.
     written: HashMap<String, i64>,
@@ -62,8 +63,12 @@ async fn bank(
         };
     }
     let mut bank = bank.lock().unwrap();
-    bank.asked += 1;
-    let (views, times) = (bank.asked, bank.written.get(&path).copied().unwrap_or(0));
+    let views = bank.looked.entry(path.clone()).or_default();
+    *views += 1;
+    let views = *views;
+    let times = bank.written.get(&path).copied().unwrap_or(0);
+    // Others buy too, one each time.
+    let stock = 500 - views - 20 * times;
     let balance = 100 - 60 * times;
     match &*path {
         _ if !is_ada => StatusCode::UNAUTHORIZED.into_response(),
@@ -71,8 +76,16 @@ async fn bank(
         "/ends" if times > 0 => StatusCode::UNAUTHORIZED.into_response(),
         "/likes" => given(json!({ "id": 7, "likes": 4 + times.min(1), "views": views })),
         "/coupon" => given(json!({ "total": 300 - 10 * times.min(1), "views": views })),
+        "/quiet" => given(json!({ "balance": 100 })),
         "/nothing" | "/refuses" => given(json!({ "balance": 100, "views": views })),
         "/cached" => ([("age", "3")], Json(json!({ "balance": 100 }))).into_response(),
+        "/stock" => given(json!({ "id": 7, "stock": stock })),
+        "/sells" => given(json!({ "id": 7, "stock": stock, "balance": balance })),
+        "/page" => {
+            let page = format!("<p>Mug</p>\n<p>Only {stock} left</p>");
+            axum::response::Html(page).into_response()
+        }
+        "/viewed" => given(json!({ "id": 7, "views": views + times })),
         "/orders" => match times {
             0 => given(json!([1, 2, 3])),
             _ => given(json!([3, 1, 2])),
@@ -145,9 +158,20 @@ async fn what_the_requests_came_to_is_said_by_what_a_page_shows() {
         // By the last answer the queue has done one or two of them.
         ("/queue", 10, "10 of 10 gave 202. balance: 100 → -500.", "changed"),
         // The number of looks changes by itself.
-        ("/nothing", 10, "10 of 10 gave 200. /nothing shows no change.", "unchanged"),
+        ("/nothing", 10, "10 of 10 gave 200. views: 2 → 3, by itself +1 each time.", "unchanged"),
+        ("/quiet", 10, "10 of 10 gave 200. /quiet shows no change.", "unchanged"),
+        // And so does this, but not by that much.
+        ("/stock", 10, "10 of 10 gave 200. stock: 498 → 297, by itself -1 each time.", "changed"),
+        ("/page", 10, "10 of 10 gave 200. line 2: 498 → 297, by itself -1 each time.", "changed"),
+        ("/viewed", 5, "5 of 5 gave 200. views: 2 → 8, by itself +1 each time.", "changed"),
+        (
+            "/sells",
+            5,
+            "5 of 5 gave 200. balance: 100 → -200, stock: 498 → 397, by itself -1 each time.",
+            "changed",
+        ),
         ("/cached", 5, "5 of 5 gave 200. Unclear: The look came from a cache.", "unclear"),
-        ("/refuses", 5, "5 of 5 gave 403. /refuses shows no change.", "unchanged"),
+        ("/refuses", 5, "5 of 5 gave 403. views: 2 → 3, by itself +1 each time.", "unchanged"),
         ("/orders", 5, "5 of 5 gave 200. Unclear: A list has another order.", "unclear"),
         (
             "/times",
@@ -320,6 +344,7 @@ fn the_answers_are_counted_and_long_values_are_cut() {
         at: at.to_string(),
         old: old.map(str::to_string),
         new: new.map(str::to_string),
+        by_itself: None,
     };
     let long = "a".repeat(100);
     let changed = Judged::changed(vec![

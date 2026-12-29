@@ -719,6 +719,18 @@ fn a_change_is_told_from_what_changes_by_itself() {
             None,
             vec!["line 2"],
         ),
+        // No amount.
+        (
+            [
+                r#"{"id":7,"trace_id":5}"#,
+                r#"{"id":7,"trace_id":9}"#,
+                r#"{"id":7,"trace_id":310}"#,
+            ],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
         // A time alone, as a text and as a number.
         (
             [

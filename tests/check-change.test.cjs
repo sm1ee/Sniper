@@ -27,6 +27,7 @@ test("the result names the old value and the new one, and each row", () => {
   assert.equal(resultLine({ verdict: "changed", renewed }), `Changed. ${renewed}`);
   assert.equal(resultLine({ verdict: "not_sent", why: "Not sent: no answer.", renewed }), `Not sent: no answer. ${renewed}`);
   assert.equal(changeLine(changed.changes[0]), 'status: "open" → "cancelled"');
+  assert.equal(changeLine({ at: "stock", old: "497", new: "96", by_itself: "-1" }), "stock: 497 → 96, by itself -1 each time");
   assert.equal(changeLine({ at: "orders[0]", new: "{}" }), "orders[0]: {} is new");
   assert.equal(changeLine({ at: "", old: "[]" }), "body: [] is gone");
   assert.deepEqual(rowLabels(sent), ["Look 1 · 200", "Look 2 · 200", "Write · 404", "Look 3 · 200"]);

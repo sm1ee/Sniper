@@ -361,6 +361,17 @@ pub struct Seen {
     pub old: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new: Option<String>,
+    /// `-1`: how far a number went between the two looks before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_itself: Option<String>,
+}
+
+/// A number that changes without a write too, such as a stock that others buy
+/// from. It has the write in it where it went further than that.
+struct Moved {
+    seen: Seen,
+    by_itself: f64,
+    now: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -466,26 +477,30 @@ fn json(record: &TransactionRecord) -> Option<Value> {
     serde_json::from_str(&text(record.response.as_ref())?).ok()
 }
 
-/// What the looks say, whatever was answered to what went out between them.
-/// None when nothing changed.
-fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> Option<Judged> {
+/// What the looks say, whatever was answered to what went out between them:
+/// None when nothing changed. Beside it are the numbers that change by themselves.
+fn seen(looks: [&TransactionRecord; 3], sent: &[Leaf]) -> (Option<Judged>, Vec<Moved>) {
     let [_, before, after] = looks;
     if matches!(after.status, Some(404 | 410)) {
         let status = |record: &TransactionRecord| record.status.map(|it| it.to_string());
-        return Some(Judged::changed(vec![Seen {
+        let gone = Judged::changed(vec![Seen {
             at: "HTTP status".to_string(),
             old: status(before),
             new: status(after),
-        }]));
+            by_itself: None,
+        }]);
+        return (Some(gone), Vec::new());
     }
     if let Some(why) = shows_nothing(after, before) {
-        return Some(Judged::unclear(format!("The last look failed: {why}")));
+        let failed = Judged::unclear(format!("The last look failed: {why}"));
+        return (Some(failed), Vec::new());
     }
-    let (changes, doubt) = changes(looks, sent);
-    match changes.is_empty() {
+    let (changes, doubt, moved) = changes(looks, sent);
+    let judged = match changes.is_empty() {
         true => doubt.map(Judged::unclear),
         false => Some(Judged::changed(changes)),
-    }
+    };
+    (judged, moved)
 }
 
 /// What came of the write, by what its owner is given before and after it.
@@ -497,7 +512,8 @@ fn judge(
     has_others_token: bool,
 ) -> Judged {
     let sent = values_sent(write);
-    seen(looks, &sent).unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]))
+    let (judged, _) = seen(looks, &sent);
+    judged.unwrap_or_else(|| answered(answer, has_others_token, &sent, looks[1]))
 }
 
 /// What the answer to the write says where the looks show no change.
@@ -535,17 +551,17 @@ fn answered(
 }
 
 /// What the last look has in place of what the second one had, without what
-/// changes by itself, and what leaves a doubt.
+/// changes by itself, what leaves a doubt, and the numbers among the former.
 fn changes(
     [first, second, last]: [&TransactionRecord; 3],
     sent: &[Leaf],
-) -> (Vec<Seen>, Option<&'static str>) {
+) -> (Vec<Seen>, Option<&'static str>, Vec<Moved>) {
     // The second look is the later side of both, so that the places of the
     // changes are places in one text.
     let own = compare(first.into(), second.into());
     let this = compare(last.into(), second.into());
     if own.stopped == Some(Stopped::ManyChanges) {
-        return (Vec::new(), Some(OWN_DIFFER));
+        return (Vec::new(), Some(OWN_DIFFER), Vec::new());
     }
     let bodies = [first, second, last].map(json);
     let lists = match &bodies {
@@ -566,7 +582,7 @@ fn changes(
 
     // One that is sent is what the write is about.
     let sends_a_time = sent.iter().any(|(name, _)| is_time_spent(name));
-    let (mut changes, mut doubt) = (Vec::new(), None);
+    let (mut changes, mut doubt, mut moved) = (Vec::new(), None, Vec::new());
     for change in in_body(&this) {
         let is_by_itself = match &change.range {
             Some(range) => {
@@ -584,6 +600,7 @@ fn changes(
                 this.has_other(change, |name, it| own.contains(name) || is_time(it))
             });
             doubt = doubt.or(hides.then_some(OWN_DIFFER));
+            moved.extend(Moved::of(change, &own, &units));
             continue;
         }
         // The sides are the other way round here.
@@ -600,10 +617,66 @@ fn changes(
                 at: change.at.clone(),
                 old: old.clone(),
                 new: new.clone(),
+                by_itself: None,
             });
         }
     }
-    (changes, doubt)
+    (changes, doubt, moved)
+}
+
+impl Moved {
+    /// `own` is what changed between the first look and the second, whose text
+    /// is `body`.
+    fn of(change: &Change, own: &[&Change], body: &[u16]) -> Option<Self> {
+        // A script counts no further, and neither does a float.
+        const MOST: f64 = 9_007_199_254_740_992.0;
+        let is_id = |at: &str| plain(at).ends_with("id");
+        let parent = |at: &str| at.rsplit_once('.').map(|it| it.0.to_string());
+        let mut others = own.iter().filter(|it| parent(&it.at) == parent(&change.at));
+        // Another item stands in this place of the list each time.
+        let is_another = change.at.contains('[') && others.any(|it| is_id(&it.at));
+        let range = change.range.as_ref()?;
+        if is_another || is_id(&change.at) || is_time_spent(&change.at) || is_in_number(body, range)
+        {
+            return None;
+        }
+        let before = own.iter().find(|it| it.range.as_ref() == Some(range))?;
+        let values = [&before.old, &change.new, &change.old].map(|it| it.as_deref());
+        let [Some(first), Some(second), Some(last)] = values else {
+            return None;
+        };
+        if is_time(second) {
+            return None;
+        }
+        let number = |value| {
+            let (whole, part) = digits(unquoted(value))?;
+            let number: f64 = format!("{whole}.{part}").parse().ok()?;
+            (number.abs() < MOST).then_some((number, part.len()))
+        };
+        let [first, second, last] = [number(first)?, number(second)?, number(last)?];
+        let by_itself = second.0 - first.0;
+        let places = first.1.max(second.1);
+        Some(Self {
+            seen: Seen {
+                at: change.at.clone(),
+                old: change.new.clone(),
+                new: change.old.clone(),
+                by_itself: Some(format!("{by_itself:+.places$}")),
+            },
+            by_itself,
+            now: last.0 - second.0,
+        })
+    }
+}
+
+/// Whether a part of a text is one of a longer number, as 5 is in 10.5.
+fn is_in_number(body: &[u16], part: &Range<usize>) -> bool {
+    let unit = |at: Option<usize>| char::from_u32(u32::from(*body.get(at?)?));
+    let joins = |mark: Option<usize>, digit: Option<usize>| {
+        matches!(unit(mark), Some('.' | ',')) && unit(digit).is_some_and(|it| it.is_ascii_digit())
+    };
+    joins(part.start.checked_sub(1), part.start.checked_sub(2))
+        || joins(Some(part.end), Some(part.end + 1))
 }
 
 /// A value in a JSON body, as it is written there, with the name of its field.
@@ -725,14 +798,22 @@ fn unquoted(value: &str) -> &str {
 fn is_same(one: &str, other: &str) -> bool {
     fn shortest(value: &str) -> &str {
         let value = unquoted(value);
-        let is_digits = |it: &str| !it.is_empty() && it.bytes().all(|it| it.is_ascii_digit());
-        let parts = value.strip_prefix('-').unwrap_or(value).split_once('.');
-        match parts.is_some_and(|(whole, part)| is_digits(whole) && is_digits(part)) {
-            true => value.trim_end_matches('0').trim_end_matches('.'),
-            false => value,
+        match digits(value) {
+            Some((_, part)) if !part.is_empty() => {
+                value.trim_end_matches('0').trim_end_matches('.')
+            }
+            _ => value,
         }
     }
     shortest(one) == shortest(other)
+}
+
+/// The two parts of a number that is written in digits, as `-10` and `50`.
+fn digits(value: &str) -> Option<(&str, &str)> {
+    let is_digits = |it: &str| !it.is_empty() && it.bytes().all(|it| it.is_ascii_digit());
+    let (whole, part) = value.split_once('.').unwrap_or((value, ""));
+    let is_number = is_digits(whole.strip_prefix('-').unwrap_or(whole));
+    (is_number && (is_digits(part) || !value.contains('.'))).then_some((whole, part))
 }
 
 /// Whether the look had every value that is sent, so that it cannot show the
