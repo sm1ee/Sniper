@@ -3,7 +3,7 @@
 //! And the files of the system, or the output of a command, that a request got
 //! out of it.
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -452,18 +452,140 @@ fn files_in_json(body: &str) -> Vec<String> {
 
 /// A piece of code as a finding shows it: from its sign on, without what a
 /// password or a key stands in.
-fn code_at(text: &str, sign: std::ops::Range<usize>) -> String {
-    static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r#"(?i)((?:pass|pwd|secret|token|key|salt)[\w'"\]\)]{0,20}\s*(?:=>|[=:,(])\s*["'])[^"'\n]+"#,
-            r"|(\b(?:\w*connect|PDO|mysqli|create_engine|createConnection)\s*\()[^)\n]+",
-            r"|(\w+://[^\s:/@]*:)[^\s@/]+",
-        ))
-        .expect("valid")
-    });
+fn code_at(text: &str, sign: Range<usize>) -> String {
     let end = next_char_boundary(text, (sign.end + 200).min(text.len()));
-    let shown = SECRETS.replace_all(&text[sign.start..end], "$1$2$3...");
+    let text = &text[sign.start..end];
+    let mut secrets = secrets(text, " source code in response");
+    secrets.sort_by_key(|it| it.start);
+    let (mut shown, mut from) = (String::new(), 0);
+    for secret in secrets.iter().filter(|it| !it.is_empty()) {
+        if secret.start >= from {
+            shown += &text[from..secret.start];
+            shown += "...";
+        }
+        from = from.max(secret.end);
+    }
+    shown += &text[from..];
     truncate_evidence(shown.trim(), 120)
+}
+
+/// Where a file that a server gave out has its passwords and keys, for a
+/// finding of this title. A name of the file is no secret, so in doubt it is
+/// more than the secret.
+pub(super) fn secrets(text: &str, title: &str) -> Vec<Range<usize>> {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:passw(?:or)?d|pwd|passphrase|pass(?:\b|_)|secret|token|salt|credential|api_?key|[_-]key|(?-i:[a-z]Key))[\w.-]*|\b_?auth(?:orization)?\b").expect("valid")
+    });
+    // What stands between a name and its value. `highlight_file` has tags
+    // there, and `phpinfo()` cells.
+    static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
+        let blank = r"(?:[ \t]|&nbsp;|</?span[^>]*>)*";
+        let sign = format!("(?:value *)?(?:=&gt;|=>|[=:,>]){blank}|</td><td[^>]*>");
+        Regex::new(&format!(r#"\A\\?["']?\]?{blank}(?:{sign})"#)).expect("valid")
+    });
+    static ENDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"["'<;&\n]|\\u0000|\\[nr]"#).expect("valid"));
+    // Each has the secret in its group.
+    static OTHERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        let others = [
+            r#"(?i)\b(?:\w*connect(?:ion)?|PDO|mysqli|create_?(?:engine|pool))\s*\(([^)\n]*["'][^)\n]*)"#,
+            r#"\w://[^\s:/@"'<]*:([^\s@/"'<]+)@"#,
+            r"\bmysql\w*\b[^\n]*?\s-p(\S+)",
+            r"\bsshpass\s+-p\s*(\S+)",
+            r#"\s(?:-u|--user)[ =]["']?[^\s:"']+:([^\s"']+)"#,
+            r#"(\$(?:2[aby]|argon2\w+|[156y]|apr1)\$[^\s:'",<]{8,})"#,
+        ];
+        let others = others.iter().map(|it| Regex::new(it));
+        others.collect::<Result<_, _>>().expect("valid")
+    });
+    static BASE64: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[A-Za-z0-9+/\\]{20}([A-Za-z0-9+/\\]{40,}=*)").expect("valid")
+    });
+    static LINES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s+[\w.-]+:[ \t]*(\S.*)$").expect("valid"));
+    static PGPASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[^\s:]+:(?:\d+|\*):[^\s:]*:[^\s:]+:(.+)$").expect("valid")
+    });
+    static HASHES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[^\s:]+:([^\s:]{13,})").expect("valid"));
+
+    let is_code = title.ends_with(" source code in response");
+    let is_given = GIVEN.iter().any(|row| row.0 == title);
+    if !is_code && !is_given && !title.ends_with(" exposed") {
+        return vec![];
+    }
+    if is_code && text.contains("<?cuc") {
+        return secrets(&rot13(text), title);
+    }
+    let mut found = Vec::new();
+    for name in NAME.find_iter(text) {
+        let rest = &text[name.end()..];
+        let next = rest.trim_start_matches([' ', '\t']);
+        let is_an_attribute = next.split(' ').next().is_some_and(|it| it.contains("=\""));
+        let from = match BETWEEN.find(rest) {
+            Some(between) => name.end() + between.end(),
+            // `SetEnv PASSWORD word`, but no `<machineKey validationKey="..."`.
+            None if !is_code && next.len() < rest.len() && !is_an_attribute => {
+                text.len() - next.len()
+            }
+            None => continue,
+        };
+        let value = &text[from..];
+        let escaped = usize::from(value.starts_with('\\'));
+        let quote = value[escaped..].chars().next();
+        found.push(if let Some(quote @ ('"' | '\'')) = quote {
+            let inside = from + escaped + 1;
+            let mut is_one = false;
+            let end = text[inside..].find(|it: char| {
+                let is_plain = !std::mem::take(&mut is_one);
+                is_one = is_plain && escaped == 0 && it == '\\';
+                is_plain && (it == quote || it == '\n')
+            });
+            let value = &text[inside..end.map_or(text.len(), |it| inside + it)];
+            inside..inside + value.len() - usize::from(escaped == 1 && value.ends_with('\\'))
+        } else {
+            // In code such a value is a name or a call.
+            if (is_code && !title.starts_with("Shell")) || value.starts_with(['{', '[', '<', '=']) {
+                continue;
+            }
+            let line = &text[text[..name.start()].rfind('\n').map_or(0, |it| it + 1)..name.start()];
+            let end = match line.contains(['"', '\'', '<']) {
+                true => ENDS.find(value).map(|it| it.start()),
+                false => value.find('\n'),
+            };
+            from..from + value[..end.unwrap_or(value.len())].trim_end().len()
+        });
+    }
+    let mut add = |sign: &Regex, start: usize| {
+        let signs = sign.captures_iter(&text[start..]);
+        let values = signs.filter_map(|it| Some(it.get(1)?.range()));
+        found.extend(values.map(|it| start + it.start..start + it.end));
+    };
+    OTHERS.iter().for_each(|sign| add(sign, 0));
+    if is_code || is_given {
+        add(&BASE64, 0);
+    }
+    match title {
+        "Login of a database exposed" => add(&PGPASS, 0),
+        "Password hash file exposed" => add(&HASHES, 0),
+        "Kubernetes secret exposed" => {
+            let mut data = ["\ndata:", "\nstringData:"].iter();
+            if let Some(at) = data.find_map(|it| text.find(it)) {
+                add(&LINES, at);
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+fn rot13(text: &str) -> String {
+    let turned = |it: char| match it {
+        'a'..='m' | 'A'..='M' => (it as u8 + 13) as char,
+        'n'..='z' | 'N'..='Z' => (it as u8 - 13) as char,
+        it => it,
+    };
+    text.chars().map(turned).collect()
 }
 
 /// The finding of source code. What the request asked for by name counts more
@@ -513,12 +635,7 @@ fn out_of_a_filter(
         Some((name.clone()?, how.get(1).is_some()))
     })?;
     if !base64 {
-        let turned = |it: char| match it {
-            'a'..='m' | 'A'..='M' => (it as u8 + 13) as char,
-            'n'..='z' | 'N'..='Z' => (it as u8 - 13) as char,
-            it => it,
-        };
-        return Some((name, body.chars().map(turned).collect(), 0));
+        return Some((name, rot13(body), 0));
     }
     let longest = BASE64.find_iter(body).max_by_key(|it| it.len())?;
     // JSON may write each slash as `\/`.
@@ -1305,6 +1422,10 @@ mod tests {
             "Config {'A",
             "$pass = '",
             "PDO(",
+            "password: \\\"",
+            "a mysql -p",
+            "\ndata:\n a: ",
+            "<?cuc ",
         ];
         for wide in ["가나다", "🙂", "\u{3000}", "\u{a0}"] {
             for sign in signs {
@@ -1322,11 +1443,17 @@ mod tests {
                         "/a?f=../etc/passwd",
                         "/a?f=;id",
                         "/a?f={{a}}",
-                        "/a?f=php://filter/convert.base64-encode/resource=a",
                         "/a?f=php://filter/string.rot13/resource=a.php",
                     ] {
                         listed(&record(path, "text/html", body.as_bytes()));
                         listed(&record(path, "application/json", body.as_bytes()));
+                    }
+                    let filter = "/a?f=php://filter/convert.base64-encode/resource=a";
+                    let base64 = STANDARD.encode(&body);
+                    listed(&record(filter, "text/html", base64.as_bytes()));
+                    for title in ["PHP source code in response", "Kubernetes secret exposed"] {
+                        let mut ranges = secrets(&body, title).into_iter();
+                        assert!(ranges.all(|it| body.get(it).is_some()), "{title}: {body}");
                     }
                 }
             }

@@ -762,6 +762,63 @@ Check the owner.
         }
     }
 
+    /// A file that a server gave out has passwords of each kind in it. What is
+    /// between the marks is none of the report's.
+    #[tokio::test]
+    async fn a_report_of_a_file_has_none_of_its_passwords() {
+        let (state, session) = fixture().await;
+        let long = "Qm9vCg7xYz3Kq8Lw".repeat(6);
+        let (php, env) = ("PHP source code in response", ".env file exposed");
+        for (title, page) in [
+            (php, "<?php\n$pass = '«made-up 9»';\n$db = [\"db_password\" => \"«made-up 9»\", 'port' => 3306];"),
+            (php, "<?php define( 'AUTH_KEY', '«made-up 9»' );\n$c = mysqli_connect(«'db01', 'shop', 'made-up'»);\n$p = $_POST['pass'];"),
+            // As highlight_file prints it, in a string of JSON, and out of
+            // `php://filter`.
+            (php, "&lt;?php&nbsp;$pass</span><span style=\"color: #007700\">&nbsp;=&nbsp;</span><span style=\"color: #DD0000\">'«made-up»'</span>;"),
+            (php, "{\"text\":\"<?php\\n$pass = \\\"«made-up»\\\";\\n\"}"),
+            (php, "<div>Qm9vCg7xYz3Kq8LwQm9v«LONG»</div>"),
+            (php, "<?cuc\n$cnff = '«znqr-hc»';"),
+            ("Python source code in response", "SECRET_KEY = \"«made-up»\"\nURL = 'mysq«l://shop:made-up@db01/shop»'\ntoken = request.args.get('token')"),
+            ("Shell source code in response", "export PGPASSWORD=«made-up»\nmysqldump -u shop -p«made-up» shop"),
+            (env, "DB_PASSWORD=«made-up 9»\nAPP_KEY=«base64:made+up/9=»\nDB_HOST=db01"),
+            (env, "DB_PASSWORD=\"«made-up 9»\"\nDB_PASS='«made-up 9»'\nDB_HOST=db01"),
+            ("Settings of a Spring app exposed", "    username: shop\n    password: «made-up»\n    port: 1"),
+            ("appsettings.json file exposed", "{\"a\":\"Server=db01;User Id=shop;Password=«made-up»;\"}"),
+            ("web.config file exposed", "<add key=\"ApiSecret\" value=\"«made-up»\" />\n<machineKey validationKey=\"«made-up»\" />"),
+            ("Login of a package registry exposed", "//npm.example.com/:_authToken=«made-up»"),
+            ("Login of a Docker registry exposed", "{\"auths\":{\"example.com\":{\"auth\":\"«LONG»\"}}}"),
+            ("Login of a Kubernetes cluster exposed", "- user:\n    client-key-data: «LONG»\n    token: «made-up»"),
+            ("Kubernetes secret exposed", "kind: Secret\nmetadata:\n  name: shop\ndata:\n  url: «bWFkZS11cA==»"),
+            ("Login of a Git server exposed", "https://shop:«made-up»@git.example.com"),
+            (".netrc file exposed", "machine example.com login shop password «made-up»"),
+            ("Login of a database exposed", "db01:5432:shop:shop:«made-up»"),
+            ("tomcat-users.xml file exposed", "<user username=\"a\" password=\"«made-up»\" roles=\"manager-gui\"/>"),
+            ("Terraform state exposed", "\"instance_class\": \"db.t3\",\n\"password\": \"«made-up»\","),
+            ("History of a shell exposed", "cd /srv\nmysql -u root -p«made-up» shop\ncurl -u shop:«made-up» https://example.com/"),
+            ("Password hash file exposed", "root:«$6$abcdefgh$LONG»:19000:0:99999:7:::\nadmin:«$apr1$abcdefgh$LONG»"),
+            ("Database dump exposed", "INSERT INTO users VALUES (1,'someone@example.com','«$2y$10$LONG»');"),
+            ("Environment of a process in response", "{\"text\":\"PATH=/bin\\u0000DB_PASSWORD=«made-up»\\u0000HOME=/root\"}"),
+            ("phpinfo() page exposed", "<tr><td class=\"e\">DB_PASSWORD </td><td class=\"v\">«made-up» </td></tr>"),
+            // It is about no file, and says so of itself.
+            ("Verbose answer", "password = 'made-up'"),
+        ] {
+            let page = page.replace("LONG", &long);
+            let mut parts = page.split(['«', '»']).enumerate();
+            let shown = parts.clone().map(|(at, part)| if at % 2 == 1 { "[hidden]" } else { part });
+            let shown = format!("\ncontent-type: text/plain\n\n{}\n```\n", shown.collect::<String>());
+            let body: String = parts.by_ref().map(|(_, part)| part).collect();
+            let answer = message(&[("content-type", "text/plain")], body.as_bytes());
+            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                finding.title = title.into();
+                // Two of one kind on a host are one finding.
+                finding.host = format!("{}.example.com", finding.id);
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(report.contains(&shown), "{title}: {report}\nnot as {shown}");
+        }
+    }
+
     /// A long body is cut before it is looked through, and the cut can part a
     /// value from its name.
     #[tokio::test]
