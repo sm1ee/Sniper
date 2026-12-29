@@ -165,6 +165,13 @@ test('truncated intercept history discloses missing events as well as missing by
   assert.equal(f.get('tcpInterceptHistory').children.at(-1).textContent, 'Some intercepted bytes are missing.');
 });
 
+// Sniper marks every connection that was open when it ended as partial.
+test('a connection that nothing was intercepted of misses no intercepted bytes', async () => {
+  const f = fixture(); await ready(f);
+  f.controller.setConnection({...connection,status:'interrupted',intercept_truncated:true,intercept_events:[],intercept_event_count:0});
+  assert.equal(f.get('tcpInterceptHistory').children.some(child => child.className === 'tcp-event-note'), false);
+});
+
 test('unedited successful forwarding reuses verified original bytes, never infers through missing metadata or truncation', async () => {
   const f = fixture(); await ready(f);
   const original = {...pending,state:'forwarded',edited:false,preview_truncated:false,selected_length:2,written_bytes:2,selected_base64:null,original_offset:0,destination_offset:0};

@@ -1113,7 +1113,7 @@
         row.append(summary); row.append(bytes); host.append(row);
       }
       updateExpansion();
-      if (connection?.intercept_truncated) { const note = document.createElement("p"); note.className = "tcp-event-note"; note.textContent = "Some intercepted bytes are missing."; host.append(note); }
+      if (connection?.intercept_truncated && connection.intercept_event_count !== 0) { const note = document.createElement("p"); note.className = "tcp-event-note"; note.textContent = "Some intercepted bytes are missing."; host.append(note); }
       focusTarget?.focus({preventScroll: true});
       if (sameOwner) { host.scrollTop = scrollTop; host.scrollLeft = scrollLeft; }
     }
