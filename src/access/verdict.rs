@@ -317,7 +317,8 @@ fn values_told(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> usize {
         let (mut rest, mut at) = (String::new(), 0);
         for own in by_itself {
             rest += &String::from_utf16_lossy(&units[at..own.start.max(at)]);
-            rest += put;
+            // An empty one stands where only somebody else got a field.
+            rest += if own.is_empty() { "" } else { put };
             at = own.end.max(at);
         }
         rest + &String::from_utf16_lossy(&units[at..])
@@ -740,6 +741,16 @@ mod tests {
                 [(token, 4), (token, 4), (other_token, 6)].map(|(it, took)| {
                     json(200, &format!(r#"{{"took_ms":{took},"csrfToken":"{it}"}}"#))
                 }),
+                Unclear,
+            ),
+            (
+                "a clock, and the time it took for somebody else alone",
+                [
+                    r#"{"now":"2026-01-02T10:00:01Z","items":[]}"#,
+                    r#"{"now":"2026-01-02T10:00:04Z","items":[]}"#,
+                    r#"{"now":"2026-01-02T10:00:02Z","took_ms":3,"items":[]}"#,
+                ]
+                .map(|it| json(200, it)),
                 Unclear,
             ),
             (
