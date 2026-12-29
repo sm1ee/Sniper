@@ -331,7 +331,7 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
     ),
     (
         r"\.(?:a|ba|z)?sh_history|\.(?:irb|mariadb|mysql|node_repl|php|psql|python|rediscli|sqlite)_history|fish_history",
-        r"(?m)\A- cmd: |\A[^<{](?s:.*)^(?:sudo|cd|ls|ll|vim?|nano|git|ssh|scp|mysql|psql|docker|kubectl|cat|rm|mkdir|exit|curl|wget|export|systemctl|apt|apt-get|yum|npm|php|python3?|SELECT|select)\b|\A(?:cd|ls|git|sudo|ssh|vim?) ",
+        r"(?m)\A- cmd: |\A[^<{](?s:.*)^(?:sudo|cd|ls|ll|vim?|nano|git|ssh|scp|mysql|psql|docker|kubectl|cat|rm|mkdir|exit|curl|wget|export|systemctl|apt|apt-get|yum|npm|php|python3?|SELECT|select)\b|\A(?:cd|ls|git|sudo|ssh|vim?|SELECT|select) |\A: \d{10}:\d+;",
         Severity::High,
         "History of a shell exposed",
         "This file has the commands that somebody ran on the server: its paths, other servers, and the passwords that were typed as an option.",
@@ -584,7 +584,7 @@ const FILES: &[(&str, &str, Severity, &str, &str)] = &[
 const FOR_DEVELOPERS: &[(&str, &str, Severity, &str, &str)] = &[
     // The settings of a firewall, a router or a switch, by its first lines:
     // FortiGate, Cisco with those that speak alike, MikroTik, NetScaler, F5,
-    // pfSense, Huawei and Juniper.
+    // pfSense, Huawei, Juniper, Aruba, Palo Alto and EdgeOS.
     (
         "#config-version=",
         r"\A\s*(#config-version=[\w-]+)",
@@ -637,6 +637,34 @@ const FOR_DEVELOPERS: &[(&str, &str, Severity, &str, &str)] = &[
     (
         "\nsystem {",
         r"(?m)\A(?:(?:#|/\*)[^\n]*\n)*(version [\d.]+R[\w.-]+;)\s*\n(?s:.*?)^system \{",
+        Severity::High,
+        DEVICE,
+        DEVICE_IS,
+    ),
+    (
+        "set version ",
+        r"\A(?:#[^\n]*\n)*(set version [\d.]+[A-Z]\S*)",
+        Severity::High,
+        DEVICE,
+        DEVICE_IS,
+    ),
+    (
+        " Configuration Editor; ",
+        r"\A\s*(; \S+ Configuration Editor; Created)",
+        Severity::High,
+        DEVICE,
+        DEVICE_IS,
+    ),
+    (
+        "urldb=\"",
+        r#"\A\s*(?:<\?xml[^>]*>\s*)?(<config version="[\d.]+" urldb=")"#,
+        Severity::High,
+        DEVICE,
+        DEVICE_IS,
+    ),
+    (
+        "\n    host-name ",
+        r"\A(?:firewall|interfaces|nat|protocols|service|system|vpn) \{[^<]*?\n    (host-name \S+)",
         Severity::High,
         DEVICE,
         DEVICE_IS,
@@ -1676,6 +1704,11 @@ mod tests {
             ),
             ("/.bash_history", "The page is not here.\nGo back.\n", None),
             (
+                "/~ann/.zsh_history",
+                ": 1798538400:0;top\n",
+                Some(("History of a shell exposed", High)),
+            ),
+            (
                 "/.local/share/fish/fish_history",
                 "- cmd: ls\n  when: 1798538400\n",
                 Some(("History of a shell exposed", High)),
@@ -2074,6 +2107,10 @@ mod tests {
             ("/a.cfg", text, "!Software Version V200R005C00SPC500\n#\nsysname sw1\n", DEVICE),
             ("/a.conf", text, "## Last commit: 2026-12-29 10:00:00 UTC by ann\nversion 21.4R3.15;\nsystem {\n    host-name r1;\n", DEVICE),
             ("/a.scf", text, "#TMSH-VERSION: 15.1.2\n\ncli admin-partitions {\n", DEVICE),
+            ("/a.txt", text, "set version 20.4R3\nset system host-name r1\n", DEVICE),
+            ("/a.cfg", text, "; J9773A Configuration Editor; Created on release #YA.16.02.0012\nhostname \"sw1\"\n", DEVICE),
+            ("/a.xml", "text/xml", "<?xml version=\"1.0\"?>\n<config version=\"10.1.0\" urldb=\"example\">\n", DEVICE),
+            ("/config.boot", text, "firewall {\n    all-ping enable\n}\nsystem {\n    host-name gw1\n", DEVICE),
             ("/__clockwork/latest", json, r#"{"id":"1798538400-1234-5678","version":1,"type":"request","time":1798538400.1,"method":"GET"}"#, "Clockwork store exposed"),
             ("/json/version", json, "{\n  \"Browser\": \"node.js/v22.1.0\",\n  \"Protocol-Version\": \"1.1\"\n}", "Debugger exposed"),
             ("/json", json, r#"[{"id":"7","type":"page","webSocketDebuggerUrl":"ws://example.com:9222/devtools/page/7"}]"#, "Debugger exposed"),
