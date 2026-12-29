@@ -100,9 +100,10 @@ works.
   goes out with one sign and with two of it. Only what reads the sign as more than
   text answers the first in another way than the second. Where a value is read as a
   path, `/etc/passwd` is asked for, and the file in the answer is the proof. Where the
-  answer leads to a value, the proof is that a browser would go to another host. With OAST
-  on, a value that can be an address goes out with one at the OAST server, and a
-  callback shows the call.
+  answer leads to a value, the proof is that a browser would go to another host, and
+  where a header has it, that a line break makes a new header. With OAST on, a value
+  that can be an address goes out with one at the OAST server, and a callback shows
+  the call.
 - `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
   go out in one request, and a group that is answered in another way is halved until
   one is left. A made-up name beside it shows that any name does not do the same.

@@ -66,6 +66,10 @@ pub(super) fn leads(to: &str) -> Response {
     (StatusCode::FOUND, [("location", to)]).into_response()
 }
 
+fn in_a_header(text: &str) -> Response {
+    ([("x-lang", text.to_string())], "Hello").into_response()
+}
+
 fn sql_error() -> Response {
     status(
         500,
@@ -495,7 +499,7 @@ async fn nothing_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let moves = "1 value unclear: the page changes by itself.";
-    let cases: [(&str, &str, Page, &str); 36] = [
+    let cases: [(&str, &str, Page, &str); 40] = [
         (
             "a search that echoes",
             "/search?q=shoe",
@@ -800,6 +804,43 @@ async fn nothing_is_written_in_doubt() {
             "/go?q=shop://open",
             |q, _| leads(if q.starts_with("shop:") { q } else { "/" }),
             nothing,
+        ),
+        (
+            "a line break stays in numbers",
+            "/lang?q=en",
+            |q, _| in_a_header(&percent_encode(q, |it| it.is_ascii_graphic())),
+            nothing,
+        ),
+        (
+            "a line break becomes a space",
+            "/lang?q=en",
+            |q, _| in_a_header(&q.split(char::is_control).collect::<Vec<_>>().join(" ")),
+            nothing,
+        ),
+        (
+            "nobody takes a line break",
+            "/lang?q=en",
+            |q, _| match q.is_ascii() && !q.contains(char::is_control) {
+                true => in_a_header(q),
+                false => status(400, "no"),
+            },
+            nothing,
+        ),
+        (
+            "a cache that keeps the header of the first",
+            "/lang?q=en",
+            |q, _| {
+                static KEPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                let mut answer = in_a_header("en");
+                let its = q.split_once("\r\n").and_then(|(_, it)| it.split_once(':'));
+                if let Some((name, _)) = its {
+                    let name = KEPT.get_or_init(|| name.to_string());
+                    let name = axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+                    answer.headers_mut().insert(name, "1".parse().unwrap());
+                }
+                answer
+            },
+            "1 value unclear: its answers do not agree.",
         ),
         // Whoever asks next gets what the one before was sent to.
         (

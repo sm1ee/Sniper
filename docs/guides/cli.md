@@ -198,8 +198,8 @@ result, and each of `values` has `came`: `reacts`, with the `finding` if it wrot
 `nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
 While OAST is on, a value that can be an address goes out with one at the OAST server
 too. `addresses` names those values and the server, also with `--dry-run`, or says why
-none went out. `tries` names the values that go out as a path, or as
-an address that the answer may lead to.
+none went out. `tries` names the values that go out as a path, as an
+address that the answer may lead to, or with a line break and a header.
 
 `findings guess-parameters --request <id or number>` is **Guess parameters…** in the
 [same menu](http-debugging.md#guessing-parameters), for a GET or HEAD. `--in headers`

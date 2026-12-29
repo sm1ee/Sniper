@@ -875,7 +875,7 @@ sniper-cli access around --request 12 --yes
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
 many requests go out: three, at most 16 for each value, and more for a value that is tried
-as a path or as an address. The host has to be in Scope.
+as a path, as an address or in a header. The host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords and tokens against forgery are left out. For each
@@ -891,6 +891,7 @@ value **Check** sends, one after the other:
 | `<`, `"` and `'` | They come back in the page unescaped |
 | `/etc/passwd` or `win.ini` in place of a path | The server opens files outside the folder that is meant |
 | An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
+| A line break and a header behind it | The header comes back as one of the answer |
 | An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
 
 A value that reacts is asked again with other signs, and has to react in the same way
@@ -917,6 +918,11 @@ such as `//`, `/\`, `https:` without slashes, and the allowed site in front of `
 Sniper reads the answer as a browser does and does not open the address. A redirect to
 another site is a Low finding, or a Medium one where people sign in. An address that only
 stands in the query of the redirect is none.
+
+Where a header of that answer has the value, such as `Location` or `Set-Cookie`, the value
+goes out with a line break and a header with a made-up name behind it: as `%0D%0A`, and
+as `%E5%98%8D%E5%98%8A`, two characters that some servers cut down to a line break. It is a
+Medium finding when the answer has that header as one of its own.
 
 An address goes out in place of a value that is a URL or a host name, or whose name
 says so, such as `url`, `imageUrl` or `webhook`. That is one request, or two where the

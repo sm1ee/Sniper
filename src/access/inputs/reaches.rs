@@ -1,7 +1,8 @@
-//! What a value reaches that is more than data: a file of the server, and the
-//! place that a browser is sent to. Each is tried only where the value looks like
-//! a path, or where the captured answer leads to it. The proof is the file, or the
-//! address that a browser would open, so no page has to keep still for it.
+//! What a value reaches that is more than data: a file of the server, the place
+//! that a browser is sent to, and the headers of the answer. Each is tried only
+//! where the value looks like a path, or where the captured answer leads to it or
+//! has it in a header. The proof is the file, the address that a browser would
+//! open, or the header, so no page has to keep still for it.
 
 use url::{Position, Url};
 
@@ -56,16 +57,33 @@ const FILES: [&str; 2] = ["/etc/passwd in response", "win.ini in response"];
 const WAYS: [&str; 5] = ["../", "/", "....//", "%2e%2e%2f", "file://"];
 /// Those of `elsewhere`.
 const MOST_ADDRESSES: usize = 10;
+/// A line break, and two characters whose last bytes are one: what cuts each down
+/// to a byte writes it, and a check for the two bytes does not see it.
+const BREAKS: [(&str, &str); 2] = [
+    ("\r\n", "%0D%0A"),
+    ("\u{560d}\u{560a}", "%E5%98%8D%E5%98%8A"),
+];
+/// These have no value of a request, though a number can stand in them.
+const OF_THE_SERVER: [&str; 7] = [
+    "age",
+    "content-length",
+    "date",
+    "etag",
+    "expires",
+    "keep-alive",
+    "last-modified",
+];
 
 /// What else is tried in a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reach {
     File,
     Redirect,
+    Header,
 }
 
 impl Reach {
-    const ALL: [Self; 2] = [Self::File, Self::Redirect];
+    const ALL: [Self; 3] = [Self::File, Self::Redirect, Self::Header];
 
     /// The most requests that it takes.
     fn most(self) -> usize {
@@ -73,6 +91,7 @@ impl Reach {
             // Whether it is a path, and one, the control and the second time.
             Self::File => 4 + WAYS.len() + 2,
             Self::Redirect => MOST_ADDRESSES + 1,
+            Self::Header => BREAKS.len() + 1,
         }
     }
 
@@ -81,6 +100,7 @@ impl Reach {
         match self {
             Self::File => 2,
             Self::Redirect => MOST_ADDRESSES,
+            Self::Header => BREAKS.len(),
         }
     }
 
@@ -88,6 +108,7 @@ impl Reach {
         match self {
             Self::File => "also as a path, up to /etc/passwd or win.ini",
             Self::Redirect => "also as an address at example.com, which Sniper does not open",
+            Self::Header => "also with a line break and a header behind it",
         }
     }
 }
@@ -98,6 +119,7 @@ impl Input {
         let is_tried = |reach: &Reach| match reach {
             Reach::File => self.can_name_a_file(),
             Reach::Redirect => self.is_where_it_leads(captured),
+            Reach::Header => self.is_in_a_header(captured),
         };
         Reach::ALL.into_iter().filter(is_tried).collect()
     }
@@ -123,6 +145,27 @@ impl Input {
                 let rest = to.strip_prefix(&told(&its));
                 rest.is_some_and(|it| it.is_empty() || it.starts_with(['?', '#', '&', '/']))
             })
+    }
+
+    /// Whether a header of the answer has the value, as a word of its own.
+    fn is_in_a_header(&self, answer: &TransactionRecord) -> bool {
+        let value = &*self.value;
+        let goes_on = |one: Option<char>, next: Option<char>| {
+            let is_word =
+                |it: Option<char>| it.is_some_and(|it| it.is_alphanumeric() || "-_".contains(it));
+            is_word(one) && is_word(next)
+        };
+        let has = |text: &str| {
+            text.match_indices(value).any(|(at, _)| {
+                let (before, after) = (&text[..at], &text[at + value.len()..]);
+                !goes_on(before.chars().next_back(), value.chars().next())
+                    && !goes_on(value.chars().next_back(), after.chars().next())
+            })
+        };
+        let headers = answer.response.iter().flat_map(|it| &it.headers);
+        let mut headers =
+            headers.filter(|it| !OF_THE_SERVER.contains(&&*it.name.to_ascii_lowercase()));
+        value.len() > 1 && headers.any(|it| has(&it.value) || has(&percent_decode(&it.value)))
     }
 
     /// Whether it looks like a path or the name of a file, or has the name of one.
@@ -186,6 +229,7 @@ impl Run {
             let judged = match reach {
                 Reach::File => self.file(asked).await?,
                 Reach::Redirect => self.redirect(asked).await?,
+                Reach::Header => self.header(asked).await?,
             };
             found.extend(judged.or_else(|| self.asker.doubt.take().map(Judged::Unclear)));
         }
@@ -330,6 +374,53 @@ impl Run {
             };
             return Ok(Some(Judged::Reacts(Box::new(Found {
                 finding: self.finding(title, severity, &says, why, &evidence, &answer),
+                says,
+                shown_by: answer,
+                control: Some((asked.base.id, shows)),
+            }))));
+        }
+        Ok(None)
+    }
+
+    /// Whether a line break in the value ends the header that has it, so that what
+    /// stands behind is a header of its own.
+    async fn header(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
+        for (breaks, written) in BREAKS {
+            if self.asker.silent > 1 {
+                break;
+            }
+            let mut shown = None;
+            // Each time another name, or it can be an answer out of a cache.
+            for round in 0..2 {
+                let header = format!("x-{}", random_name());
+                let more = format!("{breaks}{header}: 1");
+                let asks = asked.input.put(&self.plan.request, "", &more);
+                let answer = self.asker.send(&asks).await?;
+                let has = |it: &Answer| {
+                    let response = it.response.as_ref();
+                    response.is_some_and(|it| it.header_value(&header).is_some())
+                };
+                match answer.filter(has) {
+                    Some(answer) => shown = Some((answer, header)),
+                    None if round == 0 => break,
+                    None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
+                }
+            }
+            let Some((answer, header)) = shown else {
+                continue;
+            };
+            let title = format!("{} adds a header to the answer", asked.input.name);
+            let evidence = format!("{header}: 1");
+            let says = format!("{title}: {written}{evidence} came back as one of its own");
+            let why = "Whoever gets somebody to open such a link can set a cookie in their \
+                       browser or lead it to another site, and a cache can keep that answer \
+                       for others.";
+            let shows = Shows::Header {
+                name: header,
+                value: "1".to_string(),
+            };
+            return Ok(Some(Judged::Reacts(Box::new(Found {
+                finding: self.finding(title, Severity::Medium, &says, why, &evidence, &answer),
                 says,
                 shown_by: answer,
                 control: Some((asked.base.id, shows)),

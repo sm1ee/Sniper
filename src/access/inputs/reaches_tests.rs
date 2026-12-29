@@ -432,25 +432,32 @@ async fn a_redirect_to_another_site_is_told_as_a_browser_reads_it() {
     }
 }
 
+/// A request with an answer that has this header.
+fn answered(status: u16, name: &'static str, value: &str) -> TransactionRecord {
+    let message = |headers: HeaderMap| MessageRecord::from_headers_and_body(&headers, &[], 0);
+    let name = axum::http::HeaderName::from_static(name);
+    TransactionRecord::http(
+        Utc::now(),
+        "GET".to_string(),
+        "https".to_string(),
+        "shop.example.com".to_string(),
+        "/a/go?q=1".to_string(),
+        Some(status),
+        1,
+        message(HeaderMap::new()),
+        Some(message(
+            [(name, value.parse().unwrap())].into_iter().collect(),
+        )),
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
 #[test]
 fn a_value_is_a_way_out_only_where_the_answer_leads_to_it() {
     let leads = |value: &str, to: &str| {
-        let headers = [(axum::http::header::LOCATION, to.parse().unwrap())];
-        let message = |headers: HeaderMap| MessageRecord::from_headers_and_body(&headers, &[], 0);
-        let record = TransactionRecord::http(
-            Utc::now(),
-            "GET".to_string(),
-            "https".to_string(),
-            "shop.example.com".to_string(),
-            "/a/go?q=1".to_string(),
-            Some(302),
-            1,
-            message(HeaderMap::new()),
-            Some(message(headers.into_iter().collect())),
-            Vec::new(),
-            None,
-            None,
-        );
+        let record = answered(302, "location", to);
         input("q", value).is_where_it_leads(&record)
     };
     for (value, to) in [
@@ -505,6 +512,133 @@ async fn a_path_in_a_body_is_tried_after_a_yes() {
     assert_eq!(answer["values"][0]["says"], says, "{answer}");
 }
 
+/// A server that puts `q` in this answer as it is, a byte for each character. An
+/// HTTP library would refuse a line break there. It keeps what it was asked for, and
+/// takes line breaks out once it is repaired.
+async fn raw(
+    head: fn(&str) -> String,
+) -> (App, Arc<std::sync::Mutex<Vec<String>>>, Arc<AtomicBool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut app = App::with(axum::Router::new()).await;
+    app.shop = listener.local_addr().unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = Arc::clone(&asked);
+    let repaired = Arc::new(AtomicBool::new(false));
+    let is_repaired = Arc::clone(&repaired);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n")
+                && stream.read_buf(&mut request).await.unwrap() > 0
+            {}
+            let request = String::from_utf8(request).unwrap();
+            let line = request.lines().next().unwrap_or_default().to_string();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+            let q =
+                url::form_urlencoded::parse(path.split_once("q=").map_or("", |it| it.1).as_bytes())
+                    .next()
+                    .map_or(String::new(), |it| it.0.into_owned());
+            let is_kept = |it: &char| {
+                !is_repaired.load(Ordering::SeqCst) || !matches!(*it as u8, b'\r' | b'\n')
+            };
+            let q: String = q.chars().filter(is_kept).collect();
+            let cut: Vec<u8> = head(&q).chars().map(|it| it as u8).collect();
+            kept.lock().unwrap().push(path);
+            let end = b"\r\ncontent-length: 5\r\nconnection: close\r\n\r\nHello";
+            stream.write_all(b"HTTP/1.1 ").await.unwrap();
+            stream.write_all(&cut).await.unwrap();
+            stream.write_all(end).await.unwrap();
+        }
+    });
+    (app, asked, repaired)
+}
+
+#[tokio::test]
+async fn a_header_that_a_value_adds_is_told() {
+    let cases: [(&str, Page, fn(&str) -> String, &str); 4] = [
+        (
+            "/lang?q=en",
+            |q, _| ([("set-cookie", format!("lang={q}; Path=/"))], "Hello").into_response(),
+            |q| format!("200 OK\r\nset-cookie: lang={q}; Path=/"),
+            "%0D%0A",
+        ),
+        (
+            "/go?q=/account",
+            |q, _| leads(&format!("/shop{q}")),
+            |q| format!("302 Found\r\nlocation: /shop{q}"),
+            "%0D%0A",
+        ),
+        // The check knows the two bytes alone, and what writes the answer cuts
+        // each character down to one.
+        (
+            "/lang?q=en",
+            |q, _| ([("x-lang", q.to_string())], "Hello").into_response(),
+            |q| match q.contains(['\r', '\n']) {
+                true => "400 Bad Request".to_string(),
+                false => format!("200 OK\r\nx-lang: {q}"),
+            },
+            "%E5%98%8D%E5%98%8A",
+        ),
+        (
+            "/lang?q=en",
+            |q, _| ([("x-lang", q.to_string())], "Hello").into_response(),
+            |q| format!("200 OK\r\nx-lang: {}", q.replace('\r', "")),
+            "%0D%0A",
+        ),
+    ];
+    for (path, captured, head, breaks) in cases {
+        let (app, asked, repaired) = raw(head).await;
+        let id = browsed(&app, path, captured).await;
+        let (told, reacted) = says_of(&app, id).await;
+        assert_eq!(reacted.len(), 1, "{path} {breaks}: {told}");
+        let start = format!("q adds a header to the answer: {breaks}x-k");
+        assert!(reacted[0].starts_with(&start), "{reacted:?}");
+        // It arrives as it was written.
+        let value = path.split_once('=').unwrap().1;
+        let line = format!("q={value}{breaks}x-k");
+        assert!(
+            asked.lock().unwrap().iter().any(|it| it.contains(&line)),
+            "{line}"
+        );
+        let found = listed(&app).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            (&found[0].severity, &*found[0].path),
+            (&Severity::Medium, path)
+        );
+        assert_eq!(retest(&app, found[0].id).await, "Still there", "{path}");
+        repaired.store(true, Ordering::SeqCst);
+        let says = retest(&app, found[0].id).await;
+        assert!(says.starts_with("Gone ("), "{path}: {says}");
+    }
+}
+
+#[test]
+fn a_value_is_in_a_header_where_it_stands_as_a_word() {
+    let is_in = |value: &str, name: &'static str, text: &str| {
+        let answer = answered(200, name, text);
+        input("q", value).is_in_a_header(&answer)
+    };
+    for (value, name, text) in [
+        ("en", "set-cookie", "lang=en; Path=/"),
+        ("/account", "location", "https://shop.example.com/account"),
+        ("red shoe", "x-search", "red%20shoe"),
+        ("10", "x-page-size", "10"),
+    ] {
+        assert!(is_in(value, name, text), "{value} {name}");
+    }
+    for (value, name, text) in [
+        ("en", "content-security-policy", "frame-src token en-us"),
+        ("1", "x-page", "1"),
+        ("10", "content-length", "10"),
+        ("29", "date", "Tue, 29 Dec 2026 07:00:00 GMT"),
+        ("", "x-lang", "en"),
+    ] {
+        assert!(!is_in(value, name, text), "{value} {name}");
+    }
+}
+
 #[tokio::test]
 async fn what_was_repaired_is_told_as_gone() {
     static REPAIRED: AtomicBool = AtomicBool::new(false);
@@ -552,11 +686,14 @@ async fn what_reaches_nothing_costs_nothing_more() {
         counts.push((asked["planned"].clone(), asked["tries"].clone()));
     }
     let file = json!(["q: also as a path, up to /etc/passwd or win.ini"]);
-    let elsewhere = json!(["q: also as an address at example.com, which Sniper does not open"]);
+    let both = json!([
+        "q: also as an address at example.com, which Sniper does not open",
+        "q: also with a line break and a header behind it",
+    ]);
     let all = [
         (json!(19), Value::Null),
         (json!(30), file),
-        (json!(30), elsewhere),
+        (json!(33), both),
     ];
     assert_eq!(counts, all);
 }
