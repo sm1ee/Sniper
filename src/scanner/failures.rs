@@ -232,6 +232,17 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             "runtime error: ",
             r"\bruntime error: (?:invalid memory address|index out of range|slice bounds out of range|integer divide by zero)",
         ),
+        // Of Pydantic, which shows what it got: the settings of the server too.
+        message(
+            "Python error message in response",
+            " validation error",
+            r"\b\d+ validation errors? for [\w.\[\], ]{1,80}(?:\n|\\n)",
+        ),
+        message(
+            "Oracle PL/SQL error message in response",
+            "DAD name: ",
+            r"DAD name: \S+\s+PROCEDURE\s*:",
+        ),
         message(PERL_MESSAGE, ".pl line ", PERL),
         message(PERL_MESSAGE, ".pm line ", PERL),
         message(PERL_MESSAGE, ".cgi line ", PERL),
@@ -439,6 +450,7 @@ static QUERY_ERRORS: &[(&str, &str)] = &[
     ("Neo.ClientError.Statement.SyntaxError", "a query in Cypher"),
     ("PrismaClientValidationError", "a query of Prisma"),
     ("Invalid `prisma.", "a query of Prisma"),
+    ("()` invocation in", "a query of Prisma"),
 ];
 
 /// What a page has around it, with the page itself blank. No article is there:
@@ -469,9 +481,24 @@ pub(super) fn around_the_page(response: &MessageRecord) -> Option<String> {
             last + tag + end[tag..].find('>')? + 1
         }
     };
+    // Nobody reads a comment, so an error there is what the server left. The
+    // notes of a build are there too.
+    static ERROR: LazyLock<AhoCorasick> =
+        LazyLock::new(|| AhoCorasick::new(["rror", "xception", "raceback", "ORA-"]).unwrap());
+    let page = &body[from..to];
+    let mut blank = Vec::new();
+    let (mut at, mut read) = (0, 0);
+    while let Some(open) = page[read..].find("<!--").map(|it| read + it) {
+        read = page[open..].find("-->").map_or(page.len(), |it| open + it);
+        if ERROR.is_match(&page[open..read]) {
+            blank.push(from + at..from + open);
+            at = read;
+        }
+    }
+    blank.push(from + at..to);
     let around = [&body[..from], &body[to..]];
-    let any = around.iter().any(|text| text.trim().len() > 8);
-    any.then(|| blanked(body.clone(), std::iter::once(from..to).collect()))
+    let any = at > 0 || around.iter().any(|text| text.trim().len() > 8);
+    any.then(|| blanked(body.clone(), blank))
 }
 
 /// What the answer shows of a failure, the most telling first.
@@ -717,7 +744,8 @@ pub(super) fn place_in_code(
                     || PORT.is_match(&body[file.end()..])));
         let counts = !is_of_a_host
             && match page {
-                true => !answer.is_quoted(file.range()),
+                // The scripts of the page are of the browser.
+                true => !(name.ends_with(".ts") && answer.is_quoted(file.range())),
                 // With 422 a file that the person sent is refused.
                 false => {
                     let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
@@ -1419,6 +1447,9 @@ pub(super) mod tests {
             (format!("<!DOCTYPE html>\n<HTML>{article}</HTML>\n{node}"), "Node.js stack trace in response"),
             (format!("<!doctype html><html><body>{article}<table><tr><td>Lamp</td><td>{query}"), DATABASE),
             (format!("<html><body>{article}<p>Total: {java}"), "Java stack trace in response"),
+            // Nobody reads a comment.
+            (format!("<html><!-- built today --><body>{article}<!--\n{java}--></body></html>"), "Java stack trace in response"),
+            (format!("<html><body><!-- error: {query} -->{article}<!-- /page --></body></html>"), DATABASE),
             (format!("<html>{article}</html>\nPHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}}"), PHP_ERROR),
         ] {
             let found = listed(200, "/orders", HTML, &body);
@@ -1756,6 +1787,8 @@ pub(super) mod tests {
         (500, "text/xml", "<faultstring>java.lang.NullPointerException</faultstring>", "Java exception"),
         (200, JSON, r#"{"errors":[{"extensions":{"internal":{"error":{"exec_status":"FatalError"}}}}]}"#, "SQL error message"),
         (500, "text/plain", "ERROR: KeyError: key \"id\" not found\nStacktrace:\n [1] pay(id::Int64)\n   @ Main /srv/shop/pay.jl:12\n", "Julia stack trace"),
+        (500, JSON, r#"{"errors":"2 validation errors for Settings\ndatabase_url\n  Field required [type=missing, input_value={'jwt_key': 'made-up...'}]"}"#, "Python error message"),
+        (404, "text/plain", "pay.search: SIGNATURE (parameter names) MISMATCH\n\n  DAD name: shop\n  PROCEDURE  : pay.search\n", "Oracle PL/SQL error message"),
         (500, "text/plain", "/srv/shop/pay.nim(7) pay\nError: unhandled exception: key not found: id [KeyError]\n", "Nim stack trace"),
         (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig stack trace"),
         // A line without a frame is a message.

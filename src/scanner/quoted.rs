@@ -324,6 +324,11 @@ impl<'a> Answer<'a> {
         let head = head.trim_start_matches('\u{feff}').trim_start();
         let page = is_html_page_response(self.response);
         if head.starts_with("%PDF-")
+            // What a film says.
+            || head.starts_with("WEBVTT")
+            || ["Internet-Draft", "INTERNET-DRAFT", "Request for Comments:"]
+                .iter()
+                .any(|sign| head.contains(sign))
             || head.contains("<rss")
             || head.contains("<feed")
             || head.starts_with("BEGIN:V")
@@ -368,11 +373,23 @@ impl<'a> Answer<'a> {
                 .any(|sign| begins.contains(sign)))
     }
 
+    /// Whether somebody wrote it to be read: a document, or a file of a host
+    /// that keeps them for others.
+    pub(super) fn is_a_text_for_readers(&self) -> bool {
+        // The log of a build is there to be read too, and has real ones.
+        let path = self.record.path.to_ascii_lowercase();
+        self.is_a_document() || is_kept_for_others(self.record) && !path.contains("/consoletext")
+    }
+
     /// Whether it comes a piece at a time. A model that writes about a trace
     /// sends it a word at a time.
     pub(super) fn is_a_stream(&self) -> bool {
         let essence = response_mime_essence(self.response);
         let head = self.response.body_preview.trim_start();
+        // The one answer to a call can come as an event too.
+        if self.is_a_call() {
+            return false;
+        }
         ["event-stream", "ndjson", "jsonl", "json-seq", "jsonlines"]
             .iter()
             .any(|kind| essence.ends_with(kind))
@@ -380,6 +397,16 @@ impl<'a> Answer<'a> {
             || head.starts_with("event: ")
             // An object in each line, as a log comes from a cluster.
             || (essence == "application/json" && head.starts_with('{') && head.contains("}\n{"))
+    }
+
+    /// An event with the answer to a call of JSON-RPC, as a tool gives it to
+    /// an assistant.
+    fn is_a_call(&self) -> bool {
+        let head = self.response.body_preview.trim_start();
+        let head = &head[..next_char_boundary(head, head.len().min(200))];
+        head.starts_with(['d', 'e', 'i'])
+            && head.contains("data: {")
+            && head.contains("\"jsonrpc\"")
     }
 
     /// A stream of what a model writes, a few letters in each line.
@@ -457,7 +484,7 @@ impl<'a> Answer<'a> {
     fn quoted(&self) -> &Quoted {
         let body = &self.response.body_preview;
         self.quoted.get_or_init(|| {
-            if body.trim_start().starts_with(['{', '[']) {
+            if body.trim_start().starts_with(['{', '[']) || self.is_a_call() {
                 return in_json(body);
             }
             let essence = response_mime_essence(self.response);
@@ -588,8 +615,10 @@ impl<'a> Answer<'a> {
         let string = self.string_before(at);
         let begins = string.trim_start_matches([' ', '\\', 'n', 'r']);
         let call = string
-            .split_once("Invalid `prisma.")
-            .is_some_and(|(before, _)| !before.trim().contains(' '))
+            .split_once("Invalid `")
+            .is_some_and(|(before, call)| {
+                !before.trim().contains(' ') && call.contains("prisma.") && !call.contains('`')
+            })
             || ["select", "insert", "update", "delete", "with", "call"]
                 .iter()
                 .any(|verb| {
@@ -742,6 +771,8 @@ struct Level {
     /// about a failure.
     answer: bool,
     error: bool,
+    /// All of it is what a tool says of its own failure.
+    is_error: bool,
     failing: bool,
     class: bool,
     /// One of these says it in words.
@@ -838,6 +869,9 @@ fn in_json(body: &str) -> Quoted {
     let close = |level: Level, to, quoted: &mut Quoted, strings: &mut Vec<(_, IsData)>| {
         let logged = level.of_many && level.timed;
         let written = level.written || level.role && level.content;
+        if level.is_error {
+            quoted.texts.retain(|it| it.start < level.from);
+        }
         let kept = level.kept
             || level.counted > u8::from(!level.of_many)
             || level.outputs == 3 && !level.command && !level.says_why
@@ -962,6 +996,7 @@ fn in_json(body: &str) -> Quoted {
                             (b'"', b'"') | (b'[', b']') | (b'{', b'}') | (b'0', b',' | b'}')
                         );
                     let number = value.is_ascii_digit();
+                    level.is_error |= value == b't' && is(&string, &["iserror"]);
                     level.error |= (!empty && is(&string, OF_AN_ERROR))
                         || (value == b'f' && is(&string, &["success", "ok"]))
                         || (value == b't' && is(&string, &["iserror"]))
@@ -1530,6 +1565,22 @@ mod tests {
                 json!({ "log": format!("<pre>ok</pre> {JAVA}") }).to_string(),
             ),
             ("/a", "text/plain", format!("a ``` b\n{PYTHON}")),
+            // A tool that failed, as its server tells an assistant.
+            (
+                "/mcp",
+                "text/event-stream",
+                format!(
+                    "event: message\ndata: {}\n\n",
+                    json!({ "jsonrpc": "2.0", "id": 7, "result": {
+                        "content": [{ "type": "text", "text": MYSQL }], "isError": true } })
+                ),
+            ),
+            (
+                "/graphql",
+                "application/json",
+                json!({ "errors": [{ "message": "\nInvalid `this.prisma.order.findMany()` invocation in\n/srv/a.js:4:3\n\nUnknown argument `role`." }] })
+                    .to_string(),
+            ),
             // The query or the call that a driver puts before what it says.
             (
                 "/a",
