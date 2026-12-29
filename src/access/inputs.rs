@@ -2104,11 +2104,9 @@ pub(crate) struct Retested(HashSet<[String; 5]>);
 impl Retested {
     pub(crate) async fn of(session: &SessionContext) -> Self {
         let mut asked = HashSet::new();
-        for finding in session.scanner.snapshot(None).await {
-            if finding.category == INPUTS {
-                let record = session.store.get(finding.record_id).await;
-                asked.extend(record.as_ref().map(Self::asked));
-            }
+        for id in session.scanner.requests_of_inputs().await {
+            let record = session.store.get(id).await;
+            asked.extend(record.as_ref().map(Self::asked));
         }
         Self(asked)
     }

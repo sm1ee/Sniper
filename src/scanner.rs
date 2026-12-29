@@ -837,6 +837,14 @@ impl ScannerStore {
             .cloned()
             .collect()
     }
+
+    /// The requests that Check inputs has findings of. The live scan asks for them,
+    /// and a list can have 20,000 findings, too many to copy for a row.
+    pub(crate) async fn requests_of_inputs(&self) -> Vec<Uuid> {
+        let entries = self.entries.read().await;
+        let its = entries.iter().filter(|it| it.category == INPUTS);
+        its.map(|it| it.record_id).collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
