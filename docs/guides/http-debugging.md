@@ -956,8 +956,9 @@ many requests go out: three, at most 16 for each value, and more for a value tha
 as a path, as an address or in a header. The host has to be in Scope.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
-most 10. Cookies, headers, passwords and tokens against forgery are left out. For each
-value **Check** sends, one after the other:
+most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
+out: a few wrong ones can lock an account. For each value **Check** sends, one after the
+other:
 
 | What goes out | What it finds |
 | --- | --- |

@@ -135,6 +135,25 @@ impl Input {
         words.map(str::to_string).collect::<Vec<_>>().into_iter()
     }
 
+    /// Whether it is a code for one time, a PIN or a key: a few wrong ones use the code
+    /// up or lock the account. Not `code`, which is a country or a coupon as well. For
+    /// Guess parameters such a name is one to guess: no request had it.
+    fn is_a_code_or_key(&self) -> bool {
+        static CODE: LazyLock<Regex> = LazyLock::new(|| {
+            let of = "verif[a-z]*|security|sms|login|auth|reset|recovery|backup|confirm[a-z]*|activation|(?:one|1)time";
+            Regex::new(&format!(
+                "(?:{of})(?:code|password)$|api_?key|2fa|twofactor"
+            ))
+            .expect("valid")
+        });
+        const WORDS: [&str; 9] = [
+            "cvc", "cvv", "mfa", "otp", "passcode", "pin", "secret", "token", "totp",
+        ];
+        let name = self.name.rsplit('.').next().unwrap_or_default();
+        let plain: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        self.words().any(|it| WORDS.contains(&&*it)) || CODE.is_match(&plain.to_ascii_lowercase())
+    }
+
     fn is_id(&self) -> bool {
         path_group(&self.value).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
     }
@@ -218,6 +237,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
         !name.is_empty()
             && !is_secret(&name, &it.value)
+            && !it.is_a_code_or_key()
             && !is_an_operation
             && seen.insert(it.name.clone())
     });

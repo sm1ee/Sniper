@@ -278,6 +278,10 @@ fn the_values_of_a_request() {
     assert_eq!(get("/7"), ["{number}"]);
     let none = "/a?sid=1&access_token=2&csrf_token=3&password=4&new_pwd=5&s=eyJhbGciOiJIUzI1NiJ9.eyJhbGciOiJIUzI1NiJ9.eyJhbGciOiJIUzI1NiJ9";
     assert!(get(none).is_empty(), "{:?}", get(none));
+    let none = "/a?otp=1&totpCode=2&pin=3&user%5Bpin%5D=4&mfa_code=5&passcode=6&smsCode=7&verification_code=8&api_key=9&apiKey=10&x-api-key=11&client_secret=12&refreshToken=13&cvc=14";
+    assert!(get(none).is_empty(), "{:?}", get(none));
+    let some = "/a?code=KR&postcode=1&pins=2&spin=3&footprint=4&signature=5&key=6&tokens=7";
+    assert_eq!(get(some).len(), 8, "{:?}", get(some));
 
     let form = "application/x-www-form-urlencoded";
     assert_eq!(names("POST", "/a", form, "q=1&w=%C3%A9", false), ["q", "w"]);
@@ -285,6 +289,11 @@ fn the_values_of_a_request() {
     assert_eq!(
         names("POST", "/a?z=1", "application/json", body, false),
         ["z", "a", "list.b", "in.c"]
+    );
+    let body = r#"{"user": {"accessToken": "a", "one_time_code": "1", "name": "b"}}"#;
+    assert_eq!(
+        names("POST", "/a", "application/json", body, false),
+        ["user.name"]
     );
     assert!(names("POST", "/a", "application/json", r#"{"a": "x""#, false).is_empty());
     assert!(names("POST", "/a", "multipart/form-data", "q=1", false).is_empty());
