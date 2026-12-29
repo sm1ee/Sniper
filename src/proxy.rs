@@ -7852,7 +7852,8 @@ fn scan_record_for_session(
             findings.extend(sent);
         }
         if crate::scanner::asks_history(&record, &config) {
-            let more = findings_in_history(&scan_session, &record, config.clone()).await;
+            let scope = (include, exclude);
+            let more = findings_in_history(&scan_session, &record, config.clone(), scope).await;
             crate::scanner::add_from_history(&mut findings, more);
         }
         if config.enabled {
@@ -7929,12 +7930,14 @@ async fn findings_in_history(
     session: &Arc<SessionContext>,
     record: &Arc<TransactionRecord>,
     config: crate::scanner::ScannerConfig,
+    (include, exclude): (Vec<String>, Vec<String>),
 ) -> Vec<crate::scanner::ScannerFinding> {
     let permit = crate::scanner::returned_input::permit().await;
     let (session, record) = (Arc::clone(session), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        crate::scanner::find_in_history(&session.store, &record, &config, |finding| {
+        let scope = (&include[..], &exclude[..]);
+        crate::scanner::find_in_history(&session.store, &record, &config, scope, |finding| {
             session.scanner.is_listed(finding, &session.store)
         })
     })

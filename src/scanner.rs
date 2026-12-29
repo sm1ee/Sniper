@@ -1060,7 +1060,9 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // policy may trust more than one origin, and a site may leave more
         // than one comment.
         ("server", title) if title.ends_with("version disclosure") => finding.evidence.clone(),
-        ("cors", _) | ("auth", sent_links::TITLE) => finding.evidence.clone(),
+        ("cors", _) | ("auth", sent_links::TITLE | sign_in_flow::CODE_SENT) => {
+            finding.evidence.clone()
+        }
         ("info", title) if title.starts_with("HTML comment") || is_comment_finding(title) => {
             finding.evidence.clone()
         }
@@ -1319,7 +1321,9 @@ impl Rescan {
             let listed =
                 |finding: &ScannerFinding| self.seen.contains_key(&finding_dedup_key(finding));
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                find_in_history(history, record, config, listed)
+                let scope = self.rules.scope.as_ref();
+                let scope = scope.map_or((&[][..], &[][..]), |it| (&it.0, &it.1));
+                find_in_history(history, record, config, scope, listed)
             })) {
                 add_from_history(&mut found, more);
             }
@@ -1362,6 +1366,7 @@ impl Rescan {
 pub(crate) fn asks_history(record: &TransactionRecord, config: &ScannerConfig) -> bool {
     config.is_rule_enabled(returned_input::CATEGORY) && returned_input::may_come_back(record)
         || config.is_rule_enabled("jwt") && unsigned::may_be_accepted(record)
+        || config.is_rule_enabled("auth") && sign_in_flow::may_take_a_code(record)
 }
 
 /// What they tell of one that `asks_history`, less what `listed` knows. Reads them
@@ -1370,6 +1375,7 @@ pub(crate) fn find_in_history(
     store: &crate::store::TransactionStore,
     record: &TransactionRecord,
     config: &ScannerConfig,
+    scope: (&[String], &[String]),
     listed: impl Fn(&ScannerFinding) -> bool,
 ) -> Vec<ScannerFinding> {
     let mut found = Vec::new();
@@ -1378,6 +1384,9 @@ pub(crate) fn find_in_history(
     }
     if config.is_rule_enabled("jwt") && unsigned::may_be_accepted(record) {
         found.extend(unsigned::finding(store, record));
+    }
+    if config.is_rule_enabled("auth") && sign_in_flow::may_take_a_code(record) {
+        found.extend(sign_in_flow::code_sent(store, record, scope));
     }
     found
 }
