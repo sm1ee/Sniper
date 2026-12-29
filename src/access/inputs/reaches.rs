@@ -256,11 +256,12 @@ impl Run {
             .into_iter()
             .chain([("etc/passwd", "/", "/etc/passwd")]);
         let (folder, end) = asked.input.folder_and_name();
+        let folders = folder.matches(['/', '\\']).count();
         for ((file, disk, known_as), way) in files.flat_map(|it| WAYS.map(|way| (it, way))) {
             let written = |way: &str, file: &str| match way {
                 "/" => format!("{disk}{file}"),
                 "file://" => format!("file:///{}{file}", disk.trim_start_matches('/')),
-                up => format!("{folder}{}{file}", up.repeat(UP)),
+                up => format!("{folder}{}{file}", up.repeat(UP + folders)),
             };
             // What drops such a request would end the check with the third.
             if self.asker.silent > 1 {

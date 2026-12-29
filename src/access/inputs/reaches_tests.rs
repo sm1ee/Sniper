@@ -133,7 +133,7 @@ fn the_values_that_can_name_a_file() {
 
 #[tokio::test]
 async fn a_file_of_the_server_that_a_value_opens_is_told() {
-    let cases: [(&str, &str, Page, &str); 14] = [
+    let cases: [(&str, &str, Page, &str); 15] = [
         // As `path.join` and PHP read it.
         (
             "it tidies up the path",
@@ -195,6 +195,19 @@ async fn a_file_of_the_server_that_a_value_opens_is_told() {
                 None => open(&below(q), false),
             },
             "file://",
+        ),
+        (
+            "it lies nine folders deep, and the value three more",
+            "/file?q=docs/2026/12/about.txt",
+            |q, _| match q
+                .strip_prefix("docs/2026/12/")
+                .map(|it| it.trim_start_matches("./"))
+            {
+                Some("about.txt") => page("About".to_string()),
+                Some(it) => open(&format!("1/2/3/4/5/6/7/8/9/docs/2026/12/{it}"), false),
+                None => status(404, "nothing"),
+            },
+            "../",
         ),
         // Spring does so too, on whatever system it runs.
         (
