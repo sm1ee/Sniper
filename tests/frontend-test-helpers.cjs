@@ -443,6 +443,13 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => interceptQueueCallers.includes(name))) {
     names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "heldMessageAfter", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
   }
+  // A search finds a request by its URL and by its first line too.
+  if (names.includes("summaryMatchesActiveHistoryFilters") && !names.includes("summaryQuickSearchHaystack") && !("summaryQuickSearchHaystack" in globals)) {
+    context.summaryQuickSearchFinds ??= () => false;
+  } else if (names.some(name => ["summaryMatchesActiveHistoryFilters", "summaryQuickSearchHaystack", "summaryQuickSearchFinds"].includes(name))) {
+    names = [...new Set([...names, "summaryQuickSearchFinds", "findsAddress", "summaryQuickSearchHaystack", "displayHost",
+      "defaultSummaryPortForScheme", "extractHostPort", "inferMimeType", "formatSize"].filter(name => !(name in globals)))];
+  }
   // The list asks what a search of the bodies found.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
     names = [...new Set([...names, "historyBodySearch"])];

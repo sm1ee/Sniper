@@ -7007,7 +7007,9 @@ pub(crate) mod tests {
     }
 
     // A URL from "Copy URL", or the first line of a request, found nothing: the
-    // row's text has a space between the host and the path.
+    // row's text has a space between the host and the path. The page asks the
+    // same of a request that comes in: tests/quick-search-address.test.cjs has
+    // this table too, so change the two together.
     #[tokio::test]
     async fn the_quick_search_finds_a_request_by_its_url_or_its_first_line() {
         let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);

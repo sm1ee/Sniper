@@ -11113,7 +11113,7 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   if (!summaryMatchesColorTags(item, filters)) return false;
   if (!summaryMatchesAdvancedSearch(item, filters)) return false;
   if (state.query
-    && !summaryQuickSearchHaystack(item).includes(state.query.toLowerCase())
+    && !summaryQuickSearchFinds(item, state.query.toLowerCase())
     && !foldHeaderSearchText(item.header_search_text).includes(foldHeaderSearchText(state.query))
     && !(state.historyBodySearch?.hits.has(item.sequence) && historyBodySearch())) return false;
   return true;
@@ -11235,9 +11235,29 @@ function summaryMatchesAdvancedSearch(item, filters) {
   return filters.negativeSearch ? !matched : matched;
 }
 
+// What the server's search finds (`quick_finds` in src/store.rs), or a request
+// that comes in stays out of the list until it is searched again.
+function summaryQuickSearchFinds(item, query) {
+  const text = summaryQuickSearchHaystack(item);
+  if (text.includes(query)) return true;
+  const [, , method, host, ...rest] = text.split(" ");
+  return findsAddress(query, method, host, rest.join(" "));
+}
+
+/** Whether what is searched is the URL or the first line of a request. All of it is in lowercase. */
+function findsAddress(query, itsMethod, itsHost, itsPath) {
+  // A first line that was copied ends with its version, which no row shows.
+  const [, method, scheme, authority, path] = /^(?:([^ ]*) )?(?:(https?):\/\/)?([^/]*)(.*)$/s.exec(query.replace(/ http\/[\d.]*$/, ""));
+  // The row leaves out the port that its scheme implies.
+  const host = displayHost(authority, scheme);
+  return (!method || method === itsMethod)
+    && (path ? itsHost.endsWith(host) && itsPath.startsWith(path) : !!host && itsHost.includes(host));
+}
+
 function summaryQuickSearchHaystack(item) {
   const length = item.response_bytes ?? 0;
   const startedAt = item.started_at || "";
+  const host = displayHost(item.host, item.scheme);
   let formattedTime = "";
   try {
     formattedTime = startedAt ? formatTimestamp(startedAt) : "";
@@ -11248,7 +11268,7 @@ function summaryQuickSearchHaystack(item) {
     item.id || "",
     item.sequence ?? "",
     item.method || "",
-    item.host || "",
+    host,
     item.path || "",
     item.status ?? "",
     item.content_type || "",
@@ -11257,6 +11277,7 @@ function summaryQuickSearchHaystack(item) {
     formatSize(length),
     startedAt,
     formattedTime,
+    host === item.host ? "" : item.host || "",
     item.operation || "",
   ].join(" ").toLowerCase();
 }
