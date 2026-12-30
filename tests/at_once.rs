@@ -661,6 +661,69 @@ async fn a_cancelled_one_leaves_no_connection() {
     }
 }
 
+// A server that hangs kept the answers of the others with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_one_says_what_came_by_then() {
+    let bench = Bench::new().await;
+    let silent = Origin {
+        silent: true,
+        ..Origin::default()
+    };
+    // No end goes before this one has said hello.
+    let late = Origin {
+        late: LONG,
+        ..Origin::default()
+    };
+    for (slow, ended, together, answers) in [(silent, 3, 3, 2), (late, 0, 0, 0)] {
+        let origin = Origin::default();
+        let (addr, stuck) = (origin.clone().listen(None).await, slow.clone());
+        let stuck = stuck.listen(Some(&["http/1.1"])).await;
+        let requests = json!([
+            request("http", addr, "/", "a=1"),
+            request("http", addr, "/", "a=2"),
+            request("https", stuck, "/", "a=3"),
+        ]);
+        let run = Uuid::new_v4();
+        let sent = bench
+            .client
+            .post(format!("{}/api/replay/at-once", bench.api))
+            .header("x-sniper-run", run.to_string())
+            .json(&json!({ "session_id": bench.session, "requests": requests }))
+            .send();
+        let follow = format!("{}/api/access/runs/{run}", bench.api);
+        let stop = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let said = bench.client.get(&follow).send().await.unwrap();
+                if said.status().is_success()
+                    && said.json::<Value>().await.unwrap()["sent"] == answers
+                    && origin.seen().asked.len() + slow.seen().asked.len() == ended
+                {
+                    break;
+                }
+            }
+            bench.client.post(&follow).send().await.unwrap()
+        };
+        let both = async { tokio::join!(sent, stop) };
+        let (answer, _) = tokio::time::timeout(LONG / 2, both).await.unwrap();
+        let answer: Value = answer.unwrap().json().await.unwrap();
+        assert_eq!(
+            (&answer["asked"], &answer["together"], &answer["stopped"]),
+            (&json!(3), &json!(together), &json!(3 - answers)),
+            "{answer}"
+        );
+        assert_eq!(answer.get("not_sent"), None, "{answer}");
+        let count = answer["answers"][0]["count"].as_u64().unwrap_or(0);
+        assert_eq!(count, answers, "{answer}");
+        // What was kept back does not go afterwards.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(origin.seen().ended.len() as u64, answers);
+        // The next run of the window has another id, and this one is gone.
+        let over = bench.client.get(&follow).send().await.unwrap();
+        assert_eq!(over.status().as_u16(), 404);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scope_and_the_limits_hold() {
     let bench = Bench::new().await;

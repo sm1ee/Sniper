@@ -18,6 +18,10 @@ test("the result says how many went, by which way, and what kept the rest back",
     "19 of 20 sent at the same moment over HTTP/2 and HTTP/1.1. 1 was answered before the end of the request went.");
   assert.equal(resultLine({ ...sent, together: 0, over: [] }), "Nothing was sent.");
   assert.equal(resultLine({ ...sent, together: 0, over: [], not_sent: 19 }), "The first request did not get through, so the other 19 were not sent.");
+  assert.equal(resultLine({ ...sent, stopped: 3 }), "20 sent at the same moment over HTTP/2. It was stopped before 3 were answered.");
+  assert.equal(resultLine({ ...sent, stopped: 1 }), "20 sent at the same moment over HTTP/2. It was stopped before 1 was answered.");
+  assert.equal(resultLine({ ...sent, together: 0, over: ["HTTP/2"], stopped: 20 }), "Not sent: it was stopped.");
+  assert.equal(resultLine({ ...sent, together: 0, over: [], stopped: 1, not_sent: 19 }), "Not sent: it was stopped.");
   assert.equal(answerLabel({ count: 18, status: 200 }), "18 × 200");
   assert.equal(answerLabel({ count: 2, status: null }), "2 × no answer");
 });
@@ -28,7 +32,7 @@ class Node {
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
-  setAttribute() {}
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
   select() {}
@@ -60,6 +64,7 @@ function dialog(what, answer, preview = none) {
     },
     openDialog: (backdrop, onClose) => {
       it.page = backdrop;
+      it.away = onClose;
       return () => { it.closes += 1; onClose(); };
     },
     openRow: (id) => it.opened.push(id),
@@ -182,21 +187,36 @@ test("Return in the number sends again and again", async () => {
   assert.ok(it.button("Close"));
 });
 
-test("each tab of a group goes once, and closing the dialog ends the send", async () => {
-  const it = dialog({ requests: [{}, {}, {}], summary: "The 3 tabs" }, (signal) => new Promise((_, failed) => {
-    signal.addEventListener("abort", () => failed(new Error("aborted")));
-  }));
+test("each tab of a group goes once, and Stop leaves the window with what came by then", async () => {
+  let done;
+  const it = dialog({ requests: [{}, {}, {}], summary: "The 3 tabs" }, () => new Promise((answer) => { done = answer; }));
+  it.stopped = () => done({ ok: true, json: async () => ({ asked: 3, together: 3, answered_early: 0, over: ["HTTP/1.1"], stopped: 1, answers: [{ status: 200, count: 2, transaction_ids: ["r1", "r2"] }] }) });
   assert.equal(it.times, undefined);
   await it.submit();
   assert.equal(it.asked[0][1].copies, 1);
-  assert.equal(it.says().textContent, "Sending…");
+  assert.equal(it.says().textContent, "0 of at most 3 requests");
+  assert.equal(it.says()["aria-busy"], "true", "by this the window keeps a click beside it, and Escape is its Stop");
   assert.equal(it.button("Send").disabled, true);
   await it.submit();
   assert.equal(it.asked.length, 1);
   it.button("Stop").listeners.click();
   await settle();
+  assert.deepEqual([it.runs, it.closes, it.signal.aborted], [["POST /api/access/runs/run-1"], 0, false]);
+  assert.equal(it.says().textContent, "3 sent at the same moment over HTTP/1.1. It was stopped before 1 was answered.");
+  assert.equal(it.says()["aria-busy"], "false");
+  it.button("2 × 200").listeners.click();
+  assert.deepEqual([it.opened, it.closes], [["r1"], 1]);
+});
+
+test("a page that goes away ends the send", async () => {
+  const it = dialog(one, (signal) => new Promise((_, failed) => {
+    signal.addEventListener("abort", () => failed(new Error("aborted")));
+  }));
+  await it.submit();
+  it.away();
+  await settle();
   assert.equal(it.signal.aborted, true);
-  assert.equal(it.says().textContent, "Sending…");
+  assert.equal(it.says().textContent, "0 of at most 20 requests", "nobody reads a result");
 });
 
 test("a click beside the window of a check that runs does not reach what closes it", () => {

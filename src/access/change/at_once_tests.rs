@@ -332,6 +332,7 @@ fn the_answers_are_counted_and_long_values_are_cut() {
         over: vec!["HTTP/2"],
         server_takes: Some(8),
         not_sent: Some(12),
+        stopped: None,
         answers: vec![kind(Some(200), 5), kind(Some(409), 2), kind(None, 1)],
     };
     let look = Look {

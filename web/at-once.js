@@ -11,7 +11,8 @@
   const list = (words) => words.join(" and ");
 
   // What went, by which way, and why the rest did not go with it.
-  function resultLine({ asked, together, answered_early: early, over, server_takes: takes, not_sent: left }) {
+  function resultLine({ asked, together, answered_early: early, over, server_takes: takes, not_sent: left, stopped }) {
+    if (stopped && !together && !early) return "Not sent: it was stopped.";
     if (!over.length) return left ? `The first request did not get through, so the other ${left} were not sent.` : "Nothing was sent.";
     const all = together === asked ? `${asked}` : `${together} of ${asked}`;
     return [
@@ -19,6 +20,7 @@
       takes && `The server takes ${takes} at a time.`,
       left && `${left} ${left === 1 ? "was" : "were"} not sent.`,
       early && `${early} ${early === 1 ? "was" : "were"} answered before the end of the request went.`,
+      stopped && `It was stopped before ${stopped} ${stopped === 1 ? "was" : "were"} answered.`,
     ].filter(Boolean).join(" ");
   }
 
@@ -136,10 +138,6 @@
     const close = () => dismiss();
 
     const count = () => (requests.length === 1 ? Number(times.value) : requests.length);
-    const post = (path, asked, signal) => app.request(path, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session_id: session, requests, ...asked }), signal,
-    });
-
     // Before the first press: what a look adds to the requests.
     function ready() {
       draw({ line: look.value && count() ? `At most ${count() + LOOKS} requests.` : "" });
@@ -150,7 +148,10 @@
     async function offerLooks() {
       const option = (value, text) => Object.assign(element("option", "", text), { value });
       try {
-        const response = await post("/api/access/at-once", { copies: requests.length === 1 ? FIRST : 1, preview: true }, opened.signal);
+        const response = await app.request("/api/access/at-once", {
+          method: "POST", headers: { "content-type": "application/json" }, signal: opened.signal,
+          body: JSON.stringify({ session_id: session, requests, copies: requests.length === 1 ? FIRST : 1, preview: true }),
+        });
         const { looks, others } = await response.json();
         if (!looks.length && !others.length || sending) return;
         look.replaceChildren(option("", "None"), ...[...looks, ...others].map((it) => option(it.request, lookLabel(it))));
@@ -200,14 +201,13 @@
       cancel.textContent = "Stop";
       // What had the focus is off until the end.
       cancel.focus();
-      draw({ line: "Sending…" });
+      draw();
+      const body = { session_id: session, requests, copies, ...(look.value && { look: look.value }) };
+      const path = look.value ? "/api/access/at-once" : "/api/replay/at-once";
+      run = ask(app, { path, body, signal: mine.signal, says, planned: count() + (look.value ? LOOKS : 0) });
       let shown;
       try {
-        if (look.value) {
-          const body = { session_id: session, requests, copies, look: look.value };
-          run = ask(app, { path: "/api/access/at-once", body, signal: mine.signal, says, planned: count() + LOOKS });
-        }
-        const response = await (run?.answer ?? post("/api/replay/at-once", { copies }, mine.signal));
+        const response = await run.answer;
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send them. Try again.");
         const result = await response.json();
         const { says: seen, over, answers: kinds = [], look: looked } = result;

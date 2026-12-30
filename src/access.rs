@@ -980,6 +980,13 @@ impl Going {
         self.progress.stopped.load(Ordering::Relaxed)
     }
 
+    /// Ends when the person stops the run.
+    pub(crate) async fn stopped(&self) {
+        while !self.is_stopped() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// One more request went out, and is over.
     pub(crate) fn has_sent_one(&self) {
         self.progress.sent.fetch_add(1, Ordering::Relaxed);
