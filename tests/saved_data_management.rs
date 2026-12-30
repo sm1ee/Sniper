@@ -272,3 +272,96 @@ async fn the_cli_tells_which_hosts_were_not_read() {
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_har_file_of_the_cli_comes_in_again() {
+    let dir = std::env::temp_dir().join(format!("sniper-har-cli-{}", Uuid::new_v4()));
+    let config = AppConfig {
+        data_dir: dir.clone(),
+        proxy_addr: "127.0.0.1:0".parse().unwrap(),
+        ui_addr: "127.0.0.1:0".parse().unwrap(),
+        max_entries: 100,
+        max_transaction_entries: 100,
+        body_preview_bytes: 1024,
+    };
+    let state = Arc::new(AppState::new(config).unwrap());
+    let session = state.session().await;
+    let mut ids = Vec::new();
+    for path in ["/one", "/two?access_token=synthetic-4b1f0c77", "/three"] {
+        let row = record(path);
+        ids.push(row.id);
+        session.store.insert(row).await;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = sniper::api::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let export = async |input: Value| call(&api, &dir, "capture.http.export", input, &[]).await;
+    let paths = |har: &Value| -> Vec<String> {
+        let entries = har["log"]["entries"].as_array().unwrap();
+        let path = |it: &Value| it["request"]["url"].as_str().unwrap()[19..].to_string();
+        entries.iter().map(path).collect()
+    };
+
+    // A row by its number in HTTP, and one by its ID.
+    let (ok, output) = export(json!({"requests":[1, ids[2]]})).await;
+    assert!(ok, "{output}");
+    assert_eq!(output["meta"]["session_id"], json!(session.id()));
+    assert_eq!(paths(&output["data"]), ["/one", "/three"]);
+    let (_, output) = export(json!({"query":"/two"})).await;
+    assert_eq!(paths(&output["data"]), ["/two?access_token=[hidden]"]);
+    for (input, why) in [
+        (json!({"requests":[1],"query":"/two"}), "not both"),
+        (json!({"requests":[9]}), "no request #9"),
+        (json!({"query":"/four"}), "no such request"),
+    ] {
+        let (ok, output) = export(input).await;
+        assert!(!ok && output.to_string().contains(why), "{output}");
+    }
+
+    let out = dir.join("all.har");
+    let input = json!({"out":out,"with_sign_ins":true});
+    let (ok, output) = export(input.clone()).await;
+    assert!(ok, "{output}");
+    assert_eq!(output["data"]["comment"], "3 requests. With sign-ins.");
+    let size = std::fs::metadata(&out).unwrap().len();
+    assert_eq!(output["data"]["bytes"], size);
+    // Nothing of a file that could not be written stays there.
+    let (ok, output) = export(json!({"out":dir.join("none/all.har")})).await;
+    assert!(!ok, "{output}");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(!left.iter().any(|it| {
+        let name = it.as_ref().unwrap().file_name();
+        name.to_string_lossy().ends_with(".part")
+    }));
+
+    let other = state.create_session(Some("other".into())).await.unwrap().id;
+    let input = json!({"file":out,"session_id":other});
+    let (ok, output) = call(&api, &dir, "capture.http.import", input, &["--yes"]).await;
+    assert!(ok, "{output}");
+    let again = state.session().await;
+    assert_eq!(again.id(), other);
+    let mut rows = Vec::new();
+    for row in again.store.list(&Default::default()).await {
+        rows.push(again.store.get(row.id).await.unwrap());
+    }
+    rows.sort_by_key(|row| row.started_at);
+    for (row, id) in rows.iter().zip(ids) {
+        let was = session.store.get(id).await.unwrap();
+        assert_eq!((&row.path, row.started_at), (&was.path, was.started_at));
+        assert_eq!(row.request.body_bytes(), was.request.body_bytes());
+    }
+    assert_eq!(rows.len(), 3);
+
+    // Without an envelope it is the file itself.
+    let printed = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+        .env("SNIPER_DATA_DIR", &dir)
+        .args(["--api", &api, "capture", "http", "export", "--limit", "1"])
+        .output()
+        .await
+        .unwrap();
+    let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    assert_eq!(paths(&printed), ["/three"]);
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}

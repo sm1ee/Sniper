@@ -2980,6 +2980,13 @@ enum HistoryCommand {
     /// endpoints of an OpenAPI, Swagger or Postman file or of a GraphQL schema.
     /// With --dry-run, count them.
     Import(HistoryImportArgs),
+    /// Save requests as a HAR file 1.2, which `import` and other tools read.
+    /// What signs in is hidden, as in `findings report`.
+    #[command(
+        mut_arg("page", |it| it.hide(true)),
+        mut_arg("limit", |it| it.help("How many rows of those, the newest first or as sorted. All without it"))
+    )]
+    Export(HistoryExportArgs),
     Replay(HistoryTargetActionArgs),
     Fuzzer(HistoryTargetActionArgs),
     Annotate(HistoryAnnotateArgs),
@@ -3013,6 +3020,111 @@ impl HistoryImportArgs {
         let separator = if path.contains('?') { '&' } else { '?' };
         format!("{path}{separator}{}", query.finish())
     }
+}
+
+#[derive(Args, Debug, Serialize)]
+struct HistoryExportArgs {
+    /// Requests by their ID or their number in HTTP, not with a filter. All that
+    /// HTTP has without one and without a filter.
+    #[arg(value_name = "ID_OR_NUMBER")]
+    requests: Vec<String>,
+    /// The file to write. Without it the HAR is printed.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Leave cookies, tokens and passwords in the file.
+    #[arg(long)]
+    with_sign_ins: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    rows: HistoryListArgs,
+}
+
+impl HistoryExportArgs {
+    fn path(&self, session_id: Option<Uuid>, ids: &[String]) -> Result<String> {
+        let list = history_list_path(session_id, &self.rows)?;
+        let filters = list.split_once('?').map_or("", |(_, query)| query);
+        let is_filter = |it: &str| !it.is_empty() && !it.starts_with("session_id=");
+        if !ids.is_empty() && filters.split('&').any(is_filter) {
+            bail!("name the requests or give filters, not both");
+        }
+        let mut query: Vec<_> = [filters].map(str::to_string).into();
+        query.extend((!ids.is_empty()).then(|| format!("ids={}", ids.join(","))));
+        query.extend((self.with_sign_ins).then(|| "sign_ins=true".into()));
+        query.retain(|it| !it.is_empty());
+        Ok(format!("/api/transactions-har?{}", query.join("&")))
+    }
+}
+
+/// Of a HAR that an envelope has whole.
+const MAX_SHOWN_HAR: usize = 16 << 20;
+
+async fn export_har(api: &ApiClient, args: &HistoryExportArgs) -> Result<()> {
+    let session_id = pinned_read_session_id(api, args.rows.session_id).await?;
+    // Before a number is looked up.
+    args.path(None, &args.requests)?;
+    let mut ids = Vec::new();
+    for request in &args.requests {
+        ids.push(request_id(api, session_id, request).await?.to_string());
+    }
+    let path = args.path(Some(session_id), &ids)?;
+    // No time limit: gigabytes of bodies take their time.
+    let response = api.long_client.get(api.url(&path)).send().await;
+    let failed = |error, what| api_request_error(error, &Method::GET, format!("{what} {path}"));
+    let mut response = response.map_err(|error| failed(error, "failed to GET"))?;
+    if !response.status().is_success() {
+        return Err(ReadHttpStatusError::of(response).await.into());
+    }
+    const CUT_SHORT: &str = "the file was cut short: GET";
+    if let Some(out) = &args.out {
+        // Under another name until it is whole.
+        let mut part = out.clone().into_os_string();
+        part.push(format!(".{}.part", Uuid::new_v4().simple()));
+        let part = PathBuf::from(part);
+        let written = async {
+            let mut file = fs::File::create_new(&part)?;
+            // The comment of the file is at its end.
+            let (mut end, mut size) = (Vec::new(), 0);
+            while let Some(chunk) = (response.chunk().await).map_err(|it| failed(it, CUT_SHORT))? {
+                file.write_all(&chunk)?;
+                size += chunk.len();
+                end.extend_from_slice(&chunk[chunk.len().saturating_sub(4_096)..]);
+                end.drain(..end.len().saturating_sub(4_096));
+            }
+            fs::rename(&part, out)?;
+            anyhow::Ok((size, har_comment(&end)))
+        };
+        let written = written.await;
+        if written.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        let (bytes, comment) =
+            written.with_context(|| format!("could not write {}", out.display()))?;
+        let done = json!({ "file": out, "bytes": bytes, "comment": comment });
+        return print_session_read_json(&done, session_id);
+    }
+    if !output_context().success_envelope {
+        let mut stdout = io::stdout().lock();
+        while let Some(chunk) = (response.chunk().await).map_err(|it| failed(it, CUT_SHORT))? {
+            write_stdout_bytes(&mut stdout, &chunk)?;
+        }
+        return Ok(());
+    }
+    let mut file = Vec::new();
+    while let Some(chunk) = (response.chunk().await).map_err(|it| failed(it, CUT_SHORT))? {
+        file.extend_from_slice(&chunk);
+        if file.len() > MAX_SHOWN_HAR {
+            bail!("this file is larger than 16 MiB: choose fewer requests, or write it with --out");
+        }
+    }
+    let file: Value = serde_json::from_slice(&file).context("the file is no JSON")?;
+    print_session_read_json(&file, session_id)
+}
+
+/// What the end of a HAR file of Sniper says of the whole.
+fn har_comment(end: &[u8]) -> Option<String> {
+    let end = String::from_utf8_lossy(end);
+    let (_, comment) = end.rsplit_once("],\"comment\":")?;
+    serde_json::from_str(comment.trim_end().strip_suffix("}}")?).ok()
 }
 
 const IMPORT_PATH: &str = "/api/import";
@@ -3165,6 +3277,47 @@ fn call_history_filter(operation: &str, input: &Value) -> Result<HistoryFilterAr
         since: call_optional(operation, input, "since")?,
         mime: call_optional(operation, input, "mime")?,
     })
+}
+
+fn call_history_list(operation: &str, input: &Value) -> Result<HistoryListArgs> {
+    let offset = call_optional(operation, input, "offset")?;
+    let before_sequence = call_optional(operation, input, "before_sequence")?;
+    validate_call_conflicts(
+        operation,
+        "offset",
+        offset.is_some(),
+        "before_sequence",
+        before_sequence.is_some(),
+    )?;
+    Ok(HistoryListArgs {
+        session_id: call_optional(operation, input, "session_id")?,
+        query: call_optional(operation, input, "query")?,
+        method: call_optional(operation, input, "method")?,
+        limit: call_optional_nonzero_usize(operation, input, "limit")?,
+        offset,
+        before_sequence,
+        page: call_bool(operation, input, "page")?,
+        host: call_optional(operation, input, "host")?,
+        status: call_optional_http_status(operation, input, "status")?,
+        status_range: call_optional(operation, input, "status_range")?,
+        since: call_optional(operation, input, "since")?,
+        mime: call_optional(operation, input, "mime")?,
+        hide_browser_requests: call_bool(operation, input, "hide_browser_requests")?,
+        sort_key: call_optional_enum_string(operation, input, "sort_key", &HISTORY_SORT_KEYS)?,
+        sort_direction: call_optional_enum_string(
+            operation,
+            input,
+            "sort_direction",
+            &["asc", "desc"],
+        )?,
+    })
+}
+
+/// Requests by their ID or their number in HTTP.
+fn call_requests(operation: &str, input: &Value) -> Result<Vec<String>> {
+    let requests = call_optional::<Vec<Value>>(operation, input, "requests")?;
+    let name = |it: &Value| it.as_str().map_or_else(|| it.to_string(), str::to_string);
+    Ok(requests.unwrap_or_default().iter().map(name).collect())
 }
 
 const HISTORY_SORT_KEYS: [&str; 11] = [
@@ -5568,6 +5721,7 @@ impl HistoryCommand {
             HistoryCommand::Search(_) => "capture.http.search",
             HistoryCommand::Clear(_) => "capture.http.clear",
             HistoryCommand::Import(_) => "capture.http.import",
+            HistoryCommand::Export(_) => "capture.http.export",
             HistoryCommand::Unread(_) => "capture.http.unread",
             HistoryCommand::Select(_) => "capture.http.select",
             HistoryCommand::Delete(_) => "capture.http.delete",
@@ -5756,6 +5910,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.delete", "capture http delete --session-id <uuid> [--id <uuid>|filters --selection-token <token>]", "Delete selected saved HTTP records. IDs and filters are exclusive; filtered deletion requires a reviewed selection_token from capture.http.select. Missing IDs or a changed selection delete nothing.", Write, true, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","ids":["11111111-1111-1111-1111-111111111111"]})]);
         ("capture.http.clear", "capture http clear [--session-id <uuid>]", "Delete every saved HTTP transaction in one session. Omitted session_id pins the active session; filters and IDs are not accepted. WebSockets, findings and workspace tabs are retained.", Write, true, &[], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.import", "capture http import <file> [--session-id <uuid>]", "Bring in a file from this machine, at most 64 MiB: the requests of a HAR file or of Burp's Save items (XML) become rows of HTTP with their own times and the note `Imported`; the endpoints of an OpenAPI, Swagger or Postman file (JSON or YAML) and the queries and mutations of a GraphQL schema (the JSON that answers an introspection) come into `scope service-map not-called`. `base` is the address of an API whose file names no host; a schema never names one, and wants the whole address, such as https://example.com/graphql. Sniper tells what the file is by its content and sends nothing. `unread` counts the entries that could not be read, and `repeated` the requests of a definition at a method and path that it has already: one endpoint stands for them, but each GraphQL operation is its own. With --dry-run, Sniper reads the file and says what would come in.", Write, true, &["file"], vec![json!({"file":"traffic.har"}), json!({"file":"openapi.yaml","base":"https://example.com/api","dry_run":true})]);
+        ("capture.http.export", "capture http export [<id or number> ...] [--out <file>]", "Give requests as a HAR file 1.2: those in `requests`, or those that the filters of capture.http.list leave, or all. Cookies, tokens and passwords are hidden as in findings.report, as far as Sniper can tell them, and a body is left out where a report has none of it, where it is no text, and where it has more than 5 MB; `comment` of the file and of the body says so. With `out` the file is written there, and the answer is its size and its comment.", Read, false, &[], vec![json!({"requests":[128,131],"out":"orders.har"}), json!({"host":"example.com","status_range":"5xx"})]);
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
@@ -8349,7 +8504,25 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             }),
         );
     }
-    if operation == "capture.http.list" {
+    if operation == "capture.http.export" {
+        for (field, schema) in [
+            (
+                "requests",
+                json!({"type":["array","null"],"items":{"type":["string","integer"]},"description":"Each by its number in HTTP or its ID. Not with a filter."}),
+            ),
+            (
+                "out",
+                json!({"type":["string","null"],"description":"Path of the file to write on this machine. Omitted or null gives the file as the answer, 16 MiB at most."}),
+            ),
+            (
+                "with_sign_ins",
+                json!({"type":["boolean","null"],"default":false,"description":"Leave cookies, tokens and passwords in the file."}),
+            ),
+        ] {
+            properties.insert(field.into(), schema);
+        }
+    }
+    if ["capture.http.list", "capture.http.export"].contains(&operation) {
         let mut sort_keys: Vec<Value> = HISTORY_SORT_KEYS.into_iter().map(Value::from).collect();
         sort_keys.push(Value::Null);
         properties.insert("sort_key".into(), json!({
@@ -8728,6 +8901,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "scanner.custom.update" => "session_id id patch file stdin",
         "capture.http.clear" | "capture.http.unread" => "session_id",
         "capture.http.import" => "file base session_id dry_run",
+        "capture.http.export" => "requests out with_sign_ins session_id query method limit offset before_sequence host status status_range since mime hide_browser_requests sort_key sort_direction",
         "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
         "session.switch" => "id force",
         "session.delete"
@@ -8982,6 +9156,11 @@ fn history_input_preview(command: &HistoryCommand) -> Value {
         HistoryCommand::Get(args) => json_preview(args),
         HistoryCommand::Compare(args) => json_preview(args),
         HistoryCommand::Import(args) => json_preview(args),
+        HistoryCommand::Export(args) => {
+            let mut input = json_preview(args);
+            input.as_object_mut().expect("fields").remove("page");
+            input
+        }
         HistoryCommand::Search(args) => json_preview(args),
         HistoryCommand::Replay(args) | HistoryCommand::Fuzzer(args) => json_preview(args),
         HistoryCommand::Annotate(args) => json_preview(args),
@@ -9381,6 +9560,11 @@ fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
             "POST",
             args.path(args.session_id, None),
             Some(json!({ "note": "the file" })),
+        ),
+        HistoryCommand::Export(args) => api_preview(
+            "GET",
+            args.path(args.rows.session_id, &args.requests)?,
+            None,
         ),
         HistoryCommand::Unread(args) => api_preview(
             "GET",
@@ -10347,52 +10531,13 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 command: SessionGroupCommand::List,
             },
         },
-        "capture.http.list" => {
-            let offset = call_optional(operation, input, "offset")?;
-            let before_sequence = call_optional(operation, input, "before_sequence")?;
-            validate_call_conflicts(
-                operation,
-                "offset",
-                offset.is_some(),
-                "before_sequence",
-                before_sequence.is_some(),
-            )?;
-            Command::Capture {
-                command: CaptureCommand::Http {
-                    command: HistoryCommand::List(HistoryListArgs {
-                        session_id: call_optional(operation, input, "session_id")?,
-                        query: call_optional(operation, input, "query")?,
-                        method: call_optional(operation, input, "method")?,
-                        limit: call_optional_nonzero_usize(operation, input, "limit")?,
-                        offset,
-                        before_sequence,
-                        page: call_bool(operation, input, "page")?,
-                        host: call_optional(operation, input, "host")?,
-                        status: call_optional_http_status(operation, input, "status")?,
-                        status_range: call_optional(operation, input, "status_range")?,
-                        since: call_optional(operation, input, "since")?,
-                        mime: call_optional(operation, input, "mime")?,
-                        hide_browser_requests: call_bool(
-                            operation,
-                            input,
-                            "hide_browser_requests",
-                        )?,
-                        sort_key: call_optional_enum_string(
-                            operation,
-                            input,
-                            "sort_key",
-                            &HISTORY_SORT_KEYS,
-                        )?,
-                        sort_direction: call_optional_enum_string(
-                            operation,
-                            input,
-                            "sort_direction",
-                            &["asc", "desc"],
-                        )?,
-                    }),
-                },
-            }
-        }
+        "capture.http.list" => cap_http(HistoryCommand::List(call_history_list(operation, input)?)),
+        "capture.http.export" => cap_http(HistoryCommand::Export(HistoryExportArgs {
+            requests: call_requests(operation, input)?,
+            out: call_optional::<String>(operation, input, "out")?.map(PathBuf::from),
+            with_sign_ins: call_bool(operation, input, "with_sign_ins")?,
+            rows: call_history_list(operation, input)?,
+        })),
         "capture.http.get" => cap_http(HistoryCommand::Get(HistoryGetArgs {
             id: call_required(operation, input, "id")?,
             sources: call_bool(operation, input, "sources")?,
@@ -10543,11 +10688,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         "access.check" => Command::Access {
             command: AccessCommand::Check(AccessCheckArgs {
                 session_id: call_optional(operation, input, "session_id")?,
-                requests: call_optional::<Vec<Value>>(operation, input, "requests")?
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string))
-                    .collect(),
+                requests: call_requests(operation, input)?,
                 filter: call_history_filter(operation, input)?,
                 accounts: call_optional(operation, input, "as")?.unwrap_or_default(),
                 signed_out: call_bool(operation, input, "signed_out")?,
@@ -13443,6 +13584,7 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             }
             print_json(&done)
         }
+        HistoryCommand::Export(args) => export_har(&api, &args).await,
         HistoryCommand::Unread(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = session_query_path(UNREAD_HOSTS_PATH, Some(session_id));
