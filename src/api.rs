@@ -10990,18 +10990,12 @@ fn normalize_ws_replay_path(path: &str) -> std::result::Result<String, String> {
     if !trimmed.starts_with('/') || trimmed.starts_with("//") {
         return Err("WebSocket path must start with a single '/'".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|char| char.is_control() || char.is_whitespace())
-    {
-        return Err("WebSocket path must not include whitespace".to_string());
+    if trimmed.contains(char::is_control) {
+        return Err("WebSocket path must not include control characters".to_string());
     }
     if trimmed.contains('#') {
         return Err("WebSocket path must not include a fragment".to_string());
     }
-    trimmed
-        .parse::<PathAndQuery>()
-        .map_err(|_| format!("invalid WebSocket path: {path}"))?;
     Ok(trimmed.to_string())
 }
 
@@ -19178,6 +19172,11 @@ mod tests {
             build_ws_replay_url("wss", "[2001:db8::1]:9443", 443, "/").unwrap(),
             "wss://[2001:db8::1]:9443/"
         );
+        assert_eq!(
+            build_ws_replay_url("ws", "example.test", 80, "/a b?q=c d").unwrap(),
+            "ws://example.test:80/a b?q=c d"
+        );
+        assert!(build_ws_replay_url("ws", "example.test", 80, "/a\r\nX: 1").is_err());
         assert!(build_ws_replay_url("ftp", "example.test", 80, "/").is_err());
         assert!(build_ws_replay_url("wss", "example.test", 0, "/").is_err());
         assert!(build_ws_replay_url("wss", "example.test", 443, "socket").is_err());

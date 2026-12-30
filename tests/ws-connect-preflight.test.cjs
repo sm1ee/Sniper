@@ -69,6 +69,17 @@ test("connect snapshots target and headers before switching to another tab durin
   await f.finish(running);
 });
 
+// Replay sends one in a request of HTTP as it is written.
+test("a path with a blank goes out", async () => {
+  const f = setup(), check = (path) => f.context.validateWsReplayTargetInput("ws", "a.example.com", "80", path).pathError;
+  f.els.wsPathInput.value = "/room one?name=a b";
+  const running = f.context.wsConnect();
+  await f.resolvePreflight();
+  assert.equal(JSON.parse(f.connects[0].options.body).path, "/room one?name=a b");
+  await f.finish(running);
+  for (const path of ["/a\tb", "/a#b", "//a", "a b"]) assert.match(check(path), /^WebSocket path must start with/, path);
+});
+
 test("connect cannot mix later model edits into its captured target or headers", async () => {
   const f = setup(), running = f.context.wsConnect();
   f.a.wsScheme = "ws"; f.a.wsHost = "edited.example.com"; f.a.wsHandshakeEdited = false;

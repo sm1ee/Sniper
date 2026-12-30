@@ -11257,8 +11257,8 @@ pub(crate) async fn send_handshake(
     check_scope(&proxy, host, None, &request).map_err(|refusal| refused(refusal.into()))?;
     let read = check_read_one_way(&proxy, &request, None, by, true).await;
     read.map_err(refused)?;
-    let url = websocket_url(&request).and_then(|url| Ok(url.parse::<Uri>()?));
-    let url = url.map_err(refused)?;
+    let url = websocket_url(&request).map_err(refused)?;
+    let (url, target) = websocket_server_and_path(&url).map_err(refused)?;
 
     notes.push(note.to_string());
     let mut handshake = request.headers.clone();
@@ -11274,6 +11274,7 @@ pub(crate) async fn send_handshake(
         ExchangeMeta::from_request(&request, path, started_at, started, sent, original, version);
     let opened = open_upstream_websocket(
         &url,
+        target,
         (&handshake, &[]),
         &HeaderMap::new(),
         session.runtime.upstream_insecure().await,
@@ -11422,9 +11423,31 @@ async fn connect_upstream_websocket(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
-    let url = websocket_url(request).and_then(|url| Ok(url.parse()?));
-    let url = url.map_err(UpstreamWebSocketConnectError::Other)?;
-    open_upstream_websocket(&url, handshake, came, upstream_insecure, proxy, tls_name).await
+    let failed = UpstreamWebSocketConnectError::Other;
+    let url = websocket_url(request).map_err(failed)?;
+    let (url, path) = websocket_server_and_path(&url).map_err(failed)?;
+    open_upstream_websocket(
+        &url,
+        path,
+        handshake,
+        came,
+        upstream_insecure,
+        proxy,
+        tls_name,
+    )
+    .await
+}
+
+/// The server of a WebSocket, and the path that its request line takes as it is
+/// written: no `Uri` holds one with a blank.
+pub(crate) fn websocket_server_and_path(url: &str) -> Result<(Uri, &str)> {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find('/').map_or(url.len(), |at| host + at);
+    let (server, path) = url.split_at(end);
+    if path.contains(char::is_control) {
+        bail!("the path has a control character");
+    }
+    Ok((server.parse()?, if path.is_empty() { "/" } else { path }))
 }
 
 /// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
@@ -11435,6 +11458,7 @@ async fn connect_upstream_websocket(
 /// is the name to ask for in TLS, when that is not the host to connect to.
 pub(crate) async fn open_upstream_websocket(
     url: &Uri,
+    path: &str,
     (handshake, unspaced): (&[HeaderRecord], &[usize]),
     came: &HeaderMap,
     upstream_insecure: bool,
@@ -11467,7 +11491,6 @@ pub(crate) async fn open_upstream_websocket(
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let path = url.path_and_query().map_or("/", |path| path.as_str());
         let line = format!("GET {path} HTTP/1.1");
         let mut head = as_written::head(&line, handshake, unspaced, came);
         head.extend_from_slice(b"\r\n");

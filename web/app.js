@@ -30850,8 +30850,8 @@ function validateWsReplayTargetInput(scheme, host, port, path) {
   const rawPath = String(path || "").trim();
   if (!rawPath) {
     pathError = "WebSocket path is required.";
-  } else if (!rawPath.startsWith("/") || rawPath.startsWith("//") || /[\s#]/.test(rawPath)) {
-    pathError = "WebSocket path must start with / and must not include whitespace or fragment.";
+  } else if (!rawPath.startsWith("/") || rawPath.startsWith("//") || /[\x00-\x1f\x7f#]/.test(rawPath)) {
+    pathError = "WebSocket path must start with / and must not include control characters or a fragment.";
   }
   return {
     valid: !schemeError && !base.hostError && !base.portError && !pathError,
