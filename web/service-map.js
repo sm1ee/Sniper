@@ -2081,6 +2081,9 @@
     }
     function onPageHide() { pageHidden = true; suspendRefresh(); }
     function onPageShow() { pageHidden = false; onVisibilityChange(); }
+    // The arrows of the selected card are drawn again for each frame, which took
+    // half a core for as long as the map was open, also behind another window.
+    function onWindowTurn(event) { els.canvas?.classList?.toggle("is-behind", event.type === "blur"); }
     function renderHistoryChange(graphChanged) {
       if (!canRefresh()) { historyPresentationPending = true; return; }
       // A history event changes freshness and inspection ownership, not the
@@ -2091,6 +2094,8 @@
     doc?.addEventListener?.("visibilitychange", onVisibilityChange);
     root.addEventListener?.("pagehide", onPageHide);
     root.addEventListener?.("pageshow", onPageShow);
+    root.addEventListener?.("blur", onWindowTurn);
+    root.addEventListener?.("focus", onWindowTurn);
     let currentLayout = null;
     function viewportSize() {
       return { width: Number(els.viewport?.clientWidth) || 0, height: Number(els.viewport?.clientHeight) || 0 };
@@ -4996,6 +5001,8 @@
         doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
         root.removeEventListener?.("pagehide", onPageHide);
         root.removeEventListener?.("pageshow", onPageShow);
+        root.removeEventListener?.("blur", onWindowTurn);
+        root.removeEventListener?.("focus", onWindowTurn);
       },
       setViewChange(callback) { onViewChange = callback; },
       disconnect() {

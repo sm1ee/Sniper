@@ -179,7 +179,7 @@ for (const boundary of ['document', 'page', 'tool', 'view', 'destroy']) test(`${
 test('replacing a destroyed controller on the same elements leaves only the new handlers/timer', async () => {
   const f = fixture(); await f.load(); f.controller.destroy();
   const next = f.context.SniperServiceMap.createController(f.options); next.setVisible(true);
-  assert.equal(f.doc.listenerCount(), 1); assert.equal(f.context.listenerCount(), 2); assert.equal(f.timers.size, 1);
+  assert.equal(f.doc.listenerCount(), 1); assert.equal(f.context.listenerCount(), 4); assert.equal(f.timers.size, 1);
   f.els.scope.dispatch('click'); assert.equal(f.maps().length, 2); assert.equal(next.getState().scopeOnly, true); assert.equal(f.state.scopeOnly, false);
   next.destroy(); assert.equal(f.timers.size, 0); assert.equal(f.doc.listenerCount(), 0);
 });
