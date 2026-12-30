@@ -145,6 +145,17 @@ test("the menu of a held response copies its URL and the response as the editor 
   f.text = f.text.replace("200", "404").replace("two", "three");
   assert.equal(await run("Copy response body"), "three");
   assert.match(await run("Copy response raw"), /^HTTP\/1\.1 404\r?\n[^]*Content-Length: 5\r?\n\r?\nthree$/);
+  // The words beside the status, the server's and those that are typed.
+  const forwarded = text => c.interceptForwardPayload("response", response, { text, bytes: true, edited: true }).response;
+  assert.equal(forwarded(f.text).reason, undefined, "the usual ones, which the editor does not show");
+  response.response.reason = "Very Fine";
+  f.text = c.buildEditableRawResponse(response.response, { bytes: true });
+  assert.match(f.text, /^HTTP\/1\.1 200 Very Fine\r\n/);
+  assert.match(await run("Copy response raw"), /^HTTP\/1\.1 200 Very Fine\n/);
+  assert.equal(forwarded(f.text).reason, "Very Fine");
+  const made = forwarded(f.text.replace("200 Very Fine", "201 Made"));
+  assert.deepEqual([made.status, made.reason], [201, "Made"]);
+  assert.equal(forwarded(f.text.replace(" Very Fine", "")).reason, "", "taken out");
   // Its type is what says that these bytes are a text.
   response.response = { status: 200, headers: [{ name: "Content-Type", value: "text/plain; charset=euc-kr" }], body: "x9Gx2w==", body_encoding: "base64" };
   state.selectedResponseInterceptRecord = null;

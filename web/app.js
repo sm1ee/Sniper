@@ -27868,7 +27868,7 @@ async function loadResponseInterceptDetail(id, options = {}) {
 
 function buildEditableRawResponse(resp, { bytes = false } = {}) {
   const source = resp || {};
-  let text = `HTTP/1.1 ${source.status ?? 200}\r\n`;
+  let text = `HTTP/1.1 ${source.status ?? 200}${source.reason ? ` ${source.reason}` : ""}\r\n`;
   for (const h of normalizedHeaders(source.headers)) {
     text += `${h.name}: ${h.value}\r\n`;
   }
@@ -27891,7 +27891,7 @@ function parseEditableRawResponse(text, original, requestMethod = "", { bytes = 
   const lines = head.split("\n").filter((line) => line.length > 0);
   const statusLine = lines[0] || "";
   const hasStatusLine = /^HTTP\//i.test(statusLine);
-  const statusMatch = hasStatusLine ? statusLine.match(/^HTTP\/[0-9.]+\s+(\d{3})(?:\s+.*)?$/i) : null;
+  const statusMatch = hasStatusLine ? statusLine.match(/^HTTP\/[0-9.]+\s+(\d{3})(?:\s+(.*))?$/i) : null;
   if (hasStatusLine && !statusMatch) {
     throw new Error("Invalid response status line in editor");
   }
@@ -27937,6 +27937,9 @@ function parseEditableRawResponse(text, original, requestMethod = "", { bytes = 
 
   return {
     status,
+    // The usual ones are not shown, so a line without any says nothing of
+    // them, unless there were some to take out.
+    reason: statusMatch?.[2] || (statusMatch && original?.reason ? "" : undefined),
     headers,
     body: bodyText,
     body_encoding: bodyEncoding,
@@ -33940,7 +33943,8 @@ function buildRawResponseHead(record) {
     .map((header) => `${header.name}: ${header.value}`)
     .join("\n");
   const httpVer = record.response_http_version || record.http_version || "HTTP/1.1";
-  const statusLine = `${httpVer} ${record.status ?? 0}`;
+  // Only a held response has words of its own.
+  const statusLine = `${httpVer} ${record.status ?? 0}${response.reason ? ` ${response.reason}` : ""}`;
   return headers ? `${statusLine}\n${headers}` : statusLine;
 }
 

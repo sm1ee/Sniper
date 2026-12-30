@@ -2093,7 +2093,10 @@ async fn of_a_held(
                 let next: EditableResponse = read(&body["response"])?;
                 let now = session.response_intercepts.get(held_id(id)?).await;
                 let now = now.map_or(Vec::new(), |held| held.response.headers);
-                let line = format!("{what}\n{}", next.status);
+                let mut line = format!("{what}\n{}", next.status);
+                if let Some(words) = &next.reason {
+                    line += &format!(" {words}");
+                }
                 let body = body_text(&next.body, &next.body_encoding);
                 let detail = as_changed(state, session, line, &now, &next.headers, body).await;
                 return Ok(act.detail(detail).on("intercept"));

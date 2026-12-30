@@ -8161,6 +8161,7 @@ mod tests {
                                 status: 200,
                                 response: crate::model::EditableResponse {
                                     status: 200,
+                                    reason: None,
                                     headers: vec![],
                                     body: String::new(),
                                     body_encoding: crate::model::BodyEncoding::Utf8,

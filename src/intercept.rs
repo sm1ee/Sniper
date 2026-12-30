@@ -529,6 +529,7 @@ mod tests {
     fn response() -> EditableResponse {
         EditableResponse {
             status: 200,
+            reason: None,
             headers: Vec::new(),
             body: String::new(),
             body_encoding: BodyEncoding::Utf8,

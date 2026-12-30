@@ -22976,13 +22976,15 @@ fn parse_editable_raw_response_parts(
 ) -> Result<EditableResponse> {
     let mut lines = head.lines();
     let first_line = lines.next();
+    let mut reason = None;
     let (status, header_lines): (u16, Vec<&str>) = match first_line {
         Some(line) if line.trim().is_empty() => (
             fallback.map(|f| f.status).unwrap_or(200),
             lines.collect::<Vec<_>>(),
         ),
         Some(line) if line.trim_start().starts_with("HTTP/") => {
-            let status = parse_response_status_line(line)?;
+            let (status, words) = parse_response_status_line(line)?;
+            reason = words;
             (status, lines.collect::<Vec<_>>())
         }
         Some(line) if line.contains(':') => {
@@ -23035,6 +23037,7 @@ fn parse_editable_raw_response_parts(
     };
     let response = EditableResponse {
         status,
+        reason,
         headers,
         body,
         body_encoding,
@@ -23058,21 +23061,25 @@ fn response_content_length_may_describe_representation(status: u16, request_meth
         || (request_method.eq_ignore_ascii_case("HEAD") && !matches!(status, 100..=199 | 204 | 205))
 }
 
-fn parse_response_status_line(status_line: &str) -> Result<u16> {
+/// The status, and the words beside it if there are any.
+fn parse_response_status_line(status_line: &str) -> Result<(u16, Option<String>)> {
     let mut parts = status_line.split_whitespace();
     let version = parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/") {
         bail!("invalid response status line: {status_line}");
     }
-    let status = parts
+    let code = parts
         .next()
-        .ok_or_else(|| anyhow::anyhow!("missing response status code"))?
+        .ok_or_else(|| anyhow::anyhow!("missing response status code"))?;
+    let status = code
         .parse::<u16>()
         .with_context(|| format!("invalid response status code in line: {status_line}"))?;
     if !(100..=999).contains(&status) {
         bail!("response status code out of range: {status}");
     }
-    Ok(status)
+    let words = status_line.split_once(code).map(|(_, words)| words.trim());
+    let words = words.filter(|words| !words.is_empty());
+    Ok((status, words.map(str::to_owned)))
 }
 
 #[cfg(test)]
@@ -24273,6 +24280,7 @@ mod tests {
         fs::write(&path, b"").unwrap();
         let fallback = EditableResponse {
             status: 200,
+            reason: None,
             headers: Vec::new(),
             body: String::new(),
             body_encoding: BodyEncoding::Utf8,
@@ -30111,6 +30119,7 @@ mod tests {
     fn parse_raw_response_rejects_invalid_status_line() {
         let fallback = EditableResponse {
             status: 204,
+            reason: None,
             headers: Vec::new(),
             body: String::new(),
             body_encoding: BodyEncoding::Utf8,
@@ -30122,8 +30131,14 @@ mod tests {
         assert!(error.to_string().contains("invalid response status code"));
 
         // Some sites answer with a 999.
-        let edited = parse_editable_raw_response("HTTP/1.1 999 No\n\n", Some(&fallback));
-        assert_eq!(edited.unwrap().status, 999);
+        for (line, words) in [
+            ("HTTP/1.1  999 Not  so", Some("Not  so")),
+            ("HTTP/1.1 999 ", None),
+        ] {
+            let edited =
+                parse_editable_raw_response(&format!("{line}\n\n"), Some(&fallback)).unwrap();
+            assert_eq!((edited.status, edited.reason.as_deref()), (999, words));
+        }
         assert!(parse_editable_raw_response("HTTP/1.1 1000 No\n\n", Some(&fallback)).is_err());
     }
 

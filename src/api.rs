@@ -2060,6 +2060,10 @@ fn validate_editable_response_for_request_method(
     if !(100..=999).contains(&response.status) {
         return Err(format!("invalid response status: {}", response.status));
     }
+    let words = response.reason.as_deref().unwrap_or_default();
+    if hyper::ext::ReasonPhrase::try_from(words.as_bytes()).is_err() {
+        return Err("invalid characters beside the response status".to_string());
+    }
     for header in &response.headers {
         validate_editable_header(header)?;
     }
@@ -12359,6 +12363,7 @@ mod tests {
     fn test_editable_response(status: u16) -> EditableResponse {
         EditableResponse {
             status,
+            reason: None,
             headers: Vec::new(),
             body: String::new(),
             body_encoding: BodyEncoding::Utf8,
@@ -18364,6 +18369,7 @@ mod tests {
     fn editable_response_validation_rejects_invalid_status_and_headers() {
         let mut response = EditableResponse {
             status: 200,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "X-Test".to_string(),
                 value: "ok".to_string(),
@@ -18384,6 +18390,16 @@ mod tests {
         }
 
         response.status = 200;
+        for (words, is_ok) in [("Made", true), ("", true), ("Made\r\nInjected: yes", false)] {
+            response.reason = Some(words.to_string());
+            assert_eq!(
+                validate_editable_response(&response).is_ok(),
+                is_ok,
+                "{words:?}"
+            );
+        }
+
+        response.reason = None;
         response.headers[0].name = "Bad Header".to_string();
         assert!(validate_editable_response(&response).is_err());
 
@@ -18485,6 +18501,7 @@ mod tests {
     fn editable_response_validation_rejects_invalid_body_framing() {
         let response = EditableResponse {
             status: 200,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "Content-Length".to_string(),
                 value: "2".to_string(),
@@ -18503,6 +18520,7 @@ mod tests {
         for status in [100, 101, 102, 103, 204, 205, 304] {
             let response = EditableResponse {
                 status,
+                reason: None,
                 headers: Vec::new(),
                 body: "illegal".to_string(),
                 body_encoding: BodyEncoding::Utf8,
@@ -18518,6 +18536,7 @@ mod tests {
 
         let response = EditableResponse {
             status: 200,
+            reason: None,
             headers: Vec::new(),
             body: "ok".to_string(),
             body_encoding: BodyEncoding::Utf8,
@@ -18529,6 +18548,7 @@ mod tests {
     fn editable_response_validation_allows_304_representation_content_length() {
         let response = EditableResponse {
             status: 304,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "Content-Length".to_string(),
                 value: "55".to_string(),
@@ -18541,6 +18561,7 @@ mod tests {
 
         let response = EditableResponse {
             status: 204,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "Content-Length".to_string(),
                 value: "55".to_string(),
@@ -18558,6 +18579,7 @@ mod tests {
     fn editable_response_validation_checks_base64_decoded_content_length() {
         let mut response = EditableResponse {
             status: 200,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "Content-Length".to_string(),
                 value: "2".to_string(),
@@ -19221,6 +19243,7 @@ mod tests {
     fn response_intercept_forward_canonicalizes_plain_chunked_response() {
         let response = EditableResponse {
             status: 200,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "transfer-encoding".to_string(),
                 value: "chunked".to_string(),
@@ -22717,6 +22740,7 @@ mod tests {
         let session = state.session().await;
         let response = EditableResponse {
             status: 200,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "Content-Length".to_string(),
                 value: "123".to_string(),
@@ -22782,6 +22806,7 @@ mod tests {
         let session = state.session().await;
         let response = EditableResponse {
             status: 200,
+            reason: None,
             headers: vec![HeaderRecord {
                 name: "Content-Length".to_string(),
                 value: "4".to_string(),
@@ -22799,6 +22824,7 @@ mod tests {
             status: 200,
             response: EditableResponse {
                 status: 200,
+                reason: None,
                 headers: Vec::new(),
                 body: String::new(),
                 body_encoding: BodyEncoding::Utf8,

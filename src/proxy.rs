@@ -6501,7 +6501,7 @@ async fn pass_on_whole_answer(
                 state,
                 session.clone(),
                 &record,
-                response.status,
+                (response.status, response.reason.as_ref()),
                 &response.headers,
                 &response.body,
             )
@@ -6535,10 +6535,14 @@ async fn pass_on_whole_answer(
                             body.as_ref(),
                             state.config.body_preview_bytes,
                         ));
+                        let reason = match edited.reason {
+                            Some(words) => ReasonPhrase::try_from(words).ok(),
+                            // The server's belong to the status they came with.
+                            None => response.reason.filter(|_| status == response.status),
+                        };
                         with_reason(
                             rebuild_response(headers, status, body, response_method),
-                            // The words belong to the status they came with.
-                            response.reason.filter(|_| status == response.status),
+                            reason,
                         )
                     }
                 }
@@ -7345,7 +7349,7 @@ async fn maybe_intercept_response(
     state: &Arc<AppState>,
     session: Arc<SessionContext>,
     record: &TransactionRecord,
-    status: StatusCode,
+    (status, reason): (StatusCode, Option<&ReasonPhrase>),
     headers: &HeaderMap,
     body: &Bytes,
 ) -> std::result::Result<ResponseInterceptResolution, futures_util::future::Aborted> {
@@ -7386,7 +7390,8 @@ async fn maybe_intercept_response(
         )
         .await;
 
-    let editable = editable_response_from_parts(status, headers, body);
+    let mut editable = editable_response_from_parts(status, headers, body);
+    editable.reason = reason.map(|reason| String::from_utf8_lossy(reason.as_bytes()).into_owned());
     // Held from here until the operator decides, which can be longer than the
     // client waits.
     let mut kept = KeepsHeldAnswerRecord {
@@ -17108,7 +17113,7 @@ mod tests {
                     } else {
                         let record = captured_transaction(what);
                         let (headers, body) = (HeaderMap::new(), Bytes::from_static(b"ok"));
-                        let ok = StatusCode::OK;
+                        let ok = (StatusCode::OK, None);
                         maybe_intercept_response(&state, session, &record, ok, &headers, &body)
                             .await
                             .is_err()
@@ -17221,7 +17226,7 @@ mod tests {
                             &state,
                             session,
                             &record,
-                            StatusCode::OK,
+                            (StatusCode::OK, None),
                             &HeaderMap::new(),
                             &Bytes::new(),
                         )

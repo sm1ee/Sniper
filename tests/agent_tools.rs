@@ -4958,7 +4958,7 @@ async fn a_card_of_an_edit_shows_no_value_that_signs_in() {
                 format!("HTTP/1.1 201 Created\nX-Test: 1\n\n{{\"password\":\"{PASSWORD}\"}}"),
             ),
             format!(
-                "POST {shop}/login\n201\n− Set-Cookie: sid=[hidden]; Path=/\n+ X-Test: 1\n\n\
+                "POST {shop}/login\n201 Created\n− Set-Cookie: sid=[hidden]; Path=/\n+ X-Test: 1\n\n\
                  {{\"password\":\"[hidden]\"}}"
             ),
         ),

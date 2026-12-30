@@ -87,6 +87,10 @@ pub struct EditableRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditableResponse {
     pub status: u16,
+    /// The words beside the status, where they are not the usual ones. An edit
+    /// that leaves this out says nothing of them, as an older version's does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub headers: Vec<HeaderRecord>,
     pub body: String,
     pub body_encoding: BodyEncoding,
@@ -111,6 +115,7 @@ impl EditableResponse {
 
         Self {
             status,
+            reason: None,
             headers: header_records_for_decoded_body(headers, content_decoded),
             body: match body_encoding {
                 BodyEncoding::Utf8 => String::from_utf8_lossy(body_ref).into_owned(),
