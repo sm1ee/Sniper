@@ -14196,6 +14196,56 @@ mod tests {
         );
     }
 
+    // The map is a text with a password beside its name too, so it was listed twice.
+    #[test]
+    fn a_password_in_a_source_map_is_listed_once() {
+        for (code, names, severity) in [
+            (
+                "export const cfg = { host: 'db1', password: 'Hy72!mmQxz' };",
+                "password",
+                Severity::High,
+            ),
+            (
+                "const cfg = { password: 'Hy72!mmQxz', smtpPassword: 'Gr33n-Kettle-77' };",
+                "password smtpPassword",
+                Severity::High,
+            ),
+            (
+                "const smtpPassword = 'Gr33n-Kettle-77';",
+                "smtpPassword",
+                Severity::Medium,
+            ),
+        ] {
+            let map = serde_json::json!({
+                "version": 3, "sources": ["webpack:///src/config.js"],
+                "sourcesContent": [code], "names": [], "mappings": "AAAA",
+            });
+            let kind = ("content-type", "application/json");
+            let mut record = make_record(vec![], vec![kind], &map.to_string(), 200);
+            record.path = "/assets/app.js.map".into();
+            let mut found = scan_transaction(&record, &ScannerConfig::default());
+            found.retain(|it| it.category == "disclosure");
+            let titles: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(titles, [credentials::IN_A_MAP], "{code}");
+            assert_eq!(found[0].severity, severity, "{code}");
+            for name in names.split(' ') {
+                let says = format!("gives {name} a value");
+                assert!(found[0].detail.contains(&says), "{}", found[0].detail);
+            }
+        }
+        // Of a library, only the text says it.
+        let library = serde_json::json!({
+            "version": 3, "sources": ["webpack:///node_modules/a/i.js", "webpack:///src/a.js"],
+            "sourcesContent": ["const cfg = { password: 'Hy72!mmQxz' };", "a();"],
+            "names": [], "mappings": "AAAA",
+        });
+        let kind = ("content-type", "application/json");
+        let mut record = make_record(vec![], vec![kind], &library.to_string(), 200);
+        record.path = "/assets/app.js.map".into();
+        let found = scan_transaction(&record, &ScannerConfig::default());
+        assert!(found.iter().any(|it| it.title == PASSWORD));
+    }
+
     // It has the code of libraries, with their authors and their error texts.
     #[test]
     fn a_source_map_is_read_as_the_code_that_it_has() {

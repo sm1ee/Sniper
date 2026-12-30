@@ -1710,10 +1710,12 @@ fn says_what_it_is(value: &str) -> bool {
     FORM.is_match(value) || value.to_ascii_lowercase().contains("abcdefghij")
 }
 
-/// What the names in a source map tell, and the script without them does not.
+/// What the names in a source map tell, and the script without them does not. It
+/// takes the place of what the rule for a password beside its name found there.
 pub(super) fn in_a_source_map(
     record: &TransactionRecord,
     files: &[crate::source_maps::File],
+    findings: &mut Vec<ScannerFinding>,
 ) -> Option<ScannerFinding> {
     // What a browser may know, and code that runs on nobody's server.
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -1753,9 +1755,18 @@ pub(super) fn in_a_source_map(
     }
     says.truncate(MOST);
     let detail = "The name says that it is a secret, and whoever loads the map has it.";
+    let mut severity = Severity::Medium;
+    findings.retain(|it| {
+        let is_here = it.title == super::PASSWORD
+            && found.iter().any(|(_, value)| it.evidence.contains(value));
+        if is_here && it.severity == Severity::High {
+            severity = Severity::High;
+        }
+        !is_here
+    });
     of_passwords(
         record,
-        Severity::Medium,
+        severity,
         IN_A_MAP,
         &format!("{} {detail}", says.join(" ")),
         &found,
