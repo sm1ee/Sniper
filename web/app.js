@@ -14656,10 +14656,12 @@ function renderFindings() {
 // The distance from one rendered row to the next, not the first row's own height:
 // with collapsed borders the row after a borderless spacer is half a border short,
 // and every scroll offset built on it drifts by that much per row.
+// In WebKit so is the distance from that row to the next: the second row counts.
 function measuredRowPitch(tbody) {
-  const first = tbody.querySelector(".history-row");
+  let first = tbody.querySelector(".history-row");
   if (!first) return 0;
-  const next = first.nextElementSibling;
+  let next = first.nextElementSibling;
+  if (next?.nextElementSibling?.classList?.contains("history-row")) [first, next] = [next, next.nextElementSibling];
   if (next?.classList?.contains("history-row")) {
     return next.getBoundingClientRect().top - first.getBoundingClientRect().top;
   }

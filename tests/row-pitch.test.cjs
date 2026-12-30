@@ -17,6 +17,7 @@ function body(rows) {
 test("row pitch is the distance between rows, not the first row's height", () => {
   const { measuredRowPitch } = loadFunctions(["measuredRowPitch"], {});
   assert.equal(measuredRowPitch(body([{ top: 100, height: 26.5 }, { top: 127, height: 27 }])), 27);
+  assert.equal(measuredRowPitch(body([{ top: 100, height: 27.5 }, { top: 127.5, height: 28 }, { top: 155.5, height: 28 }])), 28, "WebKit's first row is short in its pitch too");
   assert.equal(measuredRowPitch(body([{ top: 100, height: 30 }])), 30, "a lone row has only its height");
   assert.equal(measuredRowPitch(body([])), 0);
 });
