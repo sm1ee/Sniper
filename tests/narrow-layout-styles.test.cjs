@@ -87,6 +87,14 @@ test("the scroll bar under All sessions covers no row", () => {
   assert.match(css, /\*::-webkit-scrollbar \{[^}]*height: 12px/);
 });
 
+test("the scroll bar of Scan is no bar of the color between its panes", () => {
+  for (const shell of [".recon-shell", ".templates-shell"]) {
+    const scrolls = bodies(shell).filter((body) => /flex-direction: column/.test(body));
+    assert.equal(scrolls.length, 1, shell);
+    assert.match(scrolls[0], /gap: 0;.*background: none/, shell);
+  }
+});
+
 // At 1100x700 with both side panels, each message had the height of one line.
 test("a request and a response that lie one over the other get more than half of a low window", () => {
   // The table's own floor, or its last row runs over the head of the request.

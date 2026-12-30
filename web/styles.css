@@ -11650,9 +11650,10 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
   .list-detail-resizer { display: none; }
 }
 @container workspace (max-width: 600px) {
-  .recon-shell { display: flex; flex-direction: column; overflow: auto; }
+  /* What shows between its two parts would fill the scroll bar too. */
+  .recon-shell { display: flex; flex-direction: column; gap: 0; overflow: auto; background: none; }
   .recon-setup { flex: 0 0 auto; overflow: visible; }
-  .recon-inventory { flex: 0 0 650px; }
+  .recon-inventory { flex: 0 0 650px; border-top: 1px solid var(--line-strong); }
   .recon-pagination { flex-wrap: wrap; }
 }
 /* One row per kind of source, so the crawl and the third-party services read
@@ -11901,9 +11902,9 @@ button.recon-job-target { padding: 2px 0; border: 0; border-radius: 3px; backgro
   .templates-views:not(.hidden) ~ .recon-search-controls { order: 1; flex-basis: 100%; }
 }
 @container workspace (max-width: 600px) {
-  .templates-shell { display: flex; flex-direction: column; overflow: auto; }
+  .templates-shell { display: flex; flex-direction: column; gap: 0; overflow: auto; background: none; }
   .templates-side { flex: 0 0 auto; overflow: visible; }
-  .templates-list { flex: 0 0 650px; }
+  .templates-list { flex: 0 0 650px; border-top: 1px solid var(--line-strong); }
 }
 .recon-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
