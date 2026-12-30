@@ -50,6 +50,7 @@ pub mod service_map_links;
 pub mod service_map_openapi;
 pub mod service_map_packet;
 pub mod service_map_parameters;
+mod service_map_parts;
 pub mod service_map_peer_matches;
 pub mod service_map_servers;
 pub mod service_map_technology;

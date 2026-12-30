@@ -38,7 +38,7 @@ pub const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
 /// Script and stylesheet URLs read from one page.
 const MAX_PAGE_URLS: usize = 200;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Detection {
     pub product_id: String,
     pub name: String,

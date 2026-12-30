@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use crate::service_map_parts::RowParts;
 use crate::service_map_technology::{
     self as technology, TechnologyAggregate, TechnologyObservation,
 };
@@ -426,19 +427,19 @@ pub struct HeaderSource {
     pub cors_credentials_count: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeaderLinkSource {
     pub source_origin: String,
     pub relationship: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HeaderClue {
     pub name: String,
     pub header_name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RedirectTarget {
     pub target_origin: String,
     pub target_path: String,
@@ -519,6 +520,16 @@ pub struct ServiceMapRow {
     /// How it authenticated; aggregated only.
     #[serde(skip)]
     pub auth: Vec<crate::service_map_auth::AuthSignal>,
+}
+
+/// What a row shares with no other one, beside its `RowParts`.
+#[derive(Clone, Copy)]
+pub(crate) struct RowAt<'a> {
+    /// Without its query.
+    pub path: &'a str,
+    pub started_at: DateTime<Utc>,
+    /// Makes its evidence ID: only the first rows of each item are asked for it.
+    pub evidence: &'a dyn Fn() -> String,
 }
 
 /// Every value `request_kind` returns, in the order clients present them.
@@ -1345,9 +1356,9 @@ fn crowds_out(endpoints: &[ServiceEndpoint], method: &str, path: &str) -> bool {
     group.is_some() && endpoints.iter().filter(same).count() >= 20
 }
 
-fn sample(values: &mut Vec<String>, id: &str) {
+fn sample(values: &mut Vec<String>, id: impl FnOnce() -> String) {
     if values.len() < MAX_EVIDENCE {
-        values.push(id.into());
+        values.push(id());
     }
 }
 
@@ -1465,13 +1476,14 @@ fn cors_answer(cors: &Option<(String, bool)>, source: &str) -> (usize, usize) {
 
 /// The page an asset row's technologies belong to: its Referer's origin. A
 /// page row's own stay with it.
-pub(crate) fn library_page(row: &ServiceMapRow) -> Option<String> {
-    (crate::service_map_libraries::kind(row) != Some(crate::service_map_libraries::Kind::Page))
+pub(crate) fn library_page(row: &RowParts) -> Option<&String> {
+    (row.answered.body_kind != Some(crate::service_map_libraries::Kind::Page))
         .then(|| {
-            row.header_links
+            row.asked
+                .header_links
                 .iter()
                 .find(|link| link.relationship == "referer_header")
-                .map(|link| link.source_origin.clone())
+                .map(|link| &link.source_origin)
         })
         .flatten()
 }
@@ -1499,26 +1511,27 @@ struct FrontHit {
 
 fn hit(
     hits: &mut BTreeMap<FrontKey, FrontHit>,
-    page: Option<String>,
+    page: Option<&String>,
     source_origin: &str,
-    detection: crate::service_map_libraries::Detection,
-    evidence: &str,
+    detection: &crate::service_map_libraries::Detection,
+    evidence: &dyn Fn() -> String,
 ) {
     // A server's own header, cookie or body is about it, never about the page
     // that loaded the row.
-    let page = (!crate::service_map_servers::server_signal(&detection))
+    let page = (!crate::service_map_servers::server_signal(detection))
         .then_some(page)
-        .flatten();
+        .flatten()
+        .cloned();
     let signal = detection.signal;
     let hit = hits
         .entry((
             page,
             source_origin.to_string(),
-            detection.product_id,
-            detection.version,
+            detection.product_id.clone(),
+            detection.version.clone(),
         ))
         .or_insert_with(|| FrontHit {
-            name: detection.name,
+            name: detection.name.clone(),
             category: detection.category,
             signals: BTreeSet::new(),
             rows: 0,
@@ -1539,7 +1552,9 @@ pub(crate) struct MapBuilder {
     origin_filter: Option<String>,
     stopped_by: BTreeSet<String>,
     origins: BTreeMap<String, ServiceOrigin>,
-    endpoint_indexes: BTreeMap<(String, String, String, Option<String>), usize>,
+    /// By origin, method, operation and path (`endpoint_key`).
+    endpoint_indexes: HashMap<String, usize>,
+    endpoint_key: String,
     technology_observation_count: usize,
     /// Rows naming each technology, by the page they may belong to and the
     /// origin they were served from, attributed once every page is known.
@@ -1547,9 +1562,9 @@ pub(crate) struct MapBuilder {
     /// By kind, name and operating system; versions are gathered apart.
     clients: BTreeMap<(&'static str, &'static str, Option<&'static str>), ClientTally>,
     /// Rows per origin, auth kind and name.
-    auth: BTreeMap<(String, &'static str, Option<String>), (usize, Vec<String>)>,
+    auth: HashMap<(String, &'static str, Option<String>), (usize, Vec<String>)>,
     /// Rows per origin, unnamed signal kind and value.
-    unnamed: BTreeMap<(String, &'static str, String), (usize, Vec<String>)>,
+    unnamed: HashMap<(String, &'static str, String), (usize, Vec<String>)>,
     /// Distinct keys `auth` and `unnamed` hold per origin and kind.
     tracked: HashMap<(String, &'static str), usize>,
     projected_rows: usize,
@@ -1579,12 +1594,13 @@ impl MapBuilder {
             origin_filter,
             stopped_by: BTreeSet::new(),
             origins: BTreeMap::new(),
-            endpoint_indexes: BTreeMap::new(),
+            endpoint_indexes: HashMap::new(),
+            endpoint_key: String::new(),
             technology_observation_count: 0,
             front_hits: BTreeMap::new(),
             clients: BTreeMap::new(),
-            auth: BTreeMap::new(),
-            unnamed: BTreeMap::new(),
+            auth: HashMap::new(),
+            unnamed: HashMap::new(),
             tracked: HashMap::new(),
             projected_rows: 0,
             included_rows: 0,
@@ -1593,117 +1609,137 @@ impl MapBuilder {
         }
     }
 
-    /// Folds one row. False when the row was excluded or left out by a cap.
-    pub(crate) fn add(&mut self, mut row: ServiceMapRow, in_scope: bool) -> bool {
+    /// Folds one row, with the technologies that it names: those of its parts and
+    /// what its body declares. False when the row was excluded or left out by a cap.
+    pub(crate) fn add(
+        &mut self,
+        row: &RowParts,
+        at: RowAt,
+        libraries: &[crate::service_map_libraries::Detection],
+        in_scope: bool,
+    ) -> bool {
+        let RowParts {
+            sent,
+            asked,
+            answered,
+            server,
+            unnamed,
+        } = row;
         self.projected_rows += 1;
         if (self.in_scope_only && !in_scope)
             || self
                 .origin_filter
                 .as_ref()
-                .is_some_and(|origin| origin != &row.origin)
+                .is_some_and(|origin| origin != &sent.origin)
         {
             self.excluded_rows += 1;
-            self.keep_for_page(&mut row);
+            self.keep_for_page(row, at, libraries);
             return false;
         }
-        for reason in &row.omitted {
-            self.stopped_by.insert(reason.clone());
-        }
-        if !self.origins.contains_key(&row.origin) && self.origins.len() == MAX_ORIGINS {
+        self.stopped_by.extend(answered.omitted.iter().cloned());
+        let is_new = !self.origins.contains_key(&sent.origin);
+        if is_new && self.origins.len() == MAX_ORIGINS {
             self.stopped_by.insert("origins_limit".into());
             self.omitted_rows += 1;
-            self.keep_for_page(&mut row);
+            self.keep_for_page(row, at, libraries);
             return false;
         }
-        let origin = self
-            .origins
-            .entry(row.origin.clone())
-            .or_insert_with(|| ServiceOrigin {
-                origin: row.origin.clone(),
-                host: row.host.clone(),
-                scheme: row.scheme.clone(),
-                port: row.port,
-                in_scope,
-                request_count: 0,
-                first_seen: row.started_at,
-                last_seen: row.started_at,
-                endpoints: vec![],
-                technology_clues: vec![],
-                technology_observations: Some(vec![]),
-                redirects: vec![],
-                header_links: vec![],
-                header_sources: vec![],
-                front_technologies: vec![],
-                known_vulnerabilities: vec![],
-                server_technologies: vec![],
-                favicon: None,
-                auth: vec![],
-                unnamed: Unnamed::default(),
-            });
+        if is_new {
+            self.origins.insert(
+                sent.origin.clone(),
+                ServiceOrigin {
+                    origin: sent.origin.clone(),
+                    host: sent.host.clone(),
+                    scheme: sent.scheme.clone(),
+                    port: sent.port,
+                    in_scope,
+                    request_count: 0,
+                    first_seen: at.started_at,
+                    last_seen: at.started_at,
+                    endpoints: vec![],
+                    technology_clues: vec![],
+                    technology_observations: Some(vec![]),
+                    redirects: vec![],
+                    header_links: vec![],
+                    header_sources: vec![],
+                    front_technologies: vec![],
+                    known_vulnerabilities: vec![],
+                    server_technologies: vec![],
+                    favicon: None,
+                    auth: vec![],
+                    unnamed: Unnamed::default(),
+                },
+            );
+        }
+        let origin = self.origins.get_mut(&sent.origin).unwrap();
         origin.in_scope |= in_scope;
         origin.request_count += 1;
-        origin.first_seen = origin.first_seen.min(row.started_at);
-        origin.last_seen = origin.last_seen.max(row.started_at);
+        origin.first_seen = origin.first_seen.min(at.started_at);
+        origin.last_seen = origin.last_seen.max(at.started_at);
         self.included_rows += 1;
-        if let Some(client) = row.client {
+        if let Some(client) = &sent.client {
             let tally = self
                 .clients
                 .entry((client.kind, client.name, client.os))
                 .or_default();
             tally.rows += 1;
             tally.versions.extend(client.version);
-            if let Some(address) = row.client_address {
+            if let Some(address) = sent.client_address {
                 if tally.addresses.len() < MAX_CLIENT_ADDRESSES {
                     tally.addresses.insert(address);
                 }
             }
-            sample(&mut tally.evidence, &row.evidence_id);
-            let (rows, entries) = tally.origins.entry(row.origin.clone()).or_default();
+            sample(&mut tally.evidence, at.evidence);
+            if !tally.origins.contains_key(&sent.origin) {
+                tally
+                    .origins
+                    .insert(sent.origin.clone(), Default::default());
+            }
+            let (rows, entries) = tally.origins.get_mut(&sent.origin).unwrap();
             *rows += 1;
-            if !row.initiated {
-                *entries.entry(row.request_kind).or_default() += 1;
+            if !asked.initiated {
+                *entries.entry(sent.request_kind).or_default() += 1;
             }
         }
-        if !row.libraries.is_empty() {
-            let page = library_page(&row);
-            for detection in std::mem::take(&mut row.libraries) {
-                hit(
-                    &mut self.front_hits,
-                    page.clone(),
-                    &row.origin,
-                    detection,
-                    &row.evidence_id,
-                );
-            }
+        for detection in libraries {
+            hit(
+                &mut self.front_hits,
+                library_page(row),
+                &sent.origin,
+                detection,
+                at.evidence,
+            );
         }
-        let key = (
-            row.origin.clone(),
-            row.method.clone(),
-            row.path.clone(),
-            row.operation.clone(),
-        );
-        let endpoint_index = if row.is_a_guess {
+        // One buffer for the key of every row: only a new endpoint keeps its own.
+        let key = &mut self.endpoint_key;
+        key.clear();
+        let operation = sent.operation.as_deref();
+        for part in [&sent.origin, &sent.method, operation.unwrap_or(""), at.path] {
+            key.push_str(part);
+            key.push('\0');
+        }
+        let endpoint_index = if sent.is_a_guess {
             None
-        } else if row.path.len() > MAX_PATH_BYTES {
+        } else if at.path.len() > MAX_PATH_BYTES {
             // The row still counts for its origin; only its endpoint is left out.
             self.stopped_by.insert("path_limit".into());
             None
-        } else if let Some(index) = self.endpoint_indexes.get(&key) {
+        } else if let Some(index) = self.endpoint_indexes.get(key.as_str()) {
             Some(*index)
         } else if self.endpoint_indexes.len() >= MAX_ENDPOINTS
             || origin.endpoints.len() >= MAX_ENDPOINTS_PER_ORIGIN
-            || crowds_out(&origin.endpoints, &row.method, &row.path)
+            || crowds_out(&origin.endpoints, &sent.method, at.path)
         {
             self.stopped_by.insert("endpoints_limit".into());
             None
         } else {
             let index = origin.endpoints.len();
-            self.endpoint_indexes.insert(key, index);
+            self.endpoint_indexes.insert(key.clone(), index);
             origin.endpoints.push(ServiceEndpoint {
-                method: row.method.clone(),
-                path: row.path.clone(),
-                operation: row.operation.clone(),
-                path_group: path_group(&row.path),
+                method: sent.method.clone(),
+                path: at.path.into(),
+                operation: sent.operation.clone(),
+                path_group: path_group(at.path),
                 request_count: 0,
                 statuses: vec![],
                 content_types: vec![],
@@ -1715,7 +1751,7 @@ impl MapBuilder {
         if let Some(index) = endpoint_index {
             let endpoint = &mut origin.endpoints[index];
             endpoint.request_count += 1;
-            if let Some(status) = row.status {
+            if let Some(status) = answered.status {
                 if !endpoint.statuses.contains(&status) {
                     if endpoint.statuses.len() < 32 {
                         endpoint.statuses.push(status);
@@ -1724,7 +1760,7 @@ impl MapBuilder {
                     }
                 }
             }
-            if let Some(mime) = &row.content_type {
+            if let Some(mime) = &answered.content_type {
                 if !endpoint.content_types.contains(mime) {
                     if endpoint.content_types.len() < 16 {
                         endpoint.content_types.push(mime.clone());
@@ -1733,12 +1769,12 @@ impl MapBuilder {
                     }
                 }
             }
-            sample(&mut endpoint.evidence, &row.evidence_id);
+            sample(&mut endpoint.evidence, at.evidence);
         }
-        for (kind, value) in std::mem::take(&mut row.unnamed) {
-            let key = (row.origin.clone(), kind, value);
+        for (kind, value) in unnamed.iter() {
+            let key = (sent.origin.clone(), *kind, value.clone());
             if !self.unnamed.contains_key(&key)
-                && !Self::track(&mut self.tracked, &row.origin, kind)
+                && !Self::track(&mut self.tracked, &sent.origin, kind)
             {
                 self.stopped_by
                     .insert("unnamed_signals_per_origin_limit".into());
@@ -1746,50 +1782,50 @@ impl MapBuilder {
             }
             let (rows, evidence) = self.unnamed.entry(key).or_default();
             *rows += 1;
-            sample(evidence, &row.evidence_id);
+            sample(evidence, at.evidence);
         }
-        for signal in std::mem::take(&mut row.auth) {
+        for signal in &asked.auth {
             if let Some(index) = endpoint_index {
                 let kinds = &mut origin.endpoints[index].auth;
                 if !kinds.iter().any(|kind| kind == signal.kind) {
                     kinds.push(signal.kind.into());
                 }
             }
-            let key = (row.origin.clone(), signal.kind, signal.name);
+            let key = (sent.origin.clone(), signal.kind, signal.name.clone());
             if !self.auth.contains_key(&key)
-                && !Self::track(&mut self.tracked, &row.origin, signal.kind)
+                && !Self::track(&mut self.tracked, &sent.origin, signal.kind)
             {
                 self.stopped_by.insert("auth_methods_limit".into());
                 continue;
             }
             let (rows, evidence) = self.auth.entry(key).or_default();
             *rows += 1;
-            sample(evidence, &row.evidence_id);
+            sample(evidence, at.evidence);
         }
-        for clue in row.technology_clues {
+        for clue in &server.technology_clues {
             if let Some(existing) = origin
                 .technology_clues
                 .iter_mut()
                 .find(|c| c.name == clue.name && c.header_name == clue.header_name)
             {
-                sample(&mut existing.evidence, &row.evidence_id);
+                sample(&mut existing.evidence, at.evidence);
             } else {
                 origin.technology_clues.push(TechnologyClue {
-                    name: clue.name,
-                    header_name: clue.header_name,
+                    name: clue.name.clone(),
+                    header_name: clue.header_name.clone(),
                     source: "response_header".into(),
                     confidence: "observed_header".into(),
-                    evidence: vec![row.evidence_id.clone()],
+                    evidence: vec![(at.evidence)()],
                 });
             }
         }
         let observations = origin.technology_observations.as_mut().unwrap();
         let mut row_tuples = BTreeSet::new();
-        for observation in row.technology_observations.into_iter().flatten() {
+        for observation in server.technology_observations.iter().flatten() {
             let key = (
-                observation.product_id.clone(),
-                observation.header_name.clone(),
-                observation.reported_version.clone(),
+                &observation.product_id,
+                &observation.header_name,
+                &observation.reported_version,
                 observation.version_status,
             );
             if !row_tuples.insert(key) {
@@ -1803,9 +1839,9 @@ impl MapBuilder {
             }) {
                 // A cardinality cap must not stop counts for retained tuples.
                 existing.row_count += 1;
-                existing.first_seen = existing.first_seen.min(row.started_at);
-                existing.last_seen = existing.last_seen.max(row.started_at);
-                sample(&mut existing.evidence, &row.evidence_id);
+                existing.first_seen = existing.first_seen.min(at.started_at);
+                existing.last_seen = existing.last_seen.max(at.started_at);
+                sample(&mut existing.evidence, at.evidence);
             } else if observations.len() >= technology::MAX_OBSERVATIONS_PER_ORIGIN {
                 self.stopped_by
                     .insert("technology_observations_per_origin_limit".into());
@@ -1814,72 +1850,70 @@ impl MapBuilder {
                     .insert("technology_observations_map_limit".into());
             } else {
                 observations.push(TechnologyAggregate {
-                    product_id: observation.product_id,
-                    name: observation.name,
+                    product_id: observation.product_id.clone(),
+                    name: observation.name.clone(),
                     catalog_category: observation.catalog_category,
-                    reported_version: observation.reported_version,
+                    reported_version: observation.reported_version.clone(),
                     version_status: observation.version_status,
-                    source: observation.source,
-                    strength: observation.strength,
-                    header_name: observation.header_name,
+                    source: observation.source.clone(),
+                    strength: observation.strength.clone(),
+                    header_name: observation.header_name.clone(),
                     row_count: 1,
-                    first_seen: row.started_at,
-                    last_seen: row.started_at,
-                    evidence: vec![row.evidence_id.clone()],
+                    first_seen: at.started_at,
+                    last_seen: at.started_at,
+                    evidence: vec![(at.evidence)()],
                 });
                 self.technology_observation_count += 1;
             }
         }
-        let sources: BTreeSet<String> = row
-            .header_links
-            .iter()
-            .map(|link| link.source_origin.clone())
+        let sources: BTreeSet<&String> = (asked.header_links.iter())
+            .map(|link| &link.source_origin)
             .collect();
         for source_origin in sources {
-            let (cors_allowed, cors_credentials) = cors_answer(&row.cors, &source_origin);
+            let (cors_allowed, cors_credentials) = cors_answer(&answered.cors, source_origin);
             if let Some(existing) = origin
                 .header_sources
                 .iter_mut()
-                .find(|source| source.source_origin == source_origin)
+                .find(|source| source.source_origin == *source_origin)
             {
                 existing.request_count += 1;
                 *existing
                     .request_kinds
-                    .entry(row.request_kind.into())
+                    .entry(sent.request_kind.into())
                     .or_default() += 1;
                 existing.cors_allowed_count += cors_allowed;
                 existing.cors_credentials_count += cors_credentials;
             } else if origin.header_sources.len() < MAX_HEADER_LINKS_PER_ORIGIN {
                 origin.header_sources.push(HeaderSource {
-                    source_origin,
+                    source_origin: source_origin.clone(),
                     request_count: 1,
-                    request_kinds: BTreeMap::from([(row.request_kind.into(), 1)]),
+                    request_kinds: BTreeMap::from([(sent.request_kind.into(), 1)]),
                     cors_allowed_count: cors_allowed,
                     cors_credentials_count: cors_credentials,
                 });
             }
         }
-        for link in row.header_links {
-            let (cors_allowed, cors_credentials) = cors_answer(&row.cors, &link.source_origin);
+        for link in &asked.header_links {
+            let (cors_allowed, cors_credentials) = cors_answer(&answered.cors, &link.source_origin);
             if let Some(existing) = origin.header_links.iter_mut().find(|r| {
                 r.source_origin == link.source_origin && r.relationship == link.relationship
             }) {
                 existing.request_count += 1;
                 *existing
                     .request_kinds
-                    .entry(row.request_kind.into())
+                    .entry(sent.request_kind.into())
                     .or_default() += 1;
                 existing.cors_allowed_count += cors_allowed;
                 existing.cors_credentials_count += cors_credentials;
-                sample(&mut existing.evidence, &row.evidence_id);
+                sample(&mut existing.evidence, at.evidence);
             } else if origin.header_links.len() < MAX_HEADER_LINKS_PER_ORIGIN {
                 origin.header_links.push(HeaderLink {
-                    source_origin: link.source_origin,
-                    relationship: link.relationship,
+                    source_origin: link.source_origin.clone(),
+                    relationship: link.relationship.clone(),
                     source: "request_header_declaration".into(),
-                    evidence: vec![row.evidence_id.clone()],
+                    evidence: vec![(at.evidence)()],
                     request_count: 1,
-                    request_kinds: BTreeMap::from([(row.request_kind.into(), 1)]),
+                    request_kinds: BTreeMap::from([(sent.request_kind.into(), 1)]),
                     cors_allowed_count: cors_allowed,
                     cors_credentials_count: cors_credentials,
                 });
@@ -1887,19 +1921,19 @@ impl MapBuilder {
                 self.stopped_by.insert("header_links_limit".into());
             }
         }
-        if let Some(target) = row.redirect {
+        if let Some(target) = &answered.redirect {
             if let Some(existing) = origin.redirects.iter_mut().find(|r| {
                 r.target_origin == target.target_origin && r.target_path == target.target_path
             }) {
                 existing.request_count += 1;
-                sample(&mut existing.evidence, &row.evidence_id);
+                sample(&mut existing.evidence, at.evidence);
             } else if origin.redirects.len() < MAX_REDIRECTS_PER_ORIGIN {
                 origin.redirects.push(RedirectInstruction {
-                    target_origin: target.target_origin,
-                    target_path: target.target_path,
+                    target_origin: target.target_origin.clone(),
+                    target_path: target.target_path.clone(),
                     relationship: "redirect_instruction".into(),
                     source: "response_location_header".into(),
-                    evidence: vec![row.evidence_id.clone()],
+                    evidence: vec![(at.evidence)()],
                     request_count: 1,
                 });
             } else {
@@ -1923,16 +1957,21 @@ impl MapBuilder {
     /// loaded it, as in a whole map: a one-origin, in-scope or capped map keeps
     /// the jQuery a page took from a CDN. `finish` drops it unless that page is
     /// in the map.
-    fn keep_for_page(&mut self, row: &mut ServiceMapRow) {
+    fn keep_for_page(
+        &mut self,
+        row: &RowParts,
+        at: RowAt,
+        libraries: &[crate::service_map_libraries::Detection],
+    ) {
         let page = library_page(row);
-        if self.wants_page(page.as_ref()) {
-            for detection in std::mem::take(&mut row.libraries) {
+        if self.wants_page(page) {
+            for detection in libraries {
                 hit(
                     &mut self.front_hits,
-                    page.clone(),
-                    &row.origin,
+                    page,
+                    &row.sent.origin,
                     detection,
-                    &row.evidence_id,
+                    at.evidence,
                 );
             }
         }
@@ -1946,13 +1985,13 @@ impl MapBuilder {
         found: Vec<crate::service_map_libraries::Detection>,
         evidence: String,
     ) {
-        for detection in found {
+        for detection in &found {
             hit(
                 &mut self.front_hits,
-                page.clone(),
+                page.as_ref(),
                 &source_origin,
                 detection,
-                &evidence,
+                &|| evidence.clone(),
             );
         }
     }
@@ -2047,7 +2086,7 @@ impl MapBuilder {
                         }
                     }
                     for evidence in &hit.evidence {
-                        sample(&mut existing.evidence, evidence);
+                        sample(&mut existing.evidence, || evidence.clone());
                     }
                 } else {
                     origin.server_technologies.push(ServerTechnology {
@@ -2071,7 +2110,7 @@ impl MapBuilder {
             }) {
                 existing.row_count += hit.rows;
                 for evidence in &hit.evidence {
-                    sample(&mut existing.evidence, evidence);
+                    sample(&mut existing.evidence, || evidence.clone());
                 }
             } else {
                 origin.front_technologies.push(FrontTechnology {
@@ -2263,9 +2302,17 @@ fn build_with_scope(
     mut is_in_scope: impl FnMut(&str) -> Result<bool, scope::ScopeWorkLimit>,
 ) -> Result<ServiceMap, scope::ScopeWorkLimit> {
     let mut builder = MapBuilder::new(in_scope_only, origin_filter);
-    for row in std::mem::take(&mut snapshot.rows) {
+    for mut row in std::mem::take(&mut snapshot.rows) {
         let in_scope = is_in_scope(&row.scope_host)?;
-        builder.add(row, in_scope);
+        let evidence = std::mem::take(&mut row.evidence_id);
+        let (path, started_at) = (row.path.clone(), row.started_at);
+        let row = RowParts::from(row);
+        let at = RowAt {
+            path: &path,
+            started_at,
+            evidence: &|| evidence.clone(),
+        };
+        builder.add(&row, at, &row.answered.libraries, in_scope);
     }
     Ok(builder.finish(session_id, snapshot, max_records))
 }

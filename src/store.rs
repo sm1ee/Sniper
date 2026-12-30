@@ -27,6 +27,7 @@ use crate::model::{
     compact_annotation_client_versions_for_insert, MessageRecord, TrafficKind, TransactionRecord,
     TransactionSummary,
 };
+use crate::service_map_parts::{MapParts, RowNumbers};
 use crate::unread::{UnreadHosts, UnreadIndex};
 
 #[derive(Clone, Debug, Default)]
@@ -322,6 +323,8 @@ pub struct TransactionStore {
     read_only_bodies: bool,
     /// Libraries read from retained scripts and pages; see `LibraryCaches`.
     library_versions: Mutex<LibraryCaches>,
+    /// What the rows give the map, taken once.
+    map_parts: Mutex<MapParts>,
     /// The last whole-history map, serialized; see `cached_service_map`.
     service_map_result: Mutex<Option<CachedServiceMap>>,
     /// What the last site map was built from, and the tag of its bytes.
@@ -1194,22 +1197,26 @@ fn summarize_records(entries: &[Arc<TransactionRecord>]) -> Vec<CachedSummary> {
 fn library_lookup(
     inner: &StoreInner,
     caches: &mut LibraryCaches,
-    row: &crate::service_map::ServiceMapRow,
+    index: usize,
+    body_kind: crate::service_map_libraries::Kind,
+    origin: &str,
+    (session_id, generation): (Uuid, Uuid),
     budget: &mut LibraryBudget,
 ) -> Option<Result<Vec<crate::service_map_libraries::Detection>, PendingLibrary>> {
     use crate::{
         service_map::EvidenceKey,
         service_map_body::BodySource,
-        service_map_libraries::{kind, MAX_BYTES_PER_MAP, MAX_ROW_BYTES},
+        service_map_libraries::{MAX_BYTES_PER_MAP, MAX_ROW_BYTES},
     };
-    let body_kind = kind(row)?;
-    let key = EvidenceKey::parse(&row.evidence_id)?;
-    let row_key = (key.record_id, key.revision);
+    let record = &inner.entries[index];
+    let revision = inner.body_generations[index];
+    let row_key = (record.id, revision);
     if let Some(found) = caches.rows.get(&row_key) {
         return Some(Ok(found.clone()));
     }
-    let index = service_map_body_row_index(inner, &key).ok()?;
-    let record = &inner.entries[index];
+    if inner.unresolved_body_generations.contains(&revision) {
+        return None;
+    }
     let response = record.response.as_ref()?;
     if !BodySource::text_record_is_readable(record) {
         caches.rows.insert(row_key, Vec::new());
@@ -1251,9 +1258,15 @@ fn library_lookup(
         }
     };
     Some(Err(PendingLibrary {
-        key,
+        key: EvidenceKey {
+            session_id,
+            generation,
+            sequence: record.sequence,
+            revision,
+            record_id: record.id,
+        },
         kind: body_kind,
-        url: format!("{}{}", row.origin, record.path),
+        url: format!("{origin}{}", record.path),
         source,
     }))
 }
@@ -1348,7 +1361,7 @@ enum LibrarySource {
     Retained(crate::session::BodyLocator, Uuid),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CachedSummary {
     summary: TransactionSummary,
     method_upper: String,
@@ -1362,6 +1375,8 @@ struct CachedSummary {
     quick_haystack: String,
     advanced_haystack: String,
     advanced_haystack_lower: String,
+    /// See `MapParts`: anew with each change of the row, as the summary is.
+    map_numbers: RowNumbers,
 }
 
 impl CachedSummary {
@@ -1435,6 +1450,7 @@ impl CachedSummary {
             quick_haystack,
             advanced_haystack,
             advanced_haystack_lower,
+            map_numbers: RowNumbers::default(),
         }
     }
 
@@ -1667,6 +1683,7 @@ impl TransactionStore {
             storage_dir: None,
             read_only_bodies: false,
             library_versions: Mutex::new(LibraryCaches::default()),
+            map_parts: Default::default(),
             service_map_result: Mutex::new(None),
             site_map_tag: Mutex::new(None),
             max_entries,
@@ -1839,7 +1856,10 @@ impl TransactionStore {
             if inner.locators.contains_key(&record.id) {
                 match rehydrate_checked(&inner.entries[index], &inner, self.storage_dir.as_deref())
                 {
-                    Ok(full) => inner.entries[index] = Arc::new(full),
+                    Ok(full) => {
+                        inner.entries[index] = Arc::new(full);
+                        inner.summaries[index].map_numbers = RowNumbers::default();
+                    }
                     Err(error) => {
                         let generation = inner.body_generations[index];
                         inner.unresolved_body_generations.insert(generation);
@@ -2345,7 +2365,22 @@ impl TransactionStore {
         let mut budget = LibraryBudget::default();
         let mut pending = Vec::new();
         for (row_index, row) in snapshot.rows.iter_mut().enumerate() {
-            match library_lookup(inner, &mut caches, row, &mut budget) {
+            let found = (|| {
+                let kind = crate::service_map_libraries::kind(row)?;
+                let key = crate::service_map::EvidenceKey::parse(&row.evidence_id)?;
+                let index = service_map_row_index(inner, &key).ok()?;
+                let of = (key.session_id, key.generation);
+                library_lookup(
+                    inner,
+                    &mut caches,
+                    index,
+                    kind,
+                    &row.origin,
+                    of,
+                    &mut budget,
+                )
+            })();
+            match found {
                 Some(Ok(found)) => merge_libraries(&mut row.libraries, found),
                 Some(Err(item)) => pending.push((row_index, item)),
                 None => {}
@@ -2476,6 +2511,12 @@ impl TransactionStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn map_parts(&self) -> std::sync::MutexGuard<'_, MapParts> {
+        self.map_parts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn transactions_file(&self) -> Option<fs::File> {
         self.storage_dir
             .as_ref()
@@ -2493,8 +2534,9 @@ impl TransactionStore {
         origin_filter: Option<&String>,
         filters: &ListFilters,
         advanced_matcher: Option<&AdvancedSearchMatcher>,
+        catalog: crate::service_map_technology::CatalogVersion,
     ) -> Result<HashSet<String>, ServiceMapStreamError> {
-        use crate::service_map::{request_target, MAX_ORIGINS};
+        use crate::service_map::MAX_ORIGINS;
         let mut origins = HashSet::new();
         let mut read = VecDeque::new();
         while next > 0 {
@@ -2504,6 +2546,7 @@ impl TransactionStore {
                     .ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
             }
+            let mut parts = self.map_parts();
             let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
@@ -2527,9 +2570,14 @@ impl TransactionStore {
                 {
                     continue;
                 }
-                // These are the same admission checks as row projection and
-                // MapBuilder, without headers, body copies or derived clues.
-                let Some((target, _)) = request_target(record) else {
+                // These are the same admission checks as those of the read below
+                // and MapBuilder.
+                let Some(row) = parts.of(
+                    record,
+                    &inner.summaries[index].map_numbers,
+                    inner.entries.len(),
+                    catalog,
+                ) else {
                     continue;
                 };
                 if !scope
@@ -2538,11 +2586,13 @@ impl TransactionStore {
                 {
                     continue;
                 }
-                let origin = target.origin().ascii_serialization();
-                if origin_filter.is_some_and(|only| only != &origin) {
+                let origin = &row.sent.origin;
+                if origin_filter.is_some_and(|only| only != origin) {
                     continue;
                 }
-                origins.insert(origin);
+                if !origins.contains(origin) {
+                    origins.insert(origin.clone());
+                }
                 if origins.len() == MAX_ORIGINS {
                     return Ok(origins);
                 }
@@ -2574,8 +2624,7 @@ impl TransactionStore {
         read_for: std::time::Duration,
     ) -> Result<(crate::service_map::ServiceMap, usize), ServiceMapStreamError> {
         use crate::service_map::{
-            evidence_id, library_page, project_record, project_record_for_catalog, BoundedScope,
-            MapBuilder, MetadataSnapshot,
+            evidence_id, library_page, BoundedScope, MapBuilder, MetadataSnapshot, RowAt,
         };
         let mut scope = BoundedScope::new(include, exclude)
             .map_err(|_| ServiceMapStreamError::ScopeWorkLimit)?;
@@ -2618,6 +2667,7 @@ impl TransactionStore {
                     only.as_ref(),
                     filters,
                     advanced_matcher.as_ref(),
+                    catalog,
                 )
             })
             .transpose()?;
@@ -2640,6 +2690,8 @@ impl TransactionStore {
                     meta.retained_rows = next;
                 }
             }
+            let mut parts = self.map_parts();
+            parts.trim(inner.entries.len());
             let mut caches = self.library_caches();
             caches.trim(inner.entries.len());
             let mut scope_memo = ScopeMemo::of(filters);
@@ -2659,14 +2711,15 @@ impl TransactionStore {
                     meta.non_http_rows += 1;
                     continue;
                 }
-                note_favicon(&mut meta.favicons, record, || {
+                let evidence = || {
                     evidence_id(
                         session_id,
                         self.saved_cursor_generation,
                         inner.body_generations[index],
                         record,
                     )
-                });
+                };
+                note_favicon(&mut meta.favicons, record, evidence);
                 if !matches_filters(
                     &inner.summaries[index],
                     record,
@@ -2685,70 +2738,68 @@ impl TransactionStore {
                     meta.filtered_rows += 1;
                     continue;
                 }
-                let id = evidence_id(
-                    session_id,
-                    self.saved_cursor_generation,
-                    inner.body_generations[index],
+                let Some(row) = parts.of(
                     record,
-                );
-                let row = match catalog {
-                    crate::service_map_technology::CatalogVersion::V1 => project_record(record, id),
-                    crate::service_map_technology::CatalogVersion::V2 => {
-                        project_record_for_catalog(record, id, catalog)
-                    }
-                };
-                let Some(mut row) = row else {
+                    &inner.summaries[index].map_numbers,
+                    inner.entries.len(),
+                    catalog,
+                ) else {
                     meta.omitted_rows += 1;
                     meta.stopped_by
                         .insert("unsupported_or_oversized_metadata".into());
                     continue;
                 };
+                let origin = &row.sent.origin;
                 let in_scope = scope
-                    .contains(&row.scope_host)
+                    .contains(&row.sent.scope_host)
                     .map_err(|_| ServiceMapStreamError::ScopeWorkLimit)?;
                 // Charge only for included origins or assets their pages took
                 // from elsewhere. Excluded pages cannot use a read that would
                 // then be discarded, starving older included pages forever.
                 let page = library_page(&row);
-                let wanted = builder.wants_page(page.as_ref())
-                    && scoped_origins.as_ref().is_none_or(|origins| {
-                        page.as_ref().is_some_and(|page| origins.contains(page))
-                    });
-                let included = (!in_scope_only || in_scope)
-                    && only.as_ref().is_none_or(|origin| *origin == row.origin)
+                let wanted = builder.wants_page(page)
                     && scoped_origins
                         .as_ref()
-                        .is_none_or(|origins| origins.contains(&row.origin));
-                let lookup = if included || wanted {
-                    library_lookup(&inner, &mut caches, &row, &mut budget)
-                } else {
-                    None
+                        .is_none_or(|origins| page.is_some_and(|page| origins.contains(page)));
+                let included = (!in_scope_only || in_scope)
+                    && only.as_ref().is_none_or(|only| only == origin)
+                    && scoped_origins
+                        .as_ref()
+                        .is_none_or(|origins| origins.contains(origin));
+                let lookup = (row.answered.body_kind)
+                    .filter(|_| included || wanted)
+                    .and_then(|kind| {
+                        let of = (session_id, self.saved_cursor_generation);
+                        library_lookup(&inner, &mut caches, index, kind, origin, of, &mut budget)
+                    });
+                let at = RowAt {
+                    path: record.path.split(['?', '#']).next().unwrap_or(""),
+                    started_at: record.started_at,
+                    evidence: &evidence,
                 };
-                let waiting = match lookup {
-                    Some(Ok(found)) => {
-                        merge_libraries(&mut row.libraries, found);
-                        None
+                let named = &row.answered.libraries;
+                match lookup {
+                    // Its technologies wait for the body, which can name a version.
+                    Some(Err(item)) => {
+                        if builder.add(&row, at, &[], in_scope) || wanted {
+                            let page = page.cloned();
+                            pending.push((item, (page, origin.clone(), evidence(), named.clone())));
+                        }
                     }
-                    Some(Err(item)) => Some((
-                        item,
-                        page,
-                        row.origin.clone(),
-                        row.evidence_id.clone(),
-                        std::mem::take(&mut row.libraries),
-                    )),
-                    None => None,
-                };
-                if builder.add(row, in_scope) || wanted {
-                    pending.extend(waiting);
+                    Some(Ok(more)) if !more.is_empty() => {
+                        let mut named = named.clone();
+                        merge_libraries(&mut named, more);
+                        builder.add(&row, at, &named, in_scope);
+                    }
+                    _ => {
+                        builder.add(&row, at, named, in_scope);
+                    }
                 }
             }
             note_folded(&mut read, &inner, from..next);
             next = from;
         }
-        let (items, rows): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .map(|(item, page, origin, evidence, found)| (item, (page, origin, evidence, found)))
-            .unzip();
+        let (items, rows): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
         for ((page, origin, evidence, mut found), more) in
             rows.into_iter().zip(self.read_libraries(items, read_for))
         {
@@ -15836,3 +15887,7 @@ mod retention_status_tests {
 #[cfg(test)]
 #[path = "store_service_map_epoch_tests.rs"]
 mod service_map_epoch_tests;
+
+#[cfg(test)]
+#[path = "store_service_map_parts_tests.rs"]
+mod service_map_parts_tests;
