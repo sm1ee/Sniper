@@ -2140,7 +2140,7 @@ fn in_short(text: &str) -> Vec<HeaderRecord> {
             ("K", number) => found.push(("X-Api-Key", long(&format!("4{number}")))),
             ("S", number) => cookies.push(format!("session={}", long(number))),
             ("D", number) => cookies.push(format!("device={}", long(number))),
-            ("r", number) => cookies.push(format!("refresh_token={}", long(number))),
+            ("r", number) => cookies.push(format!("refresh_token=7e6d5c4b3a2f1e0d{number}")),
             ("u", name) => cookies.push(format!("acting_user={name}")),
             ("a", token) => cookies.push(format!("at={}", of(&token[2..]))),
             _ => found.push(("Authorization", format!("Bearer {}", of(word)))),
@@ -2157,7 +2157,8 @@ fn in_short(text: &str) -> Vec<HeaderRecord> {
 /// which it was sent: the owner, as whom it goes out, a retest, the Fuzzer, a run
 /// that began before the steps, whose header against forgery it has, and a check.
 /// `sniper` in front of it was sent by Sniper, `POST` is a write, as are `mutation`,
-/// `logout` and `override` by GET, and `refused` was answered with 401.
+/// `logout` and `override` by GET, `link` has its token in the address too, and
+/// `refused` was answered with 401.
 async fn whose(before: &str, request: &str, steps: &str) -> String {
     let (app, place) = (App::new(), "https://shop.example.com");
     let session = app.session("a").await;
@@ -2165,8 +2166,8 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
     let sent = |host: &str, what: &str| {
         let url = format!("https://{host}.example.com/api/me");
         let mut record = row(&url, &[], 200, &[]);
-        const HOW: [&str; 6] = [
-            "sniper", "POST", "mutation", "logout", "override", "refused",
+        const HOW: [&str; 7] = [
+            "sniper", "POST", "mutation", "logout", "override", "link", "refused",
         ];
         let is_header = |it: &&str| !HOW.contains(it);
         let how: Vec<_> = what.split(' ').take_while(|it| !is_header(it)).collect();
@@ -2183,6 +2184,11 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
                 "POST" => record.method = how.to_string(),
                 "mutation" => record.path = "/graphql?query=mutation+Add{add{id}}".to_string(),
                 "logout" => record.path = "/logout?next=/home".to_string(),
+                "link" => {
+                    let token = &record.request.headers.last().unwrap().value;
+                    let token = token.rsplit(['=', ' ']).next().unwrap();
+                    record.path = format!("/files/1002?access_token={token}");
+                }
                 "override" => {
                     let delete = headers(&[("X-HTTP-Method-Override", "DELETE")]);
                     record.request.headers.extend(delete);
@@ -2510,6 +2516,19 @@ async fn whose_a_request_is_whoever_asks() {
             "override K 17@2",
             "update ada K 17@3",
             "ada - - - - ada -",
+        ),
+        // Its address has the token of before still, and both have to be the same.
+        (
+            "save ada K 17@1",
+            "link K 17@2",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "link K 17@1",
+            "update ada K 17@2",
+            "ada ada - ada ada ada ada",
         ),
         // Somebody made it to try the signature, and the server took it.
         ("save ada K 17@2", "K 17@2x", "", "ada - - - - ada -"),

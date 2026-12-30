@@ -339,6 +339,9 @@ impl Going {
             let renewed = sign_ins::renew_as(state, &name, &place, &mut request.headers);
             now = renewed.await.is_ok().then_some(name);
         }
+        if sign_ins::is_renewed_in_part(&record.request.headers, &request) {
+            (request, now) = (record.editable_request(), None);
+        }
         Ok(Self {
             request,
             source: id,

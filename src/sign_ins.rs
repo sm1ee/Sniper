@@ -285,7 +285,10 @@ impl SignIns {
                 return None;
             }
         }
-        own.iter().any(is_session).then_some(name)
+        let mut renewed = request.clone();
+        renew(&mut renewed.headers, &host.headers);
+        let is_it = own.iter().any(is_session) && !is_renewed_in_part(headers, &renewed);
+        is_it.then_some(name)
     }
 
     /// The same for the request of a finding that was written without a sign-in. That an
@@ -1162,6 +1165,14 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
         });
         header.value = cookies.collect::<Vec<_>>().join(";");
     }
+}
+
+/// Whether a request still has a value that `renew` replaced in `old`: a link, a header
+/// or a body can have to say the same, and an app that refuses the two says nothing then.
+pub(crate) fn is_renewed_in_part(old: &[HeaderRecord], request: &EditableRequest) -> bool {
+    let (old, now) = (identity(old), identity(&request.headers));
+    let said = Said::by(request);
+    old.difference(&now).any(|it| said.has(it))
 }
 
 /// The words that a token against forgery has in its name.
