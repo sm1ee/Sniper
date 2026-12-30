@@ -55,11 +55,13 @@ flowchart LR
 - `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。`src/fuzzer/odd.rs` 找出响应与其他不同的结果。
 - `src/import.rs`、`src/import/`：用户导入会话的文件。HAR 文件或 Burp 的 Save items 中的请求像捕获的请求一样写入存储，API 定义或 GraphQL schema 中的端点列入未调用端点的列表。
 - `src/access.rs`、`src/access/`、`web/access.js`：Check access。`plan.rs` 为每个端点选择一个请求，`access.rs` 以各个账号发送，`verdict.rs` 借助 `response_changes.rs` 判定响应。`cache.rs` 先以所有者身份请求一个可能被缓存的随机地址，再以未登录状态请求同一地址和一个所有者从未请求过的地址。
-- `src/access/change.rs`、`web/check-change.js`：Replay 的 Check change。先以所有者身份查看两次，以另一个账号写入一次，再查看一次。写入是否生效，以所有者得到的内容为准，不看写请求的响应。
+- `src/access/change.rs`、`web/check-change.js`：Replay 的 Check change。先以所有者身份查看两次，以另一个账号写入一次，再查看一次。写入是否生效，以所有者得到的内容为准，不看写请求的响应。通过 `src/access/change/also.rs`，写请求还会带上查看结果中有而它没有的字段，例如角色，此时判定针对这些字段。通过 `src/access/change/forged.rs`，写请求按另一个站点的页面能让浏览器发送的形式发送。此时没有判定，只说明写请求得到什么响应、改变了什么，以及这种页面必须知道什么。
 - `src/access/around.rs`、`web/around.js`：Try ways around。把被拒绝的 GET 的路径换成其他写法发送，并用同样的写法请求一个不存在的路径。只有两者得到的内容不同，才算绕过。
-- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。开启 OAST 时，可能是地址的值还会换成 OAST 服务器上的地址发送，收到回调就说明服务器访问了它。
+- `src/access/other_site.rs`、`web/other-site.js`：Try as another site。把已登录的请求按另一个站点的页面会发送的形式发送。综合响应允许的来源（origin）、Cookie 的 `Set-Cookie` 和未登录时的响应，判断这种页面能否得到数据。
+- `src/access/token.rs`、`web/check-token.js`：Check token。以 JWT 登录的 GET 换上无人签名的令牌发送。令牌被接受时，还要满足两点才算数：不带令牌得不到这个响应，并且损坏的令牌或不带令牌的请求会被拒绝。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。其中的密码或代码在用户同意后按捕获时的原样发送；如果原样的请求得到的响应与捕获的不同，检查就会结束。如果值被当作路径读取，就请求 `/etc/passwd`，响应中出现该文件即为证据；请求可能修改数据时改用 `/proc/version`，它不会被任何请求改动。在登录请求中，`{"$eq":"bob"}` 这样的运算符要与一个任何数据库都不认识的运算符对照才算数。如果响应会转到某个值，证据是浏览器会前往另一台主机；如果响应头中含有某个值，证据是换行能产生新的响应头。开启 OAST 时，可能是地址的值还会换成 OAST 服务器上的地址发送，收到回调就说明服务器访问了它。
 - `src/access/params.rs`：Guess parameters，与 Check inputs 共用对话框。一个请求带上许多名称；某一组得到不同的响应时，不断对半拆分，直到只剩一个。旁边再放一个编造的名称，以确认并非任何名称都有同样的效果。
-- `src/at_once.rs`、`web/at-once.js`：Replay 的 Send at once。每个请求都按 Replay 的方式发送，由内置 reqwest 副本中的钩子扣住末尾，直到其他请求都就位。
+- `src/at_once.rs`、`web/at-once.js`：Replay 的 Send at once。每个请求都按 Replay 的方式发送，由内置 reqwest 副本中的钩子扣住末尾，直到其他请求都就位。`src/access/change/at_once.rs` 在发送前后查看一个页面，并说明其中改变了什么。
 - `src/report.rs`：把发现项写成 Markdown，供 Findings 菜单、`sniper-cli` 和 Agent 使用。
 - `src/response_changes.rs`、`web/replay-changes.js`：两个响应之间的差异。Replay 的 Changes 按钮、`sniper-cli` 和 Agent 调用同一个函数；窗口只负责在显示的文本中定位每处差异。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP 与 UDP 中继。每个会话的监听器各自中继到一个目标，默认监听回环，在允许指定设备时可监听所有网卡，并可用 Sniper 的 CA 解密 TLS。代理会把不承载 HTTP 的 CONNECT 隧道交给它，其中使用 TLS 的先解密；透传隧道也交给它（`src/proxy.rs` 中的 `serve_connect_tunnel`）。它按有界预览记录双向读取、为 Intercept 暂留读取片段、支持对话重放，并在会话的 `tcp-history/` 下按连接各存一条记录。
