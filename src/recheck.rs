@@ -319,16 +319,19 @@ impl Going {
         session: &SessionContext,
         id: Uuid,
         saved: Option<&String>,
+        of_its_token: bool,
     ) -> Result<Self, String> {
         let record = session.store.get(id).await;
         let record = record.ok_or("A request of this finding is no longer in HTTP.")?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
+        let sign_ins = &state.sign_ins;
         // Its values tell it, also those that were renewed since: it can have
         // another name by now, and another account the old one.
         let sign_in = match saved {
-            Some(name) => state.sign_ins.was(name, &request.headers, &place),
-            None => state.sign_ins.carried(&request.headers, &place),
+            Some(name) => sign_ins.was(name, &request.headers, &place),
+            None if of_its_token => sign_ins.carried(&request.headers, &place),
+            None => sign_ins.retested_as(&record, &place, &session.store).await,
         };
         let mut now = None;
         if let Some(name) = sign_in {
@@ -379,7 +382,8 @@ impl Plan {
             false => "This finding has no control request to check it with.",
         };
         let check = check.ok_or(why)?;
-        let going = |id, saved| Going::of(state, session, id, saved);
+        let of_its_token = finding.category == TOKEN;
+        let going = |id, saved| Going::of(state, session, id, saved, of_its_token);
         let mut attack = going(finding.record_id, check.sign_in.as_ref()).await?;
         let held = match finding.category == OTHER_SITE {
             true => other_site::without_held(session, &mut attack.request).await,

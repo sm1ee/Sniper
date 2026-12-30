@@ -2243,17 +2243,30 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
         "control_id": captured.id, "control": "", "shows": [], "was_there": true,
         "sign_in": kept.0, "control_sign_in": kept.0,
     });
-    let finding = json!({
-        "id": Uuid::new_v4(), "record_id": captured.id, "found_at": Utc::now(),
-        "severity": "info", "category": "", "title": "", "detail": "", "evidence": "",
-        "host": "shop.example.com", "path": "/api/me", "check": check,
-    });
-    let finding: crate::scanner::ScannerFinding = serde_json::from_value(finding).unwrap();
-    let id = finding.id;
-    session.scanner.replace_all(vec![finding]).await;
-    let plan = crate::recheck::Plan::of(&app.state, &session, id).await;
-    let attack = plan.unwrap().attack;
+    let retest = |category: &str| {
+        let finding = json!({
+            "id": Uuid::new_v4(), "record_id": captured.id, "found_at": Utc::now(),
+            "severity": "info", "category": category, "title": "", "detail": "", "evidence": "",
+            "host": "shop.example.com", "path": "/api/me", "check": check,
+        });
+        let finding: crate::scanner::ScannerFinding = serde_json::from_value(finding).unwrap();
+        let (state, session) = (&app.state, &session);
+        async move {
+            let id = finding.id;
+            session.scanner.replace_all(vec![finding]).await;
+            crate::recheck::Plan::of(state, session, id)
+                .await
+                .unwrap()
+                .attack
+        }
+    };
+    let attack = retest("").await;
     told.push(who(attack.sign_in, Some(&attack.request.headers)));
+    // What is found of a token is not told by another one.
+    if kept.0.is_none() {
+        let carried = sign_ins.carried(&own.headers, place);
+        assert_eq!(retest(crate::access::token::TOKEN).await.sign_in, carried);
+    }
 
     let mut workspace = session.workspace.snapshot().await;
     workspace.fuzzer.sign_in = kept.1;
@@ -2349,13 +2362,20 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada K 17@1",
             "K 17@2",
             "update ada K 17@3",
-            "ada - - - - ada ada",
+            "ada - ada - - ada ada",
         ),
         (
             "save ada K 17@1; seen K 17@2",
             "sniper K 17@2",
             "update ada K 17@3",
-            "ada - - - - - ada",
+            "ada - ada - - - ada",
+        ),
+        // One that has not ended goes out in a retest, as the finding has it.
+        (
+            "save ada K 17@1",
+            "K 17@40",
+            "update ada K 17@41",
+            "ada - - - - ada ada",
         ),
         // That no client sent, that a server refused, or in a write.
         (
@@ -2551,7 +2571,7 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada D1 at=17@1 17@1",
             "D1 at=17@1",
             "update ada D1 at=17@2 17@2",
-            "ada ada - ada ada ada ada",
+            ada,
         ),
         ("save ada S1 17@1", "S1 18@2", "save ada S2 18@1", nobody),
         // Two accounts in one browser, or behind the key of one app.

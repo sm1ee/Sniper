@@ -399,7 +399,7 @@ static SIGNS_OUT: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Whether a request ends the sign-in: its URL says so, or its answer took the
 /// cookie back.
-fn signs_out(record: &TransactionRecord) -> bool {
+pub(crate) fn signs_out(record: &TransactionRecord) -> bool {
     if SIGNS_OUT.is_match(&percent_decode(&record.path)) {
         return true;
     }

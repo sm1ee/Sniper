@@ -18,6 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
 use crate::{
+    access::plan::signs_out,
     agent::hidden::{looks_random, SHORTEST},
     model::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
@@ -294,6 +295,53 @@ impl SignIns {
         };
         let is_it = own.iter().any(is_session) && self.with_host(&name, place, is_real)?;
         is_it.then_some(name)
+    }
+
+    /// The same for the request of a finding that was written without a sign-in. That an
+    /// old token still works can be what it is about, so its token has to be one that
+    /// has ended since, and was the newest of its account when the request went out.
+    pub(crate) async fn retested_as(
+        &self,
+        record: &TransactionRecord,
+        place: &str,
+        history: &TransactionStore,
+    ) -> Option<String> {
+        let request = record.editable_request();
+        let carried = self.carried(&request.headers, place);
+        if carried.is_some() || !only_reads(&request.method) {
+            return carried;
+        }
+        let taken = Taken::of(history);
+        let name = self.goes_on_as(&request, place, &taken).await?;
+        let now = self.with_host(&name, place, |host| identity(&host.headers))?;
+        let mut old = identity(&request.headers);
+        old.retain(|it| !now.contains(it) && account(it).is_some());
+        let (sent, now) = (record.started_at, Utc::now());
+        let had_ended =
+            |at: DateTime<Utc>| old.iter().any(|it| ends(it).is_some_and(|it| it <= at));
+        if !had_ended(now) || had_ended(sent) {
+            return None;
+        }
+        let taken = taken.tokens().await;
+        let mut before = taken
+            .iter()
+            .filter(|((at, _), it)| at == place && it.first < sent);
+        let is_newer = |it: &Pair| {
+            let mut old = old.iter().filter(|old| account(old) == account(it));
+            old.any(|old| ends(old) < ends(it))
+        };
+        if before.any(|((_, it), _)| is_newer(it)) {
+            return None;
+        }
+        let first = |it: &Pair| Some(taken.get(&(place.to_string(), it.clone()))?.first);
+        let since = old.iter().filter_map(first).min();
+        let left = |it: &TransactionRecord| {
+            it.started_at < sent
+                && since.is_none_or(|since| since <= it.started_at)
+                && signs_out(it)
+                && place_of(it).is_ok_and(|it| it == place)
+        };
+        history.newest(left).await.is_none().then_some(name)
     }
 
     /// Whose a request is that a finding was made of, when `name` was the sign-in
@@ -1556,6 +1604,12 @@ fn parts((_, value): &Pair) -> Option<[&str; 3]> {
 /// What a JSON Web Token says of its signature.
 fn head(token: &Pair) -> Option<&str> {
     Some(parts(token)?[0])
+}
+
+/// When a JSON Web Token ends, if it does.
+fn ends(token: &Pair) -> Option<DateTime<Utc>> {
+    let at = claims(token)?.get("exp")?.as_f64()?;
+    DateTime::from_timestamp(at as i64, 0)
 }
 
 /// Whether one of two tokens can be made of the other one: it has the signature of that

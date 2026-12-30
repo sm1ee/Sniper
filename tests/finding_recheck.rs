@@ -1378,6 +1378,77 @@ async fn a_sign_in_that_got_one_cookie_more_is_still_the_one_of_a_finding() {
     }
 }
 
+// Its token of five minutes had ended, and "Signed out" is no answer while Sniper has
+// the newest one of the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_from_before_is_checked_with_the_newest_token() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sniper::model::{HeaderRecord, MessageRecord, TransactionRecord};
+    let now = chrono::Utc::now();
+    let ago = |minutes| now - chrono::Duration::minutes(minutes);
+    let token = |at: chrono::DateTime<chrono::Utc>| {
+        let at = at.timestamp();
+        let claims = json!({ "sub": "alice", "iat": at, "exp": at + 300 }).to_string();
+        let [head, claims] = [r#"{"alg":"HS256"}"#, &*claims].map(|it| URL_SAFE_NO_PAD.encode(it));
+        format!("session={head}.{claims}.{claims}")
+    };
+    let (first, old, new) = (token(ago(30)), token(ago(20)), token(now));
+    let fixture = Fixture::start().await;
+    let agent = fixture.agent();
+    let store = &fixture.state.session().await.store;
+    // What the browser of Alice sent then.
+    let browsed = |id: u64, cookie: &str, minutes| {
+        let owner = if id == 1001 { "alice" } else { "bob" };
+        let body = format!(r#"{{"id":{id},"owner":"{owner}"}}"#);
+        let kind = "text/plain; charset=utf-8".parse().unwrap();
+        let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_TYPE, kind)]);
+        let message =
+            |body: &[u8]| MessageRecord::from_headers_and_body(&headers, body, body.len());
+        let mut record = TransactionRecord::http(
+            ago(minutes),
+            "GET".to_string(),
+            "http".to_string(),
+            fixture.shop.clone(),
+            format!("/orders/{id}"),
+            Some(200),
+            1,
+            message(&[]),
+            Some(message(body.as_bytes())),
+            Vec::new(),
+            None,
+            None,
+        );
+        record.request.headers = vec![HeaderRecord {
+            name: "Cookie".to_string(),
+            value: cookie.to_string(),
+        }];
+        let id = record.id;
+        async move {
+            store.insert(record).await;
+            id
+        }
+    };
+    let saved = browsed(1001, &first, 29).await;
+    fixture.save_sign_in(saved, "alice").await;
+    let (attack, control) = (browsed(1002, &old, 19).await, browsed(1001, &old, 18).await);
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&agent, finding).await.unwrap();
+    let newer = browsed(1001, &new, 0).await;
+    fixture.save_sign_in(newer, "alice").await;
+
+    *fixture.toy.alice.lock().unwrap() = String::leak(new.clone());
+    for (shop, says) in [(Shop::Open, "Still there"), (Shop::Repaired, "Gone (403)")] {
+        fixture.shop_is(shop);
+        let told = fixture.retest(None, id, "").await.unwrap();
+        assert_eq!(
+            (&told["says"], &told["sign_in"]),
+            (&json!(says), &json!("alice"))
+        );
+        assert!(fixture.seen().iter().all(|(.., cookie)| *cookie == new));
+    }
+}
+
 // The same once the account has newer values, which its browser gets by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_that_went_to_another_account_is_not_taken_for_an_older_token() {
