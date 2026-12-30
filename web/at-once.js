@@ -6,6 +6,7 @@
   "use strict";
   // Two looks before the requests and one after them.
   const FIRST = 20, MOST = 50, LOOKS = 3;
+  const STOPPING = "Stopping…";
 
   const list = (words) => words.join(" and ");
 
@@ -51,6 +52,13 @@
     backdrop.addEventListener("click", (event) => {
       if (event.target === backdrop && body.querySelector('[aria-busy="true"]')) event.stopImmediatePropagation();
     });
+    // The first Escape is its Stop too, and the next one closes.
+    backdrop.addEventListener("keydown", (event) => {
+      const runs = body.querySelector('[aria-busy="true"]');
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || !runs || runs.textContent === STOPPING) return;
+      event.preventDefault();
+      [...footer.children].find((it) => it.textContent === "Stop").click();
+    });
     // Follows the number of requests in the windows whose requests can write.
     const warning = () => element("span", "recon-warning", " This can change data.");
     return { backdrop, form, body, footer, element, button, warning };
@@ -90,7 +98,7 @@
     // Said again until the answer comes: the server may not know the run yet.
     const stop = () => {
       method = "POST";
-      says.textContent = "Stopping…";
+      says.textContent = STOPPING;
       look();
     };
     return { answer, stop };

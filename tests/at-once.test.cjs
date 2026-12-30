@@ -213,6 +213,29 @@ test("a click beside the window of a check that runs does not reach what closes 
   assert.equal(held, 1, "what it had found was lost");
 });
 
+test("the first Escape of a check that runs is its Stop, and the next one closes", () => {
+  const { backdrop, body, footer } = frame({ createElement: (tag) => new Node(tag) }, "Check inputs");
+  const runs = { textContent: "12 of at most 40 requests" };
+  let busy = null, stops = 0;
+  body.querySelector = () => busy;
+  footer.append({ textContent: "Stop", click() { stops += 1; runs.textContent = "Stopping…"; } }, { textContent: "Check" });
+  // Whether the page still hears of it, which closes the window.
+  const press = (key, more = {}) => {
+    const event = { key, defaultPrevented: false, preventDefault() { event.defaultPrevented = true; }, ...more };
+    backdrop.listeners.keydown?.(event);
+    return !event.defaultPrevented;
+  };
+  assert.equal(press("Escape"), true, "nothing runs yet");
+  busy = runs;
+  assert.equal(press("Tab"), true);
+  assert.equal(press("Escape", { isComposing: true }), true);
+  assert.equal(stops, 0);
+  assert.equal(press("Escape"), false);
+  assert.equal(stops, 1, "what it had found was lost");
+  assert.equal(press("Escape"), true, "a server that says nothing would keep the window open");
+  assert.equal(stops, 1);
+});
+
 test("what the server refuses is said, and can be sent again", async () => {
   const it = dialog(one, () => ({ ok: false, text: async () => "This request has no host." }));
   await it.submit();
