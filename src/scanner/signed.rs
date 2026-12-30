@@ -3,7 +3,11 @@
 //! by design, so one counts for what it allows beyond that: a whole container
 //! of Azure, a life of years, any name for a file, or another file than its own.
 
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::LazyLock,
+};
 
 use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
@@ -188,9 +192,13 @@ fn another_file(
     signature: usize,
     links: &mut Vec<Url>,
 ) -> Option<Told> {
+    // In a table a comma ends it. A link of Azure can have one, so `link` keeps it.
     let at = link_at(body, signature);
-    let start = at.start;
-    let written = unescaped(&body[at]);
+    let comma = body[at.start..signature].rfind(",http");
+    let start = comma.map_or(at.start, |it| at.start + it + 1);
+    let end = body[signature..at.end].find(',');
+    let end = end.map_or(at.end, |it| signature + it);
+    let written = unescaped(&body[start..end]);
     let written = written.trim_end_matches('\\');
     if !written.starts_with(['/', 'h']) {
         return None;
@@ -200,9 +208,13 @@ fn another_file(
     if !is_signed_alone(&link, record.started_at) || !is_a_document(link.path()) {
         return None;
     }
+    let query = |it: &Url| {
+        let query = it.query_pairs().into_owned();
+        query.collect::<BTreeSet<_>>()
+    };
     let is_same = |it: &&Url| {
         it.origin() == link.origin()
-            && it.query() == link.query()
+            && query(it) == query(&link)
             && are_two_files(it.path(), link.path())
     };
     let Some(other) = links.iter().find(is_same) else {
@@ -444,6 +456,11 @@ mod tests {
                 let own = with("Expires=1798700000&Signature=SIGNED");
                 (own("/api/files/7/bill.pdf"), own("/api/files/8/bill.pdf"))
             },
+            // In another order, and in a table.
+            (
+                format!("{host}/o/a.pdf?exp=1798700000&sig={SIGNED}"),
+                format!("{host}/o/b.pdf?sig={SIGNED}&exp=1798700000"),
+            ),
         ] {
             for body in [
                 json!([{ "url": a }, { "url": b }]).to_string(),
@@ -466,6 +483,9 @@ mod tests {
                 assert!(!found[0].detail.contains(SIGNED), "{}", found[0].detail);
             }
         }
+        let (a, b) = both(&plain("/o/a.csv"), &plain("/o/b.csv"));
+        let table = format!("name,link,when\na,{a},2026\nb,{b},2025\n");
+        assert_eq!(listed_as("text/csv", &table).len(), 1);
         // Forms of signed links that are right, and what nobody can tell.
         let signed = |a: &str, b: &str, query: &str| {
             let query = with(query);
