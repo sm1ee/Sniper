@@ -24,6 +24,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -35,6 +37,8 @@ sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay`는 요청을 Replay 탭에 열기만 하고 보내지 않습니다. 보내는 명령은 `replay send`입니다. Fuzzer 템플릿에서는 payload로 바꿀 부분의 양쪽에 `§`를 씁니다.
 
 TCP·UDP 릴레이는 `sniper-cli tcp` 아래에 있습니다. [TCP·UDP 릴레이 가이드](../../guides/tcp-relay.md)를 참고하세요.
 
@@ -131,7 +135,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 요청 메뉴에 있는 점검도 명령으로 실행할 수 있습니다. 각 점검이 무엇을 보내고 결과가 무슨 뜻인지는 링크에 있습니다. 출력에 `says`가 있으면 결과를 문장으로 쓴 것이고, `finding`은 점검이 적은 Finding입니다.
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request): POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다. `values`의 항목마다 있는 `came`은 `reacts`, `nothing`, `unclear` 중 하나입니다. `tries`와 `addresses`에는 그 밖에 무엇이 나가는지, 요청에 든 비밀번호에 어떤 위험이 있는지, 무엇을 시도하지 않는지 나옵니다.
-- [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`에는 효과가 있었던 이름이 나오고, `came`은 `changes`, `comes_back`, `unclear` 중 하나입니다.
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`에는 효과가 있었던 이름이 나오고, `came`은 `changes`, `comes_back`, `unclear` 중 하나입니다. `from_the_cache`는 캐시가 헤더의 값을 다른 사람에게 준 요청의 행입니다.
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same)와 [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run`은 보낼 요청의 수를 셉니다.
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site)와 [`access token`](http-debugging.md#checking-the-token-of-a-request): `came`은 `found`, `not_found`, `unclear` 중 하나이고, `shown_by`는 그 결과를 보여 주는 요청입니다.
 - [`access change --as-another-site`](http-debugging.md#as-another-site): `says`가 없고 Finding을 적지 않습니다. `--dry-run`의 `goes`는 쓰기 요청이 어떻게 나가고 무엇이 빠지는지, `went`는 실제로 어떻게 나갔는지 알려 줍니다. `verdict`는 `sent`이고, `why`와 `changes`에 결과가 나옵니다.

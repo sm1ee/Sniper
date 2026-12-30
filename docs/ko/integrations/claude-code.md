@@ -52,7 +52,7 @@ SNIPER_PROXY_ADDR=127.0.0.1:18904 \
 SNIPER_DATA_DIR=/tmp/sniper-test sniper-cli --output compact session list
 ```
 
-그 디렉터리를 쓰는 인스턴스가 없으면 CLI는 `could not discover`를 출력하고 종료 코드 `6`으로 끝납니다. macOS에서 headless `sniper` 바이너리는 소스 체크아웃에서만 얻을 수 있습니다. 앱 번들에는 `sniper-desktop`과 `sniper-cli`가 들어 있습니다.
+그 디렉터리를 쓰는 인스턴스가 없으면 CLI는 `could not discover`를 출력하고 종료 코드 `6`으로 끝납니다. 설치한 Sniper에도 headless 서버가 있습니다. macOS에서는 `sniper-server`이고, 앱 안에 있으며 Homebrew로 설치하면 `PATH`에도 있습니다. Windows와 Linux에서는 `sniper`입니다.
 
 `--api http://127.0.0.1:PORT`나 같은 값의 `SNIPER_API_ADDR`을 주면 인스턴스를 찾지 않고 그 주소에 바로 연결합니다. Claude Code에 포트를 한 번 알려 주면 호출할 때마다 `--api`를 붙입니다.
 
@@ -81,7 +81,7 @@ sniper-cli --output compact capture intercept list
 sniper-cli --output compact capture intercept forward --id <uuid> --yes
 ```
 
-`intercept_scope_only`의 기본값은 `true`입니다. Scope 밖의 요청은 오류 없이 그대로 통과하므로 먼저 대상을 Scope에 넣으세요. `capture intercept off`는 UI의 스위치처럼 아직 붙잡고 있는 요청을 모두 내보냅니다.
+`intercept_scope_only`의 기본값은 `true`입니다. Scope 밖의 요청은 오류 없이 그대로 통과하므로 먼저 대상을 Scope에 넣으세요. 요청을 내보내면 다음에는 그 응답을 붙잡습니다. `capture response-intercept list`와 `capture response-intercept forward --id <uuid> --yes`로 내보내거나, 붙잡기를 끄세요. `capture intercept off --yes`는 UI의 스위치처럼 아직 붙잡고 있는 것을 모두 내보냅니다.
 
 **"그 404 요청을 다시 보내서 똑같이 나오는지 알려 줘."**
 

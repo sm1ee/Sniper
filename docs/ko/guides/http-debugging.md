@@ -14,6 +14,8 @@ Sniper는 인터셉팅 프록시입니다. 이 문서는 클라이언트가 보�
 
 Sniper는 데이터 디렉터리를 잠급니다. 같은 디렉터리로 두 번째 인스턴스를 띄우면 `another Sniper runtime is already using data dir ...` 오류를 내고 종료합니다. 아래 예시는 쓰던 세션이 아니라, 디렉터리와 포트를 따로 준 임시 인스턴스에서 실행하세요. 임시 인스턴스의 UI 주소는 `http://127.0.0.1:18901`입니다.
 
+아래 명령은 릴리스 빌드를 씁니다. 먼저 체크아웃에서 `cargo build --release --bins`를 실행하세요. 설치한 Sniper를 쓴다면 `./target/release/sniper-cli` 대신 `sniper-cli`를, `./target/release/sniper` 대신 macOS에서는 `sniper-server`, 그 밖에서는 `sniper`를 쓰세요.
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-http \
 SNIPER_UI_ADDR=127.0.0.1:18901 \
@@ -318,7 +320,7 @@ Findings 목록은 한 호스트의 같은 문제를 한 행으로 묶습니다.
 
 의미 없는 Finding은 **Hide**나 `Delete`로 숨깁니다. 목록, 개수, HTTP의 표시에서 모두 빠지며, 접힌 행에서 숨기면 묶인 항목이 전부 숨겨집니다. **Rescan**을 해도 다시 나타나지 않습니다. **⋯ ▸ Hidden**에서 숨긴 항목을 보고 **Show again**으로 되돌립니다. **Clear findings**를 누르면 숨긴 항목도 지워집니다.
 
-행 메뉴의 **Copy report**는 Finding을 버그 바운티 프로그램에 낼 Markdown으로 정리합니다. 무엇이 문제인지, 보낼 요청, 문제가 드러난 응답 부분, 마지막 Retest 결과가 들어갑니다. 접힌 행에서는 묶인 항목을 최대 100개까지 정리합니다. 이름을 보고 로그인에 쓰는 것으로 알 수 있는 값은 `[hidden]`으로 바꿉니다. 경로에서 `reset`, `verify`, `activate`, `confirm`, `password` 뒤에 오는 링크의 코드도 바꾸며, `Referer`와 `Location`에서도 같습니다. 임의 값으로 보이지 않는 코드와 다른 링크의 코드는 그대로 나옵니다. 요청과 응답에서 가린 값이 8자 이상이면 Finding의 제목과 내용에서도 가립니다. Findings에 그 응답의 파일, 비밀 값, 소스 코드, 오류, 주석, 비밀번호 폼이 올라 있으면 본문에 비밀번호가 더 있을 수 있으므로 보고서에서 본문을 뺍니다. 이때 규칙이 위치를 알면 몇 번째 줄인지 적습니다. 나머지 내용은 보내기 전에 직접 읽어 보세요.
+행 메뉴의 **Copy report**는 Finding을 버그 바운티 프로그램에 낼 Markdown으로 정리합니다. 무엇이 문제인지, 보낼 요청, 문제가 드러난 응답 부분, 마지막 Retest 결과가 들어갑니다. 대조 요청이 있는 Finding이면 그 요청과 각 요청을 누가 보냈는지도 들어갑니다. 예: "What is normal: `GET /orders/1042` as omar gets 404." 접힌 행에서는 묶인 항목을 최대 100개까지 정리합니다. 이름을 보고 로그인에 쓰는 것으로 알 수 있는 값은 `[hidden]`으로 바꿉니다. 경로에서 `reset`, `verify`, `activate`, `confirm`, `password` 뒤에 오는 링크의 코드도 바꾸며, `Referer`와 `Location`에서도 같습니다. 임의 값으로 보이지 않는 코드와 다른 링크의 코드는 그대로 나옵니다. 요청과 응답에서 가린 값이 8자 이상이면 Finding의 제목과 내용에서도 가립니다. Findings에 그 응답의 파일, 비밀 값, 소스 코드, 오류, 주석, 비밀번호 폼이 올라 있으면 본문에 비밀번호가 더 있을 수 있으므로 보고서에서 본문을 뺍니다. 이때 규칙이 위치를 알면 몇 번째 줄인지 적습니다. 나머지 내용은 보내기 전에 직접 읽어 보세요.
 
 직접 찾은 문제는 HTTP나 Replay의 요청 메뉴에서 <strong>Add finding…</strong>으로 적습니다.
 
@@ -339,7 +341,7 @@ openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 
 ## 클릭 한 번이 보낸 요청만 보기
 
-HTTP 기록에서 **⌘E**(Windows와 Linux는 **Ctrl+E**)를 누르거나 **Filter**에서 **New from now**를 체크한 다음 클릭합니다. 그 뒤에 시작한 요청만 목록에 나오고, 옆에 **Since 21:40**이 표시됩니다. 다시 누르면 그 시점부터 새로 시작하고, Esc나 ×를 누르면 끝납니다. 시점은 세션마다 따로 있고 창을 닫을 때까지 유지됩니다. CLI에서는 `capture http list --since`에 시각이나 `30s`를 줍니다.
+HTTP 기록에서 **⌘E**(Windows와 Linux는 **Ctrl+E**)를 누르거나 **Filter**에서 **New from now**를 체크한 다음 클릭합니다. 그 뒤에 시작한 요청만 목록에 나오고, 옆에 **Since 21:40**이 표시됩니다. 다시 누르면 그 시점부터 새로 시작하고, Esc나 ×를 누르면 끝납니다. 시점은 세션마다 따로 있고 창을 닫을 때까지 유지됩니다. CLI에서는 `capture http list --since`에 `30s`나 `1h`, 또는 `2026-12-30T21:40:00+09:00`처럼 시간대가 있는 시각을 줍니다.
 
 ## Scope로 거르기
 
@@ -392,7 +394,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 `replay open`과 `replay update`의 `--host`, `--port`, `--scheme`은 `Host:` 헤더를 건드리지 않고 요청이 갈 곳만 바꿉니다. `--host`를 주거나 Replay 탭의 필드에 서버를 쓰면 요청에 `Host:`가 없거나, 비어 있거나, 서버 이름이 아니어도 됩니다. `fuzzer set-template`과 Fuzzer의 요청도 같습니다.
 
-`--request-file`이나 `--stdin`으로 읽은 요청에는 스킴이 없습니다. `--scheme`이나 `--host`에 준 URL의 스킴으로 정하며, 오버라이드로 보지는 않습니다. 둘 다 없으면 포트와 관계없이 HTTPS로 보냅니다. `--host`와 `--port`가 `Host:` 헤더와 같으면 이런 요청을 `127.0.0.1`에 평문 HTTP로 보낼 수 있습니다.
+`--request-file`이나 `--stdin`으로 읽은 요청에는 스킴이 없습니다. `--scheme`이나 `--host`에 준 URL의 스킴으로 정하며, 오버라이드로 보지는 않습니다. 둘 다 없으면 포트와 관계없이 HTTPS로 보내므로, 평문 HTTP를 쓰는 로컬 서버에는 `--scheme http`를 주세요.
 
 `replay open`과 `replay update`의 `--label`은 탭에 이름을 붙입니다. 에이전트가 요청을 여러 개 보낼 때 각각 무엇을 테스트하는지 표시할 수 있습니다. 예: `replay update --tab-id <tab-id> --label "closed orders" --yes`. `--label ""`은 이름을 지웁니다. 이름만 바꾸는 명령은 저장된 WebSocket 탭에서도 동작하고, 요청을 보내지 않습니다. 연속된 공백은 하나로 줄이고 최대 80자까지 쓸 수 있습니다. `--label`을 요청이나 대상 옵션과 함께 쓰려면 HTTP 탭이어야 합니다.
 
@@ -418,7 +420,7 @@ sniper-cli replay at-once --group "checkout" --dry-run
 
 Sniper는 각 요청의 끝부분을 붙잡아 두었다가 나머지가 모두 도착하면 한꺼번에 보냅니다. HTTP/2에서는 한 연결에 마지막 프레임들을 한 번에 쓰고, HTTP/1.1에서는 연결마다 마지막 바이트를 보냅니다. 서버가 동시에 받는 HTTP/2 요청이 더 적으면 그 수만큼만 보내고 결과에 알립니다. 응답은 `18 × 200, 2 × 409`처럼 종류별로 셉니다. 하나를 누르면 그중 한 행이 HTTP에서 열립니다. 10초를 기다린 끝부분은 다른 요청을 더 기다리지 않고 나갑니다.
 
-응답만으로는 경쟁 상태(race condition)를 알 수 없습니다. 한 번만 세는 좋아요라면 200이 스무 번 와도 정상입니다. **Look at**은 잔액처럼 요청의 결과를 보여 주는 GET이나 GraphQL 쿼리입니다. 요청을 보내기 전에 두 번, 보내고 2초 뒤에 한 번 조회하며, 조회한 내용이 결과에 나옵니다. 예: `10 of 10 gave 200. balance: 100 → -500.` 처음 두 조회 사이에 달라진 것은 빼지만, 숫자는 `stock: 497 → 96, by itself -1 each time`처럼 보여 줍니다. 캐시에서 온 페이지는 **Unclear**입니다. Sniper는 몇 번이 맞는지 모르므로 판정하지 않습니다. 기본으로 고르는 것은 요청을 보내는 계정의 GET 가운데 같은 경로나 한 단계 위 경로의 최신 요청입니다. **None**을 고르면 조회 없이 요청만 나갑니다. 첫 조회가 실패하면 요청을 하나도 보내지 않습니다. `--dry-run`은 조회할 수 있는 요청을 보여 줍니다.
+응답만으로는 경쟁 상태(race condition)를 알 수 없습니다. 한 번만 세는 좋아요라면 200이 스무 번 와도 정상입니다. **Look at**은 잔액처럼 요청의 결과를 보여 주는 GET이나 GraphQL 쿼리입니다. 쿠키나 다른 로그인 정보가 있고 2xx를 받은, 캡처된 요청이어야 합니다. 요청을 보내기 전에 두 번, 보내고 2초 뒤에 한 번 조회하며, 조회한 내용이 결과에 나옵니다. 예: `10 of 10 gave 200. balance: 100 → -500.` 처음 두 조회 사이에 달라진 것은 빼지만, 숫자는 `stock: 497 → 96, by itself -1 each time`처럼 보여 줍니다. 캐시에서 온 페이지는 **Unclear**입니다. Sniper는 몇 번이 맞는지 모르므로 판정하지 않습니다. 기본으로 고르는 것은 요청을 보내는 계정의 GET 가운데 같은 경로나 한 단계 위 경로의 최신 요청입니다. **None**을 고르면 조회 없이 요청만 나갑니다. 첫 조회가 실패하면 요청을 하나도 보내지 않습니다. `--dry-run`은 조회할 수 있는 요청을 보여 줍니다.
 
 ### 다른 사용자로 보내기
 
@@ -427,6 +429,10 @@ Sniper는 각 요청의 끝부분을 붙잡아 두었다가 나머지가 모두 
 Replay의 Pretty나 Raw에서 요청을 우클릭하면 **Sign in as**에 그 호스트용으로 저장한 이름이 나옵니다. **Signed out**은 쿠키와 로그인 헤더를 뺍니다. WebSocket 탭에서는 **Connect** 옆 메뉴에 있고, 핸드셰이크에 적용됩니다. 응답 위에 `user B looks signed out`이 나오면 그 세션의 브라우저에서 다시 로그인하고 **Update**를 누르세요. Sniper는 로그인 정보를 저장한 호스트로 가는 요청에만 넣습니다. 값은 세션 폴더에 있고 세션을 지우면 함께 지워집니다.
 
 계정이 적힌 토큰(JWT)을 쓰는 로그인은 그 세션의 브라우저를 저절로 따라갑니다. 브라우저가 새 토큰을 받으면 Sniper가 그다음에 로그인 정보를 넣는 요청부터 새 토큰을 씁니다. Fuzzer 공격이나 점검이 진행 중일 때도 같습니다. 그 밖의 로그인과 직접 고쳐 쓴 값은 사용자가 바꿀 때까지 그대로입니다.
+
+오래된 GET이나 HEAD를 점검하면 같은 계정의 가장 새로운 토큰으로 보내고, 대화 상자에 그 로그인의 이름이 나옵니다. 이전 토큰을 발급한 응답이 HTTP에 있어야 합니다. **Retest**도 Finding의 토큰이 만료되었고 대조 요청이 같은 토큰으로 로그인한 것이면 이렇게 하며, 결과에 `with a newer token`이 나옵니다. 나머지는 모두 캡처한 그대로 보냅니다. 데이터를 쓰거나 로그아웃하는 요청, 시도해 본 토큰, 토큰에 관한 Finding, 주소에도 토큰이 있는 요청이 그렇습니다. 점검이 로그아웃 상태로 끝났는데 HTTP에 더 새로운 로그인이 있고 같은 계정인지 Sniper가 알 수 없으면, 그 요청을 알려 줍니다. 누구의 것인지 확인한 다음 **Update**를 누르세요.
+
+Entra ID나 Keycloak의 토큰처럼 매번 새로 바뀌는 값이 든 토큰은 같은 계정의 것인지 알 수 없습니다. 이런 토큰이 있는 오래된 요청은 캡처한 그대로 나가고, 더 새로운 토큰이 있다고 알려 주지도 않습니다. 저장한 로그인으로 요청을 보낸 다음 그 요청을 점검하세요.
 
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
@@ -460,7 +466,7 @@ Scope 안의 호스트로 가는 GET, HEAD, GraphQL 쿼리를 보냅니다. 엔�
 
 소유자로 보낸 두 응답 사이에서 달라진 것은 세지 않습니다. 칸을 누르면 소유자와 그 계정의 응답이 달라진 곳과 함께 나옵니다.
 
-어떤 계정이 **Same**이면 행이 강조됩니다. 다만 로그아웃 상태로도 데이터를 받으면 강조되지 않습니다. 강조된 행은 단서일 뿐이며, 모든 사용자에게 보여 주려는 데이터일 수도 있습니다. 로그아웃 상태도 **Same**이거나 거의 같으면 공개 페이지입니다. **Owner** 열에 이름이 없으면 누구의 데이터인지 확인하세요. 함께 체크한 계정의 것일 수 있습니다. 소유자가 로그아웃된 것으로 보이거나 2xx를 받지 못하면 다른 계정으로도, 로그아웃 상태로도 보내지 않습니다.
+어떤 계정이 **Same**이면 행이 강조됩니다. 다만 로그아웃 상태로도 데이터를 받으면 강조되지 않습니다. 강조된 행은 단서일 뿐이며, 모든 사용자에게 보여 주려는 데이터일 수도 있습니다. 로그아웃 상태도 **Same**이거나 거의 같으면 공개 페이지입니다. **Owner** 열에 이름이 없으면 누구의 데이터인지 확인하세요. 함께 체크한 계정의 것일 수 있습니다. 소유자가 로그아웃된 것으로 보이거나 2xx를 받지 못하면 다른 계정으로도, 로그아웃 상태로도 보내지 않습니다. 강조된 행이 맨 앞에 나오고, 그중에서도 계정이 좀처럼 받지 못하는 데이터가 먼저 나옵니다. 동료 계정은 거의 모든 곳에서 같은 데이터를 받기 때문입니다.
 
 세션마다 최근 확인 20개를 보관하며, 엔드포인트가 모두 합쳐 5,000개를 넘으면 더 적게 보관합니다. 여기와 아래의 점검이 보낸 요청은 모두 HTTP 기록에 남습니다.
 
@@ -544,6 +550,8 @@ sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
 sniper-cli access change --tab-id <tab-id> --as-another-site --yes
 ```
 
+`--look`이 없으면 요청이 바꾸는 대상을 보여 주는 캡처된 GET을 씁니다. HTTP에 그런 GET이 없으면 아무것도 보내지 않습니다. 브라우저에서 그 페이지를 먼저 열거나 다른 GET을 지정하세요.
+
 <a id="trying-ways-around-a-403"></a>
 ### 403을 우회할 수 있는지 확인하기
 
@@ -626,6 +634,8 @@ sniper-cli access other-site --request 12 --yes
 
 공개 키는 HTTP 기록에 있는 그 사이트나 발급자(issuer)의 JWKS, 인증서, PEM에서 가져옵니다. 공개 키를 시도하지 않았다고 결과에 나오면 발급자의 JWKS처럼 키가 있는 주소를 연 다음 다시 점검하세요.
 
+점검은 요청 하나만 확인하며, 같은 호스트라도 폴더가 다르면 토큰을 검증하는 곳이 다를 수 있습니다. HTTP에 같은 계정의 토큰을 쓰는 다른 폴더가 있으면 결과 아래에 최대 세 개까지 나옵니다. 예: `The same token also signs in /api/v1 (12 requests). Not checked there.` 누르면 그 요청 가운데 하나가 열립니다.
+
 다음은 하지 않습니다.
 
 - 다른 사람 이름의 토큰은 보내지 않습니다. 서명을 확인하지 않는 앱이 그 계정을 만들거나 바꿀 수 있기 때문입니다.
@@ -651,7 +661,7 @@ sniper-cli access token --request 12 --yes
 
 **Check**를 누르기 전에 다음을 확인하세요.
 
-- **데이터가 바뀔 수 있습니다.** POST, PUT, PATCH, DELETE는 요청마다 데이터를 바꿀 수 있습니다.
+- **데이터가 바뀔 수 있습니다.** POST, PUT, PATCH, DELETE는 요청마다 데이터를 바꿀 수 있습니다. 새로 만들어진 것은 서버에 그대로 남으며, 201을 받은 응답이 몇 개인지 결과에 나옵니다.
 - **계정이 잠길 수 있습니다.** 요청에 든 비밀번호, PIN, 코드는 캡처한 그대로 몇 번이고 다시 나가며, 지금은 틀린 값일 수 있습니다.
 - 로그인 요청을 점검하면 값을 바꿔 보내는 요청은 모두 실패한 로그인이 됩니다. IP 주소별로 실패를 세는 서버는 비밀번호가 맞아도 사용자의 IP 주소를 차단할 수 있습니다.
 
@@ -699,7 +709,7 @@ sniper-cli access token --request 12 --yes
 
 429나 503을 받거나 요청 세 개가 연달아 응답을 받지 못하면 점검을 멈춥니다. **Stop**을 누르면 그때까지 찾은 파일, 리다이렉트, 헤더만 **Findings**에 들어갑니다.
 
-**Retest**는 비교한 두 응답의 상태 코드가 달랐던 경우와 템플릿, 파일, 리다이렉트, 헤더에 쓸 수 있습니다. 나머지는 <strong>Check inputs…</strong>를 다시 고르세요. POST는 문제가 나타난 요청만 한 번 보냅니다. 그래서 **Gone**이어도 세션이 끝났는데 응답이 캡처한 것과 비슷할 뿐일 수 있고, **Still there**여도 서버가 매번 실패하는 것일 수 있습니다.
+**Retest**는 비교한 두 응답의 상태 코드가 달랐던 경우와 템플릿, 파일, 리다이렉트, 헤더에 쓸 수 있습니다. 나머지는 <strong>Check inputs…</strong>를 다시 고르세요. POST는 문제가 나타난 요청만 한 번 보냅니다. 그래서 **Gone**이어도 세션이 끝났는데 응답이 캡처한 것과 비슷할 뿐일 수 있고, **Still there**여도 서버가 매번 같은 응답으로 실패하는 것일 수 있습니다.
 
 `sniper-cli`에서 `--yes`는 비밀번호가 다시 나가도 된다는 뜻이기도 합니다. 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다. 에이전트는 GET과 HEAD만 점검할 수 있습니다.
 
@@ -763,7 +773,7 @@ OAST가 켜져 있을 때(**Capture ▸ Settings ▸ OAST**) Replay나 Fuzzer에
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact session switch --id <id> --yes
 ```
 
-데이터 디렉터리에는 `certificates/`, `sessions/`, `runtime-state.json`, `startup-settings.json`, `ui-settings.json`이 있습니다. 세션 디렉터리마다 `snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`, `transactions.ndjson`, `transactions.meta.ndjson`과 `.journal` 파일 두 개가 있습니다. Sniper는 `transactions.ndjson`에서 바이트 오프셋으로 본문을 읽으므로 실행 중에는 이 파일들을 고치지 마세요.
+데이터 디렉터리에는 `certificates/`, `sessions/`, `runtime-state.json`, `startup-settings.json`, `ui-settings.json`이 있습니다. 세션 디렉터리마다 `snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`, `transactions.ndjson`, `transactions.meta.ndjson`과 `.journal` 파일 두 개가 있습니다. 해당 기능을 쓰면 저장한 로그인은 `sign-ins.json`에, Agent 패널의 대화는 `agent.json`에, 릴레이한 연결은 `tcp-history/`에 있습니다. Sniper는 `transactions.ndjson`에서 바이트 오프셋으로 본문을 읽으므로 실행 중에는 이 파일들을 고치지 마세요.
 
 ## CLI가 돌려주는 데이터
 
@@ -771,7 +781,7 @@ OAST가 켜져 있을 때(**Capture ▸ Settings ▸ OAST**) Replay나 Fuzzer에
 
 로컬 API는 기본값인 루프백에서 인증하지 않으므로, 같은 사용자로 실행되는 모든 프로세스가 캡처를 읽을 수 있습니다. `SNIPER_UI_ADDR`을 루프백이 아닌 주소로 지정하면 다른 호스트의 클라이언트에는 Sniper가 시작할 때 출력하는 일회성 부트스트랩 토큰이 필요합니다.
 
-`--api`가 없으면 `sniper-cli`는 기본 데이터 디렉터리의 `runtime-state.json`에 적힌 인스턴스에 연결합니다. 직접 띄운 인스턴스가 아닐 수 있으므로, 여러 개를 실행할 때는 `--api`를 지정하세요.
+`--api`가 없으면 `sniper-cli`는 데이터 디렉터리의 `runtime-state.json`에 적힌 인스턴스에 연결합니다. 데이터 디렉터리는 `$SNIPER_DATA_DIR`이고, 이 변수가 없으면 기본 디렉터리입니다. 기본 디렉터리의 인스턴스는 직접 띄운 것이 아닐 수 있으므로, 여러 개를 실행할 때는 `--api`를 지정하세요.
 
 ## 하지 않는 일
 
