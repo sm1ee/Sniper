@@ -3851,6 +3851,13 @@ a.secondary-action {
   max-width: none;
 }
 
+/* The names of the filters are in the tooltip, and in the Filter dialog. */
+.filter-short { display: none; }
+@container workspace (max-width: 1100px) {
+  .filter-names { display: none; }
+  .filter-short { display: inline; }
+}
+
 .filter-facts {
   display: flex;
   flex: 0 1 clamp(170px, 24cqi, 360px);

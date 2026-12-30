@@ -135,3 +135,7 @@ test("an open inspector hides only the panes it covers, and the Map's packets ha
   assert.equal(hiding.length, 1);
   assert.match(hiding[0].selectors[0], /^\.lower-workbench:has\(> \.inspector-column\):not\(\.inspector-collapsed\)/);
 });
+
+test("the count of HTTP is not cut in a narrow centre, where the filters have no names", () => {
+  assert.match(css, /\.filter-short \{ display: none; \}\s*@container workspace \(max-width: 1100px\) \{\s*\.filter-names \{ display: none; \}\s*\.filter-short \{ display: inline; \}/);
+});

@@ -81,7 +81,7 @@ test("the list says nothing until its first page is here", () => {
   f.state.items = [];
   f.state.historyPaging = { querySignature: "", total: 0, filteredTotal: null, hiddenConnectTotal: null, fullyLoaded: false, loading: true, hasMore: true };
   assert.equal(f.render(), "");
-  assert.equal(f.els.historyMeta.textContent, "Loading requests… · hiding browser requests, png, ico +8");
+  assert.equal(f.els.historyMeta.title, "Loading requests… · hiding browser requests, png, ico +8");
 });
 
 // It used to read "Filter settings: 1 loaded item visible | 1 CONNECT tunnel
@@ -89,20 +89,29 @@ test("the list says nothing until its first page is here", () => {
 test("the filter summary is the match count and what the filter dialog hides", () => {
   const f = fixture();
   f.render();
-  assert.equal(f.els.historyMeta.textContent, "1 request · hiding browser requests, png, ico +8");
+  assert.equal(f.els.historyMeta.title, "1 request · hiding browser requests, png, ico +8");
+  // One of the two is in sight, by the width of the centre.
+  assert.equal(f.els.historyMeta.innerHTML, '1 request · <span class="filter-names">hiding browser requests, png, ico +8</span><span class="filter-short">filtered</span>');
   f.state.filterSettings.hideBrowserRequests = false;
   f.render();
-  assert.equal(f.els.historyMeta.textContent, "1 request · hiding png, ico, css +7");
+  assert.equal(f.els.historyMeta.title, "1 request · hiding png, ico, css +7");
   f.state.filterSettings.hideWithoutResponses = true;
   f.state.filterSettings.hiddenExtensions = "";
   f.state.method = "GET";
   f.state.historyPaging = { ...f.state.historyPaging, filteredTotal: null, fullyLoaded: false, hasMore: true };
   f.render();
   // The method has its own control beside the summary; more rows load on scroll.
-  assert.equal(f.els.historyMeta.textContent, "1+ requests · responses only");
+  assert.equal(f.els.historyMeta.title, "1+ requests · responses only");
+  f.state.filterSettings = { ...f.state.filterSettings, hideWithoutResponses: false, searchTerm: "<img>" };
+  f.render();
+  assert.match(f.els.historyMeta.innerHTML, /with "&lt;img&gt;"|with &quot;&lt;img&gt;&quot;/, "what is searched for is no markup");
+  f.state.filterSettings = { ...f.state.filterSettings, searchTerm: "" };
+  f.render();
+  assert.equal(f.els.historyMeta.innerHTML, "1+ requests");
+  f.state.filterSettings.hideWithoutResponses = true;
   f.state.items = [];
   f.render();
-  assert.equal(f.els.historyMeta.textContent, "Loading requests… · responses only");
+  assert.equal(f.els.historyMeta.title, "Loading requests… · responses only");
 });
 
 test("what the browser sent by itself is listed only when the filter shows it", () => {

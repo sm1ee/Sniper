@@ -17057,12 +17057,13 @@ function renderHistory(options = {}) {
   const exact = isKnownCount(paging.filteredTotal);
   const count = exact ? paging.filteredTotal : visibleEntries.length;
   const more = !exact && !paging.fullyLoaded;
-  const summary = [
+  const [counted, ...hides] = [
     more && !count ? "Loading requests…" : `${count.toLocaleString()}${more ? "+" : ""} request${count === 1 && !more ? "" : "s"}`,
     ...describeHttpFilters(state.filterSettings),
-  ].join(" · ");
-  els.historyMeta.textContent = summary;
-  els.historyMeta.title = summary;
+  ];
+  // A narrow centre has the room to say that there are filters, not which.
+  els.historyMeta.innerHTML = counted + (hides.length ? ` · <span class="filter-names">${escapeHtml(hides.join(" · "))}</span><span class="filter-short">filtered</span>` : "");
+  els.historyMeta.title = [counted, ...hides].join(" · ");
   const since = historySince();
   els.historySince?.classList.toggle("hidden", !since);
   if (since) {
