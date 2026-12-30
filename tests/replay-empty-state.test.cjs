@@ -38,3 +38,17 @@ test("with no tabs, Replay shows how to start one and creates none", () => {
     assert.equal(input.attributes["aria-invalid"], "false");
   }
 });
+
+// New tab goes with the empty state, and the keys went nowhere from there.
+test("a new tab takes the focus to its request", () => {
+  const calls = [];
+  const state = { replayTabs: [], activeReplayTabId: null };
+  const c = loadFunctions(["openBlankReplayTab"], {
+    state, preserveActiveHttpReplayDraftBeforeNavigation: () => true, getActiveReplayTab: () => null, createReplayTab: () => ({ id: "t1" }),
+    setActiveTool: () => calls.push("tool"), scheduleWorkspaceStateSave() {}, renderToolPanels: () => calls.push("drawn"),
+    goOnHere: () => calls.push("goes on"),
+  });
+  c.openBlankReplayTab();
+  assert.equal(state.activeReplayTabId, "t1");
+  assert.deepEqual(calls, ["tool", "drawn", "goes on"]);
+});

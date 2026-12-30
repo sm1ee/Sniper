@@ -29025,6 +29025,8 @@ function openBlankReplayTab() {
   setActiveTool("replay");
   scheduleWorkspaceStateSave();
   renderToolPanels();
+  // The button of the empty state went with it.
+  goOnHere();
 }
 
 function duplicateActiveReplayTab() {
