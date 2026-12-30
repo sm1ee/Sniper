@@ -55,11 +55,13 @@ flowchart LR
 - `src/fuzzer.rs`、`src/websocket.rs`：ペイロードFuzzerエンジンとWebSocketキャプチャ。`src/fuzzer/odd.rs` は、ほかと違う応答が返った結果を見つけます。
 - `src/import.rs`、`src/import/`：ユーザーがセッションに取り込むファイル。HARファイルやBurpのSave itemsのリクエストは、キャプチャしたものとしてストアに入ります。API定義やGraphQLスキーマのエンドポイントは、まだ呼ばれていないものの一覧に入ります。
 - `src/access.rs`、`src/access/`、`web/access.js`：Check access。`plan.rs` がエンドポイントごとにリクエストを1件選び、`access.rs` が各アカウントとして送信し、`verdict.rs` が `response_changes.rs` を使ってレスポンスを判定します。`cache.rs` は、キャッシュが保存しそうなランダムなアドレスへ所有者として送り、次にサインアウト状態で、同じアドレスと所有者が一度も使っていないアドレスへ送ります。
-- `src/access/change.rs`、`web/check-change.js`：ReplayのCheck change。所有者として2回確認し、別のアカウントとして1回書き込み、もう一度確認します。書き込みが反映されたかは、書き込みへの応答ではなく、所有者に返る内容で判定します。
+- `src/access/change.rs`、`web/check-change.js`：ReplayのCheck change。所有者として2回確認し、別のアカウントとして1回書き込み、もう一度確認します。書き込みが反映されたかは、書き込みへの応答ではなく、所有者に返る内容で判定します。`src/access/change/also.rs` は、ロールのように、確認した内容にはあって書き込みにはないフィールドも書き込みに加え、判定の対象をそのフィールドだけにします。`src/access/change/forged.rs` は、別のサイトのページがブラウザに送らせる形で書き込みを送ります。この場合は判定を出さず、書き込みへの応答、変わった内容、そのようなページが知っておく必要があるものを示します。
 - `src/access/around.rs`、`web/around.js`：Try ways around。拒否されたGETのパスの書き方を変えて送り、存在しないパスも同じ書き方で送ります。両者で返る内容が違う場合だけ、迂回できたと見なします。
-- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。リクエストの各値に記号を1つ付けたものと2つ付けたものを送ります。この2つで応答が変わるのは、記号をただのテキストとして扱っていない場合だけです。OASTがオンなら、アドレスになりうる値をOASTサーバーのアドレスに置き換えたものも送り、サーバーがそこへ接続したかをコールバックで確かめます。
+- `src/access/other_site.rs`、`web/other-site.js`：Try as another site。サインイン状態のリクエストを、別のサイトのページから送られる形で送ります。応答が許可するオリジン、Cookieの `Set-Cookie`、サインアウト状態での応答を合わせて、そのようなページがデータを取得できるかを判断します。
+- `src/access/token.rs`、`web/check-token.js`：Check token。JWTでサインインしているGETを、誰も署名していないトークンで送ります。受け付けられたトークンを有効とするのは、トークンなしではその応答が返らず、壊れたトークンかトークンなしが拒否される場合だけです。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。リクエストの各値に記号を1つ付けたものと2つ付けたものを送ります。この2つで応答が変わるのは、記号をただのテキストとして扱っていない場合だけです。リクエストに含まれるパスワードやコードは、同意を得てから、キャプチャしたままの値で送ります。元のリクエストにキャプチャしたものと違う応答が返ると、検査は終わります。値がパスとして読まれている場合は `/etc/passwd` を要求し、応答に入ったそのファイルを証拠とします。データを変える可能性があるリクエストでは、何からも変更されない `/proc/version` を使います。サインインでは、`{"$eq":"bob"}` のような演算子を、どのデータベースも知らない演算子と比べて判断します。応答の移動先が値になっている場合は、ブラウザが別のホストへ移動することを証拠とします。ヘッダーに値が入っている場合は、改行で新しいヘッダーができることを証拠とします。OASTがオンなら、アドレスになりうる値をOASTサーバーのアドレスに置き換えたものも送り、サーバーがそこへ接続したかをコールバックで確かめます。
 - `src/access/params.rs`：Guess parameters。Check inputsのダイアログを使います。1件のリクエストに多くの名前を入れて送り、応答が変わったグループを、名前が1つ残るまで半分に分けていきます。架空の名前とも比べ、どんな名前でも同じ結果になるわけではないことを確かめます。
-- `src/at_once.rs`、`web/at-once.js`：ReplayのSend at once。各リクエストはReplayと同じ経路で送ります。同梱のreqwestに加えたフックが、ほかのリクエストがそろうまで末尾を止めておきます。
+- `src/at_once.rs`、`web/at-once.js`：ReplayのSend at once。各リクエストはReplayと同じ経路で送ります。同梱のreqwestに加えたフックが、ほかのリクエストがそろうまで末尾を止めておきます。`src/access/change/at_once.rs` は、送信の前後にページを確認し、何が変わったかを示します。
 - `src/report.rs`：検出結果のMarkdown出力。Findingsのメニュー、`sniper-cli`、エージェントが使います。
 - `src/response_changes.rs`、`web/replay-changes.js`：2つのレスポンスの違い。ReplayのChangesボタン、`sniper-cli`、エージェントが同じ関数を使います。ウィンドウ側は、表示中のテキストで変更箇所の位置を探すだけです。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP・UDPリレー。各セッションのリスナーがループバック（または許可された端末向けには全インターフェース）で1つのターゲットへ中継し、SniperのCAによるTLS復号にも対応します。HTTPを運ばないCONNECTトンネル（TLSなら復号したもの）とパススルートンネルを、プロキシから引き継ぎます（`src/proxy.rs` の `serve_connect_tunnel`）。方向ごとの読み込みを有界プレビュー付きで記録し、Interceptのために読み込み範囲を保留し、会話をリプレイします。記録は接続ごとに1件で、セッション配下の `tcp-history/` に保存します。
