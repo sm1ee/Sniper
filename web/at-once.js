@@ -48,6 +48,8 @@
     header.append(element("h2", "", title));
     form.append(header, body, footer);
     backdrop.append(form);
+    // It has the focus after a click on what can have none, so that it hears Escape.
+    backdrop.tabIndex = -1;
     // A run ends by Stop: a stray click closed the window and lost what it had found.
     backdrop.addEventListener("click", (event) => {
       if (event.target === backdrop && body.querySelector('[aria-busy="true"]')) event.stopImmediatePropagation();

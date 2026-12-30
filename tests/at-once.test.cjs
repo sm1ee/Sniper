@@ -215,6 +215,7 @@ test("a click beside the window of a check that runs does not reach what closes 
 
 test("the first Escape of a check that runs is its Stop, and the next one closes", () => {
   const { backdrop, body, footer } = frame({ createElement: (tag) => new Node(tag) }, "Check inputs");
+  assert.equal(backdrop.tabIndex, -1, "a click on its text gave the focus to the page, which heard Escape instead");
   const runs = { textContent: "12 of at most 40 requests" };
   let busy = null, stops = 0;
   body.querySelector = () => busy;
