@@ -1265,6 +1265,9 @@ indica cuántos nombres y cuántas peticiones salen.
   `debug` e `is_admin`, salen también con `1` y `true`.
 - **Headers** tiene unos 100 que leen servidores y frameworks, como
   `X-Forwarded-Host`. Ninguna caché guarda las respuestas para otros.
+- Un valor de la query que es una lista de campos, como `expand=tags,uploader`,
+  sale también con hasta 30 campos más de la respuesta JSON capturada. El
+  diálogo indica en cuál.
 - Quedan fuera los nombres que sirven para iniciar sesión y los que indican qué
   hacer, como `delete`.
 
@@ -1280,10 +1283,17 @@ petición aparte, no hace nada. Su línea abre la petición en el historial HTTP
 - `include_deleted changes the answer`, o `debug=1 changes the answer`.
 - `lang comes back in the page`: su valor aparece en la página, así que mira
   cómo está escapado.
+- `expand also takes owner: password_hash, totp_secret and 4 more fields`: la
+  respuesta tiene estos campos cuando la lista incluye también `owner`. Los
+  valores están en la petición que abre la línea.
+- `X-Forwarded-Prefix comes back in the page, and the cache gives that page to
+  others`: si las respuestas muestran una caché, la cabecera sale una vez más a
+  una dirección con un nombre aleatorio. Después se pide esa dirección sin
+  sesión y sin la cabecera, y la caché aun así respondió con el valor.
 
 **Findings** tiene un hallazgo Info con todos los nombres de la query y otro con
-los de las cabeceras. Una ejecución posterior que no se haya detenido reemplaza
-el de su tipo.
+los de las cabeceras. Una página que una caché da a otros es un hallazgo Medium
+aparte. Una ejecución posterior que no se haya detenido reemplaza los de su tipo.
 
 Qué no indica:
 
@@ -1291,7 +1301,11 @@ Qué no indica:
   puede haberlos.
 - Si la página cambia por sí sola, no se tienen en cuenta ni esa parte ni ningún
   número. Si se mantiene igual menos de la mitad, solo se compara el estado.
-- Si un servidor rechaza todo nombre que no conoce, no se puede encontrar nada.
+- Si un servidor rechaza todo nombre que no conoce, solo se pueden encontrar
+  campos para una lista.
+- Si una caché da una sola respuesta sean cuales sean los nombres de la
+  dirección, la ejecución termina, para que ningún valor se quede en ella para
+  otros.
 
 Un 429 o 503 termina la ejecución, igual que tres peticiones seguidas sin
 respuesta, o una página distinta de la de antes, como la de un firewall.

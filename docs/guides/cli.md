@@ -226,6 +226,7 @@ and what its results mean. Where an answer has `says`, that is the result in wor
   what a password in it risks and what is not tried.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values` has the
   names that did something, and `came` is `changes`, `comes_back` or `unclear`.
+  `from_the_cache` is the row where a cache gave the value of a header to others.
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) and
   [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run` counts what
   they send.

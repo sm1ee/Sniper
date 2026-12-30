@@ -712,6 +712,7 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 - **Query** 先尝试本会话从该站点得知的名称，然后是应用中常见的约 1,450 个名称。`debug`、`is_admin` 等 32 个开关型参数还会以 `1` 和 `true` 发送。
 - **Headers** 尝试服务器和框架会读取的约 100 个请求头，例如 `X-Forwarded-Host`。缓存不会把这些响应留给其他人。
+- 如果查询参数的值是字段列表，例如 `expand=tags,uploader`，还会加上已捕获 JSON 响应中的其他字段（最多 30 个）发送。对话框会说明加到哪个参数。
 - 用于登录的名称，以及 `delete` 这类表示操作的名称，都不会发送。
 
 一个请求带上许多名称，每个名称都有一个随机值，例如 `7-k3f0a9c41b7d2e85`。应用可能会为你的账号保存 `lang` 或 `per_page` 这类参数的值。请求中的密码、PIN 或验证码每次都会发送，可能锁定账号，与 [Check inputs](#checking-the-values-of-a-request) 相同。
@@ -720,14 +721,17 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 - `include_deleted changes the answer`，或 `debug=1 changes the answer`。
 - `lang comes back in the page`：它的值出现在页面中，请查看该值是如何转义的。
+- `expand also takes owner: password_hash, totp_secret and 4 more fields`：列表中加上 `owner` 后，响应会出现这些字段。它们的值在点击该行打开的请求中。
+- `X-Forwarded-Prefix comes back in the page, and the cache gives that page to others`：如果响应显示有缓存，会把该请求头再发送一次，地址中带有随机名称；然后在未登录状态下不带该请求头请求同一地址，而缓存仍返回了含有该值的页面。
 
-**Findings** 中有一条 Info 发现项列出查询参数的全部名称，另有一条列出请求头的名称。以后再次运行时，只要没有中途停止，新结果就会替换同类的那一条。
+**Findings** 中有一条 Info 发现项列出查询参数的全部名称，另有一条列出请求头的名称。缓存会给其他人的页面另有一条 Medium 发现项。以后再次运行时，只要没有中途停止，新结果就会替换同类的那一条。
 
 它无法判断的情况：
 
 - 只有放在一起才有效果的名称不会列出。可能有这样的名称时，结果会说明。
 - 如果页面会自行变化，变化的部分和所有数字都不计入比较。如果页面中保持不变的部分不到一半，就只比较状态码。
-- 如果服务器拒绝所有不认识的名称，则什么也找不到。
+- 如果服务器拒绝所有不认识的名称，则只能找到可加入列表的字段。
+- 如果无论地址中有什么名称，缓存都返回同一个响应，运行就会结束，以免发送的值留在缓存中给其他人。
 
 收到 429 或 503 时运行结束；连续三个请求没有响应，或得到的页面与之前不同（例如防火墙返回的页面）时，也会结束。
 

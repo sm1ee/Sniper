@@ -1158,6 +1158,8 @@ to be in Scope. The dialog says how many names and requests go out.
   often have. 32 flags, such as `debug` and `is_admin`, go out with `1` and `true` too.
 - **Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
   No cache keeps the answers for others.
+- A value of the query that is a list of fields, such as `expand=tags,uploader`, also goes
+  out with up to 30 other fields of the captured JSON answer. The dialog says for which.
 - Names that sign in are left out, and so are those that say what to do, such as `delete`.
 
 Many names go out in one request, each with a random value such as `7-k3f0a9c41b7d2e85`.
@@ -1171,9 +1173,17 @@ Its line opens the request in HTTP history:
 
 - `include_deleted changes the answer`, or `debug=1 changes the answer`.
 - `lang comes back in the page`: its value stands there, so look at how it is escaped.
+- `expand also takes owner: password_hash, totp_secret and 4 more fields`: the answer has
+  these fields when the list has `owner` too. The values are in the request that the line
+  opens.
+- `X-Forwarded-Prefix comes back in the page, and the cache gives that page to others`:
+  where the answers show a cache, such a header goes once more to an address with a random
+  name in it. That address is then asked for signed out and without the header, and the
+  cache still answered with the value.
 
 **Findings** has one Info finding with all the names of the query and one with those of
-headers. A later run that was not stopped replaces the one of its kind.
+headers. A page that a cache gives to others is a Medium finding of its own. A later run
+that was not stopped replaces the ones of its kind.
 
 What it does not tell:
 
@@ -1181,7 +1191,10 @@ What it does not tell:
   some.
 - Where the page changes by itself, that part and all numbers are left out. When less than
   half of it holds still, only the status is compared.
-- Where a server refuses each name that it does not know, nothing can be found.
+- Where a server refuses each name that it does not know, only fields for a list can be
+  found.
+- Where a cache gives one answer whatever names the address has, the run ends, so that no
+  value stays in it for others.
 
 A 429 or 503 ends the run, as do three requests in a row without an answer, or another
 page than before, such as that of a firewall.

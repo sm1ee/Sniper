@@ -716,6 +716,7 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 - **Query**는 이 세션이 그 사이트에서 알게 된 이름을 보내고, 그다음에 앱에 흔한 이름 약 1,450개를 보냅니다. `debug`와 `is_admin` 같은 플래그 32개는 `1`과 `true`로도 보냅니다.
 - **Headers**는 `X-Forwarded-Host`처럼 서버와 프레임워크가 읽는 헤더 약 100개를 보냅니다. 캐시가 이 응답을 저장했다가 다른 사람에게 주지는 않습니다.
+- `expand=tags,uploader`처럼 쿼리의 값이 필드 목록이면, 캡처한 JSON 응답의 다른 필드도 최대 30개까지 넣어 보냅니다. 어느 값에 넣는지 대화 상자에 나옵니다.
 - 로그인에 쓰는 이름과 `delete`처럼 동작을 뜻하는 이름은 제외합니다.
 
 한 요청에 이름을 여러 개 넣고, 이름마다 `7-k3f0a9c41b7d2e85` 같은 임의의 값을 줍니다. 앱이 `lang`이나 `per_page` 같은 이름의 값을 사용자의 계정에 저장할 수 있습니다. 요청에 든 비밀번호, PIN, 코드는 매번 나가며, [Check inputs](#checking-the-values-of-a-request)와 마찬가지로 계정을 잠글 수 있습니다.
@@ -724,14 +725,17 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 - `include_deleted changes the answer` 또는 `debug=1 changes the answer`: 응답이 달라집니다.
 - `lang comes back in the page`: 보낸 값이 페이지에 나오므로 어떻게 이스케이프되는지 확인하세요.
+- `expand also takes owner: password_hash, totp_secret and 4 more fields`: 목록에 `owner`를 넣으면 응답에 이 필드들이 나옵니다. 값은 이 줄을 눌러 열리는 요청에 있습니다.
+- `X-Forwarded-Prefix comes back in the page, and the cache gives that page to others`: 응답에 캐시의 흔적이 있으면, 이 헤더를 임의의 이름이 든 주소로 한 번 더 보냅니다. 그다음 로그아웃한 상태로 헤더 없이 같은 주소를 요청했는데, 캐시가 그 값이 든 페이지를 준 경우입니다.
 
-**Findings**에는 쿼리에서 찾은 이름을 모두 적은 Info Finding이 하나 생기고, 헤더에서 찾은 이름은 별도의 Info Finding에 적습니다. 다시 실행해서 도중에 멈추지 않으면 같은 종류의 Finding이 새 결과로 바뀝니다.
+**Findings**에는 쿼리에서 찾은 이름을 모두 적은 Info Finding이 하나 생기고, 헤더에서 찾은 이름은 별도의 Info Finding에 적습니다. 캐시가 다른 사람에게 주는 페이지는 따로 Medium Finding이 됩니다. 다시 실행해서 도중에 멈추지 않으면 같은 종류의 Finding이 새 결과로 바뀝니다.
 
 다음은 알려 주지 못합니다.
 
 - 여럿이 함께 있을 때만 효과가 있는 이름은 밝히지 못합니다. 그런 이름이 있을 수 있으면 결과에 나옵니다.
 - 페이지가 저절로 바뀌면 바뀌는 부분과 모든 숫자를 비교에서 뺍니다. 그대로인 부분이 페이지의 절반보다 적으면 상태 코드만 비교합니다.
-- 모르는 이름을 모두 거부하는 서버에서는 아무것도 찾을 수 없습니다.
+- 모르는 이름을 모두 거부하는 서버에서는 목록에 넣을 필드만 찾을 수 있습니다.
+- 주소에 어떤 이름이 있든 캐시가 같은 응답을 주면 추측을 멈춥니다. 보낸 값이 캐시에 남아 다른 사람에게 가지 않게 하기 위해서입니다.
 
 429나 503을 받거나, 요청 세 개가 연달아 응답을 받지 못하거나, 방화벽의 페이지처럼 전과 다른 페이지가 나오면 추측을 멈춥니다.
 

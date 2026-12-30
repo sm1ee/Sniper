@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use self::lists::List;
 use super::{
     around::RULE,
     cache::{asks_for_a_fresh_one, shows_a_cache},
@@ -45,6 +46,8 @@ use crate::{
     sign_ins::{looks_signed_out, put_as},
     state::AppState,
 };
+
+mod lists;
 
 /// The names, the likeliest first.
 const LIST: &str = include_str!("params.txt");
@@ -293,9 +296,14 @@ fn acts(name: &str) -> bool {
     !leads && words.iter().any(|it| ACTS.contains(&&**it))
 }
 
-/// Whether a name of the session is one to guess: a key of JSON can be somebody's
-/// address, and what an old app does by a name is not asked for.
+/// Whether a name of the session is one to guess: what an old app does by a name is not
+/// asked for.
 fn is_a_name(name: &str) -> bool {
+    is_a_word(name) && !is_secret(name, "") && !acts(name)
+}
+
+/// Whether a key of JSON is the name of a field: it can be an ID or somebody's address.
+fn is_a_word(name: &str) -> bool {
     let is_id = |it: String| it.starts_with('{');
     name.len() <= LONGEST_NAME
         && name.starts_with(|it: char| it.is_ascii_alphabetic() || it == '_')
@@ -303,8 +311,6 @@ fn is_a_name(name: &str) -> bool {
             .bytes()
             .all(|it| it.is_ascii_alphanumeric() || b"_.-".contains(&it))
         && !path_group(name).is_some_and(is_id)
-        && !is_secret(name, "")
-        && !acts(name)
 }
 
 /// What the requests and the JSON answers of a session have.
@@ -315,12 +321,12 @@ struct Seen {
     fields: HashMap<String, usize>,
 }
 
-/// The names that the site of a request has anywhere, the most common first, and
-/// those that this endpoint is known to take.
+/// The names that the site of a request has anywhere, the most common first, those that
+/// this endpoint is known to take, and the queries that it got.
 async fn of_the_session(
     session: &SessionContext,
     captured: &TransactionRecord,
-) -> (Vec<String>, HashSet<String>) {
+) -> (Vec<String>, HashSet<String>, Vec<String>) {
     let parts = |record: &TransactionRecord| {
         let path = record.path.split('#').next().unwrap_or_default();
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
@@ -339,7 +345,7 @@ async fn of_the_session(
     let rows = session.store.read_without_bodies(&ids, row).await;
     let (this, _) = parts(captured);
     let (mut known, mut seen, mut read) = (HashSet::new(), Seen::default(), Vec::new());
-    let mut endpoints = HashSet::new();
+    let (mut endpoints, mut queries) = (HashSet::new(), Vec::new());
     let names = |query: &str| {
         let pairs = url::form_urlencoded::parse(query.as_bytes());
         pairs.map(|(name, _)| name.into_owned()).collect::<Vec<_>>()
@@ -348,6 +354,7 @@ async fn of_the_session(
     for (id, (endpoint, query)) in rows.into_iter().rev().flatten() {
         if endpoint == this {
             known.extend(names(&query));
+            queries.push(query.clone());
         }
         seen.tally.add_row(Some(&query), None, "");
         if read.len() < MOST_READ && endpoints.insert(endpoint) {
@@ -379,7 +386,8 @@ async fn of_the_session(
     returned.sort_by(|(a, more), (b, less)| (less, a).cmp(&(more, b)));
     let names = sent.into_iter().map(|it| it.name);
     let names = names.chain(returned.into_iter().map(|(name, _)| name));
-    (names.filter(|it| is_a_name(it)).collect(), known)
+    let names = names.filter(|it| is_a_name(it)).collect();
+    (names, known, queries)
 }
 
 /// The names of the fields down to this depth.
@@ -414,6 +422,8 @@ pub(crate) struct Plan {
     flags: Vec<&'static str>,
     /// How many of the names, from the first, the session has.
     of_the_session: usize,
+    /// The values of the query that are a list of fields.
+    lists: Vec<List>,
     /// What it has that a server counts the wrong ones of, and what it got with that.
     secrets: Vec<Secret>,
     captured: Option<Answer>,
@@ -441,13 +451,14 @@ impl GuessParameters {
         let headers = &mut request.request.headers;
         headers.retain(|it| !asks_for_a_fresh_one(it));
         // Basic, or a PIN in a header, goes out with each name.
-        let secrets = secrets_in(session, &captured, &request.request).await?;
+        let (secrets, values) = secrets_in(session, &captured, &request.request).await?;
         let mut names: Vec<String> = Vec::new();
         let mut of_the_session = 0;
-        let mut flags = Vec::new();
+        let (mut flags, mut lists) = (Vec::new(), Vec::new());
         match self.part {
             Part::Query => {
-                let (own, mut known) = self::of_the_session(session, &captured).await;
+                let (own, mut known, queries) = self::of_the_session(session, &captured).await;
+                lists = lists::lists(&request.request.path, &values, &captured, &queries);
                 flags.extend(FLAGS.into_iter().filter(|it| !known.contains(*it)));
                 names.extend(own.into_iter().filter(|it| known.insert(it.clone())));
                 names.truncate(MOST_OF_THE_SESSION);
@@ -475,6 +486,7 @@ impl GuessParameters {
             names,
             flags,
             of_the_session,
+            lists,
             captured: measure(&captured),
             secrets,
             is_signed_out: looks_signed_out(&captured),
@@ -517,7 +529,9 @@ impl Plan {
             Part::Query => 0,
             Part::Headers => BEFORE_THE_CACHE + NAMES_FOUND * FOR_THE_CACHE,
         };
-        self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME + for_the_cache
+        let for_lists: usize = self.lists.iter().map(List::sends).sum();
+        let for_names = 3 + self.for_the_names() + NAMES_FOUND * FOR_A_NAME;
+        FIRST + for_names + for_the_cache + for_lists
     }
 
     /// What the person has to know of the password in it.
@@ -525,9 +539,19 @@ impl Plan {
         warns(&self.secrets, self.sends(), None)
     }
 
+    /// The same, and what is tried in which list.
+    pub(crate) fn tries(&self) -> Vec<String> {
+        let lists = self.lists.iter().map(List::says);
+        self.warns().into_iter().chain(lists).collect()
+    }
+
     /// How many go out where no name does anything.
     fn usual(&self) -> usize {
-        3 + groups(&self.names, self.room()).len() + 2 * self.flags().count()
+        3 + self.for_the_names() + self.lists.iter().map(List::usual).sum::<usize>()
+    }
+
+    fn for_the_names(&self) -> usize {
+        groups(&self.names, self.room()).len() + 2 * self.flags().count()
     }
 
     /// The request with these names, and each with its value. Two that no app has
@@ -619,6 +643,8 @@ enum Does {
     Changes(Option<u16>),
     /// Its value stands there in the answer.
     ComesBack(String),
+    /// These fields come where the list has it too.
+    Takes(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -927,7 +953,7 @@ impl Run {
             values.push(Guessed {
                 name: name.clone(),
                 came: match does {
-                    Does::Changes(_) => Came::Changes,
+                    Does::Changes(_) | Does::Takes(_) => Came::Changes,
                     Does::ComesBack(_) => Came::ComesBack,
                 },
                 says,
@@ -961,6 +987,7 @@ impl Run {
     }
 
     async fn guess(&mut self) -> Result<(), Ended> {
+        self.look_in_lists().await?;
         self.fit().await?;
         for group in groups(&self.plan.names, self.room) {
             let count = group.len();
@@ -1522,6 +1549,10 @@ impl Run {
     fn says(&self, name: &str, does: &Does) -> String {
         match does {
             Does::ComesBack(place) => format!("{name} comes back in {place}"),
+            Does::Takes(fields) => {
+                let (list, name) = name.split_once('=').unwrap_or_default();
+                format!("{list} also takes {name}: {fields}")
+            }
             Does::Changes(status) if *status == self.base.status => {
                 format!("{name} changes the answer")
             }
@@ -1708,9 +1739,9 @@ async fn guessed(
         "in": plan.part,
         "names": plan.names(),
     });
-    let warns = plan.warns();
-    if let Some(says) = &warns {
-        answer["tries"] = vec![says.clone()].into();
+    let (warns, tries) = (plan.warns(), plan.tries());
+    if !tries.is_empty() {
+        answer["tries"] = tries.into();
     }
     if asked.preview {
         answer["preview"] = true.into();

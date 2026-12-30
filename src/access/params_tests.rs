@@ -1447,6 +1447,84 @@ async fn a_page_that_a_cache_gives_to_others_is_a_finding_of_its_own() {
     }
 }
 
+// The app takes a field of its answer in `expand` too, and says so to nobody.
+#[tokio::test]
+async fn a_list_that_takes_a_field_of_its_answer_is_told_without_its_values() {
+    let router = axum::Router::new().fallback(|uri: Uri| async move {
+        let query = uri.query().unwrap_or_default().replace("%2C", ",");
+        let pairs = url::form_urlencoded::parse(query.as_bytes()).into_owned();
+        let expand: String = pairs.filter(|it| it.0 == "expand").map(|it| it.1).collect();
+        let known = ["tags", "uploader", "owner", "size"];
+        if !expand.split(',').all(|it| known.contains(&it)) {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": "expand" })),
+            );
+        }
+        let mut file = json!({ "id": 7, "name": "a.txt", "size": 4, "owner": 41, "mime": "x/y" });
+        if expand.contains("tags") {
+            file["tags"] = json!(["red"]);
+        }
+        if expand.contains("owner") {
+            let hash = "scrypt$16384$cm9sbHk";
+            file["owner"] = json!({ "id": 41, "email": "ada@example.com", "password_hash": hash });
+        }
+        (
+            StatusCode::OK,
+            axum::Json(json!({ "data": [file], "next": null })),
+        )
+    });
+    let app = App::with(router).await;
+    // `size` is known to be taken.
+    app.walk("/files?expand=tags,size", &[]).await;
+    // Another endpoint says nothing of this one.
+    app.walk("/people?expand=tags,owner", &[]).await;
+
+    let id = app.walk("/files?expand=tags,uploader", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    let captured = json!({ "next": null, "data": [
+        { "id": 7, "name": "a.txt", "size": 4, "owner": 41, "mime": "x/y", "tags": ["red"] },
+    ]});
+    let captured = captured.to_string();
+    let answer =
+        MessageRecord::from_headers_and_body(&HeaderMap::new(), captured.as_bytes(), usize::MAX);
+    (record.id, record.response) = (Uuid::new_v4(), Some(answer));
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let plan = run(&app, id, json!({ "preview": true })).await.unwrap();
+    let tries = "expand: also with 6 fields of the answer";
+    assert_eq!(plan["tries"], json!([tries]));
+    let ran = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(ran["says"], "1 name found.");
+    let says = "expand also takes owner: password_hash, email and 1 more field";
+    let value = &ran["values"][0];
+    assert_eq!(
+        (&value["name"], &value["says"]),
+        (&json!("expand=owner"), &json!(says))
+    );
+    assert!(
+        ran["sent"].as_u64() <= plan["planned"].as_u64(),
+        "{plan} {ran}"
+    );
+    let rows = sent(&app).await.into_iter();
+    let alone = rows.filter(|it| it.path.ends_with("uploader,owner"));
+    let row = alone.min_by_key(|it| it.sequence).unwrap();
+    let [found] = &*listed(&app).await else {
+        panic!("one finding")
+    };
+    assert_eq!(
+        (found.record_id, &found.severity),
+        (row.id, &Severity::Info)
+    );
+    let told = format!(
+        "GET /files takes parameters that no request to it had:\n{says} (#{})",
+        row.sequence
+    );
+    assert_eq!((&*found.detail, &*found.evidence), (&*told, "expand=owner"));
+    let all = format!("{ran} {found:?}");
+    assert!(!all.contains("scrypt") && !all.contains("ada@"), "{all}");
+}
+
 #[tokio::test]
 async fn the_names_of_the_session_go_first() {
     let app = serve(|it| page(&shoes(&it))).await;

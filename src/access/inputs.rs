@@ -457,7 +457,7 @@ fn is_a_code(word: &str) -> bool {
 /// Whether it names one of these: a few wrong ones use the code up or lock the account.
 /// Not `code`, which is a country or a coupon as well. For Guess parameters such a name
 /// is one to guess: no request had it.
-fn is_a_code_or_key(name: &str) -> bool {
+pub(super) fn is_a_code_or_key(name: &str) -> bool {
     static CODE: LazyLock<Regex> = LazyLock::new(|| {
         let of = "verif[a-z]*|security|sms|login|auth(?:entication|orization)?|reset|recovery|\
                   backup|confirm[a-z]*|activation|(?:one|1)time|otp|[mt]fa|(?:^|[^n])cert[a-z]*";

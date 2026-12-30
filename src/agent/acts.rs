@@ -1511,7 +1511,7 @@ async fn guess_parameters(
     }
     let plan = asked.plan(session, state).await?;
     let request = line(&plan.request.request, None);
-    let more: String = plan.warns().map(|it| it + "\n").unwrap_or_default();
+    let more: String = plan.tries().into_iter().map(|it| it + "\n").collect();
     let mut act = Act::asks(
         format!("Guess parameters at {}?", plan.place),
         "Send",
