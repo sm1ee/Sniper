@@ -3707,22 +3707,22 @@ enum ServiceMapCommand {
     Packet(ServiceMapPacketArgs),
     /// List the addresses that the page or the script of one row names.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
+        after_help = "Reads the body as HTTP has it, an HTML page or a script in UTF-8, and sends nothing. Lists the sites of the http and https addresses that stand in it whole, without their paths, and the place of each in bytes of that body, which can be shorter than what the server sent. That a page names a site says neither that it calls it nor whose it is."
     )]
     BodyReferences(ServiceMapEvidenceIdArgs),
     /// Say which generator, such as WordPress, the page of one row names.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
+        after_help = "Reads the head of the page as HTTP has it, in UTF-8, and sends nothing. Knows WordPress and Drupal. Where `complete` is false, the page was not read to the end of its head, or not at all, and an empty list does not prove that it names none. A page can name what it likes, so this does not prove that the program or its version runs there. Places are in bytes of the body that HTTP has."
     )]
     HtmlGenerators(ServiceMapEvidenceIdArgs),
     /// List what the Link headers of one row say.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
+        after_help = "Reads the Link headers of an answer with 200 to a GET or HEAD, and sends nothing. Knows the relations service-doc, service-desc, describedby and preconnect, and gives the site that each one names and its place in the header. Where `complete` is false, not all of them could be read, and an empty list does not prove that there are none. That a header names a site says neither that anything calls it nor whose it is."
     )]
     LinkDeclarations(ServiceMapEvidenceIdArgs),
     /// List the other requests that went to the same IP address and port as one row.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
+        after_help = "Compares the addresses that HTTP keeps while `capture http upstream-peer` is on, and sends nothing. Looks at the newest --max-records rows, and at those alone that went straight to their server and not through an upstream proxy. Counts rows, without the one that you name; `source.in_window` says whether that one is among the newest, and `reasons` why there may be more. The address can be that of a proxy, or one that many sites share, so it proves neither that two sites are on one server nor whose it is."
     )]
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
     /// List the parameters that one endpoint was called with, from its newest
@@ -4023,7 +4023,7 @@ struct ServiceMapSocketPeerMatchesArgs {
     /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_peer_evidence_id)]
     evidence_id: String,
-    /// Include only rows matching the active session's current shared scope matcher.
+    /// Only hosts in scope.
     #[arg(long)]
     in_scope_only: bool,
     /// Read this many rows of HTTP, the newest ones.
@@ -28055,9 +28055,9 @@ mod tests {
         ])
         .unwrap_err()
         .to_string();
-        assert!(help.contains("active session"), "{help}");
-        assert!(help.contains("never loads or activates"), "{help}");
-        assert!(help.contains("not wire bytes"), "{help}");
+        assert!(help.contains("has to receive traffic now"), "{help}");
+        assert!(help.contains("sends nothing"), "{help}");
+        assert!(help.contains("shorter than what the server sent"), "{help}");
     }
 
     #[test]

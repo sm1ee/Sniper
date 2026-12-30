@@ -3238,8 +3238,8 @@ mod history_fixture {
             assert!(help.status.success());
             let text = String::from_utf8(help.stdout).unwrap();
             for required in [
-                "active session",
-                "physical endpoint",
+                "has to receive traffic now",
+                "on one server",
                 "--evidence-id",
                 "--max-records",
                 "--in-scope-only",
@@ -4608,7 +4608,7 @@ mod history_fixture {
                 .unwrap();
             assert!(help.status.success());
             let text = String::from_utf8(help.stdout).unwrap();
-            assert!(text.contains("Partial or unsupported"));
+            assert!(text.contains("Where `complete` is false"));
             assert!(text.contains("--session-id") && text.contains("--evidence-id"));
         }
         for field in ["session_id", "evidence_id"] {
@@ -4793,7 +4793,7 @@ mod history_fixture {
                 .unwrap();
             assert!(help.status.success());
             let text = String::from_utf8(help.stdout).unwrap();
-            assert!(text.contains("Partial or unsupported"));
+            assert!(text.contains("Where `complete` is false"));
             assert!(text.contains("--session-id") && text.contains("--evidence-id"));
         }
         for field in ["session_id", "evidence_id"] {
