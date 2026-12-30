@@ -1459,8 +1459,14 @@ mod tests {
             (
                 "the argument after it",
                 JS,
-                r#"api("/api/v2/billing/checkout", "put", { plan })"#,
+                r#"api("/api/v2/billing/checkout", "PUT", { plan })"#,
                 "PUT /api/v2/billing/checkout",
+            ),
+            (
+                "behind a base",
+                JS,
+                r#"fetch(BASE + "/api/v2/me", { method: "DELETE" })"#,
+                "DELETE /api/v2/me",
             ),
             (
                 "in the options of fetch",
@@ -1507,6 +1513,12 @@ mod tests {
                 "POST /user/login",
             ),
             ("called", JS, r#""/api/v2/me""#, ""),
+            (
+                "called, by a protocol with methods of its own",
+                JS,
+                r#"rpc.call("/user/login", { method: "post" })"#,
+                "",
+            ),
             (
                 "the end of a called path",
                 JS,

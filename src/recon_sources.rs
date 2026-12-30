@@ -1618,6 +1618,8 @@ enum JsPart<'a> {
     Nothing,
     /// The name of a property, if a colon follows.
     Name(&'a str),
+    /// A name that can be the base of an address, and whether a `+` follows it.
+    Base(bool),
     /// It starts with an address, and can go on with a value.
     Address(&'a str),
     /// It is a method and nothing else, or an object that has one.
@@ -1640,27 +1642,30 @@ struct JsBracket<'a> {
 
 impl<'a> JsBracket<'a> {
     fn put(&mut self, part: JsPart<'a>) {
-        self.this = match self.this {
-            JsPart::Nothing => part,
-            JsPart::Address(address) => JsPart::Address(address),
+        self.this = match (self.this, part) {
+            (JsPart::Nothing, _)
+            | (JsPart::Base(_), JsPart::Base(_))
+            | (JsPart::Base(true), JsPart::Address(_)) => part,
+            (JsPart::Address(address), _) => JsPart::Address(address),
             _ => JsPart::Other,
         };
     }
 
     /// Ends an argument or a property.
     fn end(&mut self) -> Option<(&'a str, &'a str)> {
+        let is_capital = |c: char| c.is_ascii_uppercase();
         let this = std::mem::replace(&mut self.this, JsPart::Nothing);
         let name = std::mem::take(&mut self.name);
         let before = std::mem::replace(&mut self.before, this);
         match (self.kind, this) {
-            (b'(', JsPart::Method(method)) => match before {
+            // `t.replace('/a', 'get')` and the calls of JSON-RPC have such a word too.
+            (b'(', JsPart::Method(method)) if method.starts_with(is_capital) => match before {
                 JsPart::Address(address) => return Some((address, method)),
                 _ => {}
             },
             // jQuery calls it `type`, which is the name of many other things.
             (b'{', JsPart::Method(method))
-                if name == "method"
-                    || name == "type" && method.starts_with(|c: char| c.is_uppercase()) =>
+                if name == "method" || name == "type" && method.starts_with(is_capital) =>
             {
                 self.method = Some(method);
             }
@@ -1677,7 +1682,7 @@ impl<'a> JsBracket<'a> {
 }
 
 /// Finds the method that a script writes beside an address: `api('POST', '/me')`,
-/// `api('/me', 'POST')`, `fetch('/me', {method: 'POST'})` and
+/// `api('/me', 'POST')`, `fetch(BASE + '/me', {method: 'POST'})` and
 /// `ajax({method: 'POST', url: '/me'})`. What it works out is not read, and
 /// where it is not one of these there is none.
 #[derive(Default)]
@@ -1747,6 +1752,8 @@ impl<'a> JsMethods<'a> {
             JsToken::Text(text) if may_be_an_address(text) && text.contains('/') => {
                 JsPart::Address(text)
             }
+            JsToken::Word(_) | JsToken::Mark(b'.') => JsPart::Base(false),
+            JsToken::Mark(b'+') => JsPart::Base(true),
             _ => JsPart::Other,
         };
         let open = self.0.last_mut()?;
@@ -1754,7 +1761,7 @@ impl<'a> JsMethods<'a> {
             (open.name, open.this) = (name, JsPart::Nothing);
             return None;
         }
-        let is_first = matches!(open.this, JsPart::Nothing);
+        let is_first = matches!(open.this, JsPart::Nothing | JsPart::Base(true));
         open.put(part);
         match (open.kind, open.before, part) {
             (b'(', JsPart::Method(method), JsPart::Address(address)) if is_first => {
@@ -2977,7 +2984,7 @@ mod tests {
             ("call(token, 'POST', '/a?b=' + e, () => {})", "POST/a?b="),
             ("call({ a: [1] }, f(x), 'POST', '/a')", "POST/a"),
             ("api('/a', 'POST')", "/a POST/a"),
-            ("api('/a/' + e.id, 'patch', e)", "/a/ PATCH/a/"),
+            ("api('/a/' + e.id, 'PATCH', e)", "/a/ PATCH/a/"),
             ("x.open(/* c, */ 'POST', // d\n '/a', !0)", "POST/a"),
             // The options of a request, before its address and after it.
             ("fetch('/a', { method: 'POST' })", "/a POST/a"),
@@ -3002,6 +3009,15 @@ mod tests {
                 "[{ method: 'GET', path: '/a' }, { path: '/b' }]",
                 "/a /b GET/a",
             ),
+            // A base in front of the path.
+            ("fetch(BASE+'/a',{method:'POST',body:b})", "/a POST/a"),
+            (
+                "fetch(cfg.api.base + \"/a/\" + id, { method: \"DELETE\" })",
+                "/a/ DELETE/a/",
+            ),
+            ("request('PUT', API + '/a')", "PUT/a"),
+            ("request(this.base + '/a', 'PUT')", "/a PUT/a"),
+            ("axios({ method: 'post', url: BASE + '/a' })", "/a POST/a"),
             // Two of them stand for themselves.
             ("api('POST','/a');api('GET','/b')", "GET/b POST/a"),
             ("api('POST','/a').then(() => api('/b'))", "/b POST/a"),
@@ -3026,6 +3042,12 @@ mod tests {
             ("can('/a', 'Delete')", "/a"),
             ("api('FETCH', '/a')", "/a"),
             ("client.post('/a')", "/a"),
+            ("api('POST', e = '/a')", "/a"),
+            ("api('POST', e ? BASE + '/a' : '')", "/a"),
+            ("fetch(url('/a'), { method: 'POST' })", "/a"),
+            // The method of another protocol, or a word that is no method.
+            ("rpc.call('/a', { method: 'get', params: [e] })", "/a"),
+            ("t.replace('/a/', 'get')", "/a/"),
             // Brackets that do not fit, as in a text that is no script.
             ("api('POST' ], '/a')", "/a"),
             (") } ] api('POST', '/a')", "POST/a"),
