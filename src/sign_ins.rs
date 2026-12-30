@@ -477,11 +477,7 @@ impl SignIns {
         };
         let mut newer = Vec::new();
         for old in hosts {
-            let is_it = |record: &TransactionRecord| {
-                let new = identity(&by_client(record).headers);
-                old.is_renewed_by(record) && !old.is_not_of(&new)
-            };
-            let record = history.newest(is_it).await;
+            let record = old.newer_in(history).await;
             // The newest one counts. An older one would sign in as somebody
             // who has left meanwhile.
             let new = record.and_then(|it| Host::of(&it, by_client(&it)).ok());
@@ -768,6 +764,15 @@ impl Host {
             && identity(&by_client(record).headers) == identity(&record.request.headers)
     }
 
+    /// The request that Update takes newer values from.
+    async fn newer_in(&self, history: &TransactionStore) -> Option<TransactionRecord> {
+        let is_it = |record: &TransactionRecord| {
+            let new = identity(&by_client(record).headers);
+            self.is_renewed_by(record) && !self.is_not_of(&new)
+        };
+        history.newest(is_it).await
+    }
+
     /// Whether a token of other headers names somebody else than the one here of
     /// the same name does, or than all here where none has that name: an admin
     /// who acts as somebody sends a token of each.
@@ -1017,6 +1022,32 @@ pub(crate) async fn newest(state: &AppState, name: &str, place: &str) -> Answer<
         state.sign_ins.follow(name, place, &home.store).await;
     }
     state.sign_ins.headers(name, place)
+}
+
+/// What a check says where a request looks signed out that went out as `name`: which one
+/// Update would take. Nothing tells for sure that it is of the same account, so nothing
+/// takes it by itself.
+pub(crate) async fn newer_one(
+    state: &AppState,
+    session: &SessionContext,
+    name: &str,
+    place: &str,
+) -> Option<String> {
+    let home = state.sign_ins.session_of(name).ok()?;
+    let its = match home == session.id() {
+        true => "HTTP",
+        false => "HTTP of its session",
+    };
+    let home = state.session_in_memory(home).await?;
+    let old = state.sign_ins.with_host(name, place, Host::clone)?;
+    let newer = old.newer_in(&home.store).await?;
+    let new = identity(&by_client(&newer).headers);
+    let has_ended = |it: &Pair| ends(it).is_some_and(|at| at <= Utc::now());
+    let is_help = new != identity(&old.headers) && !new.iter().any(has_ended);
+    let number = newer.sequence;
+    is_help.then(|| {
+        format!("{its} has a newer sign-in in #{number}: if it is {name}'s, update {name}")
+    })
 }
 
 /// Gives a request the newest values of the sign-in whose own it has.

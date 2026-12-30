@@ -4,7 +4,7 @@ use axum::http::{Method, Uri};
 use serde_json::json;
 
 use super::{
-    super::tests::{token, App, Stops, ADA, BOB},
+    super::tests::{token, with_a_newer_one, App, Stops, ADA, BOB},
     *,
 };
 use crate::model::{MessageRecord, CHANGE_NOTE};
@@ -1041,4 +1041,21 @@ fn a_large_document_is_compared_at_once() {
     let (verdict, why, _) = judged([&page; 3], &sent);
     assert_eq!((verdict, why.as_deref()), (Outcome::Unclear, Some(STOOD)));
     assert!(began.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let mut asked = asks(
+        &app,
+        "PATCH",
+        "/orders/1001",
+        json!({ "status": "cancelled" }),
+    );
+    asked["look"] = json!(id);
+    asked["signed_out"] = json!(true);
+    let answer = run(&app, asked).await.unwrap();
+    let newer = says.strip_prefix("Looks signed out.").unwrap();
+    let ended = format!("Not sent: the owner's GET answers 401.{newer}.");
+    assert_eq!(answer["why"], ended, "{answer}");
 }

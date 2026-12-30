@@ -6,7 +6,7 @@ use serde_json::json;
 use super::{
     super::{
         inputs::Retested,
-        tests::{from_before, App},
+        tests::{from_before, with_a_newer_one, App},
     },
     *,
 };
@@ -2678,4 +2678,17 @@ async fn a_token_from_before_goes_out_as_it_is() {
     assert_eq!(answer.unwrap()["sign_in"], Value::Null);
     let seen = seen.lock().unwrap();
     assert!(!seen.is_empty() && !seen.contains(&super::super::tests::token(301)));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let asked = CheckToken {
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["says"], format!("{says}."));
 }

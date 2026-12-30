@@ -30,7 +30,7 @@ use super::{
     params::without_sent,
     random_name, session_load_error, token,
     verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
-    wait_for, with_why, Sender, STOPPED,
+    wait_for, with_newer, with_why, Sender, STOPPED,
 };
 use crate::{
     agent::{
@@ -1344,7 +1344,7 @@ impl Asker {
         let is_its_own = self.alike(&own, &answer, &NOTHING).await;
         match answer.status.unwrap_or_default() {
             _ if is_its_own == Some(true) => Ok(()),
-            _ if looks_signed_out(&answer) && !self.is_signed_out => Err(SIGNED_OUT.to_string()),
+            _ if looks_signed_out(&answer) && !self.is_signed_out => Err(self.signed_out().await),
             status if answer.status != own.status => Err(format!("{IT_ANSWERS} {status} now")),
             _ if is_its_own.is_none() => Err(self.unclear()),
             _ => {
@@ -1474,6 +1474,18 @@ impl Asker {
         like
     }
 
+    async fn signed_out(&self) -> Ended {
+        let Sender { state, session, .. } = &self.sender;
+        with_newer(
+            state,
+            session,
+            self.who,
+            &self.place,
+            SIGNED_OUT.to_string(),
+        )
+        .await
+    }
+
     pub(super) fn unclear(&mut self) -> String {
         self.doubt.take().unwrap_or_else(|| DIFFER.to_string())
     }
@@ -1489,7 +1501,7 @@ impl Asker {
             return Err(format!("{IT_ANSWERS} {status}"));
         }
         if looks_signed_out(&base) && !self.is_signed_out {
-            return Err(SIGNED_OUT.to_string());
+            return Err(self.signed_out().await);
         }
         if let Some(captured) = self.captured.clone() {
             if captured.status != base.status {

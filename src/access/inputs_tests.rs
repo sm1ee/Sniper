@@ -12,7 +12,7 @@ use url::{form_urlencoded, Url};
 use super::{
     super::{
         follow,
-        tests::{from_before, renewing, token, App, Stops, ADA},
+        tests::{from_before, renewing, token, with_a_newer_one, App, Stops, ADA},
         Going, RUN_HEADER,
     },
     *,
@@ -735,6 +735,13 @@ async fn a_request_from_before_goes_on_as_the_same_account() {
     assert_eq!(answer["sign_in"], "ada", "{answer}");
     let seen = seen.lock().unwrap();
     assert!(seen.len() > 3 && seen.iter().all(|it| *it == token(301)));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["says"], format!("Stopped: {says}."));
 }
 
 #[tokio::test]

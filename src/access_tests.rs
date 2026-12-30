@@ -384,6 +384,39 @@ async fn a_request_from_before_goes_on_as_the_same_account() {
     assert_eq!(*seen.lock().unwrap(), [new.clone(), String::new(), new]);
 }
 
+/// A shop where the sign-in of ada has ended, a request with it, and a newer one that
+/// nothing takes by itself, as it has one more cookie. Then what a check says.
+pub(super) async fn with_a_newer_one() -> (App, Uuid, String) {
+    let (app, _) = renewing(0, |_| StatusCode::UNAUTHORIZED.into_response()).await;
+    let old = [("cookie", &*token(1))];
+    let id = app.walk("/orders/1001?q=shoe", &old).await;
+    let now = token(Utc::now().timestamp() as u32);
+    let now = format!("{now}; pg_sid=5c6b7a8d9e0f1a2b3c4d5e6f");
+    let newer = app.walk("/", &[("cookie", &now)]).await;
+    let number = app.session.store.get(newer).await.unwrap().sequence;
+    let says = format!(
+        "Looks signed out. HTTP has a newer sign-in in #{number}: if it is ada's, update ada"
+    );
+    (app, id, says)
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let ask = || app.check(json!({ "requests": [id], "signed_out": true }));
+    assert_eq!(ask().await.rows[0].not_judged.as_ref(), Some(&says));
+    // Update does what it says.
+    let sign_ins = &app.state.sign_ins;
+    let updated = sign_ins.update("ada", None, &app.session.store).await;
+    let taken = updated.unwrap().hosts[0].request;
+    assert!(says.contains(&format!("#{taken}:")), "{says} {taken}");
+    assert_eq!(ask().await.rows[0].not_judged.as_deref(), Some(SIGNED_OUT));
+    // One that has ended too is no help.
+    let ended = format!("{}; pg_sid=6d7c8b9a0f1e2d3c4b5a6f7e", token(301));
+    app.walk("/", &[("cookie", &ended)]).await;
+    assert_eq!(ask().await.rows[0].not_judged.as_deref(), Some(SIGNED_OUT));
+}
+
 #[tokio::test]
 async fn the_owner_is_asked_with_the_token_that_the_browser_has_by_now() {
     let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();

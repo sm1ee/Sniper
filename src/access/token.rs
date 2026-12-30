@@ -49,7 +49,7 @@ use super::{
     },
     random_name, session_load_error,
     verdict::{judge, plain, Verdict},
-    wait_for, Sender, Sent,
+    wait_for, with_newer, Sender, Sent,
 };
 use crate::{
     agent::{
@@ -1294,6 +1294,10 @@ impl Run {
         for _ in 0..2 {
             let row = self.send(self.plan.request.request.clone()).await?;
             if let Some(why) = no_measure(&row) {
+                let (Sender { state, session, .. }, place) = (&self.sender, &self.plan.place);
+                let who = self.plan.sign_in.as_ref();
+                let who = who.and_then(|name| state.sign_ins.id(name, place));
+                let why = with_newer(state, session, who, place, why).await;
                 return Ok(unclear(format!("{why}."), &row));
             }
             own.push(row);

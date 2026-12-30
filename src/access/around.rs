@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::{
     credentials, ended_early, is_conditional, named, random_name, session_load_error,
     verdict::{graphql_error, in_body, is_time_spent, judge, visible, Verdict, SIGNED_OUT},
-    wait_for, with_why, AccessAnswer, Sender, Sent,
+    wait_for, with_newer, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
@@ -609,6 +609,12 @@ impl Run {
         }
     }
 
+    async fn not_refused(&self, sent: &Sent, was: u16) -> Option<String> {
+        let Sender { state, session, .. } = &self.sender;
+        let why = self.plan.not_refused(sent, was)?;
+        Some(with_newer(state, session, self.who, &self.plan.place, why).await)
+    }
+
     async fn renewed(&self, request: &EditableRequest) -> EditableRequest {
         sign_ins::renewed(&self.sender.state, self.who, &self.plan.place, request).await
     }
@@ -631,7 +637,7 @@ impl Run {
             Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => return Ok(ended(&self, ended_early("", &why, self.sent))),
         };
-        if let Some(why) = self.plan.not_refused(&first, self.plan.status) {
+        if let Some(why) = self.not_refused(&first, self.plan.status).await {
             return Ok(ended(&self, why));
         }
         let Some(refusal) = first.record.map(Arc::new) else {
@@ -685,7 +691,7 @@ impl Run {
             for _ in 0..times.min(most - self.sent) {
                 match self.send(&refused).await {
                     Ok(last) => {
-                        if let Some(why) = self.plan.not_refused(&last, was) {
+                        if let Some(why) = self.not_refused(&last, was).await {
                             return Ok(ended(&self, why));
                         }
                     }

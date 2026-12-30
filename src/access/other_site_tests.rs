@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::json;
 
 use super::{
-    super::tests::{from_before, App, ADA},
+    super::tests::{from_before, with_a_newer_one, App, ADA},
     *,
 };
 use crate::{
@@ -2691,4 +2691,17 @@ async fn a_request_from_before_goes_on_as_the_same_account() {
     let old = super::super::tests::token(2);
     let seen = seen.lock().unwrap();
     assert!(!seen.is_empty() && !seen.contains(&old));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let asked = TryOtherSite {
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["says"], format!("{says}."));
 }

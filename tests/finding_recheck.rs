@@ -1434,7 +1434,7 @@ async fn a_finding_from_before_is_checked_with_the_newest_token() {
     let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
     let finding = fixture.finding(attack, control, shows);
     let id = fixture.add(&agent, finding).await.unwrap();
-    let newer = browsed(1001, &new, 0).await;
+    let newer = browsed(1001, &new, 1).await;
     fixture.save_sign_in(newer, "alice").await;
 
     *fixture.toy.alice.lock().unwrap() = String::leak(new.clone());
@@ -1447,6 +1447,20 @@ async fn a_finding_from_before_is_checked_with_the_newest_token() {
         );
         assert!(fixture.seen().iter().all(|(.., cookie)| *cookie == new));
     }
+
+    // One more cookie, and nothing takes it by itself.
+    let more = "pg_sid=5c6b7a8d9e0f1a2b3c4d5e6f";
+    let more = browsed(1001, &format!("{}; {more}", token(now)), 0).await;
+    *fixture.toy.alice.lock().unwrap() = "pg_sid=";
+    let told = fixture.retest(None, id, "").await.unwrap();
+    let number = store.get(more).await.unwrap().sequence;
+    let says = format!(
+        "Signed out. HTTP has a newer sign-in in #{number}: if it is alice's, update alice"
+    );
+    assert_eq!(
+        (&told["says"], &told["result"]),
+        (&json!(says), &json!("signed_out"))
+    );
 }
 
 // The same once the account has newer values, which its browser gets by itself.

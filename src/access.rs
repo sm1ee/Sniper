@@ -43,7 +43,7 @@ use crate::{
     },
     scanner::percent_decode,
     session::SessionContext,
-    sign_ins::{looks_signed_out, of, put_as, renewed},
+    sign_ins::{looks_signed_out, newer_one, of, put_as, renewed},
     state::AppState,
 };
 
@@ -685,6 +685,25 @@ fn with_why(what: &str, why: &str) -> String {
     format!("{what}: {}.", why.trim_end_matches('.'))
 }
 
+/// Why nothing can be said, of a request that went out as the sign-in `who`: with the
+/// newer one in HTTP, where that one looks signed out.
+async fn with_newer(
+    state: &AppState,
+    session: &SessionContext,
+    who: Option<Uuid>,
+    place: &str,
+    why: String,
+) -> String {
+    let who = who.filter(|_| why == SIGNED_OUT);
+    let Some((name, _)) = who.and_then(|who| state.sign_ins.by_id(who)) else {
+        return why;
+    };
+    match newer_one(state, session, &name, place).await {
+        Some(newer) => format!("{why}. {newer}"),
+        None => why,
+    }
+}
+
 /// How the result of a check begins that ended early: "Stopped after 8 of 23
 /// ways: the server answers 429". `done` is empty where it had only begun.
 fn ended_early(done: &str, why: &str, sent: usize) -> String {
@@ -802,8 +821,12 @@ impl Run {
             self.turn().await;
             renewed(&self.state, endpoint.who, place, &request).await
         };
+        let no_measure = |why: Option<String>| async {
+            let (state, session) = (&self.state, &self.session);
+            Some(with_newer(state, session, endpoint.who, place, why?).await)
+        };
         let owner = self.send(&as_owner().await, record.id).await;
-        row.not_judged = owner.no_measure();
+        row.not_judged = no_measure(owner.no_measure()).await;
         row.owner_answer = Some(owner.answer.clone());
         if row.not_judged.is_some() {
             return row;
@@ -832,7 +855,7 @@ impl Run {
         }
         let own_request = as_owner().await;
         let again = self.send(&own_request, record.id).await;
-        row.not_judged = again.no_measure();
+        row.not_judged = no_measure(again.no_measure()).await;
         let own = owner.record.zip(again.record);
         let own = own.filter(|_| row.not_judged.is_none()).map(Arc::new);
         let measure = own.clone();

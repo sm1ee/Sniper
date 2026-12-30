@@ -31,7 +31,7 @@ use super::{
     inputs::to_send_again,
     is_kept, random_name, session_load_error,
     verdict::{holds, in_body, judge, Verdict, CUT_OFF},
-    wait_for, with_why, AccessAnswer, Sender, Sent,
+    wait_for, with_newer, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
@@ -1106,7 +1106,13 @@ impl Run {
     async fn send_as_it_is(&mut self) -> Result<Result<Row, Said>, Ended> {
         let row = self.send(self.plan.request.request.clone()).await?;
         Ok(match no_measure_of(&row, self.plan.is_socket) {
-            Some(why) => Err(Said::new(Came::Unclear, format!("{why}.")).by(&row)),
+            Some(why) => {
+                let (Sender { state, session, .. }, place) = (&self.sender, &self.plan.place);
+                let who = self.plan.sign_in.as_ref();
+                let who = who.and_then(|name| state.sign_ins.id(name, place));
+                let why = with_newer(state, session, who, place, why).await;
+                Err(Said::new(Came::Unclear, format!("{why}.")).by(&row))
+            }
             None => Ok(row),
         })
     }

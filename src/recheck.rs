@@ -681,7 +681,7 @@ async fn check(
         return Err(why.to_string());
     }
     let first = agent.is_some() && known.last.is_none();
-    let (result, says) = outcome(
+    let (result, mut says) = outcome(
         first,
         // Before any check, the captured response has shown it.
         known.was_there || known.last.is_none() && !first,
@@ -690,6 +690,13 @@ async fn check(
         control.as_ref().is_some_and(|(_, shows)| *shows),
         signed_out,
     );
+    let place = plan.was.as_ref().map(sign_ins::place_of);
+    let went_as = (result, &plan.attack.sign_in, place);
+    if let (Outcome::SignedOut, Some(name), Some(Ok(place))) = went_as {
+        if let Some(newer) = sign_ins::newer_one(state, session, name, &place).await {
+            says = format!("{says}. {newer}");
+        }
+    }
     Ok(Checked {
         at: Utc::now(),
         result,

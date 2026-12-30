@@ -45,8 +45,8 @@ use crate::{
     service_map_openapi::static_path,
     session::SessionContext,
     sign_ins::{
-        self, is_against_forgery, is_same_account, looks_signed_out, may_sign_in, place_of, put_as,
-        SignIns,
+        self, is_against_forgery, is_same_account, looks_signed_out, may_sign_in, newer_one,
+        place_of, put_as, SignIns,
     },
     state::AppState,
 };
@@ -1073,9 +1073,9 @@ impl Looking {
         };
         let mut judged = not_sent(&why);
         if record.status == Some(401) || looks_signed_out(&record) || asks_password(&record) {
-            judged.why = judged
-                .why
-                .map(|why| format!("{why} {}", self.sign_in_again()));
+            let place = place_of(&record).unwrap_or_default();
+            let again = self.sign_in_again(&place).await;
+            judged.why = judged.why.map(|why| format!("{why} {again}"));
         }
         Err(judged)
     }
@@ -1123,9 +1123,13 @@ impl Looking {
     }
 
     /// What to do about a GET that was answered as to nobody.
-    fn sign_in_again(&self) -> String {
+    async fn sign_in_again(&self, place: &str) -> String {
+        let Sender { state, session, .. } = &self.sender;
         match &self.owner {
-            Some(name) => format!("Sign in again as {name}, then update that sign-in."),
+            Some(name) => match newer_one(state, session, name, place).await {
+                Some(newer) => format!("{newer}."),
+                None => format!("Sign in again as {name}, then update that sign-in."),
+            },
             None => {
                 "Update the sign-in of its owner, then open the page again as them.".to_string()
             }
