@@ -34,7 +34,7 @@ function setup() {
     renderSessionSidebar() {}, renderSessionPageView() {},
     console: { error() {}, warn: (...args) => f.warnings.push(args) },
   });
-  for (const name of ['createSession', 'viewSessionById', 'deleteSessionById', 'loadSessions',
+  for (const name of ['createSession', 'viewSessionById', 'deleteSessionById', 'withoutIds', 'loadSessions',
     'reconcileSessionsAfterActionError', 'renderDashboard', 'sessionCapturePaused', 'sessionFeed', 'mainProxyPort', 'sessionMakerMark', 'sessionFindingCount', 'formatSize', 'toggleReplayTabPin', 'expectedActiveSessionIdForWrite']) {
     const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));
     // Keep the fixture behavioral: baseline handlers do not yet use this helper.

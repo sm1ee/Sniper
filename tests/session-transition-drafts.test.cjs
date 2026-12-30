@@ -17,7 +17,7 @@ function setup({ rendered = true } = {}) {
   });
   for (const name of [
     'replayHexTextSource', 'replayHexPageText', 'syncReplayHexPager',
-    'renderReplay', 'replayRequestHexText', 'retireFindingActionProgress', 'applyWorkspaceState', 'createSession', 'viewSessionById',
+    'renderReplay', 'replayRequestHexText', 'retireFindingActionProgress', 'applyWorkspaceState', 'createSession', 'viewSessionById', 'withoutIds',
     'reloadSessionWorkspace', 'resetSessionScopedUiState', 'currentUnsavedEdits', 'keepUnsavedEdits', 'restoreUnsavedEdits', 'renderReplayClearedState',
     'renderReplayRequestHighlight', 'renderToolPanels', 'applyReplayTargetFields',
     'setReplayTargetInputValidity', 'startHexByteEdit', 'syncReplayRequestTextFromEditor',

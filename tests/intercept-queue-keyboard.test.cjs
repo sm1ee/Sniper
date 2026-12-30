@@ -538,6 +538,30 @@ test("Forward has the focus again when the next held message is there", async ()
   assert.equal(await forward({ meanwhile: { name: "Search" } }), "Search");
 });
 
+test("Forward of a message whose client has left says which one, and an edit of it is offered once", async () => {
+  const { loadFunctions } = require("./frontend-test-helpers.cjs");
+  const id = "2d915c96-0b1c-4a53-9d8e-7c1f0a5b6e21", said = [], record = { id, method: "GET", path: "/slow" };
+  const act = async (kind, status, edited) => {
+    said.length = 0;
+    const state = { held: record, selected: id, interceptEditSending: new Set() };
+    const c = loadFunctions(["performSelectedInterceptAction", "heldMessageName", "requireOkResponse", "readApiErrorMessage"], {
+      document: {}, console: { error() {} }, state,
+      interceptQueueSpec: () => ({ recordKey: "held", selectedIdKey: "selected", noun: kind, basePath: "/api/intercepts", loadList: async () => {} }),
+      currentSessionId: () => "s", takeHeldMessageOffScreen() {}, sessionWritePath: (path) => path, scheduleRefresh() {},
+      keepInterceptDraft() {}, showToast: (text) => said.push(text),
+      fetch: async () => new Response(status === 404 ? `There is no held ${kind} ${id}.` : "Only part of the body was captured.", { status }),
+    });
+    await c.performSelectedInterceptAction(kind, "forward", edited ? { edited } : undefined);
+    return said.join();
+  };
+  const left = "is no longer held. Its client left, or it was let go elsewhere.";
+  assert.equal(await act("request", 404), `GET /slow ${left}`);
+  assert.equal(await act("response", 404), `Response to GET /slow ${left}`);
+  // offerLostInterceptDrafts says it, with the edit.
+  assert.equal(await act("request", 404, true), "");
+  assert.equal(await act("request", 409, true), "Only part of the body was captured.");
+});
+
 // After Forward of the second of six the first was chosen, so a person who goes
 // down the queue began at its top after each message.
 for (const mode of Object.keys(modes)) {

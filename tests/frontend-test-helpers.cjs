@@ -11,6 +11,9 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
   const context = vm.createContext({ console, agentController: null, _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  if (["readApiErrorMessage", "viewSessionById", "deleteSessionById", "recordMainListenerInto", "loadOlderWebsocketFrames", "readReplaySendError"].some(name => names.includes(name))) {
+    names = [...new Set([...names, "withoutIds"])];
+  }
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];

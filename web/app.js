@@ -7063,7 +7063,7 @@ async function viewSessionById(id) {
     // loading a large one takes seconds, in which editing here goes on.
     const response = await fetch(sessionQueryPath("/api/settings", id));
     if (!response.ok) {
-      throw new Error((await response.text()) || "Could not open the session.");
+      throw new Error(withoutIds(await response.text()) || "Could not open the session.");
     }
   } catch (error) {
     // Nothing changed. The list is read again in case the session is gone,
@@ -7094,7 +7094,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
     method: "POST",
   });
   if (!response.ok) {
-    const message = await response.text();
+    const message = withoutIds(await response.text());
     // The server already waited for work that was about to finish. What is left is
     // a stream that does not end on its own — a server-sent event stream, a long
     // poll — so offer to cut it rather than leaving the user stuck.
@@ -8198,12 +8198,14 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   }
 
   const errorMessage = `Could not ${action} the intercepted ${q.noun}.`;
+  let isGone = false;
   try {
     const fetchOpts = bodyPayload !== undefined
       ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bodyPayload) }
       : { method: "POST" };
     try {
       const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
+      isGone = response.status === 404;
       await requireOkResponse(response, errorMessage);
       if (sessionId !== currentSessionId()) return;
       if (edited) takeHeldMessageOffScreen(kind, id);
@@ -8217,7 +8219,9 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   } catch (e) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
-    showToast(e?.message || errorMessage, "error");
+    // Of one with an edit the list says it, which offers the edit.
+    if (!isGone) showToast(e?.message || errorMessage, "error");
+    else if (!edited) showToast(`${heldMessageName({ queue: kind, record })} is no longer held. Its client left, or it was let go elsewhere.`, "error");
     await q.loadList(true).catch(console.error);
   }
   if (document.activeElement === document.body) from?.focus({ preventScroll: true });
@@ -9483,7 +9487,7 @@ async function loadOlderWebsocketFrames() {
     }));
     if (!isCurrent()) return;
     if (!response.ok) {
-      throw new Error(await response.text().catch(() => "Could not load the older WebSocket frames."));
+      throw new Error(withoutIds(await response.text().catch(() => "Could not load the older WebSocket frames.")));
     }
     const detail = await response.json();
     if (!isCurrent()) return;
@@ -13675,7 +13679,7 @@ async function deleteSessionById(id) {
     const actionWorkspaceGeneration = workspaceStateGeneration;
     try {
       const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(withoutIds(await res.text()));
       state.sessions = state.sessions.filter((s) => s.id !== id);
       if (state.selectedSessionId === id) state.selectedSessionId = null;
       renderDashboard();
@@ -27785,13 +27789,22 @@ async function readApiErrorMessage(response, fallbackMessage = "") {
     try {
       const payload = await response.clone().json();
       const structured = formatStructuredApiErrorMessage(payload);
-      if (structured) return structured;
+      if (structured) return withoutIds(structured);
     } catch (_error) {
       // Fall through to plain text.
     }
   }
   const message = await response.text().catch(() => "");
-  return message.trim() ? message : fallbackMessage;
+  return message.trim() ? withoutIds(message) : fallbackMessage;
+}
+
+// The server names a thing by its ID, for sniper-cli. A person knows none, but
+// those in brackets (formatStructuredApiErrorMessage) are for a report.
+function withoutIds(message) {
+  const said = message.replace(/ [\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}\b(?!\))/gi, "");
+  if (said === message) return message;
+  return said.replace(/^There is no (.+)\.$/, "This $1 is no longer there.")
+    .replace(/^(failed to load session: )?session was not found$/, "This session is no longer there.");
 }
 
 function formatStructuredApiErrorMessage(payload) {
@@ -28476,7 +28489,7 @@ async function readReplaySendError(response) {
       return { notice: fallback, responseRecord: null, workspaceConflict: false };
     }
   }
-  const text = await response.text();
+  const text = withoutIds(await response.text());
   return {
     notice: text || fallback,
     responseRecord: null,
