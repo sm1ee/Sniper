@@ -75,6 +75,7 @@ struct SessionIdArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct SessionItemIdArgs {
+    /// Its ID, from the `list` beside this command.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -92,6 +93,7 @@ struct FindingReportArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct FindingRetestArgs {
+    /// The finding, by its ID from `findings list`.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -109,6 +111,7 @@ struct FindingAddArgs {
     /// The problem in one line
     #[arg(long)]
     title: String,
+    /// How bad it is.
     #[arg(long, value_parser = SEVERITIES)]
     severity: String,
     /// What is wrong, how to repeat it, and what an attacker gets
@@ -243,12 +246,14 @@ struct HistoryCompareArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct EntityIdArgs {
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     id: Uuid,
 }
 
 #[derive(Args, Debug, Clone, Serialize)]
 struct SessionSwitchArgs {
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     id: Uuid,
     /// Cut what still runs in the session the proxy records into now, such as
@@ -266,10 +271,11 @@ impl SessionSwitchArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct ServiceMapEvidenceIdArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Complete unchanged token from Service Map for exactly one retained row.
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_evidence_id)]
     evidence_id: String,
 }
@@ -283,27 +289,31 @@ type ServiceMapHtmlGeneratorsArgs = ServiceMapEvidenceIdArgs;
 struct SessionLimitArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// How many rows, the newest first.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct RequiredSessionIdArgs {
-    /// Explicit session UUID; this command never switches sessions.
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     session_id: Uuid,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct EnabledArgs {
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct IdNameArgs {
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     id: Uuid,
+    /// Its new name.
     #[arg(long)]
     name: String,
 }
@@ -315,10 +325,13 @@ struct HistoryTargetActionArgs {
     id: String,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// http or https; as it was captured unless given.
     #[arg(long)]
     scheme: Option<String>,
+    /// The server to send it to; the one it was captured from unless given.
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     #[command(flatten)]
@@ -400,24 +413,41 @@ struct CliOutputContext {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "sniper-cli", version = env!("CARGO_PKG_VERSION"), about = "Operate a local Sniper proxy through its JSON API.", after_help = SAVED_READ_QUICK_START)]
+#[command(name = "sniper-cli", version = env!("CARGO_PKG_VERSION"), about = "Operate a local Sniper proxy through its JSON API.", after_help = SAVED_READ_QUICK_START, mut_subcommands = with_session_help)]
 struct Cli {
+    /// The address of Sniper's window, such as http://127.0.0.1:18889. Without it,
+    /// the one in SNIPER_API_ADDR, or the Sniper that runs on this machine.
     #[arg(long, global = true)]
     api: Option<String>,
 
+    /// How the JSON is printed: over many lines, or on one.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Pretty)]
     output: OutputFormat,
 
-    /// Preview the CLI/API plan without applying a write or sending traffic.
+    /// Say what the command would do, and neither change nor send anything.
     #[arg(long, global = true, conflicts_with = "yes")]
     dry_run: bool,
 
-    /// Confirm a side-effecting operation that can delete, forward, or send traffic.
+    /// Do it. A command that changes, deletes or sends something is refused without
+    /// this or --dry-run.
     #[arg(long, global = true)]
     yes: bool,
 
     #[command(subcommand)]
     command: Command,
+}
+
+/// Nearly every command has this option, and it is the same in each.
+fn with_session_help(command: clap::Command) -> clap::Command {
+    let help = |option: clap::Arg| match option.get_help() {
+        None if option.get_id() == "session_id" => match option.is_required_set() {
+            true => option.help("The session, by its ID from `session list`"),
+            false => option
+                .help("The session, by its ID from `session list`; the active one unless given"),
+        },
+        _ => option,
+    };
+    command.mut_args(help).mut_subcommands(with_session_help)
 }
 
 fn parse_nonzero_usize(value: &str) -> std::result::Result<usize, String> {
@@ -452,12 +482,17 @@ enum Command {
     /// Show one operation's input or output JSON Schema offline.
     Schema {
         #[arg(value_enum)]
+        /// What it takes, or what it answers.
         kind: SchemaKind,
+        /// A name from `manifest`.
         operation: String,
     },
     /// Example inputs for one operation, or for every operation when none is named.
-    Examples { operation: Option<String> },
-    /// Invoke an operation by canonical manifest name.
+    Examples {
+        /// A name from `manifest`.
+        operation: Option<String>,
+    },
+    /// Run an operation by its name in `manifest`, with JSON as its input.
     #[command(after_help = SAVED_READ_QUICK_START)]
     Call(CallArgs),
     /// Sessions: list, create, switch, rename and delete them, their groups and
@@ -472,17 +507,19 @@ enum Command {
         #[command(subcommand)]
         command: CaptureCommand,
     },
-    /// Read stored passive findings; list summaries before opening sensitive evidence.
+    /// Findings: list, read, add, hide and report them, send one again, and check a
+    /// request for more.
     Findings {
         #[command(subcommand)]
         command: FindingsCommand,
     },
-    /// Discover endpoints with explicit scope and provider consent; list retained evidence.
+    /// Recon: look for the endpoints of a site, and list what was found.
     Recon {
         #[command(subcommand)]
         command: ReconCommand,
     },
-    /// Manage session-scoped passive regex rules for captured response previews and headers.
+    /// The passive scanner, which looks for problems in captured traffic and sends
+    /// nothing: its switch, its rules and your own.
     Scanner {
         #[command(subcommand)]
         command: ScannerCommand,
@@ -522,7 +559,7 @@ enum Command {
         #[command(subcommand)]
         command: agent::AgentCommand,
     },
-    /// Read stored session event messages.
+    /// The Logger: what Sniper did, and what went wrong.
     #[command(name = "event-log")]
     EventLog {
         #[command(subcommand)]
@@ -582,6 +619,7 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct CallArgs {
+    /// A name from `manifest`.
     operation: String,
     /// JSON object, @file path, or - for stdin. Omit for {}.
     #[arg(long)]
@@ -647,11 +685,12 @@ enum CaptureCommand {
 
 #[derive(Subcommand, Debug)]
 enum FindingsCommand {
-    /// List newest stored summaries, without detail, evidence, or captured bodies.
+    /// List the findings, the newest first, without their detail and evidence.
     List(FindingListArgs),
-    /// Read one stored finding, including potentially sensitive detail and evidence.
+    /// Read one finding with its detail and evidence, which can have a password or a
+    /// token in it.
     Get(SessionItemIdArgs),
-    /// Count all findings currently retained in the session.
+    /// Count the findings of a session.
     Count(SessionIdArgs),
     /// Print findings as a report in Markdown, without the values whose name says that
     /// they sign in.
@@ -676,11 +715,12 @@ enum FindingsCommand {
 
 #[derive(Subcommand, Debug)]
 enum ReconCommand {
-    /// Read this session's complete retained Recon inventory and job statuses.
+    /// List the endpoints that Recon has found in a session, and its jobs.
     List(RequiredSessionIdArgs),
-    /// Start asynchronous network discovery; requires --dry-run or --yes.
+    /// Start a job that looks for endpoints, and come back at once. `recon list` has
+    /// what it finds.
     Start(ReconStartArgs),
-    /// Cancel local work for this exact job; an accepted urlscan scan cannot be recalled.
+    /// Stop a job. A scan that urlscan has accepted goes on there.
     Stop(ReconStopArgs),
 }
 
@@ -688,6 +728,7 @@ enum ReconCommand {
 struct ReconStopArgs {
     #[arg(long)]
     session_id: Uuid,
+    /// The job, by its ID from `recon list`.
     #[arg(long)]
     id: Uuid,
 }
@@ -696,32 +737,37 @@ struct ReconStopArgs {
 struct ReconStartArgs {
     #[arg(long)]
     session_id: Uuid,
+    /// The address to start from. Its host is what is looked at.
     #[arg(long)]
     target_url: String,
+    /// Look at the subdomains of that host too.
     #[arg(long)]
     include_subdomains: bool,
-    /// Repeat to select sources. No provider is enabled implicitly.
+    /// Where to look; repeat for more. urlscan, wayback and urlscan_submit are
+    /// services on the internet.
     #[arg(long = "source", required = true, value_parser = ["crawler", "urlscan", "wayback", "urlscan_submit"])]
     sources: Vec<String>,
-    /// Per-job collection budget; 0 means unbounded, not disabled.
+    /// The most requests of the job. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_requests: usize,
-    /// Crawl depth budget; 0 means unbounded, not seed-only.
+    /// How many links deep the crawler goes. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_depth: usize,
-    /// New endpoint budget; 0 means unbounded.
+    /// Stop after this many new endpoints. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_endpoints: usize,
-    /// Page budget per history provider; 0 means unbounded.
+    /// The most pages to read from urlscan and from wayback. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_pages: usize,
-    /// Acknowledge sharing the target hostname with selected history providers.
+    /// Agree that urlscan and wayback get the name of the host, where they are among
+    /// the sources.
     #[arg(long)]
     history_acknowledged: bool,
-    /// Separately acknowledge submitting the full target URL for a new urlscan scan.
+    /// Agree that urlscan gets the whole address and opens it in a browser, for
+    /// urlscan_submit.
     #[arg(long)]
     scan_acknowledged: bool,
-    /// Required for urlscan_submit; unlisted is not private.
+    /// Who can see that scan at urlscan. An unlisted one is not private.
     #[arg(long, value_parser = ["private", "unlisted", "public"])]
     scan_visibility: Option<String>,
 }
@@ -813,6 +859,7 @@ enum ScannerCustomCommand {
 struct ScannerEnabledArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
@@ -821,8 +868,10 @@ struct ScannerEnabledArgs {
 struct ScannerBuiltinEnabledArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its ID from `scanner config get`.
     #[arg(long)]
     id: String,
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
@@ -831,7 +880,7 @@ struct ScannerBuiltinEnabledArgs {
 struct ScannerRuleIdArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Exact, stable custom rule ID; names and partial IDs are not accepted.
+    /// The rule, by its whole ID from `scanner custom list`.
     #[arg(long)]
     id: String,
 }
@@ -841,9 +890,9 @@ struct ScannerRuleIdArgs {
 struct ScannerCreateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Complete CustomRule JSON, including its stable id.
-    #[arg(long)]
+    #[arg(long, help = SCANNER_RULE_FILE)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
     #[arg(skip)]
@@ -855,11 +904,14 @@ struct ScannerCreateArgs {
 struct ScannerUpdateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its whole ID from `scanner custom list`.
     #[arg(long)]
     id: String,
-    /// Partial CustomRule JSON. Omitted fields are preserved; id cannot be changed.
+    /// The fields to change, as JSON such as {"severity":"high"}. The others stay,
+    /// and so does the id.
     #[arg(long)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
     #[arg(skip)]
@@ -911,16 +963,16 @@ impl ScannerRulePatch {
 
 #[derive(Subcommand, Debug)]
 enum EventLogCommand {
-    /// List newest stored event messages; messages can contain sensitive metadata.
+    /// List what the Logger says, the newest first. It can name hosts and paths.
     List(SessionReadListArgs),
 }
 
 #[derive(Args, Debug, Serialize)]
 struct SessionReadListArgs {
-    /// Read this session without switching it; otherwise pin the active session.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Maximum newest entries to return. No offset or cursor pagination is available.
+    /// How many, the newest first.
     #[arg(long, default_value_t = DEFAULT_READ_LIST_LIMIT, value_parser = parse_nonzero_usize)]
     limit: usize,
 }
@@ -987,6 +1039,7 @@ enum TemplatesAutoCommand {
 struct TemplatesAutoArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A host pattern, as Scope takes them, to send to besides Scope's hosts;
@@ -1007,6 +1060,7 @@ struct TemplatesAutoArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct TemplatesAutoTemplatesArgs {
+    /// true turns them on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A template id; repeat for several. Not with a filter.
@@ -1142,6 +1196,7 @@ struct VulndataLookupArgs {
     /// A product id as the Service Map names it, such as `jquery`.
     #[arg(long)]
     product: String,
+    /// The version of it, such as 3.4.1.
     #[arg(long)]
     version: String,
 }
@@ -1225,6 +1280,7 @@ impl SignInSaveArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct SignInNameArgs {
+    /// Its name, from `sign-in list`.
     name: String,
 }
 
@@ -1766,6 +1822,7 @@ struct TcpListArgs {
     /// Only connections whose captured bytes contain this.
     #[arg(long)]
     contains: Option<String>,
+    /// What --contains is: a text, bytes in hex, or a regex.
     #[arg(long, value_parser = TCP_FILTER_KINDS, default_value = "text")]
     kind: String,
     #[arg(long)]
@@ -1774,8 +1831,10 @@ struct TcpListArgs {
 
 #[derive(Args, Debug)]
 struct TcpRawArgs {
+    /// The connection, by its ID from `tcp list`.
     #[arg(long)]
     id: Uuid,
+    /// What the client sent, or what the server sent.
     #[arg(long, value_parser = TCP_DIRECTIONS)]
     direction: String,
     #[arg(long)]
@@ -1784,15 +1843,19 @@ struct TcpRawArgs {
 
 #[derive(Args, Debug)]
 struct TcpListenerAddArgs {
+    /// The port that Sniper listens on.
     #[arg(long)]
     local_port: u16,
+    /// The server that it relays to.
     #[arg(long)]
     target_host: String,
+    /// The port of that server.
     #[arg(long)]
     target_port: u16,
     /// decrypt: clients' TLS with Sniper's CA; upstream: TLS to the target only.
     #[arg(long, value_parser = TCP_TLS_MODES, default_value = "off")]
     tls: String,
+    /// What it relays.
     #[arg(long, value_parser = TCP_PROTOCOLS, default_value = "tcp")]
     protocol: String,
     /// Listen on every interface for the devices given with --allow.
@@ -1810,20 +1873,28 @@ struct TcpListenerAddArgs {
 
 #[derive(Args, Debug)]
 struct TcpListenerSetArgs {
+    /// The listener, by its ID from `tcp listeners list`.
     #[arg(long)]
     id: Uuid,
+    /// true starts it, false stops it.
     #[arg(long, action = ArgAction::Set)]
     enabled: Option<bool>,
+    /// The port that Sniper listens on.
     #[arg(long)]
     local_port: Option<u16>,
+    /// The server that it relays to.
     #[arg(long)]
     target_host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     target_port: Option<u16>,
+    /// decrypt: clients' TLS with Sniper's CA; upstream: TLS to the target only.
     #[arg(long, value_parser = TCP_TLS_MODES)]
     tls: Option<String>,
+    /// What it relays.
     #[arg(long, value_parser = TCP_PROTOCOLS)]
     protocol: Option<String>,
+    /// Listen on every interface for the devices given with --allow.
     #[arg(long, action = ArgAction::Set)]
     remote: Option<bool>,
     /// Replaces the list of who may connect; repeat for more.
@@ -1835,13 +1906,16 @@ struct TcpListenerSetArgs {
 
 #[derive(Args, Debug)]
 struct TcpInterceptSetArgs {
+    /// true holds reads, false none.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
+    /// Whose reads are held.
     #[arg(long, value_parser = ["client_to_server", "server_to_client", "both"], default_value = "client_to_server")]
     direction: String,
     /// Hold only reads that contain this; every read when left out.
     #[arg(long)]
     filter: Option<String>,
+    /// What --filter is: a text, bytes in hex, or a regex.
     #[arg(long, value_parser = TCP_FILTER_KINDS, default_value = "text")]
     filter_kind: String,
     #[arg(long)]
@@ -1856,6 +1930,7 @@ struct TcpDecideArgs {
     /// The held read, from `tcp pending`.
     #[arg(long)]
     pending_id: Uuid,
+    /// What to do with it.
     #[arg(long, value_parser = ["forward", "drop"])]
     action: String,
     /// Forward these bytes, as standard base64, instead of the held ones.
@@ -1867,8 +1942,10 @@ struct TcpDecideArgs {
 
 #[derive(Args, Debug)]
 struct TcpReplayArgs {
+    /// The server to connect to.
     #[arg(long)]
     target_host: String,
+    /// The port of that server.
     #[arg(long)]
     target_port: u16,
     /// Reach the target over TLS.
@@ -2469,8 +2546,10 @@ struct TemplatesListArgs {
     /// asc (the default; the most severe first for severity) or desc.
     #[arg(long, value_parser = ["asc", "desc"], requires = "sort")]
     direction: Option<String>,
+    /// How many rows, 30,000 at most.
     #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=30_000))]
     limit: u64,
+    /// Leave out this many rows first.
     #[arg(long, default_value_t = 0)]
     offset: u64,
 }
@@ -2490,6 +2569,7 @@ enum TemplatesPassiveCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct TemplatesPassiveArgs {
+    /// true turns them on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A template id; repeat for several. Not with a filter or --all.
@@ -2931,6 +3011,7 @@ enum SessionCommand {
 #[derive(Subcommand, Debug)]
 enum SessionGroupCommand {
     /// Put a session in a group. The first session in makes the group.
+    #[command(mut_arg("name", |it| it.help("The group. A new name makes one")))]
     Set(IdNameArgs),
     /// Take a session out of its group. The last one out ends the group.
     Clear(EntityIdArgs),
@@ -2991,12 +3072,12 @@ impl CreateSessionArgs {
 
 #[derive(Subcommand, Debug)]
 enum HistoryCommand {
-    /// Inspect or explicitly enable future observed socket peer capture for a session that receives traffic now.
+    /// Whether HTTP keeps the IP address of the server that each request went to.
     UpstreamPeer {
         #[command(subcommand)]
         command: UpstreamPeerCommand,
     },
-    /// Inspect or explicitly opt into automatic saved HTTP history cleanup.
+    /// Whether the oldest requests of HTTP are deleted by themselves.
     Retention {
         #[command(subcommand)]
         command: HistoryRetentionCommand,
@@ -3014,11 +3095,12 @@ enum HistoryCommand {
     Search(HistorySearchArgs),
     /// List the hosts whose HTTPS was to be read and was not, and why.
     Unread(SessionIdArgs),
-    /// Preview a session-pinned ID or filter selection without changing saved data.
+    /// Count the requests that `delete` would delete. With a filter, the answer has
+    /// the token that `delete` asks for.
     Select(HistorySelectionArgs),
-    /// Delete explicitly selected saved records; filters require a reviewed selection token.
+    /// Delete requests, by their IDs or by a filter with the token of `select`.
     Delete(HistorySelectionArgs),
-    /// Delete every saved HTTP record in the selected session.
+    /// Delete all requests in the HTTP of a session.
     Clear(SessionIdArgs),
     /// Bring in the requests of a HAR file or of Burp's Save items, or the
     /// endpoints of an OpenAPI, Swagger or Postman file or of a GraphQL schema.
@@ -3187,11 +3269,13 @@ const MAX_IMPORT_FILE_MIB: u64 = 64;
 
 #[derive(Subcommand, Debug)]
 enum UpstreamPeerCommand {
-    /// Read saved configuration and effective status of a session that receives traffic now: the active one, or one with its own port open.
+    /// Say whether it is on for a session that receives traffic now: the active one,
+    /// or one with its own port open.
     Get(RequiredSessionIdArgs),
-    /// Save the switch of a session that receives traffic now. Off is the default and does not erase observations.
+    /// Turn it on or off for a session that receives traffic now. It is off unless
+    /// somebody turned it on.
     #[command(
-        after_help = "Requires --yes. Applies only to eligible future ordinary captured HTTP(S) responses; eligible in-flight work may finish after Off. Socket peers may be proxies or shared endpoints, not origin ownership. Observations persist in session files, exports and full-record JSON. No probes, backfill, Replay, WebSocket, CONNECT, TLS details or rendered-resource capture."
+        after_help = "For the responses that come from now on. The address can be that of a proxy, or one that many sites share, so it does not say whose server it is. It stays in the files of the session and goes into exports. Replay, WebSockets and tunnels are left out."
     )]
     Set(UpstreamPeerSetArgs),
 }
@@ -3207,19 +3291,20 @@ impl UpstreamPeerCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct UpstreamPeerSetArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Enable or disable future socket peer capture. Off does not erase retained observations.
+    /// true turns it on, false off. Addresses that are kept stay.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
 
 #[derive(Subcommand, Debug)]
 enum HistoryRetentionCommand {
-    /// Read the saved policy and current cleanup status for one session.
+    /// Say whether it is on for a session, and what it has done.
     Get(SessionIdArgs),
-    /// Save a retention policy. Keep-newest can permanently delete old unprotected history.
+    /// Turn it on or off. While on, it deletes old requests for good.
     Set(HistoryRetentionSetArgs),
 }
 
@@ -3235,13 +3320,14 @@ impl HistoryRetentionCommand {
 #[derive(Args, Debug)]
 #[command(group(ArgGroup::new("retention_policy").required(true).args(["off", "max_entries"])))]
 struct HistoryRetentionSetArgs {
-    /// Change this session without switching it; omission pins the active session once.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Disable automatic cleanup. Does not restore deleted history.
+    /// Delete nothing by itself. What is deleted does not come back.
     #[arg(long)]
     off: bool,
-    /// Soft total-history target, including protected rows; oldest unprotected rows are removed first.
+    /// Keep about this many requests, and delete the oldest ones beyond. Those with a
+    /// note or a color, in an open Replay tab or needed by a finding stay.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_entries: Option<u32>,
 }
@@ -3259,12 +3345,12 @@ impl HistoryRetentionSetArgs {
 struct HistorySelectionArgs {
     #[arg(long)]
     session_id: Uuid,
-    /// Repeat --id or comma-separate UUIDs; cannot be combined with filters.
+    /// The requests, by their IDs; repeat it or comma-separate. Not with a filter.
     #[arg(long = "id", value_delimiter = ',')]
     ids: Vec<Uuid>,
     #[command(flatten)]
     filter: HistoryFilterArgs,
-    /// Token returned by capture http select. Required for filtered deletion.
+    /// The token from `select`, which `delete` asks for with a filter.
     #[arg(long)]
     selection_token: Option<String>,
 }
@@ -3282,20 +3368,26 @@ impl HistorySelectionArgs {
 /// The requests of HTTP history that have all of these.
 #[derive(Args, Debug, Default, Serialize)]
 struct HistoryFilterArgs {
+    /// Method, host, path, status, MIME or ID has this text in it.
     #[arg(long)]
     query: Option<String>,
+    /// The method, such as GET.
     #[arg(long)]
     method: Option<String>,
     /// The whole host, not a part of it as in `list`: `example.com` for any of
     /// its ports, `example.com:8443`, or `*.example.com` for it and its subdomains.
     #[arg(long)]
     host: Option<String>,
+    /// The status code, such as 404.
     #[arg(long, value_parser = clap::value_parser!(u16).range(100..=999))]
     status: Option<u16>,
+    /// A range of them, such as 4xx or 200-299.
     #[arg(long)]
     status_range: Option<String>,
+    /// Only requests since then: 30s, 1h, 2026-12-30 (UTC) or a time with its zone.
     #[arg(long)]
     since: Option<String>,
+    /// The type of the response has this text in it, such as json.
     #[arg(long)]
     mime: Option<String>,
 }
@@ -3397,19 +3489,20 @@ struct HistoryListArgs {
     /// Headers and bodies are not searched — use `capture http search`.
     #[arg(long)]
     query: Option<String>,
+    /// Only requests with this method.
     #[arg(long)]
     method: Option<String>,
     /// How many rows, 10,000 at most: with --page the answer says whether there
     /// are more, and --before-sequence gets them.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
-    /// Return rows after this zero-based offset. Uses the paged history API.
+    /// Leave out this many rows first.
     #[arg(long, conflicts_with = "before_sequence")]
     offset: Option<usize>,
-    /// Return rows older than this capture sequence. Uses stable cursor paging.
+    /// Only requests before the one with this number, for the next page.
     #[arg(long, conflicts_with = "offset")]
     before_sequence: Option<u64>,
-    /// Include pagination metadata instead of the legacy array-only output.
+    /// Print the number of rows and where the next ones start, not the list alone.
     #[arg(long)]
     page: bool,
     /// Filter by host (substring match)
@@ -3450,12 +3543,13 @@ struct HistorySearchArgs {
     /// Where to look. Repeat or comma-separate. Default: all four.
     #[arg(long, value_delimiter = ',', value_parser = ["url", "request-body", "response-body", "headers"])]
     side: Vec<String>,
+    /// Tell upper and lower case apart.
     #[arg(long)]
     case_sensitive: bool,
-    /// Stop after this many matches (server default 200).
+    /// Stop after this many matches; 200 unless given.
     #[arg(long, value_parser = parse_nonzero_usize)]
     max_matches: Option<usize>,
-    /// Stop after reading this many body bytes (server default 128 MiB).
+    /// Stop after this many bytes of bodies; 128 MiB unless given.
     #[arg(long)]
     byte_budget: Option<u64>,
     /// Bytes of surrounding text to return either side of each match (default 40).
@@ -3464,6 +3558,7 @@ struct HistorySearchArgs {
     /// Narrow the records searched by request metadata, as `list --query` does.
     #[arg(long)]
     query: Option<String>,
+    /// Only requests with this method.
     #[arg(long)]
     method: Option<String>,
     /// Filter by host (substring match)
@@ -3482,7 +3577,7 @@ struct HistorySearchArgs {
     /// Filter by response MIME type (substring match), e.g. "json"
     #[arg(long)]
     mime: Option<String>,
-    /// Search only records older than this capture sequence.
+    /// Search only requests before the one with this number.
     #[arg(long)]
     before_sequence: Option<u64>,
 }
@@ -3515,9 +3610,10 @@ enum TargetCommand {
     /// Replace the hosts in scope, those left out of it, or both. A list that is
     /// given takes the place of the saved one; one that is not given stays.
     SetScope(TargetSetScopeArgs),
-    /// Summarize retained captured metadata; never contacts an upstream service.
+    /// The map: the hosts, endpoints and technology that captured requests show.
+    /// Nothing is sent.
     ServiceMap(ServiceMapArgs),
-    /// Read safe metadata for the exact retained row referenced by a service map.
+    /// Say which request a row of the map is of, without its headers and its body.
     ServiceMapEvidence(ServiceMapEvidenceArgs),
 }
 
@@ -3528,22 +3624,22 @@ struct ServiceMapArgs {
     command: Option<ServiceMapCommand>,
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Exact canonical HTTP(S) origin, with no path, credentials, query or fragment.
+    /// One site alone, such as https://example.com, without a path.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: Option<String>,
-    /// Include only rows matching the selected session's current scope.
+    /// Only hosts in scope.
     #[arg(long)]
     in_scope_only: bool,
-    /// Bound the retained rows considered; incomplete results say why.
+    /// Read this many rows of HTTP, the newest ones. The answer says when there are
+    /// more.
     #[arg(long, default_value_t = 10_000, value_parser = parse_service_map_max_records)]
     max_records: usize,
-    /// Read every retained row, as the desktop map does, instead of the newest
-    /// --max-records rows. The server may answer from its last map of an
-    /// unchanged or recent history. Waits up to 30 seconds for the bodies to be
-    /// read, and says on stderr how many are not.
+    /// Read every row of HTTP, as the window does, not the newest --max-records
+    /// alone. The map can be a few seconds old. Waits up to 30 seconds for the bodies
+    /// to be read, and says on stderr how many are not.
     #[arg(long, conflicts_with = "max_records")]
     all_rows: bool,
-    /// Select the literal response-header technology catalog (default: 2).
+    /// Which version of the list of technologies to go by.
     #[arg(long, default_value_t = 2, value_parser = parse_service_map_catalog_version)]
     technology_catalog_version: u32,
     #[command(flatten)]
@@ -3604,39 +3700,41 @@ fn parse_service_map_extension(value: &str) -> Result<String, String> {
 
 #[derive(Subcommand, Debug)]
 enum ServiceMapCommand {
-    /// Read both selected retained messages for one exact row, without sending traffic.
+    /// Read the request and the response of one row of the map.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open), an unchanged exact-row evidence token, and explicit current or original variant. Returns both retained messages in one read; originals are never synthesized. Inactive sessions remain unavailable. The whole serialized packet and disk row each have a 2 MiB limit. Headers and bodies may contain sensitive captured values. Stored previews are not wire transcripts. No target requests, retries, UUID fallback, decoding or activation."
+        after_help = "Reads both as HTTP has them, at most 2 MiB, and sends nothing. The headers and bodies can have passwords and tokens in them. Where Sniper changed nothing, the answer says that there is no original."
     )]
     Packet(ServiceMapPacketArgs),
-    /// Explicitly inspect one retained response preview in a session that receives traffic now.
+    /// List the addresses that the page or the script of one row names.
     #[command(
         after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
     )]
     BodyReferences(ServiceMapEvidenceIdArgs),
-    /// Explicitly inspect literal generator declarations in one retained HTML preview.
+    /// Say which generator, such as WordPress, the page of one row names.
     #[command(
         after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
     )]
     HtmlGenerators(ServiceMapEvidenceIdArgs),
-    /// Explicitly inspect literal declarations in one retained response's Link headers.
+    /// List what the Link headers of one row say.
     #[command(
         after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
     )]
     LinkDeclarations(ServiceMapEvidenceIdArgs),
-    /// Explicitly compare recorded direct socket peers for one exact retained source row.
+    /// List the other requests that went to the same IP address and port as one row.
     #[command(
         after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
     )]
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
-    /// List the parameters one endpoint was called with, read from its newest retained rows.
+    /// List the parameters that one endpoint was called with, from its newest
+    /// requests.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured; one over 80 characters is cut there and ends with an ellipsis. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured; one over 80 characters is cut there and ends with an ellipsis. Nothing is sent."
     )]
     Parameters(ServiceMapParametersArgs),
-    /// Describe one origin's API as an OpenAPI 3.1 document, from its retained rows.
+    /// Describe the API of one site as an OpenAPI 3.1 document, from its captured
+    /// requests.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. Nothing is sent."
     )]
     Openapi(ServiceMapOpenApiArgs),
     /// Show one origin's requests and those of the origins it links to, in time order by page load.
@@ -3644,7 +3742,8 @@ enum ServiceMapCommand {
         after_help = "Reads the map's newest --max-records rows (default 10000, at most 50000) without bodies. Lanes are the origin and up to five origins it links to directly by an Origin or Referer header or a redirect. Steps are their rows in order, one phase per page load (a navigation), with the same request in one page load folded into a count. Open a step's row with capture http get --id <record_id>."
     )]
     Flow(ServiceMapFlowArgs),
-    /// List what no rule names across the whole map, most widespread first.
+    /// List the banners, headers and cookies that Sniper knows no technology for, the
+    /// most widespread first.
     #[command(
         after_help = "Reads the session's whole map (every retained row) and gathers each origin's unnamed signals: Server and X-Powered-By banners, header names and cookie names no rule names. Each signal comes with how many origins and rows carried it, up to five of those origins and three evidence tokens to open with `scope service-map-evidence`. Most widespread first; --kind keeps one kind and --limit bounds the list. snapshot preserves source-map coverage, including complete, stopped_by and omitted_rows; omitted_signals counts only signals hidden by --limit, after --kind. No target requests or body reads beyond the map's own."
     )]
@@ -3668,7 +3767,7 @@ struct ServiceMapRemoveDefinitionArgs {
     /// From `definitions` of `scope service-map not-called`.
     #[arg(long)]
     id: Uuid,
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
 }
@@ -3682,14 +3781,14 @@ impl ServiceMapRemoveDefinitionArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapNotCalledArgs {
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapGetScriptsArgs {
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
     /// From --dry-run: only Sniper knows which scripts these are.
@@ -3700,7 +3799,7 @@ struct ServiceMapGetScriptsArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapUnnamedArgs {
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
     /// Keep only banners, headers or cookies.
@@ -3859,36 +3958,38 @@ fn summarize_unnamed(map: &ServiceMap, kind: Option<&str>, limit: usize) -> Unna
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapOpenApiArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin to describe, such as https://example.com.
+    /// The site to describe, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapFlowArgs {
-    /// Read this session without switching to it; omitted means the active session.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Exact canonical HTTP(S) origin to follow.
+    /// The site to follow, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
-    /// Keep only rows of in-scope hosts.
+    /// Only hosts in scope.
     #[arg(long)]
     in_scope_only: bool,
-    /// Newest retained rows to read, 1 to 50000.
+    /// Read this many rows of HTTP, the newest ones; 50,000 at most.
     #[arg(long, default_value_t = 10_000, value_parser = parse_service_map_max_records)]
     max_records: usize,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapParametersArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin of the endpoint, such as https://example.com.
+    /// The site of the endpoint, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
     /// The endpoint's exact method, such as GET or POST.
@@ -3915,16 +4016,17 @@ fn parse_service_map_parameters_path(value: &str) -> Result<String, String> {
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapSocketPeerMatchesArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Complete unchanged token from Service Map for exactly one retained source row.
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_peer_evidence_id)]
     evidence_id: String,
     /// Include only rows matching the active session's current shared scope matcher.
     #[arg(long)]
     in_scope_only: bool,
-    /// Bound the latest retained rows considered, excluding the source from match counts.
+    /// Read this many rows of HTTP, the newest ones.
     #[arg(long, default_value_t = 10_000, value_parser = parse_service_map_max_records)]
     max_records: usize,
 }
@@ -3933,25 +4035,27 @@ struct ServiceMapSocketPeerMatchesArgs {
 struct ServiceMapPacketArgs {
     #[arg(long)]
     session_id: Uuid,
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_evidence_id)]
     evidence_id: String,
-    /// Explicit retained variant; missing originals remain unavailable.
+    /// As HTTP has it now (current), or as it was before Sniper changed it
+    /// (original).
     #[arg(long, value_parser = ["current", "original"])]
     variant: String,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapEvidenceArgs {
-    /// Select the literal response-header technology catalog (default: 2).
+    /// Which version of the list of technologies to go by.
     #[arg(long, default_value_t = 2, value_parser = parse_service_map_catalog_version)]
     technology_catalog_version: u32,
-    /// Use the exact session returned by the map; never resolve evidence across sessions.
+    /// The session that the map is of, by its ID.
     #[arg(long)]
     session_id: Uuid,
-    /// Explicitly include one retained socket peer observation; never probes or enables capture.
+    /// Give the IP address of its server too, where HTTP kept it.
     #[arg(long)]
     include_socket_peer: bool,
-    /// Opaque evidence token returned by the map, not a transaction UUID.
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_evidence_id)]
     evidence_id: String,
 }
@@ -4051,8 +4155,10 @@ struct TargetSetScopeArgs {
     /// the host is covered.
     #[arg(long = "pattern", action = ArgAction::Append)]
     patterns: Vec<String>,
+    /// A file with a pattern on each line, in place of --pattern.
     #[arg(long)]
     file: Option<PathBuf>,
+    /// Read these lines from stdin.
     #[arg(long)]
     stdin: bool,
     /// A host to leave out of scope; repeat for more. Replaces the list. A
@@ -4077,11 +4183,11 @@ enum ReplayCommand {
     Open(ReplayOpenArgs),
     /// Change a tab's request, target or label. Nothing is sent.
     Update(ReplayUpdateArgs),
-    /// Close one saved HTTP tab and its saved replay history without sending traffic.
+    /// Close a tab, and delete its answers.
     Close(ReplaySavedTabArgs),
-    /// Clone one saved HTTP tab without sending traffic or changing the active tab.
+    /// Open a copy of a tab. Nothing is sent.
     Duplicate(ReplaySavedTabArgs),
-    /// Set saved HTTP tab pin state without sending traffic or changing focus.
+    /// Pin a tab, or take the pin off.
     SetPinned(ReplaySetPinnedArgs),
     /// Send a tab's request, and print the answer.
     Send(ReplaySendArgs),
@@ -4112,15 +4218,20 @@ struct ReplayOpenArgs {
     /// The request, by its ID or its number in HTTP history
     #[arg(long, value_parser = request_name)]
     transaction_id: Option<String>,
+    /// A file with the request as raw HTTP text: the request line, the headers, an
+    /// empty line, the body.
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the request from stdin, in the same form.
     #[arg(long)]
     stdin: bool,
     /// http or https; https unless given, or taken from the captured request
     #[arg(long)]
     scheme: Option<String>,
+    /// The server to send it to; the one in the request unless given.
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     /// Tab name shown in the Replay tab strip
@@ -4157,19 +4268,25 @@ struct ReplayOpenArgs {
     )
 )]
 struct ReplayUpdateArgs {
+    /// The tab, by its ID from `replay list`.
     #[arg(long)]
     tab_id: String,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// A file with the request as raw HTTP text: the request line, the headers, an
+    /// empty line, the body.
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the request from stdin, in the same form.
     #[arg(long)]
     stdin: bool,
     /// http or https; the tab's own unless given
     #[arg(long)]
     scheme: Option<String>,
+    /// The server to send it to; the tab's own unless given.
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     /// Tab name shown in the Replay tab strip; an empty value clears it
@@ -4185,7 +4302,7 @@ struct ReplayUpdateArgs {
 
 #[derive(Args, Debug)]
 struct ReplaySavedTabArgs {
-    /// Exact saved tab ID; never interpreted as a label or normalized.
+    /// The tab, by its ID from `replay list`.
     #[arg(long)]
     tab_id: String,
     #[arg(long)]
@@ -4196,13 +4313,14 @@ struct ReplaySavedTabArgs {
 struct ReplaySetPinnedArgs {
     #[command(flatten)]
     tab: ReplaySavedTabArgs,
-    /// Desired pin state; repeated values never toggle it.
+    /// true pins it, false takes the pin off.
     #[arg(long, required = true, action = ArgAction::Set)]
     pinned: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ReplaySendArgs {
+    /// The tab, by its ID from `replay list`.
     #[arg(long)]
     tab_id: String,
     #[arg(long)]
@@ -4360,8 +4478,11 @@ struct FuzzerSetTemplateArgs {
     /// The request, by its ID or its number in HTTP history
     #[arg(long, value_parser = request_name)]
     transaction_id: Option<String>,
+    /// A file with the request as raw HTTP text: the request line, the headers, an
+    /// empty line, the body.
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the request from stdin, in the same form.
     #[arg(long)]
     stdin: bool,
     /// http or https; https unless given, or taken from the captured request
@@ -4371,6 +4492,7 @@ struct FuzzerSetTemplateArgs {
     /// what is sent to it
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     /// Mark bytes START to END of the request body as a position; repeat for
@@ -4392,12 +4514,14 @@ struct FuzzerSetTemplateArgs {
 struct FuzzerSetPayloadsArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// One payload; repeat for more.
     #[arg(long = "payload", action = ArgAction::Append)]
     payloads: Vec<String>,
     /// A file with a payload on each line; repeat for Pitchfork, one file for
     /// each position in the order of the request
     #[arg(long, action = ArgAction::Append)]
     file: Vec<PathBuf>,
+    /// Read a payload from each line of stdin.
     #[arg(long)]
     stdin: bool,
 }
@@ -4413,6 +4537,8 @@ enum InterceptCommand {
     List(SessionIdArgs),
     /// Read one held request, with its headers and body.
     Get(SessionItemIdArgs),
+    /// Wait for a held request, and print it with its headers and body. `forward`
+    /// sends it on, edited or not.
     Wait(InterceptWaitArgs),
     /// Forward one held request, as it is or changed.
     Forward(InterceptForwardArgs),
@@ -4423,10 +4549,8 @@ enum InterceptCommand {
     ForwardAll(SessionIdArgs),
 }
 
-/// `list` only reports summaries, so an agent that wants to edit a held request
-/// has to poll for one and then fetch it. `wait` does both: it blocks until the
-/// queue has something and prints that record in full, as JSON. `forward` sends
-/// an edit of it, and takes that as raw HTTP text.
+// `list` has summaries alone, so whoever wants to edit what is held would have to
+// ask again and again, and then fetch it. No doc comment: clap would show it.
 #[derive(Args, Debug, Serialize)]
 struct InterceptWaitArgs {
     #[arg(long)]
@@ -4448,6 +4572,7 @@ struct InterceptWaitArgs {
 struct InterceptForwardArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The request, by its ID from `capture intercept list`.
     #[arg(long)]
     id: Uuid,
     /// A file with the edited request as raw HTTP text: the request line, the
@@ -4470,9 +4595,11 @@ enum WebSocketCommand {
 #[derive(Subcommand, Debug)]
 enum AutoReplaceCommand {
     /// List the rules.
+    #[command(after_help = "`auto-replace` and `match-replace` are the same command.")]
     List(SessionIdArgs),
     /// Replace the whole list of rules. A saved rule that is not in the new list
     /// is deleted.
+    #[command(after_help = "`auto-replace` and `match-replace` are the same command.")]
     Set(AutoReplaceSetArgs),
 }
 
@@ -4524,28 +4651,35 @@ struct OastConfigureArgs {
 struct WebSocketListArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// Only connections with this text in their host, path or status.
     #[arg(long)]
     query: Option<String>,
     /// How many connections; 5000 unless given. `--page` says whether there are more.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
+    /// Leave out this many rows first.
     #[arg(long)]
     offset: Option<usize>,
+    /// The column to sort by; the newest first without one.
     #[arg(long, value_parser = ["index", "host", "path", "status", "frame_count", "duration_ms", "started_at"])]
     sort_key: Option<String>,
+    /// asc or desc.
     #[arg(long, value_parser = ["asc", "desc"])]
     sort_direction: Option<String>,
+    /// Only connections to a host in scope.
     #[arg(long)]
     in_scope_only: bool,
+    /// Only connections that are open.
     #[arg(long)]
     live_only: bool,
-    /// Include pagination metadata instead of printing the legacy array shape.
+    /// Print the number of rows and where the next ones start, not the list alone.
     #[arg(long)]
     page: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct WebSocketGetArgs {
+    /// The connection, by its ID from `capture web-socket list`.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -4573,7 +4707,7 @@ fn with_older_frames(record: &WebSocketSessionRecord) -> Value {
 enum SkillsCommand {
     /// Install the skills for Codex, Claude or both.
     Install(SkillsInstallArgs),
-    /// Inspect installed skill hashes on this CLI host without changing files.
+    /// Say whether the installed skills are those of this version.
     #[command(
         after_help = "Reads skill files on this CLI host, even when --api points elsewhere.\ncurrent means the installed file matches this build; modified_or_outdated means it differs.\nExit status 0 means the inspection finished; check each entries[].status."
     )]
@@ -4582,14 +4716,19 @@ enum SkillsCommand {
 
 #[derive(Args, Debug, Default, Serialize)]
 struct SkillsInstallArgs {
+    /// For Codex.
     #[arg(long)]
     codex: bool,
+    /// For Claude.
     #[arg(long)]
     claude: bool,
+    /// For both.
     #[arg(long)]
     all: bool,
+    /// Codex's folder of skills, where it is not the usual one.
     #[arg(long)]
     codex_dir: Option<PathBuf>,
+    /// Claude's folder of skills, where it is not the usual one.
     #[arg(long)]
     claude_dir: Option<PathBuf>,
 }
@@ -4606,6 +4745,7 @@ struct AutoReplaceSetArgs {
     session_id: Option<Uuid>,
     #[arg(long, help = AUTO_REPLACE_FILE)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
 }
@@ -4616,6 +4756,8 @@ enum ResponseInterceptCommand {
     List(SessionIdArgs),
     /// Read one held response, with its headers and body.
     Get(SessionItemIdArgs),
+    /// Wait for a held response, and print it with its headers and body. `forward`
+    /// sends it on, edited or not.
     Wait(InterceptWaitArgs),
     /// Forward one held response, as it is or changed.
     Forward(ResponseInterceptForwardArgs),
@@ -4635,6 +4777,7 @@ enum ResponseInterceptCommand {
 struct ResponseInterceptForwardArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The response, by its ID from `capture response-intercept list`.
     #[arg(long)]
     id: Uuid,
     /// A file with the edited response as raw HTTP text: the status line, the
@@ -4652,9 +4795,9 @@ enum InterceptRuleCommand {
     List(SessionIdArgs),
     /// Create a rule.
     Create(InterceptRuleCreateArgs),
-    /// Change explicitly supplied fields on an existing saved rule.
+    /// Change the given fields of a rule; the others stay.
     Update(InterceptRuleUpdateArgs),
-    /// Assign an existing rule's enabled state; never toggles or creates it.
+    /// Turn one rule on or off.
     SetEnabled(InterceptRuleSetEnabledArgs),
     /// Delete a rule.
     Delete(SessionItemIdArgs),
@@ -4670,9 +4813,10 @@ enum InterceptRuleCommand {
 struct InterceptRuleCreateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// What it holds.
     #[arg(long, default_value = "both", value_parser = ["request", "response", "both"])]
     scope: String,
-    /// Create a rule that matches all traffic. Required when no matcher is supplied.
+    /// Hold everything. Needed where no host, path or method is given.
     #[arg(long, conflicts_with_all = ["host_pattern", "path_pattern", "method_filter"])]
     all: bool,
     /// Hold only this host, such as *.example.com. Any host when left out.
@@ -4684,6 +4828,7 @@ struct InterceptRuleCreateArgs {
     /// Hold only this method; repeat for more. Any method when left out.
     #[arg(long = "method", action = ArgAction::Append)]
     method_filter: Vec<String>,
+    /// Whether it is on; true unless given.
     #[arg(long)]
     enabled: Option<bool>,
 }
@@ -4698,8 +4843,10 @@ struct InterceptRuleCreateArgs {
 struct InterceptRuleUpdateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its ID from `capture intercept-rule list`.
     #[arg(long)]
     id: Uuid,
+    /// What it holds.
     #[arg(long, value_parser = ["request", "response", "both"])]
     scope: Option<String>,
     /// Replace the host pattern; an empty string clears it.
@@ -4711,9 +4858,10 @@ struct InterceptRuleUpdateArgs {
     /// Replace the method list; repeat for multiple methods.
     #[arg(long = "method", action = ArgAction::Append, conflicts_with = "clear_methods")]
     method_filter: Option<Vec<String>>,
-    /// Clear the method list, preserving host and path patterns.
+    /// Hold any method. The host and the path stay.
     #[arg(long)]
     clear_methods: bool,
+    /// true turns it on, false off.
     #[arg(long)]
     enabled: Option<bool>,
 }
@@ -4746,9 +4894,10 @@ impl InterceptRuleUpdateArgs {
 struct InterceptRuleSetEnabledArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its ID from `capture intercept-rule list`.
     #[arg(long)]
     id: Uuid,
-    /// Desired state; the explicit true or false value is required.
+    /// true turns it on, false off.
     #[arg(long, required = true, action = ArgAction::Set)]
     enabled: bool,
 }
@@ -4766,7 +4915,10 @@ enum SequenceCommand {
     /// Ctrl+C ends it before the next one.
     Run(SessionItemIdArgs),
     /// Read one past run: the status of each step, and the values taken from it.
-    #[command(name = "run-get")]
+    #[command(
+        name = "run-get",
+        mut_arg("id", |it| it.help("The run, by its ID from `sequence runs`"))
+    )]
     RunGet(SessionItemIdArgs),
     /// Delete a sequence.
     Delete(SessionItemIdArgs),
@@ -4784,6 +4936,7 @@ enum SequenceCommand {
 struct SequenceCreateArgs {
     #[arg(long, help = SEQUENCE_FILE)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
     #[arg(long)]
@@ -4798,6 +4951,7 @@ struct ResponseInterceptForwardPayload {
 
 /// What `--file` holds, for `--help` and `schema input`.
 const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. A rule with a host_pattern or path_pattern is listed with enabled false, and conditional_enabled is whether it is on. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
+const SCANNER_RULE_FILE: &str = r#"The rule as JSON, with an id of your choice. target is response_body, response_header or request_header, and header_name the header to look at. Example: {"id":"internal-host","name":"Internal host","enabled":true,"target":"response_body","header_name":"","pattern":"[a-z]+\\.internal","severity":"low","category":"custom","description":"A name of the inner network."}"#;
 const SEQUENCE_FILE: &str = r#"The sequence as JSON, with a new UUID for each id. A later step takes what an earlier one extracted as {{token}}. Example: {"id":"00000000-0000-4000-8000-000000000001","name":"Sign in","steps":[{"id":"00000000-0000-4000-8000-000000000002","label":"Get a token","request":{"scheme":"https","host":"example.com","method":"GET","path":"/token","headers":[{"name":"Accept","value":"application/json"}],"body":""},"extractions":[{"variable_name":"token","source":"response_body","pattern":"\"token\":\"([^\"]+)\"","group":1}]}]}"#;
 
 #[derive(Deserialize)]
@@ -28770,6 +28924,37 @@ mod tests {
         let command = <Cli as clap::CommandFactory>::command();
         silent(&command, "sniper-cli", &mut found);
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    // `--id <ID>` stood there alone, and the help of `wait` was a note about `list`.
+    #[test]
+    fn each_option_says_what_it_is() {
+        fn silent(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for option in command.get_arguments().filter(|it| !it.is_hide_set()) {
+                if option.get_help().is_none() {
+                    found.push(format!("{path}: {}", option.get_id()));
+                }
+            }
+            for child in command.get_subcommands().filter(|it| !it.is_hide_set()) {
+                silent(child, &format!("{path} {}", child.get_name()), found);
+            }
+        }
+        let mut found = Vec::new();
+        let command = <Cli as clap::CommandFactory>::command();
+        silent(&command, "sniper-cli", &mut found);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        for (words, starts) in [
+            ("capture intercept wait", "Wait for a held request"),
+            (
+                "capture response-intercept wait",
+                "Wait for a held response",
+            ),
+        ] {
+            let wait = command_named(words);
+            assert!(wait.get_long_about().is_none(), "{words}");
+            let about = wait.get_about().unwrap().to_string();
+            assert!(about.starts_with(starts), "{words}: {about}");
+        }
     }
 
     // A raw request for a port that speaks HTTP waited for a TLS handshake.
