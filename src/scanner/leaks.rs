@@ -4,6 +4,7 @@
 
 use std::{collections::HashSet, ops::Range, sync::LazyLock};
 
+use chrono::{Datelike, Utc};
 use regex::Regex;
 use serde_json::Value;
 
@@ -87,16 +88,22 @@ pub(super) fn is_a_service_account(body: &str, at: usize) -> bool {
 /// Whether thirteen digits are a resident registration number: a date of birth,
 /// a digit for the century and the sex, and at the end a sum of the rest. The
 /// numbers given out since October 2020 have no such sum, and are not told
-/// from any other.
-fn is_a_resident_number(digits: &[u8]) -> bool {
+/// from any other. So a date of these days is that of an order, and so is one of
+/// somebody who would be a hundred.
+fn is_a_resident_number(digits: &[u8], this_year: i32) -> bool {
     let digit = |at: usize| u32::from(digits[at] - b'0');
     let pair = |at: usize| digit(at) * 10 + digit(at + 1);
     let sum: u32 = (0..12).map(|at| digit(at) * (at as u32 % 8 + 2)).sum();
     // Of a foreigner, two more.
     let more = if digit(6) > 4 { 13 } else { 11 };
+    let can_be = match digit(6) {
+        3 | 4 | 7 | 8 => pair(0) * 100 + pair(2) < 2010,
+        _ => this_year - (1900 + pair(0) as i32) < 100,
+    };
     (1..=12).contains(&pair(2))
         && (1..=31).contains(&pair(4))
         && (1..=8).contains(&digit(6))
+        && can_be
         && (more - sum % 11) % 10 == digit(12)
 }
 
@@ -112,6 +119,7 @@ pub(super) fn resident_numbers(
         let part = bytes.get(range)?;
         part.iter().all(u8::is_ascii_digit).then_some(part)
     };
+    let this_year = Utc::now().year();
     let (mut seen, mut left) = (HashSet::new(), MOST_SEARCHED);
     let mut found = 0;
     let mut first = None;
@@ -128,7 +136,7 @@ pub(super) fn resident_numbers(
         let before = at.checked_sub(7).map(|it| &bytes[it]);
         if alone(before)
             && alone(bytes.get(at + 8))
-            && is_a_resident_number(&[born, rest].concat())
+            && is_a_resident_number(&[born, rest].concat(), this_year)
             && seen.insert(&body[at - 6..at + 8])
             && !request_names(record, &body[at - 6..at + 8], &mut left)
         {
@@ -379,8 +387,9 @@ mod tests {
 
     /// The thirtieth or thirty-first of February, so that it is nobody's.
     fn resident_number(first_twelve: &str) -> String {
-        let last =
-            (0..10).find(|last| is_a_resident_number(format!("{first_twelve}{last}").as_bytes()));
+        let is_one =
+            |last: &i32| is_a_resident_number(format!("{first_twelve}{last}").as_bytes(), 2026);
+        let last = (0..10).find(is_one);
         format!(
             "{}-{}{}",
             &first_twelve[..6],
@@ -449,6 +458,35 @@ mod tests {
             ""
         )
         .is_empty());
+    }
+
+    // One of ten numbers with a date in front, such as those of the orders of a day, has the
+    // last digit too.
+    #[test]
+    fn a_resident_number_is_of_somebody_who_can_live_and_has_such_a_digit() {
+        let is_one = |first_twelve: &str, year: i32| {
+            let digits = |last: u8| format!("{first_twelve}{last}").into_bytes();
+            (0..10).any(|last| is_a_resident_number(&digits(last), year))
+        };
+        for (first_twelve, expected) in [
+            // The century of 1900: 1 and 2, and 5 and 6 of foreigners.
+            ("261230100000", false),
+            ("260101200471", false),
+            ("261230500000", false),
+            ("270101100000", true),
+            ("270101600000", true),
+            ("800231123456", true),
+            // That of 2000: 3 and 4, and 7 and 8.
+            ("200930300000", true),
+            ("201001300000", false),
+            ("201001700000", false),
+            ("261230400000", false),
+            ("010230412345", true),
+            ("010230812345", true),
+        ] {
+            assert_eq!(is_one(first_twelve, 2026), expected, "{first_twelve}");
+        }
+        assert!(!is_one("270101100000", 2027));
     }
 
     // The request is searched for a value and not for each place that has it,

@@ -163,7 +163,8 @@ AWS key ID counts only with its secret beside it, and the temporary credentials
 that Cognito gives an app are **Low**. A Korean resident registration number is
 told by its date and its last digit; one is **Medium**, those of more people are
 **High**, and the finding does not repeat it. The numbers given out since October
-2020 have no such digit and are not found. The `jwt` rule names the claims of a
+2020 have no such digit and are not found. A date since then, or one that makes somebody
+a hundred, is taken for that of an order. The `jwt` rule names the claims of a
 token that hold a password, a key or a password hash.
 
 A password is found by its name, also where a settings API has the name in one field and
