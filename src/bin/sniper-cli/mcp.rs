@@ -324,7 +324,7 @@ fn tool_list() -> Vec<Value> {
             "file_read",
             true,
             "A text file of this conversation, in parts: one that the person sent, or one you made. \
-             Its values that sign in are hidden.",
+             Values whose name says that they sign in are hidden.",
             json!({
                 "file": text("Its name. Of two with the same name it is the last one."),
                 "from_line": number("Read on from this line."),

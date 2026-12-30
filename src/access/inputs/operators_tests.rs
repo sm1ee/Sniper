@@ -159,7 +159,7 @@ async fn no_operator_is_told_in_doubt() {
         let object = got["email"].as_object()?;
         object.keys().next().map(|it| &**it)
     }
-    let cases: [(&str, Shop); 15] = [
+    let cases: [(&str, Shop); 16] = [
         ("it makes a text of what it gets", |got, _| {
             found(got["email"] == EMAILS[1])
         }),
@@ -219,6 +219,16 @@ async fn no_operator_is_told_in_doubt() {
         ("one of three requests fails", |got, at| match at % 3 {
             2 => status(500, "Oops"),
             _ => found(got["email"] == EMAILS[1]),
+        }),
+        // One of four, and by chance the same ad for each wrong name.
+        ("a page for a wrong name with an ad", |got, _| {
+            let ad = match (operator(got), &got["email"]) {
+                (None, it) if it == EMAILS[1] => return found(true),
+                (Some("$eq"), it) if it["$eq"] == EMAILS[1] => "Tea",
+                (Some("$zz"), _) => "Books",
+                _ => "Shoes",
+            };
+            Json(json!({ "error": "Wrong email or password", "ad": ad })).into_response()
         }),
         ("two servers in turn", |_, at| match at % 2 {
             0 => Json(json!({ "version": 1 })).into_response(),
@@ -475,8 +485,9 @@ async fn the_requests_for_it_are_counted() {
         let sign = asks.matches(['\'', '"', '\\']).count();
         match () {
             () if sign > 0 => status(500, &"no ".repeat(sign)),
-            () if asks.starts_with("id[$eq]=1002&") => page("All".into()),
-            () if asks == "id=1002&password=s3" => page(String::new()),
+            () if asks.starts_with("id[$eq]=1002&") || asks == "id=1002&password=s3" => {
+                page(String::new())
+            }
             () => page("None".into()),
         }
     });

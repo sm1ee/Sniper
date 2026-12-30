@@ -347,6 +347,13 @@ impl Run {
         if self.asker.alike(&wrong, &shown, &echo).await != Some(false) {
             return Ok(None);
         }
+        // With the captured value it signs in as the request does. The page for a wrong name
+        // can have another ad each time.
+        if shown.status == wrong.status
+            && self.asker.alike(&asked.base, &shown, &echo).await == Some(false)
+        {
+            return Ok(None);
+        }
         let Some(other) = self.asker.send(&other).await? else {
             return Ok(None);
         };
