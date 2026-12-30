@@ -100,6 +100,8 @@ function loadFunctions(names, globals = {}) {
     context.sessionsWithUnsavedEdits ??= () => [];
   }
   if (names.includes("askAboutUnsavedEdits")) names = [...new Set([...names, "sessionsWithUnsavedEdits"])];
+  // What Pretty laid out is kept for the editor's history. A fixture without an editor has none.
+  if (names.includes("replayRequestEditorText")) context.laidOutDraft ??= {};
   // A tool without a result says why.
   if (names.includes("markEmptyDecoderOutputs")) names = [...new Set([...names, "decoderOutputsNote"])];
   // An empty response pane of Replay says whether the request changed since.

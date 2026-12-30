@@ -1,0 +1,110 @@
+// Undo and Redo in Replay's editor over the shipped CodeMirror history: what is
+// sent is what the text stood for when it was there before.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const vm = require("node:vm");
+const { editorFixture, source } = require("./replay-editor-fixture.cjs");
+
+const JSON_BODY = '{"total":3000,"note":"new","a":[1]}';
+const FORM = "a=1&total=3000&note=new";
+const PARTS = '--b\r\nContent-Disposition: form-data; name="total"\r\n\r\n3000\r\n--b--\r\n';
+const request = (type, body, length = body.length) =>
+  `PATCH /api/orders/3 HTTP/1.1\r\nHost: example.com\r\nContent-Type: ${type}\r\nContent-Length: ${length}\r\n\r\n${body}`;
+
+function open(text, { view = "pretty", auto = true } = {}) {
+  const f = editorFixture(), byId = f.document.getElementById;
+  f.document.getElementById = (id) => id === "proxySettingAutoContentLength" ? { checked: auto } : byId(id);
+  f.state.replayMessageViews.request = view;
+  f.a.requestText = text;
+  f.render();
+  // A second passes between two edits, or the history takes them for one.
+  let now = Date.now();
+  f.type = (after, insert) => {
+    const { view } = f.cv(), { time } = view.state.update({}).constructor;
+    const at = f.cv().getContent().indexOf(after) + after.length;
+    assert.ok(at >= after.length, `${after} is in the editor`);
+    view.dispatch({ changes: { from: at, insert }, userEvent: "input.type", annotations: time.of(now += 1000) });
+  };
+  return f;
+}
+const length = (text) => Number(/Content-Length: (\d+)/.exec(text)[1]);
+const body = (text) => text.slice(/\r?\n\r?\n/.exec(text).index).replace(/^\r?\n\r?\n/, "");
+
+for (const [type, text] of [["application/json", JSON_BODY], ["application/x-www-form-urlencoded", FORM], ["multipart/form-data; boundary=b", PARTS]]) {
+  for (const view of ["pretty", "raw"]) for (const auto of [true, false]) {
+    test(`${type}, ${view}, auto Content-Length ${auto ? "on" : "off"}: Undo gives the captured bytes, Redo each edit`, () => {
+      const captured = request(type, text), f = open(captured, { view, auto });
+      const drafts = [f.a.requestText], shown = [f.cv().getText()];
+      for (const insert of ["9", "88", "777"]) {
+        f.type("3000", insert);
+        drafts.push(f.a.requestText); shown.push(f.cv().getText());
+        if (auto) assert.equal(length(f.a.requestText), body(f.a.requestText).length);
+      }
+      for (let step = 2; step >= 0; step -= 1) {
+        assert.equal(f.undo(), true);
+        assert.equal(f.cv().getText(), shown[step]);
+        assert.equal(f.a.requestText, drafts[step], `after ${3 - step} undos`);
+      }
+      assert.equal(f.a.requestText, captured);
+      assert.equal(f.undo(), false, "nothing is left to undo");
+      for (let step = 1; step <= 3; step += 1) {
+        assert.equal(f.redo(), true);
+        assert.equal(f.cv().getText(), shown[step]);
+        assert.equal(f.a.requestText, drafts[step], `after ${step} redos`);
+      }
+      assert.equal(f.redo(), false);
+    });
+  }
+}
+
+test("Undo gives back a Content-Length that the person typed, and Redo the counted one", () => {
+  for (const view of ["pretty", "raw"]) {
+    const f = open(request("application/x-www-form-urlencoded", FORM), { view });
+    f.type("Content-Length: 23", "0");
+    const typed = f.a.requestText;
+    assert.equal(length(typed), 230);
+    f.type("3000", "9");
+    const counted = f.a.requestText;
+    assert.equal(length(counted), 24);
+    f.undo();
+    assert.equal(f.a.requestText, typed);
+    f.redo();
+    assert.equal(f.a.requestText, counted);
+  }
+});
+
+test("another method in Pretty is undone to the captured bytes", () => {
+  const captured = request("application/json", JSON_BODY), f = open(captured);
+  for (const name of ["changeReplayMethod", "syncReplayRequestEditorForTab", "getReplayTabById", "requestTextWithMethod"]) vm.runInContext(source(name), f.context);
+  f.context.changeReplayMethod("PUT", f.a.id);
+  assert.equal(f.a.requestText, captured.replace(/^PATCH/, "PUT"));
+  assert.equal(f.undo(), true);
+  assert.equal(f.a.requestText, captured);
+  assert.equal(f.redo(), true);
+  assert.equal(f.a.requestText, captured.replace(/^PATCH/, "PUT"));
+});
+
+// Raw shows what is sent, so a text that Pretty laid out cannot stay there.
+test("an edit made in Pretty and undone in Raw leaves the captured text in both", () => {
+  const captured = request("application/json", JSON_BODY), f = open(captured);
+  f.type("3000", "9");
+  f.state.replayMessageViews.request = "raw";
+  f.context.renderReplayViewContent("request");
+  assert.equal(f.undo(), true);
+  assert.equal(f.a.requestText, captured);
+  assert.equal(f.cv().getText(), captured);
+});
+
+test("the response of the sent request is back once each edit is undone", () => {
+  const f = open(request("application/json", JSON_BODY));
+  const answer = { id: "answer", response: { headers: [], body_preview: "" } };
+  f.a.responseRecord = answer;
+  const entry = { ...f.context.cloneRepeaterHistoryEntry({ request: f.a.baseRequest, requestText: f.a.requestText, responseRecord: answer }),
+    targetScheme: f.a.targetScheme, targetHost: f.a.targetHost, targetPort: f.a.targetPort };
+  f.a.historyEntries = [entry]; f.a.historyIndex = 0;
+  assert.equal(f.context.replayTabIsAt(f.a, entry), true);
+  f.type("3000", "9");
+  assert.equal(f.a.responseRecord, null);
+  f.undo();
+  assert.equal(f.a.responseRecord?.id, "answer");
+});

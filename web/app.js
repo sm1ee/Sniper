@@ -20765,16 +20765,20 @@ function replayRequestTextsEquivalent(left, right) {
 // Pretty view shows a JSON body reformatted, but the draft keeps the request as
 // captured: a signed or byte-compared body must not change because someone looked
 // at it. Once the operator edits the text, what they see becomes the draft.
-// ponytail: edit-then-undo keeps the formatted text, not the captured bytes.
+// The history of the editor keeps which draft a formatted text stands for
+// (`laidOutDraft`), so Undo gives the captured bytes back.
 function replayRequestEditorText(draft, tab = getActiveReplayTab()) {
   const text = draft || "";
+  laidOutDraft.last = null;
   // A body that is not UTF-8 shows in its charset, or its bytes as Burp's Raw
   // view does, in every view; the draft keeps it as Base64.
   if (replayTabBodyIsBinary(tab)) return rawRequestWithBinaryBody(text, bodyCharset(tab.baseRequest, tab));
   if (state.replayMessageViews.request !== "pretty") return text;
   const normalized = text.replace(/\r\n/g, "\n");
   const pretty = prettyFormat(normalized, {}, { jsonLines: false });
-  return pretty === normalized ? text : pretty;
+  if (pretty === normalized) return text;
+  laidOutDraft.last = { shown: pretty, draft: text };
+  return pretty;
 }
 
 function replayTabBodyIsBinary(tab) {
@@ -20810,23 +20814,24 @@ function replayEditorShowsDraft(shown, draft, tab = getActiveReplayTab()) {
     || replayDraftFromEditor(shown, tab) === draft;
 }
 
-function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
+/** `restored` says that Undo or Redo brought the text back, and the draft it stood for where that is another text. */
+function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null, restored = null) {
   const activeTab = getActiveReplayTab();
   if (!activeTab || activeTab.type === "websocket") {
     return;
   }
   const previousText = activeTab.requestText;
   const rendered = replayRequestEditorText(previousText);
-  if (rendered !== previousText && shownText === rendered) return;
-  const newText = replayDraftFromEditor(shownText, activeTab);
+  if (!restored && rendered !== previousText && shownText === rendered) return;
+  const newText = restored?.draft ?? replayDraftFromEditor(shownText, activeTab);
   let candidate = validatedCandidate;
-  if (!candidate && !acceptReplayRequestEdit(newText, activeTab, value => { candidate = value; })) {
+  if (!candidate && !acceptReplayRequestEdit(newText, activeTab, value => { candidate = value; }, !!restored)) {
     // CodeMirror rejects before dispatch; the legacy editor has already applied
     // its input, so restore the whole previous draft rather than trim the paste.
     setReplayRequestEditorText(rendered, { preserveSelection: true });
     return false;
   }
-  const { requestText: nextText, request: parsed } = candidate || replayRequestEditCandidate(activeTab, newText);
+  const { requestText: nextText, request: parsed } = candidate || replayRequestEditCandidate(activeTab, newText, !!restored);
   // Recover an older unsavable base only when the operator explicitly replaces
   // it with a complete, smaller request. Ordinary edits retain Reset's baseline.
   if (parsed && replayRequestSizeError("", activeTab.baseRequest)) {
@@ -20834,7 +20839,10 @@ function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
   }
   if (renderedHttpReplayDraftOwner?.tab === activeTab) renderedHttpReplayDraftOwner.preservedVersionDraft = null;
   activeTab.protobufEditRevision = (activeTab.protobufEditRevision || 0) + 1;
-  if (nextText !== newText) setReplayRequestEditorText(replayDraftShown(nextText, activeTab, shownText), { preserveSelection: true });
+  // Whatever is written here after an Undo ends Redo. Only Raw needs it: it
+  // shows what is sent, and not what Pretty had made of it.
+  const rewrite = restored ? restored.draft !== null && state.replayMessageViews.request !== "pretty" : nextText !== newText;
+  if (rewrite) setReplayRequestEditorText(replayDraftShown(nextText, activeTab, shownText), { preserveSelection: true });
   activeTab.requestText = nextText;
   activeTab.httpVersionMode = replayHttpVersionState(parsed, nextText, activeTab.httpVersionMode);
   activeTab.requestBytes = null;
@@ -29013,14 +29021,17 @@ function canStoreReplayRequest(requestText, request, action = "apply this edit")
   return false;
 }
 
-function replayRequestEditCandidate(tab, newText) {
+function replayRequestEditCandidate(tab, newText, restored = false) {
   // Preserve body bytes when only headers changed in a newline-normalizing editor,
   // and only auto-update Content-Length when the body itself changed so manual
-  // Content-Length edits are never overwritten on every keystroke.
+  // Content-Length edits are never overwritten on every keystroke. A text that
+  // Undo or Redo restored comes with the length it had.
   const before = splitRawHttpMessage(tab.requestText);
   const after = splitRawHttpMessage(newText);
   let bodyChanged = false;
-  if (tab.baseRequest?.body_encoding !== "base64") {
+  if (restored) {
+    // Nothing to keep or to count.
+  } else if (tab.baseRequest?.body_encoding !== "base64") {
     if (before.body.replace(/\r\n?/g, "\n") === after.body.replace(/\r\n?/g, "\n")) {
       const boundary = /\r?\n\r?\n/.exec(newText);
       if (boundary) newText = newText.slice(0, boundary.index + boundary[0].length) + before.body;
@@ -29053,10 +29064,10 @@ function replayRequestEditCandidate(tab, newText) {
   return { request, requestText: request?._normalizedRawText || newText };
 }
 
-function acceptReplayRequestEdit(text, tab = getActiveReplayTab(), acceptedCandidate = null) {
+function acceptReplayRequestEdit(text, tab = getActiveReplayTab(), acceptedCandidate = null, restored = false) {
   if (!tab || tab.type === "websocket" || replayEditorShowsDraft(text, tab.requestText, tab)) return true;
   if (!canStoreReplayRequest(text, null)) return false;
-  const candidate = replayRequestEditCandidate(tab, text);
+  const candidate = replayRequestEditCandidate(tab, text, restored);
   if (!canStoreReplayRequest(candidate.requestText, candidate.request || tab.baseRequest)) return false;
   if (acceptedCandidate) acceptedCandidate(candidate);
   return true;
@@ -42415,7 +42426,8 @@ function addCMUpdateListener(view, callback) {
           candidate = pending.candidate;
         }
       }
-      callback(lineEndings.text(update.state), candidate);
+      const restored = isReplay && update.transactions?.some((transaction) => transaction.isUserEvent("undo") || transaction.isUserEvent("redo"));
+      callback(lineEndings.text(update.state), candidate, restored ? { draft: laidOutDraft.at(update.state) } : null);
     }
   });
   const extensions = [listener];
@@ -42965,6 +42977,31 @@ function createLineEndingTracker() {
   };
 }
 const lineEndings = createLineEndingTracker();
+// The draft that the text in Replay's editor stands for, where Pretty laid that
+// text out (`replayRequestEditorText` sets the last one). The history keeps it
+// beside the text it belongs to.
+const laidOutDraft = (() => {
+  const record = CM.StateEffect.define();
+  const field = CM.StateField.define({
+    create: () => null,
+    update(draft, transaction) {
+      if (transaction.docChanged) draft = null;
+      for (const effect of transaction.effects) if (effect.is(record)) draft = effect.value;
+      return draft;
+    },
+  });
+  const of = (text) => laidOutDraft.last?.shown === text ? laidOutDraft.last.draft : null;
+  const at = (state) => state.field(field, false) ?? null;
+  return {
+    last: null,
+    field,
+    of,
+    at,
+    record: (text) => record.of(of(text)),
+    undoable: CM.invertedEffects.of((transaction) => transaction.docChanged
+      ? [record.of(at(transaction.startState))] : []),
+  };
+})();
 const setSearchActiveIndex = CM.StateEffect.define();
 const searchDecoField = CM.StateField.define({
   create() {
@@ -43071,7 +43108,8 @@ class SniperCodeView {
         // Initial content is a baseline, not an undoable edit from an empty pane.
         doc: options.content || "",
         extensions: [...createBaseExtensions(options), searchDecoField, changedDecoField, packetEvidenceField,
-          lineEndings.field.init(() => lineEndings.marks(options.content || "")), lineEndings.undoable],
+          lineEndings.field.init(() => lineEndings.marks(options.content || "")), lineEndings.undoable,
+          laidOutDraft.field.init(() => laidOutDraft.of(options.content || "")), laidOutDraft.undoable],
       }),
       parent: container,
     });
@@ -43104,6 +43142,7 @@ class SniperCodeView {
     view.sniperDecodedPreview?.hide();
     const nextText = text || "";
     if (lineEndings.text(view.state) === nextText) {
+      if (laidOutDraft.at(view.state) !== laidOutDraft.of(nextText)) view.dispatch({ effects: laidOutDraft.record(nextText) });
       return;
     }
     this.replaceText({ from: 0, to: view.state.doc.length, insert: nextText }, nextText);
@@ -43114,6 +43153,7 @@ class SniperCodeView {
     view.sniperDecodedPreview?.hide();
     const nextText = text || "";
     if (lineEndings.text(view.state) === nextText) {
+      if (laidOutDraft.at(view.state) !== laidOutDraft.of(nextText)) view.dispatch({ effects: laidOutDraft.record(nextText) });
       return;
     }
     // Replace only what differs, so the caret moves with the text around it when
@@ -43138,7 +43178,7 @@ class SniperCodeView {
     if (hidden) viewState.inView = true;
     cmProgrammaticViews.add(view);
     try {
-      view.dispatch({ changes, effects: lineEndings.record(text) });
+      view.dispatch({ changes, effects: [lineEndings.record(text), laidOutDraft.record(text)] });
     } finally {
       cmProgrammaticViews.delete(view);
       if (hidden) viewState.inView = false;
