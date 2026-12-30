@@ -59,7 +59,7 @@ flowchart LR
 - `src/access/around.rs`、`web/around.js`：Try ways around。把被拒绝的 GET 的路径换成其他写法发送，并用同样的写法请求一个不存在的路径。只有两者得到的内容不同，才算绕过。
 - `src/access/other_site.rs`、`web/other-site.js`：Try as another site。把已登录的请求按另一个站点的页面会发送的形式发送。综合响应允许的来源（origin）、Cookie 的 `Set-Cookie` 和未登录时的响应，判断这种页面能否得到数据。
 - `src/access/token.rs`、`web/check-token.js`：Check token。以 JWT 登录的 GET 换上无人签名的令牌发送。令牌被接受时，还要满足两点才算数：不带令牌得不到这个响应，并且损坏的令牌或不带令牌的请求会被拒绝。
-- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。其中的密码或代码在用户同意后按捕获时的原样发送；如果原样的请求得到的响应与捕获的不同，检查就会结束。如果值被当作路径读取，就请求 `/etc/passwd`，响应中出现该文件即为证据；请求可能修改数据时改用 `/proc/version`，它不会被任何请求改动。在登录请求中，`{"$eq":"bob"}` 这样的运算符要与一个任何数据库都不认识的运算符对照才算数。如果响应会转到某个值，证据是浏览器会前往另一台主机；如果响应头中含有某个值，证据是换行能产生新的响应头。开启 OAST 时，可能是地址的值还会换成 OAST 服务器上的地址发送，收到回调就说明服务器访问了它。
+- `src/access/inputs.rs`、`web/inputs.js`：Check inputs。请求中的每个值分别带一个符号和两个相同符号发送。只有不把符号当作普通文本的服务器，才会对两者给出不同的响应。其中的密码或验证码在用户同意后按捕获时的原样发送；如果原样的请求得到的响应与捕获的不同，检查就会结束。如果值被当作路径读取，就请求 `/etc/passwd`，响应中出现该文件即为证据；请求可能修改数据时改用 `/proc/version`，它不会被任何请求改动。在登录请求中，`{"$eq":"bob"}` 这样的运算符要与一个任何数据库都不认识的运算符对照才算数。如果响应会转到某个值，证据是浏览器会前往另一台主机；如果响应头中含有某个值，证据是换行能产生新的响应头。开启 OAST 时，可能是地址的值还会换成 OAST 服务器上的地址发送，收到回调就说明服务器访问了它。
 - `src/access/params.rs`：Guess parameters，与 Check inputs 共用对话框。一个请求带上许多名称；某一组得到不同的响应时，不断对半拆分，直到只剩一个。旁边再放一个编造的名称，以确认并非任何名称都有同样的效果。
 - `src/at_once.rs`、`web/at-once.js`：Replay 的 Send at once。每个请求都按 Replay 的方式发送，由内置 reqwest 副本中的钩子扣住末尾，直到其他请求都就位。`src/access/change/at_once.rs` 在发送前后查看一个页面，并说明其中改变了什么。
 - `src/report.rs`：把发现项写成 Markdown，供 Findings 菜单、`sniper-cli` 和 Agent 使用。

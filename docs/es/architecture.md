@@ -111,10 +111,10 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   petición con sesión iniciada sale como la enviaría la página de otro sitio. El
   origen que permite la respuesta, el `Set-Cookie` de la cookie y la respuesta
   sin sesión iniciada indican juntos si una página así obtiene los datos.
-- `src/access/token.rs`, `web/check-token.js`: Check token. Un GET que inicia
-  sesión con un JWT sale con tokens que nadie firmó. Uno aceptado solo cuenta si
-  la respuesta no se da sin el token, y si el servidor rechaza uno roto o la
-  falta de token.
+- `src/access/token.rs`, `web/check-token.js`: Check token. Un GET autenticado
+  con un JWT sale con tokens que nadie firmó. Uno aceptado solo cuenta si la
+  respuesta no se da sin el token, y si el servidor rechaza uno roto o la falta
+  de token.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Cada valor de una
   petición sale con un signo y con dos. Solo lo que lee el signo como algo más
   que texto responde al primero de otra forma que al segundo. Una contraseña o
