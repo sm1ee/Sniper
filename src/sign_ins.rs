@@ -503,11 +503,31 @@ impl SignIns {
         let since = read.map_or(captured_at, |it| it.at - SLOWEST);
         let at = Utc::now();
         if old.names_its_account() {
-            let is_it = |it: &TransactionRecord| it.started_at > since && old.is_followed_by(it);
-            let found = history.newest(is_it).await;
-            let newer = found.and_then(|it| Host::of(&it, by_client(&it)).ok());
-            let is_other = |it: &Host| identity(&it.headers) != identity(&old.headers);
-            if let Some(newer) = newer.filter(is_other) {
+            let mut refused = BTreeSet::new();
+            let newer = loop {
+                let is_it = |it: &TransactionRecord| {
+                    it.started_at > since
+                        && old.is_followed_by(it)
+                        && identity(&by_client(it).headers).is_disjoint(&refused)
+                };
+                let found = history.newest(is_it).await;
+                let newer = found.and_then(|it| Host::of(&it, by_client(&it)).ok());
+                let Some(newer) = newer else { break None };
+                let (new, so_far) = (identity(&newer.headers), refused.len());
+                let new = &new - &identity(&old.headers);
+                if new.is_empty() {
+                    break None;
+                }
+                for token in new {
+                    if old.saw_refused(&token, history).await {
+                        refused.insert(token);
+                    }
+                }
+                if refused.len() == so_far {
+                    break Some(newer);
+                }
+            };
+            if let Some(newer) = newer {
                 let home = self.session_of(name);
                 if let Ok(home) = home {
                     // What went wrong is in the log, and the old value stays.
@@ -788,6 +808,27 @@ impl Host {
         names_the_account(&own, &own)
     }
 
+    /// Whether the server refused a token that had not ended, at an address where it took
+    /// one of these. A page that is for everybody takes any that somebody signed to try it.
+    async fn saw_refused(&self, token: &Pair, history: &TransactionStore) -> bool {
+        let (end, mut own) = (ends(token), self.values());
+        own.retain(|it| account(it).is_some());
+        let answered = |it: &TransactionRecord| {
+            let (sent, is_out) = (identity(&it.request.headers), looks_signed_out(it));
+            let is_it = match is_out {
+                true => sent.contains(token) && end.is_none_or(|end| it.started_at < end),
+                false => it.status? < 400 && !sent.is_disjoint(&own),
+            };
+            let is_here = is_it && place_of(it).is_ok_and(|it| it == self.host);
+            is_here.then(|| (is_out, (it.method.clone(), it.path.clone())))
+        };
+        let ids: Vec<_> = history.ids().await.into_iter().map(Some).collect();
+        let all = history.read_without_bodies(&ids, answered).await;
+        let (out, taken): (Vec<_>, Vec<_>) = all.into_iter().flatten().partition(|it| it.0);
+        let taken: BTreeSet<_> = taken.into_iter().map(|it| it.1).collect();
+        out.iter().any(|(_, at)| taken.contains(at))
+    }
+
     /// Whether a later request of a client is of the same account: its tokens
     /// name it, and all else that says who sent it is there and the same: a
     /// token can be that of an app, whose cookie tells who uses it. A token from
@@ -801,12 +842,12 @@ impl Host {
         }
         let old = identity(&self.headers);
         let new = identity(&by_client(record).headers);
-        let ends = |it: &Pair| claims(it)?.get("exp")?.as_f64();
         let signed = |it: &Pair| {
             let token = credentials(&it.1).1.trim_matches('"');
             token.rsplit('.').next().unwrap_or_default().to_string()
         };
         // What it had is no newer and no older one. Two cookies can have one name.
+        // One that somebody made can end long after the real ones.
         let is_no_newer = |it: &Pair| {
             let was = old.iter().find(|(name, _)| *name == it.0);
             let is_changed = |was: &Pair| {
@@ -814,7 +855,8 @@ impl Host {
                 let is_forged = signed(it).is_empty() || signed(it) == signed(was);
                 claims(it).is_some() && (claims(it) == claims(was) || is_signed && is_forged)
             };
-            let is_it = |was: &Pair| ends(it) < ends(was) || is_changed(was);
+            let is_older = |was: &Pair| ends(it) < ends(was) && made(it) <= made(was);
+            let is_it = |was: &Pair| is_older(was) || is_changed(was);
             !old.contains(it) && was.is_some_and(is_it)
         };
         let has = |(name, _): &Pair| new.iter().any(|(it, _)| it == name);
@@ -893,9 +935,7 @@ impl<'a> Taken<'a> {
             return *is_given;
         }
         // It says when it was made, so few bodies are read.
-        let made = claims(token).and_then(|it| it.get("iat")?.as_f64());
-        let made = made.and_then(|at| DateTime::from_timestamp(at as i64, 0));
-        let since = made.map(|made| made.min(first) - WRONG_BY);
+        let since = made(token).map(|made| made.min(first) - WRONG_BY);
         let may_have = |it: &TransactionRecord| {
             let is_in_time = since.is_none_or(|since| since <= it.started_at);
             (it.response.is_some() && is_in_time && it.started_at <= first).then_some(it.id)
@@ -1688,7 +1728,16 @@ fn claims((_, value): &Pair) -> Option<Claims> {
 
 /// When a JSON Web Token ends, if it does.
 fn ends(token: &Pair) -> Option<DateTime<Utc>> {
-    let at = claims(token)?.get("exp")?.as_f64()?;
+    time_in(token, "exp")
+}
+
+/// When it was made, if it says so.
+fn made(token: &Pair) -> Option<DateTime<Utc>> {
+    time_in(token, "iat")
+}
+
+fn time_in(token: &Pair, claim: &str) -> Option<DateTime<Utc>> {
+    let at = claims(token)?.get(claim)?.as_f64()?;
     DateTime::from_timestamp(at as i64, 0)
 }
 

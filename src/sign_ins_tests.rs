@@ -1256,6 +1256,48 @@ async fn a_token_that_somebody_changed_is_no_newer_one() {
 }
 
 #[tokio::test]
+async fn a_token_that_the_server_refused_is_no_newer_one() {
+    let now = Utc::now();
+    let place = "https://shop.example.com";
+    // Lives for as many seconds, by a clock that is as many ahead.
+    let made = |at: i64, lives: i64| {
+        let at = now.timestamp() + at;
+        token(json!({ "sub": "17", "iat": at, "exp": at + lives }))
+    };
+    let (real, forged, next) = (made(0, 300), made(1, 3600), made(2, 300));
+    // Where the forged one went, what came of it, there and at a page for everybody, and
+    // what the sign-in has then.
+    for (path, refused, public, then) in [
+        ("/api/me", 401, 200, &real),
+        ("/api/me", 401, 401, &real),
+        // An address can refuse everybody.
+        ("/api/admin", 401, 200, &forged),
+        // Nothing tells what it is, until the browser has another one.
+        ("/api/me", 200, 200, &forged),
+    ] {
+        let app = App::new();
+        let home = app.session("home").await;
+        let sent = |path: &str, token: &str, status, at| {
+            let cookie = format!("at={token}");
+            let url = format!("{place}{path}");
+            let mut record = row(&url, &[("Cookie", &cookie)], status, &[]);
+            record.started_at = now + chrono::Duration::milliseconds(at);
+            record
+        };
+        let saved = app.save(&home, "zed", sent("/api/me", &real, 200, 1));
+        saved.await.unwrap();
+        home.store.insert(sent(path, &forged, refused, 3)).await;
+        home.store.insert(sent("/", &forged, public, 4)).await;
+        let has = |token: &str| headers(&[("Cookie", &format!("at={token}"))]);
+        let newest = || async { newest(&app.state, "zed", place).await.unwrap() };
+        assert_eq!(newest().await, has(then), "{path} {refused} {public}");
+        // The real ones end before it.
+        home.store.insert(sent("/api/me", &next, 200, 5)).await;
+        assert_eq!(newest().await, has(&next), "{path} {refused} {public}");
+    }
+}
+
+#[tokio::test]
 async fn a_name_that_was_saved_again_meanwhile_keeps_what_it_was_given() {
     let app = App::new();
     let home = app.session("home").await;
