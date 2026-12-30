@@ -78,7 +78,7 @@
       const found = kind.lines(result, app);
       say(result.says);
       ways.replaceChildren(...found.map(([line, request]) => {
-        const node = button("secondary-action", line, () => {
+        const node = button(kind.sentences ? "secondary-action is-sentence" : "secondary-action", line, () => {
           close();
           app.openRow(request);
         });

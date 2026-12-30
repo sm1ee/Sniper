@@ -5,7 +5,7 @@ const path = require("node:path");
 require("../web/at-once.js");
 require("../web/around.js");
 require("../web/other-site.js");
-const { fits } = require("../web/check-token.js");
+const { fits, open } = require("../web/check-token.js");
 
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
@@ -77,4 +77,35 @@ test("the row that a tab came from counts until the request is another one", () 
   assert.deepEqual(checked, ["r1", "r1", "own"]);
   c.openTransactionRecordInReplay(row(403));
   assert.equal(offered(), undefined);
+});
+
+// The same host had another verifier under /api/v1, and nothing said so.
+test("below the result stands where else the token signs in, which leads to a request there", async (t) => {
+  const { frame } = globalThis.SniperAtOnce;
+  t.after(() => { globalThis.SniperAtOnce.frame = frame; });
+  const node = (props = {}) => Object.assign({ children: [], listeners: {}, classList: { toggle() {} }, setAttribute() {}, focus() {},
+    append(...all) { this.children.push(...all); }, replaceChildren(...all) { this.children = all; },
+    addEventListener(name, run) { this.listeners[name] = run; } }, props);
+  const [form, body, footer] = [node(), node(), node()], opened = [];
+  globalThis.SniperAtOnce.frame = () => ({ backdrop: node(), form, body, footer,
+    element: (_tag, className) => node({ className }), button: (className, textContent, click) => node({ className, textContent, click }) });
+  const says = "The same token also signs in /api/v1 (12 requests). Not checked there.";
+  const asked = [];
+  let elsewhere = [{ says, path: "/api/v1", requests: 12, request: "r8", number: 118 }];
+  await open({
+    sessionId: () => "s1", newId: () => "n1", openDialog: () => () => {}, openRow: (id) => opened.push(id),
+    request: async (url, { body: sent }) => {
+      const { preview } = JSON.parse(sent);
+      asked.push(preview);
+      return { ok: true, json: async () => (preview ? { method: "GET", path: "/api/v2/me", planned: 9 } : { came: "not_found", says: "No forged token is accepted.", sent: 9, elsewhere }) };
+    },
+  }, "r1");
+  await form.listeners.submit({ preventDefault() {} });
+  const lines = body.children.at(-1);
+  assert.deepEqual([lines.hidden, lines.children.map((it) => it.textContent)], [false, [says]]);
+  lines.children[0].click();
+  assert.deepEqual([opened, asked], [["r8"], [true, false]], "it opens a request there, and sends none");
+  elsewhere = undefined;
+  await form.listeners.submit({ preventDefault() {} });
+  assert.equal(lines.hidden, true);
 });

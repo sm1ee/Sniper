@@ -1026,6 +1026,11 @@ The public key comes from HTTP history: a JWKS, a certificate or a PEM of the si
 issuer. When the result says that the key was not tried, open the address that has it,
 such as the JWKS of the issuer, and check again.
 
+A check is of one request, and another folder of the host can have another verifier. Below
+the result stands where else HTTP has a token of the same account, at most three:
+`The same token also signs in /api/v1 (12 requests). Not checked there.` Press it to open
+one of these requests.
+
 What it does not do:
 
 - It sends no token in the name of somebody else: an app that reads no signature can make

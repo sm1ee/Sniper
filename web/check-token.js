@@ -12,7 +12,9 @@
   const KIND = {
     title: "Check token", start: "Check", path: "/api/access/token",
     line: ({ method, path }) => `${method} ${path}`,
-    lines: () => [],
+    // Another folder of the host can have another verifier, and nothing went out there.
+    sentences: true,
+    lines: ({ elsewhere }) => (elsewhere || []).map((it) => [it.says, it.request]),
     next: root.SniperOtherSite.next,
   };
 

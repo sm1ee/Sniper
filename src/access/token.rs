@@ -5,11 +5,13 @@
 //! the token has to be what signs the request in, and a token beside it has to be
 //! refused. So the request is made small first, while the good token is in it:
 //! nothing that may sign in or renew the token goes out beside a forged one.
+//! Another folder of the host can have another verifier: the answer names where else
+//! the token signs in, and nothing goes out there.
 
 use std::{
     borrow::Cow,
-    cell::Cell,
-    collections::HashSet,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::{Arc, LazyLock},
@@ -59,9 +61,10 @@ use crate::{
     recheck::{FindingCheck, Shows},
     response_changes::text,
     scanner::{origin_is_same_site, percent_decode, ScannerFinding, Severity},
+    service_map::request_kind,
     service_map_auth::signs_in,
     session::SessionContext,
-    sign_ins::may_sign_in,
+    sign_ins::{self, may_sign_in},
     state::AppState,
     templates::dsl::hmac_sha256,
 };
@@ -75,6 +78,8 @@ const MOST_TOKENS: usize = 3;
 const MOST_KEYS: usize = 6;
 /// Answers that are read for the public key of a token.
 const MOST_KEY_ROWS: usize = 20;
+/// The other places of a token that are named.
+const MOST_ELSEWHERE: usize = 3;
 
 // ── The token ──
 
@@ -494,6 +499,91 @@ async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(Stri
         }
     }
     found
+}
+
+// ── Where else a token signs in ──
+
+/// Where else HTTP has a token of the same account, by the first folders of the path:
+/// `/api/v1` can have another verifier than `/api/v2`, and this check says nothing of
+/// it. Those that were checked are left out, and nothing goes out for it.
+async fn elsewhere(session: &SessionContext, plan: &Plan) -> Vec<Value> {
+    /// `/api/v1`, `/admin/api/2024-01`, and else the first folder.
+    fn first_folders(path: &str) -> String {
+        static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+            let version = r"(?i)^(?:v\d[\w.]*|\d{4}-\d\d(?:-\d\d)?)$";
+            Regex::new(version).expect("a valid pattern")
+        });
+        let path = path.split('?').next().unwrap_or_default();
+        let parts: Vec<_> = path.split('/').skip(1).collect();
+        let version = parts.iter().take(4).position(|it| VERSION.is_match(it));
+        let first = &parts[..parts.len().min(version.map_or(1, |at| at + 1))];
+        format!("/{}", first.join("/"))
+    }
+    let tokens: Vec<_> = plan.tokens.iter().map(|it| it.0.clone()).collect();
+    let is_same = move |token: &Token| {
+        let is_same_as = |own: &Token| {
+            let is = |claim: &str| own.claims.get(claim) == token.claims.get(claim);
+            own.text == token.text || own.claims.contains_key("sub") && is("sub") && is("iss")
+        };
+        tokens.iter().any(is_same_as)
+    };
+    // One client sends the same token with all of its requests.
+    let known = RefCell::new(HashMap::<String, bool>::new());
+    let place = plan.place.clone();
+    let with_it = move |record: &TransactionRecord| {
+        let is_checked = record.notes.iter().any(|it| it == TOKEN_NOTE);
+        let is_answered = matches!(record.status, Some(200..=299));
+        let is_file = || matches!(request_kind(record), "script" | "static");
+        if !is_checked && (!is_answered || record.is_a_guess() || is_file()) {
+            return None;
+        }
+        let sent = record.request.headers.iter();
+        let sent = sent.filter(|it| it.value.contains("eyJ") && signs_in(&it.name, &it.value));
+        let is_its = sent.fold(false, |is_its, header| {
+            let mut known = known.borrow_mut();
+            let ask = || {
+                Token::all(std::slice::from_ref(header))
+                    .0
+                    .iter()
+                    .any(&is_same)
+            };
+            is_its || *known.entry(header.value.clone()).or_insert_with(ask)
+        });
+        let is_there = is_checked || is_its;
+        if !is_there || sign_ins::place_of(record).ok().as_ref() != Some(&place) {
+            return None;
+        }
+        let leads = matches!(&*record.method, "GET" | "HEAD") && record.status != Some(101);
+        let leads = leads.then_some((record.id, record.sequence));
+        Some((first_folders(&record.path), is_checked, leads))
+    };
+    let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
+    let rows = session.store.read_without_bodies(&ids, with_it).await;
+    // How many there are, and the last one that can be checked.
+    let mut all = BTreeMap::<String, (usize, Option<(Uuid, u64)>)>::new();
+    let mut checked = HashSet::from([first_folders(&plan.request.request.path)]);
+    for (path, is_checked, leads) in rows.into_iter().flatten() {
+        if is_checked {
+            checked.insert(path);
+            continue;
+        }
+        let (count, last) = all.entry(path).or_default();
+        *count += 1;
+        *last = leads.or(*last);
+    }
+    all.retain(|path, _| !checked.contains(path));
+    let mut all: Vec<_> = all.into_iter().collect();
+    all.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    let all = all.into_iter().filter_map(|(path, (count, last))| {
+        let (request, number) = last?;
+        let requests = if count == 1 { "request" } else { "requests" };
+        let says =
+            format!("The same token also signs in {path} ({count} {requests}). Not checked there.");
+        Some(serde_json::json!({
+            "says": says, "path": path, "requests": count, "request": request, "number": number,
+        }))
+    });
+    all.take(MOST_ELSEWHERE).collect()
 }
 
 // ── What a request signs in by ──
@@ -1623,6 +1713,10 @@ async fn checked(
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
+    let elsewhere = elsewhere(&session, &plan).await;
+    if !elsewhere.is_empty() {
+        answer["elsewhere"] = elsewhere.into();
+    }
     wait_for(state, session, headers, TOKEN_NOTE, |sender| async move {
         let run = Run {
             sender,

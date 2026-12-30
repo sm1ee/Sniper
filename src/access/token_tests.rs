@@ -2573,3 +2573,88 @@ fn a_row_says_that_it_has_a_token_as_the_check_finds_it() {
         }
     }
 }
+
+/// One host had another verifier behind each version of its API, and the check of one
+/// said nothing of the other, which took the forged token.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_names_where_else_the_token_signs_in() {
+    let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
+    let (app, store) = (&site.app, &site.app.session.store);
+    let bearer = |token: String| format!("Bearer {token}");
+    let own = bearer(adas());
+    // One that was renewed since is of the same account.
+    let mut renewed = claims();
+    (renewed["exp"], renewed["jti"]) = (4102444900u64.into(), "2".into());
+    let renewed = bearer(signed(json!({ "alg": "HS256" }), renewed, KEY));
+    let mut bobs = claims();
+    bobs["sub"] = "2077".into();
+    let bobs = bearer(signed(json!({ "alg": "HS256" }), bobs, KEY));
+
+    app.walk("/api/v1/orders", &[("authorization", &own)]).await;
+    let last = app
+        .walk("/api/v1/orders/7?page=2", &[("authorization", &renewed)])
+        .await;
+    // Neither leads there: one is no GET, and the other was refused.
+    let mut record = store.get(last).await.unwrap();
+    (record.id, record.method) = (Uuid::new_v4(), "POST".into());
+    store.insert(record.clone()).await;
+    (record.id, record.method, record.status) = (Uuid::new_v4(), "GET".into(), Some(401));
+    store.insert(record).await;
+    for path in [
+        "/billing",
+        "/billing/7",
+        "/graphql",
+        "/graphql",
+        "/admin/api/2024-01/shop",
+    ] {
+        app.walk(path, &[("authorization", &own)]).await;
+    }
+    // Its own folder, somebody else's, and what tells nothing of a sign-in.
+    app.walk("/api/orders", &[("authorization", &own)]).await;
+    for _ in 0..9 {
+        app.walk("/team/rooms", &[("authorization", &bobs)]).await;
+        app.walk("/news", &[("accept", "*/*")]).await;
+        let script = [("authorization", &*own), ("sec-fetch-dest", "script")];
+        app.walk("/build/app.js", &script).await;
+    }
+
+    let id = app.walk("/api/me", &[("authorization", &own)]).await;
+    let before = store.ids().await.len();
+    let answer = site.asked(id, false).await.unwrap();
+    assert_eq!(answer["came"], "not_found", "{answer}");
+    let sent = store.ids().await.len() - before;
+    assert_eq!(answer["sent"], sent, "nothing goes out for it");
+    let all = answer["elsewhere"].as_array().unwrap();
+    let says: Vec<_> = all.iter().map(|it| it["says"].as_str().unwrap()).collect();
+    assert_eq!(
+        says,
+        [
+            "The same token also signs in /api/v1 (3 requests). Not checked there.",
+            "The same token also signs in /billing (2 requests). Not checked there.",
+            "The same token also signs in /graphql (2 requests). Not checked there.",
+        ]
+    );
+    let number = store.get(last).await.unwrap().sequence;
+    let leads_to = json!({ "says": says[0], "path": "/api/v1", "requests": 3, "request": last, "number": number });
+    assert_eq!(all[0], leads_to);
+
+    // From there the first one was tried already, and there is room for the last.
+    let there = site.asked(last, false).await.unwrap();
+    let paths = |answer: &Value| {
+        let all = answer["elsewhere"].as_array().cloned().unwrap_or_default();
+        let paths = all
+            .into_iter()
+            .map(|it| it["path"].as_str().unwrap().to_string());
+        paths.collect::<Vec<_>>()
+    };
+    let left = ["/billing", "/graphql", "/admin/api/2024-01"];
+    assert_eq!(paths(&there), left);
+    // Nor does the first name this one any more.
+    assert_eq!(paths(&site.asked(id, false).await.unwrap()), left);
+    assert!(site
+        .asked(id, true)
+        .await
+        .unwrap()
+        .get("elsewhere")
+        .is_none());
+}
