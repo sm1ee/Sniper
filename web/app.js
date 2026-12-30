@@ -38520,7 +38520,9 @@ function renderWsFrameDetail() {
   } catch (_e) { /* not JSON */ }
   if (frame.preview_truncated) text += "\n\n[preview truncated]";
 
-  els.wsFrameDetailView.innerHTML = renderCodeHtml(text, "pretty", "response");
+  // A message is all body: its first line is no start line, and what follows no header.
+  els.wsFrameDetailView.innerHTML = text.split("\n")
+    .map((line) => wrapCodeLine(highlightBodyLine(line), "code-line code-line-body")).join("");
 }
 
 function wsReplayMessageTypeForFrame(frame) {
