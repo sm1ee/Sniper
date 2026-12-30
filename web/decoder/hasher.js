@@ -330,8 +330,11 @@ function buildDecoderElements() {
   add("e12", tabs.encode, "rot13", "ROT13 encode/decode", function (s) { return new Rot13().encode(s); }, okResult("e12"));
 
   // Morse, JWT, JSON, Password
-  add("morse1", tabs.morse, "morse-encode", "Morse encode", function (s) { return xmorse.encode(s, { space: " " }); });
-  add("morse2", tabs.morse, "morse-decode", "Morse decode", function (s) { return xmorse.decode(s, { space: " " }); });
+  // The library drops what is between two words, which Morse writes as a slash.
+  const morseWords = (s, apart, turn, between) => s.split(apart).filter((word) => word.trim())
+    .map((word) => turn(word, { space: " " })).join(between);
+  add("morse1", tabs.morse, "morse-encode", "Morse encode", function (s) { return morseWords(s, /\s+/, xmorse.encode, " / "); });
+  add("morse2", tabs.morse, "morse-decode", "Morse decode", function (s) { return morseWords(s, /[/\n]/, xmorse.decode, " "); });
   [
     ["jwt1", "jwt-encode", "Encode", function (s) { return customjwt.encode(s); }],
     ["jwt2", "jwt-decode", "Decode", function (s) { return customjwt.decode(s); }],
