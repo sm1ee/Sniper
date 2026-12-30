@@ -229,7 +229,7 @@ const SMALL: &str = "abcdefghijklmnopqrstuvwxyz";
 const DIGITS: &str = "0123456789";
 
 /// The only thing that is another one in each answer of a page.
-const TOKENS: [(&str, fn(&mut StdRng) -> String); 9] = [
+const TOKENS: [(&str, fn(&mut StdRng) -> String); 10] = [
     ("32 hex digits", |any| format!("{:032x}", any.gen::<u128>())),
     ("40 hex digits", |any| token(any, "0123456789abcdef", 40)),
     ("64 hex digits", |any| token(any, "0123456789abcdef", 64)),
@@ -249,6 +249,9 @@ const TOKENS: [(&str, fn(&mut StdRng) -> String); 9] = [
     }),
     ("letters", |any| token(any, SMALL, 40)),
     ("digits", |any| token(any, DIGITS, 20)),
+    ("a short Base64", |any| {
+        base64::Engine::encode(&base64::prelude::BASE64_STANDARD, any.gen::<[u8; 16]>())
+    }),
     ("a nonce of a CSP", |any| {
         base64::Engine::encode(&base64::prelude::BASE64_STANDARD, any.gen::<[u8; 16]>())
     }),
@@ -256,10 +259,12 @@ const TOKENS: [(&str, fn(&mut StdRng) -> String); 9] = [
 
 /// A page with such a token, and with a number beside it that is another one since it was
 /// captured.
-fn with_token(token: &str, count: usize, q: &str) -> Response {
-    let own =
-        format!("<meta name=\"csrf-token\" content=\"{token}\"><p>{count} people look at this</p>");
-    shown(q, true, &own)
+fn with_token(what: &str, token: &str, count: usize, q: &str) -> Response {
+    let tag = match what {
+        "a nonce of a CSP" => format!("<script nonce=\"{token}\" src=\"/a.js\"></script>"),
+        _ => format!("<meta name=\"csrf-token\" content=\"{token}\">"),
+    };
+    shown(q, true, &format!("{tag}<p>{count} people look at this</p>"))
 }
 
 // "The request as it is gets another answer now", of each page of Rails and ASP.NET.
@@ -270,22 +275,56 @@ async fn a_new_token_in_each_answer_is_no_other_answer() {
         for counts in [false, true] {
             let all = over(SEEDS, move |any, q, at| {
                 let count = if counts && at >= CAPTURED { 9 } else { 12 };
-                with_token(&own(any), count, q)
+                with_token(what, &own(any), count, q)
             })
             .await;
             eprintln!("{what}, {counts}: {all:?}");
-            // By chance `compare` takes two of these for no tokens.
-            let least = match what {
-                "Base64" => seeds * 9 / 10,
-                "a nonce of a CSP" => seeds / 3,
-                _ => seeds,
-            };
-            if all[0] < least {
+            if all[0] < seeds {
                 wrong.push(format!("{what}, {counts}: {all:?}"));
             }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// "Nothing reacted" to a quote that changes no more than how many were found.
+#[tokio::test]
+async fn a_number_alone_tells_beside_a_token() {
+    let (mut wrong, seeds) = (Vec::new(), SEEDS as usize);
+    for (what, own) in TOKENS {
+        for [found, odd] in [[12, 0], [0, 12]] {
+            let all = over(SEEDS, move |any, q, _| {
+                let is_odd = q.matches('\'').count() % 2 == 1;
+                let found = if is_odd { odd } else { found };
+                let token = own(any);
+                page(format!(
+                    "<meta content=\"{token}\"><p>{found} shoes found</p>"
+                ))
+            })
+            .await;
+            if all[0] < seeds {
+                wrong.push(format!("{what}, {found}: {all:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// A page can say how long the text is that it was asked for.
+#[tokio::test]
+async fn how_long_a_value_is_does_not_tell_beside_a_token() {
+    for (what, own) in TOKENS {
+        for reads in [false, true] {
+            let all = over(SEEDS, move |any, q, _| {
+                let (token, long) = (own(any), q.chars().count());
+                let own = format!("<meta content=\"{token}\"><p>{long} letters</p>");
+                shown(q, reads, &own)
+            })
+            .await;
+            let expected = if reads { [40, 0, 0] } else { [0, 0, 40] };
+            assert_eq!(all, expected, "{what}, {reads}");
+        }
+    }
 }
 
 // Each was "unclear: the page changes by itself".

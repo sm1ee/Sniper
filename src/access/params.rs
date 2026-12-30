@@ -703,7 +703,7 @@ pub(super) fn flat(piece: &str) -> String {
     static COUNTS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[0-9A-Za-z_-]{16,}|[0-9]+(?:[.:][0-9]+)*").expect("valid"));
     let plain = |it: &Captures| match it[0].bytes().any(|it| it.is_ascii_digit()) {
-        true => "0".to_string(),
+        true => "#".to_string(),
         false => it[0].to_string(),
     };
     COUNTS.replace_all(piece, plain).into_owned()

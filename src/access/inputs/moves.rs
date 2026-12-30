@@ -97,7 +97,11 @@ impl Moves {
             return None;
         }
         let Some(members) = &self.members else {
-            return self.kept(echo)?.are_alike(one, other, echo);
+            let (kept, [was, is]) = (self.kept(echo)?, lengths);
+            let is_like = |was: &[usize], is: &[usize]| {
+                kept.news(one, echo, was) == kept.news(other, echo, is)
+            };
+            return Some(is_like(&[], &[]) || is_like(was, is));
         };
         let found = compare(one.into(), other.into());
         let differs = left(&found, members, echo).any(|it| !is_length(it, lengths));
@@ -138,7 +142,8 @@ impl Moves {
             }
             None => {
                 let kept = self.kept(echo);
-                kept.map(|it| it.news(answer, echo)).unwrap_or_default()
+                kept.map(|it| it.news(answer, echo, &[]))
+                    .unwrap_or_default()
             }
         }
     }
@@ -156,7 +161,7 @@ impl Moves {
             return new;
         }
         let kept = self.kept(echo)?;
-        let news = &kept.news(other, echo) - &kept.news(one, echo);
+        let news = &kept.news(other, echo, &[]) - &kept.news(one, echo, &[]);
         let pieces = cut(&text(other.response.as_ref())?, echo);
         let is_new = |it: &String| news.contains(&(true, kept.key(it)));
         pieces.into_iter().find(is_new)
@@ -285,9 +290,17 @@ impl Kept {
         Some(kept)
     }
 
-    /// The same for each value of a part that is another one each time.
+    /// The same for each value of a part that is another one each time, and for each number
+    /// that is.
     fn key(&self, piece: &str) -> String {
-        self.framed(piece).unwrap_or_else(|| flat(piece))
+        let own = || {
+            let flat = flat(piece);
+            match self.numbers.get(&flat) {
+                Some(Some(_)) => piece.to_string(),
+                _ => flat,
+            }
+        };
+        self.framed(piece).unwrap_or_else(own)
     }
 
     fn framed(&self, piece: &str) -> Option<String> {
@@ -312,32 +325,18 @@ impl Kept {
         found
     }
 
-    fn news(&self, answer: &TransactionRecord, echo: &Regex) -> News {
+    /// What an answer has and lacks, with each of these `lengths` of its value as one.
+    fn news(&self, answer: &TransactionRecord, echo: &Regex, lengths: &[usize]) -> News {
+        static NUMBER: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\b[0-9]+\b").expect("valid"));
         let text = text(answer.response.as_ref()).unwrap_or_default();
+        let text = NUMBER.replace_all(&text, |it: &regex::Captures| {
+            let is_one = it[0].parse().is_ok_and(|it| lengths.contains(&it));
+            if is_one { "\0" } else { &it[0] }.to_string()
+        });
         let pieces = cut(&text, echo);
         self.still
             .news(pieces.iter().map(|it| self.key(it)).collect())
-    }
-
-    fn are_alike(
-        &self,
-        one: &TransactionRecord,
-        other: &TransactionRecord,
-        echo: &Regex,
-    ) -> Option<bool> {
-        if self.news(one, echo) != self.news(other, echo) {
-            return Some(false);
-        }
-        let numbers = |it: &TransactionRecord| {
-            let text = text(it.response.as_ref())?;
-            Some(self.by_number(&cut(&text, echo)))
-        };
-        let (one, other) = (numbers(one)?, numbers(other)?);
-        // The pieces are the same, and a number that held still is another one.
-        let is_same = |(flat, written): (&String, &BTreeSet<String>)| {
-            self.numbers.get(flat) == Some(&None) || other.get(flat).is_none_or(|it| it == written)
-        };
-        one.iter().all(is_same).then_some(true)
     }
 }
 

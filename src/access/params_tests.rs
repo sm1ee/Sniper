@@ -283,25 +283,25 @@ fn a_body_is_cut_where_its_parts_end() {
     for (body, expected) in [
         (
             "<li id=\"n12\">Red shoe</li>\r\n<li id=\"n7\">",
-            &["/li", "Red shoe", "li id=\"n0\""][..],
+            &["/li", "Red shoe", "li id=\"n#\""][..],
         ),
         (
             r#"{"at":"10:02:07.5","items":[{"name":"Old boot","price":4.50}]}"#,
             &[
-                "\"at\":\"0\"",
+                "\"at\":\"#\"",
                 "\"items\":",
                 "\"name\":\"Old boot\"",
-                "\"price\":0",
+                "\"price\":#",
             ],
         ),
         // A random word is no name of a class.
         (
             "<i class=navigation-container id=3f9ac07be21d4456>",
-            &["i class=navigation-container id=0"],
+            &["i class=navigation-container id=#"],
         ),
         (
             &format!("<a href=\"/s?q=1&debug={sent}\">"),
-            &["a href=\"/s?q=0\""],
+            &["a href=\"/s?q=#\""],
         ),
         ("", &[]),
     ] {

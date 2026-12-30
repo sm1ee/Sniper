@@ -454,8 +454,8 @@ one first:
 are JSON (`orders[2].owner`), by word when they are text, and by size when they
 are bytes. The headers that came after the body, such as `grpc-status`, are in it
 as `trailer`. `old` or `new` is absent when a value came or went. `real` counts the
-changes. A value that changes by itself, such as a moment, a UUID, a long random
-value or a `Date` header, is in the list with `"noise": true` and is not counted.
+changes. A value that changes by itself, such as a moment, a UUID, a nonce, a
+long random value or a `Date` header, is in the list with `"noise": true` and is not counted.
 `stopped` says why there may be more: `cut_body`, `long_body` or `many_changes`.
 
 ## Rendering a response
@@ -1074,12 +1074,12 @@ sniper-cli access token --request 12 --yes
 
 Right-click a request in HTTP history and choose **Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, or six where the page changes by itself, at most 22 for each
-value, and more for a value that is tried as a path, as an address or in a header. The
+many requests go out: three, or six where the page changes by itself or since it was
+captured, at most 22 for each value, and more for a value that is tried as a path, as an address or in a header. The
 host has to be in Scope.
 
 The captured answer is the measure. Where the request as it is gets another one by now, as
-for a link that was used, the check ends after one or two requests: capture it again.
+for a link that was used, the check ends after one or five requests: capture it again.
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
