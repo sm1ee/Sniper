@@ -12,6 +12,7 @@ use url::Url;
 
 use super::{
     is_binary_body, make_finding, next_char_boundary, percent_decode, previous_char_boundary,
+    quoted::Answer,
     truncate_evidence,
     words::{FirstWords, Of},
     ScannerFinding, Severity,
@@ -56,12 +57,16 @@ pub(super) fn check(
     let body = response.body_preview.as_str();
     let mut found: Vec<ScannerFinding> = Vec::new();
     let mut links = Vec::new();
+    let answer = Answer::new(record, response);
     // shortcut: a list of files has a link for each. The first 200 are read.
     for sign in ALL.find_iter(body).take(200) {
         let told = match sign.pattern().as_usize() {
             0 | 1 => [
                 link(record, body, sign.end()),
-                another_file(record, body, sign.end(), &mut links),
+                // The links of a guide are its example, with one signature for all.
+                Some(sign.end())
+                    .filter(|at| !answer.is_for_a_reader(*at))
+                    .and_then(|at| another_file(record, body, at, &mut links)),
             ],
             _ => [policy(body, sign.start()), None],
         };
@@ -742,6 +747,11 @@ mod tests {
         let own = with("exp=1798700000&sig=SIGNED");
         let page = format!("<img src=\"{}\"><img src=\"{}\">", own("/u/7"), own("/u/8"));
         let found = listed_as("text/html", &page);
+        assert!(found.is_empty(), "{found:?}");
+        // The example of a guide.
+        let (a, b) = (own("/v1/files/1.pdf"), own("/v1/files/2.pdf"));
+        let page = format!("<pre>GET {host}{a}</pre><pre>GET {host}{b}</pre>");
+        let found = listed_as("text/html", &page.replace('&', "&amp;"));
         assert!(found.is_empty(), "{found:?}");
     }
 
