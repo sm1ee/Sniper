@@ -29,6 +29,7 @@ use crate::{
     service_map_openapi::static_path,
     session::SessionContext,
     source_maps::{self, is_map_path},
+    store::ReadBodies,
 };
 
 pub use requests::Described;
@@ -737,6 +738,18 @@ impl TextsRead {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// What was read of a text before, if it says the same today.
+    fn kept(
+        &self,
+        id: &Uuid,
+        bodies: Uuid,
+        page: &Url,
+        graphql: &Option<Url>,
+    ) -> Option<Arc<TextRead>> {
+        let kept = self.all().get(id).cloned();
+        kept.filter(|it| it.bodies == Some(bodies) && (&it.page, &it.graphql) == (page, graphql))
+    }
+
     /// Drops those that the list reads no more, and says how much room is left.
     fn room(&self, is_read: impl Fn(&Uuid) -> bool) -> usize {
         let mut texts = self.all();
@@ -960,46 +973,56 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     }
     let hosts: HashSet<String> = known.iter().map(|it| host_of(it).to_string()).collect();
     let (wanted, unwanted) = (include.clone(), exclude.clone());
-    let known = move |origin: &str| {
+    let known = Arc::new(move |origin: &str| {
         let host = host_of(origin);
         known.contains(origin)
             || !wanted.is_empty()
                 && !hosts.contains(host)
                 && is_host_in_scope(host, &wanted, &unwanted)
-    };
+    });
     let has_scope = !include.is_empty();
     let missing = scripts::Missing::new(loaded, maps, include, exclude);
     let written = (Vec::new(), graphql::MOST_READ);
     let texts = session.texts_read.clone();
     let room = texts.room(|id| from.contains_key(id));
     let read = (Vec::new(), written, missing, 0, room);
+    let pages = Arc::new(pages);
+    let ahead = {
+        let (texts, pages, known) = (texts.clone(), pages.clone(), known.clone());
+        move |id, bodies, read: ReadBodies| {
+            let (page, _, graphql) = &pages[&id];
+            if texts.kept(&id, bodies, page, graphql).is_some() {
+                return None;
+            }
+            let text = TextRead::of(&read()?, bodies, &pages[&id], &*known, graphql::MOST_READ);
+            Some(text.map(Arc::new))
+        }
+    };
     let named = session
         .store
-        .visit_with_bodies(ids, read, move |list, id, bodies, read| {
+        .visit_with_bodies(ids, read, ahead, move |list, id, bodies, ahead, read| {
             let (named, (written, left), missing, size, room) = list;
             if *size > MAX_NAMED {
                 return;
             }
-            let kept = texts.all().get(&id).cloned();
-            let kept = kept.filter(|text| {
-                let (page, _, graphql) = &pages[&id];
-                text.bodies == Some(bodies)
-                    && (&text.page, &text.graphql) == (page, graphql)
-                    && text.spent < *left
-            });
-            let text = kept.or_else(|| {
-                let text = TextRead::of(&read()?, bodies, &pages[&id], &known, *left)?;
-                let text = Arc::new(text);
-                if let Some(rest) = room
-                    .checked_sub(text.size())
-                    .filter(|_| text.bodies.is_some())
-                {
+            let (page, _, graphql) = &pages[&id];
+            let kept = texts.kept(&id, bodies, page, graphql);
+            let is_new = kept.is_none();
+            // What was read with more left than there is now has more in it.
+            let text = match kept.map_or(ahead, |it| Some(Some(it))) {
+                Some(None) => None,
+                Some(Some(text)) if text.spent < *left => Some(text),
+                _ => read()
+                    .and_then(|row| TextRead::of(&row, bodies, &pages[&id], &*known, *left))
+                    .map(Arc::new),
+            };
+            let Some(text) = text else { return };
+            if is_new && text.bodies.is_some() {
+                if let Some(rest) = room.checked_sub(text.size()) {
                     *room = rest;
                     texts.all().insert(id, text.clone());
                 }
-                Some(text)
-            });
-            let Some(text) = text else { return };
+            }
             for it in text.named.iter().filter(|it| known(&it.origin)) {
                 *size += it.size();
                 named.push((it.clone(), By::Request(id)));

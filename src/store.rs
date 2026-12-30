@@ -1151,9 +1151,19 @@ struct LibraryBudget {
     waiting: usize,
 }
 
-/// Below this many pending bodies one thread reads them faster than starting
-/// the others.
-const PARALLEL_LIBRARY_READS_MIN: usize = 64;
+/// Below this many bodies one thread reads them faster than starting the others.
+const PARALLEL_BODY_READS_MIN: usize = 64;
+
+fn threads_for_bodies(bodies: usize) -> usize {
+    if bodies < PARALLEL_BODY_READS_MIN {
+        return 1;
+    }
+    // As `visit_records`: the proxy and the window go on.
+    thread::available_parallelism().map_or(2, |all| (all.get() / 2).clamp(2, 4))
+}
+
+/// Reads a record with its bodies: None for one that is gone or cannot be read.
+pub(crate) type ReadBodies<'a> = &'a mut dyn FnMut() -> Option<TransactionRecord>;
 
 /// Below this many records one thread builds their summaries faster than
 /// starting the others.
@@ -2417,12 +2427,7 @@ impl TransactionStore {
         if items.is_empty() {
             return read;
         }
-        // As `visit_records`: the proxy and the window go on.
-        let threads = if items.len() < PARALLEL_LIBRARY_READS_MIN {
-            1
-        } else {
-            thread::available_parallelism().map_or(2, |all| (all.get() / 2).clamp(2, 4))
-        };
+        let threads = threads_for_bodies(items.len());
         let started = std::time::Instant::now();
         let items = Mutex::new(items.into_iter().enumerate());
         let work = || {
@@ -4368,43 +4373,74 @@ impl TransactionStore {
         accumulator: T,
         visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
     ) -> Option<(T, usize)> {
-        self.visit_with_bodies(ids, accumulator, move |accumulator, _, _, read| {
-            if let Some(record) = read() {
-                visit(accumulator, &record);
-            }
-        })
+        let ahead = |_, _, _: ReadBodies| None::<()>;
+        self.visit_with_bodies(
+            ids,
+            accumulator,
+            ahead,
+            move |accumulator, _, _, _, read| {
+                if let Some(record) = read() {
+                    visit(accumulator, &record);
+                }
+            },
+        )
         .await
     }
 
     /// The same for a `visit` that may know what a record has: it gets the ID of
     /// the record, that of its bodies, which an edit changes, and what reads them.
-    pub(crate) async fn visit_with_bodies<T: Send + 'static>(
+    /// Several threads make something of each record with `ahead` before that,
+    /// where there are many, and `visit` gets it.
+    pub(crate) async fn visit_with_bodies<T: Send + 'static, A: Send + 'static>(
         &self,
         ids: Vec<Uuid>,
         mut accumulator: T,
-        visit: impl Fn(&mut T, Uuid, Uuid, &mut dyn FnMut() -> Option<TransactionRecord>)
-            + Send
-            + 'static,
+        ahead: impl Fn(Uuid, Uuid, ReadBodies) -> Option<A> + Send + Sync + 'static,
+        visit: impl Fn(&mut T, Uuid, Uuid, Option<A>, ReadBodies) + Send + 'static,
     ) -> Option<(T, usize)> {
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut unreadable = 0;
             let mut file = Default::default();
-            for id in ids {
+            let make = |id: &Uuid, file: &mut _| {
                 // Asked before the bodies are read: those of an edit in between
                 // are then read once more, and never taken for newer ones.
                 let bodies = {
                     let inner = inner.blocking_read();
-                    inner.index_of(&id).map(|at| inner.body_generations[at])
+                    inner.body_generations[inner.index_of(id)?]
                 };
-                let Some(bodies) = bodies else { continue };
-                visit(&mut accumulator, id, bodies, &mut || {
-                    let read = read_whole(&inner, storage_dir.as_deref(), &id, &mut file)?;
-                    unreadable += usize::from(read.is_none());
-                    read
+                let mut read = || read_whole(&inner, storage_dir.as_deref(), id, file)?;
+                Some((bodies, ahead(*id, bodies, &mut read)))
+            };
+            let threads = threads_for_bodies(ids.len());
+            thread::scope(|scope| {
+                let (ids, make) = (&ids, &make);
+                // Each has a record of every few, and waits when it is far ahead.
+                let others = (0..threads).filter(|_| threads > 1).map(|first| {
+                    let (made, next) = mpsc::sync_channel(8);
+                    scope.spawn(move || {
+                        let mut file = Default::default();
+                        let own = ids.iter().skip(first).step_by(threads);
+                        own.map(|id| make(id, &mut file))
+                            .try_for_each(|it| made.send(it))
+                    });
+                    next
                 });
-            }
+                let others: Vec<_> = others.collect();
+                for (at, id) in ids.iter().enumerate() {
+                    let made = match others.get(at % threads) {
+                        Some(next) => next.recv().ok().flatten(),
+                        None => make(id, &mut file),
+                    };
+                    let Some((bodies, made)) = made else { continue };
+                    visit(&mut accumulator, *id, bodies, made, &mut || {
+                        let read = read_whole(&inner, storage_dir.as_deref(), id, &mut file)?;
+                        unreadable += usize::from(read.is_none());
+                        read
+                    });
+                }
+            });
             (accumulator, unreadable)
         })
         .await
@@ -13895,6 +13931,45 @@ pub(crate) mod tests {
             .collect();
         rows[0] = "0 with true".into();
         assert_eq!((taken, unreadable), (rows, 1));
+    }
+
+    // The texts of a session were read one after the other for the endpoints that
+    // nobody called.
+    #[tokio::test]
+    async fn bodies_are_read_ahead_by_several_threads_and_visited_in_their_order() {
+        let count = PARALLEL_BODY_READS_MIN + 40;
+        let rows = (0..count).rev();
+        let rows = rows.map(|n| test_record(&format!("{n}.example")));
+        let store = TransactionStore::from_records_with_max_entries(rows.collect(), None);
+        let mut ids = store.ids().await;
+        ids[70] = Uuid::new_v4();
+        let coming = Arc::new((Mutex::new(0), Condvar::new()));
+        let ahead = move |_, _, read: ReadBodies| {
+            let n: u64 = read()?.host.replace(".example", "").parse().unwrap();
+            let (others, came) = &*coming;
+            let mut others = others.lock().unwrap();
+            if n == 0 {
+                // The first one waits for another to be read beside it.
+                let limit = std::time::Duration::from_secs(30);
+                let (others, _) = came.wait_timeout_while(others, limit, |n| *n == 0).unwrap();
+                return Some(format!("0 with {}", *others > 0));
+            }
+            *others += 1;
+            came.notify_all();
+            drop(others);
+            thread::sleep(std::time::Duration::from_millis(7 - n % 7));
+            (n != 30).then(|| n.to_string())
+        };
+        let visit = |seen: &mut Vec<String>, _, _, made: Option<String>, read: ReadBodies| {
+            let host = read().unwrap().host;
+            seen.push(made.unwrap_or_else(|| format!("{host} alone")));
+        };
+        let seen = store.visit_with_bodies(ids, Vec::new(), ahead, visit);
+        let rows = (0..count).filter(|n| *n != 70);
+        let mut rows: Vec<_> = rows.map(|n| n.to_string()).collect();
+        rows[0] = "0 with true".into();
+        rows[30] = "30.example alone".into();
+        assert_eq!(seen.await.unwrap(), (rows, 0));
     }
 
     #[tokio::test]
