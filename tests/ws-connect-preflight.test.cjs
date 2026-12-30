@@ -24,7 +24,7 @@ function setup() {
     cloneReplayTabState: tab => plain(tab),
     scheduleWorkspaceStateSave: () => f.effects.push("save"),
     renderWsStatus: () => f.effects.push("status"), renderWsSetupQueue: () => f.effects.push("setup"),
-    renderWsFrameList: () => f.effects.push("frames"), resetWsReplayFrameTracking: () => f.effects.push("reset frames"),
+    renderWsFrameList: () => f.effects.push("frames"), startWsFrames: () => f.effects.push("reset frames"),
     startWsPoll: () => f.effects.push("poll"), stopWsPoll() {}, clearWsFrameListRender() {},
     refreshWsReplayFramesOnce: async () => {}, refreshWsReplayFramesUntilSettled: async () => {},
     runSetupQueue: async () => {},

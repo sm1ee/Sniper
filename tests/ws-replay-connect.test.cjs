@@ -220,3 +220,68 @@ test("the handshake goes out as a saved sign-in", async () => {
   assert.equal(els.wsHandshakeHeaders.value, "Host: chat.example.com\nCookie: sid=bob");
   assert.deepEqual(failures, []);
 });
+
+// The server numbers the frames of a connection from 0, and the tab goes on.
+test("Connect keeps the frames of the connections before, with a line where the new one opened", async () => {
+  const at = (second) => `2026-12-30T13:02:${second}.000Z`;
+  const frame = (index, body, second, kind = "text") => ({ index, body, kind, captured_at: at(second), direction: "server_to_client", body_encoding: "utf8", body_size: body.length });
+  const tab = { id: "a", type: "websocket", wsStatus: "disconnected", wsFrames: [], wsSelectedFrameIndex: -1 };
+  const wsFrameList = { scrollTop: 0, scrollHeight: 0, clientHeight: 0, innerHTML: "" };
+  const server = { frames: [], status: "connected" };
+  const context = loadFunctions(["startWsFrames", "refreshWsReplayFramesOnce", "refreshWsReplayFramesUntilSettled", "applyWsReplayFramePollResponse",
+    "nextWsFrameIndex", "rebuildWsReplayFrameTracking", "ensureWsReplayFrameTracking", "trackWsReplayFrameIndex", "forgetWsReplayFrameIndex", "updateWsReplayNextFrameIndex",
+    "wsFrameIndexValue", "getRawWsReplayFrames", "getWsReplayFrames", "normalizeWebsocketFrames", "normalizeWebsocketFrame", "trimWsReplayFrames",
+    "snapshotWsReplayFrames", "truncateUtf8Preview", "utf8ByteLength", "normalizeWsFrameKind", "websocketFramesAreTruncated", "websocketRetainedFrameCount", "normalizeWebsocketCount", "websocketFirstRetainedFrameIndex", "normalizeWebsocketFrameIndex", "renderWsFrameList", "wsReplayRenderedFrameWindow", "formatHeldTime", "formatWsFrameSize", "escapeHtml"], {
+    els: { wsFrameList }, state: { activeReplayTabId: "a", activeSession: { id: "s" } }, getActiveReplayTab: () => tab, isWsReplayTabAlive: () => true,
+    clearWsFrameListRender() {}, scheduleWsFrameListRender: () => context.renderWsFrameList(), renderWsFrameDetail() {}, renderWsStatus() {},
+    scheduleWorkspaceStateSave() {}, scheduleWsTranscriptWorkspaceSave() {}, window: { setTimeout: (done) => done() },
+    WS_REPLAY_MAX_RENDERED_FRAMES: 1000, WS_REPLAY_MAX_LOADED_FRAMES: 5, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS: 160,
+    TextEncoder, WS_REPLAY_FINAL_POLL_INTERVAL_MS: 1, WS_REPLAY_FINAL_POLL_TIMEOUT_MS: 1000, WS_REPLAY_MAX_PERSISTED_FRAMES: 500, WS_REPLAY_MAX_PERSISTED_FRAME_BODY_BYTES: 1000,
+    fetch: async (path) => {
+      const since = Number(path.match(/since=(\d+)/)[1]);
+      const frames = server.frames.filter((it) => it.index >= since);
+      return { ok: true, json: async () => ({ status: server.status, frames, first_retained_index: server.frames[0]?.index ?? null, next_index: frames.length ? frames.at(-1).index + 1 : since, gap: false }) };
+    },
+  });
+  const shown = () => [...wsFrameList.innerHTML.matchAll(/<tr class="(history-row|frame-connection)[^]*?<\/tr>/g)].map(([row, kind]) =>
+    kind === "history-row" ? `${row.match(/cell-narrow">(\d+)</)[1]} ${row.match(/cell-url">([^<]*)</)[1]}` : row.match(/>([^<]+)<\/td>/)[1].replace(/\d\d:(\d\d:\d\d)/, "$1"));
+
+  context.startWsFrames(tab);
+  server.frames = [frame(0, "hello", 11), frame(1, "1000", 12, "close")];
+  await context.refreshWsReplayFramesOnce(tab);
+  assert.deepEqual(shown(), ["1 hello", "2 [close] 1000"], "no line over the first connection");
+
+  // A connection that is not there yet says nothing. One that is open does,
+  // before its first frame.
+  Object.assign(server, { frames: [], status: "connecting" });
+  context.startWsFrames(tab);
+  await context.refreshWsReplayFramesOnce(tab);
+  context.renderWsFrameList();
+  assert.deepEqual(shown(), ["1 hello", "2 [close] 1000"]);
+  server.status = "connected";
+  await context.refreshWsReplayFramesOnce(tab);
+  context.renderWsFrameList();
+  assert.match(shown()[2], /^Connected again \d\d:\d\d/);
+  assert.equal(shown().length, 3);
+
+  // The line stays where it was once there are frames, in what is saved too.
+  Object.assign(server, { frames: [frame(0, "hello again", 21)] });
+  tab.wsConnectedAgain = at(20);
+  await context.refreshWsReplayFramesOnce(tab);
+  assert.deepEqual(shown(), ["1 hello", "2 [close] 1000", "Connected again 02:20", "3 hello again"]);
+  assert.deepEqual(Array.from(context.snapshotWsReplayFrames(tab).frames, (it) => it.connected_at || ""), ["", "", at(20)]);
+
+  // The close of the connection before does not end the wait for this one's.
+  const settled = context.refreshWsReplayFramesUntilSettled(tab, {});
+  server.frames.push(frame(1, "1000", 22, "close"));
+  await settled;
+  assert.equal(shown().at(-1), "4 [close] 1000");
+
+  // Frames can come with the first word of the connection, and the limit is of
+  // the tab as a whole.
+  server.frames = [frame(0, "third", 31), frame(1, "last", 32)];
+  context.startWsFrames(tab);
+  await context.refreshWsReplayFramesOnce(tab);
+  assert.deepEqual(shown(), ["2 [close] 1000", "Connected again 02:20", "3 hello again", "4 [close] 1000", "Connected again 02:31", "5 third", "6 last"]);
+  assert.match(tab.wsError, /before #2/);
+});

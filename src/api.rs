@@ -2959,8 +2959,10 @@ fn validate_workspace_ws_frame(
     frame: &crate::ws_replay::WsReplayFrame,
     index: usize,
 ) -> std::result::Result<usize, String> {
-    chrono::DateTime::parse_from_rfc3339(&frame.captured_at)
-        .map_err(|_| format!("WebSocket frame {index} has an invalid timestamp"))?;
+    for at in std::iter::once(&frame.captured_at).chain(&frame.connected_at) {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .map_err(|_| format!("WebSocket frame {index} has an invalid timestamp"))?;
+    }
     let body_len = match &frame.body_encoding {
         BodyEncoding::Utf8 => frame.body.len(),
         BodyEncoding::Base64 => decode_ws_replay_payload(&frame.body)
@@ -12327,6 +12329,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             body_size: body.len(),
             preview_truncated: false,
+            connected_at: None,
         }
     }
 
@@ -20871,6 +20874,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             body_size: 10,
             preview_truncated: false,
+            connected_at: None,
         };
         let current = WorkspaceStateSnapshot {
             replay: ReplayWorkspaceState {
@@ -21330,6 +21334,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             body_size: 11,
             preview_truncated: false,
+            connected_at: None,
         };
         let current = WorkspaceStateSnapshot {
             replay: ReplayWorkspaceState {
@@ -21391,6 +21396,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             body_size: 11,
             preview_truncated: false,
+            connected_at: None,
         };
         let current = WorkspaceStateSnapshot {
             replay: ReplayWorkspaceState {
@@ -23747,6 +23753,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             body_size: 5,
             preview_truncated: false,
+            connected_at: None,
         };
         snapshot.replay.tabs.push(ReplayTabState {
             id: Uuid::new_v4().to_string(),
@@ -23760,6 +23767,21 @@ mod tests {
             ..ReplayTabState::default()
         });
         assert!(super::validate_workspace_state(&snapshot).is_ok());
+
+        // The page draws a line where a later connection of the tab opened.
+        let tab = &mut snapshot.replay.tabs[0];
+        tab.ws_frames[0].connected_at = Some("2026-12-30T13:02:11Z".to_string());
+        let mut tab: ReplayTabState =
+            serde_json::from_value(serde_json::to_value(tab).unwrap()).unwrap();
+        assert_eq!(
+            tab.ws_frames[0].connected_at.as_deref(),
+            Some("2026-12-30T13:02:11Z")
+        );
+        assert!(super::validate_workspace_state(&snapshot).is_ok());
+        tab.ws_frames[0].connected_at = Some("lunch".to_string());
+        snapshot.replay.tabs[0] = tab;
+        assert!(super::validate_workspace_state(&snapshot).is_err());
+        snapshot.replay.tabs[0].ws_frames[0].connected_at = None;
 
         snapshot.replay.tabs[0].ws_frames[0].body =
             "x".repeat(super::MAX_WORKSPACE_WS_FRAME_BODY_BYTES + 1);

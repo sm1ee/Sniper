@@ -6583,6 +6583,8 @@ button.target-path-item:focus-visible {
 .frame-table td:nth-child(3) { width: calc(5ch + 8px); }
 .frame-table th:nth-child(4),
 .frame-table td:nth-child(4) { width: calc(6ch + 8px); }
+/* Where a connection of a WebSocket tab opened, between its frames. */
+.frame-table .frame-connection td { width: auto; color: var(--text-dim); }
 
 .panel-toolbar,
 .replay-header {

@@ -36988,12 +36988,6 @@ function ensureWsReplayFrameTracking(tab) {
   return tab.wsFrameIndexes;
 }
 
-function resetWsReplayFrameTracking(tab) {
-  if (!tab || typeof tab !== "object") return;
-  tab.wsFrameIndexes = new Set();
-  tab.wsNextFrameIndex = 0;
-}
-
 function trackWsReplayFrameIndex(tab, frame, fallbackIndex = 0) {
   const indexes = ensureWsReplayFrameTracking(tab);
   const frameIndex = wsFrameIndexValue(frame, fallbackIndex);
@@ -37149,6 +37143,7 @@ function snapshotWsReplayFrames(tab, budget = null) {
       body_encoding: encoding,
       body_size: bodySize,
       preview_truncated: Boolean(frame.preview_truncated || preview.truncated || bodySize > preview.bodyBytes),
+      connected_at: frame.connected_at,
     });
   }
   if (selected.length < frames.length) {
@@ -37407,11 +37402,7 @@ async function wsConnect() {
       const text = await resp.text().catch(() => "Connection failed");
       throw new Error(text);
     }
-    tab.wsFrames = [];
-    resetWsReplayFrameTracking(tab);
-    tab.wsFramesTruncated = false;
-    tab.wsSelectedFrameIndex = -1;
-    tab.wsFrameWindowStart = null;
+    startWsFrames(tab);
     scheduleWorkspaceStateSave();
     renderWsFrameList();
     startWsPoll(tab);
@@ -37435,6 +37426,15 @@ async function wsConnect() {
     renderReplayTabs();
     showToast(tab.wsError || "WebSocket connection failed.", "error");
   }
+}
+
+// The frames of the connections before stay. The server numbers those of each
+// from 0, and the tab goes on behind its last one.
+function startWsFrames(tab) {
+  tab.wsFrameBase = nextWsFrameIndex(tab);
+  tab.wsConnectedAgain = null;
+  tab.wsSelectedFrameIndex = -1;
+  tab.wsFrameWindowStart = null;
 }
 
 async function runSetupQueue(tab, lifecycleToken = tab?.wsLifecycleToken) {
@@ -37750,7 +37750,7 @@ async function refreshWsReplayFramesOnce(tab, options = {}) {
   const sessionId = encodeURIComponent(rawSessionId);
   if (!rawSessionId) return false;
   const sinceIndex = nextWsFrameIndex(tab);
-  const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex}&session_id=${sessionId}`)
+  const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex - (tab.wsFrameBase || 0)}&session_id=${sessionId}`)
     .catch(() => null);
   if (!isWsReplayTabAlive(tab, lifecycleToken)) return false;
   if (!resp || !resp.ok) {
@@ -37786,7 +37786,7 @@ async function refreshWsReplayFramesUntilSettled(tab, options = {}) {
     });
     sawFrame = sawFrame || added;
     // Nothing comes after the server's close.
-    if (tab.wsFrames?.some((frame) => frame.kind === "close" && frame.direction === "server_to_client")) return sawFrame;
+    if (tab.wsFrames?.some((frame) => frame.kind === "close" && frame.direction === "server_to_client" && !(frame.index < tab.wsFrameBase))) return sawFrame;
     await new Promise((resolve) => window.setTimeout(resolve, WS_REPLAY_FINAL_POLL_INTERVAL_MS));
   } while (Date.now() - started < WS_REPLAY_FINAL_POLL_TIMEOUT_MS);
   return sawFrame;
@@ -37877,7 +37877,7 @@ function startWsPoll(tab) {
     if (!tab.wsPollTimer || tab.wsPollGeneration !== generation || !isWsReplayTabAlive(tab, lifecycleToken)) return;
     try {
       const sessionId = encodeURIComponent(tab.wsSessionId || state.activeSession?.id || "");
-      const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex}&session_id=${sessionId}`);
+      const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex - (tab.wsFrameBase || 0)}&session_id=${sessionId}`);
       if (!tab.wsPollTimer || tab.wsPollGeneration !== generation || !isWsReplayTabAlive(tab, lifecycleToken)) return;
       if (!resp.ok) {
         if (resp.status === 404 || resp.status === 409) {
@@ -37940,8 +37940,15 @@ function applyWsReplayFramePollResponse(tab, data, sinceIndex) {
       renderWsStatus();
     }
   }
-  const incomingFrames = normalizeWebsocketFrames(data?.frames);
-  const firstRetainedIndex = Number(data?.first_retained_index);
+  const base = tab.wsFrameBase || 0;
+  const incomingFrames = normalizeWebsocketFrames(data?.frames).map((frame) => ({ ...frame, index: frame.index + base }));
+  if (base && !tab.wsConnectedAgain && (data?.status === "connected" || incomingFrames.length)) {
+    tab.wsConnectedAgain = incomingFrames[0]?.captured_at || new Date().toISOString();
+    scheduleWsFrameListRender(tab);
+  }
+  // Its first frame keeps when that was, for the line above it.
+  if (incomingFrames.length && tab.wsFrames?.at(-1)?.index < base) incomingFrames[0].connected_at = tab.wsConnectedAgain;
+  const firstRetainedIndex = Number(data?.first_retained_index) + base;
   const serverGap = typeof data?.gap === "boolean"
     ? data.gap === true
     : (Number.isFinite(firstRetainedIndex) && firstRetainedIndex > sinceIndex);
@@ -37984,7 +37991,7 @@ function applyWsReplayFramePollResponse(tab, data, sinceIndex) {
   }
 
   let nextIndex = Math.max(sinceIndex, Number(tab.wsNextFrameIndex) || nextWsFrameIndex(tab));
-  const responseNextIndex = Number(data?.next_index);
+  const responseNextIndex = Number(data?.next_index) + base;
   if (Number.isFinite(responseNextIndex)) {
     nextIndex = Math.max(nextIndex, responseNextIndex);
   }
@@ -38364,6 +38371,7 @@ function renderWsFrameList() {
   const tailWindowUnpinned = !hasSelectedFrame && !hasPreferredFrameWindow;
   tab.wsFrameWindowStart = tailWindowUnpinned && windowAtTail ? null : frameWindow.start;
 
+  const opened = (at) => `<tr class="frame-connection"><td colspan="5">Connected again ${formatHeldTime(at)}</td></tr>`;
   // The rows of Capture ▸ WebSocket. A kind is named where it is not plain text.
   els.wsFrameList.innerHTML = `<table class="mini-table frame-table">
     <thead><tr><th>#</th><th></th><th>Size</th><th>Time</th><th>Preview</th></tr></thead>
@@ -38376,14 +38384,14 @@ function renderWsFrameList() {
       ? new Date(frame.captured_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
       : "";
 
-    return `<tr class="history-row${tab.wsSelectedFrameIndex === frame.index ? " frame-selected" : ""}" data-frame-index="${frame.index}">
+    return `${frame.connected_at ? opened(frame.connected_at) : ""}<tr class="history-row${tab.wsSelectedFrameIndex === frame.index ? " frame-selected" : ""}" data-frame-index="${frame.index}">
       <td class="cell-narrow">${frame.index + 1}</td>
       <td class="cell-narrow ${isClient ? "dir-client" : "dir-server"}"><span role="img" aria-label="${way}" title="${way}">${isClient ? "→" : "←"}</span></td>
       <td class="cell-narrow">${formatWsFrameSize(frame.body_size)}</td>
       <td class="cell-narrow">${time}</td>
       <td class="cell-url">${escapeHtml(`${kind}${body}` || "(empty)")}</td>
     </tr>`;
-  }).join("")}</tbody></table>`;
+  }).join("")}${windowAtTail && tab.wsConnectedAgain && frames.at(-1).index < tab.wsFrameBase ? opened(tab.wsConnectedAgain) : ""}</tbody></table>`;
 
   if ((wasNearBottom && windowAtTail) || (tailWindowUnpinned && windowAtTail)) {
     els.wsFrameList.scrollTop = els.wsFrameList.scrollHeight;

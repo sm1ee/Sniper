@@ -12484,6 +12484,7 @@ mod tests {
                                 body_encoding: BodyEncoding::Utf8,
                                 body_size: 18,
                                 preview_truncated: false,
+                                connected_at: None,
                             }],
                             ..Default::default()
                         },
