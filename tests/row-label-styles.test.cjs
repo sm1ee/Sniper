@@ -143,3 +143,18 @@ test("the status and the quiet text of a marked row can be read on its fill in a
   }
   assert.deepEqual(low, []);
 });
+
+test("an id in a path can be read in the APIs of the map, also on the row under the pointer", () => {
+  assert.match(css, /^\.service-map-path-id \{ color: var\(--token-url-color\); \}$/m);
+  const defaults = themeProperties(css.match(/:root\s*\{([^}]+)\}/)[1]);
+  const low = [];
+  for (const [, name, block] of css.matchAll(/body\[data-theme="([^"]+)"\]\s*\{([^}]+)\}/g)) {
+    const theme = { ...defaults, ...themeProperties(block) };
+    const shell = rgba(theme["--shell"]);
+    for (const ground of [shell, composite(rgba(theme["--point-soft"]), shell)]) {
+      const at = contrast(rgba(theme["--token-url-color"]), ground);
+      if (at < 4.5) low.push(`${name} ${at.toFixed(2)}`);
+    }
+  }
+  assert.deepEqual(low, []);
+});

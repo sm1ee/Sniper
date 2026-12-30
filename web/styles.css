@@ -467,7 +467,7 @@ body[data-theme="paper"] {
   --code-gutter-text: rgba(88, 74, 58, 0.5);
   --token-method-color: #8f6a45;
   --token-target-color: #6f7386;
-  --token-url-color: #6f7386;
+  --token-url-color: #5a6374;
   --token-query-value-color: #5c5145;
   --token-info-color: #687588;
   --token-plain-color: #5c5145;
