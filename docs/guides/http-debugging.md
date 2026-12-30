@@ -740,10 +740,17 @@ also halfway through a Fuzzer attack or a check. Any other sign-in, and a value 
 over, stays as it is until you change it.
 
 A check of an older GET or HEAD goes out with the newest token of the same account, and
-the dialog names the sign-in. So does **Retest**, once the token of the finding has ended.
-A token that was tried, or a finding about one, goes out as it was captured. Where a check
-ends signed out and HTTP has a newer sign-in that Sniper cannot tell for the same account,
-it names the request: look whose it is, then **Update**.
+the dialog names the sign-in. HTTP has to have the answer that gave the old token. So does
+**Retest**, once the token of the finding has ended and if its control was signed in with
+the same one: the result then says `with a newer token`. All else goes out as it was
+captured: a request that writes or signs out, a token that was tried, a finding about one,
+and a request that has its token in the address too. Where a check ends signed out and HTTP
+has a newer sign-in that Sniper cannot tell for the same account, it names the request:
+look whose it is, then **Update**.
+
+Tokens with a value that is new each time, as those of Entra ID and Keycloak, do not tell
+that they are of one account. An older request with one goes out as it was captured, and
+nothing names a newer one: send it with the sign-in, then check that request.
 
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
