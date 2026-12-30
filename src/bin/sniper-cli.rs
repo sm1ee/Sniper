@@ -3024,8 +3024,8 @@ impl HistoryImportArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct HistoryExportArgs {
-    /// Requests by their ID or their number in HTTP, not with a filter. All that
-    /// HTTP has without one and without a filter.
+    /// Requests by their ID or their number in HTTP, 1,500 at most and not with a
+    /// filter. All that HTTP has without one and without a filter.
     #[arg(value_name = "ID_OR_NUMBER")]
     requests: Vec<String>,
     /// The file to write. Without it the HAR is printed.
@@ -3046,6 +3046,10 @@ impl HistoryExportArgs {
         let is_filter = |it: &str| !it.is_empty() && !it.starts_with("session_id=");
         if !ids.is_empty() && filters.split('&').any(is_filter) {
             bail!("name the requests or give filters, not both");
+        }
+        // An address has 64 KB at most, which more do not fit in.
+        if ids.len() > 1_500 {
+            bail!("name 1,500 requests at most, or choose them with filters");
         }
         let mut query: Vec<_> = [filters].map(str::to_string).into();
         query.extend((!ids.is_empty()).then(|| format!("ids={}", ids.join(","))));
