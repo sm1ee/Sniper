@@ -318,7 +318,7 @@ impl Run {
 }
 
 /// A cache would ask the app then, and keep nothing.
-fn asks_for_a_fresh_one(header: &HeaderRecord) -> bool {
+pub(super) fn asks_for_a_fresh_one(header: &HeaderRecord) -> bool {
     let name = header.name.to_ascii_lowercase();
     matches!(name.as_str(), "cache-control" | "pragma")
 }

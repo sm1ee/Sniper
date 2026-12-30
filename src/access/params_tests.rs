@@ -1191,6 +1191,262 @@ async fn each_guess_goes_to_an_address_that_nobody_else_asks_for() {
     assert_eq!(others.len(), guesses);
 }
 
+/// A page that has the value of a header in it, behind a cache.
+struct Cached {
+    what: &'static str,
+    header: &'static str,
+    /// By what the cache tells one request from another. None is not kept.
+    key: fn(&Asked) -> Option<String>,
+    /// The headers by which an answer says that it is a new one, and that it was kept.
+    says: [(&'static str, &'static str); 2],
+    /// How often an address is asked for before it is kept.
+    after: usize,
+    /// The page is there for whoever is signed in alone.
+    is_private: bool,
+    told: &'static str,
+    /// What is said of the header, without the numbers of the rows.
+    found: &'static [&'static str],
+}
+
+// The header alone was told, and both hunters had to find out by hand that the edge kept
+// the page for everybody.
+#[tokio::test]
+async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
+    const BACK: &str = "X-Forwarded-Prefix comes back in the page";
+    const KEPT: &str =
+        "X-Forwarded-Prefix comes back in the page, and the cache gives that page to others";
+    const IGNORES: &str = "a cache gives one answer whatever names the address has.";
+    fn address(it: &Asked) -> Option<String> {
+        Some(it.uri.to_string())
+    }
+    fn path(it: &Asked) -> Option<String> {
+        Some(it.uri.path().to_string())
+    }
+    let x_cache = [("x-cache", "MISS"), ("x-cache", "HIT")];
+    let of = |what, key, told, found| Cached {
+        what,
+        header: "x-forwarded-prefix",
+        key,
+        says: x_cache,
+        after: 1,
+        is_private: false,
+        told,
+        found,
+    };
+    let cases = [
+        of("by the address", address, "1 name found.", &[KEPT]),
+        Cached {
+            says: [("age", "0"), ("age", "1")],
+            ..of("by its age alone", address, "1 name found.", &[KEPT])
+        },
+        Cached {
+            header: "x-forwarded-host",
+            ..of(
+                "in a header of the answer",
+                address,
+                "1 name found.",
+                &["X-Forwarded-Host comes back in location, and the cache gives that page to others"],
+            )
+        },
+        of(
+            "by the address and this header",
+            |it| Some(format!("{} {:?}", it.uri, it.headers.get("x-forwarded-prefix"))),
+            "1 name found.",
+            &[BACK],
+        ),
+        // Whoever has a session gets a page of their own, and all others get one.
+        of(
+            "by the address and who asks",
+            |it| Some(format!("{} {:?}", it.uri, it.headers.get("cookie"))),
+            "1 name found.",
+            &[KEPT],
+        ),
+        of(
+            "by the address and a session",
+            |it| Some(format!("{} {:?}", it.uri, it.headers.get("cookie")?)),
+            "1 name found.",
+            &[BACK],
+        ),
+        // Most keep nothing of whoever has a session.
+        of(
+            "by the address, without a session alone",
+            |it| address(it).filter(|_| !it.headers.contains_key("cookie")),
+            "1 name found.",
+            &[KEPT],
+        ),
+        of(
+            "it does not look at the query, without a session alone",
+            |it| path(it).filter(|_| !it.headers.contains_key("cookie")),
+            IGNORES,
+            &[BACK],
+        ),
+        Cached {
+            is_private: true,
+            ..of("a page for a session", address, "1 name found.", &[KEPT])
+        },
+        of("nothing is kept", |_| None, "1 name found.", &[BACK]),
+        of("it does not look at the query", path, IGNORES, &[]),
+        // Some keep what was asked for a few times, or 17 times before the last two go out.
+        Cached {
+            after: 4,
+            ..of("nor does this one, which begins late", path, IGNORES, &[])
+        },
+        Cached {
+            after: 17,
+            ..of("nor this one, which begins at the end", path, IGNORES, &[BACK])
+        },
+        // Nothing says that there is a cache.
+        Cached {
+            says: [("server", "nginx"), ("server", "nginx")],
+            ..of("it says nothing", address, "1 name found.", &[BACK])
+        },
+    ];
+    let app = serve(|_| page(SHOES)).await;
+    let id = app
+        .walk(
+            "/welcome",
+            &[("cookie", ADA), ("cache-control", "no-cache")],
+        )
+        .await;
+    for case in cases {
+        let Cached {
+            what,
+            header,
+            key,
+            says,
+            after,
+            is_private,
+            ..
+        } = case;
+        let kept = Arc::new(std::sync::Mutex::new(
+            HashMap::<String, (usize, String)>::new(),
+        ));
+        let store = Arc::clone(&kept);
+        let went = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&went);
+        let page = move |asked: Asked| {
+            let mut headers: Vec<_> = asked.headers.keys().map(|it| it.to_string()).collect();
+            headers.sort();
+            log.lock().unwrap().push((asked.uri.to_string(), headers));
+            let is_out = is_private && !asked.headers.contains_key("cookie");
+            let value = asked.has(header).filter(|_| !is_out).unwrap_or_default();
+            let mut kept = store.lock().unwrap();
+            // It asks the app where the client says so.
+            let is_fresh = asked.headers.contains_key("cache-control");
+            let its = key(&asked).filter(|_| !is_fresh);
+            let its = its.map(|it| kept.entry(it).or_insert((0, value.clone())));
+            let (is_kept, value) = match its {
+                Some((times, was)) => {
+                    *times += 1;
+                    if *times <= after {
+                        *was = value;
+                    }
+                    (*times > after, was.clone())
+                }
+                None => (false, value),
+            };
+            let mut reply = Reply::from(match header {
+                "x-forwarded-host" => SHOES.to_string(),
+                _ => format!("{SHOES}<script src=\"{value}/a.js\"></script>"),
+            });
+            let (name, says) = says[usize::from(is_kept)];
+            reply.headers.insert(name, says.parse().unwrap());
+            if header == "x-forwarded-host" {
+                let to = format!("//{value}/shoes");
+                reply.headers.insert("location", to.parse().unwrap());
+            }
+            reply
+        };
+        let ran = run_without_a_server(&app, id, Part::Headers, page).await;
+        eprintln!("{what}: {} requests: {}", ran.sent, ran.says);
+        let found: Vec<_> = ran.values.iter().map(|it| &*it.says).collect();
+        assert!(
+            ran.says.contains(case.told),
+            "{what}: {} {found:?}",
+            ran.says
+        );
+        let plain = |it: &&str| it.split(" (#").next().unwrap().to_string();
+        let plain: Vec<_> = found.iter().map(plain).collect();
+        assert_eq!(plain, case.found, "{what}: {}", ran.says);
+        // Nobody else asks for an address that a header went to, so no page that is kept
+        // for others has a guess.
+        let went = went.lock().unwrap();
+        for (address, headers) in went.iter() {
+            let is_a_guess = headers.iter().any(|it| it == header);
+            assert!(!is_a_guess || VALUES.is_match(address), "{what}: {address}");
+        }
+        for (address, (_, value)) in kept.lock().unwrap().iter() {
+            let is_a_guess = VALUES.is_match(value) && after == 1;
+            assert!(!is_a_guess || VALUES.is_match(address), "{what}: {address}");
+        }
+        let last = &went[went.len() - 2..];
+        let is_asked = last[0].0 == last[1].0 && last[0].0 != "/welcome";
+        let shows = says[0].0 != "server" && case.told == "1 name found.";
+        assert_eq!(is_asked, shows, "{what}: {last:?}");
+        if is_asked {
+            assert!(last[0].1.iter().any(|it| it == header), "{last:?}");
+            // Without the header, those beside it and what signs in.
+            assert!(last[1].1.is_empty(), "{last:?}");
+        }
+    }
+}
+
+// It is written once, beside the names, with the two rows that show it.
+#[tokio::test]
+async fn a_page_that_a_cache_gives_to_others_is_a_finding_of_its_own() {
+    let kept = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let value = headers.get("x-forwarded-prefix").cloned();
+        let mut kept = kept.lock().unwrap();
+        let (says, body) = match kept.get(&uri.to_string()) {
+            Some(body) => ("HIT", body.clone()),
+            None => {
+                let body = format!("{SHOES}<script src=\"{value:?}/a.js\"></script>");
+                kept.insert(uri.to_string(), body.clone());
+                ("MISS", body)
+            }
+        };
+        async move { ([("x-cache", says)], Html(body)) }
+    });
+    let app = App::with(router).await;
+    let (told, found, _) = says(&app, "/welcome", json!({ "in": "headers" })).await;
+    assert_eq!((&*told, found.len()), ("1 name found.", 1));
+    let mut rows = sent(&app).await;
+    rows.sort_by_key(|it| it.sequence);
+    let [.., with, without] = &*rows else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(with.path, without.path);
+    let says = format!(
+        "X-Forwarded-Prefix comes back in the page, and the cache gives that page to others \
+         (#{} with it, then #{} without it)",
+        with.sequence, without.sequence
+    );
+    assert_eq!(found, [says.clone()]);
+    let mut listed = listed(&app).await;
+    listed.sort_by(|a, b| a.title.cmp(&b.title));
+    let titles: Vec<_> = listed.iter().map(|it| (&*it.title, &it.severity)).collect();
+    assert_eq!(
+        titles,
+        [
+            (
+                "A cache gives what a header says to others",
+                &Severity::Medium
+            ),
+            ("Headers that nothing shows", &Severity::Info),
+        ]
+    );
+    let sent = with.request.header_value("X-Forwarded-Prefix").unwrap();
+    assert_eq!(listed[0].evidence, format!("X-Forwarded-Prefix: {sent}"));
+    assert_eq!(
+        (listed[0].record_id, &*listed[0].path),
+        (with.id, "/welcome")
+    );
+    for it in &listed {
+        assert!(it.detail.contains(&says), "{}", it.detail);
+    }
+}
+
 #[tokio::test]
 async fn the_names_of_the_session_go_first() {
     let app = serve(|it| page(&shoes(&it))).await;

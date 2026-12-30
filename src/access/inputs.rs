@@ -1065,7 +1065,7 @@ fn short() -> String {
     random_name()[..5].to_string()
 }
 
-async fn a_second() {
+pub(super) async fn a_second() {
     // Hundreds of checks in the tests have a page that shows no time.
     #[cfg(test)]
     let waits = tests::WAITS.get();

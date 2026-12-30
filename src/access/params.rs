@@ -23,11 +23,11 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    cache::shows_a_cache,
+    cache::{asks_for_a_fresh_one, shows_a_cache},
     ended_early,
     inputs::{
-        can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again, warns, without,
-        Answer, Asker, Ended, Secret, IT_ANSWERS, MOVES,
+        a_second, can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again,
+        warns, without, Answer, Asker, Ended, Secret, IT_ANSWERS, MOVES,
     },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
@@ -42,7 +42,7 @@ use crate::{
     service_map::path_group,
     service_map_parameters::ParameterTally,
     session::SessionContext,
-    sign_ins::looks_signed_out,
+    sign_ins::{looks_signed_out, put_as},
     state::AppState,
 };
 
@@ -72,6 +72,11 @@ const IF_IT_MOVES: usize = 5;
 /// there is room.
 const FOR_A_NAME: usize = 26;
 const NAMES_FOUND: usize = 8;
+/// And for a header that comes back, to see whether a cache gives it to others, with
+/// those that show before whether the cache looks at the names of an address.
+const FOR_THE_CACHE: usize = 3;
+const BEFORE_THE_CACHE: usize = 2;
+const ONE_ANSWER: &str = "a cache gives one answer whatever names the address has";
 /// How often a page may become another one within one group.
 const MOST_MOVES: usize = 2;
 /// How often a name has to do the same. A page with two looks by chance showed
@@ -423,7 +428,7 @@ impl GuessParameters {
         session: &SessionContext,
         state: &AppState,
     ) -> Result<Plan, String> {
-        let (captured, place, sign_in, request) =
+        let (captured, place, sign_in, mut request) =
             to_send_again(session, state, &self.request).await?;
         if !matches!(&*captured.method, "GET" | "HEAD") {
             let method = &captured.method;
@@ -431,6 +436,10 @@ impl GuessParameters {
                 "Only a GET or HEAD is guessed at: a {method} can change data each time."
             ));
         }
+        // With `no-cache` the app would answer in the place of a cache that does not look at
+        // the names, which would then keep a guess for others and not say so.
+        let headers = &mut request.request.headers;
+        headers.retain(|it| !asks_for_a_fresh_one(it));
         // Basic, or a PIN in a header, goes out with each name.
         let secrets = secrets_in(session, &captured, &request.request).await?;
         let mut names: Vec<String> = Vec::new();
@@ -504,7 +513,11 @@ impl Plan {
 
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
-        self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME
+        let for_the_cache = match self.part {
+            Part::Query => 0,
+            Part::Headers => BEFORE_THE_CACHE + NAMES_FOUND * FOR_THE_CACHE,
+        };
+        self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME + for_the_cache
     }
 
     /// What the person has to know of the password in it.
@@ -639,6 +652,12 @@ struct Guessed {
     request: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     number: Option<u64>,
+    /// The row where a cache gave the same page to somebody who did not send it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_the_cache: Option<Uuid>,
+    /// The finding of that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finding: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -659,6 +678,8 @@ struct Outcome {
 /// them, and where: a page that repeats its address, or all that it was sent, has
 /// each of them as often.
 fn come_back(record: &TransactionRecord, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    // By its random end, however the rest of it is written.
+    let end = |value: &str| value[value.len().saturating_sub(15)..].to_ascii_lowercase();
     let mut found: Vec<(String, String)> = Vec::new();
     let (Some(response), [first, names @ .., last]) = (&record.response, pairs) else {
         return found;
@@ -666,8 +687,6 @@ fn come_back(record: &TransactionRecord, pairs: &[(String, String)]) -> Vec<(Str
     let body = text(Some(response)).unwrap_or_default();
     let headers = response.headers.iter().map(|it| (&*it.name, &*it.value));
     for (place, text) in std::iter::once(("the page", &*body)).chain(headers) {
-        // By its random end, however the rest of it is written.
-        let end = |value: &str| value[value.len().saturating_sub(15)..].to_ascii_lowercase();
         let mut times: HashMap<String, usize> = HashMap::new();
         for value in VALUES.find_iter(text) {
             *times.entry(end(value.as_str())).or_default() += 1;
@@ -681,6 +700,12 @@ fn come_back(record: &TransactionRecord, pairs: &[(String, String)]) -> Vec<(Str
         }
     }
     found
+}
+
+/// Whether an answer shows a cache, and whether it came out of it.
+fn cache_of(answer: &TransactionRecord) -> (bool, bool) {
+    let response = answer.response.as_ref();
+    response.map_or((false, false), shows_a_cache)
 }
 
 // ── A page that changes by itself ──
@@ -842,6 +867,9 @@ struct Run {
     /// The bytes that the names of one request have.
     room: usize,
     found: Vec<(String, Does, Answer)>,
+    /// The headers whose value a cache gave to somebody who did not send it: the answer
+    /// to the one, and to the other.
+    kept: Vec<(String, Answer, Answer)>,
     unclear: Vec<(String, String)>,
     /// The names that got no answer, or none that tells anything, and why.
     unanswered: (usize, String),
@@ -875,6 +903,7 @@ impl Run {
             stirred: None,
             together: false,
             found: Vec::new(),
+            kept: Vec::new(),
             unclear: Vec::new(),
             unanswered: (0, String::new()),
             asked: 0,
@@ -882,7 +911,19 @@ impl Run {
         let stopped = run.guess().await.err();
         let mut values = Vec::new();
         for (name, does, answer) in &run.found {
-            let says = run.says(name, does);
+            let mut says = run.says(name, does);
+            let session = &run.asker.sender.session;
+            let kept = run.kept.iter().find(|it| it.0 == *name);
+            let request = kept.map_or(answer.id, |(_, sent, _)| sent.id);
+            let number = number_of(session, Some(request)).await;
+            let from_the_cache = kept.map(|(_, _, given)| given.id);
+            if from_the_cache.is_some() {
+                let given = number_of(session, from_the_cache).await;
+                let rows = number.zip(given).map_or(String::new(), |(sent, given)| {
+                    format!(" (#{sent} with it, then #{given} without it)")
+                });
+                says += &format!(", and the cache gives that page to others{rows}");
+            }
             values.push(Guessed {
                 name: name.clone(),
                 came: match does {
@@ -890,17 +931,25 @@ impl Run {
                     Does::ComesBack(_) => Came::ComesBack,
                 },
                 says,
-                request: Some(answer.id),
-                number: number_of(&run.asker.sender.session, Some(answer.id)).await,
+                request: Some(request),
+                number,
+                from_the_cache,
+                finding: None,
             });
         }
         let finding = run.write(&values, stopped.is_none()).await;
+        let given = run.write_kept(&values, stopped.is_none()).await;
+        for value in values.iter_mut().filter(|it| it.from_the_cache.is_some()) {
+            value.finding = given;
+        }
         values.extend(run.unclear.iter().map(|(name, why)| Guessed {
             name: name.clone(),
             came: Came::Unclear,
             says: why.clone(),
             request: None,
             number: None,
+            from_the_cache: None,
+            finding: None,
         }));
         Ok(Outcome {
             says: run.in_words(stopped),
@@ -930,6 +979,64 @@ impl Run {
             let any: Vec<_> = flags.iter().map(|it| made_up(it)).collect();
             if !flags.is_empty() && self.refuses(&any).await?.is_none() {
                 self.look(flags).await?;
+            }
+        }
+        self.ask_the_cache().await
+    }
+
+    /// Whether a cache gives a page with the value of a header to others. The header goes to
+    /// an address that nobody else asks for, as each guess does, and then the same address
+    /// is asked for without it and signed out: a value that comes back there was kept.
+    async fn ask_the_cache(&mut self) -> Result<(), Ended> {
+        let captured = self.asker.captured.iter();
+        let is_there = captured.chain([&self.base]).any(|it| cache_of(it).0);
+        let back = |(name, does, answer): &(String, Does, Answer)| {
+            let is_one = matches!(does, Does::ComesBack(_)) && (is_there || cache_of(answer).0);
+            (self.plan.part == Part::Headers && is_one).then(|| name.clone())
+        };
+        let names: Vec<_> = self.found.iter().filter_map(back).collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let own = self.plan.request.clone();
+        let mut others = own.clone();
+        let (sender, place) = (&self.asker.sender, &self.plan.place);
+        let request = &mut others.request;
+        put_as(&sender.state, &sender.session, request, None, place).await?;
+        let has_a_session = others.request.headers != own.request.headers;
+        // Many caches keep nothing of whoever has a session, so nothing has shown yet
+        // whether this one looks at the names of an address.
+        for _ in (0..BEFORE_THE_CACHE).filter(|_| has_a_session) {
+            let mut asks = others.clone();
+            asks.request.path = self.plan.with(&[]).0.request.path;
+            let answer = self.asker.send(&asks).await?;
+            if answer.is_some_and(|it| cache_of(&it).1) {
+                return Err(ONE_ANSWER.to_string());
+            }
+        }
+        for name in names {
+            // Some pages are there for whoever has a session alone.
+            for who in std::iter::once(&others).chain(has_a_session.then_some(&own)) {
+                let (mut asks, pairs) = self.plan.with(std::slice::from_ref(&name));
+                let headers = who.request.headers.iter().cloned();
+                let old = ..own.request.headers.len();
+                asks.request.headers.splice(old, headers);
+                let has_it = |it: &Answer| come_back(it, &pairs).iter().any(|it| it.0 == name);
+                let sent = self.asker.send(&asks).await?;
+                let Some(sent) = sent.filter(has_it) else {
+                    continue;
+                };
+                if cache_of(&sent).1 {
+                    return Err(ONE_ANSWER.to_string());
+                }
+                // `Age: 0` does not say that it was kept.
+                a_second().await;
+                asks.request.headers.clone_from(&others.request.headers);
+                let given = self.asker.send(&asks).await?;
+                if let Some(given) = given.filter(|it| cache_of(it).1 && has_it(it)) {
+                    self.kept.push((name.clone(), sent, given));
+                }
+                break;
             }
         }
         Ok(())
@@ -1038,6 +1145,10 @@ impl Run {
         let Some(answer) = self.asker.send(&asks).await? else {
             return Ok(None);
         };
+        if cache_of(&answer).1 {
+            // It would give the answer to a guess to others.
+            return Err(ONE_ANSWER.to_string());
+        }
         let went_out =
             |(name, value): &(String, String)| answer.request.header_value(name) == Some(value);
         if self.plan.part == Part::Headers && !pairs.iter().all(went_out) {
@@ -1125,15 +1236,6 @@ impl Run {
         let Some((answer, _)) = self.ask(names).await? else {
             return Ok(Some(self.asker.unclear()));
         };
-        if answer
-            .response
-            .as_ref()
-            .is_some_and(|it| shows_a_cache(it).1)
-        {
-            // It would give the answer to a guess to others.
-            let why = "a cache gives one answer whatever names the address has";
-            return Err(why.to_string());
-        }
         Ok(match self.is_plain(&answer).await {
             Some(true) => {
                 let holds = self.learn(&answer).await;
@@ -1477,33 +1579,78 @@ impl Run {
     /// Lists what was found, in the place of what an earlier run found.
     async fn write(&self, values: &[Guessed], to_the_end: bool) -> Option<Uuid> {
         let (_, _, first) = self.found.first()?;
-        let session = &self.asker.sender.session;
-        let request = &self.plan.request.request;
         let of = |it: &Guessed| match it.number {
-            Some(number) => format!("{} (#{number})", it.says),
-            None => it.says.clone(),
+            Some(number) if it.from_the_cache.is_none() => format!("{} (#{number})", it.says),
+            _ => it.says.clone(),
         };
-        let shown = without(&request.path, &self.plan.secrets);
-        let path = shown.split(['?', '#']).next().unwrap_or_default();
         let (title, what) = match self.plan.part {
             Part::Query => ("Parameters that nothing shows", "parameters"),
             Part::Headers => ("Headers that nothing shows", "headers"),
         };
         let evidence: Vec<_> = self.found.iter().map(|(name, _, _)| &**name).collect();
+        let detail = format!(
+            "takes {what} that no request to it had:\n{}",
+            values.iter().map(of).collect::<Vec<_>>().join("\n")
+        );
+        let evidence = evidence.join("\n");
+        self.list(first, Severity::Info, title, &detail, evidence, to_the_end)
+            .await
+    }
+
+    /// The same for the pages that a cache gives to others.
+    async fn write_kept(&self, values: &[Guessed], to_the_end: bool) -> Option<Uuid> {
+        let (_, first, _) = self.kept.first()?;
+        let says = values.iter().filter(|it| it.from_the_cache.is_some());
+        let says: Vec<_> = says.map(|it| &*it.says).collect();
+        let detail = format!(
+            "gives others a page with what one request said in a header:\n{}\nBoth went to one \
+             address with a random name in it. The second one was signed out and did not have \
+             the header, and the cache answered it with the value of the first. So whoever \
+             asks first for an address can put a text of their own in the page that all others \
+             get there, until the cache drops it.",
+            says.join("\n")
+        );
+        let evidence = self.kept.iter().map(|(name, sent, _)| {
+            let value = sent.request.header_value(name).unwrap_or_default();
+            format!("{name}: {value}")
+        });
+        let evidence = evidence.collect::<Vec<_>>().join("\n");
+        let title = "A cache gives what a header says to others";
+        self.list(
+            first,
+            Severity::Medium,
+            title,
+            &detail,
+            evidence,
+            to_the_end,
+        )
+        .await
+    }
+
+    /// Lists a finding of the endpoint, in the place of the one with this title.
+    async fn list(
+        &self,
+        first: &TransactionRecord,
+        severity: Severity,
+        title: &str,
+        detail: &str,
+        evidence: String,
+        to_the_end: bool,
+    ) -> Option<Uuid> {
+        let session = &self.asker.sender.session;
+        let request = &self.plan.request.request;
+        let shown = without(&request.path, &self.plan.secrets);
+        let path = shown.split(['?', '#']).next().unwrap_or_default();
         let finding = ScannerFinding {
             id: Uuid::new_v4(),
             record_id: first.id,
             found_at: Utc::now(),
             rule_id: format!("{AGENT_RULE_PREFIX}{PARAMS}"),
-            severity: Severity::Info,
+            severity,
             category: PARAMS.to_string(),
             title: title.to_string(),
-            detail: format!(
-                "{} {path} takes {what} that no request to it had:\n{}",
-                request.method,
-                values.iter().map(of).collect::<Vec<_>>().join("\n")
-            ),
-            evidence: evidence.join("\n"),
+            detail: format!("{} {path} {detail}", request.method),
+            evidence,
             scheme: first.scheme.clone(),
             host: first.host.clone(),
             path: shown.clone(),
