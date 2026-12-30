@@ -195,12 +195,13 @@ The `info` rule lists what a server should run or keep:
   result of a sum, such as `{{7*7}}`, is for **Check inputs**. The same for what the
   request reached behind the server: the metadata of a cloud, Redis, Elasticsearch or a
   cluster.
-- **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, Docker
-  Compose and Kubernetes files, Terraform state, the logins of npm, Docker, Git, AWS
-  and a database, the settings of Redis, a mail server or a VPN, the keys of PuTTY and
-  KeePass, a table with a column of passwords, the settings of a firewall, a router or a
-  switch, and the history of a shell or of vim. A value that
-  stands in for one, such as `${DB_PASSWORD}`, or that SOPS has encrypted is no login.
+- **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, the
+  `master.key` of Rails, Docker Compose and Kubernetes files, Terraform state,
+  the logins of npm, Docker, Git, AWS and a database, the settings of Redis, a
+  mail server or a VPN, the keys of PuTTY and KeePass, a table with a column of
+  passwords, the settings of a firewall, a router or a switch, and the history
+  of a shell or of vim. A value that stands in for one, such as
+  `${DB_PASSWORD}`, or that SOPS has encrypted is no login.
 - **The app itself**: a repository, a `.war`, `.class`, `.dll` or `.pyc` file, a
   database or a dump of one, an archive of the site, a log, and a copy that an editor
   left. A dump with no person and no login in it is a data set for a course.
