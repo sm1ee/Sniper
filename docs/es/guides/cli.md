@@ -30,6 +30,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -226,8 +227,9 @@ su petición puede cambiar algo, como un POST, necesita `--once` y se envía una
 sola vez.
 
 Las comprobaciones del menú de una petición también tienen comandos. Los enlaces
-explican qué envía cada una y qué significan sus resultados. `says` es el
-resultado en palabras, y `finding`, un hallazgo que escribió la comprobación:
+explican qué envía cada una y qué significan sus resultados. Si una respuesta
+tiene `says`, ese es el resultado en palabras, y `finding`, un hallazgo que
+escribió la comprobación:
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)
   necesita `--can-change` para una petición que puede cambiar datos, como un

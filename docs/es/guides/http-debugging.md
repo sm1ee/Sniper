@@ -430,6 +430,24 @@ inglés). Si el archivo no dice en qué host está la API, Sniper pide la direcc
 base (`--base` en la CLI). También acepta un esquema GraphQL, el JSON con que un
 servidor responde a una introspección, y pide la dirección de su GraphQL.
 
+## Guardar peticiones en un archivo HAR
+
+**Copy or save ▸ Save as HAR**, en el menú de una petición, guarda esa petición
+con su respuesta en un archivo HAR 1.2, y **⋯ ▸ Save list as HAR**, todas las
+que muestra la lista. Lo que Sniper reconoce como inicio de sesión se sustituye
+por `[hidden]`, igual que en un informe copiado: lee el archivo antes de dárselo
+a alguien. Un cuerpo en el que no puede buscarlo se omite, y el archivo lo
+indica: el que no es texto ni una imagen, un sonido o una fuente tipográfica, el
+que pasa de 5 MB y aquel del que un informe no muestra nada. **Save as HAR with
+sign-ins** lo guarda todo tal como se capturó. Ninguno de los dos incluye los
+túneles CONNECT ni los mensajes de un WebSocket. Desde la CLI, indica los
+números de HTTP o usa los filtros de `capture http list`:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 \
+  capture http export --host api.example.com --status-range 5xx --out errors.har
+```
+
 ## Leer una transacción
 
 Haz clic en una fila de la UI para abrir el panel de detalle. Desde la CLI:
@@ -725,7 +743,7 @@ ellas una vez. Desde la CLI:
 
 ```bash
 sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
-sniper-cli replay at-once --tab-id <tab-id> --count 20 --look 118
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --look 118 --yes
 sniper-cli replay at-once --group "checkout" --dry-run
 ```
 
@@ -740,9 +758,9 @@ que espera 10 segundos sale sin los demás.
 Las respuestas no demuestran una condición de carrera: veinte 200 son correctos
 en un «me gusta» que cuenta una sola vez. **Look at** es un GET que muestra lo
 que hacen las peticiones, como el saldo, o una consulta GraphQL. Sale dos veces
-antes que ellas y una vez dos segundos después, y el resultado empieza por lo
-que muestra: `10 of 10 gave 200. balance: 100 → -500.` Lo que difiere entre las
-dos primeras lecturas se omite, salvo un número:
+antes que ellas y una vez dos segundos después, y el resultado dice lo que
+muestra: `10 of 10 gave 200. balance: 100 → -500.` Lo que difiere entre las dos
+primeras lecturas se omite, salvo un número:
 `stock: 497 → 96, by itself -1 each time`. Si la página vino de una caché, el
 resultado es **Unclear**. Sniper no da ningún veredicto, porque no sabe cuántas
 veces es lo correcto. Si no eliges nada, se usa el GET más reciente de la misma
@@ -802,15 +820,14 @@ access…**, solo para ella o para todas las que se muestran. Marca los inicios 
 sesión guardados para sus hosts, **Signed out** o ambos. El diálogo cuenta lo
 que sale al pulsar **Check**.
 
-Qué envía:
+Envía GET, HEAD y consultas GraphQL a hosts dentro del Scope, para 2000
+endpoints como máximo: de cada uno, la petición más reciente con un 2xx, dos
+veces como su dueño y una por cada opción marcada. Deja fuera:
 
-- GET, HEAD y consultas GraphQL a hosts dentro del Scope, para 2000 endpoints
-  como máximo: de cada uno, la petición más reciente con un 2xx, dos veces como
-  su dueño y una por cada opción marcada.
-- Ninguna mutación de GraphQL, ninguna ruta que cierre la sesión y ninguna URL
-  con una clave o un código de un solo uso.
-- Ningún archivo estático, WebSocket, petición sin inicio de sesión ni POST de
-  GraphQL que solo lleve un hash de su consulta, y nada de lo que probó el
+- las mutaciones de GraphQL, las rutas que cierran la sesión y las URL con una
+  clave o un código de un solo uso;
+- los archivos estáticos, los WebSocket, las peticiones sin inicio de sesión,
+  los POST de GraphQL que solo llevan un hash de su consulta y lo que probó el
   propio Sniper sin recibir un 2xx.
 
 **Scan ▸ Access** tiene una columna por cuenta:
@@ -825,13 +842,12 @@ Qué envía:
 Lo que difiere entre las dos respuestas del propio dueño no cuenta. Pulsa una
 celda para ver las dos respuestas con los cambios marcados.
 
-Una fila destaca cuando una cuenta recibe **Same** y, sin sesión iniciada, los
-datos no se entregan o no se probó (**Signed out** sin marcar). Es solo una
-pista: puede que los datos sean para todos los usuarios. Si sin sesión iniciada
-también sale **Same**, o casi lo mismo, la página es pública. Si **Owner** no
-tiene nombre, mira de quién son los datos: pueden ser de una cuenta que
-marcaste. Cuando el dueño parece tener la sesión cerrada o no recibe un 2xx, no
-se prueba con nadie más.
+Una fila destaca cuando una cuenta recibe **Same**, salvo que los datos se
+entreguen también sin sesión iniciada. Es solo una pista: puede que los datos
+sean para todos los usuarios. Si sin sesión iniciada también sale **Same**, o
+casi lo mismo, la página es pública. Si **Owner** no tiene nombre, mira de quién
+son los datos: pueden ser de una cuenta que marcaste. Cuando el dueño parece
+tener la sesión cerrada o no recibe un 2xx, no se prueba con nadie más.
 
 Una sesión conserva sus últimas 20 comprobaciones, o menos si suman más de 5000
 endpoints. Las peticiones de esta comprobación, y las de todas las que se
@@ -852,8 +868,8 @@ el CDN guarda todo lo que termina en `.css`. La casilla solo aparece cuando una
 respuesta capturada del host tiene una cabecera de caché, como `Age`, `X-Cache`
 o `CF-Cache-Status`.
 
-**Si la comprobación encuentra una caché así, deja en ella una copia de la
-página con un nombre aleatorio, así que usa una cuenta de prueba.**
+**Cuando una caché guarda la página del dueño, queda en ella una copia con un
+nombre aleatorio, así que usa una cuenta de prueba.**
 
 Por cada GET que no dio los datos sin sesión iniciada envía 17 peticiones como
 máximo: como el dueño, a una forma de la dirección con un nombre aleatorio, como
@@ -881,8 +897,8 @@ el menú junto a **Send** en Replay, para POST, PUT, PATCH y DELETE.
    written** para un campo que añadiste tú, o [**Another
    site**](#as-another-site).
 3. **Look at**: un GET o una consulta GraphQL que muestra el objeto. Para una
-   transferencia cuyo efecto se ve en `/me`, elige esa ruta, o abre antes su
-   página.
+   transferencia cuyo efecto se ve en `/me`, elige esa ruta. Si no está en la
+   lista, abre antes su página en la aplicación.
 
 **Send** hace dos lecturas como el dueño, envía la escritura, vuelve a leer y,
 si nada cambió, lee otra vez dos segundos después. La escritura sale una sola
@@ -913,11 +929,11 @@ de los campos añadidos:
 - **Changed**: la lectura tiene justo el valor que escribiste en lugar de otro:
   `role: "member" → "admin"`.
 - **Unchanged**: el campo tiene el valor que tenía, y la lectura muestra otro
-  valor nuevo de la escritura, o es la página de ese objeto en la cuenta que
-  envía la escritura.
-- **Unclear**: la lectura no muestra el campo o no muestra nada más de la
-  escritura, el servidor lo convirtió en otro valor, o tu valor ya estaba ahí
-  antes o solo lo tiene algo nuevo.
+  valor nuevo de la escritura, o es, en la cuenta que la envía, la página del
+  mismo objeto que cambia el PUT o PATCH.
+- **Unclear**: la lectura no muestra el campo, o no muestra nada más de la
+  escritura; el servidor lo convirtió en otro valor; o tu valor ya estaba ahí
+  antes, o solo lo tiene algo nuevo.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
@@ -936,17 +952,18 @@ sitio cualquiera hace que el navegador de la persona envíe la escritura (CSRF).
 Está disponible para un POST autenticado con una cookie.
 
 **La escritura sale una vez, y lo que cambia permanece.** Lleva las cookies que
-un navegador envía desde allí, un `Origin` de otro sitio y ningún `Referer`. La
-query y el cuerpo salen como los escribiste, también con un token anti-CSRF. El
-JSON sale como `text/plain`, y las cabeceras propias de la aplicación no se
-envían. **Un servidor que solo lee JSON ve entonces un cuerpo vacío, y puede
-tomar el borrado de uno por el borrado de todos.**
+un navegador envía desde allí, el `Origin` de otro sitio, o `null` si es un
+formulario, y ningún `Referer`. La query y el cuerpo salen como los escribiste,
+también con un token anti-CSRF. El JSON sale como `text/plain`, y las cabeceras
+propias de la aplicación no se envían. **Un servidor que solo lee JSON ve
+entonces un cuerpo vacío, y puede tomar el borrado de uno por el borrado de
+todos.**
 
 No sale nada en estos casos:
 
-- un PUT, PATCH o DELETE, o un cuerpo de otro tipo, porque un navegador pregunta
-  antes al servidor;
-- una cookie de inicio de sesión que en el historial HTTP consta con
+- un PUT, PATCH o DELETE, o un cuerpo que no es un formulario, texto plano ni
+  JSON, porque un navegador pregunta antes al servidor;
+- una escritura cuya cookie de inicio de sesión consta en el historial HTTP con
   `SameSite=Lax` o `Strict`;
 - una escritura con una cabecera que una página así no puede enviar y sin la
   cual el servidor puede hacer más, como `Idempotency-Key`, `If-Match` o una que
@@ -957,13 +974,13 @@ No hay veredicto, y ningún hallazgo se crea por sí solo. El resultado dice:
 - qué respondió el servidor a la escritura:
   `The write answers 302 to /account.`;
 - qué cambió: `email: ada@example.com → eve@example.com`, o
-  `Nothing changed in /account.` Con `The page showed it once`, el cambio ya no
-  estaba dos segundos después;
+  `Nothing changed in /account.` Un cambio que lleva `The page showed it once` ya
+  no estaba dos segundos después;
 - qué tiene que saber una página así, o qué no puede enviar:
   `Another site has to know "_token". It went without x-team.`
 
 Un valor nuevo que puede ser un secreto, como un código de recuperación, aparece
-como `(hidden)`. Abre la lectura para verlo.
+como `(hidden)`. Abre la última lectura para verlo.
 
 Si algo cambió y una página así no tiene que saber nada secreto, cualquier sitio
 puede hacer el cambio: **Add finding…** empieza un hallazgo, y tú eliges su
@@ -1021,9 +1038,9 @@ sniper-cli access around --request 12 --yes
 Una página de cualquier sitio puede hacer que un navegador envíe una petición
 con las cookies de la persona. **Try as another site** indica si una página así
 puede además leer la respuesta (CORS), o abrir un WebSocket. Haz clic derecho en
-un GET con sesión iniciada, o en un WebSocket con estado 101, en el historial
-HTTP y elige **Check ▸ Try as another site…**. También está en el menú **⋯** de
-un hallazgo de CORS. El host tiene que estar en Scope.
+un GET con sesión iniciada que recibió un 2xx, o en un WebSocket con estado 101,
+en el historial HTTP y elige **Check ▸ Try as another site…**. También está en
+el menú **⋯** de un hallazgo de CORS. El host tiene que estar en Scope.
 
 **Try** envía 15 peticiones como máximo: la petición tal cual, la misma sin
 sesión iniciada, y la misma sin las cabeceras que añade la aplicación, como la
@@ -1051,16 +1068,16 @@ sin sesión iniciada no se obtienen:
 Qué no indica:
 
 - Una cookie con `SameSite=Lax` o `Strict`, sin `SameSite`, o con `Partitioned`,
-  se queda fuera, como en un navegador. Si la respuesta la necesita, como mucho
-  se encuentra un subdominio.
+  se queda fuera, como en Chrome. Si la respuesta la necesita, como mucho se
+  encuentra un subdominio.
 - Un WebSocket que hace lo mismo sin sesión iniciada no es concluyente: es
   público, o se autentica más tarde. Tampoco lo es uno que dice otra cosa, o
   menos, al otro sitio.
 - Un script que empieza de otra manera, como `var isLoggedIn = true;`, no se
   prueba: si su cookie va con la petición, el resultado no es concluyente.
-- Una petición que se autentica solo con una cabecera no se envía: un navegador
-  no añade ninguna por sí solo. Sí añade `Basic`, `Digest`, `NTLM` y
-  `Negotiate`, que esta comprobación no prueba.
+- Una petición que se autentica solo con una cabecera no se envía. Un navegador
+  no añade ninguna por sí solo, salvo `Basic`, `Digest`, `NTLM` y `Negotiate`,
+  que esta comprobación no prueba.
 
 Un 429 o 503 termina la comprobación. **Retest** sirve para este hallazgo.
 
@@ -1075,13 +1092,14 @@ sniper-cli access other-site --request 12 --yes
 ### Comprobar el token de una petición
 
 **Check token** indica si un servidor acepta un JWT que nadie firmó. Haz clic
-derecho en un GET o HEAD autenticado con un JWT, en una cabecera o una cookie, y
-elige **Check ▸ Check token…**. En Replay está en el menú junto a **Send**. El
-host tiene que estar en Scope. El diálogo indica cuántas peticiones salen como
-máximo.
+derecho en un GET o HEAD con un 2xx que se autentica con un JWT, en una cabecera
+o una cookie, y elige **Check ▸ Check token…**. En Replay está en el menú junto
+a **Send**. El host tiene que estar en Scope. El diálogo indica cuántas
+peticiones salen como máximo.
 
-**Check** envía dos veces la petición sin cambios, luego sin el token y después
-con tokens falsificados:
+**Check** envía la petición sin cambios, luego sin lo demás que pueda
+autenticarla, y luego sin el token. Después la envía con tokens falsificados, y
+otra vez con el firmado:
 
 | Token | Hallazgo |
 | --- | --- |
@@ -1092,9 +1110,9 @@ con tokens falsificados:
 
 Hay un hallazgo cuando un token falsificado recibe lo mismo que el firmado, dos
 veces, y la petición sin token no. Si se acepta una firma rota, los tokens de
-las dos filas siguientes no se prueban. Comprueba entonces si la respuesta tiene
-algo de la persona: una página que es igual para todo el que tiene un token da
-el mismo resultado.
+las dos filas siguientes no se prueban. Antes de informar de una firma rota,
+mira si la respuesta tiene algo de la persona: una página que es igual para todo
+el que tiene un token da el mismo resultado.
 
 La clave pública sale del historial HTTP: un JWKS, un certificado o un PEM del
 sitio o del emisor. Si el resultado dice que la clave no se probó, abre la
@@ -1102,24 +1120,25 @@ dirección que la tiene, como el JWKS del emisor, y comprueba otra vez.
 
 Qué no hace:
 
-- No prueba un token a nombre de otra persona: una aplicación que no lee la
-  firma puede crear o cambiar la cuenta de ese nombre.
+- No envía ningún token a nombre de otra persona: una aplicación que no lee la
+  firma puede crear o cambiar esa cuenta.
 - Otra cookie o cabecera que también pueda autenticar la petición, con un valor
   de ocho caracteres o más, nunca sale junto con un token falsificado. Si la
   respuesta la necesita, el resultado no es concluyente.
 - Si hay varios tokens, prueba tres como máximo y nombra los demás detrás de
   `Not tried`.
 - No empieza si el token caducó y otro valor de la petición puede renovarlo, si
-  los dos están en una misma cookie, o si el token está también en la dirección.
+  el token comparte su cookie con algo que puede renovarlo, o si está también en
+  la dirección.
 
 El resultado tampoco es concluyente cuando solo se acepta el token con un claim
 más, o cuando el firmado se rechaza al final. Un 429 o 503 termina la
 comprobación.
 
 Si el token está firmado con un secreto conocido, como un ejemplo publicado, el
-resultado lo dice, y no hace falta otra petición para saberlo. Un hallazgo
-nombra la cabecera o la cookie y los claims, y nunca lleva el token. **Retest**
-distingue una corrección de un token caducado.
+resultado también lo dice. Un hallazgo nombra la cabecera o la cookie y los
+claims, y nunca lleva el token. **Retest** distingue una corrección de un token
+caducado.
 
 Con `sniper-cli`, o pídeselo al agente:
 
@@ -1144,7 +1163,7 @@ Antes de pulsar **Check**:
 - **Puede bloquear una cuenta.** Una contraseña, un PIN o un código de la
   petición sale tal como se capturó, una y otra vez, y puede que ya no sea
   correcto.
-- En un inicio de sesión, las demás peticiones son intentos fallidos. Un
+- En un inicio de sesión, cada petición con otro valor es un intento fallido. Un
   servidor que los cuenta para tu dirección IP puede bloquearla, incluso con la
   contraseña correcta.
 
@@ -1165,11 +1184,12 @@ Tampoco estos, que el diálogo nombra, como en `Not tried: pin`:
 
 La petición sin cambios sale tres veces, o seis si la página cambia por sí sola,
 y hasta siete veces más después de una reacción. Por cada valor salen como
-máximo otras 18, o 22 en un inicio de sesión con contraseña, y más si se prueba
-como una ruta (16), una redirección (11), una cabecera (3) o una dirección de tu
-servidor OAST (2, y una más para toda la comprobación). Una petición que puede
-cambiar datos, nombra a un usuario o lleva una contraseña, un código o una clave
-sale además sin cambios después de cada dos de las otras.
+máximo 18 peticiones con ese valor cambiado, o 22 en un inicio de sesión con
+contraseña, y más si se prueba como una ruta (16), una redirección (11), una
+cabecera (3) o una dirección de tu servidor OAST (2, y una más para toda la
+comprobación). Una petición que puede cambiar datos, nombra a un usuario o lleva
+una contraseña, un código o una clave sale además una vez sin cambios después de
+cada dos de esas peticiones.
 
 | Qué sale | Qué detecta |
 | --- | --- |
@@ -1179,7 +1199,7 @@ sale además sin cambios después de cada dos de las otras.
 | `x/../1002` en lugar de un ID | Medium: el valor se pone en la dirección de otra petición |
 | Una suma en `{{ }}`, `${ }`, `#{ }` y `<%= %>` | High: un motor de plantillas la calcula |
 | `{"$eq":"bob"}` o `name[$eq]=bob` para el usuario, en un inicio de sesión con contraseña | High: una base de datos como MongoDB lee un operador, así que `$ne` inicia sesión sin el nombre |
-| `<`, `"`, `'` y `</script` | Vuelven en la página sin escapar |
+| `<`, `"`, `'` y `</script` | Medium: vuelven en la página sin escapar |
 | `/etc/passwd`, `win.ini` o `/proc/version` en lugar de una ruta | High: el servidor abre archivos fuera de la carpeta prevista |
 | Una dirección en `example.com` en lugar de una a la que lleva la respuesta | Low, o Medium en un inicio de sesión: una redirección a cualquier sitio que nombre el valor |
 | Un salto de línea y una cabecera detrás | Medium: la cabecera vuelve como una más de la respuesta |
@@ -1197,10 +1217,9 @@ Lo de las cuatro últimas filas solo sale donde encaja:
   `webhook`. La comprobación espera callbacks durante 10 segundos. Los que
   llegan más tarde están en **Capture ▸ OAST**.
 
-Un operador como `$eq` no sale en ninguna otra petición: una aplicación que
-espera un texto puede ignorar el filtro entero, y entonces una petición que
-cierra una cuenta las cierra todas. Para probarlo, escribe `name[$eq]=bob` en
-Replay.
+`$eq` no sale en ninguna otra petición: una aplicación que espera un texto puede
+ignorar el filtro entero, y entonces una petición que cierra una cuenta las
+cierra todas. Para probarlo, escribe `name[$eq]=bob` en Replay.
 
 Un valor que reacciona igual cada vez está en **Findings**, y su línea en el
 diálogo lo abre. Otros resultados:
@@ -1208,7 +1227,7 @@ diálogo lo abre. Otros resultados:
 | Resultado | Qué significa |
 | --- | --- |
 | `Nothing reacted` | El valor aún puede ser inseguro: una aplicación puede responder a una consulta fallida igual que a una sin resultados |
-| `2 values unclear` | No se anota nada, por ejemplo porque la página cambia demasiado por sí sola o porque un filtro responde en lugar de la aplicación |
+| `2 values unclear` | No se anota nada, por ejemplo porque la página cambia demasiado por sí sola o porque un firewall responde en lugar de la aplicación |
 | `Each request got 401`, o `the request as it is gets another answer now` | La sesión terminó, el enlace ya se usó o el servidor bloquea la comprobación. Captura la petición otra vez |
 | `file is read as a path` | El servidor lo lee como una ruta, pero no dio ningún archivo de fuera de su carpeta. No se anota nada |
 
@@ -1218,12 +1237,13 @@ redirecciones y las cabeceras que ya se habían encontrado.
 
 **Retest** funciona si las dos respuestas tenían estados distintos, y con una
 plantilla, un archivo, una redirección y una cabecera. Para los demás, elige
-**Check inputs…** otra vez. Un POST se vuelve a probar con una sola petición,
-así que **Gone** puede ser una sesión terminada cuya respuesta se parece a la
-capturada, y **Still there**, un servidor que falla siempre.
+**Check inputs…** otra vez. De un POST solo sale la petición con el fallo, una
+vez, así que **Gone** puede ser una sesión terminada cuya respuesta se parece a
+la capturada, y **Still there**, un servidor que falla siempre.
 
 Con `sniper-cli`, `--yes` también confirma que una contraseña puede volver a
-salir. El agente solo puede comprobar un GET o HEAD.
+salir, y una petición que puede cambiar datos necesita `--can-change`. El agente
+solo puede comprobar un GET o HEAD.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run
@@ -1249,20 +1269,21 @@ indica cuántos nombres y cuántas peticiones salen.
   hacer, como `delete`.
 
 Cada petición lleva muchos nombres, cada uno con un valor aleatorio como
-`7-k3f0a9c41b7d2e85`. Una aplicación puede guardar en tu sesión un parámetro
-como `lang` o `per_page`. Una contraseña, un PIN o un código de la petición sale
-cada vez y puede bloquear la cuenta, como en [Check
+`7-k3f0a9c41b7d2e85`. Una aplicación puede guardar para tu cuenta el valor de un
+nombre como `lang` o `per_page`. Una contraseña, un PIN o un código de la
+petición sale cada vez y puede bloquear la cuenta, como en [Check
 inputs](#checking-the-values-of-a-request).
 
-Un nombre cuenta cuando hace lo mismo cinco veces y uno inventado a su lado no
-hace nada. Su línea abre la petición en el historial HTTP:
+Un nombre cuenta cuando hace lo mismo cinco veces y uno inventado, en una
+petición aparte, no hace nada. Su línea abre la petición en el historial HTTP:
 
 - `include_deleted changes the answer`, o `debug=1 changes the answer`.
 - `lang comes back in the page`: su valor aparece en la página, así que mira
   cómo está escapado.
 
-**Findings** tiene un hallazgo Info con todos los nombres, y otro para las
-cabeceras. Una ejecución posterior los reemplaza.
+**Findings** tiene un hallazgo Info con todos los nombres de la query y otro con
+los de las cabeceras. Una ejecución posterior que no se detuvo reemplaza el de
+su tipo.
 
 Qué no indica:
 
@@ -1273,7 +1294,7 @@ Qué no indica:
 - Si un servidor rechaza todo nombre que no conoce, no se puede encontrar nada.
 
 Un 429 o 503 termina la ejecución, igual que tres peticiones seguidas sin
-respuesta, o una página distinta de la de antes, como la de un filtro.
+respuesta, o una página distinta de la de antes, como la de un firewall.
 
 Con `sniper-cli`, o pídeselo al agente:
 
