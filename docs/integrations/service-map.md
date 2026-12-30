@@ -102,7 +102,7 @@ update, and counts it in `snapshot.filtered_rows`. One to a host that the Scope
 names stays. To see the others, untick **Hide browser requests** in the HTTP
 history filter.
 
-**Show only requests with a query string** (`only_parameterized`) matches a
+**With a query string only** (`only_parameterized`) matches a
 `?` in the captured URL, including an empty query.
 JSON, form and multipart body fields do not match.
 
@@ -386,7 +386,7 @@ field names with their types, and response statuses and media types. The
 credentials seen appear as alternative security schemes. No captured value is
 copied. Each operation's `x-sniper-requests` counts its rows, and
 `x-sniper-newest-transaction` names the newest (`capture http get --id`).
-**Send newest row to Replay** opens that row in Replay. **Copy OpenAPI JSON**
+**Send newest request to Replay** opens that row in Replay. **Copy OpenAPI JSON**
 and **Open in Swagger Editor** export the document. At most 500 operations are
 listed; `info.description` says what was left out.
 

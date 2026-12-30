@@ -3421,7 +3421,8 @@ struct HistoryListArgs {
     /// Filter by status range, e.g. "4xx" or "200-299"
     #[arg(long)]
     status_range: Option<String>,
-    /// Filter by time, e.g. "2024-01-01" or "1h" (relative)
+    /// Only requests since then: "30s", "1h", "2026-12-30" (UTC) or a time with
+    /// its zone, "2026-12-30T21:40:00+09:00"
     #[arg(long)]
     since: Option<String>,
     /// Filter by response MIME type (substring match), e.g. "json" or "text/html"
@@ -3474,7 +3475,8 @@ struct HistorySearchArgs {
     /// Filter by status range, e.g. "4xx" or "200-299"
     #[arg(long)]
     status_range: Option<String>,
-    /// Filter by time, e.g. "2024-01-01" or "1h" (relative)
+    /// Only requests since then: "30s", "1h", "2026-12-30" (UTC) or a time with
+    /// its zone, "2026-12-30T21:40:00+09:00"
     #[arg(long)]
     since: Option<String>,
     /// Filter by response MIME type (substring match), e.g. "json"
@@ -4220,7 +4222,8 @@ struct ReplayAtOnceArgs {
     #[arg(long)]
     count: Option<usize>,
     /// The captured GET, or query of GraphQL, that shows what they do, by its ID
-    /// or its number in HTTP: it goes out twice before them and once after
+    /// or its number in HTTP: it goes out twice before them and once after. It
+    /// needs a cookie or another sign-in, and a 2xx answer
     #[arg(long, value_name = "ID_OR_NUMBER")]
     look: Option<String>,
     #[arg(long)]

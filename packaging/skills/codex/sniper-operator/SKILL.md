@@ -330,6 +330,8 @@ sniper-cli --output compact call capture.intercept.get --input '{"id":"<uuid>"}'
 sniper-cli --output compact call capture.intercept.wait --input '{"timeout":30,"poll_interval":200}'
 sniper-cli --output compact call capture.response_intercept.wait --input '{"timeout":30,"poll_interval":200}'
 sniper-cli capture intercept forward --id <uuid> --dry-run
+# The answer to a forwarded request is held next
+sniper-cli capture response-intercept forward --id <uuid> --dry-run
 sniper-cli capture web-socket list --limit 20
 sniper-cli capture web-socket get --id <uuid>
 sniper-cli capture auto-replace list

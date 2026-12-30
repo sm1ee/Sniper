@@ -27,7 +27,7 @@ until curl -s -o /dev/null -m 1 http://127.0.0.1:18901/api/runtime; do sleep 0.2
 
 ```bash
 cat > /tmp/sniper-doc-http-upstream.py <<'PY'
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 
 class Upstream(BaseHTTPRequestHandler):
@@ -47,7 +47,7 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", 18911), Upstream).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", 18911), Upstream).serve_forever()
 PY
 python3 /tmp/sniper-doc-http-upstream.py &
 ```

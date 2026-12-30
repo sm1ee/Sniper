@@ -29,7 +29,7 @@ Entries are deduplicated by normalized URL plus method. The query string is kept
 
 **Open in Replay** opens the selected endpoint as a new, unsent Replay tab with its method, its URL as written, a Host header and an empty body. It copies no form fields, authentication or captured headers. The HTTP version starts at HTTP/1.1. CONNECT and URLs that are not HTTP(S) are refused.
 
-**Copy filtered JSON** copies every endpoint that matches the filter, across all pages and in the current order, with its raw URLs and evidence. The limit is 2 MiB; for more, narrow the filter or use the API or CLI. The copy records the filter, sort, session and `copied_at`, the time you clicked. Values are copied as collected and may be sensitive.
+**Copy JSON** copies every endpoint that matches the filter, across all pages and in the current order, with its raw URLs and evidence. The limit is 2 MiB; for more, narrow the filter or use the API or CLI. The copy records the filter, sort, session and `copied_at`, the time you clicked. Values are copied as collected and may be sensitive.
 
 None of these actions visits a URL or creates a captured request.
 

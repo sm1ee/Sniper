@@ -47,6 +47,11 @@ directory. Without its own `SNIPER_DATA_DIR`, an instance either refuses to
 start (`another Sniper runtime is already using data dir ...`) or, if nothing
 else is running, attaches to the operator's real session.
 
+The commands use a release build: run `cargo build --release --bins` in a
+checkout first. With an installed copy, write `sniper-cli` for
+`./target/release/sniper-cli`, and for `./target/release/sniper` write
+`sniper-server` on macOS and `sniper` elsewhere.
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
 SNIPER_UI_ADDR=127.0.0.1:18927 \
@@ -146,7 +151,7 @@ clients on another host, which need the one-time token Sniper prints at startup.
 
 ## Limits
 
-- Use the headless `sniper` binary in a harness.
+- Use the headless `sniper` binary (`sniper-server` on macOS) in a harness.
 - `sniper-cli` does not start an instance. It exits with `API_UNAVAILABLE` when
   nothing is listening.
 - Parallel harness instances need one data directory and one port pair each.

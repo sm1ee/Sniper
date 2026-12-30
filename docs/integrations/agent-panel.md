@@ -203,7 +203,7 @@ do. It leaves the browser alone until you write to it again.
 - A dialog that is open before a step does something is yours to answer. One that a
   step brings up is closed with Cancel, unless the card says that it answers OK.
 - It never closes a tab of yours, and opens an address in a tab of its own.
-- A page can send requests by itself, to any host. **Block requests outside Scope**
+- A page can send requests by itself, to any host. **Block out-of-scope requests**
   in Scope stops those too.
 - Chrome, Edge, Brave and Chromium open with a port for this. While such a browser is
   open, programs on your computer can control it. The card for opening one says so.
@@ -240,7 +240,7 @@ leads, and if it leads to another site it is not opened. The card of a
 [check](../guides/http-debugging.md#checking-who-else-gets-the-same) shows what goes out,
 as whom, and how many requests it takes at most.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
-**Block requests outside Scope** stops both.
+**Block out-of-scope requests** stops both.
 
 **Look only** still lets it read the page that is open, scroll in it and give you
 the browser.

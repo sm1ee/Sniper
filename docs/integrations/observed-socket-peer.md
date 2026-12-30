@@ -21,8 +21,8 @@ origin or what sits behind it.
 
 ## Turning it on
 
-The **Upstream socket peer** card in Capture Settings has a switch with explicit
-Save and Cancel. It shows the saved switch and `effective_enabled` separately.
+**Record the server's IP address** under **Capture ▸ Settings** has a switch, Save
+and Cancel. A line beside it says so when nothing is recorded though it is on.
 Capture stays Off while HTTP capture is paused, the configuration is invalid or
 persistence is uncertain. A successful save clears the persistence-uncertain
 block. After an uncertain save, read the settings for the same session before

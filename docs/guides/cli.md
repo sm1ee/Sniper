@@ -33,6 +33,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -44,6 +46,10 @@ sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` opens the request in a Replay tab and sends nothing;
+`replay send` sends it. In a Fuzzer template, `§` stands on both sides of what
+the payloads replace.
 
 The TCP and UDP relay is under `sniper-cli tcp`; see the
 [TCP and UDP relay guide](tcp-relay.md).

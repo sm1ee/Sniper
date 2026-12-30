@@ -24,6 +24,11 @@ Sniper locks its data directory, so a second instance on it exits with
 throwaway instance with its own directory and ports, not on your own session.
 Its UI is at `http://127.0.0.1:18901`.
 
+The commands use a release build: run `cargo build --release --bins` in a
+checkout first. With an installed copy, write `sniper-cli` for
+`./target/release/sniper-cli`, and for `./target/release/sniper` write
+`sniper-server` on macOS and `sniper` elsewhere.
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-http \
 SNIPER_UI_ADDR=127.0.0.1:18901 \
@@ -37,7 +42,7 @@ Send test traffic to a throwaway server, not to someone else's site:
 
 ```bash
 cat > /tmp/sniper-doc-http-upstream.py <<'PY'
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 
 class Upstream(BaseHTTPRequestHandler):
@@ -57,7 +62,7 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", 18911), Upstream).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", 18911), Upstream).serve_forever()
 PY
 python3 /tmp/sniper-doc-http-upstream.py &
 ```
@@ -567,7 +572,8 @@ Press **⌘E** (Windows/Linux **Ctrl+E**) in HTTP history, or tick **New from
 now** under **Filter**, then click. The list shows only requests that started
 after that moment, beside **Since 21:40**; press again to start anew, and Esc or
 its × to end it. Each session keeps its own until the window closes. From the
-CLI, `capture http list --since` takes a time or `30s`.
+CLI, `capture http list --since` takes `30s`, `1h`, or a time with its zone, such
+as `2026-12-30T21:40:00+09:00`.
 
 ## Filtering by scope
 
@@ -644,9 +650,8 @@ and the Fuzzer.
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an
-override. Without either it goes over HTTPS, whatever the port. Such a request
-can go to `127.0.0.1` over plain HTTP if `--host` and `--port` match its `Host:`
-header.
+override. Without either it goes over HTTPS, whatever the port, so give
+`--scheme http` for a local server over plain HTTP.
 
 `--label` on `replay open` and `replay update` names the tab, so an agent sending
 several requests can mark what each one tests:
@@ -703,7 +708,8 @@ in HTTP. An end that waits 10 seconds goes without the others.
 
 The answers do not tell a race: twenty 200s are right for a like that counts once.
 **Look at** is a GET that shows what the requests do, such as the balance, or a query
-of GraphQL. It goes out twice before them and once two seconds after, and the result
+of GraphQL. It has to be captured with a cookie or another sign-in and a 2xx answer.
+It goes out twice before them and once two seconds after, and the result
 says what it shows: `10 of 10 gave 200. balance: 100 → -500.` What differs
 between the first two looks is left out, but for a number: `stock: 497 → 96, by itself
 -1 each time`. A page that came from a cache is **Unclear**. Sniper gives no
@@ -1210,7 +1216,9 @@ Enter, or run `session rename --id <id> --name <name> --yes`.
 The data directory holds `certificates/`, `sessions/`, `runtime-state.json`,
 `startup-settings.json` and `ui-settings.json`. Each session directory holds
 `snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`, `transactions.ndjson`,
-`transactions.meta.ndjson` and two `.journal` files. Sniper reads bodies back from
+`transactions.meta.ndjson` and two `.journal` files. When they are used, saved
+sign-ins are in `sign-ins.json`, the Agent panel's conversation is in `agent.json`,
+and relayed connections are in `tcp-history/`. Sniper reads bodies back from
 `transactions.ndjson` by byte offset, so do not edit these files while Sniper is
 running.
 
@@ -1227,8 +1235,9 @@ address, clients from another host need the one-time bootstrap token Sniper
 prints at startup.
 
 Without `--api`, `sniper-cli` connects to the instance named in
-`runtime-state.json` in the default data directory, which may not be the one you
-started. Pass `--api` when more than one instance is running.
+`runtime-state.json` in the data directory: `$SNIPER_DATA_DIR` if set, else the
+default one, which may not be the one you started. Pass `--api` when more than one
+instance is running.
 
 ## What this does not do
 
