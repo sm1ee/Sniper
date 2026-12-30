@@ -149,6 +149,22 @@ test("a request that can change data says so, and no key sends it at once", asyn
   assert.deepEqual(it.buttons(), ["Check again", "Close"]);
 });
 
+// A redirect that came once: whoever wants to know more looks at its row.
+test("an unclear value that showed something once leads to its row", async () => {
+  const once = { name: "next", came: "unclear", says: "https://k1.example.com/ sent a browser to https://k1.example.com/ once: its answers do not agree", request: "r9", number: 9 };
+  const line = `next: ${once.says}`;
+  // The line above says the same where it is the only value, and leads nowhere.
+  for (const values of [[once], [once, result.values[1]]]) {
+    const it = await dialog(() => ({ ...plan, values, says: `1 value unclear: ${once.says}.` }), () => ({ ...plan, values: values.map(({ name }) => name) }));
+    await it.submit();
+    assert.deepEqual(it.buttons(), [line, "Check again", "Close"]);
+    assert.equal(it.lines().includes("page: its answers do not agree"), values.length > 1);
+    assert.equal(it.button(line).title, "Open in HTTP");
+    it.button(line).listeners.click();
+    assert.deepEqual([it.opened, it.closes], [[["row", "r9"]], 1]);
+  }
+});
+
 test("a request with a password says how often it goes out, and no key sends it at once", async () => {
   const says = "This request has a password (pin).", tries = [says, "Not tried: pin."];
   for (const show of [open, guess]) {
