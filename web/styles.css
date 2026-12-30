@@ -7447,6 +7447,11 @@ button.utility-button.replay-tab-add {
   min-width: 1204px;
 }
 
+/* The box is as high as its rows, and its scroll bar takes 12 of that. */
+.session-table {
+  margin-bottom: 12px;
+}
+
 .session-table thead th {
   box-sizing: border-box;
 }

@@ -81,6 +81,12 @@ test("the list of frames is as wide as its pane", () => {
   assert.deepEqual(bodies(".frame-table").filter((body) => /min-width/.test(body)), []);
 });
 
+// The only session was cut in half where its table scrolls sideways.
+test("the scroll bar under All sessions covers no row", () => {
+  assert.match(bodies(".session-table").join(), /margin-bottom: 12px/);
+  assert.match(css, /\*::-webkit-scrollbar \{[^}]*height: 12px/);
+});
+
 // At 1100x700 with both side panels, each message had the height of one line.
 test("a request and a response that lie one over the other get more than half of a low window", () => {
   // The table's own floor, or its last row runs over the head of the request.
