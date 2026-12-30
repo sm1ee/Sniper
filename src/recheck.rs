@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     access::{
+        cache::shows_a_cache,
         change::is_an_error,
         inputs::site_led_to,
         other_site::{self, OTHER_SITE},
@@ -690,6 +691,21 @@ async fn check(
         control.as_ref().is_some_and(|(_, shows)| *shows),
         signed_out,
     );
+    // It gives one the page of another for a while, and the app was not asked then.
+    let is_a_copy = |it: &TransactionRecord| {
+        let answer = it.response.as_ref();
+        answer.is_some_and(|it| shows_a_cache(it).1)
+    };
+    let was_a_copy = plan.was.as_ref().is_some_and(is_a_copy);
+    if result == Outcome::Gone && (was_a_copy || answers.iter().all(|(it, _)| is_a_copy(it))) {
+        let which = match was_a_copy {
+            true => "The captured answer",
+            false => "Each answer",
+        };
+        return Err(format!(
+            "{which} came out of a cache, so one without the bug says nothing of the finding."
+        ));
+    }
     let place = plan.was.as_ref().map(sign_ins::place_of);
     let went_as = (result, &plan.attack.sign_in, place);
     if let (Outcome::SignedOut, Some(name), Some(Ok(place))) = went_as {

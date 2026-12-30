@@ -12,10 +12,12 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sniper::{
     agent::{Answer, AskState, Kind, Mode, What, RUN_HEADER},
     config::AppConfig,
+    model::{HeaderRecord, MessageRecord, TransactionRecord},
     state::AppState,
 };
 use tokio::task::JoinHandle;
@@ -44,6 +46,8 @@ enum Shop {
     BackSoon,
     /// An error with status 200 for everything.
     SaysError,
+    /// A cache gives everybody the page that somebody else got.
+    Copies,
 }
 
 struct Toy {
@@ -82,6 +86,9 @@ async fn order(
     }
     if now == Shop::SaysError {
         return r#"{"error":"maintenance"}"#.into_response();
+    }
+    if now == Shop::Copies && id != 1001 {
+        return ([("x-cache", "HIT")], r#"{"owner":null}"#).into_response();
     }
     let owner = if id == 1001 { "alice" } else { "bob" };
     if let Shop::Answers(mine, bobs) = now {
@@ -215,6 +222,48 @@ impl Fixture {
         assert_eq!(status, 200, "{text}");
         let record: Value = serde_json::from_str(&text).unwrap();
         record["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// Puts an order that a browser was given at a time in History, with one more
+    /// header of the answer.
+    async fn browsed(
+        &self,
+        id: u64,
+        cookie: &str,
+        at: DateTime<Utc>,
+        header: Option<(&'static str, &'static str)>,
+    ) -> Uuid {
+        let owner = if id == 1001 { "alice" } else { "bob" };
+        let body = format!(r#"{{"id":{id},"owner":"{owner}"}}"#);
+        let answer = [("content-type", "text/plain; charset=utf-8")].into_iter();
+        let answer = answer.chain(header);
+        let answer = answer.map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()));
+        let answer: HeaderMap = answer.collect();
+        let mut record = TransactionRecord::http(
+            at,
+            "GET".to_string(),
+            "http".to_string(),
+            self.shop.clone(),
+            format!("/orders/{id}"),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0),
+            Some(MessageRecord::from_headers_and_body(
+                &answer,
+                body.as_bytes(),
+                body.len(),
+            )),
+            Vec::new(),
+            None,
+            None,
+        );
+        record.request.headers = vec![HeaderRecord {
+            name: "Cookie".to_string(),
+            value: cookie.to_string(),
+        }];
+        let id = record.id;
+        self.state.session().await.store.insert(record).await;
+        id
     }
 
     async fn save_sign_in(&self, request: Uuid, name: &str) {
@@ -1378,15 +1427,55 @@ async fn a_sign_in_that_got_one_cookie_more_is_still_the_one_of_a_finding() {
     }
 }
 
+// A cache can have given what the next visitor does not get, or give the page of
+// somebody else for a while: the app has not said that it is repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_cache_gave_is_not_gone_by_one_request() {
+    let fixture = Fixture::start().await;
+    let agent = fixture.agent();
+    let captured = "The captured answer came out of a cache, so one without the bug says \
+                    nothing of the finding.";
+    let now = "Each answer came out of a cache, so one without the bug says nothing of the \
+               finding.";
+    for (header, shop, says) in [
+        (Some(("x-cache", "HIT")), Shop::Repaired, Err(captured)),
+        (Some(("age", "31")), Shop::Repaired, Err(captured)),
+        (
+            Some(("cf-cache-status", "HIT")),
+            Shop::Repaired,
+            Err(captured),
+        ),
+        (Some(("x-cache", "HIT")), Shop::Open, Ok("Still there")),
+        (Some(("x-cache", "MISS")), Shop::Repaired, Ok("Gone (403)")),
+        (Some(("age", "0")), Shop::Repaired, Ok("Gone (403)")),
+        (None, Shop::Repaired, Ok("Gone (403)")),
+        (None, Shop::Copies, Err(now)),
+    ] {
+        let attack = fixture.browsed(1002, ALICE, Utc::now(), header).await;
+        let control = fixture.browsed(1001, ALICE, Utc::now(), None).await;
+        let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+        let finding = fixture.finding(attack, control, shows);
+        let id = fixture.add(&agent, finding).await.unwrap();
+        fixture.shop_is(shop);
+        let told = fixture.retest(None, id, "").await;
+        let told = told.map(|it| it["says"].as_str().unwrap().to_string());
+        assert_eq!(
+            told,
+            says.map(str::to_string).map_err(str::to_string),
+            "{header:?} {shop:?}"
+        );
+        assert_eq!(fixture.says(id).await, says.unwrap_or("Not checked"));
+    }
+}
+
 // Its token of five minutes had ended, and "Signed out" is no answer while Sniper has
 // the newest one of the account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finding_from_before_is_checked_with_the_newest_token() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use sniper::model::{HeaderRecord, MessageRecord, TransactionRecord};
-    let now = chrono::Utc::now();
+    let now = Utc::now();
     let ago = |minutes| now - chrono::Duration::minutes(minutes);
-    let token = |at: chrono::DateTime<chrono::Utc>| {
+    let token = |at: DateTime<Utc>| {
         let at = at.timestamp();
         let claims = json!({ "sub": "alice", "iat": at, "exp": at + 300 }).to_string();
         let [head, claims] = [r#"{"alg":"HS256"}"#, &*claims].map(|it| URL_SAFE_NO_PAD.encode(it));
@@ -1396,38 +1485,7 @@ async fn a_finding_from_before_is_checked_with_the_newest_token() {
     let fixture = Fixture::start().await;
     let agent = fixture.agent();
     let store = &fixture.state.session().await.store;
-    // What the browser of Alice sent then.
-    let browsed = |id: u64, cookie: &str, minutes| {
-        let owner = if id == 1001 { "alice" } else { "bob" };
-        let body = format!(r#"{{"id":{id},"owner":"{owner}"}}"#);
-        let kind = "text/plain; charset=utf-8".parse().unwrap();
-        let headers = HeaderMap::from_iter([(axum::http::header::CONTENT_TYPE, kind)]);
-        let message =
-            |body: &[u8]| MessageRecord::from_headers_and_body(&headers, body, body.len());
-        let mut record = TransactionRecord::http(
-            ago(minutes),
-            "GET".to_string(),
-            "http".to_string(),
-            fixture.shop.clone(),
-            format!("/orders/{id}"),
-            Some(200),
-            1,
-            message(&[]),
-            Some(message(body.as_bytes())),
-            Vec::new(),
-            None,
-            None,
-        );
-        record.request.headers = vec![HeaderRecord {
-            name: "Cookie".to_string(),
-            value: cookie.to_string(),
-        }];
-        let id = record.id;
-        async move {
-            store.insert(record).await;
-            id
-        }
-    };
+    let browsed = |id, cookie, minutes| fixture.browsed(id, cookie, ago(minutes), None);
     let saved = browsed(1001, &first, 29).await;
     fixture.save_sign_in(saved, "alice").await;
     let (attack, control) = (browsed(1002, &old, 19).await, browsed(1001, &old, 18).await);
