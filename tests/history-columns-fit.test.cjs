@@ -119,10 +119,13 @@ test("a table that is out of view keeps the columns it has", () => {
   assert.equal(drawn.length, 2);
 });
 
-test("large text gives way less, and the number keeps five digits", () => {
+test("large text gives way less, and the number keeps six digits", () => {
   const { shown, rules } = fixture({ room: 1100, sizePx: 20 });
   assert.ok(shown.started_at > rules.started_at.min);
-  assert.ok(shown.index >= 5 * 0.6 * 20 + 20);
+  // The style sheet's own floor. With less counted here the table scrolled by the rest.
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  const [, digits, more] = css.match(/\.history-table \.col-index\s*\{[^}]*calc\((\d)ch \+ (\d+)px\)/);
+  assert.ok(shown.index >= digits * 0.6 * 20 + Number(more), `${shown.index}`);
 });
 
 test("a note keeps room to be read, and a row of another day room to say it", () => {

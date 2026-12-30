@@ -32359,8 +32359,8 @@ function fittedHistoryColumnWidths() {
   const { sizePx } = state.displaySettings;
   const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
   const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
-  // As the style sheet has it: five digits and the padding.
-  if (shown.index) shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 20));
+  // As the style sheet has it: six digits, the padding and the dot of a color tag.
+  if (shown.index) shown.index = Math.max(shown.index, Math.ceil(6 * 0.6 * sizePx + 28));
   // What these two are left with, which is more than a person may set them to:
   // enough of a note to read, and the day before the time where a row has one.
   const least = { notes: 138, ...(state._historyOlderDay ? { started_at: 132 } : {}) };
