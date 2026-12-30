@@ -4082,8 +4082,8 @@ input.switch-input:focus-visible {
 }
 
 .history-table .col-index {
-  /* Room for five digits at any text size, and for the dot of a color tag. */
-  width: max(var(--history-col-index, 48px), calc(5ch + 28px));
+  /* Room for six digits at any text size, and for the dot of a color tag. */
+  width: max(var(--history-col-index, 48px), calc(6ch + 28px));
 }
 
 .history-table .col-host {
