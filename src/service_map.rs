@@ -11,7 +11,10 @@ use crate::service_map_parts::RowParts;
 use crate::service_map_technology::{
     self as technology, TechnologyAggregate, TechnologyObservation,
 };
-use crate::{model::TransactionRecord, scope};
+use crate::{
+    model::{TransactionRecord, OTHER_SITE_NOTE},
+    scope,
+};
 
 pub const DEFAULT_MAX_RECORDS: usize = 10_000;
 pub const MAX_RECORDS: usize = 50_000;
@@ -1039,6 +1042,7 @@ pub(crate) fn project_record_for_catalog(
             } else if let Some(value) = values.first() {
                 if let Some(source_origin) =
                     declared_header_origin(value, relationship == "origin_header")
+                        .filter(|origin| !is_made_up(record, &row.origin, origin))
                 {
                     row.header_links.push(HeaderLinkSource {
                         source_origin,
@@ -1171,10 +1175,14 @@ pub(crate) fn project_record_for_catalog(
                             .is_some_and(|host| host.len() <= MAX_HOST_BYTES)
                 }) {
                     Some(url) => {
-                        row.redirect = Some(RedirectTarget {
-                            target_origin: url.origin().ascii_serialization(),
-                            target_path: url.path().into(),
-                        })
+                        let target_origin = url.origin().ascii_serialization();
+                        row.redirect =
+                            (!is_made_up(record, &row.origin, &target_origin)).then(|| {
+                                RedirectTarget {
+                                    target_origin,
+                                    target_path: url.path().into(),
+                                }
+                            })
                     }
                     None => row.omitted.push("unsupported_location".into()),
                 }
@@ -1245,6 +1253,13 @@ pub(crate) fn project_record_for_catalog(
     row.omitted.dedup();
     row.metadata_complete = row.omitted.is_empty();
     Some(row)
+}
+
+/// Whether a check of Sniper made up this origin, which its request sent and its answer can
+/// lead to. Not each of Try as another site has a random name of its own in it.
+fn is_made_up(record: &TransactionRecord, own: &str, origin: &str) -> bool {
+    let is_another = || origin != own && record.notes.iter().any(|it| it == OTHER_SITE_NOTE);
+    record.is_sent_by_sniper() && (crate::access::has_random_name(origin) || is_another())
 }
 
 fn declared_header_origin(value: &str, origin_header: bool) -> Option<String> {
@@ -3006,6 +3021,37 @@ mod tests {
             .unwrap()
             .redirect
             .is_none());
+    }
+
+    // The Map drew a card for each site that a check of Sniper made up.
+    #[test]
+    fn an_origin_that_a_check_made_up_is_no_site() {
+        use crate::model::{INPUTS_NOTE, OTHER_SITE_NOTE, REPLAY_NOTE};
+        const MADE_UP: &str = "https://k4a1a0aa1d0dd4f6.example.com";
+        for (note, origin, is_shown) in [
+            (Some(OTHER_SITE_NOTE), "https://wwwxexample.com", false),
+            (Some(OTHER_SITE_NOTE), MADE_UP, false),
+            (Some(INPUTS_NOTE), MADE_UP, false),
+            // A Retest sends it again.
+            (Some(REPLAY_NOTE), MADE_UP, false),
+            (Some(INPUTS_NOTE), "https://login.example.net", true),
+            (Some(REPLAY_NOTE), "https://login.example.net", true),
+            (None, MADE_UP, true),
+        ] {
+            let mut row = record("/start");
+            row.status = Some(302);
+            row.notes = note.into_iter().map(String::from).collect();
+            row.request.headers = headers(&[("Origin", origin)]);
+            let location = format!("{origin}/next");
+            row.response.as_mut().unwrap().headers = headers(&[("Location", &location)]);
+            let projected = project_record(&row, "test".into()).unwrap();
+            let shown = [
+                projected.header_links.len(),
+                projected.redirect.iter().len(),
+            ];
+            assert_eq!(shown, [usize::from(is_shown); 2], "{note:?} {origin}");
+            assert!(projected.metadata_complete);
+        }
     }
 
     fn link_header_record() -> TransactionRecord {
