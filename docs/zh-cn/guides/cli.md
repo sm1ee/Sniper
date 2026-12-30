@@ -24,6 +24,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -35,6 +37,8 @@ sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` 只在 Replay 标签页中打开请求，不发送任何内容；发送请使用 `replay send`。在 Fuzzer 模板中，要由 payload 替换的内容前后各写一个 `§`。
 
 TCP 与 UDP 中继位于 `sniper-cli tcp` 子命令下，详见 [TCP 与 UDP 中继指南](../../guides/tcp-relay.md)。
 
@@ -131,7 +135,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 请求菜单中的各项检查也有对应的命令。以下链接说明每项检查发送什么，以及结果的含义。如果返回内容中有 `says`，它就是文字形式的结果；`finding` 是检查写入的发现项：
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：如果请求可能修改数据（如 POST），需要传入 `--can-change`。`values` 中每一项都有 `came`：`reacts`、`nothing` 或 `unclear`。`tries` 和 `addresses` 说明还会发送什么、请求中的密码会带来什么风险，以及哪些内容不会尝试。
-- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。`from_the_cache` 是缓存把请求头的值返回给其他人的那条记录。
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) 和 [`access around`](http-debugging.md#trying-ways-around-a-403)：`--dry-run` 给出将发送的请求数。
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site) 和 [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` 为 `found`、`not_found` 或 `unclear`，`shown_by` 是能证明问题的请求。
 - [`access change --as-another-site`](http-debugging.md#as-another-site) 没有 `says`，也不写入发现项。`--dry-run` 返回的 `goes` 说明写请求将如何发送、哪些内容不会发送，`went` 说明它实际如何发送。`verdict` 为 `sent`，`why` 和 `changes` 说明结果。

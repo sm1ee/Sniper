@@ -24,6 +24,8 @@ Sniper 是一个本地拦截代理。它部署在待测对象一侧，记录经�
 
 为 Harness 启动隔离实例。Sniper 每个数据目录只允许运行一个实例；不单独指定 `SNIPER_DATA_DIR` 时，新实例要么拒绝启动（`another Sniper runtime is already using data dir ...`），要么在无其他实例运行时直接连上操作员的真实会话。
 
+以下命令使用 release 构建：请先在源码检出目录中运行 `cargo build --release --bins`。使用已安装的版本时，把 `./target/release/sniper-cli` 换成 `sniper-cli`；`./target/release/sniper` 在 macOS 上换成 `sniper-server`，在其他系统上换成 `sniper`。
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
 SNIPER_UI_ADDR=127.0.0.1:18927 \
@@ -64,7 +66,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 {"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-`api.body` 就是这次调用要发送的内容。预演不会读取文件或 stdin，因此来自这两处的规则只标明来源，不显示内容。`--pattern` 和 `--exclude` 各自替换对应的整个列表；不含主机的规则会在发送之前被拒绝。
+`api.body` 就是这次调用要发送的内容。预演不会读取文件或 stdin，因此来自这两处的规则只标明来源，不显示内容。`--pattern` 和 `--exclude` 各自替换对应的整个列表；不含主机的规则会在发送之前被拒绝。规则不区分端口：这条规则覆盖 `127.0.0.1` 的所有端口，实际执行时，返回内容会在 `note` 中说明这一点。
 
 除了 `--api`，CLI 也接受 `SNIPER_API_ADDR=http://127.0.0.1:18927`，或者 `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`（从该目录自动发现运行中的实例）。
 
@@ -93,7 +95,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 
 ## 限制
 
-- 在 Harness 中使用无界面 `sniper` 二进制。
+- 在 Harness 中使用无界面 `sniper` 二进制（macOS 上为 `sniper-server`）。
 - `sniper-cli` 不会自动拉起实例；没有监听者时会返回 `API_UNAVAILABLE` 并退出。
 - 并行运行的 Harness 实例必须各自使用独立的数据目录和端口对。
 - Scope 规则只保留纯主机名，去掉协议、端口与路径：`--pattern '127.0.0.1:18937'` 会保存为 `127.0.0.1`。匹配时同样忽略端口、大小写以及末尾的 DNS 根点。

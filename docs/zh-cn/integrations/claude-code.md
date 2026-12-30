@@ -51,7 +51,7 @@ SNIPER_PROXY_ADDR=127.0.0.1:18904 \
 SNIPER_DATA_DIR=/tmp/sniper-test sniper-cli --output compact session list
 ```
 
-若该目录没有运行中的实例，CLI 会以退出码 `6` 退出并报错 `could not discover`。在 macOS 上，无界面的 `sniper` 二进制仅来自源码构建；应用包内附带的是 `sniper-desktop` 与 `sniper-cli`。
+若该目录没有运行中的实例，CLI 会以退出码 `6` 退出并报错 `could not discover`。已安装的版本也带有无界面服务端：macOS 上为 `sniper-server`，位于应用包内，通过 Homebrew 安装时也在 `PATH` 中；Windows 和 Linux 上为 `sniper`。
 
 传入 `--api http://127.0.0.1:PORT`（或设置同值的 `SNIPER_API_ADDR`）会跳过目录发现并直接探测该地址。只需把端口告诉 Claude Code 一次，它就会在后续调用中带上 `--api`。
 
@@ -80,7 +80,7 @@ sniper-cli --output compact capture intercept list
 sniper-cli --output compact capture intercept forward --id <uuid> --yes
 ```
 
-`intercept_scope_only` 默认为 `true`，因此 Scope 外的请求会直接放行且不报错。请先设好目标 Scope。`capture intercept off` 会把队列中仍滞留的请求全部放行，行为与 UI 开关一致。
+`intercept_scope_only` 默认为 `true`，因此 Scope 外的请求会直接放行且不报错。请先设好目标 Scope。放行请求后，它的响应接着也会被拦下。可以用 `capture response-intercept list` 和 `capture response-intercept forward --id <uuid> --yes` 放行响应，也可以关闭拦截：`capture intercept off --yes` 会把队列中仍滞留的内容全部放行，行为与 UI 开关一致。
 
 **“把那条 404 请求重发一遍，看看结果是否一致。”**
 
