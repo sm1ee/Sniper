@@ -1185,8 +1185,8 @@ OAST**, with the request that caused it. **Retest** cannot check such a finding:
 
 Where the page changes by itself, as with a new token each time, what differs between
 these requests as they are is left out: in JSON another value of a member, in a page its
-pieces. `2 values unclear` means that nothing is written, for example because too little
-of the page holds still. A 403 or 406 for a sign counts as a filter and not as the app.
+pieces, and in the `Location` of what each POST makes its number or ID. `2 values unclear`
+means that nothing is written, for example because too little of the page holds still. A 403 or 406 for a sign counts as a filter and not as the app.
 `Each request got 401, so nothing can be said` means that the server refused the request
 whatever the values were. A 429 or 503 ends the check, and so do three requests in a row
 without an answer.

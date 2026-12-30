@@ -438,3 +438,55 @@ async fn an_empty_page_that_changes_by_itself_hides_no_error() {
         assert_eq!(reacts, 0, "{what}, with a right server");
     }
 }
+
+/// What an app answers that makes something with each request: where it stands, and it.
+type Makes = fn(&mut StdRng, usize) -> Response;
+
+// "The request as it is gets another answer now" was not true: it makes another one.
+#[tokio::test]
+async fn where_a_new_thing_stands_is_no_other_answer() {
+    fn made(at: String, id: Value) -> Response {
+        let made = json!({ "id": id, "status": "open" });
+        (StatusCode::CREATED, [("location", at)], Json(made)).into_response()
+    }
+    let makes: [(&str, Makes); 5] = [
+        ("a number", |_, at| {
+            made(format!("/api/orders/{}", 1025 + at), json!(1025 + at))
+        }),
+        ("a UUID", |any, _| {
+            let id = uuid::Builder::from_random_bytes(any.gen()).into_uuid();
+            made(format!("/api/orders/{id}"), json!(id))
+        }),
+        ("a redirect", |_, at| {
+            leads(&format!("http://example.com/orders/{}", 1025 + at))
+        }),
+        ("a part of a page", |_, at| {
+            leads(&format!("/articles/7#comment-{at}"))
+        }),
+        (
+            "a redirect with a page and a number of its own",
+            |any, at| {
+                let to = format!("/orders/{}?ref={}", 1025 + at, letters(any.gen()));
+                let page = page(format!("Go to <a href=\"{to}\">it</a>"));
+                (StatusCode::FOUND, [("location", to)], page).into_response()
+            },
+        ),
+    ];
+    let odd: [(&str, fn() -> Response); 3] = [
+        ("an error", || status(500, "Oops")),
+        ("another place", || leads("/orders/new?error=1")),
+        ("another article", || leads("/articles/8#comment-3")),
+    ];
+    let seeds = SEEDS as usize;
+    for (what, makes) in makes {
+        for (how, odd) in odd {
+            let all = over(SEEDS, move |any, q, at| match q.matches('\'').count() % 2 {
+                1 => odd(),
+                _ => makes(any, at),
+            });
+            assert_eq!(all.await, [seeds, 0, 0], "{what}, {how}");
+        }
+        let all = over(SEEDS, move |any, _, at| makes(any, at)).await;
+        assert_eq!(all, [0, 0, seeds], "{what}, with a right server");
+    }
+}

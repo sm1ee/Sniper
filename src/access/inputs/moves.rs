@@ -20,7 +20,8 @@ type News = HashSet<(bool, String)>;
 pub(super) struct Moves {
     /// The answers to the request as it is.
     answers: Vec<Answer>,
-    /// The names in the address it leads to that have another value each time.
+    /// The names in the address it leads to that have another value each time, and the
+    /// parts of that address that have another number or ID, by `flat`: `/orders/#`.
     led: HashSet<String>,
     /// The members of JSON that have one. None for any other text.
     members: Option<HashSet<String>>,
@@ -47,11 +48,14 @@ impl Moves {
                 return None;
             }
             for ((name, was), (its, is)) in was.into_iter().zip(is) {
-                if name != its || was != is && name.is_empty() {
-                    return None;
-                }
-                if was != is {
-                    led.insert(name);
+                match (name == its, was == is) {
+                    (true, true) => {}
+                    (true, false) if !name.is_empty() => _ = led.insert(name),
+                    // Each request makes something, and this is where it stands.
+                    (true, false) if flat(&was) == flat(&is) => _ = led.insert(flat(&was)),
+                    // `#comment-3`
+                    (false, true) if flat(&name) == flat(&its) => _ = led.insert(flat(&name)),
+                    _ => return None,
                 }
             }
             if !is_json {
@@ -112,11 +116,21 @@ impl Moves {
         }
     }
 
-    fn lead_alike(&self, one: &TransactionRecord, other: &TransactionRecord, echo: &Regex) -> bool {
+    pub(super) fn lead_alike(
+        &self,
+        one: &TransactionRecord,
+        other: &TransactionRecord,
+        echo: &Regex,
+    ) -> bool {
         let (was, is) = (leads_to(one, echo), leads_to(other, echo));
+        let key = |it: &str| match flat(it) {
+            flat if self.led.contains(&flat) => flat,
+            _ => it.to_string(),
+        };
         let like = |((name, was), (its, is)): (&(String, String), &(String, String))| {
             let changes = self.led.contains(name) && !was.is_empty() && !is.is_empty();
-            name == its && (was == is || changes)
+            key(name) == key(its)
+                && (was == is || changes || name.is_empty() && key(was) == key(is))
         };
         was.len() == is.len() && was.iter().zip(&is).all(like)
     }

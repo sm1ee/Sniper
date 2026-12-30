@@ -1422,13 +1422,16 @@ impl Asker {
     ) -> Option<bool> {
         let (one, other, echo) = (Arc::clone(one), Arc::clone(other), echo.clone());
         let by_status = self.by_status.is_some();
-        let moves = self.moves.clone().filter(|_| !by_status);
+        let moves = self.moves.clone();
         let doubt = match &moves {
             Some(_) => MOVES,
             None => "its answers cannot be compared",
         };
         // A long body takes a while to read.
         let like = move || match moves {
+            Some(moves) if by_status => {
+                Some(one.status == other.status && moves.lead_alike(&one, &other, &echo))
+            }
             Some(moves) => moves.are_alike(&one, &other, &echo, &lengths),
             None => is_like(&one, &other, &echo, &lengths, by_status),
         };
