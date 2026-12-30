@@ -599,6 +599,15 @@ pub async fn start(
     upstream
         .check_destination(scope.target.host_str().unwrap_or_default())
         .map_err(|refusal| api_error(StatusCode::BAD_REQUEST, &refusal.to_string()))?;
+    // The API takes a request from this machine as the person's.
+    let authority = &scope.target[url::Position::BeforeHost..url::Position::AfterPort];
+    if crate::proxy::targets_own_listener(&state, &session, scope.target.scheme(), authority).await
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &format!("{authority} is one of Sniper's own listeners."),
+        ));
+    }
     let crawler = upstream
         .apply(
             reqwest::Client::builder()
@@ -1217,6 +1226,7 @@ async fn crawl(
     // Where each address that answered with a redirect sent the crawler.
     let mut redirected: HashMap<String, String> = HashMap::new();
     let mut successful_responses = 0;
+    let mut too_many = 0;
     while let Some((mut url, depth, redirects)) = queue.pop_front() {
         if cancel.load(Ordering::Acquire) {
             break;
@@ -1283,6 +1293,7 @@ async fn crawl(
             report.warnings.push(note);
         }
         let status = response.status().as_u16();
+        too_many += usize::from(status == 429);
         let (added, truncated) = session.recon.merge_with_cancel(
             id,
             scope,
@@ -1409,6 +1420,13 @@ async fn crawl(
         // Deliberately sequential and paced; forms and JS guesses are retained
         // as candidates only, never automatically executed.
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if too_many > 0 {
+        report.truncated = true;
+        report.warnings.push(format!(
+            "The server answered {too_many} of {} requests with 429 Too Many Requests, so what those pages name is missing.",
+            report.requests
+        ));
     }
     if successful_responses == 0 && report.requests > 0 {
         report.error =
@@ -3069,6 +3087,72 @@ mod tests {
         .await;
         // The page, robots.txt and sitemap.xml.
         assert_eq!((report.requests, report.failed), (3, 3), "{report:?}");
+    }
+
+    /// A crawl of the API would read what its rows and its sign-ins say, as the person.
+    #[tokio::test]
+    async fn a_job_reads_nothing_of_sniper_itself_and_says_how_much_was_refused() {
+        use axum::{routing::get, Router};
+        let router = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            use axum::http::StatusCode;
+            let status = match uri.path() {
+                "/" => StatusCode::OK,
+                _ => StatusCode::TOO_MANY_REQUESTS,
+            };
+            let html = [(axum::http::header::CONTENT_TYPE, "text/html")];
+            (status, html, "<a href='/orders'>Orders</a>")
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("sniper-recon-own-{}", Uuid::new_v4()));
+        let config = crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 4096,
+            data_dir: dir.clone(),
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let request = |host: &str| -> Json<StartRecon> {
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "session_id": session.id(), "sources": ["crawler"],
+                    "target_url": format!("http://{host}:{}/", address.port()),
+                }))
+                .unwrap(),
+            )
+        };
+        let start = |host| start(State(state.clone()), HeaderMap::new(), request(host));
+        let _ = start("127.0.0.1").await.unwrap();
+        let job = loop {
+            let job = session.recon.snapshot().jobs[0].clone();
+            if job.status != "running" {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // The page, robots.txt, sitemap.xml and the page that it names.
+        let source = &job.sources[0];
+        assert_eq!((source.requests, source.truncated), (4, true));
+        let says = |it: &String| it.starts_with("The server answered 3 of 4 requests with 429");
+        assert!(source.warnings.iter().any(says), "{source:?}");
+
+        state.set_active_proxy_addr(address).await;
+        for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]"] {
+            let (status, Json(refused)) = start(host).await.unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let refused = refused["error"].as_str().unwrap();
+            assert!(
+                refused.ends_with("one of Sniper's own listeners."),
+                "{refused}"
+            );
+        }
+        assert_eq!(session.recon.snapshot().jobs.len(), 1);
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

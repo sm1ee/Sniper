@@ -619,13 +619,13 @@ test("completed sources retain optional budget warnings and accurate counts", as
     warnings: ["Crawler request budget reached.", "Collection is partial; more evidence may exist."],
   }] }];
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /^https:\/\/example\.com\/tags(?!.*completed).*Crawler · 3 requests · 1 endpoint · partialCrawler request budget reached\.$/);
+  assert.match(f.node("Jobs").textContent, /^https:\/\/example\.com\/tags(?!.*completed).*Crawler · 3 requests · 1 new endpoint · partialCrawler request budget reached\.$/);
   assert.match(f.node("Jobs").textContent, /request budget reached/);
   assert.match(f.node("InventoryMeta").textContent, /^1 endpoint · https:\/\/example\.com$/);
   assert.equal(descendants(f.node("Jobs")).some(item => item.dataset.stopJob), false);
   f.snapshots.a.jobs[0].sources[0] = { source: "crawler", status: "completed", requests: 4, discovered: 2, truncated: false, warnings: [] };
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /Crawler · 4 requests · 2 endpoints$/);
+  assert.match(f.node("Jobs").textContent, /Crawler · 4 requests · 2 new endpoints$/);
   assert.doesNotMatch(f.node("Jobs").textContent, /partial|request budget/);
   f.controller.dispose();
 });
@@ -643,14 +643,14 @@ test("a job gives one line to a source and one to its cause", async () => {
   f.snapshots.a.jobs = [job];
   await f.controller.refresh();
   const lines = () => descendants(f.node("Jobs")).filter(node => node.tagName === "P").map(node => node.textContent);
-  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 0 of 3 requests sent, 3 failed · 0 endpoints · partial",
+  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 0 of 3 requests sent, 3 failed · 0 new endpoints · partial",
     "No answer from the target. Check the address and TLS.", "An out-of-scope host was not requested: the session blocks those.",
-    "Wayback history · completed · 2 requests · 40 endpoints"]);
+    "Wayback history · completed · 2 requests · 40 new endpoints"]);
   // A quick one says when it started, and a crawl that went well nothing more.
   Object.assign(job, { status: "completed", finished_at: "2026-12-24T05:38:01Z", error: null });
   job.sources = [{ source: "crawler", status: "completed", requests: 68, discovered: 71, warnings: [said] }];
   await f.controller.refresh();
-  assert.deepEqual(lines(), ["05:38", "Crawler · 68 requests · 71 endpoints"]);
+  assert.deepEqual(lines(), ["05:38", "Crawler · 68 requests · 71 new endpoints"]);
   f.controller.dispose();
 });
 
