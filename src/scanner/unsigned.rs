@@ -5,9 +5,8 @@
 use std::{borrow::Cow, collections::BTreeSet};
 
 use super::{
-    decode_jwt_part, is_html_page_response, jwt_alg_from_header, looks_like_jwt, make_finding,
-    normalize_jwt_token_candidate, served_a_page_or_data, truncate_evidence, ScannerFinding,
-    Severity,
+    is_html_page_response, jwt_alg, looks_like_jwt, make_finding, normalize_jwt_token_candidate,
+    served_a_page_or_data, truncate_evidence, ScannerFinding, Severity,
 };
 use crate::{
     access::cache::out_of_a_cache,
@@ -37,8 +36,7 @@ fn token_in(value: &str) -> Option<String> {
 }
 
 fn is_unsigned(token: &str) -> bool {
-    let header = token.split('.').next().and_then(decode_jwt_part);
-    let alg = header.and_then(|it| jwt_alg_from_header(&it));
+    let alg = token.split('.').next().and_then(jwt_alg);
     token.ends_with('.') || alg.as_deref() == Some("none")
 }
 

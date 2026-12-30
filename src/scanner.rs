@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -2344,7 +2344,7 @@ fn looks_like_jwt(value: &str) -> bool {
         && parts[2]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '=')
-        && decode_jwt_part(parts[0]).is_some_and(|header| jwt_alg_from_header(&header).is_some())
+        && jwt_alg(parts[0]).is_some()
 }
 
 fn normalize_jwt_token_candidate(value: &str) -> String {
@@ -2433,15 +2433,11 @@ fn analyze_jwt(
         return;
     }
 
-    let header_json = match decode_jwt_part(parts[0]) {
-        Some(json) => json,
-        None => return,
-    };
     let Some(payload_json) = decode_jwt_part(parts[1]) else {
         return;
     };
 
-    let Some(jwt_alg) = jwt_alg_from_header(&header_json) else {
+    let Some(jwt_alg) = jwt_alg(parts[0]) else {
         return;
     };
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
@@ -2522,12 +2518,20 @@ const ALG_NONE: &str = "JWT with alg:none";
 const IN_A_TEXT: &str = "The answer has it in a text, where it can be an example.";
 const NO_EXPIRATION: &str = "JWT without expiration";
 
-fn jwt_alg_from_header(header_json: &str) -> Option<String> {
-    let header = serde_json::from_str::<serde_json::Value>(header_json).ok()?;
-    header
-        .get("alg")?
-        .as_str()
-        .map(|alg| alg.to_ascii_lowercase())
+/// The algorithm that the first part of a token names.
+fn jwt_alg(part: &str) -> Option<String> {
+    thread_local! {
+        /// The part that was read last, and its algorithm. Three rules ask for it, some
+        /// twice, and one client sends the same token with all of its requests.
+        static LAST: RefCell<(String, Option<String>)> = RefCell::default();
+    }
+    if let Some(alg) = LAST.with_borrow(|(last, alg)| (last == part).then(|| alg.clone())) {
+        return alg;
+    }
+    let header = serde_json::from_str::<serde_json::Value>(&decode_jwt_part(part)?).ok()?;
+    let alg = header.get("alg")?.as_str()?.to_ascii_lowercase();
+    LAST.set((part.to_string(), Some(alg.clone())));
+    Some(alg)
 }
 
 // ── Rule 2: Security Headers ──
@@ -10371,6 +10375,25 @@ mod tests {
                 .any(|finding| finding.title == "JWT without expiration"),
             "percent-encoded bearer JWTs should still be analyzed"
         );
+    }
+
+    // It answers from memory where the last part was the same.
+    #[test]
+    fn the_algorithm_of_a_token_is_its_own_whatever_came_before() {
+        let parts = [
+            (r#"{"alg":"HS256"}"#, Some("hs256")),
+            (r#"{"alg":"none"}"#, Some("none")),
+            (r#"{"typ":"JWT"}"#, None),
+            ("not-json", None),
+            ("", None),
+        ];
+        for before in ["", parts[0].0, parts[1].0] {
+            for (header, alg) in parts {
+                jwt_alg(&URL_SAFE_NO_PAD.encode(before));
+                let read = jwt_alg(&URL_SAFE_NO_PAD.encode(header));
+                assert_eq!(read.as_deref(), alg, "{header} after {before}");
+            }
+        }
     }
 
     #[test]
