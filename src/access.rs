@@ -175,7 +175,21 @@ impl AccessCheck {
         let Self { summary, rows } = self;
         summary.stand_out += usize::from(row.stands_out);
         rows.push(row);
-        rows.sort_by_key(|row| (!row.stands_out, row.number, row.request));
+        // A colleague is given most of what the owner is, and that says little. What an
+        // account is seldom given comes first, or it stands among the rest. None is the
+        // cache, which gives it to anybody.
+        let whom = summary.accounts.iter().map(Some).chain([None]);
+        let is_given = |row: &AccessRow, who: Option<&String>| {
+            let answer = who.map_or(row.cache.as_ref(), |name| row.accounts.get(name));
+            row.stands_out && answer.is_some_and(|it| it.verdict == Some(Verdict::Same))
+        };
+        let often = |who| rows.iter().filter(|row| is_given(row, who)).count();
+        let often: Vec<_> = whom.map(|who| (who, often(who))).collect();
+        rows.sort_by_cached_key(|row| {
+            let given = often.iter().filter(|(who, _)| is_given(row, *who));
+            let seldom = given.map(|(_, count)| *count).min();
+            (!row.stands_out, seldom, row.number, row.request)
+        });
         // An account that has gone still gets the public pages. What shows that
         // it is there is an answer that signed out did not get.
         let as_nobody = |it: &AccessAnswer, row: &AccessRow| {

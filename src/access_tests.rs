@@ -892,6 +892,64 @@ async fn an_account_that_is_signed_out_is_named() {
     }
 }
 
+/// A colleague is given nearly all of a workspace, and the two rows that somebody of
+/// another one is given stood between 31.
+#[test]
+fn what_an_account_is_seldom_given_comes_first() {
+    let id = Uuid::new_v4;
+    let rows = |accounts: &[&str], rows: &[(u64, &[&str])]| {
+        let mut check: AccessCheck = serde_json::from_value(json!({
+            "id": id(), "started_at": Utc::now(), "running": true, "stopped": false,
+            "accounts": accounts, "signed_out": true, "chosen": 9, "left_out": {},
+            "endpoints": 9, "planned": 9, "sent": 9, "stand_out": 0, "ended": [], "rows": [],
+        }))
+        .unwrap();
+        for (number, given) in rows {
+            let answer = |is_given: bool| {
+                let verdict = if is_given { "same" } else { "refused" };
+                json!({ "verdict": verdict, "status": 200, "response_bytes": 9 })
+            };
+            // A page that signed out gives too: everybody has it, and it stands out nowhere.
+            let is_public = given.contains(&"nobody");
+            let its = accounts.iter().map(|it| {
+                let is_given = is_public || given.contains(it);
+                (it.to_string(), answer(is_given))
+            });
+            let mut row = json!({
+                "method": "GET", "host": "http://shop.example.com", "path": "/", "request": id(),
+                "number": number, "stands_out": !is_public && !given.is_empty(),
+                "accounts": its.collect::<serde_json::Map<_, _>>(),
+                "signed_out": answer(is_public),
+            });
+            if given.contains(&"cache") {
+                row["cache"] = answer(true);
+            }
+            check.add(serde_json::from_value(row).unwrap());
+        }
+        check.rows.iter().map(|it| it.number).collect::<Vec<_>>()
+    };
+    let all: &[(u64, &[&str])] = &[
+        (1, &["omar"]),
+        (2, &["nobody"]),
+        (3, &["omar"]),
+        (4, &["omar", "eve"]),
+        (5, &[]),
+        (6, &["nobody"]),
+        (7, &["omar"]),
+        (8, &["eve"]),
+    ];
+    assert_eq!(rows(&["omar", "eve"], all), [4, 8, 1, 3, 7, 2, 5, 6]);
+    // One account says nothing of how often others are given the same.
+    let one = all
+        .iter()
+        .map(|(number, its)| (*number, &its[..its.len().min(1)]));
+    let one: Vec<_> = one.filter(|(_, its)| its != &["eve"]).collect();
+    assert_eq!(rows(&["omar"], &one), [1, 3, 4, 7, 2, 5, 6]);
+    // What a cache gives to anybody is given by itself.
+    let cached = [&one[..], &[(9, &["cache"][..])]].concat();
+    assert_eq!(rows(&["omar"], &cached), [9, 1, 3, 4, 7, 2, 5, 6]);
+}
+
 #[tokio::test]
 async fn an_account_that_one_page_turns_away_is_not_signed_out() {
     let app = App::new().await;

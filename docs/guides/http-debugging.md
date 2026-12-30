@@ -788,6 +788,8 @@ data too. It is a lead: the data may be meant for every user. Where signed out g
 **Same** too, or nearly the same, the page is public. Where
 **Owner** has no name, look at whose data it is: it can be of an account that you ticked.
 When the owner looks signed out or gets no 2xx, nobody else is asked.
+These rows come first, and among them what an account seldom gets: a colleague gets the
+same nearly everywhere.
 
 A session keeps its last 20 checks, or fewer with over 5,000 endpoints in all. The
 requests of this check and of those below are in HTTP history.
