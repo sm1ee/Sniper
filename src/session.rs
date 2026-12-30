@@ -297,8 +297,8 @@ pub struct TrafficOverview {
 }
 
 impl TrafficOverview {
-    /// CONNECT tunnels, records without a host and what the browser sent by
-    /// itself stay out of the hosts, as the site map leaves them out. A mark is
+    /// CONNECT tunnels, records without a host, Sniper's own page and what the
+    /// browser sent by itself stay out of the hosts, as the site map leaves them out. A mark is
     /// a colour or the operator's note, not a note Sniper adds itself.
     pub fn from_records<'a>(
         records: impl IntoIterator<Item = &'a TransactionRecord>,
@@ -315,7 +315,10 @@ impl TrafficOverview {
             if record.color_tag.is_some() || record.user_note.is_some() {
                 overview.marked_requests += 1;
             }
-            if record.method != "CONNECT" && !record.host.is_empty() {
+            if record.method != "CONNECT"
+                && !record.host.is_empty()
+                && !record.is_the_page_of_sniper()
+            {
                 let (host, scheme) = (record.host.as_str(), record.scheme.as_str());
                 *captured
                     .entry((host, scheme, record.is_a_browser_request()))

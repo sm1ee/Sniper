@@ -791,11 +791,21 @@ impl TransactionRecord {
             && !self.is_sent_by_sniper()
     }
 
-    /// Whether it is left out as such a request, in a session with this Scope.
-    pub(crate) fn is_the_browsers_own(&self, include: &[String], exclude: &[String]) -> bool {
-        crate::scope::is_the_browsers_own(self.is_a_browser_request(), include, || {
-            crate::scope::is_host_in_scope(&self.host, include, exclude)
-        })
+    /// Whether Sniper answered it itself, as the page with its certificate. No
+    /// request to that name leaves Sniper, so only a file has a row of a site
+    /// that is called so.
+    pub(crate) fn is_the_page_of_sniper(&self) -> bool {
+        crate::special_host::is_special_host(&self.host)
+            && !self.notes.iter().any(|note| note == IMPORTED_NOTE)
+    }
+
+    /// Whether it says nothing about the target, in a session with this Scope:
+    /// such a page, or a request that the browser sent by itself.
+    pub(crate) fn is_not_of_the_target(&self, include: &[String], exclude: &[String]) -> bool {
+        self.is_the_page_of_sniper()
+            || crate::scope::is_the_browsers_own(self.is_a_browser_request(), include, || {
+                crate::scope::is_host_in_scope(&self.host, include, exclude)
+            })
     }
 
     /// Why the response did not come whole, if it did not.
@@ -1100,7 +1110,7 @@ pub struct TransactionSummary {
     pub note_preview: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub annotation_revision: u64,
-    /// See `TransactionRecord::is_the_browsers_own`.
+    /// See `TransactionRecord::is_a_browser_request`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub browser_request: bool,
     /// A JWT signs it in, which Check token can try.

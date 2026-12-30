@@ -1536,6 +1536,7 @@ fn transaction_list_filters(
         mime_types: optional_csv_param(query.mime_types),
         hidden_extensions: csv_param(query.hidden_extensions),
         hide_browser_requests: query.hide_browser_requests.unwrap_or(false),
+        hide_page_of_sniper: false,
         host: query.host,
         status: query.status,
         status_range: query.status_range,
@@ -6751,6 +6752,7 @@ struct ServiceMapQuery {
 /// Builds the map's display filter as `transaction_list_filters` would, so a
 /// condition hides exactly the rows it hides in HTTP history. Rows that the
 /// browser sent by itself are hidden with no condition; the Scope says which.
+/// So are those of Sniper's own page.
 fn service_map_row_filters(
     query: &ServiceMapQuery,
     include: &[String],
@@ -6773,6 +6775,7 @@ fn service_map_row_filters(
         advanced_negative: query.advanced_negative,
         // A site that only the browser itself asked is no part of the target.
         hide_browser_requests: true,
+        hide_page_of_sniper: true,
         // History's search always reads headers; a term only a header holds
         // hid the row on the map while History listed it.
         search_headers: true,
@@ -26687,6 +26690,101 @@ mod tests {
             }
             assert_eq!(hosts.len(), 2 + usize::from(own), "{hosts:?}");
         }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Who opens `http://sniper/` for the certificate got three findings of it, and
+    // Sniper as a host of the target.
+    #[tokio::test]
+    async fn the_page_of_sniper_itself_is_in_http_alone() {
+        let (state, data_dir) = test_state("sniper-own-page");
+        let session = state.session().await;
+        let page = crate::special_host::respond(
+            "/",
+            &http::Method::GET,
+            &state,
+            false,
+            "127.0.0.1:18889".parse().unwrap(),
+        );
+        let row = |host: &str, notes: Vec<String>| {
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "http".into(),
+                host.into(),
+                "/".into(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+                Some(MessageRecord::from_headers_and_body(
+                    &page.headers,
+                    &page.body,
+                    1 << 20,
+                )),
+                notes,
+                None,
+                None,
+            )
+        };
+        let get = |path: &'static str| {
+            let state = state.clone();
+            async move {
+                let (status, text) =
+                    api_route_response(state, reqwest::Method::GET, path, None).await;
+                assert_eq!(status.as_u16(), 200, "{path}: {text}");
+                serde_json::from_str::<serde_json::Value>(&text).unwrap()
+            }
+        };
+        // The Scope map, the service map both ways and the session's hosts.
+        let hosts = || async {
+            let map = get("/api/target/site-map").await;
+            let mut counts = vec![map.as_array().unwrap().len()];
+            for path in [
+                "/api/target/service-map",
+                "/api/target/service-map?all_rows=true&fresh=true",
+            ] {
+                counts.push(get(path).await["origins"].as_array().unwrap().len());
+            }
+            counts.push(session.overview().await.top_hosts.len());
+            counts
+        };
+        let found_in = || async {
+            let all = session.scanner.list(None).await.into_iter();
+            all.map(|it| it.record_id).collect::<super::HashSet<_>>()
+        };
+        let capture = |record: TransactionRecord| {
+            crate::proxy::store_record_and_scan_unconditionally(&state, &session, record)
+        };
+        capture(row("sniper", vec![])).await;
+        capture(row("sniper:8080", vec![])).await;
+        let list = get("/api/transactions?hide_browser_requests=true").await;
+        assert_eq!(list.as_array().map(Vec::len), Some(2), "{list}");
+        assert_eq!(hosts().await, [0, 0, 0, 0]);
+
+        // A host of the target can have that name, and a file says what it sent.
+        let target = row("sniper", vec![crate::model::IMPORTED_NOTE.to_string()]);
+        let its = super::HashSet::from([target.id]);
+        capture(target).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while found_in().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no finding for the row of a file");
+        assert_eq!(found_in().await, its, "as they come");
+        assert_eq!(hosts().await, [1, 1, 1, 1]);
+        session.persist().await.unwrap();
+        session.scanner.clear().await;
+        let (status, text) = api_route_json(
+            state.clone(),
+            reqwest::Method::POST,
+            "/api/findings/rescan",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{text}");
+        assert_eq!(found_in().await, its, "by a rescan");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

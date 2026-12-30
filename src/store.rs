@@ -57,6 +57,8 @@ pub struct ListFilters {
     pub mime_types: Option<Vec<String>>,
     pub hidden_extensions: Vec<String>,
     pub hide_browser_requests: bool,
+    /// For the map: HTTP has the row of a page that Sniper itself answered.
+    pub hide_page_of_sniper: bool,
     pub host: Option<String>,
     pub status: Option<u16>,
     pub status_range: Option<String>,
@@ -4113,6 +4115,7 @@ impl TransactionStore {
             .entries
             .iter()
             .filter(|record| record.method != "CONNECT" && !record.host.is_empty())
+            .filter(|record| !record.is_the_page_of_sniper())
             .filter(|record| {
                 !crate::scope::is_the_browsers_own(record.is_a_browser_request(), include, || {
                     scope.contains(&record.host)
@@ -6327,6 +6330,10 @@ fn matches_filters<'a>(
     }
 
     if hide_connect && summary.method == "CONNECT" {
+        return false;
+    }
+
+    if filters.hide_page_of_sniper && row.is_the_page_of_sniper() {
         return false;
     }
 

@@ -7835,8 +7835,7 @@ fn scan_record_for_session(
     let vulndata = Arc::clone(&state.vulndata);
     spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
         let (include, exclude) = scan_session.runtime.scope_lists().await;
-        // It says nothing about the target.
-        if record.is_the_browsers_own(&include, &exclude) {
+        if record.is_not_of_the_target(&include, &exclude) {
             return;
         }
         let config = scanner.get_config().await;
@@ -15257,7 +15256,7 @@ mod tests {
         let signed = format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.Zm9vYmFyYmF6cXV4");
         let unsigned = format!("Bearer eyJhbGciOiJub25lIn0.{claims}.");
         for (token, status) in [("", 401), (&*signed, 200), (&*unsigned, 200)] {
-            let mut record = captured_transaction("sniper");
+            let mut record = captured_transaction("example.com");
             record.status = Some(status);
             record.request.headers = vec![HeaderRecord {
                 name: "Authorization".to_string(),

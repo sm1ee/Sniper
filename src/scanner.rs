@@ -1287,7 +1287,7 @@ impl RescanRules {
     /// What a record shows by itself; None for one that is not to be scanned.
     pub fn look(&self, record: &TransactionRecord) -> Option<Vec<ScannerFinding>> {
         let own = match &self.scope {
-            Some((include, exclude)) => record.is_the_browsers_own(include, exclude),
+            Some((include, exclude)) => record.is_not_of_the_target(include, exclude),
             None => record.is_a_browser_request(),
         };
         if own {

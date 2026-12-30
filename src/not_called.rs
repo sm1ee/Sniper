@@ -569,7 +569,7 @@ impl Row {
             || !in_scope && imported.is_empty()
             // The list of what was called leaves these out too.
             || record.is_a_guess()
-            || record.is_the_browsers_own(include, exclude)
+            || record.is_not_of_the_target(include, exclude)
         {
             return None;
         }
