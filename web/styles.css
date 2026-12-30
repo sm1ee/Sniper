@@ -8170,7 +8170,6 @@ button.utility-button.replay-tab-add {
   min-height: 34px;
   border-bottom: 1px solid var(--line);
 }
-.findings-detail-line:has(> .findings-detail-desc:empty + .findings-check[hidden]) { display: none; }
 .findings-detail-desc {
   flex: 1;
   padding: 6px 12px;
@@ -8185,7 +8184,7 @@ button.utility-button.replay-tab-add {
 /* What came of sending it again: quiet text that opens the two responses. */
 .findings-check { display: flex; flex-shrink: 0; max-width: 60%; padding: 0 4px; }
 .findings-check .view-tab { overflow: hidden; text-overflow: ellipsis; }
-.findings-check[hidden], .findings-jump-btn[hidden] { display: none; }
+.findings-detail-line[hidden], .findings-check[hidden], .findings-jump-btn[hidden] { display: none; }
 
 .findings-desc-text {
   display: -webkit-box;

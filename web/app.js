@@ -14886,6 +14886,8 @@ function showFindingCheck(finding, record, compared = null) {
   state._findingCheck = check ? { finding, record, compared } : null;
   if (!els.findingsDetailCheck) return;
   els.findingsDetailCheck.hidden = !check;
+  // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
+  els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length;
   els.findingsDetailRetest.hidden = !check;
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;

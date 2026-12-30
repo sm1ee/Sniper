@@ -4,6 +4,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -37,6 +38,7 @@ function fixture({ check, method } = {}) {
   const line = element();
   line.button = element();
   line.querySelector = () => line.button;
+  line.parentElement = element();
   const els = {
     findingsDetailJump: element(), findingsDetailRetest: element(), findingsDetailCheck: line,
     findingsReqSearchInput: panes.left.input, findingsResSearchInput: panes.right.input,
@@ -91,6 +93,23 @@ test("a finding that cannot be checked has no line and no Retest", () => {
   const f = fixture();
   assert.equal(f.line.hidden, true);
   assert.equal(f.els.findingsDetailRetest.hidden, true);
+});
+
+// By a rule with `:has(…:empty)` WebKit left it out for good once a detail was closed.
+test("the line is there again after the detail was closed", () => {
+  const f = fixture();
+  const row = f.line.parentElement;
+  assert.equal(row.hidden, true, "it says nothing");
+  f.c.showFindingCheck({ ...f.finding, detail: "Any id is served." }, f.record);
+  assert.equal(row.hidden, false);
+  f.c.showFindingCheck(null, null);
+  assert.equal(row.hidden, true);
+  f.c.showFindingCheck({ ...f.finding, also_at: ["api.example.com"] }, f.record);
+  assert.equal(row.hidden, false);
+  f.c.showFindingCheck({ ...f.finding, check: check() }, f.record);
+  assert.equal(row.hidden, false);
+  assert.doesNotMatch(css, /findings-detail-line:has\([^{]*:empty/);
+  assert.match(css, /\.findings-detail-line\[hidden\][^{]*\{ display: none; \}/);
 });
 
 test("the line says what came of it, as whom, and when", () => {
