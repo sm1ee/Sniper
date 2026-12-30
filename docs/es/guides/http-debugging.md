@@ -1197,7 +1197,7 @@ cada dos de esas peticiones.
 | `/0` y `/1` detrás de un número | High: el servidor lo calcula, como hace una consulta sin comillas |
 | `/*x*/` y `/x*/` detrás de cualquier otro valor | High: el servidor se salta un comentario, como en `ORDER BY` |
 | `x/../1002` en lugar de un ID | Medium: el valor se pone en la dirección de otra petición |
-| Una suma en `{{ }}`, `${ }`, `#{ }` y `<%= %>` | High: un motor de plantillas la calcula |
+| Un cálculo en `{{ }}`, `${ }`, `#{ }` y `<%= %>` | High: un motor de plantillas lo resuelve |
 | `{"$eq":"bob"}` o `name[$eq]=bob` para el usuario, en un inicio de sesión con contraseña | High: una base de datos como MongoDB lee un operador, así que `$ne` inicia sesión sin el nombre |
 | `<`, `"`, `'` y `</script` | Medium: vuelven en la página sin escapar |
 | `/etc/passwd`, `win.ini` o `/proc/version` en lugar de una ruta | High: el servidor abre archivos fuera de la carpeta prevista |

@@ -106,7 +106,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 |---|---|
 | **Proxy** | HTTP 포워딩, HTTPS MITM, gRPC 호출, 로그인을 지원하는 업스트림 HTTP/SOCKS5 프록시 체인, 영구 루트 CA, `https://sniper` 인증서 페이지. **Connect elsewhere**는 요청과 TLS의 이름은 그대로 두고 호스트를 다른 서버로 연결합니다 |
 | **Browsers** | 클릭 한 번으로 프록시와 CA가 연결된 브라우저를 엽니다. AI 에이전트도 이 브라우저를 조작할 수 있습니다 |
-| **Capture** | HTTP 기록, 프레임을 검색할 수 있는 WebSocket 세션, Intercept 대기열, Replace 규칙, 샌드박스 안에서의 HTML·이미지 렌더링. **hosts not read**는 HTTPS를 읽지 못한 호스트와 그 이유를 보여 줍니다. <strong>Import…</strong>는 HAR 파일이나 Burp에서 저장한 요청을 가져옵니다 |
+| **Capture** | HTTP 기록, 프레임을 검색할 수 있는 WebSocket 세션, Intercept 대기열, Replace 규칙, 샌드박스 안에서의 HTML·이미지 렌더링. **hosts not read**는 HTTPS를 읽지 못한 호스트와 그 이유를 보여 줍니다. <strong>Import…</strong>는 HAR 파일이나 Burp에서 저장한 요청을 가져오고, <strong>Save as HAR</strong>는 Sniper가 아는 로그인 정보를 가린 HAR 파일로 저장합니다 |
 | **TCP** | HTTP가 아닌 프로토콜을 위한 릴레이입니다. 대상별 TCP·UDP 리스너(TLS 복호화, 허용하면 다른 기기 접속)와 HTTP를 나르지 않는 CONNECT 터널(TLS면 복호화해서)을 기록합니다. 연결마다 Hex나 Text 대화로 읽고 메시지 단위로 검색합니다. Intercept로 멈춰 고치거나 보내거나 버리고, Replay로 다시 보냅니다([가이드](../guides/tcp-relay.md)) |
 | **Findings** | 민감 정보, 노출된 소스코드와 파일, 언어별 오류와 디버그 화면, CORS, 빠진 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트와 백엔드 주소를 패시브로 점검합니다. 사이트·호스트·엔드포인트·값마다 한 번만 기록하고, 한 호스트의 같은 문제는 펼칠 수 있는 한 행으로 묶습니다. **Rescan**은 이미 캡처한 트래픽을 다시 점검합니다. 요청 메뉴의 <strong>Check inputs…</strong>는 값마다 해롭지 않은 기호를 보내고, 서버가 잘못 처리하는 값을 보여 줍니다. 서버의 파일을 열거나, 다른 사이트로 리다이렉트하거나, 응답 헤더를 만들거나, 데이터베이스 연산자로 읽히는 값도 찾습니다. <strong>Guess parameters…</strong>는 GET 요청에 파라미터 이름 약 1,450개나 헤더 104개를 넣어 보고, 응답이 달라지는 것을 보여 줍니다. <strong>Add finding…</strong>은 직접 찾은 것을 적어 둡니다. **Copy report**는 finding을 요청과 함께 보고서로 만들고 로그인 정보는 뺍니다 |
 | **Scan ▸ Recon** | Scope 안의 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾습니다. 외부 서비스마다 동의를 따로 받고 한도를 정할 수 있습니다 |

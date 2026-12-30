@@ -628,8 +628,8 @@ capture, and the UI shows the same tab. Each send adds a new row to the history.
 A body that is not text, such as a file in a multipart upload, shows one
 character per byte in Replay and Intercept, as Burp's Raw view shows it. Change
 `filename="a.png"` in place, and every byte you leave alone is sent as it was.
-**Import cURL**, in an empty Replay and in the menu of the request, reads `-F` forms. It
-does not read local files, so a part given as `@file` or `<file` stays empty.
+**Import cURL**, in Replay while it has no tab and in the menu of the request, reads `-F`
+forms. It does not read local files, so a part given as `@file` or `<file` stays empty.
 
 Text in a charset that `Content-Type` names, such as `text/plain; charset=euc-kr`,
 shows as text in Replay, Intercept, the Fuzzer and Sequence, and is sent in that
@@ -799,8 +799,8 @@ as when the app reads `/me;x.css` as `/me` and the CDN keeps whatever ends in `.
 The box is there only when a captured answer of the host has a header of a cache, such as
 `Age`, `X-Cache` or `CF-Cache-Status`.
 
-**When a cache keeps it, a copy of that account's page stays there under a random name, so
-use a test account.**
+**When a cache keeps it, a copy of the owner's page stays there under a random name, so use
+a test account.**
 
 For each GET that gave signed out no data it sends at most 17 requests: as the owner at a
 form of the address with a random name, such as `/me/<name>.css`, `/me;<name>.css` or
@@ -1083,7 +1083,7 @@ goes out as it is once more after each two of these.
 | `/0` and `/1` behind a number | High: the server works it out, as a query without quotes does |
 | `/*x*/` and `/x*/` behind any other value | High: the server steps over a comment, as in `ORDER BY` |
 | `x/../1002` for an ID | Medium: the value is put in the address of another request |
-| A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | High: a template engine works it out |
+| A calculation in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | High: a template engine works it out |
 | `{"$eq":"bob"}` or `name[$eq]=bob` for the user, in a sign-in with a password | High: a database such as MongoDB reads an operator, so `$ne` signs in without the name |
 | `<`, `"`, `'` and `</script` | Medium: they come back in the page unescaped |
 | `/etc/passwd`, `win.ini` or `/proc/version` in place of a path | High: the server opens files outside the folder that is meant |

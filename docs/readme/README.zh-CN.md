@@ -106,7 +106,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 |---|---|
 | **Proxy** | HTTP 转发、HTTPS MITM、gRPC 调用、带认证的上游 HTTP/SOCKS5 代理链、持久化根 CA、`https://sniper` 证书页面。**Connect elsewhere** 把某个主机连接到另一台服务器，请求和 TLS 中的名称保持不变 |
 | **Browsers** | 一键启动已配置代理和 CA 的浏览器，也可交由 AI Agent 驱动 |
-| **Capture** | HTTP 历史记录、可搜索帧的 WebSocket 会话、拦截队列、Replace 规则，以及在沙盒中渲染 HTML 和图片响应。**hosts not read** 列出 Sniper 无法读取其 HTTPS 的主机及原因。**Import…** 导入 HAR 文件或从 Burp 保存的请求 |
+| **Capture** | HTTP 历史记录、可搜索帧的 WebSocket 会话、拦截队列、Replace 规则，以及在沙盒中渲染 HTML 和图片响应。**hosts not read** 列出 Sniper 无法读取其 HTTPS 的主机及原因。**Import…** 导入 HAR 文件或从 Burp 保存的请求，**Save as HAR** 将请求保存为 HAR 文件，并隐藏 Sniper 已知的登录信息 |
 | **TCP** | 非 HTTP 协议中继：指向目标的 TCP 或 UDP 监听器，支持 TLS 解密，开启后可接受其他设备接入，同时接管不承载 HTTP 的 CONNECT 隧道（使用 TLS 的先解密）。每条连接可按 Hex 或 Text 以对话形式查看，支持分段与搜索；Intercept 可拦下、编辑、放行或丢弃读取内容，Replay 可重发对话（[指南](../guides/tcp-relay.md)） |
 | **Findings** | 针对敏感数据、泄露的源代码与文件、各语言的错误与调试页面、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个站点、主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量。请求菜单中的 **Check inputs…** 在每个值中发送无害的符号，并列出服务器处理出错的值，包括会打开服务器文件、重定向到其他站点、写入响应头或被当作数据库运算符的值。**Guess parameters…** 在 GET 请求中尝试约 1450 个参数名或 104 个请求头，并列出会改变响应的名称。**Add finding…** 记下你自己发现的问题。**Copy report** 把一条发现连同其请求写成报告，并去掉登录信息 |
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
