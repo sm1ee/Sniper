@@ -12,8 +12,11 @@ use regex::Regex;
 use super::{
     blanked, debug_pages, evidence_window, find_ascii_ci, is_binary_body, is_html_page_response,
     late, location_for_line, make_finding, next_char_boundary, previous_char_boundary,
-    quoted::Answer, returned_input::values, stack_trace, truncate_evidence, Late, ScannerFinding,
-    Severity,
+    quoted::Answer,
+    returned_input::values,
+    stack_trace, truncate_evidence,
+    words::{FirstWords, Of},
+    Late, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -502,11 +505,22 @@ pub(super) fn around_the_page(response: &MessageRecord) -> Option<String> {
     any.then(|| blanked(body.clone(), blank))
 }
 
+/// What each error needs near it: those of the engines, of the databases and of the
+/// queries, and then the `near` of each of `PRINTS`.
+pub(super) fn texts() -> impl Iterator<Item = &'static str> {
+    let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
+    let queries = QUERY_ERRORS.iter().map(|(text, _)| *text);
+    let prints = PRINTS.iter().map(|print| print.near);
+    let errors = engines.chain(SQL_ERRORS.iter().copied()).chain(queries);
+    errors.chain(prints)
+}
+
 /// What the answer shows of a failure, the most telling first.
 pub(super) fn finding(
     record: &TransactionRecord,
     response: &MessageRecord,
     answer: &Answer,
+    words: &FirstWords,
 ) -> Option<ScannerFinding> {
     let body = &response.body_preview;
     if is_binary_body(response) {
@@ -531,7 +545,7 @@ pub(super) fn finding(
     if answer.is_of_others() {
         return None;
     }
-    if let Some((page, mark)) = debug_pages::find(record, response, answer) {
+    if let Some((page, mark)) = debug_pages::find(record, response, answer, words) {
         // To the end of the text there. The source beside it can hold a
         // password, and `SECRET` of Werkzeug unlocks the console.
         let after = match page.severity {
@@ -548,6 +562,9 @@ pub(super) fn finding(
             after,
         );
     }
+    if !words.has(Of::Failures) {
+        return None;
+    }
     let status = record.status.unwrap_or(0);
     let (failed, page) = (status >= 400, is_html_page_response(response));
     let odd = odd_input(record);
@@ -559,17 +576,9 @@ pub(super) fn finding(
 
     // One pass for all of them, and the regexes only where a frame may be.
     static TEXTS: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
-        let queries = QUERY_ERRORS.iter().map(|(text, _)| *text);
-        let prints = PRINTS.iter().map(|print| print.near);
         AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostFirst)
-            .build(
-                engines
-                    .chain(SQL_ERRORS.iter().copied())
-                    .chain(queries)
-                    .chain(prints),
-            )
+            .build(texts())
             .expect("valid error texts")
     });
     let sql = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();

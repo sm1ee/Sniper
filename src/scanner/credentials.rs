@@ -15,10 +15,12 @@ use uuid::Uuid;
 use super::{
     contains_ascii_ci, decode_jwt_part, digest, generic_secret_value_looks_like_secret,
     is_api_description, is_binary_body, javascript_or_css_response, make_finding,
-    next_char_boundary, password_value_looks_like_secret, previous_char_boundary, quoted::Answer,
+    next_char_boundary, password_value_looks_like_secret, previous_char_boundary,
+    quoted::Answer,
     request_names, response_mime_essence, secret_candidate_is_masked,
-    secret_candidate_is_placeholder, stands_in_for_a_secret, truncate_evidence, ScannerFinding,
-    Severity, MOST_SEARCHED,
+    secret_candidate_is_placeholder, stands_in_for_a_secret, truncate_evidence,
+    words::{FirstWords, Of},
+    ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::TransactionRecord;
 use crate::recon_sources::entity_decode;
@@ -63,60 +65,60 @@ const PASSWORDS: &[&str] = &[
 const MOST: usize = 5;
 
 /// What may have one of these, in the order of the numbers in `check`.
-static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    AhoCorasick::new([
-        // 0..6: the end of a setting's name.
-        "Secret",
-        "SECRET",
-        "_secret",
-        "PrivateKey",
-        "PRIVATE_KEY",
-        "private_key",
-        // 6..10: `"role":"service_role"` in Base64, wherever it begins, and
-        // the issuer that Supabase puts first.
-        "yb2xlIjoic2VydmljZV9yb2xl",
-        "cm9sZSI6InNlcnZpY2Vfcm9sZ",
-        "JvbGUiOiJzZXJ2aWNlX3JvbGU",
-        "eyJpc3MiOiJzdXBhYmFz",
-        // 10..12
-        "Basic ",
-        "btoa(",
-        // 12..23
-        "$2a$",
-        "$2b$",
-        "$2y$",
-        "$argon2",
-        "pbkdf2",
-        "scrypt:",
-        "$P$B",
-        "Hash\"",
-        "_hash\"",
-        "Digest\"",
-        "_digest\"",
-        // 23
-        "\"kty\"",
-        // 24: `-----BEGIN `.
-        "LS0tLS1CRUdJTi",
-        // 25..36: what a program takes a password with.
-        "docker login",
-        "--pass",
-        "sshpass",
-        "mysql",
-        "sqlplus",
-        "redis-cli",
-        "PGPASSWORD=",
-        "curl ",
-        "/user:",
-        "smbclient",
-        "ldapsearch",
-        // 36..40: the name of a setting beside its value.
-        "\"value\"",
-        "\"val\"",
-        "Value\"",
-        "_value\"",
-    ])
-    .expect("valid signs")
-});
+pub(super) const SIGNS: &[&str] = &[
+    // 0..6: the end of a setting's name.
+    "Secret",
+    "SECRET",
+    "_secret",
+    "PrivateKey",
+    "PRIVATE_KEY",
+    "private_key",
+    // 6..10: `"role":"service_role"` in Base64, wherever it begins, and
+    // the issuer that Supabase puts first.
+    "yb2xlIjoic2VydmljZV9yb2xl",
+    "cm9sZSI6InNlcnZpY2Vfcm9sZ",
+    "JvbGUiOiJzZXJ2aWNlX3JvbGU",
+    "eyJpc3MiOiJzdXBhYmFz",
+    // 10..12
+    "Basic ",
+    "btoa(",
+    // 12..23
+    "$2a$",
+    "$2b$",
+    "$2y$",
+    "$argon2",
+    "pbkdf2",
+    "scrypt:",
+    "$P$B",
+    "Hash\"",
+    "_hash\"",
+    "Digest\"",
+    "_digest\"",
+    // 23
+    "\"kty\"",
+    // 24: `-----BEGIN `.
+    "LS0tLS1CRUdJTi",
+    // 25..36: what a program takes a password with.
+    "docker login",
+    "--pass",
+    "sshpass",
+    "mysql",
+    "sqlplus",
+    "redis-cli",
+    "PGPASSWORD=",
+    "curl ",
+    "/user:",
+    "smbclient",
+    "ldapsearch",
+    // 36..40: the name of a setting beside its value.
+    "\"value\"",
+    "\"val\"",
+    "Value\"",
+    "_value\"",
+];
+
+/// What names a password in XML and in a form.
+pub(super) const PASSWORD_NAMES: &[&str] = &["pass", "password", "passwd", "pwd"];
 
 static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\bauthorization\\*["']?\]?\s*[:=,]\s*\\*["'`]Basic ([A-Za-z0-9+/]{8,200}={0,2})\\*["'`]"#)
@@ -736,7 +738,11 @@ pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
     found
 }
 
-pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+pub(super) fn check(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let Some(response) = &record.response else {
         return;
     };
@@ -747,15 +753,9 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     let essence = response_mime_essence(response);
     let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
     let json = body.trim_start().starts_with(['{', '[']) && !page;
-    let (mut settings, mut seen) = (Vec::new(), [false; 40]);
-    for sign in SIGNS.find_iter(body) {
-        let which = sign.pattern().as_usize();
-        seen[which] = true;
-        if which < 6 && settings.len() < 500 {
-            settings.push(sign.range());
-        }
-    }
-    let any = |range: Range<usize>| seen[range].contains(&true);
+    static SETTINGS: LazyLock<AhoCorasick> =
+        LazyLock::new(|| AhoCorasick::new(&SIGNS[..6]).expect("valid signs"));
+    let any = |range: Range<usize>| words.which(Of::Credentials)[range].contains(&true);
     let from = findings.len();
     // What a manual shows is made up.
     let answer = Answer::new(record, response);
@@ -763,7 +763,8 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
     if json && is_api_description(body) {
         return;
     }
-    for sign in settings {
+    let settings = any(0..6).then(|| SETTINGS.find_iter(body).take(500));
+    for sign in settings.into_iter().flatten().map(|it| it.range()) {
         findings.extend(
             secret_setting(record, body, sign)
                 .filter(|(_, at)| !shown(*at))
@@ -783,7 +784,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         findings.extend(private_jwk(record, body, &shown));
     }
     if !page {
-        findings.extend(password_of_a_file(record, body, &answer));
+        findings.extend(password_of_a_file(record, body, &answer, words));
     }
     if any(3..4) && !page {
         findings.extend(vpn_key(record, body, &answer));
@@ -801,7 +802,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         findings.extend(password_beside_its_name(record, body, &answer));
     }
     if page {
-        findings.extend(password_of_a_form(record, body, &shown));
+        findings.extend(password_of_a_form(record, body, &shown, words));
     }
     let mut listed: Vec<String> = Vec::new();
     let mut at = 0;
@@ -897,6 +898,7 @@ fn password_of_a_file(
     record: &TransactionRecord,
     body: &str,
     answer: &Answer,
+    words: &FirstWords,
 ) -> Option<ScannerFinding> {
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)[\w.:-]*(?:passphrase|passw(?:or)?d|pwd)").expect("valid name")
@@ -910,7 +912,7 @@ fn password_of_a_file(
         is_a_password(value) && !request_names(record, value, &mut left)
     };
     if starts.starts_with('<') {
-        if !["pass", "pwd"].iter().any(|it| contains_ascii_ci(body, it)) {
+        if !words.has(Of::PasswordNames) {
             return None;
         }
         let is_open = |at: usize, open: &str, close: &str| {
@@ -1099,14 +1101,13 @@ fn password_of_a_form(
     record: &TransactionRecord,
     body: &str,
     shown: &dyn Fn(usize) -> bool,
+    words: &FirstWords,
 ) -> Option<ScannerFinding> {
     static OF_DOMINO: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\((?:G[A-Za-z0-9+/]{19}|[0-9A-F]{32})\)$").expect("valid hash")
     });
-    if !["password", "passwd", "pwd"]
-        .iter()
-        .any(|it| contains_ascii_ci(body, it))
-    {
+    // Each but `pass`.
+    if !words.which(Of::PasswordNames)[1..].contains(&true) {
         return None;
     }
     let mut left = MOST_SEARCHED;

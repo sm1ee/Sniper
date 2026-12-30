@@ -16,7 +16,9 @@ use super::{
     request_has_auth_cookie, response_mime_essence, response_sets_auth_cookie,
     should_ignore_structured_email,
     source_code::{brought_by, file_name, files_asked},
-    truncate_evidence, AnswerAsJson, Late, ScannerFinding, Severity,
+    truncate_evidence,
+    words::{FirstWords, Of},
+    AnswerAsJson, Late, ScannerFinding, Severity,
 };
 use crate::{
     model::{MessageRecord, TransactionRecord},
@@ -1000,14 +1002,27 @@ fn left_behind(record: &TransactionRecord, response: &MessageRecord) -> Option<S
     ))
 }
 
+/// What each endpoint of `FOR_DEVELOPERS` needs near its form.
+pub(super) fn near_developers() -> impl Iterator<Item = &'static str> {
+    FOR_DEVELOPERS.iter().map(|(near, ..)| *near)
+}
+
 /// An endpoint of `FOR_DEVELOPERS`.
-fn for_developers(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
+fn for_developers(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    words: &FirstWords,
+) -> Option<ScannerFinding> {
     static RULES: LazyLock<(AhoCorasick, Vec<Late<bytes::Regex>>)> = LazyLock::new(|| {
-        let near = FOR_DEVELOPERS.iter().map(|(near, ..)| *near);
         let forms = FOR_DEVELOPERS.iter().map(|it| late(it.1.to_string()));
-        (AhoCorasick::new(near).expect("valid"), forms.collect())
+        let near = AhoCorasick::new(near_developers()).expect("valid");
+        (near, forms.collect())
     });
-    if is_html_page_response(response) || is_kept_for_others(record) {
+    // One in Base64 is read as what it is.
+    if !is_binary_body(response) && !words.has(Of::Developers)
+        || is_html_page_response(response)
+        || is_kept_for_others(record)
+    {
         return None;
     }
     let (near, forms) = &*RULES;
@@ -1035,7 +1050,11 @@ fn for_developers(record: &TransactionRecord, response: &MessageRecord) -> Optio
     ))
 }
 
-pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+pub(super) fn check(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let Some(response) = &record.response else {
         return;
     };
@@ -1051,7 +1070,7 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         } else if is_a_backup(&path.to_ascii_lowercase()) && !is_html_page_response(response) {
             findings.extend(backup(record, path, findings));
         }
-        findings.extend(for_developers(record, response));
+        findings.extend(for_developers(record, response, words));
     }
     if is_binary_body(response) {
         return;

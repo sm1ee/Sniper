@@ -40,10 +40,12 @@ mod sign_in_flow;
 mod signed;
 mod source_code;
 mod unsigned;
+mod words;
 
 pub(crate) use credentials::named;
 use quoted::Answer;
 pub(crate) use source_code::given_to;
+use words::{FirstWords, Of};
 
 /// A pattern of a rule that asks for other words first, built once an answer
 /// has them. All of them together take 50 MB, and most sessions need a few.
@@ -1640,6 +1642,8 @@ fn scan(
 
     let mut findings = Vec::new();
     let json = OnceCell::new();
+    let body = record.response.as_ref();
+    let words = &FirstWords::new(body.map_or("", |it| it.body_preview.as_str()));
 
     if config.is_rule_enabled("jwt") {
         check_jwt(record, &mut findings);
@@ -1651,9 +1655,9 @@ fn scan(
         check_cookie_flags(record, &mut findings);
     }
     if config.is_rule_enabled("disclosure") {
-        check_sensitive_data(record, &mut findings);
-        credentials::check(record, &mut findings);
-        signed::check(record, &mut findings);
+        check_sensitive_data(record, words, &mut findings);
+        credentials::check(record, words, &mut findings);
+        signed::check(record, words, &mut findings);
     }
     if config.is_rule_enabled("cors") {
         check_cors(record, &json, &mut findings);
@@ -1663,19 +1667,19 @@ fn scan(
         check_server_disclosure(record, &mut findings);
     }
     if config.is_rule_enabled("error") {
-        check_error_messages(record, &mut findings);
+        check_error_messages(record, words, &mut findings);
     }
     if config.is_rule_enabled("misconfig") {
         check_security_misconfig(record, &mut findings);
         check_cross_domain_policy(record, &mut findings);
     }
     if config.is_rule_enabled("info") {
-        check_info_disclosure(record, &json, &mut findings);
-        check_exposed_data_files(record, &mut findings);
-        source_code::check(record, &mut findings);
+        check_info_disclosure(record, &json, words, &mut findings);
+        check_exposed_data_files(record, words, &mut findings);
+        source_code::check(record, words, &mut findings);
         check_exposures(record, &mut findings);
         check_actuator(record, &mut findings);
-        served::check(record, &mut findings);
+        served::check(record, words, &mut findings);
     }
     if config.is_rule_enabled("auth") {
         check_auth_issues(record, &mut findings);
@@ -3373,7 +3377,187 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
     found
 }
 
-fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+/// The words that each of the 64 secret patterns, a connection string's password
+/// and an internal IP need, as they are and in any case, with the pattern of each.
+/// Patterns without one (Discord Bot Token, Visa, Mastercard) are looked for by
+/// their bytes, so a body with none of all this runs no pattern.
+struct SensitivePrefilter {
+    exact: (Vec<String>, Vec<usize>),
+    folded: (Vec<String>, Vec<usize>),
+    discord_idx: Option<usize>,
+    visa_idx: Option<usize>,
+    mastercard_idx: Option<usize>,
+    unanchored: Vec<usize>,
+    unicode_ci_fallback: Vec<usize>,
+    total: usize,
+}
+static SENSITIVE_PREFILTER: LazyLock<SensitivePrefilter> = LazyLock::new(|| {
+    let (patterns, _) = secret_patterns();
+    let conn_idx = patterns.len();
+    let ip_idx = patterns.len() + 1;
+    let total = patterns.len() + 2;
+    let mut exact_lits: Vec<String> = Vec::new();
+    let mut exact_owners: Vec<usize> = Vec::new();
+    let mut folded_lits: Vec<String> = Vec::new();
+    let mut folded_owners: Vec<usize> = Vec::new();
+    let mut unanchored: Vec<usize> = Vec::new();
+    let mut unicode_ci_fallback: Vec<usize> = Vec::new();
+    let mut discord_idx = None;
+    let mut visa_idx = None;
+    let mut mastercard_idx = None;
+
+    for (idx, &(pattern, label, _)) in patterns.iter().enumerate() {
+        match label {
+            "Discord Bot Token" => {
+                discord_idx = Some(idx);
+                continue;
+            }
+            "Possible Visa card number" => {
+                visa_idx = Some(idx);
+                continue;
+            }
+            "Possible Mastercard number" => {
+                mastercard_idx = Some(idx);
+                continue;
+            }
+            "AWS Secret Access Key" => {
+                for lit in ["aws_secret", "secretaccesskey"] {
+                    folded_lits.push(lit.to_string());
+                    folded_owners.push(idx);
+                }
+                unicode_ci_fallback.push(idx);
+                continue;
+            }
+            "GitLab Token" => {
+                for lit in [
+                    "glrt-", "glrtr-", "gloas-", "gldt-", "glcbt-", "glptt-", "glft-", "glimt-",
+                    "glagent-", "glwt-", "glsoat-", "glffct-",
+                ] {
+                    exact_lits.push(lit.to_string());
+                    exact_owners.push(idx);
+                }
+                continue;
+            }
+            "API Key/Secret pattern" => {
+                for lit in [
+                    "api_key",
+                    "api-key",
+                    "apikey",
+                    "api_secret",
+                    "api-secret",
+                    "apisecret",
+                ] {
+                    folded_lits.push(lit.to_string());
+                    folded_owners.push(idx);
+                }
+                unicode_ci_fallback.push(idx);
+                continue;
+            }
+            "Password" => {
+                for lit in ["password", "passwd", "pwd"] {
+                    folded_lits.push(lit.to_string());
+                    folded_owners.push(idx);
+                }
+                unicode_ci_fallback.push(idx);
+                continue;
+            }
+            "Secret/Token pattern" => {
+                for lit in [
+                    "secret_key",
+                    "secret-key",
+                    "secretkey",
+                    "client_secret",
+                    "client-secret",
+                    "clientsecret",
+                    "auth_token",
+                    "auth-token",
+                    "authtoken",
+                    "access_token",
+                    "access-token",
+                    "accesstoken",
+                ] {
+                    folded_lits.push(lit.to_string());
+                    folded_owners.push(idx);
+                }
+                unicode_ci_fallback.push(idx);
+                continue;
+            }
+            "Azure Storage/SAS Key" => {
+                for lit in ["accountkey", "sharedaccesskey"] {
+                    folded_lits.push(lit.to_string());
+                    folded_owners.push(idx);
+                }
+                unicode_ci_fallback.push(idx);
+                continue;
+            }
+            "Sensitive file path" => {
+                for lit in [
+                    "/.env",
+                    "/.git",
+                    "/.svn",
+                    "/.htpasswd",
+                    "/.htaccess",
+                    "/.ds_store",
+                    "/.aws/credentials",
+                    "/.npmrc",
+                    "/.dockerenv",
+                ] {
+                    folded_lits.push(lit.to_string());
+                    folded_owners.push(idx);
+                }
+                unicode_ci_fallback.push(idx);
+                continue;
+            }
+            _ => {}
+        }
+        match crate::service_map_servers::extract_required_ascii_literals(pattern) {
+            Some((lits, false, _)) => {
+                for lit in lits {
+                    exact_lits.push(lit);
+                    exact_owners.push(idx);
+                }
+            }
+            Some((lits, true, unicode_fold)) => {
+                for lit in lits {
+                    folded_lits.push(lit);
+                    folded_owners.push(idx);
+                }
+                if unicode_fold {
+                    unicode_ci_fallback.push(idx);
+                }
+            }
+            None => unanchored.push(idx),
+        }
+    }
+    // Connection string password requires `password` or `pwd` (ASCII-CI) AND `;`.
+    for lit in ["password", "pwd"] {
+        folded_lits.push(lit.to_string());
+        folded_owners.push(conn_idx);
+    }
+    unicode_ci_fallback.push(conn_idx);
+    // Internal IP requires `10.`, `172.`, or `192.168.`.
+    for lit in ["10.", "172.", "192.168."] {
+        exact_lits.push(lit.to_string());
+        exact_owners.push(ip_idx);
+    }
+
+    SensitivePrefilter {
+        exact: (exact_lits, exact_owners),
+        folded: (folded_lits, folded_owners),
+        discord_idx,
+        visa_idx,
+        mastercard_idx,
+        unanchored,
+        unicode_ci_fallback,
+        total,
+    }
+});
+
+fn check_sensitive_data(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -3396,205 +3580,14 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     let is_for_a_reader = |at: usize| !script && answer.is_for_a_reader(at);
 
     let (patterns, compiled) = secret_patterns();
-    // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
-    // connection-string password + internal IP. Patterns whose required literal
-    // is not at depth 0 (Discord Bot Token, Visa, Mastercard, Password/API-Key/
-    // Connection-String/Internal-IP alternations) use exact fast byte/literal
-    // prechecks so clean 120KB bodies skip 66 full DFA scans in ~25 µs.
-    struct SensitivePrefilter {
-        exact: (AhoCorasick, Vec<usize>),
-        folded: (AhoCorasick, Vec<usize>),
-        discord_idx: Option<usize>,
-        visa_idx: Option<usize>,
-        mastercard_idx: Option<usize>,
-        unanchored: Vec<usize>,
-        unicode_ci_fallback: Vec<usize>,
-        total: usize,
-    }
-    static SENSITIVE_PREFILTER: LazyLock<SensitivePrefilter> = LazyLock::new(|| {
-        let (patterns, _) = secret_patterns();
-        let conn_idx = patterns.len();
-        let ip_idx = patterns.len() + 1;
-        let total = patterns.len() + 2;
-        let mut exact_lits: Vec<String> = Vec::new();
-        let mut exact_owners: Vec<usize> = Vec::new();
-        let mut folded_lits: Vec<String> = Vec::new();
-        let mut folded_owners: Vec<usize> = Vec::new();
-        let mut unanchored: Vec<usize> = Vec::new();
-        let mut unicode_ci_fallback: Vec<usize> = Vec::new();
-        let mut discord_idx = None;
-        let mut visa_idx = None;
-        let mut mastercard_idx = None;
-
-        for (idx, &(pattern, label, _)) in patterns.iter().enumerate() {
-            match label {
-                "Discord Bot Token" => {
-                    discord_idx = Some(idx);
-                    continue;
-                }
-                "Possible Visa card number" => {
-                    visa_idx = Some(idx);
-                    continue;
-                }
-                "Possible Mastercard number" => {
-                    mastercard_idx = Some(idx);
-                    continue;
-                }
-                "AWS Secret Access Key" => {
-                    for lit in ["aws_secret", "secretaccesskey"] {
-                        folded_lits.push(lit.to_string());
-                        folded_owners.push(idx);
-                    }
-                    unicode_ci_fallback.push(idx);
-                    continue;
-                }
-                "GitLab Token" => {
-                    for lit in [
-                        "glrt-", "glrtr-", "gloas-", "gldt-", "glcbt-", "glptt-", "glft-",
-                        "glimt-", "glagent-", "glwt-", "glsoat-", "glffct-",
-                    ] {
-                        exact_lits.push(lit.to_string());
-                        exact_owners.push(idx);
-                    }
-                    continue;
-                }
-                "API Key/Secret pattern" => {
-                    for lit in [
-                        "api_key",
-                        "api-key",
-                        "apikey",
-                        "api_secret",
-                        "api-secret",
-                        "apisecret",
-                    ] {
-                        folded_lits.push(lit.to_string());
-                        folded_owners.push(idx);
-                    }
-                    unicode_ci_fallback.push(idx);
-                    continue;
-                }
-                "Password" => {
-                    for lit in ["password", "passwd", "pwd"] {
-                        folded_lits.push(lit.to_string());
-                        folded_owners.push(idx);
-                    }
-                    unicode_ci_fallback.push(idx);
-                    continue;
-                }
-                "Secret/Token pattern" => {
-                    for lit in [
-                        "secret_key",
-                        "secret-key",
-                        "secretkey",
-                        "client_secret",
-                        "client-secret",
-                        "clientsecret",
-                        "auth_token",
-                        "auth-token",
-                        "authtoken",
-                        "access_token",
-                        "access-token",
-                        "accesstoken",
-                    ] {
-                        folded_lits.push(lit.to_string());
-                        folded_owners.push(idx);
-                    }
-                    unicode_ci_fallback.push(idx);
-                    continue;
-                }
-                "Azure Storage/SAS Key" => {
-                    for lit in ["accountkey", "sharedaccesskey"] {
-                        folded_lits.push(lit.to_string());
-                        folded_owners.push(idx);
-                    }
-                    unicode_ci_fallback.push(idx);
-                    continue;
-                }
-                "Sensitive file path" => {
-                    for lit in [
-                        "/.env",
-                        "/.git",
-                        "/.svn",
-                        "/.htpasswd",
-                        "/.htaccess",
-                        "/.ds_store",
-                        "/.aws/credentials",
-                        "/.npmrc",
-                        "/.dockerenv",
-                    ] {
-                        folded_lits.push(lit.to_string());
-                        folded_owners.push(idx);
-                    }
-                    unicode_ci_fallback.push(idx);
-                    continue;
-                }
-                _ => {}
-            }
-            match crate::service_map_servers::extract_required_ascii_literals(pattern) {
-                Some((lits, false, _)) => {
-                    for lit in lits {
-                        exact_lits.push(lit);
-                        exact_owners.push(idx);
-                    }
-                }
-                Some((lits, true, unicode_fold)) => {
-                    for lit in lits {
-                        folded_lits.push(lit);
-                        folded_owners.push(idx);
-                    }
-                    if unicode_fold {
-                        unicode_ci_fallback.push(idx);
-                    }
-                }
-                None => unanchored.push(idx),
-            }
-        }
-        // Connection string password requires `password` or `pwd` (ASCII-CI) AND `;`.
-        for lit in ["password", "pwd"] {
-            folded_lits.push(lit.to_string());
-            folded_owners.push(conn_idx);
-        }
-        unicode_ci_fallback.push(conn_idx);
-        // Internal IP requires `10.`, `172.`, or `192.168.`.
-        for lit in ["10.", "172.", "192.168."] {
-            exact_lits.push(lit.to_string());
-            exact_owners.push(ip_idx);
-        }
-
-        let exact_ac = aho_corasick::AhoCorasickBuilder::new()
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(&exact_lits)
-            .expect("valid sensitive exact anchor automaton");
-        let folded_ac = aho_corasick::AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
-            .match_kind(aho_corasick::MatchKind::Standard)
-            .build(&folded_lits)
-            .expect("valid sensitive folded anchor automaton");
-        SensitivePrefilter {
-            exact: (exact_ac, exact_owners),
-            folded: (folded_ac, folded_owners),
-            discord_idx,
-            visa_idx,
-            mastercard_idx,
-            unanchored,
-            unicode_ci_fallback,
-            total,
-        }
-    });
-
     let pf = &*SENSITIVE_PREFILTER;
     let conn_idx = patterns.len();
     let ip_idx = patterns.len() + 1;
     let mut candidate = vec![false; pf.total];
-    if pf.exact.0.is_match(body) {
-        for m in pf.exact.0.find_overlapping_iter(body) {
-            candidate[pf.exact.1[m.pattern().as_usize()]] = true;
-        }
-    }
-    if pf.folded.0.is_match(body) {
-        for m in pf.folded.0.find_overlapping_iter(body) {
-            candidate[pf.folded.1[m.pattern().as_usize()]] = true;
-        }
+    let exact = pf.exact.1.iter().zip(words.which(Of::Secrets));
+    let folded = pf.folded.1.iter().zip(words.which(Of::SecretsInAnyCase));
+    for (&idx, &seen) in exact.chain(folded) {
+        candidate[idx] |= seen;
     }
     // Unicode `(?i)` only folds two non-ASCII code points into ASCII letters:
     // U+017F (`ſ` -> s) and U+212A (`K` -> k). Other non-ASCII text (Hangul,
@@ -3661,7 +3654,8 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     let mut without_target = None;
     let mut token_grant = None;
-    let aws_key = leaks::aws_key(body);
+    let has_one = words.has(Of::AwsKeys);
+    let aws_key = has_one.then(|| leaks::aws_key(body)).flatten();
     // A connection string's password is reported with the string it opens.
     let connections = if candidate[conn_idx] && body.as_bytes().contains(&b';') {
         connection_string_password_matches(body)
@@ -5349,7 +5343,11 @@ fn header_discloses_stack_version(header_name: &str, value: &str) -> bool {
 
 // ── Rule 7: Error Messages ──
 
-fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_error_messages(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -5362,11 +5360,11 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     // Only check 4xx/5xx responses
     let status = record.status.unwrap_or(0);
     let answer = Answer::new(record, response);
-    let shown = failures::finding(record, response, &answer);
+    let shown = failures::finding(record, response, &answer, words);
     if status < 400 {
         match shown {
             Some(shown) => findings.push(shown),
-            None => check_success_error_signatures(record, response, &answer, findings),
+            None => check_success_error_signatures(record, response, &answer, words, findings),
         }
         return;
     }
@@ -5809,9 +5807,18 @@ fn first_of_two<'a>(
     frames.next().map(|_| first)
 }
 
+const DOTNET_LINES: [&str; 5] = [":line ", ".cs:", ".vb:", ".fs:", ".cshtml:"];
+
+/// `stack_trace` finds nothing without one of these, nor `php_error` without one of
+/// the others.
+fn near_a_trace() -> impl Iterator<Item = &'static str> {
+    let files = JAVA_FILES.into_iter().chain(DOTNET_LINES);
+    files.chain(["   at ", "Traceback (most"])
+}
+const PHP_ERRORS: &[&str] = &["</b>:", " on line ", "Stack trace:"];
+
 fn dotnet_frame(body: &str, shows: impl Fn(&regex::Match) -> bool) -> Option<regex::Match<'_>> {
-    let has_a_line = [":line ", ".cs:", ".vb:", ".fs:", ".cshtml:"];
-    let with_its_line = (has_a_line.iter().any(|text| body.contains(text)))
+    let with_its_line = (DOTNET_LINES.iter().any(|text| body.contains(text)))
         .then(|| DOTNET_STACK_FRAME.find_iter(body).find(|m| shows(m)));
     let bare = || {
         let field = DOTNET_TRACE_FIELD.find_iter(body).find(|m| shows(m));
@@ -5829,15 +5836,14 @@ fn check_success_error_signatures(
     record: &TransactionRecord,
     response: &MessageRecord,
     answer: &Answer,
+    words: &FirstWords,
     findings: &mut Vec<ScannerFinding>,
 ) {
-    if is_binary_body(response) || answer.is_of_others() {
+    let may_be_php = words.has(Of::PhpErrors);
+    if is_binary_body(response) || !(may_be_php || words.has(Of::Traces)) || answer.is_of_others() {
         return;
     }
     let body = &response.body_preview;
-    if body.is_empty() {
-        return;
-    }
     let mut push = |title: &str, start: usize, len: usize| {
         let (severity, note) = match answer.is_in_doubt(start) {
             true => (Severity::Low, failures::IN_DOUBT),
@@ -5858,8 +5864,12 @@ fn check_success_error_signatures(
         findings.push(finding);
     };
     let shows = |m: &regex::Match| !answer.is_quoted_or_data(m.range());
-    if let Some(error) = php_error(record, response, answer) {
+    let php = may_be_php.then(|| php_error(record, response, answer));
+    if let Some(error) = php.flatten() {
         findings.push(error);
+        return;
+    }
+    if !words.has(Of::Traces) {
         return;
     }
     let mut around = None;
@@ -6718,9 +6728,24 @@ fn is_directory_listing(body: &str) -> bool {
 /// How the listing of Express begins.
 const SERVE_INDEX: &str = "<title>listing directory /";
 
+/// The marks of a directory listing, and of a WSDL from the eighth on.
+const INFO_MARKERS: &[&str] = &[
+    "index of /",
+    "directory listing for",
+    // IIS names neither.
+    "</h1><hr>",
+    SERVE_INDEX,
+    "\", \"mtime\":\"",
+    "\",\"mod_time\":\"",
+    "<list>",
+    "<wsdl:definitions",
+    "<definitions",
+];
+
 fn check_info_disclosure(
     record: &TransactionRecord,
     json: &AnswerAsJson,
+    words: &FirstWords,
     findings: &mut Vec<ScannerFinding>,
 ) {
     let response = match &record.response {
@@ -6739,38 +6764,9 @@ fn check_info_disclosure(
         return;
     }
 
-    // Single Teddy-SIMD ASCII-CI check for directory listing and WSDL markers.
-    static INFO_MARKERS: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        aho_corasick::AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
-            .build([
-                "index of /",
-                "directory listing for",
-                // IIS names neither.
-                "</h1><hr>",
-                SERVE_INDEX,
-                "\", \"mtime\":\"",
-                "\",\"mod_time\":\"",
-                "<list>",
-                "<wsdl:definitions",
-                "<definitions",
-            ])
-            .expect("valid info-disclosure marker automaton")
-    });
-    let mut may_dir_listing = false;
-    let mut may_wsdl = false;
-    if INFO_MARKERS.is_match(body) {
-        for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 7 {
-                may_dir_listing = true;
-            } else {
-                may_wsdl = true;
-            }
-            if may_dir_listing && may_wsdl {
-                break;
-            }
-        }
-    }
+    let (listing, wsdl) = words.which(Of::Info).split_at(7);
+    let may_dir_listing = listing.contains(&true);
+    let may_wsdl = wsdl.contains(&true);
 
     if may_dir_listing && is_directory_listing(body) {
         findings.push(make_finding(
@@ -7448,7 +7444,23 @@ static LOG_LINE: LazyLock<Regex> = LazyLock::new(|| {
 
 const DATA_FILE_HEAD_BYTES: usize = 4 * 1024;
 
-fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+/// Each regex of `check_exposed_data_files` needs one of these literals: a dump
+/// header starts with `--`, a hash line holds `:$` or `:{SHA}`, and a listing names
+/// its format.
+const DATA_FILES: &[&str] = &[
+    "--",
+    ":$",
+    ":{SHA}",
+    "<ListBucketResult",
+    "<EnumerationResults",
+    "storage#objects",
+];
+
+fn check_exposed_data_files(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let Some(response) = &record.response else {
         return;
     };
@@ -7470,30 +7482,9 @@ fn check_exposed_data_files(record: &TransactionRecord, findings: &mut Vec<Scann
     // A page about databases or storage quotes a dump's header or bucket XML
     // in its text; the files and bucket listings themselves are served as data.
     if !is_html_page_response(response) {
-        static DATA_FILE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-            AhoCorasick::new([
-                "--",
-                ":$",
-                ":{SHA}",
-                "<ListBucketResult",
-                "<EnumerationResults",
-                "storage#objects",
-            ])
-            .expect("valid data-file prefilter")
-        });
-        // Each regex below needs one of these literals: a dump header starts
-        // with `--`, a hash line holds `:$` or `:{SHA}`, and a listing names
-        // its format. A head with none of them skips that regex.
-        let mut may_dump = false;
-        let mut may_hash = false;
-        let mut may_bucket = false;
-        for m in DATA_FILE_PREFILTER.find_iter(head) {
-            match m.pattern().as_usize() {
-                0 => may_dump = true,
-                1 | 2 => may_hash = true,
-                _ => may_bucket = true,
-            }
-        }
+        let has = words.which(Of::DataFiles);
+        let (may_dump, may_hash) = (has[0], has[1] || has[2]);
+        let may_bucket = has[3..].contains(&true);
         if may_dump {
             if let Some(m) = DATABASE_DUMP
                 .find(head)

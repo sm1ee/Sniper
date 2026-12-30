@@ -5,12 +5,13 @@
 
 use std::{ops::Range, sync::LazyLock};
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 
 use super::{
     failures::{DATABASE, PHP_ERROR, TEMPLATE},
     host_is_loopback, is_html_page_response, javascript_or_css_response, next_char_boundary,
     quoted::Answer,
+    words::{FirstWords, Of},
     Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
@@ -681,11 +682,19 @@ static PAGES: &[Page] = &[
     ),
 ];
 
+/// The first mark of each page that an answer can be that succeeded. Nearly every
+/// one has none of them.
+pub(super) fn of_a_fine_page() -> impl Iterator<Item = &'static str> {
+    let fine = PAGES.iter().filter(|page| page.when != Failed);
+    fine.map(|page| page.marks[0])
+}
+
 /// The gravest page that the answer is, and its mark there.
 pub(super) fn find(
     record: &TransactionRecord,
     response: &MessageRecord,
     answer: &Answer,
+    words: &FirstWords,
 ) -> Option<(&'static Page, Range<usize>)> {
     let body = &response.body_preview;
     if !is_html_page_response(response) {
@@ -699,17 +708,8 @@ pub(super) fn find(
         let all = AhoCorasick::new(&marks).expect("valid marks of debug pages");
         (marks, all)
     });
-    // Nearly every page is one that succeeded and has none of its marks. This
-    // search skips through it.
-    static MAY_BE: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        let fine = PAGES.iter().filter(|page| page.when != Failed);
-        AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostFirst)
-            .build(fine.map(|page| page.marks[0]))
-            .expect("valid marks of debug pages")
-    });
     let failed = record.status.unwrap_or(0) >= 400;
-    if !failed && !MAY_BE.is_match(body) {
+    if !failed && !words.has(Of::DebugPages) {
         return None;
     }
     let mut places: Vec<Option<usize>> = vec![None; MARKS.0.len()];
@@ -1019,7 +1019,13 @@ mod tests {
         local.host = "localhost:5173".into();
         let response = local.response.clone().unwrap();
         let answer = Answer::new(&local, &response);
-        assert!(find(&local, &response, &answer).is_none());
+        assert!(find(
+            &local,
+            &response,
+            &answer,
+            &FirstWords::new(&response.body_preview)
+        )
+        .is_none());
     }
 
     #[test]

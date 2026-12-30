@@ -16,7 +16,9 @@ use super::{
     quoted::{is_kept_for_others, Answer},
     response_can_contain_html_comments, response_mime_essence,
     returned_input::values,
-    served, truncate_evidence, FindingLocation, Late, ScannerFinding, Severity,
+    served, truncate_evidence,
+    words::{FirstWords, Of},
+    FindingLocation, Late, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -1002,7 +1004,14 @@ fn is_the_answer(record: &TransactionRecord, body: &str, at: usize) -> bool {
 /// sentence about a script asks for none.
 const A_SCRIPT: &str = r"(?i)^\S*(?:\.\.[/\\]|php://|\.(?:php\d?|phtml|inc|jspx?|aspx?|as[chm]x|asa|cshtml|cf[mc]|erb|config)\b)";
 
-pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+/// Every pattern of `SOURCE_CODE` starts with one of these, in any case.
+pub(super) const SIGNS: &[&str] = &["<?", "<%", "<jsp:", "<c:", "<cf", "&lt;?"];
+
+pub(super) fn check(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let Some(response) = &record.response else {
         return;
     };
@@ -1110,12 +1119,6 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         finding.location = Some(line_of_body(record, body[..start].matches('\n').count()));
         findings.push(finding);
     };
-    static SOURCE_CODE_PREFILTER: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        aho_corasick::AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
-            .build(["<?", "<%", "<jsp:", "<c:", "<cf", "&lt;?"])
-            .expect("valid source-code prefilter")
-    });
     // What is not the server's own code. An editor in a page, such as a
     // CMS's theme editor, holds the code it edits in a textarea; inline
     // scripts and SSR JSON payloads carry code-like strings as client data;
@@ -1127,11 +1130,10 @@ pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFindin
         !answer.is_quoted(start..start + code.len())
             && (asked.is_some() || !answer.is_in_a_sample(start))
     };
-    // Every SOURCE_CODE pattern starts with one of the prefilter's literals
-    // and every SERVER_SIDE_INCLUDE with `<!--`: a body without them skips
-    // the regexes.
+    // Every SERVER_SIDE_INCLUDE starts with `<!--`: a body without that and without
+    // `SIGNS` skips the regexes.
     let mut code = None;
-    if SOURCE_CODE_PREFILTER.is_match(body) {
+    if words.has(Of::SourceCode) {
         code = SOURCE_CODE.iter().find_map(|(language, pattern)| {
             let mut signs = pattern.find_iter(body);
             let sign = signs.find(|m| match *language {
