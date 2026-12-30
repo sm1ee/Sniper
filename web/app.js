@@ -43319,10 +43319,13 @@ function updateCodePaneCM(key, container, text, options = {}) {
   }
   // Raw and Pretty of one draft are no edit. With nothing to undo before it, the
   // switch would be what Undo takes back, and what there is to redo would go.
+  // The way back from a look at the other brings back the history as it was.
   const now = editable && previous?._editable && previous.view.state;
-  const isOnlyLaidOut = now && lineEndings.text(now) !== (text || "")
-    && (laidOutDraft.at(now) ?? lineEndings.text(now)) === (laidOutDraft.of(text) ?? text)
-    && !CM.undo({ state: now, dispatch() {} });
+  const isLaidOutAnew = now && previous._owner === options.owner && lineEndings.text(now) !== (text || "")
+    && (laidOutDraft.at(now) ?? lineEndings.text(now)) === (laidOutDraft.of(text) ?? text);
+  const looked = isLaidOutAnew && previous._looked?.doc === now.doc && previous._looked;
+  if (looked) suspendedEditableState = looked;
+  const isOnlyLaidOut = isLaidOutAnew && (looked || !CM.undo({ state: now, dispatch() {} }));
   // Undo history belongs to one document owner. Tab/session replacement must
   // retire it even when the new document has the same text or persisted ID.
   if (_cmViews[key] && (_cmViews[key]._hlMode !== mode || !!_cmViews[key]._editable !== editable
@@ -43366,6 +43369,9 @@ function updateCodePaneCM(key, container, text, options = {}) {
   }
   if (!options.again) cv.setContent(text || "");
   else if (cv.getText() !== (text || "")) cv.setContentPreservingSelection(text);
+  if (isLaidOutAnew && cv === previous) {
+    cv._looked = { state: now, mode, onChange: cv._onChange, wired: cv._onChangeWired, doc: cv.view.state.doc };
+  }
 
   // Preserve the same literal query used while typing, including whitespace.
   const query = options.search || "";

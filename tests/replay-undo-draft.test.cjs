@@ -3,13 +3,17 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const vm = require("node:vm");
-const { editorFixture, source } = require("./replay-editor-fixture.cjs");
+const { editorFixture, source, CM } = require("./replay-editor-fixture.cjs");
 
 const JSON_BODY = '{"total":3000,"note":"new","a":[1]}';
 const FORM = "a=1&total=3000&note=new";
 const PARTS = '--b\r\nContent-Disposition: form-data; name="total"\r\n\r\n3000\r\n--b--\r\n';
 const request = (type, body, length = body.length) =>
   `PATCH /api/orders/3 HTTP/1.1\r\nHost: example.com\r\nContent-Type: ${type}\r\nContent-Length: ${length}\r\n\r\n${body}`;
+
+// The history joins two changes that come within half a second.
+let time = Date.now();
+CM.EditorState.create.constructor("return Date")().now = () => time;
 
 function open(text, { view = "pretty", auto = true } = {}) {
   const f = editorFixture(), byId = f.document.getElementById;
@@ -18,12 +22,11 @@ function open(text, { view = "pretty", auto = true } = {}) {
   f.a.requestText = text;
   f.render();
   // A second passes between two edits, or the history takes them for one.
-  let now = Date.now();
   f.type = (after, insert) => {
-    const { view } = f.cv(), { time } = view.state.update({}).constructor;
+    time += 1000;
     const at = f.cv().getContent().indexOf(after) + after.length;
     assert.ok(at >= after.length, `${after} is in the editor`);
-    view.dispatch({ changes: { from: at, insert }, userEvent: "input.type", annotations: time.of(now += 1000) });
+    f.cv().view.dispatch({ changes: { from: at, insert }, userEvent: "input.type" });
   };
   return f;
 }
@@ -109,6 +112,45 @@ test("a switch between Raw and Pretty is nothing to undo, and leaves what there 
     assert.equal(f.a.requestText, captured);
     assert.equal(f.redo(), true);
     assert.equal(f.a.requestText, edited);
+  }
+});
+
+// A person looks for longer than the history joins two changes.
+test("a look at the other view and back leaves each edit one step to undo and to redo", () => {
+  for (const [from, to] of [["raw", "pretty"], ["pretty", "raw"]]) {
+    const captured = request("application/json", JSON_BODY), f = open(captured, { view: from });
+    const drafts = [captured];
+    const look = () => {
+      for (const view of [to, from]) {
+        time += 2000;
+        f.state.replayMessageViews.request = view;
+        f.context.renderReplayViewContent("request");
+        assert.equal(f.a.requestText, drafts.at(-1));
+      }
+      time += 2000;
+    };
+    for (const insert of ["9", "88"]) {
+      f.type("3000", insert);
+      drafts.push(f.a.requestText);
+      look(); look();
+    }
+    const shown = f.cv().getText();
+    for (const draft of [drafts[1], captured]) {
+      assert.equal(f.undo(), true);
+      assert.equal(f.a.requestText, draft, from);
+    }
+    assert.equal(f.undo(), false);
+    for (const draft of drafts.slice(1)) {
+      assert.equal(f.redo(), true);
+      assert.equal(f.a.requestText, draft, from);
+    }
+    assert.equal(f.redo(), false);
+    assert.equal(f.cv().getText(), shown);
+    // What was undone is there to redo after a look as well.
+    f.undo();
+    drafts.pop();
+    look();
+    assert.equal(f.redo(), true);
   }
 });
 
