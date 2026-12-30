@@ -7,7 +7,7 @@ use super::super::{
         tests::App,
         Going,
     },
-    tests::{escaped, listed, page, says_of, serve, status, Page},
+    tests::{escaped, leads, listed, page, says_of, serve, status, Page},
     *,
 };
 use crate::model::MessageRecord;
@@ -394,4 +394,47 @@ async fn another_status_tells_whatever_else_changes_in_the_page() {
     })
     .await;
     assert_eq!(all, [SEEDS as usize, 0, 0]);
+}
+
+/// Three shoes out of nine, as a page has them that found nothing.
+fn others(any: &mut StdRng) -> String {
+    let its = rand::seq::index::sample(any, 9, 3).into_iter();
+    its.map(|it| format!("<li>{}</li>", letters(it * 71)))
+        .collect()
+}
+
+// "Nothing reacted" to a quote that is a 500 each time: the page of the request holds still,
+// so nothing has learned that the one for letters does not.
+#[tokio::test]
+async fn an_empty_page_that_changes_by_itself_hides_no_error() {
+    type Search = fn(&mut StdRng, &str, bool) -> Response;
+    let searches: [(&str, Search); 4] = [
+        ("a page with other shoes", |any, q, reads| match q {
+            "shoe" => shown(q, reads, ""),
+            _ if reads && q.matches('\'').count() % 2 == 1 => status(500, "Oops"),
+            _ => page(format!("<h1>0 results</h1><ul>{}</ul>", others(any))),
+        }),
+        ("the same with 404", |any, q, reads| match q {
+            "shoe" => shown(q, reads, ""),
+            _ if reads && q.matches('\'').count() % 2 == 1 => status(500, "Oops"),
+            _ => status(404, &format!("<h1>Not found</h1>{}", others(any))),
+        }),
+        ("JSON with suggestions", |any, q, reads| match q {
+            "shoe" => found(q, reads, json!(null)),
+            _ if reads && q.matches('\'').count() % 2 == 1 => status(500, "Oops"),
+            _ => Json(json!({ "shoes": [], "try": others(any) })).into_response(),
+        }),
+        // A failed query has the status of a wrong name here, and still pages tell.
+        ("a sign-in", |_, q, reads| match q {
+            "shoe" => leads("/account"),
+            _ if reads && q.matches('\'').count() % 2 == 1 => page("Try again later".into()),
+            _ => page("Wrong user name or password".into()),
+        }),
+    ];
+    for (what, search) in searches {
+        let all = over(SEEDS, move |any, q, _| search(any, q, true)).await;
+        assert_eq!(all, [SEEDS as usize, 0, 0], "{what}");
+        let [reacts, ..] = over(SEEDS, move |any, q, _| search(any, q, false)).await;
+        assert_eq!(reacts, 0, "{what}, with a right server");
+    }
 }

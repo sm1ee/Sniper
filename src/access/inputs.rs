@@ -1875,6 +1875,11 @@ impl Run {
         }
         Ok(match self.plain(asked).await? {
             Some(plain) => {
+                // Nobody asked twice for the page that letters get, so it can change by
+                // itself although that of the request does not.
+                if answer.status != asked.base.status && answer.status != plain.status {
+                    self.asker.by_status = Some(MOVES);
+                }
                 let like = self.asker.alike_but(&plain, answer, echo, with_word);
                 like.await == Some(false)
             }
