@@ -1592,6 +1592,8 @@ Check the owner.
             "login;pwd_hash;role\nann;«made up»;admin",
             r#"[{"name":"DB_HOST","value":"db01"},{"name":"DB_PASS","value":"«kettle»"},{"value":"«a \"b»","type":"plain","key":"JWT_SECRET"},{"id":"token","value":""}]"#,
             "The password is wrong.\nThe token: see below\nA key and a secret",
+            // The three that `fetch` takes are no secret, and the rest of a page has them.
+            "// include\nfetch('/me',{credentials:'include'});fetch('/a',{ \"credentials\": \"same-origin\" });\nfetch('/b',{credentials:`omit`,password:'«omit»'});a({credentials:'«include-9»'})",
         ] {
             let mut parts = page.split(['«', '»']).enumerate();
             let shown = parts.clone().map(|(at, part)| if at % 2 == 1 { "[hidden]" } else { part });

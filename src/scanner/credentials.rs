@@ -22,6 +22,7 @@ use super::{
     words::{FirstWords, Of},
     ScannerFinding, Severity, MOST_SEARCHED,
 };
+use crate::agent::hidden::OF_FETCH;
 use crate::model::TransactionRecord;
 use crate::recon_sources::entity_decode;
 
@@ -735,6 +736,10 @@ pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
     found.extend(beside.filter_map(|name| value_beside(text, name.range())));
     found.extend(secret_fields(text));
     found.extend(secret_cells(text));
+    found.retain(|at| {
+        let before = text[..at.start].trim_end_matches(|it: char| !it.is_ascii_alphanumeric());
+        !(OF_FETCH.contains(&&text[at.clone()]) && before.ends_with("credentials"))
+    });
     found
 }
 
