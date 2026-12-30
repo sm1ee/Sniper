@@ -533,7 +533,7 @@ pub(super) fn leads_elsewhere(record: &TransactionRecord) -> Option<ScannerFindi
                 record,
                 Severity::Medium,
                 "auth",
-                "Possible open redirect",
+                super::OPEN_REDIRECT,
                 format!(
                     "The query names an address of another site in '{}', and the page goes there \
                      by itself.",

@@ -996,6 +996,75 @@ async fn what_reaches_nothing_costs_nothing_more() {
     assert_eq!(counts, all);
 }
 
+/// The passive scan leaves such rows to the check, so its answer is all there is of it.
+#[tokio::test]
+async fn what_came_once_is_told_with_its_request() {
+    static LED: AtomicBool = AtomicBool::new(false);
+    fn is_the_first(is_it: bool) -> bool {
+        is_it && !LED.swap(true, Ordering::SeqCst)
+    }
+    let cases: [(&str, Page, &str); 4] = [
+        (
+            "/go?q=/account",
+            |q, _| leads(if q.starts_with('/') || is_the_first(true) { q } else { "/" }),
+            "https://HOST/ sent a browser to https://HOST/ once: its answers do not agree",
+        ),
+        // The server has enough of it, and the check ends.
+        (
+            "/go?q=/account",
+            |q, _| match q.contains("example") && !is_the_first(true) {
+                true => status(429, "Slow down"),
+                false => leads(q),
+            },
+            "https://HOST/ sent a browser to https://HOST/ once: the check ended before it was sure",
+        ),
+        (
+            "/file?q=invoice.pdf",
+            |q, _| match q.contains("etc/passwd") && !is_the_first(true) {
+                true => status(404, "nothing"),
+                false => open(&below(q), false),
+            },
+            "../ gave root:x:0:0:root:/root:/bin/bash once: its answers do not agree",
+        ),
+        (
+            "/x?q=lang-en",
+            |q, _| match q.split_once("\r\n").filter(|_| is_the_first(true)) {
+                Some((q, more)) => {
+                    let (name, value) = more.split_once(": ").unwrap();
+                    let headers = [("x-lang", q.to_string()), (name, value.to_string())];
+                    (axum::response::AppendHeaders(headers), "Hello").into_response()
+                }
+                None => {
+                    let q = q.replace(char::is_control, "");
+                    ([("x-lang", q)], "Hello").into_response()
+                }
+            },
+            "%0D%0AHEADER: 1 came back as a header once: its answers do not agree",
+        ),
+    ];
+    for (path, shop, says) in cases {
+        LED.store(false, Ordering::SeqCst);
+        let app = serve(shop).await;
+        let id = browsed(&app, path, shop).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        let value = &answer["values"][0];
+        let made_up = Regex::new(r"k[0-9a-f]{15}\.example\.com").unwrap();
+        let told = value["says"].as_str().unwrap_or_default();
+        let told = made_up.replace_all(told, "HOST").into_owned();
+        let header = Regex::new(r"x-k[0-9a-f]{15}").unwrap();
+        assert_eq!(header.replace_all(&told, "HEADER"), says, "{answer}");
+        let all = answer["says"].as_str().unwrap();
+        assert!(all.contains(value["says"].as_str().unwrap()), "{answer}");
+        assert_eq!(value["came"], "unclear", "{answer}");
+        // The row that shows it, and nothing is written in doubt.
+        let row = value["request"].as_str().expect(says).parse().unwrap();
+        let row = app.session.store.get(row).await.unwrap();
+        assert_eq!(value["number"], row.sequence, "{answer}");
+        assert_ne!(row.path, path);
+        assert!(listed(&app).await.is_empty(), "{answer}");
+    }
+}
+
 /// The passive scan sees the same in the rows of the check and of a Retest, and
 /// says nothing more of it. What the person sends it tells.
 #[tokio::test(flavor = "multi_thread")]

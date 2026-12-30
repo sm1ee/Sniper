@@ -72,6 +72,8 @@ pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
+pub(crate) const OPEN_REDIRECT: &str = "Possible open redirect";
+
 /// What Check inputs proves with a control, and has a finding of its own for, or
 /// what an address that it made up looks like.
 pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding, record: &TransactionRecord) -> bool {
@@ -81,7 +83,7 @@ pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding, record: &Transaction
         | "win.ini in response"
         | source_code::SYSTEM_FILE
         | "Credentials in URL" => true,
-        "Possible open redirect" => leads_to_made_up_site(record),
+        OPEN_REDIRECT => leads_to_made_up_site(record),
         _ => false,
     };
     is_its_own && finding.rule_id.is_empty()
@@ -847,10 +849,10 @@ impl ScannerStore {
 
     /// The requests that Check inputs has findings of. The live scan asks for them,
     /// and a list can have 20,000 findings, too many to copy for a row.
-    pub(crate) async fn requests_of_inputs(&self) -> Vec<Uuid> {
+    pub(crate) async fn requests_of_inputs(&self) -> Vec<(Uuid, String)> {
         let entries = self.entries.read().await;
         let its = entries.iter().filter(|it| it.category == INPUTS);
-        its.map(|it| it.record_id).collect()
+        its.map(|it| (it.record_id, it.title.clone())).collect()
     }
 }
 
@@ -1106,7 +1108,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         (returned_input::CATEGORY, title) if script_flows::TITLES.contains(&title) => {
             finding.evidence.clone()
         }
-        ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
+        ("auth", OPEN_REDIRECT) | (returned_input::CATEGORY, _) => endpoint(),
         // A public policy is an endpoint's own mistake. A missing one is the
         // host's, as a missing security header is: an API has hundreds of
         // endpoints and one cache policy.
@@ -8058,7 +8060,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                                 record,
                                 Severity::Medium,
                                 "auth",
-                                "Possible open redirect",
+                                OPEN_REDIRECT,
                                 format!("Redirect to external URL based on user-controlled parameter. Query contains '{param}' and Location points to a different host."),
                                 format!("Location: {}", truncate_evidence(loc, 80)),
                             ));

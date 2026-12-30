@@ -1309,7 +1309,7 @@ async fn nothing_is_written_in_doubt() {
                 }
                 answer
             },
-            "1 value unclear: its answers do not agree.",
+            "1 value unclear: %0D%0Ax-NAME: 1 came back as a header once: its answers do not agree.",
         ),
         // Whoever asks next gets what the one before was sent to.
         (
@@ -1322,12 +1322,14 @@ async fn nothing_is_written_in_doubt() {
                     false => leads("/account"),
                 }
             },
-            "1 value unclear: its answers do not agree.",
+            "1 value unclear: https://NAME.example.com/ sent a browser to https://NAME.example.com/ once: its answers do not agree.",
         ),
     ];
+    let at_random = Regex::new("k[0-9a-f]{15}").unwrap();
     for (what, path, page, expected) in cases {
         let app = serve(page).await;
         let (told, reacted) = says_of(&app, browsed(&app, path, page).await).await;
+        let told = at_random.replace_all(&told, "NAME");
         assert!(reacted.is_empty(), "{what}: {reacted:?}");
         assert_eq!(told, expected, "{what}");
         assert!(listed(&app).await.is_empty(), "{what}");

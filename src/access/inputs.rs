@@ -47,7 +47,7 @@ use crate::{
     response_changes::{compare, is_random, members, text, Change, Stopped},
     scanner::{
         is_proved_by_inputs, percent_decode, returned_input, ScannerFinding, Severity,
-        AGENT_RULE_PREFIX, INPUTS,
+        AGENT_RULE_PREFIX, INPUTS, OPEN_REDIRECT,
     },
     scope::is_host_in_scope,
     service_map::path_group,
@@ -1029,6 +1029,8 @@ enum Judged {
     /// It is worth to know, and no fault by itself: the words, and the answer.
     Told(String, Answer),
     Unclear(String),
+    /// Unclear as well, with the answer that a person can look at.
+    Once(String, Answer),
 }
 
 /// What two signs beside each other came to.
@@ -1054,6 +1056,8 @@ pub(super) const MOVES: &str = "the page changes by itself";
 const ANOTHER: &str = "the request as it is gets another answer now";
 pub(super) const IT_ANSWERS: &str = "the request as it is answers";
 const NOT_SURE: &str = "the check ended before it was sure";
+/// How the title of a redirect ends, behind the name of the value.
+const LEADS_AWAY: &str = " leads to another site";
 /// Then the value of a sign-in gets no other sign: the server has counted enough of them.
 const REFUSED: &str = "the server refuses it in another way by now";
 
@@ -1114,6 +1118,8 @@ pub(super) struct Asker {
     moves: Option<Arc<Moves>>,
     /// Why nothing can be said of what is asked for now.
     pub(super) doubt: Option<String>,
+    /// What came once and has to come again to count, in words, and the answer.
+    once: Option<(String, Answer)>,
     /// The answer to the request as it is, while a server is watched that can block or
     /// sign out the check: whatever came after that says nothing of a value.
     own: Option<Answer>,
@@ -1173,6 +1179,7 @@ impl Asker {
             settled: None,
             moves: None,
             doubt: None,
+            once: None,
             own: None,
             news: None,
             rows: Vec::new(),
@@ -1638,7 +1645,14 @@ impl Run {
             stopped = last.err();
             last = Err(NOT_SURE.to_string());
         }
+        let mut written = HashMap::new();
         if stopped.is_none() {
+            // Before the addresses go out: the scan of their rows asks what is proven.
+            for (_, judged) in &proven {
+                if let Some(Judged::Reacts(found)) = judged {
+                    written.insert(found.finding.id, self.write(found).await);
+                }
+            }
             let (found, went) = self.addresses().await;
             proven.extend(found.into_iter().map(|(name, it)| (name, Some(it))));
             stopped = went.err();
@@ -1659,7 +1673,10 @@ impl Run {
                 (Some(Judged::Reacts(found)), Ok(())) => {
                     let id = Some(found.shown_by.id);
                     value.number = number_of(&self.asker.sender.session, id).await;
-                    value.finding = self.write(&found).await;
+                    value.finding = match written.remove(&found.finding.id) {
+                        Some(its) => its,
+                        None => self.write(&found).await,
+                    };
                     (value.came, value.says) = (Came::Reacts, Some(found.says));
                     value.request = id;
                 }
@@ -1674,12 +1691,24 @@ impl Run {
                 (Some(Judged::Unclear(why)), _) => {
                     (value.came, value.says) = (Came::Unclear, Some(why));
                 }
+                (Some(Judged::Once(says, shown_by)), _) => {
+                    value.request = Some(shown_by.id);
+                    value.number = number_of(&self.asker.sender.session, value.request).await;
+                    (value.came, value.says) = (Came::Unclear, Some(says));
+                }
                 (None, _) => {}
             }
+            let came_once = value.came == Came::Unclear && value.request.is_some();
             match told.iter_mut().find(|it| it.name == value.name) {
                 Some(listed) if listed.came == Came::Nothing => *listed = value,
-                // Of a value that is told already, only a finding is news.
-                Some(_) if value.came != Came::Reacts => {}
+                // With what a person can look at, in place of a why alone.
+                Some(listed)
+                    if came_once && listed.came == Came::Unclear && listed.request.is_none() =>
+                {
+                    *listed = value;
+                }
+                // Of a value that is told already, only that and a finding is news.
+                Some(_) if value.came != Came::Reacts && !came_once => {}
                 _ => told.push(value),
             }
         }
@@ -2191,16 +2220,30 @@ impl Run {
 /// The requests that the findings of this check are of. A Retest sends one again
 /// as the person or the agent, so its row has no note of this check, and the
 /// passive scan would say of it what the finding says.
-pub(crate) struct Retested(HashSet<[String; 5]>);
+pub(crate) struct Retested {
+    asked: HashSet<[String; 5]>,
+    /// The endpoints and the names of the values that lead to another site.
+    leads: Vec<([String; 4], String)>,
+}
 
 impl Retested {
     pub(crate) async fn of(session: &SessionContext) -> Self {
-        let mut asked = HashSet::new();
-        for id in session.scanner.requests_of_inputs().await {
-            let record = session.store.get(id).await;
-            asked.extend(record.as_ref().map(Self::asked));
+        let (mut asked, mut leads) = (HashSet::new(), Vec::new());
+        for (id, title) in session.scanner.requests_of_inputs().await {
+            let Some(record) = session.store.get(id).await else {
+                continue;
+            };
+            asked.insert(Self::asked(&record));
+            if let Some(name) = title.strip_suffix(LEADS_AWAY) {
+                leads.push((Self::endpoint(&record), name.to_lowercase()));
+            }
         }
-        Self(asked)
+        Self { asked, leads }
+    }
+
+    fn endpoint(record: &TransactionRecord) -> [String; 4] {
+        let path = record.path.split('?').next().unwrap_or_default();
+        [&record.method, &record.scheme, &record.host, path].map(str::to_string)
     }
 
     fn asked(record: &TransactionRecord) -> [String; 5] {
@@ -2217,8 +2260,19 @@ impl Retested {
 
     pub(crate) fn leave_out(&self, record: &TransactionRecord, found: &mut Vec<ScannerFinding>) {
         let is_its_own = |it: &ScannerFinding| is_proved_by_inputs(it, record);
-        if found.iter().any(is_its_own) && self.0.contains(&Self::asked(record)) {
+        if found.iter().any(is_its_own) && self.asked.contains(&Self::asked(record)) {
             found.retain(|it| !is_its_own(it));
+        }
+        // An address at the OAST server in a value that is proven to lead away.
+        if record.notes.iter().any(|it| it == INPUTS_NOTE) {
+            let is_proven = |it: &ScannerFinding| {
+                let detail = it.detail.to_lowercase();
+                let mut leads = self.leads.iter();
+                leads.any(|(at, name)| {
+                    detail.contains(&format!("'{name}'")) && *at == Self::endpoint(record)
+                })
+            };
+            found.retain(|it| it.title != OPEN_REDIRECT || !is_proven(it));
         }
     }
 }

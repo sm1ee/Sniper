@@ -19,7 +19,7 @@ use url::form_urlencoded;
 use super::{
     super::{
         super::{follow, tests::App, RUN_HEADER},
-        tests::{escaped, listed, page, run, run_as},
+        tests::{answered, escaped, listed, page, run, run_as},
     },
     *,
 };
@@ -381,6 +381,58 @@ async fn no_call_of_the_server_is_written_in_doubt() {
         // It was heard, so it is left out on purpose.
         let calls = heard.calls.lock().unwrap().len();
         assert_eq!(app.session.oast.count().await, calls, "{what}");
+    }
+}
+
+/// The address of the OAST server leads away as well, where the check has proved
+/// that another one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_listed_once_beside_the_callbacks() {
+    let shop: Shop = |values, _| match &*values["url"] {
+        // Its captured answer leads nowhere, so the check looks for no redirect.
+        "a.png" => (Vec::new(), hello()),
+        to => {
+            let to = Redirect::to(&to.replace(char::is_control, ""));
+            (Vec::new(), to.into_response())
+        }
+    };
+    for (path, titles) in [
+        (
+            "/go?url=http://127.0.0.1/a",
+            ["url leads to another site"].as_slice(),
+        ),
+        ("/show?url=a.png", &["Possible open redirect"]),
+    ] {
+        let (app, _heard) = serve(shop, false).await;
+        let id = app.walk(path, &[]).await;
+        let id = answered(&app, id).await;
+        run(&app, id, json!({})).await.unwrap();
+        let said = || async {
+            let mut all = app.session.scanner.snapshot(None).await;
+            all.retain(|it| it.title.contains("redirect") || it.title.contains("another site"));
+            all.into_iter().map(|it| it.title).collect::<Vec<_>>()
+        };
+        let waits = async {
+            while said().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(30), waits).await;
+        assert!(waited.is_ok(), "{path}");
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(said().await, titles, "{path}");
+        }
+        app.session.persist().await.unwrap();
+        let api = crate::api::router(Arc::clone(&app.state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rescan = client.post(format!("http://{at}/api/findings/rescan"));
+        let answer = rescan.json(&json!({})).send().await.unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        assert_eq!(said().await, titles, "{path} by a rescan");
     }
 }
 

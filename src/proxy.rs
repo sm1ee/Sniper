@@ -7840,7 +7840,10 @@ fn scan_record_for_session(
         }
         let config = scanner.get_config().await;
         let mut findings = crate::scanner::scan_for_session(scan_session.id(), &record, &config);
-        let is_of_inputs = |it| crate::scanner::is_proved_by_inputs(it, &record);
+        let is_of_inputs = |it: &crate::scanner::ScannerFinding| {
+            crate::scanner::is_proved_by_inputs(it, &record)
+                || it.title == crate::scanner::OPEN_REDIRECT
+        };
         if findings.iter().any(is_of_inputs) {
             let retested = crate::access::inputs::Retested::of(&scan_session).await;
             retested.leave_out(&record, &mut findings);
@@ -10875,9 +10878,6 @@ fn keep_how_it_began(
         None => response.answer_began(),
     };
     if let Some(began) = began {
-        response.extensions_mut().insert(Began(began));
-    }
-}
         // Words with a letter beyond ASCII are read as none.
         let reason = response.extensions().get::<ReasonPhrase>();
         if reason.is_some_and(|it| it.as_bytes().is_empty()) {
@@ -10890,6 +10890,9 @@ fn keep_how_it_began(
                 response.extensions_mut().insert(reason);
             }
         }
+        response.extensions_mut().insert(Began(began));
+    }
+}
 
 /// The heads of the 1xx before an answer, and where the head of the answer ends.
 fn interim_heads(began: &[u8]) -> (Vec<&[u8]>, usize) {
