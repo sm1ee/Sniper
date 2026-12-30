@@ -98,21 +98,44 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
 - `src/access/change.rs`, `web/check-change.js`: Check change de Replay. Dos
   lecturas como el dueño, una escritura como otra cuenta y otra lectura: lo que
   recibe el dueño, y no lo que respondió la escritura, indica si tuvo efecto.
+  Con `src/access/change/also.rs` la escritura lleva además campos que la
+  lectura muestra y a ella le faltan, como un rol, y el veredicto trata de esos.
+  Con `src/access/change/forged.rs` sale como una página de otro sitio puede
+  hacer que la envíe un navegador. Entonces no hay veredicto: indica qué
+  respuesta recibió la escritura, qué cambió y qué tiene que saber una página
+  así.
 - `src/access/around.rs`, `web/around.js`: Try ways around. Un GET rechazado
   sale con su ruta escrita de otras formas, y también una ruta que no existe:
   la forma solo cuenta como vía de paso si las dos reciben respuestas distintas.
+- `src/access/other_site.rs`, `web/other-site.js`: Try as another site. Una
+  petición con sesión iniciada sale como la enviaría la página de otro sitio. El
+  origen que permite la respuesta, el `Set-Cookie` de la cookie y la respuesta
+  sin sesión iniciada indican juntos si una página así obtiene los datos.
+- `src/access/token.rs`, `web/check-token.js`: Check token. Un GET que inicia
+  sesión con un JWT sale con tokens que nadie firmó. Uno aceptado solo cuenta si
+  la respuesta no se da sin el token, y si el servidor rechaza uno roto o la
+  falta de token.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Cada valor de una
   petición sale con un signo y con dos. Solo lo que lee el signo como algo más
-  que texto responde al primero de otra forma que al segundo. Con OAST activado,
-  un valor que puede ser una dirección sale también con una del servidor OAST, y
-  un callback demuestra la llamada.
+  que texto responde al primero de otra forma que al segundo. Una contraseña o
+  un código que lleve sale tal como se capturó, después de un sí, y la
+  comprobación termina si la petición sin cambios recibe una respuesta distinta
+  de la capturada. Si un valor se lee como una ruta, se pide `/etc/passwd`, y el
+  archivo en la respuesta es la prueba; en lo que puede cambiar datos,
+  `/proc/version`, que nada puede cambiar. En un inicio de sesión, un operador
+  como `{"$eq":"bob"}` cuenta junto a uno que ninguna base de datos conoce. Si
+  la respuesta lleva a un valor, la prueba es que un navegador iría a otro host,
+  y si lo tiene una cabecera, que un salto de línea crea una cabecera nueva. Con
+  OAST activado, un valor que puede ser una dirección sale con una del servidor
+  OAST, y un callback demuestra la llamada.
 - `src/access/params.rs`: Guess parameters, en el diálogo de Check inputs. Cada
   petición lleva muchos nombres, y un grupo que recibe otra respuesta se divide
   por la mitad hasta que queda un nombre. Otro inventado a su lado demuestra que
   no ocurre lo mismo con cualquiera.
 - `src/at_once.rs`, `web/at-once.js`: Send at once de Replay. Cada petición sale
   como la envía Replay, y un hook en el reqwest incluido en el repositorio
-  retiene su final hasta que están las demás.
+  retiene su final hasta que están las demás. `src/access/change/at_once.rs`
+  mira una página antes y después de ellas, e indica qué cambió en ella.
 - `src/report.rs`: un hallazgo en Markdown, para el menú de Findings,
   `sniper-cli` y el agente.
 - `src/response_changes.rs`, `web/replay-changes.js`: qué difiere entre dos
