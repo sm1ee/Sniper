@@ -15,11 +15,11 @@ const c = loadFunctions([
   "requestToCurl", "shellQuote", "curlHttpVersionFlag", "urlNeedsPathAsIs", "rawPathFromUrlString",
   "exportableHeaders", "exportableHeadersForUrl", "isHttpPseudoHeaderName", "hostHeaderDiffersFromUrl",
   "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority", "fetchExportBlockedReason", "requestFormatExportBlockedReason",
-  "replayRequestToFormat", "replayExportBlockedReason", "getReplayExportTarget",
+  "replayRequestToFormat", "getReplayExportTarget",
 ], {
   URL, TextEncoder,
   showToast: (...args) => toasts.push(args),
-  deriveRepeaterRequest: tab => ({ body: tab.body || "", body_encoding: "utf8" }),
+  deriveRepeaterRequest: tab => ({ body: tab.body || "", body_encoding: tab.body_encoding || "utf8" }),
   getRepeaterTargetConfig: () => ({ scheme: "https", host: "example.com", port: "" }),
 });
 const formats = ["curl", "python", "fetch", "powershell"];
@@ -51,7 +51,7 @@ function decodedRecord(body, contentType = "application/json") {
 function inspectFetch(source) {
   let args;
   vm.runInNewContext(source, {
-    fetch: (...input) => { args = input; return Promise.resolve({ text: async () => "" }); },
+    atob, Uint8Array, fetch: (...input) => { args = input; return Promise.resolve({ text: async () => "" }); },
     console: { log() {} },
   });
   assert.ok(args);
@@ -96,11 +96,10 @@ for (const format of formats) {
       assert.match(exported, /x-fixture-encoding/);
     }
   });
-  test(`${format} still blocks retained binary, missing preview bytes, and truncated decoded text`, () => {
+  test(`${format} still blocks missing preview bytes and truncated decoded text`, () => {
     const gzip = zlib.gzipSync(Buffer.from("fixture"));
     const cases = [
-      { body_preview: gzip.toString("base64"), body_encoding: "base64", body_size: gzip.length },
-      { body_preview: "AP+A", body_encoding: "base64", body_size: 3, content_decoded: true, decoded_body_size: 3 },
+      { body_preview: gzip.toString("base64"), body_encoding: "base64", body_size: 100, preview_truncated: true },
       // A zero preview cap retains metadata and a truncation flag, but no body bytes.
       { body_preview: "", body_encoding: "base64", body_size: gzip.length, preview_truncated: true },
       { body_preview: "partial", body_encoding: "utf8", body_size: gzip.length, content_decoded: true, decoded_body_size: 100, preview_truncated: true },
@@ -109,10 +108,42 @@ for (const format of formats) {
       const result = record();
       Object.assign(result.request, input);
       assert.equal(c.recordToFormat(result, format), "");
-      assert.match(toasts.at(-1)[0], /Binary|Truncated/);
+      assert.match(toasts.at(-1)[0], /Truncated/);
     }
   });
 }
+
+// It was refused: "Binary captured request bodies cannot be exported safely."
+test("a body that is no text goes into each format as its bytes", async () => {
+  const bytes = Buffer.from(Array.from({ length: 256 * 300 }, (_, at) => at & 255)), base64 = bytes.toString("base64");
+  const captured = record(base64, [{ name: "Content-Type", value: "image/png" }, { name: "Content-Length", value: String(bytes.length) }]);
+  Object.assign(captured.request, { body_encoding: "base64", body_size: bytes.length, content_type: "image/png" });
+  const draft = { requestText: `POST /export?key=one HTTP/1.1\nHost: example.com\nContent-Type: image/png\n\n${base64}`, body_encoding: "base64" };
+  for (const [from, text] of [["a row", (format) => c.recordToFormat(captured, format)], ["a tab", (format) => c.replayRequestToFormat(format, draft)]]) {
+    assert.ok(text("curl").startsWith(`echo '${base64}' | base64 --decode | curl -X 'POST' `), from);
+    assert.match(text("curl"), / --data-binary @- /);
+    assert.doesNotMatch(text("curl"), /--data-raw/);
+    assert.ok(text("python").startsWith("import base64\nimport requests\n"), from);
+    assert.ok(text("python").includes(`\ndata = base64.b64decode("${base64}")\n`), from);
+    assert.ok(text("powershell").endsWith(`-Body ([Convert]::FromBase64String('${base64}'))`), from);
+    assert.deepEqual(Buffer.from(await inspectFetch(text("fetch")).arrayBuffer()), bytes, from);
+  }
+  // What a row shows of a text in another charset is not what was sent.
+  Object.assign(captured.request, { body_preview: "x9E=", content_type: "text/plain; charset=euc-kr" });
+  assert.match(c.recordToFormat(captured, "curl"), /^echo 'x9E=' /);
+});
+
+test("chunks and a length by hand keep a body that is no text from being copied too, and so does a draft that is no Base64", () => {
+  const draft = (body, ...headers) => ({ requestText: `POST /x HTTP/1.1\nHost: example.com\n${headers.join("\n")}\n\n${body}`, body_encoding: "base64" });
+  const reason = (tab) => (c.replayRequestToFormat("curl", tab) ? "" : toasts.at(-1)[0]);
+  assert.match(reason(draft(Buffer.from("2\r\n\xff\0\r\n0\r\n\r\n", "latin1").toString("base64"), "Transfer-Encoding: chunked")), /chunks/);
+  assert.equal(reason(draft("/wA=", "Transfer-Encoding: chunked")), "");
+  assert.equal(reason(draft("no Base64!", "X-A: 1")), "Enter a valid Base64 body.");
+  c.state.autoContentLength = false;
+  assert.equal(reason(draft("/wA=", "Content-Length: 2")), "");
+  assert.match(reason(draft("/wA=", "Content-Length: 4")), /Content-Length of its own/);
+  delete c.state.autoContentLength;
+});
 
 for (const format of objectFormats) {
   for (const secondName of ["x-fixture", "X-FiXtUrE"]) {

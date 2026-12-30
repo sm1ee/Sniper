@@ -17,7 +17,7 @@ const c = loadFunctions([
   'encodeCurlDataUrlencode', 'curlDataBinaryBodyIsPlainText', 'appendCurlGetQuery',
   'parseEditableRawRequest', 'splitRawHttpMessage', 'parseReplayHttpVersionToken',
   'headerValue', 'normalizedHeaders', 'headerNameEquals', 'editableRequestBodyLength', 'validateRawHttpBodyFraming',
-  'replayRequestToFormat', 'replayExportBlockedReason', 'getReplayExportTarget',
+  'replayRequestToFormat', 'getReplayExportTarget',
   'deriveRepeaterRequest', 'getRepeaterTargetConfig', 'cloneEditableRequest',
   'recordToFormat', 'historyRequestExportBlockedReason', 'buildRawRequest', 'buildRawRequestHead', 'renderBody', 'safeDecodeBase64', 'mergeHeaders',
 ], {

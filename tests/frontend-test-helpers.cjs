@@ -239,7 +239,7 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFuzzerTransport", "fuzzerRunControls"].includes(name))) names = [...new Set([...names, "fuzzerServerError"])];
   if (names.includes("requestFormatExportBlockedReason")) context.state ??= {};
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
-    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
+    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk", "binaryBodyText"].filter(name => !(name in globals))])];
   }
   // The preview goes where the engine does with a Host that names no server.
   if (names.includes("fuzzerSetupPreflight") && !names.includes("namesARequestHost")) names = [...names, "namesARequestHost"];

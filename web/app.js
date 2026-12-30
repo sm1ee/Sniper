@@ -40623,21 +40623,9 @@ function requestTextWithMethod(text, method) {
   return renamed();
 }
 
-function replayExportBlockedReason(tab) {
-  if (!tab || tab.type === "websocket") return "";
-  const request = deriveRepeaterRequest(tab);
-  if (request.body_encoding === "base64" && String(request.body || "").length > 0) {
-    return "Binary request bodies cannot be exported safely from Replay.";
-  }
-  return "";
-}
-
 function historyRequestExportBlockedReason(record) {
   const request = record?.request;
   if (!request) return "";
-  if (request.body_encoding === "base64" && String(request.body_preview || "").length > 0) {
-    return "Binary captured request bodies cannot be exported safely.";
-  }
   if (request.preview_truncated) {
     return "Truncated captured request bodies cannot be exported safely.";
   }
@@ -40665,7 +40653,8 @@ function shellQuote(value) {
   return quoted || "''";
 }
 
-function parseRequestForExport(rawText, scheme, host, port) {
+// A body that is no text stands in `rawText` as its Base64, as in a Replay draft.
+function parseRequestForExport(rawText, scheme, host, port, bodyEncoding = "utf8") {
   // Normalize header lines only: multipart and signed text bodies need their
   // original CRLF bytes, even when the editor uses LF for the request head.
   const lines = String(rawText || "").split("\n");
@@ -40702,7 +40691,8 @@ function parseRequestForExport(rawText, scheme, host, port) {
   // `/*`, and a whole URL names another server than the one that is asked. The
   // URL names the server alone, and the exporters get the target apart from it.
   const requestTarget = path.startsWith("/") ? "" : path;
-  return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, bodyProvided, httpVersion, requestTarget, oddHeader };
+  const binary = bodyEncoding === "base64" && body !== "";
+  return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, binary, bodyProvided, httpVersion, requestTarget, oddHeader };
 }
 
 function parseHeaderLineForExport(line) {
@@ -40744,7 +40734,7 @@ function requestToPython(parsed) {
   if (!parsed || requestFormatExportBlockedReason(parsed, "python")) return "";
   const py = (s) => JSON.stringify(String(s));
   const note = encodedUrlNote(parsed, "requests", /[[\]{}|"<>^`]/g);
-  const lines = [...(note ? [`# ${note}`] : []), `import requests`, ""];
+  const lines = [...(note ? [`# ${note}`] : []), ...(parsed.binary ? ["import base64"] : []), "import requests", ""];
   const hasBody = parsed.bodyProvided || parsed.body.length > 0;
   const headerObj = exportableHeaders(parsed.headers, parsed.url);
   if (headerObj.length) {
@@ -40755,7 +40745,8 @@ function requestToPython(parsed) {
   }
   if (hasBody) {
     // Python requests encodes str bodies with latin-1, which fails on non-ASCII UTF-8 text.
-    const dataExpr = /[^\x00-\x7f]/.test(parsed.body) ? `${py(parsed.body)}.encode("utf-8")` : py(parsed.body);
+    const dataExpr = parsed.binary ? `base64.b64decode(${py(parsed.body)})`
+      : /[^\x00-\x7f]/.test(parsed.body) ? `${py(parsed.body)}.encode("utf-8")` : py(parsed.body);
     lines.push(`data = ${dataExpr}`);
     lines.push("");
   }
@@ -40818,7 +40809,8 @@ function requestToFetch(parsed) {
   if (parsed.bodyProvided || parsed.body.length > 0) {
     // A browser gives a string a Content-Type of its own, and bytes none.
     const typed = headerObj.some((h) => headerNameEquals(h, "content-type"));
-    opts.push(`  body: ${typed ? js(parsed.body) : `new TextEncoder().encode(${js(parsed.body)})`}`);
+    opts.push(`  body: ${parsed.binary ? `Uint8Array.from(atob(${js(parsed.body)}), (c) => c.charCodeAt(0))`
+      : typed ? js(parsed.body) : `new TextEncoder().encode(${js(parsed.body)})`}`);
   }
   if (!opts.length) return `${call})\n  .then(res => res.text())\n  .then(console.log);`;
   return `${call}, {\n${opts.join(",\n")}\n})\n  .then(res => res.text())\n  .then(console.log);`;
@@ -40843,15 +40835,17 @@ function requestFormatExportBlockedReason(parsed, format) {
     const blocked = fetchExportBlockedReason(parsed);
     if (blocked) return blocked;
   }
+  const bytes = parsed.binary ? binaryBodyText(parsed.body) : "";
+  if (bytes === null) return "Enter a valid Base64 body.";
   // cURL and the others put chunks of their own around a body.
-  if (beginsWithAChunk(parsed.body) && parsed.headers.some((h) => /^transfer-encoding$/i.test(h.name) && /chunked/i.test(h.value))) {
+  if (beginsWithAChunk(bytes || parsed.body) && parsed.headers.some((h) => /^transfer-encoding$/i.test(h.name) && /chunked/i.test(h.value))) {
     return "The chunks of this body are written by hand, and no copied command can send them.";
   }
   if (parsed.oddHeader) return `No copied command can send a header named "${parsed.oddHeader}".`;
   // They write the length of the body themselves. Send puts a stale one right too, unless told to keep it.
   const lengths = parsed.headers.filter((h) => headerNameEquals(h, "content-length"));
   if (lengths.length > 1 && parsed.httpVersion !== "HTTP/2" || lengths.length === 1 && (parsed.headers.some((h) => headerNameEquals(h, "transfer-encoding"))
-    || state.autoContentLength === false && lengths[0].value !== String(new TextEncoder().encode(parsed.body).length))) {
+    || state.autoContentLength === false && lengths[0].value !== String(bytes.length || new TextEncoder().encode(parsed.body).length))) {
     return "This request has a Content-Length of its own, and no copied command can send it.";
   }
   const label = { python: "Python", fetch: "Fetch", powershell: "PowerShell" }[format];
@@ -40902,7 +40896,8 @@ function requestToPowerShell(parsed) {
   if (parsed.bodyProvided || parsed.body.length > 0) {
     // Windows PowerShell sends a string as Latin-1.
     const text = `'${esc(parsed.body)}'`;
-    parts.push(`-Body ${/[^\x00-\x7f]/.test(parsed.body) ? `([Text.Encoding]::UTF8.GetBytes(${text}))` : text}`);
+    parts.push(`-Body ${parsed.binary ? `([Convert]::FromBase64String(${text}))`
+      : /[^\x00-\x7f]/.test(parsed.body) ? `([Text.Encoding]::UTF8.GetBytes(${text}))` : text}`);
   }
   return parts.join(" `\n  ");
 }
@@ -40930,10 +40925,12 @@ function requestToCurl(parsed) {
     if (!normalizedHeaders(parsed.headers).some((h) => headerNameEquals(h, "content-type"))) {
       parts.push("-H 'Content-Type:'");
     }
-    parts.push(`--data-raw ${shellQuote(parsed.body)}`);
+    parts.push(parsed.binary ? "--data-binary @-" : `--data-raw ${shellQuote(parsed.body)}`);
   }
   parts.push(shellQuote(parsed.url));
-  return parts.join(" \\\n  ");
+  // No argument holds a zero byte. GNU and each macOS know --decode; an older
+  // macOS has -D for the -d of the others.
+  return `${parsed.binary ? `echo ${shellQuote(parsed.body)} | base64 --decode | ` : ""}${parts.join(" \\\n  ")}`;
 }
 
 function curlHttpVersionFlag(httpVersion) {
@@ -40954,17 +40951,13 @@ function urlNeedsPathAsIs(url) {
 
 function replayRequestToFormat(format, tab = getActiveReplayTab()) {
   if (!tab) return "";
-  const blocked = replayExportBlockedReason(tab);
-  if (blocked) {
-    showToast(blocked, "error");
-    return "";
-  }
   const target = getReplayExportTarget(tab);
   const parsed = parseRequestForExport(
     tab.requestText,
     target.scheme || "https",
     target.host || "",
     target.port || "",
+    deriveRepeaterRequest(tab).body_encoding,
   );
   const formatBlocked = requestFormatExportBlockedReason(parsed, format);
   if (formatBlocked) {
@@ -41028,12 +41021,14 @@ function recordToFormat(record, format) {
         !headerNameEquals(header, "content-encoding") && !headerNameEquals(header, "content-length")),
     },
   } : record;
-  const rawText = buildRawRequest(exportRecord);
+  // Shown, a binary body is cut after its first 64 KB.
+  const rawText = request.body_encoding === "base64" && request.body_preview
+    ? `${buildRawRequestHead(exportRecord)}\n\n${request.body_preview}` : buildRawRequest(exportRecord);
   const scheme = record.scheme || "https";
   const hostHeader = normalizedHeaders(record.request?.headers).find((h) => headerNameEquals(h, "host"));
   const authorityHeader = normalizedHeaders(record.request?.headers).find((h) => headerNameEquals(h, ":authority"));
   const host = record.host || hostHeader?.value || authorityHeader?.value || "";
-  const parsed = parseRequestForExport(rawText, scheme, host, "");
+  const parsed = parseRequestForExport(rawText, scheme, host, "", request.body_encoding);
   if (!parsed) return "";
   const formatBlocked = requestFormatExportBlockedReason(parsed, format);
   if (formatBlocked) {
