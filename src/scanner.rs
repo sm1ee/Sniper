@@ -2945,7 +2945,7 @@ fn secret_patterns() -> (&'static [SecretPattern], &'static [Option<Regex>]) {
     static PATTERNS: &[SecretPattern] = &[
         // ── Cloud provider secrets ──
         (
-            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b\\?["']?\s*[:=]\s*\\?["']?([A-Za-z0-9/+=]{40})"#,
+            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b\\*["']?\s*[:=]\s*\\*["']?([A-Za-z0-9/+=]{40})"#,
             "AWS Secret Access Key",
             Severity::High,
         ),
@@ -13205,6 +13205,13 @@ mod tests {
             (
                 "application/json",
                 format!(r#"{{"body":"{{\"SecretAccessKey\" : \"{fake_secret}\"}}"}}"#),
+            ),
+            // And in a text within that one, as a log keeps a webhook.
+            (
+                "application/json",
+                format!(
+                    r#"{{"log":"{{\"body\":\"{{\\\"SecretAccessKey\\\":\\\"{fake_secret}\\\"}}\"}}"}}"#
+                ),
             ),
         ] {
             let titles = titles_for("/aws", kind, &body);
