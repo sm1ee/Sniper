@@ -2151,8 +2151,8 @@ fn in_short(text: &str) -> Vec<HeaderRecord> {
 /// Who a request is of for each that asks, once `steps` came after `before`, in
 /// which it was sent: the owner, as whom it goes out, a retest, the Fuzzer, a run
 /// that began before the steps, whose header against forgery it has, and a check.
-/// `sniper` in front of it was sent by Sniper, `POST` is a write and `refused` was
-/// answered with 401.
+/// `sniper` in front of it was sent by Sniper, `POST` is a write, as are `mutation`,
+/// `logout` and `override` by GET, and `refused` was answered with 401.
 async fn whose(before: &str, request: &str, steps: &str) -> String {
     let (app, place) = (App::new(), "https://shop.example.com");
     let session = app.session("a").await;
@@ -2160,7 +2160,10 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
     let sent = |host: &str, what: &str| {
         let url = format!("https://{host}.example.com/api/me");
         let mut record = row(&url, &[], 200, &[]);
-        let is_header = |it: &&str| !matches!(*it, "sniper" | "POST" | "refused");
+        const HOW: [&str; 6] = [
+            "sniper", "POST", "mutation", "logout", "override", "refused",
+        ];
+        let is_header = |it: &&str| !HOW.contains(it);
         let how: Vec<_> = what.split(' ').take_while(|it| !is_header(it)).collect();
         record.request.headers = in_short(
             &what
@@ -2173,6 +2176,12 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
             match how {
                 "sniper" => record.notes.push(REPLAY_NOTE.to_string()),
                 "POST" => record.method = how.to_string(),
+                "mutation" => record.path = "/graphql?query=mutation+Add{add{id}}".to_string(),
+                "logout" => record.path = "/logout?next=/home".to_string(),
+                "override" => {
+                    let delete = headers(&[("X-HTTP-Method-Override", "DELETE")]);
+                    record.request.headers.extend(delete);
+                }
                 _ => record.status = Some(401),
             }
         }
@@ -2306,7 +2315,8 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
 
     let mut checked = own.clone();
     let taken = Taken::of(&session.store);
-    let name = sign_ins.goes_on_as(&own, place, &taken).await;
+    let reads = only_reads(&captured);
+    let name = sign_ins.goes_on_as(&own, place, reads, &taken).await;
     if let Some(name) = &name {
         let renewed = renew_as(&app.state, name, place, &mut checked.headers);
         renewed.await.unwrap();
@@ -2441,6 +2451,24 @@ async fn whose_a_request_is_whoever_asks() {
         (
             "save ada K 17@1",
             "POST K 17@2",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "mutation K 17@2",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "logout K 17@2",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "override K 17@2",
             "update ada K 17@3",
             "ada - - - - ada -",
         ),

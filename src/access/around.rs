@@ -23,7 +23,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    credentials, ended_early, is_conditional, named, random_name, session_load_error,
+    credentials, ended_early, is_conditional, named,
+    plan::only_reads,
+    random_name, session_load_error,
     verdict::{graphql_error, in_body, is_time_spent, judge, visible, Verdict, SIGNED_OUT},
     wait_for, with_newer, with_why, AccessAnswer, Sender, Sent,
 };
@@ -246,7 +248,8 @@ impl TryAround {
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
         let taken = Taken::of(&session.store);
-        let sign_in = state.sign_ins.goes_on_as(&request, &place, &taken).await;
+        let (sign_ins, reads) = (&state.sign_ins, only_reads(&captured));
+        let sign_in = sign_ins.goes_on_as(&request, &place, reads, &taken).await;
         if let Some(name) = &sign_in {
             sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
         }

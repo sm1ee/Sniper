@@ -28,6 +28,7 @@ use super::{
     around::RULE,
     ended_early, has_random_name, is_conditional, named, number_of, other_site,
     params::without_sent,
+    plan::only_reads,
     random_name, session_load_error, token,
     verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
     wait_for, with_newer, with_why, Sender, STOPPED,
@@ -684,7 +685,9 @@ pub(super) async fn to_send_again(
         true => state.sign_ins.had(&request.headers, &place),
         false => {
             let taken = Taken::of(&session.store);
-            state.sign_ins.goes_on_as(&request, &place, &taken).await
+            let reads = only_reads(&captured);
+            let sign_ins = &state.sign_ins;
+            sign_ins.goes_on_as(&request, &place, reads, &taken).await
         }
     };
     if let Some(name) = &sign_in {

@@ -18,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
 use crate::{
-    access::plan::signs_out,
+    access::plan::{only_reads, signs_out},
     agent::hidden::{looks_random, SHORTEST},
     model::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
@@ -264,11 +264,12 @@ impl SignIns {
         &self,
         request: &EditableRequest,
         place: &str,
+        only_reads: bool,
         taken: &Taken<'_>,
     ) -> Option<String> {
         let headers = &request.headers;
         let had = self.had(headers, place);
-        if had.is_some() || !only_reads(&request.method) {
+        if had.is_some() || !only_reads {
             return had;
         }
         let name = self.owner(headers, place)?;
@@ -308,11 +309,11 @@ impl SignIns {
     ) -> Option<String> {
         let request = record.editable_request();
         let carried = self.carried(&request.headers, place);
-        if carried.is_some() || !only_reads(&request.method) {
+        if carried.is_some() || !only_reads(record) {
             return carried;
         }
         let taken = Taken::of(history);
-        let name = self.goes_on_as(&request, place, &taken).await?;
+        let name = self.goes_on_as(&request, place, true, &taken).await?;
         let now = self.with_host(&name, place, |host| identity(&host.headers))?;
         let mut old = identity(&request.headers);
         old.retain(|it| !now.contains(it) && account(it).is_some());
@@ -1657,10 +1658,6 @@ fn is_made_of(token: &Pair, other: &Pair, says_the_same: bool) -> bool {
         return false;
     };
     one != two && (one[2].is_empty() || one[2] == two[2] || says_the_same)
-}
-
-fn only_reads(method: &str) -> bool {
-    matches!(method, "GET" | "HEAD")
 }
 
 fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {
