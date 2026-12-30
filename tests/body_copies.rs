@@ -161,9 +161,7 @@ async fn a_large_answer_is_not_copied_again_and_again() {
     settled(Some(&state)).await;
     let (asked, held) = since_the_last();
     println!("captured: {asked:.2} bodies asked for, {held:.2} held at once");
-    // A third of one is the table of the first words (`src/scanner/words.rs`), which
-    // stays: in a tenth of the room it takes three times as long over a page.
-    assert!(asked < 6.0 && held < 7.0, "{asked:.2} and {held:.2}");
+    assert!(asked < 6.0 && held < 6.5, "{asked:.2} and {held:.2}");
 
     state.session().await.persist().await.unwrap();
     settled(Some(&state)).await;
