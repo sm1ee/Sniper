@@ -218,6 +218,9 @@ and what its results mean. `says` is the result in words, and `finding` one that
   what a password in it risks and what is not tried.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values` has the
   names that did something, and `came` is `changes`, `comes_back` or `unclear`.
+- [`access check`](http-debugging.md#checking-who-else-gets-the-same) and
+  [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run` counts what
+  they send.
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site) and
   [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` is `found`,
   `not_found` or `unclear`, and `shown_by` the request that shows it.
