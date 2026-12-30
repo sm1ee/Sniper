@@ -1490,13 +1490,24 @@ async fn a_finding_from_before_is_checked_with_the_newest_token() {
     fixture.save_sign_in(saved, "alice").await;
     let (attack, control) = (browsed(1002, &old, 19).await, browsed(1001, &old, 18).await);
     let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
-    let finding = fixture.finding(attack, control, shows);
+    let finding = fixture.finding(attack, control, shows.clone());
     let id = fixture.add(&agent, finding).await.unwrap();
+    // That the token works at all can be what this one is about.
+    let nobody = browsed(1001, "", 18).await;
+    let finding = fixture.finding(attack, nobody, shows.clone());
+    let of_the_token = fixture.add(&agent, finding).await.unwrap();
+    // The server did not let it in where the control was captured.
+    let refused = fixture.capture("GET", 1001, &old).await;
+    let finding = fixture.finding(attack, refused, shows);
+    let of_one_page = fixture.add(&agent, finding).await.unwrap();
     let newer = browsed(1001, &new, 1).await;
     fixture.save_sign_in(newer, "alice").await;
 
     *fixture.toy.alice.lock().unwrap() = String::leak(new.clone());
-    for (shop, says) in [(Shop::Open, "Still there"), (Shop::Repaired, "Gone (403)")] {
+    for (shop, says) in [
+        (Shop::Open, "Still there, with a newer token"),
+        (Shop::Repaired, "Gone (403), with a newer token"),
+    ] {
         fixture.shop_is(shop);
         let told = fixture.retest(None, id, "").await.unwrap();
         assert_eq!(
@@ -1505,6 +1516,13 @@ async fn a_finding_from_before_is_checked_with_the_newest_token() {
         );
         assert!(fixture.seen().iter().all(|(.., cookie)| *cookie == new));
     }
+    fixture.shop_is(Shop::Open);
+    for id in [of_the_token, of_one_page] {
+        let told = fixture.retest(None, id, "").await.unwrap();
+        let (says, sign_in) = (&told["says"], &told["sign_in"]);
+        assert_eq!((says, sign_in), (&json!("Signed out"), &Value::Null));
+    }
+    assert!(fixture.seen().iter().all(|(.., cookie)| *cookie != new));
 
     // One more cookie, and nothing takes it by itself.
     let more = "pg_sid=5c6b7a8d9e0f1a2b3c4d5e6f";

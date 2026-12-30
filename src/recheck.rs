@@ -383,7 +383,15 @@ impl Plan {
             false => "This finding has no control request to check it with.",
         };
         let check = check.ok_or(why)?;
-        let of_its_token = finding.category == TOKEN;
+        let control_was = session.store.get(check.control_id).await;
+        let was = session.store.get(finding.record_id).await;
+        // That a token works still can be what was found: after a sign-out, or one that
+        // somebody signed. IF the control was let in with the very same, THEN it is not.
+        let is_let_in_alike = was.iter().zip(&control_was).any(|(was, control)| {
+            let [was, its] = [was, control].map(|it| sign_ins::who(&it.request.headers));
+            was == its && !sign_ins::looks_signed_out(control)
+        });
+        let of_its_token = finding.category == TOKEN || !is_let_in_alike;
         let going = |id, saved| Going::of(state, session, id, saved, of_its_token);
         let mut attack = going(finding.record_id, check.sign_in.as_ref()).await?;
         let held = match finding.category == OTHER_SITE {
@@ -398,8 +406,6 @@ impl Plan {
             }
             false => (1, None),
         };
-        let control_was = session.store.get(check.control_id).await;
-        let was = session.store.get(finding.record_id).await;
         let signed = match check.signed_id {
             // Both have the newest cookies.
             Some(id) if finding.category == OTHER_SITE => {
@@ -712,6 +718,16 @@ async fn check(
         if let Some(newer) = sign_ins::newer_one(state, session, name, &place).await {
             says = format!("{says}. {newer}");
         }
+    }
+    // Only who reads the finding knows whether it is about the one that it had.
+    let had = plan
+        .was
+        .as_ref()
+        .map(|it| sign_ins::who(&it.request.headers));
+    let is_newer = known.sign_in.is_none()
+        && had.is_some_and(|had| !sign_ins::who(&plan.attack.request.headers).is_subset(&had));
+    if is_newer && result != Outcome::SignedOut {
+        says += ", with a newer token";
     }
     Ok(Checked {
         at: Utc::now(),
