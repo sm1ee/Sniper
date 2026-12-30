@@ -86,6 +86,12 @@ test("a long note leaves the number of the others in sight", () => {
   assert.match(bodies(".note-preview:has(+ .note-more)").join(), /max-width: calc\(100% - 3em\);[^}]*text-overflow: ellipsis/);
 });
 
+test("the WebSocket list fits as long as it has all its columns", () => {
+  const [, least] = css.match(/@container workspace \(max-width: 800px\) \{\s*#websocketTable \{ min-width: (\d+)px/);
+  const [, fewer] = css.match(/@container workspace \(max-width: (\d+)px\) \{\s*#websocketTable \{ min-width: 0/);
+  assert.ok(Number(least) + 13 <= Number(fewer) + 1, `${least} at ${fewer}`);
+});
+
 // The only session was cut in half where its table scrolls sideways.
 test("the scroll bar under All sessions covers no row", () => {
   assert.match(bodies(".session-table").join(), /margin-bottom: 12px/);

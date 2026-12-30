@@ -6547,7 +6547,8 @@ button.target-path-item:focus-visible {
 
 /* The columns with a width of their own took all of it, and the path had none. */
 @container workspace (max-width: 800px) {
-  #websocketTable { min-width: 620px; }
+  /* The box is 13 narrower than the centre, which gives two columns up at 620. */
+  #websocketTable { min-width: 607px; }
   #websocketTable .ws-col-host { width: min(var(--ws-col-host), 24cqi); }
   #websocketTable .ws-col-started_at { width: min(var(--ws-col-started_at), 120px); }
 }
