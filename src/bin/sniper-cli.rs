@@ -460,10 +460,14 @@ enum Command {
     /// Invoke an operation by canonical manifest name.
     #[command(after_help = SAVED_READ_QUICK_START)]
     Call(CallArgs),
+    /// Sessions: list, create, switch, rename and delete them, their groups and
+    /// ports.
     Session {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// Captured traffic: HTTP, WebSocket, Intercept, Replace, OAST, and the
+    /// browser.
     Capture {
         #[command(subcommand)]
         command: CaptureCommand,
@@ -524,24 +528,29 @@ enum Command {
         #[command(subcommand)]
         command: EventLogCommand,
     },
+    /// Which hosts are in scope, and the service map of what was captured.
     #[command(name = "scope", visible_alias = "target")]
     Scope {
         #[command(subcommand)]
         command: TargetCommand,
     },
+    /// The tabs of Replay: open and change them, and send their requests.
     #[command(name = "replay", visible_alias = "repeater")]
     Replay {
         #[command(subcommand)]
         command: ReplayCommand,
     },
+    /// Send one request again and again with other values in its positions.
     Fuzzer {
         #[command(subcommand)]
         command: FuzzerCommand,
     },
+    /// Requests that go out one after the other, with values from earlier answers.
     Sequence {
         #[command(subcommand)]
         command: SequenceCommand,
     },
+    /// The skills that teach Codex and Claude to use sniper-cli.
     Skills {
         #[command(subcommand)]
         command: SkillsCommand,
@@ -588,35 +597,43 @@ enum CaptureCommand {
         #[command(subcommand)]
         command: ConnectElsewhereCommand,
     },
+    /// Captured HTTP requests: list, read, search, compare, delete, import and
+    /// save them.
     #[command(name = "http", visible_alias = "history")]
     Http {
         #[command(subcommand)]
         command: HistoryCommand,
     },
+    /// Hold requests, then forward, change or drop them.
     Intercept {
         #[command(subcommand)]
         command: InterceptCommand,
     },
+    /// Held responses: forward, change or drop them.
     #[command(name = "response-intercept")]
     ResponseIntercept {
         #[command(subcommand)]
         command: ResponseInterceptCommand,
     },
+    /// What Intercept holds: rules by host, path and method.
     #[command(name = "intercept-rule")]
     InterceptRule {
         #[command(subcommand)]
         command: InterceptRuleCommand,
     },
+    /// Captured WebSocket sessions and their frames.
     #[command(name = "web-socket", visible_alias = "websocket")]
     WebSocket {
         #[command(subcommand)]
         command: WebSocketCommand,
     },
+    /// Rules that change requests and responses on their way.
     #[command(name = "auto-replace", visible_alias = "match-replace")]
     AutoReplace {
         #[command(subcommand)]
         command: AutoReplaceCommand,
     },
+    /// Out-of-band callbacks: the server, its payloads and what called back.
     Oast {
         #[command(subcommand)]
         command: OastCommand,
@@ -747,14 +764,17 @@ impl ReconCommand {
 
 #[derive(Subcommand, Debug)]
 enum ScannerCommand {
+    /// The switch of the passive scanner, and what is on.
     Config {
         #[command(subcommand)]
         command: ScannerConfigCommand,
     },
+    /// The rules that Sniper brings.
     Builtin {
         #[command(subcommand)]
         command: ScannerBuiltinCommand,
     },
+    /// Your own rules: a regex for responses.
     Custom {
         #[command(subcommand)]
         command: ScannerCustomCommand,
@@ -763,21 +783,29 @@ enum ScannerCommand {
 
 #[derive(Subcommand, Debug)]
 enum ScannerConfigCommand {
+    /// Read the session's scanner settings and its built-in rules.
     Get(SessionIdArgs),
+    /// Turn the passive scanner on or off. Saved traffic is not scanned again.
     SetEnabled(ScannerEnabledArgs),
 }
 
 #[derive(Subcommand, Debug)]
 enum ScannerBuiltinCommand {
+    /// Turn one built-in rule on or off.
     SetEnabled(ScannerBuiltinEnabledArgs),
 }
 
 #[derive(Subcommand, Debug)]
 enum ScannerCustomCommand {
+    /// List your rules in saved order.
     List(SessionIdArgs),
+    /// Read one rule by its ID.
     Get(ScannerRuleIdArgs),
+    /// Add a rule with an ID of your choice.
     Create(ScannerCreateArgs),
+    /// Change the given fields of a rule; the others stay.
     Update(ScannerUpdateArgs),
+    /// Delete a rule. What it has found stays.
     Delete(ScannerRuleIdArgs),
 }
 
@@ -1715,15 +1743,19 @@ enum TcpCommand {
 
 #[derive(Subcommand, Debug)]
 enum TcpListenersCommand {
+    /// List the listeners: what each relays to, whether it runs, and its error.
     List(SessionIdArgs),
+    /// Add a listener that relays each connection to the target and records it.
     Add(TcpListenerAddArgs),
     /// Change the given fields of a listener; the others stay.
     Set(TcpListenerSetArgs),
+    /// Stop and delete a listener. Its recorded connections stay.
     Remove(SessionItemIdArgs),
 }
 
 #[derive(Subcommand, Debug)]
 enum TcpInterceptCommand {
+    /// Read the policy, and how many reads are on hold.
     Get(SessionIdArgs),
     /// Replace the policy: what is held, in which direction.
     Set(TcpInterceptSetArgs),
@@ -2822,6 +2854,7 @@ impl BrowserCommand {
 
 #[derive(Subcommand, Debug)]
 enum ConnectElsewhereCommand {
+    /// Read the list, in the order it is looked at.
     Get(SessionIdArgs),
     /// Replace or empty the list. Host, the name in TLS and the certificate
     /// check stay those of the host that was asked for.
@@ -2871,13 +2904,17 @@ struct ProxyChainArgs {
 
 #[derive(Subcommand, Debug)]
 enum SessionCommand {
+    /// List the sessions.
     List,
     /// Create and activate a new Sniper session; `--no-activate` only creates it.
     Create(CreateSessionArgs),
     /// Record what the proxy listener receives into another session.
     Switch(SessionSwitchArgs),
+    /// Delete a session with all its traffic.
     Delete(EntityIdArgs),
+    /// Rename a session.
     Rename(IdNameArgs),
+    /// Show a session's folder in the file manager.
     Reveal(EntityIdArgs),
     /// A proxy port that records into one session, whichever is active.
     Port {
@@ -2964,7 +3001,9 @@ enum HistoryCommand {
         #[command(subcommand)]
         command: HistoryRetentionCommand,
     },
+    /// List captured requests, the newest first unless sorted.
     List(HistoryListArgs),
+    /// Read one captured request and its response.
     Get(HistoryGetArgs),
     /// Tell what differs between the responses of two records: the status, the
     /// headers by name, the body by field, by word or by size, and the headers
@@ -2992,8 +3031,11 @@ enum HistoryCommand {
         mut_arg("limit", |it| it.help("How many rows of those, the newest first or as sorted. All without it"))
     )]
     Export(HistoryExportArgs),
+    /// Open a captured request in Replay.
     Replay(HistoryTargetActionArgs),
+    /// Put a captured request in the Fuzzer.
     Fuzzer(HistoryTargetActionArgs),
+    /// Set or clear the note and the color of a request.
     Annotate(HistoryAnnotateArgs),
 }
 
@@ -3466,6 +3508,7 @@ struct HistoryAnnotateArgs {
 
 #[derive(Subcommand, Debug)]
 enum TargetCommand {
+    /// Read the hosts in scope, and whether requests to other hosts are blocked.
     GetScope(SessionIdArgs),
     /// Replace the hosts in scope, those left out of it, or both. A list that is
     /// given takes the place of the saved one; one that is not given stays.
@@ -4026,8 +4069,11 @@ struct TargetSetScopeArgs {
 
 #[derive(Subcommand, Debug)]
 enum ReplayCommand {
+    /// List the tabs, each with its request, its answers and its history.
     List(ReplayListArgs),
+    /// Open a new tab. Nothing is sent.
     Open(ReplayOpenArgs),
+    /// Change a tab's request, target or label. Nothing is sent.
     Update(ReplayUpdateArgs),
     /// Close one saved HTTP tab and its saved replay history without sending traffic.
     Close(ReplaySavedTabArgs),
@@ -4035,6 +4081,7 @@ enum ReplayCommand {
     Duplicate(ReplaySavedTabArgs),
     /// Set saved HTTP tab pin state without sending traffic or changing focus.
     SetPinned(ReplaySetPinnedArgs),
+    /// Send a tab's request, and print the answer.
     Send(ReplaySendArgs),
     /// Send one tab's request many times, or each tab of a group once, all at
     /// the same moment.
@@ -4185,8 +4232,11 @@ struct ReplayAtOnceArgs {
 
 #[derive(Subcommand, Debug)]
 enum FuzzerCommand {
+    /// Set the request, with its positions between § and §.
     SetTemplate(FuzzerSetTemplateArgs),
+    /// Set the payloads.
     SetPayloads(FuzzerSetPayloadsArgs),
+    /// Send the requests, and wait for the end unless told not to.
     Run(FuzzerRunArgs),
     /// Show fuzzer attack status by ID
     Status(SessionItemIdArgs),
@@ -4354,12 +4404,18 @@ enum InterceptCommand {
     /// Hold requests, and responses too while no rule is on; those wait in
     /// `capture response-intercept`
     On(SessionIdArgs),
+    /// Hold nothing more, and forward what is held.
     Off(SessionIdArgs),
+    /// List the held requests.
     List(SessionIdArgs),
+    /// Read one held request, with its headers and body.
     Get(SessionItemIdArgs),
     Wait(InterceptWaitArgs),
+    /// Forward one held request, as it is or changed.
     Forward(InterceptForwardArgs),
+    /// Drop one held request.
     Drop(SessionItemIdArgs),
+    /// Forward all held requests.
     #[command(name = "forward-all")]
     ForwardAll(SessionIdArgs),
 }
@@ -4402,12 +4458,15 @@ struct InterceptForwardArgs {
 
 #[derive(Subcommand, Debug)]
 enum WebSocketCommand {
+    /// List the captured sessions.
     List(WebSocketListArgs),
+    /// Read one session with its newest frames.
     Get(WebSocketGetArgs),
 }
 
 #[derive(Subcommand, Debug)]
 enum AutoReplaceCommand {
+    /// List the rules.
     List(SessionIdArgs),
     /// Replace the whole list of rules. A saved rule that is not in the new list
     /// is deleted.
@@ -4509,6 +4568,7 @@ fn with_older_frames(record: &WebSocketSessionRecord) -> Value {
 
 #[derive(Subcommand, Debug)]
 enum SkillsCommand {
+    /// Install the skills for Codex, Claude or both.
     Install(SkillsInstallArgs),
     /// Inspect installed skill hashes on this CLI host without changing files.
     #[command(
@@ -4549,11 +4609,16 @@ struct AutoReplaceSetArgs {
 
 #[derive(Subcommand, Debug)]
 enum ResponseInterceptCommand {
+    /// List the held responses.
     List(SessionIdArgs),
+    /// Read one held response, with its headers and body.
     Get(SessionItemIdArgs),
     Wait(InterceptWaitArgs),
+    /// Forward one held response, as it is or changed.
     Forward(ResponseInterceptForwardArgs),
+    /// Drop one held response.
     Drop(SessionItemIdArgs),
+    /// Forward all held responses.
     #[command(name = "forward-all")]
     ForwardAll(SessionIdArgs),
 }
@@ -4580,12 +4645,15 @@ struct ResponseInterceptForwardArgs {
 
 #[derive(Subcommand, Debug)]
 enum InterceptRuleCommand {
+    /// List the rules.
     List(SessionIdArgs),
+    /// Create a rule.
     Create(InterceptRuleCreateArgs),
     /// Change explicitly supplied fields on an existing saved rule.
     Update(InterceptRuleUpdateArgs),
     /// Assign an existing rule's enabled state; never toggles or creates it.
     SetEnabled(InterceptRuleSetEnabledArgs),
+    /// Delete a rule.
     Delete(SessionItemIdArgs),
 }
 
@@ -4684,15 +4752,22 @@ struct InterceptRuleSetEnabledArgs {
 
 #[derive(Subcommand, Debug)]
 enum SequenceCommand {
+    /// List the saved sequences.
     List(SessionIdArgs),
+    /// Read one sequence with its steps.
     Get(SessionItemIdArgs),
     /// Save a sequence. A saved one with the same id is replaced, with all its
     /// steps.
     Create(SequenceCreateArgs),
+    /// Send the steps in order. The run ends at the first one that fails, and
+    /// Ctrl+C ends it before the next one.
     Run(SessionItemIdArgs),
+    /// Read one past run: the status of each step, and the values taken from it.
     #[command(name = "run-get")]
     RunGet(SessionItemIdArgs),
+    /// Delete a sequence.
     Delete(SessionItemIdArgs),
+    /// List the past runs, the newest first.
     Runs(SessionLimitArgs),
 }
 
@@ -28666,6 +28741,24 @@ mod tests {
             let about = operation_spec(operation).unwrap().description;
             assert!(about.contains("capture.response_intercept"), "{about}");
         }
+    }
+
+    // `sequence --help` was seven names, and one of them said what it does.
+    #[test]
+    fn each_command_says_what_it_does() {
+        fn silent(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for child in command.get_subcommands().filter(|it| !it.is_hide_set()) {
+                let path = format!("{path} {}", child.get_name());
+                if child.get_about().is_none() {
+                    found.push(path.clone());
+                }
+                silent(child, &path, found);
+            }
+        }
+        let mut found = Vec::new();
+        let command = <Cli as clap::CommandFactory>::command();
+        silent(&command, "sniper-cli", &mut found);
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     // A raw request for a port that speaks HTTP waited for a TLS handshake.
