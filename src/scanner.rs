@@ -2840,7 +2840,7 @@ fn set_cookie_is_deletion(value: &str, reference_time: DateTime<Utc>) -> bool {
         .is_some_and(|expires| expires <= reference_time)
 }
 
-fn parse_cookie_expires(raw: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_cookie_expires(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
         return Some(dt.with_timezone(&Utc));

@@ -15,8 +15,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    access::inputs,
-    agent::hidden::{from_its_key, CUT},
+    access::inputs::{self, Secret},
+    agent::hidden::{from_its_key, Unseen, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
     model::{BodyEncoding, MessageRecord, TransactionRecord},
     scanner::{self, ScannerFinding},
@@ -25,6 +25,8 @@ use crate::{
     store::host_without_default_port,
 };
 
+/// Bytes of a body at most that is looked through for a file with whole ones.
+pub(crate) const TO_CLEAN: usize = 5_000_000;
 /// How many findings one report has.
 const MOST: usize = 100;
 /// The lines of a response around what shows the bug.
@@ -91,12 +93,8 @@ async fn markdown(
     let mut titles = vec![finding.title.clone()];
     let hide = async |text: String, head: usize, titles: &[String]| {
         let text = text.replace('\0', " ");
-        let shown = state.unseen_in(session, &text).await.blank(&text, head);
-        let mut shown = shown.into_bytes();
-        for secret in titles.iter().flat_map(|it| scanner::secrets_in(&text, it)) {
-            shown[secret].fill(0);
-        }
-        String::from_utf8(shown).expect("whole letters")
+        let unseen = state.unseen_in(session, &text).await;
+        blanked(&text, head, titles, &unseen)
     };
     // A password that its page or its place tells, and no name.
     let secrets = match &record {
@@ -123,16 +121,7 @@ async fn markdown(
     // What is hidden in the request and in its answer.
     let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
     if let Some(mut record) = record {
-        // What the site answered, not what a rule made of it.
-        let was = record.original_response.take();
-        let is_changed = was.is_some();
-        if is_changed {
-            record.response = was;
-            record.status = record.original_status.or(record.status);
-        }
-        if scanner::response_is_snipers_own(&record) {
-            record.response = None;
-        }
+        let is_changed = as_the_site_answered(&mut record);
         // What one finding of an answer hides, the report of each other does.
         let also = scanner::scan_for_report(&record);
         titles.extend(also.iter().map(|it| it.title.clone()));
@@ -222,13 +211,10 @@ async fn markdown(
         let at = last.at.format("%Y-%m-%d %H:%M");
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }
-    // Who writes a finding names the token that they have read. A longer value first, or
-    // the end of it stays.
-    hidden.retain(|it| it.len() >= A_VALUE);
-    hidden.sort_unstable_by_key(|it| std::cmp::Reverse(it.len()));
-    for value in &hidden {
-        title = title.replace(value, "\0");
-        detail = detail.replace(value, "\0");
+    // Who writes a finding names the token that they have read.
+    for value in long_first(hidden) {
+        title = title.replace(&value, "\0");
+        detail = detail.replace(&value, "\0");
     }
     let [summary, impact, fix] = parts(&detail);
     let mut head = format!("# {}\n\n{place_of_it}", without_tags(&title));
@@ -241,6 +227,169 @@ async fn markdown(
         head += "\nValues whose name says that they sign in are replaced with `[hidden]`.\n";
     }
     printable(&(head + &rest))
+}
+
+/// Leaves in a row what the site answered, not what a rule or Intercept made of
+/// it, and says whether that was another answer.
+pub(crate) fn as_the_site_answered(record: &mut TransactionRecord) -> bool {
+    let was = record.original_response.take();
+    let is_changed = was.is_some();
+    if is_changed {
+        record.response = was;
+        record.status = record.original_status.or(record.status);
+    }
+    if scanner::response_is_snipers_own(record) {
+        record.response = None;
+    }
+    is_changed
+}
+
+/// A text with zeros for what is hidden in it. Its first `head` bytes are headers.
+fn blanked(text: &str, head: usize, titles: &[String], unseen: &Unseen) -> String {
+    let mut shown = unseen.blank(text, head).into_bytes();
+    for secret in titles.iter().flat_map(|it| scanner::secrets_in(text, it)) {
+        shown[secret].fill(0);
+    }
+    String::from_utf8(shown).expect("whole letters")
+}
+
+/// Hides in a whole row what its report hides, for a file that goes to other
+/// people. `unseen` has all that signs in to its session. Says why the body of
+/// the request, and that of the answer, is left out.
+pub(crate) fn clean(
+    record: &mut TransactionRecord,
+    secrets: &[Secret],
+    unseen: &Unseen,
+) -> [Option<&'static str>; 2] {
+    let mut why = [None; 2];
+    let mut as_they_were = [const { None }; 2];
+    let messages = [Some(&mut record.request), record.response.as_mut()];
+    for (side, message) in messages.into_iter().enumerate() {
+        let Some(message) = message else { continue };
+        let is_seen = message.text().is_some_and(|it| !it.contains('\0'));
+        let body = &mut message.body_preview;
+        if body.is_empty() {
+            continue;
+        }
+        if body.len() > TO_CLEAN {
+            why[side] = Some("it is too large to look for sign-ins in it");
+        } else if !is_seen && !is_media_without(message, unseen) {
+            why[side] = Some("nobody can look for sign-ins in it");
+        } else {
+            as_they_were[side] =
+                Some((message.body_preview.clone(), message.body_encoding.clone()));
+        }
+        if why[side].is_some() || !is_seen {
+            message.body_preview.clear();
+            message.body_encoding = BodyEncoding::Utf8;
+        }
+    }
+    let also = scanner::scan_for_report(record);
+    let mut titles: Vec<_> = also.iter().map(|it| it.title.clone()).collect();
+    titles.sort();
+    titles.dedup();
+    read_body(&mut record.request);
+    if let Some(response) = &mut record.response {
+        read_body(response);
+        if !response.body_preview.is_empty() && also.iter().any(scanner::is_of_all_of_an_answer) {
+            why[1] = Some("it can have passwords");
+            response.body_preview.clear();
+        }
+    }
+    let read = |record: &TransactionRecord| {
+        let answer = record.response.as_ref();
+        [&record.request, answer.unwrap_or(&record.request)].map(|it| it.body_preview.clone())
+    };
+    let was = read(record);
+    inputs::hide(record, secrets);
+    let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
+    for (side, is_request) in [(0, true), (1, false)] {
+        let Some((text, start)) = message(record, is_request) else {
+            continue;
+        };
+        let text = text.replace('\0', " ");
+        let mut shown = blanked(&text, start, &titles, &unseen.within(&text)).into_bytes();
+        if !is_request {
+            for secret in scanner::named(&text[start..]) {
+                shown[start..][secret].fill(0);
+            }
+        }
+        let shown = String::from_utf8(shown).expect("whole letters");
+        hidden.extend(zeroed(&text, &shown));
+        if is_request && !record.path.is_empty() {
+            let at = record.method.len() + 1;
+            record.path = marked(&shown[at..at + record.path.len()]);
+        }
+        let message = match is_request {
+            true => &mut record.request,
+            false => record.response.as_mut().expect("it has a text"),
+        };
+        // From the last one up, as the text can begin with a `Host` that the row lacks.
+        let mut end = if start < text.len() { start - 2 } else { start };
+        for header in message.headers.iter_mut().rev() {
+            let from = end - header.value.len();
+            end = from - ": ".len() - header.name.len() - 1;
+            header.value = marked(&shown[from..from + header.value.len()]);
+        }
+        let mut body = &shown[start..];
+        let mut read = &*was[side];
+        if message.preview_truncated {
+            body = body.strip_suffix(CUT).unwrap_or(body);
+            read = read.strip_suffix(CUT).unwrap_or(read);
+        }
+        message.body_preview = marked(body);
+        // Byte for byte, whatever its charset is.
+        if let Some((preview, encoding)) = as_they_were[side].take().filter(|_| body == read) {
+            (message.body_preview, message.body_encoding) = (preview, encoding);
+        }
+        if why[side].is_some() {
+            message.body_preview.clear();
+        }
+    }
+    if let Some(note) = &mut record.user_note {
+        *note = blanked(note, 0, &titles, &unseen.within(note));
+        for value in long_first(hidden) {
+            *note = note.replace(&value, "\0");
+        }
+        *note = marked(note);
+    }
+    why
+}
+
+/// Whether a body is a picture, a sound or a font, and no value that signs in
+/// stands in it.
+fn is_media_without(message: &MessageRecord, unseen: &Unseen) -> bool {
+    let kind = message.content_type.as_deref().unwrap_or_default();
+    let kind = kind.trim_start().to_ascii_lowercase();
+    let is_media = ["image/", "audio/", "video/", "font/"];
+    is_media.iter().any(|it| kind.starts_with(it)) && !message.is_still_compressed() && {
+        let bytes = message.body_bytes();
+        let text: String = bytes.iter().map(|it| char::from(*it)).collect();
+        unseen.within(&text).0.is_empty()
+    }
+}
+
+/// What a report takes out of the words of a finding too. A longer value comes
+/// first, or the end of it stays.
+fn long_first(mut hidden: Vec<String>) -> Vec<String> {
+    hidden.retain(|it| it.len() >= A_VALUE);
+    hidden.sort_unstable_by_key(|it| std::cmp::Reverse(it.len()));
+    hidden
+}
+
+/// Says where something is hidden.
+fn marked(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut last = ' ';
+    for letter in text.chars() {
+        match letter {
+            '\0' if last == '\0' => {}
+            '\0' => shown += "[hidden]",
+            letter => shown.push(letter),
+        }
+        last = letter;
+    }
+    shown
 }
 
 /// The parts of a text that are zeros in what is shown of it.

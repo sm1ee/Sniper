@@ -10,6 +10,7 @@ pub mod certificate;
 pub mod cli_path;
 pub mod config;
 pub mod event_log;
+mod export_har;
 pub mod fuzzer;
 pub mod graphql;
 pub mod history_retention;

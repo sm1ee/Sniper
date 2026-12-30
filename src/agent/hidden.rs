@@ -254,6 +254,13 @@ impl fmt::Debug for Unseen {
 }
 
 impl Unseen {
+    /// Those that a text can have.
+    pub fn within(&self, text: &str) -> Self {
+        let text = Text::new(text);
+        let has = |value: &&String| text.may_have(value);
+        Self(self.0.iter().filter(has).cloned().collect())
+    }
+
     /// A text with zeros for what is hidden in it, so that the rest stays in
     /// its place. Its first `head` bytes are headers.
     pub fn blank(&self, text: &str, head: usize) -> String {

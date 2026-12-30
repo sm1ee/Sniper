@@ -64,8 +64,8 @@ mod operators;
 mod reaches;
 
 use accounts::{came_again, password_fields, refuses, text_without, Accounts};
-pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns, Secret};
-pub(crate) use accounts::{hide, is_of_an_account, secrets_to_hide, without};
+pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
+pub(crate) use accounts::{hide, is_of_an_account, secrets_to_hide, without, Secret};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;

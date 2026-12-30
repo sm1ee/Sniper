@@ -29,6 +29,7 @@ struct HarRequest {
     url: String,
     http_version: Option<String>,
     headers: Option<Vec<Pair>>,
+    body_size: Option<i64>,
     post_data: Option<Content>,
 }
 
@@ -48,6 +49,12 @@ struct Content {
     text: Option<String>,
     encoding: Option<String>,
     params: Option<Vec<Pair>>,
+    /// What `export_har.rs` says of a body that it had in part, or not at all.
+    #[serde(default, rename = "_truncated")]
+    truncated: Value,
+    /// And of one that is as it came, though a header says that it is compressed.
+    #[serde(default, rename = "_compressed")]
+    compressed: Value,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +146,7 @@ impl<'de> Visitor<'de> for Entries<'_> {
 
 fn record(entry: HarEntry, max_preview: usize) -> Option<TransactionRecord> {
     let sent = entry.request;
-    let request = body_of(sent.headers, sent.post_data, None, max_preview)?;
+    let request = body_of(sent.headers, sent.post_data, sent.body_size, max_preview)?;
     let response = match entry.response {
         // 0 is what a browser writes when no answer came.
         Some(response) if (100..1000).contains(&response.status) => {
@@ -199,15 +206,34 @@ fn body_of(
         }
         _ => Vec::new(),
     };
-    let mut message = message(kept, &body, max_preview, true);
+    let mut message = match content.compressed == true {
+        true => as_it_came(kept, &body, max_preview),
+        false => message(kept, &body, max_preview, true),
+    };
     let size = |size: Option<i64>| size.and_then(|it| usize::try_from(it).ok()).unwrap_or(0);
-    if body.is_empty() && size(content.size) > 0 {
+    if content.truncated == true {
+        message.preview_truncated = true;
+        message.body_size = size(on_the_wire).max(message.body_size);
+        if message.content_decoded {
+            (message.body_size, message.decoded_body_size) =
+                (size(on_the_wire), Some(size(content.size)));
+        }
+    } else if body.is_empty() && size(content.size) > 0 {
         // Saved without its bodies. The row says that this one is missing.
         (message.body_size, message.preview_truncated) = (size(content.size), true);
     } else if message.content_decoded && size(on_the_wire) > 0 {
         message.body_size = size(on_the_wire);
     }
     Some(message)
+}
+
+/// A message whose body nothing opens.
+fn as_it_came(headers: Vec<HeaderRecord>, body: &[u8], max_preview: usize) -> MessageRecord {
+    let says_packed = |it: &HeaderRecord| it.name.eq_ignore_ascii_case("content-encoding");
+    let others = headers.iter().filter(|it| !says_packed(it)).cloned();
+    let mut message = message(others.collect(), body, max_preview, false);
+    message.headers = headers;
+    message
 }
 
 #[cfg(test)]

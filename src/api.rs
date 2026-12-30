@@ -743,6 +743,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         )
         .route("/api/transactions-page", get(list_transactions_page))
         .route("/api/transactions-search", get(search_transactions))
+        .route("/api/transactions-har", get(save_transactions_as_har))
         .route("/api/transactions/:id", get(get_transaction))
         .route("/api/transactions/:id/source-map", get(get_source_map))
         .route(
@@ -1426,6 +1427,15 @@ fn invalid_status_filter(value: &dyn std::fmt::Display) -> String {
     format!(
         "invalid status filter: {value} (expected one code from 100 to 999, such as 403; a class such as 4xx or a range such as 200-299 goes in status_range)"
     )
+}
+
+/// Which rows a HAR file has, where the filters do not say it.
+#[derive(Debug, Deserialize)]
+struct HarQuery {
+    /// Comma-separated.
+    ids: Option<String>,
+    #[serde(default)]
+    sign_ins: bool,
 }
 
 /// Read beside `TransactionQuery` from the same query string, so a search takes
@@ -7962,6 +7972,26 @@ fn target_site_map_hosts(
     hosts
 }
 
+async fn filters_of(
+    state: &AppState,
+    headers: &HeaderMap,
+    session: &SessionContext,
+    query: TransactionQuery,
+) -> ListFilters {
+    let runtime = session.runtime.snapshot().await;
+    let finding_color = query.finding_color.clone();
+    let mut filters = transaction_list_filters(
+        query,
+        runtime.scope_patterns,
+        runtime.excluded_scope_patterns,
+    );
+    filters.finding_colors =
+        finding_record_colors(session, finding_color.as_deref(), &filters.color_tags).await;
+    let asked = [filters.query.as_deref(), None];
+    filters.unseen = unseen_by(state, headers, session, asked).await;
+    filters
+}
+
 async fn list_transactions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -7977,17 +8007,7 @@ async fn list_transactions(
     }
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    let runtime = session.runtime.snapshot().await;
-    let finding_color = query.finding_color.clone();
-    let mut filters = transaction_list_filters(
-        query,
-        runtime.scope_patterns,
-        runtime.excluded_scope_patterns,
-    );
-    filters.finding_colors =
-        finding_record_colors(&session, finding_color.as_deref(), &filters.color_tags).await;
-    let asked = [filters.query.as_deref(), None];
-    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
+    let filters = filters_of(&state, &headers, &session, query).await;
     Json(session.store.list(&filters).await).into_response()
 }
 
@@ -8010,19 +8030,41 @@ async fn list_transactions_page(
     );
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    let runtime = session.runtime.snapshot().await;
-    let finding_color = query.finding_color.clone();
-    let mut filters = transaction_list_filters(
-        query,
-        runtime.scope_patterns,
-        runtime.excluded_scope_patterns,
-    );
-    filters.finding_colors =
-        finding_record_colors(&session, finding_color.as_deref(), &filters.color_tags).await;
-    let asked = [filters.query.as_deref(), None];
-    filters.unseen = unseen_by(&state, &headers, &session, asked).await;
+    let filters = filters_of(&state, &headers, &session, query).await;
     let page = session.store.list_page(&filters).await;
     Json(TransactionPageResponse::from(page)).into_response()
+}
+
+/// A read, as it changes nothing: the agent gets one too, but no sign-ins.
+async fn save_transactions_as_har(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(mut query): Query<TransactionQuery>,
+    Query(har): Query<HarQuery>,
+) -> Response {
+    if let Err(error) = validate_transaction_query(&query) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    if har.sign_ins && agent_token(&headers).is_some() {
+        let why = "The agent gets no file with sign-ins.";
+        return (StatusCode::FORBIDDEN, why).into_response();
+    }
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    let ids = match har.ids {
+        Some(ids) => match ids.split(',').map(|id| id.trim().parse()).collect() {
+            Ok(ids) => ids,
+            Err(_) => return (StatusCode::BAD_REQUEST, "`ids` are UUIDs.").into_response(),
+        },
+        None => {
+            // All of them, unless the call says how many.
+            query.limit.get_or_insert(usize::MAX);
+            let filters = filters_of(&state, &headers, &session, query).await;
+            let rows = session.store.list(&filters).await;
+            rows.into_iter().map(|row| row.id).collect()
+        }
+    };
+    crate::export_har::answer(state, session, ids, har.sign_ins).await
 }
 
 async fn list_unread_hosts(
