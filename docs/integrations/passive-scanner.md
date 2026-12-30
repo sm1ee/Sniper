@@ -233,8 +233,10 @@ list lets anyone write, and a host that leads to a service, such as Amazon S3 or
 GitHub Pages, where nobody has it any more.
 
 `Links to different files have the same signature` is **Low**: whoever has one such link
-can try the path of another file with it. A link that names a folder, an address with a
-wildcard or a container of Azure is not listed, nor are pictures and media.
+can try the path of another file with it. Only documents and tables count, such as `.pdf`
+and `.csv`, and only where nothing but a time stands beside the signature: any other value
+can say how far it reaches, as a folder, a policy or a container of Azure does. Forms and
+pages of one document are not listed.
 
 ## Who else gets it
 

@@ -16,7 +16,7 @@ use super::{
     words::{FirstWords, Of},
     ScannerFinding, Severity,
 };
-use crate::{model::TransactionRecord, service_map_openapi::static_path};
+use crate::model::TransactionRecord;
 
 const CHANGES: &str = "Azure link can change a whole container";
 const LISTS: &str = "Azure link lists a whole container";
@@ -185,13 +185,6 @@ fn another_file(
 ) -> Option<Told> {
     let at = link_at(body, signature);
     let start = at.start;
-    // What a page draws or plays.
-    if body[..start]
-        .trim_end_matches(['"', '\''])
-        .ends_with("src=")
-    {
-        return None;
-    }
     let written = unescaped(&body[at]);
     let written = written.trim_end_matches('\\');
     if !written.starts_with(['/', 'h']) {
@@ -199,8 +192,7 @@ fn another_file(
     }
     let own = Url::parse(&format!("{}://{}/", record.scheme, record.host)).ok()?;
     let link = own.join(written).ok()?;
-    let is_own = link.origin() == own.origin();
-    if !is_signed_alone(&link, record.started_at) || is_of_a_page(&link, is_own) {
+    if !is_signed_alone(&link, record.started_at) || !is_a_document(link.path()) {
         return None;
     }
     let is_same = |it: &&Url| {
@@ -255,17 +247,16 @@ fn is_signed_alone(link: &Url, now: DateTime<Utc>) -> bool {
         && others.iter().all(|(_, value)| is_a_time(value))
 }
 
-/// Pictures and media, which a folder of a CDN has by the hundred. On a host
-/// that is not the app's own, a file without an ending can be one too.
-fn is_of_a_page(link: &Url, is_own: bool) -> bool {
-    const MEDIA: [&str; 13] = [
-        "m3u8", "mpd", "ts", "m4s", "m4a", "m4v", "aac", "ogg", "mov", "heic", "jxl", "tiff", "vtt",
+/// Whether a path names a document or a table, which is given to somebody. Any
+/// other can be a picture, a piece of a film or of a map, which a CDN has by the
+/// hundred under one signature, or no file at all.
+fn is_a_document(path: &str) -> bool {
+    const ENDINGS: [&str; 13] = [
+        "csv", "doc", "docx", "ods", "odt", "pdf", "ppt", "pptx", "rtf", "tsv", "xls", "xlsx",
+        "zip",
     ];
-    let file = link.path().rsplit('/').next().unwrap_or("");
-    static_path(link.path())
-        || file.rsplit_once('.').map_or(!is_own, |(_, ending)| {
-            MEDIA.contains(&&*ending.to_ascii_lowercase())
-        })
+    path.rsplit_once('.')
+        .is_some_and(|(_, ending)| ENDINGS.contains(&&*ending.to_ascii_lowercase()))
 }
 
 /// Whether two paths are of two things. One document has several forms, such as
@@ -446,7 +437,7 @@ mod tests {
             both(&plain("/o/7/export.zip"), &plain("/o/8/export.zip")),
             {
                 let own = with("Expires=1798700000&Signature=SIGNED");
-                (own("/api/files/7/content"), own("/api/files/8/content"))
+                (own("/api/files/7/bill.pdf"), own("/api/files/8/bill.pdf"))
             },
         ] {
             for body in [
@@ -696,6 +687,50 @@ mod tests {
                     "exp=1798700000&sig=SIGNED",
                 ),
             ),
+            (
+                "subtitles",
+                signed("/v/en.srt", "/v/ko.srt", "exp=1798700000&sig=SIGNED"),
+            ),
+            (
+                "pieces of a film, by another name",
+                signed(
+                    "/v/seg_1.cmfv",
+                    "/v/seg_2.cmfv",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "the tiles of a map",
+                signed(
+                    "/tiles/a/5.pbf",
+                    "/tiles/a/6.pbf",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "a picture in one of its sizes",
+                signed(
+                    "/p/1.jpg!thumb",
+                    "/p/2.jpg!thumb",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "a name with a dot",
+                signed(
+                    "/avatars/ann.smith",
+                    "/avatars/bob.jones",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            ("pictures of the app", {
+                let own = with("exp=1798700000&sig=SIGNED");
+                (own("/api/users/7/avatar"), own("/api/users/8/avatar"))
+            }),
+            ("two lists that somebody can leave", {
+                let own = with("exp=1798700000&sig=SIGNED");
+                (own("/mail/off/7"), own("/mail/off/8"))
+            }),
         ] {
             let found = listed_as("application/json", &json!([a, b]).to_string());
             if !found.is_empty() {
