@@ -4478,9 +4478,12 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
         || wrapped("%", "%")
         || wrapped("{{", "}}")
         // Where a vault or an app has it.
-        || ["${", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
+        || ["${", "$__", "vault:", "arn:", "projects/", "@string/"].iter().any(|it| value.starts_with(it))
         || wrapped("<", ">")
         || wrapped("[", "]")
+        || wrapped("![", "]")
+        || wrapped("(", ")")
+        || wrapped("--", "--")
         || value.starts_with('/')
         || value.contains("://")
         || lower.contains("password")
@@ -14613,7 +14616,7 @@ mod tests {
         )
     }
 
-    // n8n and Ansible show these in place of a password.
+    // n8n, Ansible, Budibase, MuleSoft and Grafana show these in place of a password.
     #[test]
     fn what_an_app_shows_in_place_of_a_password_is_none() {
         for (value, is_one) in [
@@ -14622,12 +14625,25 @@ mod tests {
                 false,
             ),
             ("VALUE_SPECIFIED_IN_NO_LOG_PARAMETER", false),
+            ("--secret-value--", false),
+            ("(unchanged)", false),
+            ("![nHWo3JTWcXS4LVWsvqVzMg==]", false),
+            ("$__file{/etc/secrets/db_password}", false),
+            ("$__env{DB_PASS}", false),
             // Each can be one that a person chose.
             ("blue_house_cat", true),
             ("too_short", true),
             ("SUNSHINE", true),
             ("SUMMER_2026", true),
             ("_Tr0ub4dor9", true),
+            ("$ummer2024!", true),
+            ("$_ummer2024", true),
+            ("-Sommer2024-", true),
+            ("--Sommer2024", true),
+            ("!Sommer2024!", true),
+            ("![Sommer2024", true),
+            ("(Sommer2024", true),
+            ("correct-horse-battery", true),
         ] {
             let body = format!(r#"{{"id":7,"password":"{value}"}}"#);
             let found = findings_for_rule(&json_of(&body), "disclosure");
