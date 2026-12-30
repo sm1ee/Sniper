@@ -95,7 +95,8 @@ token with a new signature.
 
 The list is tried once for a host, algorithm, key ID and issuer until Sniper
 restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
-the response counts, since a token in them can be one you signed.
+the response counts, since a token in them can be one you signed. For the same reason
+a token does not count when the server refused it with 401 or 403.
 
 ## JWTs that nobody signed
 
@@ -230,6 +231,10 @@ a GraphQL server that suggests the names of
 fields, a Firebase database that answered without a sign-in, a bucket whose access
 list lets anyone write, and a host that leads to a service, such as Amazon S3 or
 GitHub Pages, where nobody has it any more.
+
+`Links to different files have the same signature` is **Low**: whoever has one such link
+can try the path of another file with it. A link that names a folder, an address with a
+wildcard or a container of Azure is not listed, nor are pictures and media.
 
 ## Who else gets it
 

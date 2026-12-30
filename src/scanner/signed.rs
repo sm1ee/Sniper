@@ -1,27 +1,29 @@
 //! What an answer hands out to be used without a sign-in: a signed link to
 //! storage, and the policy of a form that uploads to it. An app gives them out
 //! by design, so one counts for what it allows beyond that: a whole container
-//! of Azure, a life of years, any name for a file.
+//! of Azure, a life of years, any name for a file, or another file than its own.
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
+use url::Url;
 
 use super::{
     is_binary_body, make_finding, next_char_boundary, previous_char_boundary, truncate_evidence,
     words::{FirstWords, Of},
     ScannerFinding, Severity,
 };
-use crate::model::TransactionRecord;
+use crate::{model::TransactionRecord, service_map_openapi::static_path};
 
 const CHANGES: &str = "Azure link can change a whole container";
 const LISTS: &str = "Azure link lists a whole container";
 const LASTS: &str = "Signed link is good for years";
 const ANY_NAME: &str = "Upload policy allows any file name";
 const ANY_TYPE: &str = "Upload policy allows any file type";
-pub(super) const TITLES: [&str; 5] = [CHANGES, LISTS, LASTS, ANY_NAME, ANY_TYPE];
+const SAME: &str = "Links to different files have the same signature";
+pub(super) const TITLES: [&str; 6] = [CHANGES, LISTS, LASTS, ANY_NAME, ANY_TYPE, SAME];
 
 /// The end of a link up to its signature, and a policy in Base64.
 pub(super) const SIGNS: &[&str] = &[
@@ -52,20 +54,23 @@ pub(super) fn check(
     }
     let body = response.body_preview.as_str();
     let mut found: Vec<ScannerFinding> = Vec::new();
+    let mut links = Vec::new();
     // shortcut: a list of files has a link for each. The first 200 are read.
     for sign in ALL.find_iter(body).take(200) {
         let told = match sign.pattern().as_usize() {
-            0 | 1 => link(record, body, sign.end()),
-            _ => policy(body, sign.start()),
+            0 | 1 => [
+                link(record, body, sign.end()),
+                another_file(record, body, sign.end(), &mut links),
+            ],
+            _ => [policy(body, sign.start()), None],
         };
-        let Some((severity, title, detail, evidence)) = told else {
-            continue;
-        };
-        if !found.iter().any(|it| it.title == title) {
-            let category = "disclosure";
-            found.push(make_finding(
-                record, severity, category, title, detail, evidence,
-            ));
+        for (severity, title, detail, evidence) in told.into_iter().flatten() {
+            if !found.iter().any(|it| it.title == title) {
+                let category = "disclosure";
+                found.push(make_finding(
+                    record, severity, category, title, detail, evidence,
+                ));
+            }
         }
     }
     findings.extend(found);
@@ -73,8 +78,8 @@ pub(super) fn check(
 
 type Told = (Severity, &'static str, String, String);
 
-/// A link with a signature that ends at `signature`, where its value begins.
-fn link(record: &TransactionRecord, body: &str, signature: usize) -> Option<Told> {
+/// Where the link is whose signature begins at `signature`.
+fn link_at(body: &str, signature: usize) -> Range<usize> {
     let ends =
         |it: char| it.is_whitespace() || matches!(it, '"' | '\'' | '<' | '>' | '`' | '(' | ')');
     let from = previous_char_boundary(body, signature.saturating_sub(1500));
@@ -85,17 +90,30 @@ fn link(record: &TransactionRecord, body: &str, signature: usize) -> Option<Told
     let end = body[signature..to]
         .find(ends)
         .map_or(to, |at| signature + at);
-    let written = body[start..end]
-        .replace("&amp;", "&")
-        .replace("\\u0026", "&");
+    start..end
+}
+
+fn unescaped(link: &str) -> String {
+    link.replace("&amp;", "&")
+        .replace("\\u0026", "&")
+        .replace("\\/", "/")
+}
+
+/// The link up to what makes it work.
+fn shown(body: &str, start: usize, signature: usize) -> String {
+    let shown = &body[start..signature];
+    shown[previous_char_boundary(shown, shown.len().saturating_sub(300))..].to_string()
+}
+
+/// A link with a signature that begins at `signature`.
+fn link(record: &TransactionRecord, body: &str, signature: usize) -> Option<Told> {
+    let at = link_at(body, signature);
+    let start = at.start;
+    let written = unescaped(&body[at]);
     let (address, query) = written.split_once('?')?;
     let query: HashMap<_, _> =
         url::form_urlencoded::parse(query.trim_end_matches('\\').as_bytes()).collect();
     let of = |name: &str| query.get(name).map(|it| it.as_ref());
-    // The link up to what makes it work.
-    let shown = &body[start..signature];
-    let shown = &shown[previous_char_boundary(shown, shown.len().saturating_sub(300))..];
-
     let is_azure = ["sv", "sp", "se", "sig"]
         .iter()
         .all(|name| of(name).is_some());
@@ -121,7 +139,7 @@ fn link(record: &TransactionRecord, body: &str, signature: usize) -> Option<Told
                     truncate_evidence(of("se")?, 30),
                     truncate_evidence(allowed, 20)
                 ),
-                shown.to_string(),
+                shown(body, start, signature),
             ));
         }
     }
@@ -151,9 +169,119 @@ fn link(record: &TransactionRecord, body: &str, signature: usize) -> Option<Told
                  taken back alone, and an address stays in logs and histories.",
                 until.format("%Y-%m-%d")
             ),
-            shown.to_string(),
+            shown(body, start, signature),
         )
     })
+}
+
+/// A link to another file than one of `links`, where the signature and whatever
+/// else stands in the query are the same. So nothing signs which file it is.
+fn another_file(
+    record: &TransactionRecord,
+    body: &str,
+    signature: usize,
+    links: &mut Vec<Url>,
+) -> Option<Told> {
+    let at = link_at(body, signature);
+    let start = at.start;
+    // What a page draws or plays.
+    if body[..start]
+        .trim_end_matches(['"', '\''])
+        .ends_with("src=")
+    {
+        return None;
+    }
+    let written = unescaped(&body[at]);
+    let written = written.trim_end_matches('\\');
+    if !written.starts_with(['/', 'h']) {
+        return None;
+    }
+    let own = Url::parse(&format!("{}://{}/", record.scheme, record.host)).ok()?;
+    let link = own.join(written).ok()?;
+    let is_own = link.origin() == own.origin();
+    if !is_signed_alone(&link) || is_of_a_page(&link, is_own) {
+        return None;
+    }
+    let is_same = |it: &&Url| {
+        it.origin() == link.origin()
+            && it.query() == link.query()
+            && are_two_files(it.path(), link.path())
+    };
+    let Some(other) = links.iter().find(is_same) else {
+        links.push(link);
+        return None;
+    };
+    let address = |it: &Url| {
+        let address = format!("{}{}", it.origin().ascii_serialization(), it.path());
+        truncate_evidence(&address, 200)
+    };
+    Some((
+        Severity::Low,
+        SAME,
+        format!(
+            "{} and {} have the same signature, so it does not say which file a link is for. Put \
+             the path of a file that you have no link to in one of them, to see whether the \
+             server gives you that file too.",
+            address(other),
+            address(&link)
+        ),
+        shown(body, start, signature),
+    ))
+}
+
+/// Whether a link has a signature and nothing that says how far it reaches: a
+/// folder, the start of an address, or a policy or a list with a wildcard. A link
+/// of Azure says it in names of its own.
+fn is_signed_alone(link: &Url) -> bool {
+    let is_signature = |name: &str| name == "sig" || name.ends_with("Signature");
+    let reaches = |value: &str| {
+        let in_base64 = value.trim_end_matches(['=', '_']).replace('-', "+");
+        let in_base64 = in_base64.replace(['_', '~'], "/");
+        let text = STANDARD_NO_PAD.decode(in_base64).ok();
+        let text = text.and_then(|it| String::from_utf8(it).ok());
+        let mut folders = link.path().rsplit('/').skip(1);
+        value.contains(['/', '*'])
+            || text.is_some_and(|it| it.contains(['/', '*']))
+            || !value.is_empty() && folders.any(|it| it == value)
+    };
+    let query: Vec<_> = link.query_pairs().collect();
+    let is_azure = ["sv", "sp"]
+        .iter()
+        .all(|name| query.iter().any(|it| it.0 == **name));
+    let (signatures, others): (Vec<_>, Vec<_>) = query.iter().partition(|it| is_signature(&it.0));
+    let is_made = |value: &str| {
+        value.len() >= 16
+            && value.bytes().any(|it| it.is_ascii_digit())
+            && value.bytes().any(|it| it.is_ascii_alphabetic())
+    };
+    !is_azure
+        && matches!(&signatures[..], [(_, value)] if is_made(value))
+        && !others.iter().any(|(_, value)| reaches(value))
+}
+
+/// Pictures and media, which a folder of a CDN has by the hundred. On a host
+/// that is not the app's own, a file without an ending can be one too.
+fn is_of_a_page(link: &Url, is_own: bool) -> bool {
+    const MEDIA: [&str; 13] = [
+        "m3u8", "mpd", "ts", "m4s", "m4a", "m4v", "aac", "ogg", "mov", "heic", "jxl", "tiff", "vtt",
+    ];
+    let file = link.path().rsplit('/').next().unwrap_or("");
+    static_path(link.path())
+        || file.rsplit_once('.').map_or(!is_own, |(_, ending)| {
+            MEDIA.contains(&&*ending.to_ascii_lowercase())
+        })
+}
+
+/// `/7/view` and `/7/download` are of one file, and so are `/7.csv` and `/7.pdf`.
+fn are_two_files(one: &str, two: &str) -> bool {
+    let named = |part: &str| part.contains(|it: char| it.is_ascii_digit() || it == '.');
+    let stem = |part: &str| part.rsplit_once('.').map_or(part.len(), |it| it.0.len());
+    let (one, two): (Vec<_>, Vec<_>) = (one.split('/').collect(), two.split('/').collect());
+    one.len() == two.len()
+        && one
+            .iter()
+            .zip(&two)
+            .any(|(one, two)| named(one) && named(two) && one[..stem(one)] != two[..stem(two)])
 }
 
 /// The policy of a form that uploads to S3 or Google Cloud Storage.
@@ -215,7 +343,7 @@ fn policy(body: &str, start: usize) -> Option<Told> {
 mod tests {
     use super::*;
     use crate::scanner::{finding_scope, scan_transaction, ScannerConfig};
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
     use serde_json::json;
 
     fn listed_as(kind: &str, body: &str) -> Vec<ScannerFinding> {
@@ -288,6 +416,195 @@ mod tests {
             let found = listed_as("application/json", &json!({ "href": link }).to_string());
             assert!(found.is_empty(), "{link}: {found:?}");
         }
+    }
+
+    #[test]
+    fn two_files_with_one_signature_are_told() {
+        // A signature that is right for its link has its own letters at the end.
+        let (one, two) = (format!("{SIGNED}a1"), format!("{SIGNED}b2"));
+        let host = "https://files.example.com";
+        let both = |a: &str, b: &str| (format!("{host}{a}"), format!("{host}{b}"));
+        let with = |query: &str| {
+            let query = query.replace("SIGNED", SIGNED);
+            move |path: &str| format!("{path}?{query}")
+        };
+        let plain = with("exp=1798700000&sig=SIGNED");
+        for (a, b) in [
+            both(&plain("/o/a/2026-11.csv"), &plain("/o/a/2026-10.csv")),
+            both(&plain("/o/a/plan.pdf"), &plain("/o/b/notes.pdf")),
+            both(&plain("/o/7/export.zip"), &plain("/o/8/export.zip")),
+            {
+                let own = with("Expires=1798700000&KeyName=k1&Signature=SIGNED");
+                (own("/api/files/7/content"), own("/api/files/8/content"))
+            },
+        ] {
+            for body in [
+                json!([{ "url": a }, { "url": b }]).to_string(),
+                json!([{ "url": a }, { "url": b }])
+                    .to_string()
+                    .replace('/', "\\/"),
+                json!([a, a, b]).to_string().replace('&', "\\u0026"),
+                format!("<a href=\"{a}\">1</a> <a href=\"{b}\">2</a>").replace('&', "&amp;"),
+            ] {
+                let found = listed_as("text/html", &body);
+                assert_eq!(found.len(), 1, "{body}: {found:?}");
+                assert_eq!(
+                    (&*found[0].title, &found[0].severity),
+                    (SAME, &Severity::Low)
+                );
+                for link in [&a, &b] {
+                    let path = link.split('?').next().unwrap();
+                    assert!(found[0].detail.contains(path), "{}", found[0].detail);
+                }
+                assert!(!found[0].detail.contains(SIGNED), "{}", found[0].detail);
+            }
+        }
+        // Forms of signed links that are right, and what nobody can tell.
+        let signed = |a: &str, b: &str, query: &str| {
+            let query = with(query);
+            both(&query(a), &query(b))
+        };
+        let (csv, other) = ("/o/a/2026-11.csv", "/o/a/2026-10.csv");
+        for (why, (a, b)) in [
+            (
+                "each link has its own signature",
+                both(
+                    &format!("{csv}?exp=1798700000&sig={one}"),
+                    &format!("{other}?exp=1798700000&sig={two}"),
+                ),
+            ),
+            (
+                "S3, version 4",
+                both(
+                    &format!(
+                        "{csv}?X-Amz-Credential=A%2F20261201%2Fus-east-1&X-Amz-Signature={one}"
+                    ),
+                    &format!(
+                        "{other}?X-Amz-Credential=A%2F20261201%2Fus-east-1&X-Amz-Signature={two}"
+                    ),
+                ),
+            ),
+            (
+                "a container of Azure to read by name",
+                signed(
+                    csv,
+                    other,
+                    "sv=2022-11-02&se=2027-01-01T00:00:00Z&sr=c&sp=r&sig=SIGNED",
+                ),
+            ),
+            (
+                "a folder of Azure",
+                signed(
+                    csv,
+                    other,
+                    "sv=2022-11-02&se=2027-01-01T00:00:00Z&sr=d&sdd=2&sp=r&sig=SIGNED",
+                ),
+            ),
+            (
+                "a step of Azure Logic Apps",
+                signed(
+                    "/workflows/a1/run",
+                    "/workflows/b2/run",
+                    "sp=%2Ftriggers%2Frun&sv=1.0&sig=SIGNED",
+                ),
+            ),
+            ("CloudFront, with a policy for a folder", {
+                let policy =
+                    json!({ "Statement": [{ "Resource": "https://files.example.com/o/a/*" }] });
+                let policy = STANDARD.encode(policy.to_string());
+                let policy = policy.replace('+', "-").replace('=', "_").replace('/', "~");
+                signed(
+                    csv,
+                    other,
+                    &format!("Policy={policy}&Key-Pair-Id=K1&Signature=SIGNED"),
+                )
+            }),
+            ("Google's CDN, with the start of an address", {
+                let start = URL_SAFE.encode("https://files.example.com/o/a/");
+                signed(
+                    csv,
+                    other,
+                    &format!("URLPrefix={start}&Expires=1798700000&KeyName=k1&Signature=SIGNED"),
+                )
+            }),
+            (
+                "an access list with a wildcard",
+                signed(csv, other, "exp=1798700000&acl=%2Fo%2Fa%2F*&sig=SIGNED"),
+            ),
+            (
+                "the path of a folder",
+                signed(
+                    csv,
+                    other,
+                    "token_path=%2Fo%2Fa%2F&expires=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "the name of a folder",
+                signed(
+                    "/x/reports/1.csv",
+                    "/x/reports/2.csv",
+                    "dir=reports&exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "pictures",
+                signed("/p/1.jpg", "/p/2.jpg", "exp=1798700000&sig=SIGNED"),
+            ),
+            (
+                "pieces of a film",
+                signed("/v/seg-1.ts", "/v/seg-2.ts", "exp=1798700000&sig=SIGNED"),
+            ),
+            (
+                "what can be pictures of a CDN",
+                signed("/u/7/avatar", "/u/8/avatar", "exp=1798700000&sig=SIGNED"),
+            ),
+            (
+                "one file twice",
+                signed(csv, csv, "exp=1798700000&sig=SIGNED"),
+            ),
+            (
+                "one file in two forms",
+                signed(
+                    "/o/7/report.csv",
+                    "/o/7/report.pdf",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            ("two things to do with one file", {
+                let own = with("exp=1798700000&sig=SIGNED");
+                (own("/files/7/view"), own("/files/7/download"))
+            }),
+            (
+                "another time",
+                both(
+                    &format!("{csv}?exp=1798700000&sig={SIGNED}"),
+                    &format!("{other}?exp=1798700600&sig={SIGNED}"),
+                ),
+            ),
+            (
+                "two hosts",
+                (
+                    format!("https://a.example.com{}", plain(csv)),
+                    format!("https://b.example.com{}", plain(other)),
+                ),
+            ),
+            (
+                "no signature",
+                both(
+                    &format!("{csv}?exp=1798700000&sig=YOUR_SIGNATURE"),
+                    &format!("{other}?exp=1798700000&sig=YOUR_SIGNATURE"),
+                ),
+            ),
+        ] {
+            let found = listed_as("application/json", &json!([a, b]).to_string());
+            assert!(found.is_empty(), "{why}: {found:?}");
+        }
+        // A picture stands in a page without an ending too.
+        let own = with("exp=1798700000&sig=SIGNED");
+        let page = format!("<img src=\"{}\"><img src=\"{}\">", own("/u/7"), own("/u/8"));
+        let found = listed_as("text/html", &page);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]
