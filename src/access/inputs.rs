@@ -1108,8 +1108,9 @@ pub(super) struct Asker {
     pub(super) silent: usize,
     /// The row of the last one, which it has without an answer too.
     last: Option<Uuid>,
-    /// With which statuses the server answered.
+    /// With which statuses the server answered, and how often with 201.
     statuses: HashSet<Option<u16>>,
+    created: usize,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
     /// The same for the request as it is, whatever is asked for between two of them.
@@ -1175,6 +1176,7 @@ impl Asker {
             silent: 0,
             last: None,
             statuses: HashSet::new(),
+            created: 0,
             by_status: None,
             settled: None,
             moves: None,
@@ -1389,6 +1391,7 @@ impl Asker {
         record: TransactionRecord,
     ) -> Result<Option<Answer>, Ended> {
         self.statuses.insert(record.status);
+        self.created += usize::from(record.status == Some(201));
         if let Some(status @ (429 | 503)) = record.status {
             return Err(format!("the server answers {status}"));
         }
@@ -1400,6 +1403,15 @@ impl Asker {
             return Ok(None);
         }
         Ok(Some(Arc::new(record)))
+    }
+
+    /// What is left on the server: no check takes back what it made.
+    fn made(&self) -> String {
+        match self.created {
+            0 => String::new(),
+            1 => " 1 answer was 201, and what it made is still there.".to_string(),
+            times => format!(" {times} answers were 201, and what they made is still there."),
+        }
     }
 
     /// What is to say where nothing came of a request whose own answer is `base`: a server
@@ -1550,7 +1562,11 @@ impl Run {
             Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
-                    says: format!("{}.", ended_early("", &why, self.asker.sent)),
+                    says: format!(
+                        "{}.{}",
+                        ended_early("", &why, self.asker.sent),
+                        self.asker.made()
+                    ),
                     checked: 0,
                     sent: self.asker.sent,
                     values: Vec::new(),
@@ -1727,6 +1743,7 @@ impl Run {
         if let Some(it) = self.plan.not_tried() {
             says += &format!(" {it}.");
         }
+        says += &self.asker.made();
         Ok(Outcome {
             says,
             checked,

@@ -1065,7 +1065,8 @@ says how many requests go out.
 
 Before you press **Check**:
 
-- **It can change data.** Each request of a POST, PUT, PATCH or DELETE can.
+- **It can change data.** Each request of a POST, PUT, PATCH or DELETE can. What it made
+  stays on the server, and the result says how many answers were 201.
 - **It can lock an account.** A password, a PIN or a code in the request goes out as it
   was captured, again and again, and may be wrong by now.
 - In a sign-in, each request with another value is a failed one. A server that counts them

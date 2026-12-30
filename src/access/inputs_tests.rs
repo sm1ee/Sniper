@@ -1266,7 +1266,7 @@ async fn nothing_is_written_in_doubt() {
                 )
                     .into_response()
             },
-            nothing,
+            "Nothing reacted. 12 answers were 201, and what they made is still there.",
         ),
         (
             "an app of the phone, whatever stands behind its name",
@@ -1646,6 +1646,38 @@ async fn retested(app: &App, finding: Uuid) -> String {
     match serde_json::from_str::<Value>(&answer) {
         Ok(told) => told["says"].as_str().unwrap().to_string(),
         Err(_) => answer,
+    }
+}
+
+// Each value that goes out can make one more webhook, and nobody takes them away.
+#[tokio::test]
+async fn what_a_check_made_is_told() {
+    let form = "application/x-www-form-urlencoded";
+    let made: Page = |_, _| (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response();
+    let once: Page = |_, at| match at {
+        0 => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        _ => status(429, "Later"),
+    };
+    let none: Page = |_, _| Json(json!({ "ok": true })).into_response();
+    for (page, ends) in [
+        (
+            made,
+            " answers were 201, and what they made is still there.",
+        ),
+        (once, " 1 answer was 201, and what it made is still there."),
+        (none, "Nothing reacted."),
+    ] {
+        let app = serve(page).await;
+        let id = post(&app, "POST", form, "q=shoe").await;
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        let says = answer["says"].as_str().unwrap();
+        assert!(says.ends_with(ends), "{answer}");
+        if ends.starts_with(" answers") {
+            assert!(
+                says.contains(&format!(" {}{ends}", answer["sent"])),
+                "{answer}"
+            );
+        }
     }
 }
 
