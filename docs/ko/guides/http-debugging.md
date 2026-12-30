@@ -254,6 +254,8 @@ UI에서 행을 누르면 상세 패널이 열립니다. CLI에서는 다음과 
   capture http get --id <transaction-id>
 ```
 
+ID 대신 HTTP에 보이는 행 번호를 써도 됩니다. 아래 명령도 같습니다.
+
 결과에는 `method`, `scheme`, `host`, `path`, `status`, `duration_ms`와 `request`, `response` 객체가 있습니다. 두 객체에는 각각 `headers`, `body_preview`, `body_size`, `body_encoding`, `content_type`, `preview_truncated`가 있습니다.
 
 멤버가 여러 개인 gzip 본문은 전체를 한 번에 풉니다. 손상되었거나 중간에 끝난 응답은 풀 수 있는 데까지 풀고 메모로 알립니다. 텍스트가 16 MiB를 넘는 응답은 인코딩된 바이트를 그대로 두지만, 아직 열려 있거나 중간에 끊겼으면 텍스트의 앞부분을 보여 줍니다. 손상된 요청은 인코딩된 바이트를 그대로 둡니다. `body_size`는 전송된 크기이고, 본문을 풀면 `decoded_body_size`와 `content_decoded`가 추가됩니다. 0.3.3보다 오래된 버전에서 캡처한 요청은 예전 미리보기를 그대로 씁니다. 나머지를 보려면 트래픽을 다시 캡처하세요.

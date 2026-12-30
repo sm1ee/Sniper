@@ -427,6 +427,9 @@ Click a row in the UI to open the detail panel. From the CLI:
   capture http get --id <transaction-id>
 ```
 
+The number of its row in HTTP does in place of the ID, here and in the commands
+below.
+
 The result has `method`, `scheme`, `host`, `path`, `status`, `duration_ms`, and
 `request` and `response` objects. Each holds `headers`, `body_preview`,
 `body_size`, `body_encoding`, `content_type` and `preview_truncated`.

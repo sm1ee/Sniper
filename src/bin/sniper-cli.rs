@@ -214,8 +214,9 @@ const RETEST_ONCE: &str = "Add --once to send it once.";
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct HistoryGetArgs {
-    #[arg(long)]
-    id: Uuid,
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_parser = request_name)]
+    id: String,
     /// List the files of the source map that the response is, or that the script
     /// in it has inside.
     #[arg(long, conflicts_with = "source")]
@@ -229,10 +230,13 @@ struct HistoryGetArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct HistoryCompareArgs {
-    /// The record whose response came first.
-    before: Uuid,
+    /// The record whose response came first, by its ID or its number in HTTP
+    /// history
+    #[arg(value_parser = request_name)]
+    before: String,
     /// The record whose response is told by what is different in it.
-    after: Uuid,
+    #[arg(value_parser = request_name)]
+    after: String,
     #[arg(long)]
     session_id: Option<Uuid>,
 }
@@ -306,8 +310,9 @@ struct IdNameArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct HistoryTargetActionArgs {
-    #[arg(long)]
-    id: Uuid,
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_parser = request_name)]
+    id: String,
     #[arg(long)]
     session_id: Option<Uuid>,
     #[arg(long)]
@@ -3068,7 +3073,11 @@ async fn export_har(api: &ApiClient, args: &HistoryExportArgs) -> Result<()> {
     args.path(None, &args.requests)?;
     let mut ids = Vec::new();
     for request in &args.requests {
-        ids.push(request_id(api, session_id, request).await?.to_string());
+        ids.push(
+            request_id(api, Some(session_id), request)
+                .await?
+                .to_string(),
+        );
     }
     let path = args.path(Some(session_id), &ids)?;
     // No time limit: gigabytes of bodies take their time.
@@ -3436,9 +3445,9 @@ struct HistorySearchArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct HistoryAnnotateArgs {
-    /// The captured request, by its ID.
-    #[arg(long)]
-    id: Uuid,
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_parser = request_name)]
+    id: String,
     #[arg(long)]
     session_id: Option<Uuid>,
     /// Set color tag (e.g. red, orange, yellow, green, blue, purple). Use --clear-color to remove.
@@ -4051,8 +4060,9 @@ struct ReplayListArgs {
 struct ReplayOpenArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    #[arg(long)]
-    transaction_id: Option<Uuid>,
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_parser = request_name)]
+    transaction_id: Option<String>,
     #[arg(long)]
     request_file: Option<PathBuf>,
     #[arg(long)]
@@ -4294,8 +4304,9 @@ impl FuzzerAttackTypeArg {
 struct FuzzerSetTemplateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    #[arg(long)]
-    transaction_id: Option<Uuid>,
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_parser = request_name)]
+    transaction_id: Option<String>,
     #[arg(long)]
     request_file: Option<PathBuf>,
     #[arg(long)]
@@ -5902,8 +5913,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.auto.set", "templates auto set --enabled <true|false>", "Turn the session's auto scan on or off, or change its host list (patterns as Scope takes them) and pace. While on, each new origin the proxy captures in a non-empty Scope or on the list, and not excluded by Scope, gets the templates turned on for it once, one host at a time; templates with risk tags are left out and a scan you start comes first. Turning it off stops its running job and drops the hosts waiting.", Write, true, &["enabled"], vec![json!({"enabled":true,"hosts":["*.example.com"],"rate":5}), json!({"enabled":false})]);
         ("templates.auto.set_templates", "templates auto set-templates --enabled <true|false>", "Turn templates on or off for the auto scan, by ids or by a filter. Only templates that must send their own requests count; one that can judge captured traffic is turned on with templates passive set-enabled instead.", Write, true, &["enabled"], vec![json!({"ids":["git-config"],"enabled":true}), json!({"tag":"cve","severity":"critical","enabled":true})]);
         ("capture.http.list", "capture http list", "List captured HTTP transactions, 10,000 rows at most: with page, has_more says whether there are others, and before_sequence gets them.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
-        ("capture.http.get", "capture http get --id <uuid> [--sources | --source <name>]", "Get one captured HTTP transaction. With `sources`, the files of the source map that its response is, or that the script in it has inside: `library` is what is not of the app itself. With the name of one in `source`, its text.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"}), json!({"id":"00000000-0000-0000-0000-000000000000","source":"src/api/orders.ts"})]);
-        ("capture.http.compare", "capture http compare <before-uuid> <after-uuid>", "Tell what differs between the responses of two captured HTTP transactions: status, headers by name, and the body by field for JSON, by word for text, by size for bytes. `real` counts the changes; what changes by itself (moments, UUIDs, long random values, Date and request-id headers) is in the list with `noise`. `stopped` says why there may be more.", Read, false, &["before","after"], vec![json!({"before":"00000000-0000-0000-0000-000000000001","after":"00000000-0000-0000-0000-000000000002"})]);
+        ("capture.http.get", "capture http get --id <id or number> [--sources | --source <name>]", "Get one captured HTTP transaction. With `sources`, the files of the source map that its response is, or that the script in it has inside: `library` is what is not of the app itself. With the name of one in `source`, its text.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"}), json!({"id":"00000000-0000-0000-0000-000000000000","source":"src/api/orders.ts"})]);
+        ("capture.http.compare", "capture http compare <before: id or number> <after: id or number>", "Tell what differs between the responses of two captured HTTP transactions: status, headers by name, and the body by field for JSON, by word for text, by size for bytes. `real` counts the changes; what changes by itself (moments, UUIDs, long random values, Date and request-id headers) is in the list with `noise`. `stopped` says why there may be more.", Read, false, &["before","after"], vec![json!({"before":"00000000-0000-0000-0000-000000000001","after":"00000000-0000-0000-0000-000000000002"})]);
         ("capture.http.search", "capture http search --value <text>", "Find a literal value in captured URLs, headers and bodies. Check `complete` before treating no matches as absence.", Read, false, &["value"], vec![json!({"value":"access_token","side":["response-body"]})]);
         ("capture.http.unread", "capture http unread [--session-id <uuid>]", "List the hosts whose HTTPS connections were to be read and were not, newest first: how many connections, when the last was, and the reason (certificate_refused, closed, silent, no_request, handshake_failed). Look here when an app fails behind Sniper or a host is missing in capture.http.list. likely_cause is there only when the connections show it: ca_not_trusted (the device does not trust Sniper's root CA) or pinned (the app takes only its own certificate).", Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.upstream_peer.get", "capture http upstream-peer get --session-id <uuid>", "Read default-Off observed socket peer configuration and effective status of a session that receives traffic now (the active one, or one with its own port open); no activation, upstream requests or traffic reads.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
@@ -5915,9 +5926,9 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.clear", "capture http clear [--session-id <uuid>]", "Delete every saved HTTP transaction in one session. Omitted session_id pins the active session; filters and IDs are not accepted. WebSockets, findings and workspace tabs are retained.", Write, true, &[], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.import", "capture http import <file> [--session-id <uuid>]", "Bring in a file from this machine, at most 64 MiB: the requests of a HAR file or of Burp's Save items (XML) become rows of HTTP with their own times and the note `Imported`; the endpoints of an OpenAPI, Swagger or Postman file (JSON or YAML) and the queries and mutations of a GraphQL schema (the JSON that answers an introspection) come into `scope service-map not-called`. `base` is the address of an API whose file names no host; a schema never names one, and wants the whole address, such as https://example.com/graphql. Sniper tells what the file is by its content and sends nothing. `unread` counts the entries that could not be read, and `repeated` the requests of a definition at a method and path that it has already: one endpoint stands for them, but each GraphQL operation is its own. With --dry-run, Sniper reads the file and says what would come in.", Write, true, &["file"], vec![json!({"file":"traffic.har"}), json!({"file":"openapi.yaml","base":"https://example.com/api","dry_run":true})]);
         ("capture.http.export", "capture http export [<id or number> ...] [--out <file>]", "Give requests as a HAR file 1.2: those in `requests`, or those that the filters of capture.http.list leave, or all. Cookies, tokens and passwords are hidden as in findings.report, as far as Sniper can tell them, and a body is left out where a report has none of it, where it is no text, and where it has more than 5 MB; `comment` of the file and of the body says so. With `out` the file is written there, and the answer is its size and its comment.", Read, false, &[], vec![json!({"requests":[128,131],"out":"orders.har"}), json!({"host":"example.com","status_range":"5xx"})]);
-        ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
+        ("capture.http.replay", "capture http replay --id <id or number>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.fuzzer", "capture http fuzzer --id <id or number>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.annotate", "capture http annotate --id <id or number>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
         ("scope.get", "scope get-scope", "Read the active scope patterns, and whether requests to hosts outside them are blocked.", Read, false, &[], vec![json!({})]);
         ("scope.set", "scope set-scope", "Replace or clear active scope patterns. block_out_of_scope true makes the session send nothing to a host outside them, whatever sends it; with no pattern set nothing is outside.", Write, false, &[], vec![json!({"patterns":["*.example.com"]}), json!({"block_out_of_scope":true})]);
         ("replay.list", "replay list", "List Replay tabs, each with its request text, its answers and its history. `summary` gives one short row for each instead.", Read, false, &[], vec![json!({"summary":true})]);
@@ -8512,7 +8523,7 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
         for (field, schema) in [
             (
                 "requests",
-                json!({"type":["array","null"],"items":{"type":["string","integer"]},"description":"Each by its number in HTTP or its ID. Not with a filter."}),
+                json!({"type":["array","null"],"items":{"type":["string","integer"]},"description":"Each by its number in HTTP or its ID, 1,500 at most. Not with a filter."}),
             ),
             (
                 "out",
@@ -8525,6 +8536,18 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
         ] {
             properties.insert(field.into(), schema);
         }
+    }
+    let requests: &[&str] = match operation {
+        "capture.http.get"
+        | "capture.http.annotate"
+        | "capture.http.replay"
+        | "capture.http.fuzzer" => &["id"],
+        "capture.http.compare" => &["before", "after"],
+        "replay.open" | "fuzzer.set_template" => &["transaction_id"],
+        _ => &[],
+    };
+    for field in requests {
+        properties[*field] = json!({"type":["string","integer"],"description":"A captured request, by its number in HTTP history or its ID."});
     }
     if ["capture.http.list", "capture.http.export"].contains(&operation) {
         let mut sort_keys: Vec<Value> = HISTORY_SORT_KEYS.into_iter().map(Value::from).collect();
@@ -9580,12 +9603,12 @@ fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
         }
         HistoryCommand::Get(args) => api_preview(
             "GET",
-            transaction_detail_path(args.id, args.session_id),
+            transaction_detail_path(&args.id, args.session_id),
             None,
         ),
         HistoryCommand::Compare(args) => api_preview(
             "GET",
-            transaction_detail_path(args.after, args.session_id),
+            transaction_detail_path(&args.after, args.session_id),
             Some(json!({ "note": "reads both records, then compares their responses here" })),
         ),
         HistoryCommand::Search(args) => {
@@ -10176,7 +10199,10 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
     if matches!(command, Command::Findings { .. } | Command::EventLog { .. }) {
         notes.push("Dry-run is offline. An omitted session_id is resolved once and pinned before the read; call output includes it in meta.session_id.");
     }
-    if command.operation_name() == "findings.add" {
+    if matches!(
+        command.operation_name(),
+        "findings.add" | "capture.http.get" | "capture.http.compare" | "capture.http.annotate"
+    ) {
         notes.push("A request given by its number is looked up first: the route takes its ID.");
     }
     if matches!(
@@ -10354,7 +10380,7 @@ fn call_sign_in(operation: &str, input: &Value) -> Result<SignInArgs> {
 
 fn call_history_target_action(operation: &str, input: &Value) -> Result<HistoryTargetActionArgs> {
     Ok(HistoryTargetActionArgs {
-        id: call_required(operation, input, "id")?,
+        id: call_request(operation, input, "id")?,
         session_id: call_optional(operation, input, "session_id")?,
         scheme: call_optional(operation, input, "scheme")?,
         host: call_optional(operation, input, "host")?,
@@ -10543,14 +10569,14 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             rows: call_history_list(operation, input)?,
         })),
         "capture.http.get" => cap_http(HistoryCommand::Get(HistoryGetArgs {
-            id: call_required(operation, input, "id")?,
+            id: call_request(operation, input, "id")?,
             sources: call_bool(operation, input, "sources")?,
             source: call_optional(operation, input, "source")?,
             session_id: call_optional(operation, input, "session_id")?,
         })),
         "capture.http.compare" => cap_http(HistoryCommand::Compare(HistoryCompareArgs {
-            before: call_required(operation, input, "before")?,
-            after: call_required(operation, input, "after")?,
+            before: call_request(operation, input, "before")?,
+            after: call_request(operation, input, "after")?,
             session_id: call_optional(operation, input, "session_id")?,
         })),
         "capture.browser.list" => Command::Capture {
@@ -10993,8 +11019,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         }
         "findings.add" => Command::Findings {
             command: FindingsCommand::Add(FindingAddArgs {
-                record: call_id_or_number(operation, input, "record")?
-                    .ok_or_else(|| anyhow!("missing required field `record` for `{operation}`"))?,
+                record: call_request(operation, input, "record")?,
                 title: call_required(operation, input, "title")?,
                 severity: call_required_enum_string(operation, input, "severity", &SEVERITIES)?,
                 detail: call_required(operation, input, "detail")?,
@@ -11295,7 +11320,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "replay.open" => {
-            let transaction_id = call_optional(operation, input, "transaction_id")?;
+            let transaction_id = call_id_or_number(operation, input, "transaction_id")?;
             let request_file = call_optional_path(operation, input, "request_file")?;
             let stdin = call_bool(operation, input, "stdin")?;
             validate_call_at_most_one(
@@ -11415,7 +11440,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }
         }
         "fuzzer.set_template" => {
-            let transaction_id = call_optional(operation, input, "transaction_id")?;
+            let transaction_id = call_id_or_number(operation, input, "transaction_id")?;
             let request_file = call_optional_path(operation, input, "request_file")?;
             let stdin = call_bool(operation, input, "stdin")?;
             validate_call_exactly_one(
@@ -11924,7 +11949,16 @@ fn call_templates_filter(operation: &str, input: &Value) -> Result<TemplatesFilt
 /// A request, by its ID or its number in HTTP.
 fn call_id_or_number(operation: &str, input: &Value, field: &str) -> Result<Option<String>> {
     let value = call_optional::<Value>(operation, input, field)?;
-    Ok(value.map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string)))
+    let given = value.map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string));
+    given
+        .map(|given| request_name(&given))
+        .transpose()
+        .map_err(|error| anyhow!("invalid field `{field}` for `{operation}`; {error}"))
+}
+
+fn call_request(operation: &str, input: &Value, field: &str) -> Result<String> {
+    call_id_or_number(operation, input, field)?
+        .ok_or_else(|| anyhow!("missing required field `{field}` for `{operation}`"))
 }
 
 fn call_bool(operation: &str, input: &Value, field: &str) -> Result<bool> {
@@ -13610,8 +13644,9 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
                 Some(session_id) => Some(session_id),
                 None => active_session_id(&api).await?,
             };
+            let id = request_id(&api, session_id, &args.id).await?;
             let record: TransactionRecord = api
-                .get_json(&transaction_detail_path(args.id, session_id))
+                .get_json(&transaction_detail_path(id, session_id))
                 .await?;
             if !args.sources && args.source.is_none() {
                 return print_json(&record);
@@ -13626,10 +13661,13 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
                 Some(session_id) => Some(session_id),
                 None => active_session_id(&api).await?,
             };
-            let record = |id| {
-                let path = transaction_detail_path(id, session_id);
+            let record = |request: String| {
                 let api = &api;
-                async move { api.get_json::<TransactionRecord>(&path).await }
+                async move {
+                    let id = request_id(api, session_id, &request).await?;
+                    let path = transaction_detail_path(id, session_id);
+                    api.get_json::<TransactionRecord>(&path).await
+                }
             };
             let (before, after) = (record(args.before).await?, record(args.after).await?);
             print_json(&compare((&before).into(), (&after).into()))
@@ -13709,8 +13747,9 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             let payload = build_annotations_payload(color_tag, user_note);
             let (session_id, expected_active_session_id) =
                 runtime_write_session_ids(&api, args.session_id).await?;
+            let id = request_id(&api, session_id, &args.id).await?;
             let path = session_query_path_with_expected_active(
-                &format!("/api/transactions/{}/annotations", args.id),
+                &format!("/api/transactions/{id}/annotations"),
                 session_id,
                 expected_active_session_id,
             );
@@ -16425,7 +16464,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     read_fuzzer_template_input(args.request_file, args.stdin, server.as_ref())?;
                 (Some(parsed.request), None, request_text)
             } else {
-                let id = args.transaction_id;
+                let id = args.transaction_id.clone();
                 resolve_request_source(&api, workspace.session_id, id, None, false, None).await?
             };
             // Another `Host` in a new text is asked of the server the draft has, as
@@ -18871,7 +18910,9 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
         FindingsCommand::Add(mut args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             for request in std::iter::once(&mut args.record).chain(&mut args.control) {
-                *request = request_id(&api, session_id, request).await?.to_string();
+                *request = request_id(&api, Some(session_id), request)
+                    .await?
+                    .to_string();
             }
             let body = args.body(Some(session_id));
             let added: Value = api.post_json("/api/findings", &body).await?;
@@ -18920,19 +18961,26 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
     }
 }
 
-/// The ID of a request, given by that or by its number in HTTP.
-async fn request_id(api: &ApiClient, session_id: Uuid, request: &str) -> Result<Uuid> {
-    if let Ok(id) = Uuid::parse_str(request) {
-        return Ok(id);
+/// A request, given by its ID or by its number in HTTP.
+fn request_name(request: &str) -> Result<String, String> {
+    if Uuid::parse_str(request).is_err() && request.parse::<u64>().is_err() {
+        return Err("a request is named by its ID or its number in HTTP".into());
     }
-    let number = request.parse();
-    let number = number.context("a request is named by its ID or its number in HTTP")?;
-    Ok(numbered_row(api, session_id, number).await?.id)
+    Ok(request.to_string())
+}
+
+/// The ID of a request, given by that or by its number in HTTP.
+async fn request_id(api: &ApiClient, session_id: Option<Uuid>, request: &str) -> Result<Uuid> {
+    let request = request_name(request).map_err(|error| anyhow!(error))?;
+    match request.parse() {
+        Ok(number) => Ok(numbered_row(api, session_id, number).await?.id),
+        Err(_) => Ok(Uuid::parse_str(&request)?),
+    }
 }
 
 async fn numbered_row(
     api: &ApiClient,
-    session_id: Uuid,
+    session_id: Option<Uuid>,
     number: u64,
 ) -> Result<TransactionSummary> {
     let args = HistoryListArgs {
@@ -18941,7 +18989,7 @@ async fn numbered_row(
         page: true,
         ..Default::default()
     };
-    let path = history_list_path(Some(session_id), &args)?;
+    let path = history_list_path(session_id, &args)?;
     // No time limit: a search of a long session takes its time.
     let page = api
         .request_json_with_client(&api.long_client, Method::GET, &path, None::<()>)
@@ -19125,7 +19173,7 @@ fn build_oast_configure_update(
 
 struct ReplayOpenInput {
     session_id: Option<Uuid>,
-    transaction_id: Option<Uuid>,
+    transaction_id: Option<String>,
     request_file: Option<PathBuf>,
     stdin: bool,
     scheme: Option<String>,
@@ -19426,12 +19474,13 @@ fn replay_update_should_preserve_current_port(
 async fn resolve_request_source(
     api: &ApiClient,
     session_id: Option<Uuid>,
-    transaction_id: Option<Uuid>,
+    transaction_id: Option<String>,
     request_file: Option<PathBuf>,
     stdin: bool,
     server: Option<EditableRequest>,
 ) -> Result<(Option<EditableRequest>, Option<Uuid>, String)> {
-    if let Some(transaction_id) = transaction_id {
+    if let Some(request) = transaction_id {
+        let transaction_id = request_id(api, session_id, &request).await?;
         let record: TransactionRecord = api
             .get_json(&transaction_detail_path(transaction_id, session_id))
             .await?;
@@ -19451,7 +19500,7 @@ async fn resolve_request_source(
     Ok((Some(request), None, request_text))
 }
 
-fn transaction_detail_path(transaction_id: Uuid, session_id: Option<Uuid>) -> String {
+fn transaction_detail_path(transaction_id: impl fmt::Display, session_id: Option<Uuid>) -> String {
     match session_id {
         Some(session_id) => {
             let query = encode_query(vec![("session_id".to_string(), session_id.to_string())]);
@@ -22207,9 +22256,15 @@ fn without_values(error: &clap::Error) -> clap::Error {
 }
 
 fn clap_error_payload(error: &clap::Error) -> CliErrorPayload {
+    let mut message = error.to_string().trim().to_string();
+    // What its parser says of "2291" is about the length of a simple format.
+    if let Some(why) = std::error::Error::source(error).filter(|why| why.is::<uuid::Error>()) {
+        let what = "an ID is a UUID, such as 67e55044-10b1-426f-9247-bb680e5fe0c8";
+        message = message.replace(&why.to_string(), what);
+    }
     CliErrorPayload {
         code: "INVALID_INPUT",
-        message: error.to_string().trim().to_string(),
+        message,
         hint: Some("Run the command with --help, or inspect `sniper-cli manifest`."),
         retryable: false,
         details: json!({ "kind": format!("{:?}", error.kind()) }),

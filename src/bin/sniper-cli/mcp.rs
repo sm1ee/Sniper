@@ -1148,7 +1148,7 @@ impl Tools {
 
     /// A captured request by the number the person sees in History.
     async fn record(&self, number: u64) -> Result<TransactionRecord> {
-        let row = numbered_row(&self.api, self.session, number).await?;
+        let row = numbered_row(&self.api, Some(self.session), number).await?;
         self.by_id(row.id).await
     }
 

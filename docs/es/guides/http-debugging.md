@@ -439,6 +439,9 @@ Haz clic en una fila de la UI para abrir el panel de detalle. Desde la CLI:
   capture http get --id <transaction-id>
 ```
 
+En lugar del ID sirve el número de su fila en HTTP, aquí y en los comandos de más
+abajo.
+
 La respuesta contiene `method`, `scheme`, `host`, `path`, `status`,
 `duration_ms` y los objetos `request` y `response`. Cada uno incluye `headers`,
 `body_preview`, `body_size`, `body_encoding`, `content_type` y

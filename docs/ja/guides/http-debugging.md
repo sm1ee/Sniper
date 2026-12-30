@@ -250,6 +250,8 @@ UIでは履歴の行をクリックすると詳細パネルが開きます。CLI
   capture http get --id <transaction-id>
 ```
 
+IDの代わりに、HTTPに表示される行の番号も使えます。以下のコマンドでも同じです。
+
 レスポンスには `method`、`scheme`、`host`、`path`、`status`、`duration_ms` に加え、`request` と `response` オブジェクトが含まれます。それぞれに `headers`、`body_preview`、`body_size`、`body_encoding`、`content_type`、`preview_truncated` が入ります。
 
 複数メンバーを持つgzipボディは全体をまとめてデコードします。破損したレスポンスや途中で終わったレスポンスは、読めるところまでデコードし、その旨をメモで示します。テキストが16 MiBを超えるレスポンスは、エンコード済みのバイト列のまま保持します。ただし、受信中の間と、途中で切れた場合は、テキストの先頭を表示します。破損したリクエストは、エンコード済みのバイト列のまま保持します。`body_size` は転送時のサイズを維持し、デコードされたボディには `decoded_body_size` と `content_decoded` が追加されます。0.3.3より前のバージョンで記録されたキャプチャは従来のプレビューを保持するため、残りを見るには再度キャプチャしてください。

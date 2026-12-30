@@ -250,6 +250,8 @@ HAR 文件中的 WebSocket 消息不会导入。只有 Java 才认识的时区�
   capture http get --id <transaction-id>
 ```
 
+也可以用 HTTP 中该行的编号代替 ID，下文的命令同样适用。
+
 返回对象包含 `method`、`scheme`、`host`、`path`、`status`、`duration_ms`，以及 `request` 和 `response` 对象，各自含 `headers`、`body_preview`、`body_size`、`body_encoding`、`content_type` 和 `preview_truncated`。
 
 包含多个成员的 gzip 正文会整体解压。响应损坏或提前结束时，会解压到能解压的位置，并附上备注。文本超过 16 MiB 时，响应保留原始编码字节；如果响应尚未结束或被截断，则显示文本的开头部分。损坏的请求保留原始编码字节。`body_size` 始终是线上传输大小；解压后的正文会额外带上 `decoded_body_size` 和 `content_decoded`。由 0.3.3 之前的版本捕获的记录保留原有预览，重新抓包即可看到完整解压内容。
