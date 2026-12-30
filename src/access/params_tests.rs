@@ -1563,8 +1563,15 @@ async fn a_list_that_takes_a_field_of_its_answer_is_told_without_its_values() {
         ran["sent"].as_u64() <= plan["planned"].as_u64(),
         "{plan} {ran}"
     );
+    // Somebody who asks for one of these addresses would get the account's data out of a cache.
     let rows = sent(&app).await.into_iter();
-    let alone = rows.filter(|it| it.path.ends_with("uploader,owner"));
+    let more: Vec<_> = rows.filter(|it| it.path.contains("uploader,")).collect();
+    let addresses: HashSet<_> = more.iter().map(|it| &it.path).collect();
+    assert_eq!(addresses.len(), more.len(), "{addresses:?}");
+    for it in &more {
+        assert!(VALUES.is_match(&it.path), "{}", it.path);
+    }
+    let alone = more.iter().filter(|it| it.path.contains("uploader,owner&"));
     let row = alone.min_by_key(|it| it.sequence).unwrap();
     let [found] = &*listed(&app).await else {
         panic!("one finding")

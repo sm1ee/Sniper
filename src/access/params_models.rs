@@ -1117,13 +1117,12 @@ const LISTS: &[ListModel] = &[
             of(answer)
         },
     ),
-    // ── What does not ──
-    // A cache answers the second time, so nobody can say what the app does.
+    // It answers what was asked for before, and no address of these was.
     list(
         "a cache that goes by the address, and it refuses the others",
         EXPAND,
-        NO_LIST,
-        11,
+        OWNER,
+        12,
         |it| {
             let files = Files::of(it, "expand");
             if files.is_odd(&FILES) {
@@ -1134,13 +1133,13 @@ const LISTS: &[ListModel] = &[
                     owned(at, row);
                 }
             }));
-            // Its first answer to the name is one of the first eight.
             let is_kept = it.own().ends_with(",owner") && it.asked.at > 8;
             let says = if is_kept { "HIT" } else { "MISS" };
             reply.headers.insert("x-cache", says.parse().unwrap());
             reply
         },
     ),
+    // ── What does not ──
     list("it takes no notice of any", EXPAND, NO_LIST, 2, |it| {
         of(Files::of(it, "expand").answer(|_, _| {}))
     }),
@@ -1517,6 +1516,24 @@ const LISTS: &[ListModel] = &[
                 answer["meta"]["included"][&*name] = true.into();
             }
             of(answer)
+        },
+    ),
+    // No request of it can have an address of its own.
+    list(
+        "it refuses each parameter that it does not know",
+        EXPAND,
+        NO_LIST,
+        0,
+        |it| {
+            if it.sent().iter().any(|(name, _)| name != "expand") {
+                return with_status(400, "{\"error\":\"Unknown parameter\"}");
+            }
+            let files = Files::of(it, "expand");
+            of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
         },
     ),
     // ── What is no list of fields ──

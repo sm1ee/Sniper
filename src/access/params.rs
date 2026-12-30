@@ -1005,8 +1005,8 @@ impl Run {
         if captured.chain([&self.base]).any(|it| cache_of(it).0) {
             self.apart = self.tells_apart(&self.plan.request.clone()).await?;
         }
-        self.look_in_lists().await?;
         self.fit().await?;
+        self.look_in_lists().await?;
         for group in groups(&self.plan.names, self.room) {
             let count = group.len();
             self.look(group).await?;

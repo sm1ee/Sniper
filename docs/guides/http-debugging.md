@@ -1191,8 +1191,7 @@ What it does not tell:
   some.
 - Where the page changes by itself, that part and all numbers are left out. When less than
   half of it holds still, only the status is compared.
-- Where a server refuses each name that it does not know, only fields for a list can be
-  found.
+- Where a server refuses each name that it does not know, nothing can be found.
 - For a list, only new fields below the field itself, or in a list of the things whose IDs
   it has, count. An app can put them elsewhere.
 - Where the answers show a cache, Sniper first asks whether it tells addresses with other

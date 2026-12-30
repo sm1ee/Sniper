@@ -33,6 +33,9 @@ pub(super) struct List {
     sign: String,
     names: Vec<String>,
     left_out: usize,
+    /// A name of the query that no app has, with another value each time. It is one, as a
+    /// page can have the names that it got as fields.
+    beside: String,
 }
 
 /// The lists of a request that have a field of its answer in them. `values` are those of
@@ -97,6 +100,7 @@ pub(super) fn lists(
             sign,
             names,
             left_out,
+            beside: random_name(),
         })
     });
     lists.take(MOST_LISTS).collect()
@@ -131,12 +135,12 @@ fn by_depth(answer: &Value) -> Vec<String> {
 impl List {
     /// How many requests go out where no name does anything, and where eight do.
     pub(super) fn usual(&self) -> usize {
-        1 + self.names.len()
+        2 + self.names.len()
     }
 
     pub(super) fn sends(&self) -> usize {
         let names = self.names.len();
-        1 + 2 * names + names.min(NAMES_FOUND) * 2 * ROUNDS
+        2 + 2 * names + names.min(NAMES_FOUND) * 2 * ROUNDS
     }
 
     pub(super) fn says(&self) -> String {
@@ -148,12 +152,15 @@ impl List {
         format!("{}: also with {fields} of the answer{more}", self.name)
     }
 
-    /// The request with these behind what the list has.
+    /// The request with these behind what the list has, at an address that nobody else asks
+    /// for: a cache can keep what an account gets for it.
     fn with(&self, request: &AtOnceRequest, names: &[String]) -> AtOnceRequest {
         let mut asks = request.clone();
+        let path = &mut asks.request.path;
+        let end = path.find('#').unwrap_or(path.len());
+        path.insert_str(end, &format!("&{}={}", self.beside, value()));
         let more = names.iter().map(|it| format!("{}{it}", self.sign));
-        let more: String = more.collect();
-        asks.request.path.insert_str(self.end, &more);
+        path.insert_str(self.end, &more.collect::<String>());
         asks
     }
 }
@@ -430,27 +437,29 @@ impl Run {
                     .into_keys(),
             );
         }
-        let other = [made_up(&list.names[0])];
-        let asks = list.with(&self.asker.request, &other);
-        // `fit` says of a cache that it does not look at the query.
-        let answer = self.asker.send(&asks).await?;
-        let Some(answer) = answer.filter(|it| !cache_of(it).1) else {
+        let mut other = vec![made_up(&list.names[0])];
+        let Some(mut answer) = self.ask_in(list, &other).await? else {
             return Ok(());
         };
         let ignores = answer.status == self.base.status;
-        if ignores {
-            let Some(has) = read(&answer, &other).await else {
-                return Ok(());
-            };
-            known.learn(has);
+        if !ignores {
+            // It refuses a made-up one, so that shows nothing of the page.
+            other.clear();
+            match self.ask_in(list, &other).await? {
+                Some(plain) if plain.status == self.base.status => answer = plain,
+                _ => return Ok(()),
+            }
         }
+        let Some(has) = read(&answer, &other).await else {
+            return Ok(());
+        };
+        known.learn(has);
         let mut left: Vec<Vec<String>> = match ignores {
             true => vec![list.names.clone()],
             false => list.names.iter().rev().map(|it| vec![it.clone()]).collect(),
         };
         while let Some(mut names) = left.pop() {
-            let asks = list.with(&self.asker.request, &names);
-            let answer = self.asker.send(&asks).await?;
+            let answer = self.ask_in(list, &names).await?;
             let answer = answer.filter(|it| it.status == self.base.status);
             let news = match &answer {
                 Some(answer) => read(answer, &names).await,
@@ -481,6 +490,15 @@ impl Run {
         Ok(())
     }
 
+    async fn ask_in(&mut self, list: &List, names: &[String]) -> Result<Option<Answer>, Ended> {
+        let asks = list.with(&self.asker.request, names);
+        let answer = self.asker.send(&asks).await?;
+        match answer.as_ref().is_some_and(|it| cache_of(it).1) {
+            true => Err(ONE_ANSWER.to_string()),
+            false => Ok(answer),
+        }
+    }
+
     /// Asks for one name again, each time with a request beside it that has none.
     async fn confirm_in(
         &mut self,
@@ -509,22 +527,13 @@ impl Run {
             // As in `confirm`: every second request can have another server.
             let turns = matches!(round, 1 | 4);
             for is_one in [!turns, turns] {
-                let made_up = made_up(&name);
-                let names = match (is_one, ignores) {
-                    // With one more no cache has it.
-                    (true, true) => vec![made_up, name.clone()],
-                    (true, false) => vec![name.clone()],
-                    (false, true) => vec![made_up],
-                    // It refuses a made-up one, so that shows nothing of the page.
-                    (false, false) => Vec::new(),
+                let names = match is_one {
+                    true => vec![name.clone()],
+                    false if ignores => vec![made_up(&name)],
+                    false => Vec::new(),
                 };
-                let asks = list.with(&self.asker.request, &names);
-                let answer = self.asker.send(&asks).await?;
-                let Some(answer) = answer.filter(|it| !(is_one && cache_of(it).1)) else {
-                    let why = self.asker.doubt.take();
-                    let why = why.unwrap_or_else(|| "a cache gives its answers".to_string());
-                    let name = format!("{}={name}", list.name);
-                    self.unclear.push((name, why));
+                let Some(answer) = self.ask_in(list, &names).await? else {
+                    self.is_unclear(&format!("{}={name}", list.name));
                     return Ok(());
                 };
                 if answer.status != self.base.status {

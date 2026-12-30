@@ -1301,8 +1301,7 @@ Qué no indica:
   puede haberlos.
 - Si la página cambia por sí sola, no se tienen en cuenta ni esa parte ni ningún
   número. Si se mantiene igual menos de la mitad, solo se compara el estado.
-- Si un servidor rechaza todo nombre que no conoce, solo se pueden encontrar
-  campos para una lista.
+- Si un servidor rechaza todo nombre que no conoce, no se puede encontrar nada.
 - En una lista solo cuentan los campos nuevos que salen debajo del propio campo,
   o en una lista de los objetos cuyos ID tiene. Una aplicación puede ponerlos en
   otro sitio.
