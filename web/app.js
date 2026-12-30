@@ -14464,6 +14464,7 @@ function askForFinding(recordId, filled = {}) {
     <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Add finding">
       <header class="modal-header"><h2>Add finding</h2></header>
       <div class="modal-body">
+        <p class="recon-help at-once-what"></p>
         <label class="settings-field"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
         <label class="settings-field"><span>Severity</span><select name="severity">
           ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
@@ -14477,13 +14478,17 @@ function askForFinding(recordId, filled = {}) {
     </form>
   `;
   const form = backdrop.querySelector("form");
-  const { title, severity, note } = form.elements;
+  const { title, severity, note } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
+  // A row that HTTP has not read has no name here.
+  backdrop.querySelector(".at-once-what").textContent = item ? `${item.method} ${item.path.split("?")[0]}` : "";
+  const ready = () => { add.disabled = !title.value.trim(); };
+  title.addEventListener("input", ready);
   if (filled.title) title.value = filled.title;
   if (filled.severity) severity.value = filled.severity;
   if (filled.note) note.value = filled.note;
   const save = async () => {
     if (!title.value.trim()) return title.focus();
-    return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
+    return withButtonProgress(add, async () => {
       try {
         const response = await fetch("/api/findings", {
           method: "POST",
@@ -14503,6 +14508,7 @@ function askForFinding(recordId, filled = {}) {
   const close = openOneUseDialog(backdrop, save);
   form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
   backdrop.querySelector("[data-close]").addEventListener("click", close);
+  ready();
   title.focus();
 }
 

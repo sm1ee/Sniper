@@ -255,14 +255,17 @@ test("Undo goes to the session it was hidden in, and leaves the list on screen a
 test("Add finding… sends what was written, once, and stays open when it was refused", async () => {
   const control = (value = "") => ({ value, focused: 0, focus() { this.focused += 1; } });
   const elements = { title: control(), severity: control("medium"), note: control(" No owner check. ") };
+  elements.title.addEventListener = (kind, run) => { elements.title[kind] = run; };
+  const about = {};
   const button = { classList: { add() {}, remove() {} } }, cancel = { addEventListener() {} };
   const form = { elements, querySelector: () => button, addEventListener(_name, run) { this.submit = () => run({ preventDefault() {} }); } };
-  const backdrop = { querySelector: (what) => (what === "form" ? form : cancel) };
+  const backdrop = { querySelector: (what) => ({ form, ".at-once-what": about })[what] || cancel };
   const f = { sent: [], told: [], failed: [], closed: 0, refuse: "Findings already has this one for this endpoint, shown or hidden." };
   const c = loadFunctions(["askForFinding", "withButtonProgress", "requireOkResponse", "readApiErrorMessage", "handleFindingActionError", "severityLabel"], {
     BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, console: { error() {} },
     SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
     document: { createElement: () => backdrop }, currentSessionId: () => "session-a",
+    getHistoryItem: (id) => (id === "record" ? { method: "GET", path: "/orders/7?view=full" } : null),
     openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
     showToast: (message, kind) => (kind === "error" ? f.failed : f.told).push(message),
     async fetch(url, options) {
@@ -272,9 +275,13 @@ test("Add finding… sends what was written, once, and stays open when it was re
   });
   c.askForFinding("record");
   assert.equal(elements.title.focused, 1);
+  // The list behind the window is out of focus, and Add did nothing without a title.
+  assert.deepEqual([about.textContent, button.disabled], ["GET /orders/7", true]);
   await f.apply();
   assert.deepEqual([f.sent.length, elements.title.focused], [0, 2]);
   elements.title.value = " Any order can be read ";
+  elements.title.input();
+  assert.equal(button.disabled, false);
   await Promise.all([f.apply(), form.submit()]);
   assert.deepEqual([f.sent.length, f.failed, f.closed], [1, [f.refuse], 0]);
   f.refuse = "";
