@@ -37245,6 +37245,13 @@ function createWsReplayTab(seed = {}) {
     wsSetupNotice: appendWsSetupNotice(seed.setupQueueNotice || "", limitedSetupQueue.notice),
     wsSetupQueue: limitedSetupQueue.items,
   };
+  // A captured Host that names another server goes out as it was, as in an HTTP
+  // tab. A duplicate says itself whether its headers follow the server.
+  const hosts = tab.wsHeaders.filter((header) => headerNameEquals(header, "host"));
+  if (seed.handshakeEdited == null && hosts.length && hosts.map(({ value }) => value).join("\n") !== wsReplayHostHeaderValue(tab)) {
+    tab.wsHandshakeText = tab.wsHeaders.map(({ name, value }) => `${name}: ${value}`).join("\n");
+    tab.wsHandshakeEdited = true;
+  }
   rebuildWsReplayFrameTracking(tab);
   state.replayTabs.push(tab);
   state.activeReplayTabId = tab.id;

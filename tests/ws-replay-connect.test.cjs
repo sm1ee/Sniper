@@ -96,6 +96,41 @@ test("frame details stand only with a selected frame", () => {
   assert.deepEqual([f.els.wsFrameDetail.hidden, f.els.wsReplayFrameResizer.hidden, f.els.wsFrameDetailTitle.textContent], [false, false, "Frame #3"]);
 });
 
+// The headers named the server, and that went out, where the page had asked for
+// another Host.
+test("a tab from a capture sends the Host that was captured", () => {
+  const wsHandshakeHeaders = { value: "" }, state = { replayTabs: [], replayTabSequence: 0 };
+  const context = loadFunctions(["createWsReplayTab", "parseWsHandshakeHeaders", "wsReplayDisplayHandshakeText", "wsReplayDisplayHandshakeHeaders",
+    "wsReplayHostHeaderValue", "refreshWsHandshakeHeadersForTarget", "normalizedHeaders", "headerNameEquals", "joinAuthority", "isDefaultPortForScheme",
+    "defaultWsPortForScheme", "normalizePortValue", "normalizeWebsocketFrames", "limitWsSetupQueueItems", "appendWsSetupNotice", "normalizeWsMessageType"], {
+    state, els: { wsHandshakeHeaders }, generateUuid: () => "tab", normalizeReplayTabCustomLabel: String, websocketFramesAreTruncated: () => false,
+    normalizeWsReplaySavedFrameIndex: () => -1, normalizeWsReplaySavedFrameWindowStart: () => null, rebuildWsReplayFrameTracking() {},
+    WS_REPLAY_MAX_SETUP_QUEUE_ITEMS: 250, scheduleWorkspaceStateSave() {}, renderReplay() {},
+  });
+  const sent = (tab) => {
+    wsHandshakeHeaders.value = tab.wsHandshakeText || context.wsReplayDisplayHandshakeText(tab);
+    return Array.from(context.parseWsHandshakeHeaders(tab), ({ name, value }) => `${name}: ${value}`);
+  };
+  const open = (hosts, more) => context.createWsReplayTab({ scheme: "ws", host: "127.0.0.1", port: 8080, path: "/",
+    headers: [{ name: "X-One", value: "1" }, ...hosts.map((value) => ({ name: "Host", value }))], ...more });
+  const own = "Host: 127.0.0.1:8080";
+  for (const [hosts, headers, after] of [
+    [["shop.example.com"], ["X-One: 1", "Host: shop.example.com"]],
+    [["127.0.0.1"], ["X-One: 1", "Host: 127.0.0.1"]],
+    [["127.0.0.1:8080", "b.example.com"], ["X-One: 1", own, "Host: b.example.com"]],
+    [["127.0.0.1:8080"], [own, "X-One: 1"], ["Host: other.example.com:8080", "X-One: 1"]],
+    [[], [own, "X-One: 1"], ["Host: other.example.com:8080", "X-One: 1"]],
+  ]) {
+    const tab = open(hosts);
+    assert.deepEqual(sent(tab), headers);
+    tab.wsHost = "other.example.com";
+    context.refreshWsHandshakeHeadersForTarget(tab);
+    assert.deepEqual(sent(tab), after || headers, "one of its own follows the server that the tab is for");
+  }
+  // A duplicate has what its tab sent, whose server can be another one by now.
+  assert.deepEqual(sent(open(["127.0.0.1:8080"], { host: "other.example.com", handshakeEdited: false })), ["Host: other.example.com:8080", "X-One: 1"]);
+});
+
 // Opening a session draws none of Replay. The fields still have the WebSocket of
 // the session that was left, and the tab that is active now is another one.
 test("a WebSocket tab that was not drawn yet takes nothing from the fields", () => {
