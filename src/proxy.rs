@@ -8955,6 +8955,11 @@ async fn stream_upstream_response_body(
                     match frame {
                         Some(Ok(frame)) => {
                             if let Some(bytes) = frame.data_ref() {
+                                // The one that ends an HTTP/2 answer would go on without
+                                // its end, and Node drops a connection after 1,000 such.
+                                if bytes.is_empty() {
+                                    continue;
+                                }
                                 body_size = body_size.saturating_add(bytes.len());
                                 let mut heard =
                                     heard.lock().unwrap_or_else(|error| error.into_inner());

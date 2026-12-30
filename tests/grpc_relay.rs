@@ -1348,6 +1348,46 @@ async fn an_answer_with_its_status_is_whole_whatever_follows_it() {
     }
 }
 
+// Go and nginx end most answers with an empty frame. It went on without the end that it
+// has, and a client of Node ends its connection after 1,000 of these.
+#[tokio::test]
+async fn an_answer_that_ends_with_an_empty_frame_has_no_other_one() {
+    const PAGE: [(&str, &str); 2] = [(":status", "200"), ("content-type", "text/plain")];
+    fn answer(stream: u32, parts: &[&[u8]]) -> Vec<u8> {
+        let parts = parts.iter().map(|part| frame(DATA, 0, stream, part));
+        let parts: Vec<_> = parts.collect();
+        let end = frame(DATA, END_STREAM, stream, b"");
+        [head(0, stream, &PAGE), parts.concat(), end].concat()
+    }
+    let answers: [(&[u8], fn(u32) -> Vec<u8>); 3] = [
+        (b"one", |stream| answer(stream, &[b"one"])),
+        (b"", |stream| answer(stream, &[])),
+        // Nor one in the middle, as a sign of life.
+        (b"onetwo", |stream| answer(stream, &[b"one", b"", b"two"])),
+    ];
+    for (whole, answer) in answers {
+        let origin = origin_by_hand(answer).await;
+        let (state, proxy) = start_proxy("empty-last-frame").await;
+        let mut channel = speak_http2(tunnel(proxy, origin).await).await;
+        let mut ask = unary(origin, "Page");
+        let uri = ask.uri().to_string().replace("https:", "http:");
+        *ask.uri_mut() = uri.parse().unwrap();
+        let answer = soon("the answer", channel.send_request(ask)).await.unwrap();
+        let mut answer = answer.into_body();
+        let mut parts = Vec::new();
+        while let Some(part) = soon("the end", answer.frame()).await {
+            parts.push(part.unwrap().into_data().unwrap());
+        }
+        assert_eq!(parts.concat(), whole);
+        let empty = parts.iter().filter(|part| part.is_empty()).count();
+        assert!(empty <= 1, "{parts:?}");
+        let noted = |record: &TransactionRecord| !record.notes.join("").contains("still");
+        let record = record_that(&state, "/echo.Echo/Page", noted).await;
+        assert!(record.cut_off().is_none(), "{:?}", record.notes);
+        assert_eq!(record.response.unwrap().body_size, whole.len());
+    }
+}
+
 // A client waits for its own calls when the server takes no more, not for
 // those of another client.
 #[tokio::test]
