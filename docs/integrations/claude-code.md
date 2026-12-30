@@ -202,7 +202,7 @@ whether the change applied, so check `session list` before you write again.
 
 ## Limits
 
-Paths on this page are macOS paths. The headless `sniper` binary serves the same
+Paths on this page are macOS paths. The headless `sniper` binary (`sniper-server` on macOS) serves the same
 API as `sniper-desktop`. The local API is unauthenticated and bound to loopback
 by design ([architecture](../architecture.md)). A remote headless listener adds
 a bootstrap token, but point the agent at a loopback instance.

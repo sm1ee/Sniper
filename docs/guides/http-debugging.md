@@ -527,9 +527,9 @@ findings** forgets them.
 
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
-shows it, and what the last retest said. A finding with a control has that too, with who
-sent which: "What is normal: `GET /orders/1042` as omar gets 404." On a closed row it takes all of them, up to
-100. Values whose name says that they sign in are replaced with `[hidden]`, and so is the
+shows it, and what the last retest said. Where the finding has a control request, the
+report says what that got and who sent each: "What is normal: `GET /orders/1042` as omar
+gets 404." On a closed row it takes all of them, up to 100. Values whose name says that they sign in are replaced with `[hidden]`, and so is the
 code of a link that has `reset`, `verify`, `activate`, `confirm` or `password` before it in
 the path, also in `Referer` and `Location`. A code that does not look random is shown, and
 so is that of another link. What is hidden in the request and the response is hidden in
@@ -740,11 +740,11 @@ also halfway through a Fuzzer attack or a check. Any other sign-in, and a value 
 over, stays as it is until you change it.
 
 A check of an older GET or HEAD goes out with the newest token of the same account, and
-the dialog names the sign-in. HTTP has to have the answer that gave the old token. So does
-**Retest**, once the token of the finding has ended and if its control was signed in with
-the same one: the result then says `with a newer token`. All else goes out as it was
-captured: a request that writes or signs out, a token that was tried, a finding about one,
-and a request that has its token in the address too. Where a check ends signed out and HTTP
+the dialog names the sign-in. HTTP has to have the answer that gave the old token.
+**Retest** takes the newest one too, once the token of the finding has ended and if its
+control had that same token: the result then says `with a newer token`. All else goes out as
+it was captured: a request that writes or signs out, a token that somebody made to try it, a
+finding about a token, and a request that has its token in the address too. Where a check ends signed out and HTTP
 has a newer sign-in that Sniper cannot tell for the same account, it names the request:
 look whose it is, then **Update**.
 
@@ -802,8 +802,8 @@ data too. It is a lead: the data may be meant for every user. Where signed out g
 **Same** too, or nearly the same, the page is public. Where
 **Owner** has no name, look at whose data it is: it can be of an account that you ticked.
 When the owner looks signed out or gets no 2xx, nobody else is asked.
-These rows come first, and among them what an account seldom gets: a colleague gets the
-same nearly everywhere.
+The rows that stand out come first, and among them what an account seldom gets: a
+colleague gets the same nearly everywhere.
 
 A session keeps its last 20 checks, or fewer with over 5,000 endpoints in all. The
 requests of this check and of those below are in HTTP history.
@@ -1173,7 +1173,7 @@ to be in Scope. The dialog says how many names and requests go out.
 - **Query** has names that this session knows from the site, then some 1,450 that apps
   often have. 32 flags, such as `debug` and `is_admin`, go out with `1` and `true` too.
 - **Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
-  No cache keeps the answers for others.
+  Each address has a random name in it, so that a cache keeps the answer from others.
 - A value of the query that is a list of fields, such as `expand=tags,uploader`, also goes
   out with up to 30 other fields of the captured JSON answer. The dialog says for which.
 - Names that sign in are left out, and so are those that say what to do, such as `delete`.

@@ -48,9 +48,9 @@ start (`another Sniper runtime is already using data dir ...`) or, if nothing
 else is running, attaches to the operator's real session.
 
 The commands use a release build: run `cargo build --release --bins` in a
-checkout first. With an installed copy, write `sniper-cli` for
-`./target/release/sniper-cli`, and for `./target/release/sniper` write
-`sniper-server` on macOS and `sniper` elsewhere.
+checkout first, and write `./target/release/sniper-cli` for `sniper-cli`. With
+an installed copy, write `sniper-server` on macOS and `sniper` elsewhere for
+`./target/release/sniper`.
 
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
@@ -104,7 +104,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 lines that come from one are named there, not shown. `--pattern` and
 `--exclude` each replace their list; a pattern that names no host is refused
 before anything is sent. A pattern has no port: this one covers every port of
-`127.0.0.1`, which the answer says in `note`.
+`127.0.0.1`, and `note` says so in the answer once you apply it.
 
 Instead of `--api`, the CLI can take `SNIPER_API_ADDR=http://127.0.0.1:18927`,
 or `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, from which it finds the running

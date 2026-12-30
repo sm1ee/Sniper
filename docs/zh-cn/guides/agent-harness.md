@@ -24,7 +24,7 @@ Sniper 是一个本地拦截代理。它部署在待测对象一侧，记录经�
 
 为 Harness 启动隔离实例。Sniper 每个数据目录只允许运行一个实例；不单独指定 `SNIPER_DATA_DIR` 时，新实例要么拒绝启动（`another Sniper runtime is already using data dir ...`），要么在无其他实例运行时直接连上操作员的真实会话。
 
-以下命令使用 release 构建：请先在源码检出目录中运行 `cargo build --release --bins`。使用已安装的版本时，把 `./target/release/sniper-cli` 换成 `sniper-cli`；`./target/release/sniper` 在 macOS 上换成 `sniper-server`，在其他系统上换成 `sniper`。
+以下命令使用 release 构建：请先在源码检出目录中运行 `cargo build --release --bins`，并把 `sniper-cli` 换成 `./target/release/sniper-cli`。使用已安装的版本时，`./target/release/sniper` 在 macOS 上换成 `sniper-server`，在其他系统上换成 `sniper`。
 
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \

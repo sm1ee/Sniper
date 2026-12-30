@@ -24,7 +24,7 @@ LLM APIゲートウェイではありません。プロバイダーのAPIキー�
 
 ハーネス用のインスタンスは分離して起動します。Sniperは1つのデータディレクトリにつき1ランタイムしか許可しません。専用の `SNIPER_DATA_DIR` を指定しないと、`another Sniper runtime is already using data dir ...` で起動に失敗するか、他に起動中のプロセスがなければオペレーター自身のセッションに接続してしまいます。
 
-以下のコマンドはリリースビルドを使います。先にソースのチェックアウトで `cargo build --release --bins` を実行してください。インストール版を使う場合は、`./target/release/sniper-cli` を `sniper-cli` に、`./target/release/sniper` をmacOSでは `sniper-server`、それ以外では `sniper` に読み替えてください。
+以下のコマンドはリリースビルドを使います。先にソースのチェックアウトで `cargo build --release --bins` を実行し、`sniper-cli` を `./target/release/sniper-cli` に読み替えてください。インストール版を使う場合は、`./target/release/sniper` をmacOSでは `sniper-server`、それ以外では `sniper` に読み替えてください。
 
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
@@ -66,7 +66,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 {"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-`api.body` が、実際に送信される内容です。ドライランはファイルやstdinを読まないため、そこから渡す行は内容ではなく参照元だけが表示されます。`--pattern` と `--exclude` は、それぞれの一覧全体を置き換えます。ホストを含まないパターンは、何も送信せずに拒否されます。パターンはポートを持ちません。この例は `127.0.0.1` のすべてのポートが対象になり、そのことが応答の `note` に入ります。
+`api.body` が、実際に送信される内容です。ドライランはファイルやstdinを読まないため、そこから渡す行は内容ではなく参照元だけが表示されます。`--pattern` と `--exclude` は、それぞれの一覧全体を置き換えます。ホストを含まないパターンは、何も送信せずに拒否されます。パターンはポートを持ちません。この例は `127.0.0.1` のすべてのポートが対象になり、実際に適用すると、そのことが応答の `note` に入ります。
 
 `--api` の代わりに `SNIPER_API_ADDR=http://127.0.0.1:18927` も使えます。`SNIPER_DATA_DIR=/tmp/sniper-doc-harness` を指定した場合は、CLIがそのディレクトリから実行中のインスタンスを見つけます。
 

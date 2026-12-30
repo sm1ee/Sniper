@@ -24,7 +24,7 @@ LLM API 게이트웨이는 아닙니다. 제공자 키를 보관하지 않고 �
 
 하네스용 인스턴스는 격리해서 실행합니다. Sniper는 데이터 디렉터리마다 런타임을 하나만 허용합니다. `SNIPER_DATA_DIR`을 따로 주지 않으면 시작을 거부하거나(`another Sniper runtime is already using data dir ...`), 실행 중인 Sniper가 없을 때는 운영자의 실제 세션에 붙습니다.
 
-아래 명령은 릴리스 빌드를 씁니다. 먼저 체크아웃에서 `cargo build --release --bins`를 실행하세요. 설치한 Sniper를 쓴다면 `./target/release/sniper-cli` 대신 `sniper-cli`를, `./target/release/sniper` 대신 macOS에서는 `sniper-server`, 그 밖에서는 `sniper`를 쓰세요.
+아래 명령은 릴리스 빌드를 씁니다. 먼저 체크아웃에서 `cargo build --release --bins`를 실행하고, `sniper-cli` 대신 `./target/release/sniper-cli`를 쓰세요. 설치한 Sniper를 쓴다면 `./target/release/sniper` 대신 macOS에서는 `sniper-server`, 그 밖에서는 `sniper`를 쓰세요.
 
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
@@ -66,7 +66,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 {"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-`api.body`가 실제로 보내는 내용입니다. dry-run은 파일이나 stdin을 읽지 않으므로, 거기서 가져올 줄은 내용 대신 출처만 나옵니다. `--pattern`과 `--exclude`는 각각 자기 목록 전체를 바꿉니다. 호스트가 아닌 패턴은 보내기 전에 거부합니다. 패턴에는 포트가 없습니다. 위의 패턴은 `127.0.0.1`의 모든 포트에 맞으며, 답의 `note`에 그렇게 나옵니다.
+`api.body`가 실제로 보내는 내용입니다. dry-run은 파일이나 stdin을 읽지 않으므로, 거기서 가져올 줄은 내용 대신 출처만 나옵니다. `--pattern`과 `--exclude`는 각각 자기 목록 전체를 바꿉니다. 호스트가 아닌 패턴은 보내기 전에 거부합니다. 패턴에는 포트가 없습니다. 위의 패턴은 `127.0.0.1`의 모든 포트에 맞으며, 실제로 적용하면 답의 `note`에 그렇게 나옵니다.
 
 `--api` 대신 `SNIPER_API_ADDR=http://127.0.0.1:18927`을 쓸 수 있습니다. `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`를 주면 CLI가 거기서 실행 중인 인스턴스를 찾습니다.
 
