@@ -170,13 +170,14 @@ a hundred, is taken for that of an order. The `jwt` rule names the claims of a
 token that hold a password, a key or a password hash.
 
 A password is found by its name, also where a settings API has the name in one field and
-the value in another, in a form that shows the one it was saved with, in a table whose
-column says so in one of a dozen languages, and behind the option of a command in the log
-of a build (`mysql -p…`, `curl -u …`, `sshpass -p …`). A place such as
-`os.environ["DB_PASSWORD"]` or the ARN of a secret is none. Nor is what an answer of 400
-to 499 says of a password that the request sent, such as `too_short`. A code or a reset link that
-belongs in a message to the person is **High**, but not the token that the server gives to
-whoever sent the right code.
+the value in another, in a form that shows the one it was saved with, in a CSV or a table
+like it whose column says so in one of a dozen languages, and behind the option of a
+command in the log of a build (`mysql -p…`, `curl -u …`, `sshpass -p …`). A table in an
+HTML page is not read. A place such as `os.environ["DB_PASSWORD"]`, the ARN of a secret
+and a stand-in such as `(unchanged)` or `--secret-value--` are none. Nor is what an
+answer of 400 to 499 says of a password that the request sent, such as `too_short`. A
+code or a reset link that belongs in a message to the person is **High**, but not the
+token that the server gives to whoever sent the right code.
 
 ## Source code and files that a server gives out
 
