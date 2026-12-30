@@ -18,6 +18,7 @@ use super::{
 
 const FILES: &str = "srv/files";
 const KERNEL: &str = "Linux version 6.1.0-18-amd64 (builder@example.com) (gcc-12 (Debian 12.2.0-14) 12.2.0) #1 SMP\n";
+const MAC_ACCOUNTS: &str = "##\n# User Database\n#\nroot:*:0:0:System Administrator:/var/root:/bin/sh\ndaemon:*:1:1:System Services:/var/root:/usr/bin/false\n";
 const INI: &str = "; for 16-bit app support\r\n[fonts]\r\n";
 
 /// The file at an address below the folder of the app. `is_strict` where the
@@ -687,6 +688,10 @@ async fn no_file_that_can_change_is_named_in_what_can_write() {
         assert_eq!(asked("etc/passwd"), reads, "{method} {path}: {answer}");
         assert_eq!(asked("proc/version"), !reads, "{method} {path}: {answer}");
         assert!(!asked("win.ini"), "{method} {path}");
+        let config = crate::scanner::ScannerConfig::default();
+        let rows = sent.iter().map(|(row, _)| row);
+        let mut more = rows.flat_map(|it| crate::scanner::scan_transaction(it, &config));
+        assert!(!more.any(|it| it.title.ends_with(" in response")));
         assert_eq!(
             answer["values"][0]["came"], "reacts",
             "{method} {path}: {answer}"
@@ -1003,7 +1008,16 @@ async fn a_file_and_a_redirect_are_told_once() {
             // It takes what begins with its own address.
             "own" if value != "/account" && !value.contains("://127.0.0.1") => status(400, "no"),
             "own" => leads(&value),
-            _ => open(&below(&value), false),
+            _ => match open(&below(&value), false) {
+                // It begins with a comment, as other files of the system do.
+                it if uri.path() == "/file"
+                    || it.status() != 200
+                    || it.headers()["content-type"] == "text/html; charset=utf-8" =>
+                {
+                    it
+                }
+                _ => MAC_ACCOUNTS.into_response(),
+            },
         }
     }))
     .await;
@@ -1029,6 +1043,7 @@ async fn a_file_and_a_redirect_are_told_once() {
     let mut own = Vec::new();
     for (path, its) in [
         ("/file?file=invoice.pdf", "/file?file=../../etc/passwd"),
+        ("/mac?file=invoice.pdf", "/mac?file=../../etc/passwd"),
         ("/go?next=/account", "/go?next=https://partner.example.com/"),
         (
             "/out?own=/account",

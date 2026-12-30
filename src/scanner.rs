@@ -77,7 +77,10 @@ pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding, record: &TransactionRecord) -> bool {
     let is_its_own = match &*finding.title {
         // `origin:port@host` reads as a password.
-        "/etc/passwd in response" | "win.ini in response" | "Credentials in URL" => true,
+        "/etc/passwd in response"
+        | "win.ini in response"
+        | source_code::SYSTEM_FILE
+        | "Credentials in URL" => true,
         "Possible open redirect" => leads_to_made_up_site(record),
         _ => false,
     };
