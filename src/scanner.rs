@@ -2945,7 +2945,7 @@ fn secret_patterns() -> (&'static [SecretPattern], &'static [Option<Regex>]) {
     static PATTERNS: &[SecretPattern] = &[
         // ── Cloud provider secrets ──
         (
-            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})"#,
+            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b\\?["']?\s*[:=]\s*\\?["']?([A-Za-z0-9/+=]{40})"#,
             "AWS Secret Access Key",
             Severity::High,
         ),
@@ -8402,6 +8402,11 @@ fn url_authority_carries_credentials(text: &str, own_host: &str) -> bool {
         let Some((user, password)) = userinfo.split_once(':') else {
             return false;
         };
+        // The site and a port before the `@` pass for its own address where
+        // only the beginning is checked.
+        if user.eq_ignore_ascii_case(own_host) && password.parse::<u16>().is_ok() {
+            return false;
+        }
         // A name on an internal network may carry an underscore (`db_server`).
         !user.is_empty()
             && !password.is_empty()
@@ -8421,11 +8426,6 @@ fn session_token_parameter_in_url(record: &TransactionRecord) -> Option<String> 
         if let Some(key) = path_only.split(';').skip(1).find_map(|segment| {
             let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
             let key = percent_decode(&key.replace('+', " ")).to_ascii_lowercase();
-        // The site and a port before the `@` pass for its own address where
-        // only the beginning is checked.
-        if user.eq_ignore_ascii_case(own_host) && password.parse::<u16>().is_ok() {
-            return false;
-        }
             (matches!(key.as_str(), "jsessionid" | "phpsessid")
                 && session_token_value_looks_sensitive(&key, value))
             .then_some(key)
@@ -13192,6 +13192,11 @@ mod tests {
                 "application/javascript",
                 format!("AWS.config.update({{accessKeyId:e.id,secretAccessKey:'{fake_secret}'}})"),
             ),
+            // What a webhook got, in a text of the answer.
+            (
+                "application/json",
+                format!(r#"{{"body":"{{\"SecretAccessKey\" : \"{fake_secret}\"}}"}}"#),
+            ),
         ] {
             let titles = titles_for("/aws", kind, &body);
             assert_eq!(
@@ -14072,12 +14077,18 @@ mod tests {
             "/bitrix/redirect.php?goto=https://news.example.com%252Fnews%252Fview%253Ftime%253D12:30&mail=a@example.com",
             "/r?url=https://example.com/a:b@c",
             "/r?next=https://example.com?x=1:2&y=z@w",
+            // The site itself, as a check that looks at the beginning wants it.
+            "/r?next=https://example.com:443@evil.example.org/",
+            "/r?next=https%3A%2F%2FEXAMPLE.com%3A8443%40evil.example.org%2F",
         ] {
             assert!(!titles(path, None).iter().any(|title| title == "Credentials in URL"), "{path}");
         }
         for path in [
             "/proxy?u=https://admin:s3cret@internal.example.com/",
             "/proxy?u=https%3A%2F%2Fadmin%3As3cret%40internal.example.com%2F",
+            "/proxy?u=https://example.com:s3cret@internal.example.com/",
+            "/proxy?u=https://example.com:99999@internal.example.com/",
+            "/proxy?u=https://shop:4430@internal.example.com/",
         ] {
             assert!(
                 titles(path, None)
@@ -14123,18 +14134,12 @@ mod tests {
             "<=2.1.3.0-beta",
             "^1.2.3",
             ">=7,<7.0.3|>=8,<9.5.2",
-            // The site itself, as a check that looks at the beginning wants it.
-            "/r?next=https://example.com:443@evil.example.org/",
-            "/r?next=https%3A%2F%2FEXAMPLE.com%3A8443%40evil.example.org%2F",
             "1.0.0|2.0.0",
             "<2020.09.14-dev",
         ] {
             assert!(is_version_constraint(value), "{value}");
         }
         for value in [
-            "/proxy?u=https://example.com:s3cret@internal.example.com/",
-            "/proxy?u=https://example.com:99999@internal.example.com/",
-            "/proxy?u=https://shop:4430@internal.example.com/",
             "Tr0ub4dor9Horse",
             "<Passw0rd>",
             "2.0.5",
