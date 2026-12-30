@@ -7990,7 +7990,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
     // Credentials in URL (userinfo component)
     {
         // Check request path / referer for credentials
-        if url_text_carries_credentials(&record.path) {
+        if url_text_carries_credentials(&record.path, &record.host) {
             findings.push(make_finding(
                 record,
                 Severity::High,
@@ -8002,7 +8002,9 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
         }
         // Also check Referer header
         for h in &record.request.headers {
-            if h.name.eq_ignore_ascii_case("referer") && url_text_carries_credentials(&h.value) {
+            if h.name.eq_ignore_ascii_case("referer")
+                && url_text_carries_credentials(&h.value, &record.host)
+            {
                 findings.push(make_finding(
                     record,
                     Severity::High,
@@ -8334,16 +8336,17 @@ fn password_key_names_a_package(body: &str, word_start: usize) -> bool {
 /// `?` or `#`, and one inside a query value ends with the value at `&`, so an
 /// encoded URL in a parameter (`goto=https://host%252Fpath:1&mail=a@b`) names
 /// none. Matching `user:pass@` across the whole text read those as one.
-fn url_text_carries_credentials(text: &str) -> bool {
-    if url_authority_carries_credentials(text) {
+fn url_text_carries_credentials(text: &str, own_host: &str) -> bool {
+    if url_authority_carries_credentials(text, own_host) {
         return true;
     }
     let once = percent_decode(text);
-    url_authority_carries_credentials(&once)
-        || url_authority_carries_credentials(&percent_decode(&once))
+    url_authority_carries_credentials(&once, own_host)
+        || url_authority_carries_credentials(&percent_decode(&once), own_host)
 }
 
-fn url_authority_carries_credentials(text: &str) -> bool {
+fn url_authority_carries_credentials(text: &str, own_host: &str) -> bool {
+    let own_host = crate::scope::host_without_port(own_host);
     text.match_indices("://").any(|(index, _)| {
         let before = &text.as_bytes()[..index];
         let ends_with = |scheme: &[u8]| {
@@ -8399,6 +8402,11 @@ fn session_token_parameter_in_url(record: &TransactionRecord) -> Option<String> 
         if let Some(key) = path_only.split(';').skip(1).find_map(|segment| {
             let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
             let key = percent_decode(&key.replace('+', " ")).to_ascii_lowercase();
+        // The site and a port before the `@` pass for its own address where
+        // only the beginning is checked.
+        if user.eq_ignore_ascii_case(own_host) && password.parse::<u16>().is_ok() {
+            return false;
+        }
             (matches!(key.as_str(), "jsessionid" | "phpsessid")
                 && session_token_value_looks_sensitive(&key, value))
             .then_some(key)
@@ -14069,12 +14077,18 @@ mod tests {
             "<=2.1.3.0-beta",
             "^1.2.3",
             ">=7,<7.0.3|>=8,<9.5.2",
+            // The site itself, as a check that looks at the beginning wants it.
+            "/r?next=https://example.com:443@evil.example.org/",
+            "/r?next=https%3A%2F%2FEXAMPLE.com%3A8443%40evil.example.org%2F",
             "1.0.0|2.0.0",
             "<2020.09.14-dev",
         ] {
             assert!(is_version_constraint(value), "{value}");
         }
         for value in [
+            "/proxy?u=https://example.com:s3cret@internal.example.com/",
+            "/proxy?u=https://example.com:99999@internal.example.com/",
+            "/proxy?u=https://shop:4430@internal.example.com/",
             "Tr0ub4dor9Horse",
             "<Passw0rd>",
             "2.0.5",
