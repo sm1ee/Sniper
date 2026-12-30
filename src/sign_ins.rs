@@ -256,9 +256,10 @@ impl SignIns {
     }
 
     /// As whom a check sends a request again: the sign-in that it had, or for one that
-    /// only reads the one whose account its own token names. Nobody saved that token, so
-    /// somebody can have made it to try it: in doubt it is None, and the request goes out
-    /// as it is. Not for a check of the token itself.
+    /// only reads the one whose account its own token names. All else that says who sent it
+    /// has to be what the sign-in has now, as it can say for whom an admin works. Nobody
+    /// saved that token, so somebody can have made it to try it: in doubt it is None, and
+    /// the request goes out as it is. Not for a check of the token itself.
     pub(crate) async fn goes_on_as(
         &self,
         request: &EditableRequest,
@@ -288,9 +289,8 @@ impl SignIns {
             };
             let mut own = own.iter();
             own.all(|it| {
-                now.contains(it)
-                    || host.earlier.contains(it)
-                    || has_its_kind(it) && is_a_clients(it)
+                let was_its_token = host.earlier.contains(it) && account(it).is_some();
+                now.contains(it) || was_its_token || has_its_kind(it) && is_a_clients(it)
             })
         };
         let is_it = own.iter().any(is_session) && self.with_host(&name, place, is_real)?;
@@ -1100,13 +1100,20 @@ pub fn put(headers: &mut Vec<HeaderRecord>, sign_in: &[HeaderRecord]) {
 /// Gives a request the values that its sign-in has now, each in the place of
 /// the old one. What else it says stays, as `put` does not let it: a cookie that
 /// was changed to try it is what the request is about. So does a cookie against
-/// forgery: a sign-in does not have the header that must say the same. Of two
+/// forgery: a sign-in does not have the header that must say the same. So does one
+/// that is a word there or here: `acting_user` says as whom an admin works. Of two
 /// with one name either can be what is tried.
 pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
     let own = pairs(headers);
     let is_twice = |name: &str| own.iter().filter(|((it, _), _)| it == name).count() > 1;
+    let is_a_word = |(name, value): &Pair| {
+        let cookie = name.strip_prefix(COOKIE);
+        cookie.is_some_and(|name| !is_secret(name, value))
+    };
+    let was_a_word = |name: &str| own.iter().any(|(it, _)| it.0 == name && is_a_word(it));
     let new = pairs(sign_in).into_iter().filter(|(_, is_who)| *is_who);
-    let new = new.map(|(pair, _)| pair).filter(|it| !is_twice(&it.0));
+    let new = new.map(|(pair, _)| pair);
+    let new = new.filter(|it| !is_twice(&it.0) && !is_a_word(it) && !was_a_word(&it.0));
     let new: BTreeMap<String, String> = new.collect();
     for header in headers {
         let name = header.name.trim().to_ascii_lowercase();

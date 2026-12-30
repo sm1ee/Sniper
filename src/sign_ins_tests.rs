@@ -235,18 +235,22 @@ fn a_sign_in_changes_only_its_lines_of_a_text() {
 
 #[test]
 fn newer_values_leave_the_rest_of_a_request_as_it_was_tried() {
-    let tried = format!("{A}; role=admin; theme=dark; XSRF-TOKEN=1");
+    let tried = "role=admin; theme=dark; XSRF-TOKEN=1; acting_user=bob; mfa=wrong";
+    let tried = format!("{A}; {tried}");
     let mut request = headers(&[
         ("Host", "shop.example.com"),
         ("Cookie", &tried),
         ("X-Csrf-Token", "1"),
         ("X-Forwarded-For", "127.0.0.1"),
     ]);
-    let now = format!("{B}; role=user; theme=light; XSRF-TOKEN=2; lang=en");
+    let now = "role=user; theme=light; XSRF-TOKEN=2; acting_user=carl; \
+               mfa=5c6b7a8d9e0f1a2b3c4d5e6f; lang=en";
+    let now = format!("{B}; {now}");
     renew(&mut request, &headers(&[("cookie", &now)]));
     // The header against forgery is in no sign-in, and has to say what the
     // cookie says.
-    let renewed = format!("{B}; role=admin; theme=dark; XSRF-TOKEN=1");
+    let renewed = "role=admin; theme=dark; XSRF-TOKEN=1; acting_user=bob; mfa=wrong";
+    let renewed = format!("{B}; {renewed}");
     let expected = [
         ("Host", "shop.example.com"),
         ("Cookie", &*renewed),
@@ -2107,8 +2111,8 @@ static BEGAN: std::sync::LazyLock<DateTime<Utc>> =
     std::sync::LazyLock::new(|| Utc::now() - chrono::Duration::hours(1));
 
 /// Headers in short: `K` is the key of an app, `S1` a cookie of a session, `D1`
-/// one of a device, `r1` one of another path, `17@1` a token of account 17 from
-/// time 1, and `at=17@1` one in a cookie. Somebody made `17@1x`, with another
+/// one of a device, `r1` one of another path, `ubob` one that says as whom an admin
+/// acts, `17@1` a token of account 17 from time 1, and `at=17@1` one in a cookie. Somebody made `17@1x`, with another
 /// signature, `17@1n`, with none, and `17@2k`, with that of `17@1`.
 fn in_short(text: &str) -> Vec<HeaderRecord> {
     let of = |text: &str| {
@@ -2132,6 +2136,7 @@ fn in_short(text: &str) -> Vec<HeaderRecord> {
             ("S", number) => cookies.push(format!("session={}", long(number))),
             ("D", number) => cookies.push(format!("device={}", long(number))),
             ("r", number) => cookies.push(format!("refresh_token={}", long(number))),
+            ("u", name) => cookies.push(format!("acting_user={name}")),
             ("a", token) => cookies.push(format!("at={}", of(&token[2..]))),
             _ => found.push(("Authorization", format!("Bearer {}", of(word)))),
         }
@@ -2400,6 +2405,19 @@ async fn whose_a_request_is_whoever_asks() {
             "update ada K 17@3",
             "ada - ada - - - ada",
         ),
+        // As whom an admin acts is no token, and stays as it was.
+        (
+            "save ada 17@1 ubob",
+            "17@1 ubob",
+            "update ada 17@2 ucarl",
+            "ada - ada - ada - -",
+        ),
+        (
+            "save ada 17@1 ubob",
+            "17@2 ubob",
+            "update ada 17@3 ucarl",
+            "ada - - - - - -",
+        ),
         // One that has not ended goes out in a retest, as the finding has it.
         (
             "save ada K 17@1",
@@ -2580,13 +2598,13 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada S1 17@1",
             "S1 17@1",
             "update ada S2 17@2",
-            "ada - ada - ada - ada",
+            "ada - ada - ada - -",
         ),
         (
             "save ada S1 17@2",
             "S1 17@1",
             "save ada S2 17@3",
-            "ada - - - - - ada",
+            "ada - - - - - -",
         ),
         ("save ada S1 17@1", "S3 17@1", "", nobody),
         ("save ada S1 17@1", "S1", "", "ada ada - ada ada - ada"),
@@ -2594,7 +2612,7 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada S1 17@1",
             "S1",
             "update ada S2 17@2",
-            "ada - - - ada - ada",
+            "ada - - - ada - -",
         ),
         ("save ada S1 17@1", "S1 D1", "", nobody),
         (
