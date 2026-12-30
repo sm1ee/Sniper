@@ -106,15 +106,15 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 |---|---|
 | **Proxy** | HTTP 转发、HTTPS MITM、gRPC 调用、带认证的上游 HTTP/SOCKS5 代理链、持久化根 CA、`https://sniper` 证书页面。**Connect elsewhere** 把某个主机连接到另一台服务器，请求和 TLS 中的名称保持不变 |
 | **Browsers** | 一键启动已配置代理和 CA 的浏览器，也可交由 AI Agent 驱动 |
-| **Capture** | HTTP 历史记录、WebSocket 会话、拦截队列、Replace 规则，以及在沙盒中渲染 HTML 和图片响应。**hosts not read** 列出 Sniper 无法读取其 HTTPS 的主机及原因。**Import…** 导入 HAR 文件或从 Burp 保存的请求 |
+| **Capture** | HTTP 历史记录、可搜索帧的 WebSocket 会话、拦截队列、Replace 规则，以及在沙盒中渲染 HTML 和图片响应。**hosts not read** 列出 Sniper 无法读取其 HTTPS 的主机及原因。**Import…** 导入 HAR 文件或从 Burp 保存的请求 |
 | **TCP** | 非 HTTP 协议中继：指向目标的 TCP 或 UDP 监听器，支持 TLS 解密，开启后可接受其他设备接入，同时接管不承载 HTTP 的 CONNECT 隧道（使用 TLS 的先解密）。每条连接可按 Hex 或 Text 以对话形式查看，支持分段与搜索；Intercept 可拦下、编辑、放行或丢弃读取内容，Replay 可重发对话（[指南](../guides/tcp-relay.md)） |
-| **Findings** | 针对敏感数据、泄露的源代码与文件、各语言的错误与调试页面、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个站点、主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量。请求菜单中的 **Check inputs…** 在每个值中发送无害的符号，并列出服务器处理出错的值。**Guess parameters…** 在 GET 请求中尝试约 1450 个参数名或 104 个请求头，并列出会改变响应的名称。**Copy report** 把一条发现连同其请求写成报告，并去掉登录信息 |
+| **Findings** | 针对敏感数据、泄露的源代码与文件、各语言的错误与调试页面、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个站点、主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量。请求菜单中的 **Check inputs…** 在每个值中发送无害的符号，并列出服务器处理出错的值，包括会打开服务器文件、重定向到其他站点、写入响应头或被当作数据库运算符的值。**Guess parameters…** 在 GET 请求中尝试约 1450 个参数名或 104 个请求头，并列出会改变响应的名称。**Add finding…** 记下你自己发现的问题。**Copy report** 把一条发现连同其请求写成报告，并去掉登录信息 |
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
 | **Scan ▸ Active scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
-| **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET、HEAD 和 GraphQL 查询。**Through a cache** 还会检查缓存是否把你的页面交给任何人。对 401 或 403 的请求，**Try ways around…** 用最多 24 种其他写法发送该地址，只列出绕过拒绝的写法 |
+| **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET、HEAD 和 GraphQL 查询。**Through a cache** 还会检查缓存是否把你的页面交给任何人。对 401 或 403 的请求，**Try ways around…** 用最多 24 种其他写法发送该地址，只列出绕过拒绝的写法。**Try as another site…** 说明其他站点的页面能否用你的 Cookie 读取响应，**Check token…** 说明服务器是否接受无人签名的 JWT |
 | **Sign-ins** | **Save sign-in…** 将请求中的 Cookie 和登录请求头以名称保存。Replay、Check access、`sniper-cli` 和 Agent 都可用该名称使用这个账号 |
 | **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
-| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。HTTP/1.x 下每个字节都按你写的发送。**Changes** 标出与上一次响应的不同之处。相关标签页可归入可折叠的分组。Send 旁菜单中的 **Send at once…** 将一个请求最多发送 50 次，或将分组中的每个标签页各发送一次，使它们同时到达。同一菜单中的 **Check change…** 以另一个账号将写请求发送一次，并说明之后返回给所有者的数据是否改变。**Fields** 可解析 Protobuf（无需 schema）、MessagePack、CBOR、gRPC 和 gRPC-Web 正文，并可编辑 Protobuf、MessagePack 和 CBOR 请求字段。**GraphQL** 按原有换行显示请求的查询及变量，并将修改写回请求。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。类型中注明字符集（如 EUC-KR）的文本按文本编辑，并以该字符集发送。**Import cURL** 支持解析 `-F` 表单 |
+| **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。HTTP/1.x 下每个字节都按你写的发送。**Changes** 标出与上一次响应的不同之处。相关标签页可归入可折叠的分组。Send 旁菜单中的 **Send at once…** 将一个请求最多发送 50 次，或将分组中的每个标签页各发送一次，使它们同时到达。同一菜单中的 **Check change…** 以另一个账号或另一个站点的身份将写请求发送一次，并说明之后返回给所有者的数据是否改变。**Fields** 可解析 Protobuf（无需 schema）、MessagePack、CBOR、gRPC 和 gRPC-Web 正文，并可编辑 Protobuf、MessagePack 和 CBOR 请求字段。**GraphQL** 按原有换行显示请求的查询及变量，并将修改写回请求。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。类型中注明字符集（如 EUC-KR）的文本按文本编辑，并以该字符集发送。**Import cURL** 支持解析 `-F` 表单 |
 | **Fuzzer** | 向标记位置批量发送 payload 列表（Sniper、Battering ram，或每个位置各有列表的 Pitchfork），也支持文件上传等二进制正文内部位置；后台运行并显示进度，支持 **Stop**、请求间隔延迟和命中响应即停。按 Odd 排序可先看到与其他不同的响应；在一个响应中选中某个值，即可用一列显示每个结果的该值 |
 | **Tools** | 编解码、哈希、JWT 读取与签名、数据转换 |
 | **Sessions** | 独立工作区，各自保存记录、Scope 和状态，常驻各工具左侧：单击即可切换查看，行内显示流量来源、待处理拦截数以及运行中或已完成的任务。单个会话可启用独立代理端口，与其他会话并行抓包，并拥有独立的浏览器和 TCP 监听器。列表支持分组、置顶和排序，行名称下方可自选展示内容：域名、最后捕获时间、创建时间、请求数 |
