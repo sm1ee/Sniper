@@ -199,7 +199,7 @@ fn another_file(
     let own = Url::parse(&format!("{}://{}/", record.scheme, record.host)).ok()?;
     let link = own.join(written).ok()?;
     let is_own = link.origin() == own.origin();
-    if !is_signed_alone(&link) || is_of_a_page(&link, is_own) {
+    if !is_signed_alone(&link, record.started_at) || is_of_a_page(&link, is_own) {
         return None;
     }
     let is_same = |it: &&Url| {
@@ -229,34 +229,29 @@ fn another_file(
     ))
 }
 
-/// Whether a link has a signature and nothing that says how far it reaches: a
-/// folder, the start of an address, or a policy or a list with a wildcard. A link
-/// of Azure says it in names of its own.
-fn is_signed_alone(link: &Url) -> bool {
+/// Whether a link has a signature, and beside it nothing but a time around `now`.
+/// Any other value can say how far the signature reaches: a folder, a policy, a
+/// container of Azure, a list of files or the person that they are for.
+fn is_signed_alone(link: &Url, now: DateTime<Utc>) -> bool {
     let is_signature = |name: &str| name == "sig" || name.ends_with("Signature");
-    let reaches = |value: &str| {
-        let in_base64 = value.trim_end_matches(['=', '_']).replace('-', "+");
-        let in_base64 = in_base64.replace(['_', '~'], "/");
-        let text = STANDARD_NO_PAD.decode(in_base64).ok();
-        let text = text.and_then(|it| String::from_utf8(it).ok());
-        let mut folders = link.path().rsplit('/').skip(1);
-        value.contains(['/', '*'])
-            || text.is_some_and(|it| it.contains(['/', '*']))
-            || !value.is_empty() && folders.any(|it| it == value)
-    };
-    let query: Vec<_> = link.query_pairs().collect();
-    let is_azure = ["sv", "sp"]
-        .iter()
-        .all(|name| query.iter().any(|it| it.0 == **name));
-    let (signatures, others): (Vec<_>, Vec<_>) = query.iter().partition(|it| is_signature(&it.0));
     let is_made = |value: &str| {
         value.len() >= 16
             && value.bytes().any(|it| it.is_ascii_digit())
             && value.bytes().any(|it| it.is_ascii_alphabetic())
     };
-    !is_azure
-        && matches!(&signatures[..], [(_, value)] if is_made(value))
-        && !others.iter().any(|(_, value)| reaches(value))
+    let is_a_time = |value: &str| {
+        let seconds = value.parse().map(|it: i64| match value.len() {
+            13 => it / 1000,
+            _ => it,
+        });
+        let is_near = |it: i64| it.abs_diff(now.timestamp()) < 10 * 366 * 86_400;
+        let date = value.get(..10).unwrap_or("");
+        seconds.is_ok_and(is_near) || chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+    };
+    let query: Vec<_> = link.query_pairs().collect();
+    let (signatures, others): (Vec<_>, Vec<_>) = query.iter().partition(|it| is_signature(&it.0));
+    matches!(&signatures[..], [(_, value)] if is_made(value))
+        && others.iter().all(|(_, value)| is_a_time(value))
 }
 
 /// Pictures and media, which a folder of a CDN has by the hundred. On a host
@@ -434,7 +429,7 @@ mod tests {
             both(&plain("/o/a/plan.pdf"), &plain("/o/b/notes.pdf")),
             both(&plain("/o/7/export.zip"), &plain("/o/8/export.zip")),
             {
-                let own = with("Expires=1798700000&KeyName=k1&Signature=SIGNED");
+                let own = with("Expires=1798700000&Signature=SIGNED");
                 (own("/api/files/7/content"), own("/api/files/8/content"))
             },
         ] {
@@ -465,6 +460,7 @@ mod tests {
             both(&query(a), &query(b))
         };
         let (csv, other) = ("/o/a/2026-11.csv", "/o/a/2026-10.csv");
+        let mut wrong = Vec::new();
         for (why, (a, b)) in [
             (
                 "each link has its own signature",
@@ -596,10 +592,61 @@ mod tests {
                     &format!("{other}?exp=1798700000&sig=YOUR_SIGNATURE"),
                 ),
             ),
+            (
+                "a container of Azure, by a policy that it keeps",
+                signed(csv, other, "sv=2022-11-02&si=readers&sr=c&sig=SIGNED"),
+            ),
+            (
+                "a folder of Azure, by such a policy",
+                signed(csv, other, "sv=2022-11-02&si=read&sr=d&sdd=1&sig=SIGNED"),
+            ),
+            (
+                "the name of a folder with a space",
+                signed(
+                    "/x/my%20reports/1.csv",
+                    "/x/my%20reports/2.csv",
+                    "folder=my%20reports&exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "the start of the name of a file",
+                signed(
+                    "/x/acme-01.csv",
+                    "/x/acme-02.csv",
+                    "prefix=acme-&exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "a list of files",
+                signed(
+                    "/dl/a.csv",
+                    "/dl/b.csv",
+                    "files=a.csv,b.csv&exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "a policy in hex",
+                signed(
+                    csv,
+                    other,
+                    "policy=7b2270617468223a222f6f2f612f2a227d&sig=SIGNED",
+                ),
+            ),
+            (
+                "a path encoded twice",
+                signed(csv, other, "path=%252Fo%252Fa%252F&sig=SIGNED"),
+            ),
+            (
+                "the person that the links are for",
+                signed("/o/a.pdf", "/o/b.pdf", "u=42&sig=SIGNED"),
+            ),
         ] {
             let found = listed_as("application/json", &json!([a, b]).to_string());
-            assert!(found.is_empty(), "{why}: {found:?}");
+            if !found.is_empty() {
+                wrong.push(why);
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:?}");
         // A picture stands in a page without an ending too.
         let own = with("exp=1798700000&sig=SIGNED");
         let page = format!("<img src=\"{}\"><img src=\"{}\">", own("/u/7"), own("/u/8"));
