@@ -91,6 +91,22 @@ test("saving asks for the name alone, with the one this session used last", asyn
   assert.deepEqual([f.told, f.failures], [["Saved user C"], []]);
 });
 
+// The last one saved was offered for the request of another account, and Enter
+// saved it over that.
+test("saving offers the name that the request belongs to", async () => {
+  const offered = async (owner) => {
+    const f = fixture({
+      "/api/transactions/r1/sign-in": { name: null, owner, signs_in: true, signed_out: false },
+      "/api/sign-ins": [saved("user A"), saved("user B", { saved_at: "2026-01-01T11:00:00Z" }), saved("theirs", { session_id: "s2" })],
+    });
+    await f.controller.save({}, "r1", "s1");
+    return f.names[0].name;
+  };
+  assert.equal(await offered("user A"), "user A");
+  assert.equal(await offered(null), "user B");
+  assert.equal(await offered("theirs"), "", "no name of another session can be saved here, and user B is another account");
+});
+
 test("a request with nothing that signs in, and one that is saved already, say so", async () => {
   const none = fixture({ "/api/transactions/r1/sign-in": { name: null, signs_in: false, signed_out: false } });
   await none.controller.save({}, "r1", "s1");

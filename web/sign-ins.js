@@ -42,11 +42,13 @@
 
     async function save(at, id, session) {
       try {
-        const request = await carriedBy(id, session);
-        if (!request.signs_in) throw new Error(NOTHING_TO_SAVE);
+        const { signs_in, owner } = await carriedBy(id, session);
+        if (!signs_in) throw new Error(NOTHING_TO_SAVE);
         const own = (await call("/api/sign-ins")).filter((it) => it.session_id === session);
         own.sort((a, b) => Date.parse(b.saved_at) - Date.parse(a.saved_at));
-        app.askName(at, own[0]?.name || "", (name) =>
+        // Under another's name it would take the place of that account.
+        const offered = owner ? own.find((it) => it.name === owner) : own[0];
+        app.askName(at, offered?.name || "", (name) =>
           tell(call("/api/sign-ins", { session_id: session, request: id, name }), `Saved ${name}`));
       } catch (error) {
         app.fail(error);
