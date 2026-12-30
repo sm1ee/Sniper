@@ -15379,7 +15379,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
 
     const pageItems = jsonArray(page.items);
     if (!pageItems.some((item) => item?.id === record.id)) {
-      showToast("A filter hides this request.", "info", 4000);
+      showHiddenByFilter(record);
       return false;
     }
 
@@ -15403,6 +15403,32 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
       if (ownsReveal()) renderHistory();
     }
   }
+}
+
+let hiddenByFilterToast = null;
+// The filters are saved, so only the person clears them.
+function showHiddenByFilter({ id, method }) {
+  hiddenByFilterToast?.remove();
+  // No filter is why these are not in the list.
+  if (method === "CONNECT") return showToast("HTTP does not list CONNECT tunnels.", "info", 4000);
+  const sessionId = currentSessionId();
+  hiddenByFilterToast = showActionToast("A filter hides this request.", "Clear filters", async () => {
+    if (sessionId !== currentSessionId()) return;
+    clearHistoryFilters();
+    await loadTransactions(false, { resetScroll: true });
+    if (sessionId === currentSessionId()) jumpToTransaction(id);
+  }, "toast-info", 10000);
+}
+
+function clearHistoryFilters() {
+  state.query = els.searchInput.value = "";
+  state.method = els.methodFilter.value = "";
+  // What a new session hides can be what hides the request.
+  state.filterSettings = { ...createDefaultFilterSettings(), hiddenExtensions: "", hideBrowserRequests: false };
+  state.historySince.delete(currentSessionId());
+  syncColorTagFilterUI();
+  syncHttpInScopePill();
+  scheduleUiSettingsSave();
 }
 
 function focusHistoryRecord(recordId) {
