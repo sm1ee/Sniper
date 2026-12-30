@@ -697,7 +697,7 @@ headers of that request get a name, for the host it went to. Save the name again
 from a request to another host to add that host. A name belongs to the session it
 was saved from, and every session can use it.
 
-In Replay, right-click the request in Pretty or Raw: **Sign in as** lists the names
+In Replay, right-click the request in Pretty or Raw. **Sign in as** lists the names
 saved for its host, and **Signed out** takes the cookie and the sign-in headers off. A
 WebSocket tab has them in the menu beside **Connect**, for its handshake.
 When `user B looks signed out` stands above a response, sign in again in that
@@ -729,7 +729,7 @@ Requests that an earlier version captured have no name.
 ### Checking who else gets the same
 
 Walk through a service as one user, then right-click a request in HTTP history and
-choose **Check access…**, for it alone or for all that is shown. Pick the sign-ins
+choose **Check ▸ Check access…**, for it alone or for all that is shown. Pick the sign-ins
 saved for its hosts, **Signed out**, or both. The line below counts what would go out;
 nothing does before **Check**.
 
@@ -922,7 +922,7 @@ sniper-cli access change --tab-id <tab-id> --as-another-site --yes
 A 403 is often made by a proxy in front of the app. The two can read one address in
 two ways, and then the app answers what the proxy should have refused. Right-click a
 GET or HEAD that got 401 or 403, in HTTP history or in **Scan ▸ Access**, and choose
-**Try ways around…**. The dialog says how many requests go out at most, 52 or fewer.
+**Check ▸ Try ways around…**. The dialog says how many requests go out at most, 52 or fewer.
 
 **Try** sends the refused request, up to 24 ways to write it, and the refused request
 again, one after the other and with the same sign-in:
@@ -961,7 +961,7 @@ sniper-cli access around --request 12 --yes
 
 A page of any site can make a browser send a request with the person's cookies. To see
 whether such a page can read the answer too, right-click a signed-in GET in HTTP history
-and choose **Try as another site…**. The dialog says how many requests go out at most.
+and choose **Check ▸ Try as another site…**. The dialog says how many requests go out at most.
 
 **Try** sends the request as it is, signed out, and as a page of another site would send
 it: without the headers that the app adds, and with one of these origins at a time.
@@ -1015,7 +1015,7 @@ sniper-cli access other-site --request 12 --yes
 ### Checking the token of a request
 
 Right-click a GET or HEAD that a JWT signs in, in a header or a cookie, and choose
-**Check token…** to see whether the server looks at the signature. In Replay it is in the
+**Check ▸ Check token…** to see whether the server looks at the signature. In Replay it is in the
 menu beside **Send**. The dialog says how many requests go out at most.
 
 **Try** sends the request as it is twice, without the token, and then with tokens that
@@ -1072,7 +1072,7 @@ sniper-cli access token --request 12 --yes
 
 ### Checking the values of a request
 
-Right-click a request in HTTP history and choose **Check inputs…** to see which of its
+Right-click a request in HTTP history and choose **Check ▸ Check inputs…** to see which of its
 values the server takes for more than text. The dialog names the values and says how
 many requests go out: three, or six where the page changes by itself or since it was
 captured, at most 22 for each value, and more for a value that is tried as a path, as an address or in a header. The
@@ -1198,7 +1198,7 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 ### Guessing parameters
 
 An endpoint can take parameters that no page, script or answer shows, such as `debug` or
-`include_deleted`. Right-click a GET or HEAD in HTTP history and choose **Guess
+`include_deleted`. Right-click a GET or HEAD in HTTP history and choose **Check ▸ Guess
 parameters…** to look for them. Choose **Query** or **Headers**: the dialog says how many
 names go out, and in how many requests. The host has to be in Scope.
 

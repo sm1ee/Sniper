@@ -2455,18 +2455,26 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-replay-action="copy-as-curl" type="button">Copy as cURL</button>
-        <button class="context-menu-item" data-replay-action="copy-as-python" type="button">Copy as Python</button>
-        <button class="context-menu-item" data-replay-action="copy-as-fetch" type="button">Copy as fetch</button>
-        <button class="context-menu-item" data-replay-action="copy-as-powershell" type="button">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-replay-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-replay-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-replay-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-replay-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="import-curl" type="button">Import cURL</button>
         <button class="context-menu-item" data-replay-action="add-finding" type="button">Add finding…</button>
       </div>
-      <div class="context-menu-divider" id="replaySignInDivider"></div>
-      <div class="context-menu-section replay-sign-in-menu" id="replaySignInMenu"></div>
+      <div id="replaySignInPart">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Sign in as</button>
+          <div class="hidden" id="replaySignInMenu"></div>
+        </div>
+      </div>
     </div>
 
     <div class="context-menu hidden" id="contextMenu">
@@ -2476,22 +2484,28 @@
         <button class="context-menu-item" data-action="send-to-sequence" type="button">Send to Sequence</button>
         <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
         <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
-        <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
-        <button class="context-menu-item hidden" id="tryAroundButton" data-action="try-around" type="button">Try ways around…</button>
-        <button class="context-menu-item hidden" id="tryOtherSiteButton" data-action="try-other-site" type="button">Try as another site…</button>
-        <button class="context-menu-item hidden" id="checkTokenButton" data-action="check-token" type="button">Check token…</button>
-        <button class="context-menu-item" data-action="check-inputs" type="button">Check inputs…</button>
-        <button class="context-menu-item hidden" id="guessParametersButton" data-action="guess-parameters" type="button">Guess parameters…</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Check</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
+          <button class="context-menu-item" data-action="check-inputs" type="button">Check inputs…</button>
+          <button class="context-menu-item hidden" id="checkTokenButton" data-action="check-token" type="button">Check token…</button>
+          <button class="context-menu-item hidden" id="guessParametersButton" data-action="guess-parameters" type="button">Guess parameters…</button>
+          <button class="context-menu-item hidden" id="tryAroundButton" data-action="try-around" type="button">Try ways around…</button>
+          <button class="context-menu-item hidden" id="tryOtherSiteButton" data-action="try-other-site" type="button">Try as another site…</button>
+        </div>
         <button class="context-menu-item hidden" id="askSchemaButton" data-action="ask-schema" type="button">Ask for the schema</button>
         <button class="context-menu-item" data-action="add-finding" type="button">Add finding…</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-action="copy-as-curl" type="button">Copy as cURL</button>
-        <button class="context-menu-item" data-action="copy-as-python" type="button">Copy as Python</button>
-        <button class="context-menu-item" data-action="copy-as-fetch" type="button">Copy as fetch</button>
-        <button class="context-menu-item" data-action="copy-as-powershell" type="button">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2525,10 +2539,13 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-intercept-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-curl" type="button">Copy as cURL</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-python" type="button">Copy as Python</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-fetch" type="button">Copy as fetch</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-powershell" type="button">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-intercept-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-intercept-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-intercept-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-intercept-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
     </div>
 
@@ -2585,10 +2602,13 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-pane-action="copy-url">Copy URL</button>
-        <button class="context-menu-item" data-pane-action="copy-as-curl">Copy as cURL</button>
-        <button class="context-menu-item" data-pane-action="copy-as-python">Copy as Python</button>
-        <button class="context-menu-item" data-pane-action="copy-as-fetch">Copy as fetch</button>
-        <button class="context-menu-item" data-pane-action="copy-as-powershell">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-pane-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-pane-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-pane-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-pane-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">

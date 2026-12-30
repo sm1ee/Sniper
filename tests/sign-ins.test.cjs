@@ -16,6 +16,7 @@ class Node {
   get textContent() { return this.own + this.children.map((child) => child.textContent).join(""); }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.own = ""; this.children = nodes; }
+  setAttribute(name, value) { this[name] = value; }
   addEventListener(kind, run) { assert.equal(kind, "click"); this.listeners.push(run); }
   press() { for (const run of this.listeners) run({ stopPropagation() {} }); }
 }
@@ -114,17 +115,18 @@ test("the menu has the names of this host, the way out, and how to change them",
   });
   const shown = f.controller.drawMenu(f.tab, { clientX: 5 });
   // It is there at once, and the names come to it.
-  assert.deepEqual(rows(f), ["Sign in as", "Signed out"]);
+  assert.deepEqual(rows(f), ["Signed out"]);
   await shown;
-  assert.deepEqual(rows(f), ["Sign in as", "user A✓", "user B", "Signed out", "Rename or remove…"]);
+  assert.deepEqual(rows(f), ["user A", "user B", "Signed out", "Rename or remove…"]);
 
   const section = f.get("replaySignInMenu").children;
+  assert.deepEqual(section.map((node) => node["aria-checked"]), ["true", "false", undefined, undefined]);
   const text = f.tab.requestText;
-  section[2].press();
+  section[1].press();
   await settle();
   assert.deepEqual(lastPress(f), ["/api/sign-ins/put", { request: { host: "shop.example.com" }, target: null, name: "user B", text }]);
   assert.equal(f.tab.requestText, "GET / HTTP/1.1\nCookie: s=2\n\n");
-  section[3].press();
+  section[2].press();
   await settle();
   assert.equal(lastPress(f)[1].name, null);
   assert.equal(f.tab.requestText, "GET / HTTP/1.1\n\n");
@@ -133,7 +135,7 @@ test("the menu has the names of this host, the way out, and how to change them",
 test("without names the menu has only the way out, also where nothing answers", async () => {
   const f = fixture({ "/api/sign-ins/for": new Error("The request has no host."), "/api/sign-ins": [] });
   await f.controller.drawMenu(f.tab, {});
-  assert.deepEqual(rows(f), ["Sign in as", "Signed out"]);
+  assert.deepEqual(rows(f), ["Signed out"]);
   assert.deepEqual(f.failures, []);
 });
 
@@ -142,7 +144,7 @@ test("an answer for a menu that was opened again is not drawn", async () => {
   const first = f.controller.drawMenu(f.tab, {});
   const second = f.controller.drawMenu(f.tab, {});
   await Promise.all([first, second]);
-  assert.deepEqual(rows(f), ["Sign in as", "user A", "Signed out", "Rename or remove…"]);
+  assert.deepEqual(rows(f), ["user A", "Signed out", "Rename or remove…"]);
 });
 
 test("a name is renamed and removed from the last entry", async () => {
@@ -174,11 +176,10 @@ test("Hex, where a choice could not be undone, has none", async () => {
   f.app.hex = true;
   await Promise.all([f.controller.drawMenu(f.tab, {}), slow]);
   assert.deepEqual(rows(f), []);
-  const parts = [f.get("replaySignInMenu"), f.get("replaySignInDivider")];
-  assert.deepEqual(parts.map((it) => it.hidden), [true, true]);
+  assert.equal(f.get("replaySignInPart").hidden, true);
   f.app.hex = false;
   await f.controller.drawMenu(f.tab, {});
-  assert.deepEqual([rows(f).length, ...parts.map((it) => it.hidden)], [4, false, false]);
+  assert.deepEqual([rows(f).length, f.get("replaySignInPart").hidden], [3, false]);
 });
 
 test("a choice that changes nothing leaves the response and the line", async () => {

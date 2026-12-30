@@ -15,7 +15,7 @@
   }
 
   function createController(app) {
-    const [menu, divider, line, text, button, title] = ["Menu", "Divider", "Line", "Text", "Update", "Name"]
+    const [menu, part, line, text, button, title] = ["Menu", "Part", "Line", "Text", "Update", "Name"]
       .map((part) => app.document.getElementById("replaySignIn" + part));
     // By tab: the response `of` which the line is, the `name` and `host` that
     // look signed out, and what it `said` instead, of the request's `text`.
@@ -73,12 +73,7 @@
       node.type = "button";
       node.className = "context-menu-item";
       node.textContent = label;
-      if (mark) {
-        const shown = app.document.createElement("span");
-        shown.className = "context-menu-shortcut";
-        shown.textContent = "✓";
-        node.append(shown);
-      }
+      if (mark !== undefined) node.setAttribute("aria-checked", String(mark));
       node.addEventListener("click", press);
       return node;
     }
@@ -88,14 +83,10 @@
       const mine = ++drawn;
       // Hex has no undo, and what was typed before it could not come back.
       const hex = app.isHex();
-      for (const part of [menu, divider]) part.classList.toggle("hidden", hex);
+      part.classList.toggle("hidden", hex);
       if (hex) return menu.replaceChildren();
       const show = (names, carries, any) => {
-        const label = app.document.createElement("span");
-        label.className = "context-menu-label";
-        label.textContent = "Sign in as";
-        menu.replaceChildren(label,
-          ...names.map((name) => item(name, () => tell(signIn(tab, name)), name === carries)),
+        menu.replaceChildren(...names.map((name) => item(name, () => tell(signIn(tab, name)), name === carries)),
           item("Signed out", () => tell(signIn(tab, null))),
           ...(any ? [item("Rename or remove…", () => tell(change(at)))] : []));
       };

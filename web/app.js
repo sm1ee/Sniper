@@ -2556,6 +2556,9 @@ function bindEvents() {
         button.disabled = !!reason;
         button.title = reason;
       }
+      // What keeps one format from being copied keeps them all.
+      const copyAs = paneCtx.querySelector?.("[data-menu-group]"), format = copyAs?.nextElementSibling.firstElementChild;
+      if (format) Object.assign(copyAs, { disabled: format.disabled, title: format.title });
       paneCtx.classList.remove("hidden");
       paneCtx.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - paneCtx.offsetWidth - 8))}px`;
       paneCtx.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - paneCtx.offsetHeight - 8))}px`;
@@ -39967,6 +39970,24 @@ function leaveOpenMenu(event) {
 }
 document.addEventListener("keydown", leaveOpenMenu, true);
 document.addEventListener("click", leaveOpenMenu, true);
+
+// An entry that stands for several has them behind it in the markup, out of
+// view. They come in the place of its menu, which keeps what it is about: a row
+// is pressed there still. After leaveOpenMenu, so the focus is back by then.
+function onMenuGroupClick(event) {
+  const group = event.target.closest("[data-menu-group]");
+  if (!group) return;
+  event.stopPropagation();
+  const menu = group.closest(".context-menu"), { left, top } = menu.getBoundingClientRect(), from = document.activeElement;
+  menu.classList.add("hidden");
+  const rows = [...group.nextElementSibling.children].filter((row) => !row.classList.contains("hidden")).map((row) => {
+    const checked = row.getAttribute("aria-checked");
+    return { label: row.textContent, on: checked === null ? undefined : checked === "true", pick: () => row.click() };
+  });
+  showChoiceMenu({ getBoundingClientRect: () => ({ left, top, bottom: top - 4 }), focus: () => from?.focus({ preventScroll: true }) },
+    [{ label: group.textContent, rows }]);
+}
+document.addEventListener("click", onMenuGroupClick, true);
 
 // The ⋯ menus are <details>, which close neither on Esc nor on a click
 // elsewhere. Esc is read before a dialog reads it, and closes the menu alone.

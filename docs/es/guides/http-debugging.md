@@ -768,7 +768,7 @@ peticiones que capturó una versión anterior no llevan nombre.
 ### Comprobar quién más recibe lo mismo
 
 Recorre un servicio como un usuario, haz clic derecho en una petición del
-historial HTTP y elige **Check access…**, solo para ella o para todas las que se
+historial HTTP y elige **Check ▸ Check access…**, solo para ella o para todas las que se
 muestran. Marca los inicios de sesión guardados para sus hosts, **Signed out** o
 ambos. La línea de abajo cuenta lo que se enviaría; no sale nada hasta que
 pulsas **Check**.
@@ -951,7 +951,7 @@ sniper-cli access around --request 12 --yes
 <a id="checking-the-values-of-a-request"></a>
 ### Comprobar los valores de una petición
 
-Haz clic derecho en una petición del historial HTTP y elige **Check inputs…**
+Haz clic derecho en una petición del historial HTTP y elige **Check ▸ Check inputs…**
 para ver cuáles de sus valores trata el servidor como algo más que texto. El
 diálogo nombra los valores e indica cuántas peticiones salen: tres, y como
 máximo 16 por cada valor. El host tiene que estar en Scope.
@@ -1014,7 +1014,7 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 Un endpoint puede aceptar parámetros que no muestra ninguna página, script ni
 respuesta, como `debug` o `include_deleted`. Para buscarlos, haz clic derecho en
-un GET o HEAD del historial HTTP y elige **Guess parameters…**. Elige **Query**
+un GET o HEAD del historial HTTP y elige **Check ▸ Guess parameters…**. Elige **Query**
 o **Headers**: el diálogo indica cuántos nombres salen y en cuántas peticiones.
 El host tiene que estar en Scope.
 

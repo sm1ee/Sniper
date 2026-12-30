@@ -8568,12 +8568,6 @@ button.utility-button.replay-tab-add {
   flex: none;
 }
 
-/* Many names scroll here, and the menu stays in the window. */
-.replay-sign-in-menu {
-  max-height: 200px;
-  overflow-y: auto;
-}
-
 .settings-form {
   display: grid;
   gap: 12px;
@@ -10051,6 +10045,11 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-2xs, 10px);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.context-menu-item[data-menu-group]::after {
+  content: "›";
+  color: var(--text-dim);
 }
 
 .context-menu-item:disabled {
