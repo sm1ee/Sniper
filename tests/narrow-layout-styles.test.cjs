@@ -140,6 +140,7 @@ const narrowed = (selector, width) => [...css.matchAll(/@container workspace \(m
   .filter(([, max]) => width <= Number(max)).flatMap(([, , block]) => [...block.matchAll(/([^{}]+)\{([^{}]*)\}/g)])
   .filter(([, selectors]) => selectors.includes(selector)).map(([, selectors, body]) => [selectors, body]);
 
+// It scrolled sideways under 852, and from 1101 to 1203.
 test("All sessions fits its centre with a name that can be read", () => {
   const widths = [170, 84, 84, 88, 96, 64, 80, 136, 120, 156];
   for (let width = 420; width < 1204; width += 1) {
@@ -152,6 +153,7 @@ test("All sessions fits its centre with a name that can be read", () => {
   }
 });
 
+// Recon's Sources and Active scan's Tags stood past the edge.
 test("a list of Scan leaves its last column out where the form beside it takes the room", () => {
   const [[, body], [gone, hides]] = narrowed(".recon-table:not(.access-table)", 720);
   assert.match(body, /min-width: 0/);
@@ -159,6 +161,14 @@ test("a list of Scan leaves its last column out where the form beside it takes t
   assert.match(hides, /display: none/);
   // Beside the form there is what is left of it: 480, which all its columns need.
   assert.ok(721 - Math.max(230, 721 * 0.27) - 1 >= 480);
+});
+
+// Findings and TCP gave a third of an empty table to no column.
+test("the line of an empty list spans no column that a narrow centre hides", () => {
+  const rule = css.match(/([^{}]*\.mini-table :is\(\.tcp-empty, \.recon-empty\)) \{([^}]*)\}/);
+  assert.match(rule?.[1] || "", /:is\(\.findings-table, #websocketTable\) \.empty-row > td:only-child/);
+  assert.match(rule[2], /display: block/);
+  assert.match(rule[2], /border: 0/, "no line under a part of the width");
 });
 
 test("the count of HTTP is not cut in a narrow centre, where the filters have no names", () => {

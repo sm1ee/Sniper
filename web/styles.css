@@ -4390,6 +4390,16 @@ input.switch-input:focus-visible {
   color: var(--text-dim);
 }
 
+/* A colspan over the columns that a narrow centre hides makes empty ones, which
+   take the room of the others. */
+:is(.findings-table, #websocketTable) .empty-row > td:only-child,
+.mini-table :is(.tcp-empty, .recon-empty) {
+  display: block;
+  width: max-content;
+  max-width: calc(100cqi - 24px);
+  border: 0;
+}
+
 .empty-row [data-scan-on] {
   min-height: var(--control-h);
   margin-left: 8px;
