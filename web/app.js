@@ -1704,7 +1704,7 @@ function bindEvents() {
     _searchActiveUntil = Date.now() + 800;
     clearTimeout(_searchDebounce);
     _searchDebounce = setTimeout(() => {
-      state.query = els.searchInput.value.trim();
+      state.query = typedHistoryQuery();
       scheduleUiSettingsSave();
       clearHttpHistorySelectionPreview();
       scheduleRefresh({ resetScroll: true });
@@ -1715,6 +1715,7 @@ function bindEvents() {
     if (event.key === "Escape" && !event.isComposing && !els.searchInput.value) setHistorySince("");
     if (event.key === "Enter") {
       clearTimeout(_searchDebounce);
+      if (!event.isComposing && openTypedRequest()) return;
       // Nothing was found for this text: the bodies are what is left to search.
       const bodies = els.historyTableBody.querySelector("[data-search-bodies]");
       if (bodies && els.searchInput.value.trim() === state.query && !event.isComposing && event.keyCode !== 229
@@ -1723,7 +1724,7 @@ function bindEvents() {
         withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
         return;
       }
-      state.query = els.searchInput.value.trim();
+      state.query = typedHistoryQuery();
       scheduleUiSettingsSave();
       clearHttpHistorySelectionPreview();
       scheduleRefresh({ resetScroll: true });
@@ -1732,7 +1733,7 @@ function bindEvents() {
   els.searchInput.addEventListener("search", () => {
     // Triggered when user clears the search field via the X button
     clearTimeout(_searchDebounce);
-    state.query = els.searchInput.value.trim();
+    state.query = typedHistoryQuery();
     scheduleUiSettingsSave();
     clearHttpHistorySelectionPreview();
     scheduleRefresh({ resetScroll: true });
@@ -2238,11 +2239,15 @@ function bindEvents() {
   });
   // The same two, beside the browser button of an empty history.
   els.historyTableBody.addEventListener("click", (event) => {
-    // These two go when the rows come.
-    if (event.target.closest?.("[data-search-bodies], [data-show-extension]")) els.trafficRegion.focus({ preventScroll: true });
+    // These go when the rows come.
+    if (event.target.closest?.("[data-search-bodies], [data-show-extension], [data-clear-filters]")) els.trafficRegion.focus({ preventScroll: true });
     const bodies = event.target.closest?.("[data-search-bodies]");
     if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
     if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
+    if (event.target.closest?.("[data-clear-filters]")) {
+      clearHistoryFilters(state.query);
+      scheduleRefresh({ resetScroll: true });
+    }
     if (event.target.closest?.("[data-show-certificate]")) {
       openDisplaySettingsModal();
       // Its section is the one to read, not the first of Settings.
@@ -13334,6 +13339,19 @@ function agentHasTraffic() {
   return (querySignature && !loading ? total : state.activeSession?.request_count) > 0;
 }
 
+// What the search looks for. "#1891" is a row to go to, and hides none on the way.
+function typedHistoryQuery() {
+  const typed = els.searchInput.value.trim();
+  return /^#\d*$/.test(typed) ? "" : typed;
+}
+
+function openTypedRequest() {
+  const [, number] = els.searchInput.value.trim().match(/^#(\d+)$/) || [];
+  if (!number) return false;
+  openRequestNumber(Number(number)).then(() => { els.searchInput.value = ""; }, (error) => showToast(error.message, "error"));
+  return true;
+}
+
 // A request by its number in History, which is how the agent names it.
 async function openRequestNumber(number) {
   const sessionId = currentSessionId();
@@ -15428,11 +15446,15 @@ function showHiddenByFilter({ id, method }) {
   }, "toast-info", 10000);
 }
 
-function clearHistoryFilters() {
-  state.query = els.searchInput.value = "";
+// What a new session hides can be what hides the request.
+function clearedHistoryFilters() {
+  return { ...createDefaultFilterSettings(), hiddenExtensions: "", hideBrowserRequests: false };
+}
+
+function clearHistoryFilters(query = "") {
+  state.query = els.searchInput.value = query;
   state.method = els.methodFilter.value = "";
-  // What a new session hides can be what hides the request.
-  state.filterSettings = { ...createDefaultFilterSettings(), hiddenExtensions: "", hideBrowserRequests: false };
+  state.filterSettings = clearedHistoryFilters();
   state.historySince.delete(currentSessionId());
   syncColorTagFilterUI();
   syncHttpInScopePill();
@@ -17116,6 +17138,7 @@ function renderHistory(options = {}) {
     const message = nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging);
     const hidden = hiddenExtensionOfSearch();
     const actions = nothingCaptured ? emptySessionActions()
+      : message && message === hiddenByFilterMessage() ? '<button class="secondary-action" type="button" data-clear-filters>Clear filters</button>'
       : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>'
         : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>`
           : message === HISTORY_ONLY_TUNNELS ? '<button class="secondary-action" type="button" data-show-certificate>Certificate…</button>' : "";
@@ -17247,6 +17270,8 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
   }
   // With a text to look for, what helps is where it was looked for.
   if (historySince() && !state.query) return `No matching requests since ${historySinceTime()}.`;
+  const hides = hiddenByFilterMessage();
+  if (hides) return hides;
   if (hiddenConnectCount > 0) {
     // Hidden CONNECT totals are filter-scoped; a loaded-row fallback is weaker
     // still. Only current exact counts can establish what the whole session holds.
@@ -17272,6 +17297,35 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
   }
   if (state.query || (state.filterSettings.searchTerm && !state.filterSettings.negativeSearch)) return HISTORY_TEXT_NOT_FOUND;
   return "No traffic matches the current filter settings.";
+}
+
+function hiddenByFilterMessage() {
+  const count = !hiddenExtensionOfSearch() && countHiddenByFilter();
+  return count ? `The filter hides ${count.toLocaleString()} request${count === 1 ? "" : "s"}.` : "";
+}
+
+// How many requests have the text while the list has none: all without a filter.
+// The server is asked once, and again when more came.
+function countHiddenByFilter() {
+  const { querySignature, total } = state.historyPaging, known = state._hiddenByFilter;
+  if (!state.query || !isCurrentHistoryQuerySignature(querySignature)) return 0;
+  const isOfThis = known?.querySignature === querySignature;
+  if (!known?.reading && !(isOfThis && known.total === total)) {
+    const asked = state._hiddenByFilter = { querySignature, total, count: isOfThis ? known.count : 0, reading: true };
+    const all = clearedHistoryFilters();
+    fetch(buildTransactionsPageUrl({ limit: 1, queryState: {
+      sessionId: currentSessionId(), query: state.query,
+      // By number the server stops counting after the first page.
+      sortKey: "started_at", sortDirection: "desc",
+      statusClasses: selectedStatusClasses(all), mimeTypes: selectedMimeTypes(all), colorTags: [],
+    } })).then(async (response) => {
+      if (response.ok) asked.count = (await response.json()).filtered_total || 0;
+    }).catch(() => {}).finally(() => {
+      asked.reading = false;
+      renderHistory();
+    });
+  }
+  return isOfThis ? known.count : 0;
 }
 
 // The extension of the path that is searched for, as from the Site map, where
@@ -33031,7 +33085,7 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   if (els.websocketSearchInput && els.websocketSearchInput.value?.trim() !== state.websocketQuery) {
     els.websocketSearchInput.value = state.websocketQuery;
   }
-  if (els.searchInput && els.searchInput.value?.trim() !== state.query) {
+  if (els.searchInput && typedHistoryQuery() !== state.query) {
     els.searchInput.value = state.query;
   }
   if (els.methodFilter) {

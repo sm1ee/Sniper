@@ -252,7 +252,7 @@ for (const transition of ["sort", "filter", "page trim"]) {
       // The search control callback is loaded verbatim; settings persistence and
       // refresh scheduling stay inert in this passive fixture.
       const control = { value: "fixture-b", addEventListener(_type, callback) { this.callback = callback; } };
-      f.els.searchInput = control; f.c.clearTimeout = () => {};
+      f.els.searchInput = control; f.c.clearTimeout = () => {}; f.c.typedHistoryQuery = () => control.value;
       const start = appSource.indexOf('  els.searchInput.addEventListener("search",');
       const end = appSource.indexOf('  els.requestSearchInput.addEventListener(', start);
       vm.runInContext('let _searchDebounce = 0;\n' + appSource.slice(start, end), f.c);

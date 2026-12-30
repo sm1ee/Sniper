@@ -494,6 +494,7 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("initializeTargetWorkspace") && !("methodTone" in globals)) names = [...new Set([...names, "methodTone"])];
   // An empty list asks whether the filter hides what is searched for.
   if (names.some(name => ["renderHistory", "historyEmptyMessage"].includes(name)) && !names.includes("hiddenExtensionOfSearch")) context.hiddenExtensionOfSearch ??= () => "";
+  if (names.some(name => ["renderHistory", "historyEmptyMessage"].includes(name)) && !names.includes("countHiddenByFilter")) context.hiddenByFilterMessage ??= () => "";
   if (names.some(name => ["getHistoryTimeLabel", "renderWebsocketSessionTable", "renderFindingsVirtual", "renderOastCallbacks"].includes(name))) names = [...new Set([...names, "formatRowTime", "formatHeldTime"])];
   if (names.includes("renderHistoryCell")) {
     vm.runInContext(`${appSource.match(/^const HISTORY_OWN_NOTES = \[[^]*?^\];/m)[0]}\nglobalThis.HISTORY_OWN_NOTES = HISTORY_OWN_NOTES;`, context);

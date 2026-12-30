@@ -48,7 +48,7 @@ function fixture() {
     'resetSessionScopedUiState', 'applyWorkspaceState', 'workspaceSnapshotMatchesActiveSession', 'createHistoryPagingState',
     'resetFindingsUiState', 'clearFindingDetail', 'setFindingDetailActionsEnabled', 'updateFindingsSelection',
     'selectHistoryTransaction', 'canReuseSelectedHistoryRecord', 'historyRecordSummarySignature', 'clearHttpHistorySelectionPreview',
-    'toggleSort', 'showHiddenByFilter', 'clearHistoryFilters', 'createDefaultFilterSettings', 'historySince'];
+    'toggleSort', 'showHiddenByFilter', 'clearHistoryFilters', 'clearedHistoryFilters', 'typedHistoryQuery', 'openTypedRequest', 'createDefaultFilterSettings', 'historySince'];
   const c = loadFunctions(names, { state, els, proxyTabs, workspaceLoaded: true, workspaceStateGeneration: 7, _historyDetailGeneration: 0,
     _historyPagingGeneration: 0, _historyBackfillTimer: 0, HTTP_HISTORY_PAGE_SIZE: 500, URLSearchParams,
     findingsData: [finding], selectedFindingId: finding.id, findingsLoadPromise: null, findingsLoadSessionId: null,
