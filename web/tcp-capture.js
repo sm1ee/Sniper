@@ -553,6 +553,15 @@
       const stamp = snapshot();
       try { await loadDetail(stamp); } catch (error) { if (current(stamp) && selectedId === id) text("tcpHistoryError", error.message); }
     }
+    // A person goes down the held bytes as down those of HTTP: once this
+    // connection has none left, on to the next below it, or the last.
+    async function goToNextHeld() {
+      const held = shown.filter(record => record.pending_count > 0 && LIVE.has(record.status));
+      const at = shown.findIndex(record => record.id === selectedId);
+      if (!interceptController?.isDone() || held.includes(shown[at])) return;
+      const next = held.find(record => shown.indexOf(record) > at) || held.at(-1);
+      if (next) { await select(next.id); revealRow(next.id); }
+    }
     async function refresh() {
       if (writing) return;
       if (reading) return reading;
@@ -570,6 +579,7 @@
           if (selectedId && !records.some(r => r.id === selectedId)) { selectedId = null; selection++; detail = null; renderDetail(); }
           renderStatus(); renderList(); text("tcpHistoryError", searchError);
           await loadDetail(stamp);
+          if (current(stamp)) await goToNextHeld();
         } catch (error) {
           if (current(stamp)) { status = null; renderStatus(); text("tcpHistoryError", error.message); text("tcpSettingsError", error.message); }
         }
@@ -862,6 +872,8 @@
     const el = id => document.getElementById(id), text = (id, value) => { el(id).textContent = value; };
     let generation = 0, version = 0, connection = null, policy = null, items = [], selected = null;
     let fresh = false, busy = false, tab = "stream", reading = null, historyKey = "", historyOwner = "", pickerKey = "", autoSelect = true;
+    // The last held bytes here were forwarded or dropped by the person.
+    let decided = false;
     // Replay was open when the connection went away. Choosing another one in
     // the list passes through none while it loads, and Replay opens again for it.
     let reopenReplay = false;
@@ -1142,7 +1154,7 @@
           if (!items.some(item => item.pending_id === selected)) selected = autoSelect && next?.pending_id || null;
           // Bytes that another client resolves while they are on screen are not
           // replaced by others under a press. After a decision here the next are.
-          if (chosen()?.state === "pending") autoSelect = false;
+          if (chosen()?.state === "pending") autoSelect = decided = false;
           // Only this connection's successful, current response can retire its
           // drafts. Failed/stale reads and activity elsewhere preserve them.
           const pendingIds = new Set(items.filter(item => item.state === "pending").map(item => item.pending_id));
@@ -1161,7 +1173,7 @@
       if (record && reopenReplay) { reopenReplay = false; if (record.protocol !== "udp") tab = "replay"; }
       connection = record;
       if (record) reconcileConnections([record]);
-      if (changed) { connectionEpoch++; cancelActionFocus(); closeWait = null; autoSelect = true; version++; reading = null; fresh = false; items = []; selected = null; text("tcpInterceptNotice", ""); clearErrors(); }
+      if (changed) { connectionEpoch++; cancelActionFocus(); closeWait = null; autoSelect = true; decided = false; version++; reading = null; fresh = false; items = []; selected = null; text("tcpInterceptNotice", ""); clearErrors(); }
       if (changed && tab === "replay" && record && record.protocol !== "udp") onReplay();
       render(); renderHistory();
       if (changed) void refresh();
@@ -1234,6 +1246,7 @@
         await json(writePath(path, token.session), {method, headers:{"content-type":"application/json"}, ...(body ? {body:JSON.stringify(body)} : {})});
         if (current(token) && /^(forward|drop)/.test(action)) autoSelect = true;
         if (current(token) && (action === "forward" || action === "drop")) {
+          decided = id === connection?.id;
           drafts.delete(draftKey(id, item.pending_id));
           if (action === "drop" && id === connection?.id && selected === item.pending_id) selected = null;
         }
@@ -1251,7 +1264,7 @@
       }
     }
     function reset() {
-      generation++; version++; connectionEpoch++; cancelActionFocus(); closeWait = null; connection = null; policy = null; items = []; selected = null; fresh = false; busy = false; reading = null; historyKey = ""; historyOwner = ""; pickerKey = ""; drafts.clear(); tab = "stream"; reopenReplay = false; autoSelect = true;
+      generation++; version++; connectionEpoch++; cancelActionFocus(); closeWait = null; connection = null; policy = null; items = []; selected = null; fresh = false; busy = false; reading = null; historyKey = ""; historyOwner = ""; pickerKey = ""; drafts.clear(); tab = "stream"; reopenReplay = false; autoSelect = true; decided = false;
       clearErrors(); text("tcpInterceptNotice", ""); render(); renderHistory();
     }
     el("tcpInterceptToggle").addEventListener("click", () => mutate("toggle"));
@@ -1274,7 +1287,8 @@
     el("tcpReplayTab").addEventListener("click", () => { if (tab !== "replay") onReplay(); tab = "replay"; render(); });
     function showStream() { tab = "stream"; reopenReplay = false; render(); }
     reset();
-    return {refresh, reset, setConnection, reconcileConnections, showStream};
+    const isDone = () => decided && fresh && tab === "pending" && !items.some(item => item.state === "pending");
+    return {refresh, reset, setConnection, reconcileConnections, showStream, isDone};
   }
 
   function splitTarget(target) {

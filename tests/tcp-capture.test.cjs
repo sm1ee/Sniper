@@ -809,3 +809,50 @@ for (const at of ["at once", "with the next frame"]) test(`Send of a TCP Replay 
   await made("r2", "r1");
   assert.equal(document.activeElement, typed, "who types on is not interrupted");
 });
+
+test("after the last held bytes of a connection the next that holds some is on screen, and only after a decision", async () => {
+  const held = { c1: 1, c2: 1, c3: 0, c4: 1 };
+  const record = (id) => ({ id, index: Number(id.slice(1)), target: `127.0.0.1:900${id.slice(1)}`, status: id === "c4" ? "closed" : "open", durable: true, chunks: [], intercept_events: [], pending_count: held[id] });
+  const f = fixture({ intercept: true, request: async (path, options) => {
+    const [, id, rest] = /connections\/(c\d)(.*?)\?/.exec(path) || [];
+    if (rest?.endsWith("/decision")) held[id] -= 1;
+    const answer = path.startsWith("/api/tcp/status") ? status
+      : path.startsWith("/api/tcp/intercept") ? { enabled: true, direction: "both", revision: 1, pending_count: 1, paused_count: 1, forwarding_count: 0 }
+        : rest === "/pending" ? { items: Array.from({ length: held[id] }, () => ({ pending_id: `${id}-1`, revision: 0, sequence: 1, direction: "client_to_server", original_base64: "aGk=", original_length: 2, state: "pending" })) }
+          : id ? record(id) : Object.keys(held).map(record);
+    return { ok: true, status: 200, json: async () => answer };
+  } });
+  const settle = async () => { for (let turn = 0; turn < 12; turn += 1) await tick(); };
+  const poll = async () => { await f.controller.refresh(); await settle(); };
+  const chosen = () => f.get("tcpPendingPicker").value;
+  await poll();
+  await f.controller.select("c3");
+  f.get("tcpPendingTab").listeners.click();
+  await poll();
+  assert.equal(chosen(), "", "a connection that the person chose stays, whatever another holds");
+  await f.controller.select("c2");
+  await settle();
+  assert.equal(chosen(), "c2-1");
+  f.get("tcpForward").listeners.click();
+  await settle();
+  assert.equal(chosen(), "c1-1", "the pane stayed empty");
+  assert.equal(f.get("tcpForward").disabled, false);
+  f.get("tcpDrop").listeners.click();
+  await settle();
+  assert.equal(chosen(), "", "nothing is held but in one that has ended");
+  // As in HTTP, what is held after that is chosen too.
+  held.c3 = 1;
+  await poll();
+  assert.equal(chosen(), "c3-1");
+  // Another window lets this one go: that was no decision here.
+  held.c3 = 0; held.c2 = 1;
+  await poll(); await poll();
+  assert.equal(chosen(), "");
+  // Nor does it leave what is read in Stream.
+  held.c3 = 1;
+  await poll();
+  f.get("tcpForward").listeners.click();
+  f.get("tcpStreamTab").listeners.click();
+  await settle();
+  assert.equal(f.get("tcpStreamTitle").textContent, "127.0.0.1:9003");
+});
