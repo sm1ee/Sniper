@@ -2112,8 +2112,9 @@ static BEGAN: std::sync::LazyLock<DateTime<Utc>> =
 
 /// Headers in short: `K` is the key of an app, `S1` a cookie of a session, `D1`
 /// one of a device, `r1` one of another path, `ubob` one that says as whom an admin
-/// acts, `17@1` a token of account 17 from time 1, and `at=17@1` one in a cookie. Somebody made `17@1x`, with another
-/// signature, `17@1n`, with none, and `17@2k`, with that of `17@1`.
+/// acts, `17@1` a token of account 17 from time 1, and `at=17@1` one in a cookie.
+/// Somebody made `17@1x`, with another signature, `17@1n`, with none, `17@2k`, with that
+/// of `17@1`, and `17@1s`, with its own times and a secret that they guessed.
 fn in_short(text: &str) -> Vec<HeaderRecord> {
     let of = |text: &str| {
         let (sub, at) = text.split_once('@').unwrap();
@@ -2125,6 +2126,10 @@ fn in_short(text: &str) -> Vec<HeaderRecord> {
             "x" => signed("b3RoZXI"),
             "n" => signed(""),
             "k" => signed(real(1).rsplit_once('.').unwrap().1),
+            "s" => token_of(
+                sub,
+                ends(&(String::new(), token)).unwrap().timestamp() - 290,
+            ),
             _ => token,
         }
     };
@@ -2189,6 +2194,16 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
         record.started_at = *BEGAN + chrono::Duration::seconds(second.get());
         record
     };
+    // The server gave its clients those that nobody made.
+    let words = [before, request, steps].join(" ").replace(';', " ");
+    let tokens = words
+        .split(' ')
+        .filter(|it| it.contains('@') && !it.ends_with(char::is_alphabetic));
+    let given = in_short(&tokens.collect::<Vec<_>>().join(" "));
+    let given: Vec<_> = given.iter().map(|it| ("Set-Cookie", &*it.value)).collect();
+    let mut signs_in = row("https://login.example.com/token", &[], 200, &given);
+    signs_in.started_at = *BEGAN;
+    session.store.insert(signs_in).await;
     // What comes in `before` was there first.
     second.set(100);
     let mut captured = sent("shop", request);
@@ -2323,6 +2338,30 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
     }
     told.push(who(name, Some(&checked.headers)));
     told.join(" ")
+}
+
+#[tokio::test]
+async fn a_token_that_comes_back_to_who_sent_it_was_given_by_nobody() {
+    let app = App::new();
+    let store = &app.session("a").await.store;
+    let (place, now) = ("https://shop.example.com", Utc::now());
+    let url = "https://shop.example.com/debug";
+    let token = token_of("17", now.timestamp());
+    let pair = ("cookie at".to_string(), token.clone());
+    let gave = || async { Taken::of(store).gave(place, &pair).await };
+    let cookie = format!("at={token}");
+    let answer = |sent: &[(&str, &str)], minutes| {
+        let mut record = row(url, sent, 200, &[("X-Debug", &cookie)]);
+        record.started_at = now + chrono::Duration::minutes(minutes);
+        record
+    };
+    store.insert(answer(&[("Cookie", &cookie)], 0)).await;
+    assert!(!gave().await);
+    // Nor is one that an answer had only later.
+    store.insert(answer(&[], 1)).await;
+    assert!(!gave().await);
+    store.insert(answer(&[], -1)).await;
+    assert!(gave().await);
 }
 
 // The number of a row is that of its session, and a check can run in another one.
@@ -2491,6 +2530,20 @@ async fn whose_a_request_is_whoever_asks() {
             "K 17@2k",
             "update ada K 17@3",
             "ada - - - - ada -",
+        ),
+        // Or with a secret that they had guessed: no answer had it, and a page that is
+        // for everybody takes any.
+        (
+            "save ada K 17@1",
+            "K 17@2s",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1; seen K 17@2s",
+            "refused K 17@2s",
+            "update ada K 17@3",
+            "ada - - - - - -",
         ),
         // An old one that still works is what such a finding can be about: its client
         // had a newer one, had signed out, or it had ended by then.

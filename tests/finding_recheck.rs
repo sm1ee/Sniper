@@ -1486,6 +1486,9 @@ async fn a_finding_from_before_is_checked_with_the_newest_token() {
     let agent = fixture.agent();
     let store = &fixture.state.session().await.store;
     let browsed = |id, cookie, minutes| fixture.browsed(id, cookie, ago(minutes), None);
+    // Else somebody could have made it.
+    let given = Some(("set-cookie", &*String::leak(old.clone())));
+    fixture.browsed(1001, "", ago(20), given).await;
     let saved = browsed(1001, &first, 29).await;
     fixture.save_sign_in(saved, "alice").await;
     let (attack, control) = (browsed(1002, &old, 19).await, browsed(1001, &old, 18).await);

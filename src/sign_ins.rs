@@ -273,29 +273,19 @@ impl SignIns {
             return had;
         }
         let name = self.owner(headers, place)?;
-        let own = identity(headers);
-        let taken = taken.tokens().await;
-        let is_real = |host: &Host| {
-            let now = identity(&host.headers);
+        let (own, host) = (
+            identity(headers),
+            self.with_host(&name, place, Host::clone)?,
+        );
+        let now = identity(&host.headers);
+        for old in own.difference(&now) {
             // `renew` puts a value in the place of the one with its name.
-            let has_its_kind =
-                |it: &Pair| now.iter().any(|now| now.0 == it.0 && head(now) == head(it));
-            let is_a_clients = |it: &Pair| {
-                let says = claims(it);
-                let mut here = taken.iter().filter(|((at, _), _)| at == place);
-                let mut saved = now.iter().chain(&host.earlier);
-                taken.contains_key(&(place.to_string(), it.clone()))
-                    && !here.any(|((_, known), of)| is_made_of(it, known, says == of.says))
-                    && !saved.any(|known| is_made_of(it, known, says == claims(known)))
-            };
-            let mut own = own.iter();
-            own.all(|it| {
-                let was_its_token = host.earlier.contains(it) && account(it).is_some();
-                now.contains(it) || was_its_token || has_its_kind(it) && is_a_clients(it)
-            })
-        };
-        let is_it = own.iter().any(is_session) && self.with_host(&name, place, is_real)?;
-        is_it.then_some(name)
+            let is_renewed = now.iter().any(|it| it.0 == old.0);
+            if !is_renewed || !taken.gave(place, old).await {
+                return None;
+            }
+        }
+        own.iter().any(is_session).then_some(name)
     }
 
     /// The same for the request of a finding that was written without a sign-in. That an
@@ -326,7 +316,7 @@ impl SignIns {
         let taken = taken.tokens().await;
         let mut before = taken
             .iter()
-            .filter(|((at, _), it)| at == place && it.first < sent);
+            .filter(|((at, _), first)| at == place && **first < sent);
         let is_newer = |it: &Pair| {
             let mut old = old.iter().filter(|old| account(old) == account(it));
             old.any(|old| ends(old) < ends(it))
@@ -334,7 +324,7 @@ impl SignIns {
         if before.any(|((_, it), _)| is_newer(it)) {
             return None;
         }
-        let first = |it: &Pair| Some(taken.get(&(place.to_string(), it.clone()))?.first);
+        let first = |it: &Pair| taken.get(&(place.to_string(), it.clone())).copied();
         let since = old.iter().filter_map(first).min();
         let left = |it: &TransactionRecord| {
             it.started_at < sent
@@ -867,17 +857,13 @@ impl<'a> Known<'a> {
     }
 }
 
-/// The tokens that a server took from the clients of a session, by the place. What Sniper
-/// sent can have one that was made to try it.
+/// The tokens that the clients of a session had from its servers.
 pub(crate) struct Taken<'a> {
     history: &'a TransactionStore,
-    tokens: OnceCell<HashMap<(String, Pair), Token>>,
-}
-
-struct Token {
-    /// When it came first.
-    first: DateTime<Utc>,
-    says: Option<Claims>,
+    /// When each that a server took came first, by the place.
+    tokens: OnceCell<HashMap<(String, Pair), DateTime<Utc>>>,
+    /// What `gave` found.
+    given: AsyncMutex<HashMap<(String, Pair), bool>>,
 }
 
 impl<'a> Taken<'a> {
@@ -885,11 +871,58 @@ impl<'a> Taken<'a> {
         Self {
             history,
             tokens: OnceCell::new(),
+            given: AsyncMutex::default(),
         }
     }
 
+    /// Whether a client had a token from a server: an answer had it before it came first.
+    /// Any program can send one that somebody signed to try it, and a page that is for
+    /// everybody takes each. It comes out of no answer, but of one to a request that had it.
+    async fn gave(&self, place: &str, token: &Pair) -> bool {
+        // A server can have another time than this machine.
+        const WRONG_BY: chrono::Duration = chrono::Duration::minutes(5);
+        let at = (place.to_string(), token.clone());
+        let Some(first) = self.tokens().await.get(&at).copied() else {
+            return false;
+        };
+        let mut given = self.given.lock().await;
+        if let Some(is_given) = given.get(&at) {
+            return *is_given;
+        }
+        // It says when it was made, so few bodies are read.
+        let made = claims(token).and_then(|it| it.get("iat")?.as_f64());
+        let made = made.and_then(|at| DateTime::from_timestamp(at as i64, 0));
+        let since = made.map(|made| made.min(first) - WRONG_BY);
+        let may_have = |it: &TransactionRecord| {
+            let is_in_time = since.is_none_or(|since| since <= it.started_at);
+            (it.response.is_some() && is_in_time && it.started_at <= first).then_some(it.id)
+        };
+        let ids: Vec<_> = self.history.ids().await.into_iter().map(Some).collect();
+        let ids = self.history.read_without_bodies(&ids, may_have).await;
+        let newest_first = ids.into_iter().flatten().rev().collect();
+        let text = credentials(&token.1).1.trim_matches('"').to_string();
+        let has_it = move |it: &TransactionRecord| {
+            let answer = it.response.as_ref();
+            let in_head = |it: &MessageRecord| it.headers.iter().any(|it| it.value.contains(&text));
+            answer.is_some_and(|it| in_head(it) || it.text_or_bytes().contains(&text))
+                && !Said::by(&it.editable_request()).text.contains(&text)
+        };
+        let ahead = |_, _, _: crate::store::ReadBodies| None::<()>;
+        let read = self.history.visit_with_bodies(
+            newest_first,
+            false,
+            ahead,
+            move |found, _, _, _, read| {
+                *found = *found || read().is_some_and(|it| has_it(&it));
+            },
+        );
+        let is_given = read.await.is_some_and(|(found, _)| found);
+        given.insert(at, is_given);
+        is_given
+    }
+
     /// Reads all of the history, once and only when it is asked for.
-    async fn tokens(&self) -> &HashMap<(String, Pair), Token> {
+    async fn tokens(&self) -> &HashMap<(String, Pair), DateTime<Utc>> {
         let read = |record: &TransactionRecord| {
             let is_taken = !record.is_sent_by_sniper()
                 && record.status.is_some_and(|it| it < 400)
@@ -909,10 +942,8 @@ impl<'a> Taken<'a> {
             let mut tokens = HashMap::new();
             for (place, own, at) in found.into_iter().flatten() {
                 for token in own {
-                    let says = claims(&token);
-                    let known = tokens.entry((place.clone(), token));
-                    let known = known.or_insert(Token { first: at, says });
-                    known.first = at.min(known.first);
+                    let first = tokens.entry((place.clone(), token)).or_insert(at);
+                    *first = at.min(*first);
                 }
             }
             tokens
@@ -1628,36 +1659,20 @@ fn subjects(pairs: &BTreeSet<Pair>) -> BTreeSet<String> {
 type Claims = serde_json::Map<String, serde_json::Value>;
 
 /// What a JSON Web Token says.
-fn claims(token: &Pair) -> Option<Claims> {
-    let claims = URL_SAFE_NO_PAD.decode(parts(token)?[1]).ok()?;
-    serde_json::from_slice(&claims).ok()
-}
-
-/// The three parts of a JSON Web Token as they are written.
-fn parts((_, value): &Pair) -> Option<[&str; 3]> {
+fn claims((_, value): &Pair) -> Option<Claims> {
     let token = credentials(value).1.trim_matches('"');
     let parts: Vec<_> = token.split('.').collect();
-    parts.try_into().ok()
-}
-
-/// What a JSON Web Token says of its signature.
-fn head(token: &Pair) -> Option<&str> {
-    Some(parts(token)?[0])
+    let [_, claims, _] = parts[..] else {
+        return None;
+    };
+    let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
+    serde_json::from_slice(&claims).ok()
 }
 
 /// When a JSON Web Token ends, if it does.
 fn ends(token: &Pair) -> Option<DateTime<Utc>> {
     let at = claims(token)?.get("exp")?.as_f64()?;
     DateTime::from_timestamp(at as i64, 0)
-}
-
-/// Whether one of two tokens can be made of the other one: it has the signature of that
-/// one or none, or `says_the_same` under another one.
-fn is_made_of(token: &Pair, other: &Pair, says_the_same: bool) -> bool {
-    let (Some(one), Some(two)) = (parts(token), parts(other)) else {
-        return false;
-    };
-    one != two && (one[2].is_empty() || one[2] == two[2] || says_the_same)
 }
 
 fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {

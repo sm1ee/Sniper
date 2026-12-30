@@ -368,6 +368,14 @@ pub(super) async fn from_before(
     shop: fn(&str) -> axum::response::Response,
 ) -> (App, Uuid, Arc<Mutex<Vec<String>>>) {
     let (app, seen) = renewing(0, shop).await;
+    // The server gave it to the browser, or somebody could have made it.
+    let id = app.walk("/token", &[]).await;
+    let mut given = app.session.store.get(id).await.unwrap();
+    let body = json!({ "access_token": token(2).trim_start_matches("at=") }).to_string();
+    let answer = given.response.as_mut().unwrap();
+    (answer.body_size, answer.body_preview) = (body.len(), body);
+    given.id = Uuid::new_v4();
+    app.session.store.insert(given).await;
     let old = [("cookie", &*token(2))];
     let id = app.walk("/orders/1001?q=shoe", &old).await;
     app.save("ada", &token(301)).await;
