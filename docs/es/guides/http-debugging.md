@@ -1303,6 +1303,9 @@ Qué no indica:
   número. Si se mantiene igual menos de la mitad, solo se compara el estado.
 - Si un servidor rechaza todo nombre que no conoce, solo se pueden encontrar
   campos para una lista.
+- En una lista solo cuentan los campos nuevos que salen debajo del propio campo,
+  o en una lista de los objetos cuyos ID tiene. Una aplicación puede ponerlos en
+  otro sitio.
 - Si las respuestas muestran una caché, Sniper comprueba primero si distingue
   los nombres de la dirección. Si no los distingue, la ejecución termina. Una
   caché que guarda una página solo tras muchas peticiones, o varias que

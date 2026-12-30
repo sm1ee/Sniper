@@ -1,7 +1,8 @@
 //! A value of the query that is a list of fields, as `expand=tags,uploader`. An app can take
 //! other fields of the same answer there, such as `owner`, and nothing says so. One counts
 //! only where the answer then has fields that neither the request as it is nor a made-up
-//! name gives, each time, and still has the same rows. In doubt nothing is told.
+//! name gives, each time, below that field or among the things that it names, and still has
+//! the same rows. In doubt nothing is told.
 
 use std::ops::Range;
 
@@ -307,6 +308,62 @@ impl Known {
         !known.is_empty()
     }
 
+    /// Where the answer has a field of this name.
+    fn places<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let ways = self.ways.iter().map(String::as_str);
+        ways.filter(move |it| it.rsplit('\n').next() == Some(name))
+    }
+
+    /// The new fields that came for this name: below the field itself, or else in a list of the
+    /// things that the rows name there. What comes anywhere else can say what was asked for, or
+    /// be of the page.
+    fn news_of(&self, has: &Has, name: &str) -> HashSet<String> {
+        let mut news = self.news(has);
+        let places: HashSet<_> = self.places(name).collect();
+        let is_below = |way: &String| up_to(way).any(|it| it != way && places.contains(it));
+        if news.iter().any(is_below) {
+            news.retain(is_below);
+        } else {
+            let lists = self.led_to(has, &places);
+            news.retain(|way| rows_of(way).is_some_and(|it| lists.contains(it)));
+        }
+        news
+    }
+
+    /// The lists that now have each thing whose ID the rows have at these places, as
+    /// `included` of JSON:API. One value can be the same by chance, and two are not.
+    fn led_to<'a>(&self, has: &'a Has, places: &HashSet<&str>) -> HashSet<&'a str> {
+        let own: HashSet<_> = places.iter().filter_map(|it| rows_of(it)).collect();
+        let is_named =
+            |way: &str| up_to(way).any(|it| places.contains(it) && rows_of(it).is_some());
+        let is_an_id = |it: &&String| !matches!(&***it, "null" | "true" | "false");
+        let named = self.steady.iter().filter(|(way, _)| is_named(way));
+        let named = named.map(|(_, ids)| ids.iter().filter(is_an_id).collect::<HashSet<_>>());
+        let named: Vec<_> = named.filter(|it| !it.is_empty()).collect();
+        let mut led: HashMap<&str, HashMap<usize, usize>> = HashMap::new();
+        for (way, now) in &has.values {
+            let Some(rows) = rows_of(way).filter(|it| !own.contains(it)) else {
+                continue;
+            };
+            let was = self.steady.get(way);
+            // One that changes by itself, or a field further below.
+            if was.is_none() && self.ways.contains(way)
+                || way[rows.len()..].matches('\n').count() != 1
+            {
+                continue;
+            }
+            for (at, ids) in named.iter().enumerate() {
+                let has_all = |it: &Vec<String>| ids.iter().all(|id| it.contains(id));
+                if has_all(now) && !was.is_some_and(has_all) {
+                    led.entry(rows).or_default().insert(at, ids.len());
+                }
+            }
+        }
+        let led = led.into_iter();
+        let led = led.filter(|(_, ids)| ids.values().sum::<usize>() > 1);
+        led.map(|(rows, _)| rows).collect()
+    }
+
     /// The ways to the fields that only this answer has.
     fn news(&self, has: &Has) -> HashSet<String> {
         let ways = has.ways.iter();
@@ -320,11 +377,7 @@ impl Known {
     /// time: a filter or an order gives other ones, and these can have other fields. What
     /// it has beside those with a field of this name can become more.
     fn has_the_rows(&self, has: &Has, name: &str) -> bool {
-        let named = self
-            .ways
-            .iter()
-            .filter(|it| it.rsplit('\n').next() == Some(name));
-        let own: HashSet<_> = named.filter_map(|it| rows_of(it)).collect();
+        let own: HashSet<_> = self.places(name).filter_map(rows_of).collect();
         let (mut all, mut gone) = (0, 0);
         for (way, was) in &self.steady {
             let Some(rows) = rows_of(way).filter(|_| !has_step(way, name)) else {
@@ -403,7 +456,8 @@ impl Run {
                 Some(answer) => read(answer, &names).await,
                 None => None,
             };
-            let does = news.is_some_and(|it| !known.news(&it).is_empty());
+            let does = |it: &Has| names.iter().any(|name| !known.news_of(it, name).is_empty());
+            let does = news.as_ref().is_some_and(does);
             match (&*names, answer) {
                 ([name], Some(answer)) if does => {
                     if self.asker.sent + 2 * ROUNDS > end {
@@ -443,10 +497,9 @@ impl Run {
         if says_no(&shown) && !says_no(&self.base) {
             return Ok(());
         }
-        let is_its_own = |way: &String| has_step(way, &name);
         // By chance no other field comes at the very name that was asked for.
-        let of_its_own = known.news(&first).iter().any(is_its_own);
-        let rounds = match of_its_own {
+        let of_its_own = known.news_of(&first, &name);
+        let rounds = match of_its_own.iter().any(|it| has_step(it, &name)) {
             true => ROUNDS_OF_ITS_OWN,
             false => ROUNDS,
         };
@@ -483,12 +536,11 @@ impl Run {
                     None => return Ok(()),
                 }
             }
-            let mut each = seen.iter().map(|it| known.news(it));
+            let mut each = seen.iter().map(|it| known.news_of(it, &name));
             news = each.next().unwrap_or_default();
             for other in each {
                 news.retain(|it| other.contains(it));
             }
-            news.retain(|it| !of_its_own || is_its_own(it));
             if news.is_empty() {
                 return Ok(());
             }

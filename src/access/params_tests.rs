@@ -964,6 +964,7 @@ async fn run_until<R: Into<Reply>>(
     };
     let (place, most) = (&plan.place, plan.sends().min(end));
     let mut asker = Asker::new(sender, &None, place, &plan.request, false, most);
+    asker.captured = plan.captured.clone();
     asker.stands_in = Some(Box::new(move |asks, at| {
         let mut headers = HeaderMap::new();
         for header in &asks.request.headers {

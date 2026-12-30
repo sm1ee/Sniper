@@ -1193,6 +1193,8 @@ What it does not tell:
   half of it holds still, only the status is compared.
 - Where a server refuses each name that it does not know, only fields for a list can be
   found.
+- For a list, only new fields below the field itself, or in a list of the things whose IDs
+  it has, count. An app can put them elsewhere.
 - Where the answers show a cache, Sniper first asks whether it tells addresses with other
   names apart, and the run ends if it does not. A cache that keeps a page only after many
   requests, or several that answer in turn, can still give the answer to a guess to others.
