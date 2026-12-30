@@ -19,6 +19,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -127,7 +128,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 
 `findings retest`는 Finding의 요청을 다시 보내고 결과를 출력합니다. `result`는 `still_there`, `not_reproduced`, `gone`, `control_same`, `signed_out` 중 하나이고, `says`는 같은 결과를 문장으로 알려 줍니다. `sent`는 나간 요청을 모두 센 수이고, 몇 개까지 나갈 수 있는지는 `--dry-run`에 나옵니다. [대조 요청(control)](../../integrations/agent-panel.md#checking-a-finding)이 있는 Finding에 쓸 수 있습니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--once`가 필요하고, 한 번만 보냅니다.
 
-요청 메뉴에 있는 점검도 명령으로 실행할 수 있습니다. 각 점검이 무엇을 보내고 결과가 무슨 뜻인지는 링크에 있습니다. `says`는 결과를 문장으로 알려 주고, `finding`은 이때 적은 Finding입니다.
+요청 메뉴에 있는 점검도 명령으로 실행할 수 있습니다. 각 점검이 무엇을 보내고 결과가 무슨 뜻인지는 링크에 있습니다. 출력에 `says`가 있으면 결과를 문장으로 쓴 것이고, `finding`은 점검이 적은 Finding입니다.
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request): POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다. `values`의 항목마다 있는 `came`은 `reacts`, `nothing`, `unclear` 중 하나입니다. `tries`와 `addresses`에는 그 밖에 무엇이 나가는지, 요청에 든 비밀번호에 어떤 위험이 있는지, 무엇을 시도하지 않는지 나옵니다.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`에는 효과가 있었던 이름이 나오고, `came`은 `changes`, `comes_back`, `unclear` 중 하나입니다.
