@@ -928,6 +928,9 @@ sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
 sniper-cli access change --tab-id <tab-id> --as-another-site --yes
 ```
 
+Without `--look` it takes a captured GET of what the request changes. Where HTTP has none,
+nothing goes out: open that page in the browser first, or name another GET.
+
 ### Trying ways around a 403
 
 A 403 is often made by a proxy in front of the app, and the two can read one address in

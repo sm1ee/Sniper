@@ -131,8 +131,9 @@ the same session UUID and match the returned job `id`. Job states are
 `running`, `completed`, `failed`, `cancelled` and `interrupted`; sources may
 also be `queued`. Check every source's `status`, `requests`, `discovered`,
 `truncated` and `warnings`, and the job's `error`. A `completed` job with a
-truncated source is still partial. An empty inventory or an error does not
-prove that a target has no endpoints.
+truncated source is still partial. `discovered` counts the entries that the
+session did not have before, so a second run can say 0. An empty inventory or
+an error does not prove that a target has no endpoints.
 
 The CLI's local API request timeout is 60 seconds. It does not bound a job's
 lifetime, and closing the CLI does not stop the job; `recon stop` does. A stop
