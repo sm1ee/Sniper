@@ -206,16 +206,18 @@ test("a map of 5,000 files draws the rows in view and can be filtered", async (t
 test("a long name keeps its end, and the title of its row has all of it", async (t) => {
   const long = "a-screen-of-the-settings-".repeat(12);
   const names = {
-    [`${long}10.stories.tsx`]: "ngs-10.stories.tsx",
-    [`${long}11.stories.tsx`]: "ngs-11.stories.tsx",
+    [`${long}10.stories.tsx`]: "s-10.stories.tsx",
+    [`${long}11.stories.tsx`]: "s-11.stories.tsx",
     // All of its hash, which is one of the extensions.
-    [`${long}.3f9a8b7c.js`]: "tings-.3f9a8b7c.js",
+    [`${long}.3f9a8b7c.js`]: "ngs-.3f9a8b7c.js",
     "main.3f9a8b7c.js": "main.3f9a8b7c.js",
     // No more than a narrow list has room for.
-    [`page.${"0123456789abcdef".repeat(3)}.chunk.js`]: "123456789abcdef.chunk.js",
+    [`page.${"0123456789abcdef".repeat(3)}.chunk.js`]: "9abcdef.chunk.js",
     [`${long}Makefile`]: "kefile",
     [`${long}...`]: "tings-...",
-    [".".repeat(40)]: ".".repeat(24),
+    [".".repeat(40)]: ".".repeat(16),
+    // The start has to have room in a list of 110 pixels, or these are one name.
+    "login-form.component.spec.ts": "omponent.spec.ts",
     "summary of today.ts": "\u00a0today.ts",
     "x🧪34567.tsx": "34567.tsx",
     "App.tsx": "App.tsx",

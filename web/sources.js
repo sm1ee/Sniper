@@ -9,7 +9,7 @@
   // `-10.stories.tsx`, or the hash of a chunk: all the extensions of a name, and
   // some signs before them.
   const END = /[^.]{0,6}(?:\.[^.]*)*$/;
-  const LONGEST_END = 24;
+  const LONGEST_END = 16;
 
   const known = new WeakMap();
   let lists = 0;

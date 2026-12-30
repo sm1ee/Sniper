@@ -147,7 +147,7 @@ came of it:
 | The control gives the same | What the finding names shows without the bug too, so it does not show the bug |
 | Still there | A later check showed it again. **Still there, 1 of 3**: not each time |
 | Gone (403) | It showed before, and no longer does. The number is the status of the answer: 403 can be the repair, and also a CSRF token of the request that ran out |
-| Signed out | The server answered as for nobody: a 401, or its page to sign in on. Where Check inputs found a redirect to another site, this is **Gone** while the control is answered still |
+| Signed out | The server answered as for nobody: a 401, or its page to sign in on. Where Check inputs found a redirect to another site, this is **Gone** while the control is answered still: look where `Location` leads, as only the address elsewhere can need a session |
 | Not checked | The card was skipped, or the server was busy or could not be reached |
 
 Point at the line to see which request the control is. Press it to see the two
