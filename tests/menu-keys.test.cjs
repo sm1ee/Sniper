@@ -4,11 +4,14 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
+// A field of the menu.
+const inField = { closest: () => inField };
+
 function fixture(names, open = true) {
   const document = { activeElement: null, querySelectorAll: () => (open ? [menu] : []) };
   const items = names.map((name) => ({ name, getClientRects: () => (name === "hidden" ? [] : [1]), focus() { document.activeElement = this; } }));
   const menu = { getClientRects: () => [1], querySelectorAll: () => items };
-  const c = loadFunctions(["onOpenMenuKeydown"], { document, isEditableTarget: (target) => target !== "row", isSelectableTextTarget: (target) => target === "field" });
+  const c = loadFunctions(["onOpenMenuKeydown"], { document, isEditableTarget: (target) => target !== "row", isSelectableTextTarget: (target) => target === inField });
   return (key, extra = {}) => {
     const event = { key, target: document.activeElement || "row", taken: false, preventDefault() { this.taken = true; }, stopPropagation() {}, ...extra };
     c.onOpenMenuKeydown(event);
@@ -27,7 +30,7 @@ test("the arrow keys walk the items of an open menu, round its ends", () => {
 
 test("they stay with the list, a field and a chord otherwise", () => {
   assert.deepEqual(fixture(["Copy"], false)("ArrowDown"), [undefined, false]);
-  assert.deepEqual(fixture(["Copy"])("ArrowDown", { target: "field" }), [undefined, false]);
+  assert.deepEqual(fixture(["Copy"])("ArrowDown", { target: inField }), [undefined, false]);
   assert.deepEqual(fixture(["Copy"])("ArrowDown", { shiftKey: true }), [undefined, false]);
   assert.deepEqual(fixture(["Copy"])("Enter"), [undefined, false]);
 });
@@ -164,7 +167,7 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     opened = [];
     const names = ["historyTableBody", "websocketFramesBody", "findingsBody", "fuzzerResultsBody", "dashboardSessionsBody"];
     const c = loadFunctions(["onRowMenuKey"], {
-      state: { wsKeyboardFocus },
+      window: {}, state: { wsKeyboardFocus },
       els: { ...Object.fromEntries(names.map((name) => [name, list(name, { drawn: false })])), ...els },
       getActiveModalAction: () => dialog, isEditableTarget: (at) => at === "field" || !!at.closest,
       MouseEvent: class { constructor(type, init) { Object.assign(this, { type }, init); } },
@@ -190,6 +193,33 @@ test("the menu key opens the menu of the chosen row of the list on screen", () =
     assert.deepEqual(press(http, options), [[], false], JSON.stringify(options));
   }
   assert.deepEqual(press({ historyTableBody: list("http", { chosen: false }) }), [[], false]);
+});
+
+test("Shift+F10 in an editor opens its menu at the caret, and an editor without one lets the key be", () => {
+  for (const has of [true, false]) {
+    let opened = null;
+    const editor = { closest: (query) => query === ".cm-content" ? editor : null, dispatchEvent: (event) => { opened = event; return !has; } };
+    const view = { state: { selection: { main: { head: 7 } } }, coordsAtPos: (at) => ({ left: at, bottom: 40 }) };
+    const c = loadFunctions(["onRowMenuKey"], {
+      getActiveModalAction: () => null, isEditableTarget: () => true, window: { CM: { EditorView: { findFromDOM: (at) => at === editor && view } } },
+      MouseEvent: class { constructor(type, init) { Object.assign(this, { type }, init); } },
+    });
+    const event = { key: "F10", shiftKey: true, target: editor, taken: false, preventDefault() { this.taken = true; } };
+    c.onRowMenuKey(event);
+    assert.deepEqual([opened.type, opened.bubbles, opened.cancelable, opened.clientX, opened.clientY, event.taken], ["contextmenu", true, true, 7, 40, has]);
+  }
+});
+
+test("the arrows walk the menu of an editor, and stay in a field of the menu", () => {
+  const press = (inMenu) => {
+    const item = { getClientRects: () => [1], focus() { document.activeElement = this; } };
+    const menu = { getClientRects: () => [1], querySelectorAll: () => [item] }, field = { closest: () => (inMenu ? menu : null) };
+    const document = { activeElement: field, querySelectorAll: () => [menu] };
+    const c = loadFunctions(["onOpenMenuKeydown"], { document, menuCameFrom: null, isSelectableTextTarget: () => true });
+    c.onOpenMenuKeydown({ key: "ArrowDown", target: field, preventDefault() {}, stopPropagation() {} });
+    return document.activeElement === item;
+  };
+  assert.deepEqual([press(false), press(true)], [true, false]);
 });
 
 // Forward keeps the focus for the message after it.

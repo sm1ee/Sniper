@@ -39998,6 +39998,15 @@ bindButtonNames();
 function onRowMenuKey(event) {
   if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
   if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || getActiveModalAction()) return;
+  const open = (item, clientX, clientY) =>
+    !item.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX, clientY }));
+  // That of an editor is where its caret is.
+  const editor = event.target.closest?.(".cm-content"), view = editor && window.CM?.EditorView.findFromDOM(editor);
+  if (view) {
+    const caret = view.coordsAtPos(view.state.selection.main.head) || editor.getBoundingClientRect();
+    if (open(editor, caret.left, caret.bottom)) event.preventDefault();
+    return;
+  }
   let row = event.target.closest?.(".session-sidebar-row, .session-sidebar-group-toggle");
   if (!row) {
     if (isEditableTarget(event.target)) return;
@@ -40010,7 +40019,7 @@ function onRowMenuKey(event) {
   if (!row) return;
   event.preventDefault();
   const { left, bottom } = row.getBoundingClientRect();
-  row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
+  open(row, left + 16, bottom);
 }
 document.addEventListener("keydown", onRowMenuKey);
 
@@ -40026,7 +40035,9 @@ document.addEventListener("keydown", onHeldEnter, true);
 let menuCameFrom = null;
 function onOpenMenuKeydown(event) {
   const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isSelectableTextTarget(event.target)) return;
+  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  // A field of the menu keeps them. One behind it, or an editor, does not.
+  if (isSelectableTextTarget(event.target) && event.target.closest(".context-menu")) return;
   const drawn = (element) => element.getClientRects().length > 0;
   const menu = Array.from(document.querySelectorAll(".context-menu:not(.choice-menu, .browser-menu)")).find(drawn);
   if (!menu) return;
