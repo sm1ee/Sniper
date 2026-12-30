@@ -3844,15 +3844,16 @@ a.secondary-action {
 }
 
 /* The search of HTTP comes first and takes what is free. What is told beside it
-   has one width, whatever it says, so no count that grows moves the bar. */
+   has one width, whatever it says, so no count that grows moves the bar. All of
+   it is one line in a window 1000 wide with the session list. */
 #filterBar > .search-box {
-  flex: 1 1 200px;
+  flex: 1 1 180px;
   max-width: none;
 }
 
 .filter-facts {
   display: flex;
-  flex: 0 1 clamp(200px, 26cqi, 360px);
+  flex: 0 1 clamp(170px, 24cqi, 360px);
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -8521,9 +8522,11 @@ button.utility-button.replay-tab-add {
   margin-right: auto;
 }
 
-/* Up to three pixels taller than the tabs, which would move the response under it. */
+/* Up to three pixels taller than the tabs, which would move the response under
+   it, as a second line of its words would. */
 .replay-panel-toolbar .accent-action {
   margin-block: -2px;
+  white-space: nowrap;
 }
 
 .replay-workbench > .panel-card {
@@ -8554,7 +8557,14 @@ button.utility-button.replay-tab-add {
 .replay-response-copy {
   margin: 0;
   max-width: min(320px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: right;
+}
+
+.replay-response-copy:empty {
+  display: none;
 }
 
 .replay-workbench > .panel-card:has(> .replay-sign-in-line:not(.hidden)) {
@@ -9201,9 +9211,18 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
   /* Keep identity columns readable in both queues; narrower panes scroll
      inside their existing table shell instead of crushing every column. The
-     queue's box is 395px between the session list and the agent in a window
-     1440 wide, so that window shows every column with no scroll. */
-  min-width: 394px;
+     queue's box is 364px beside the session list in a window 1000 wide, so
+     that window shows every column with no scroll. */
+  min-width: 360px;
+}
+
+.mini-table.intercept-queue-table :is(th, td) {
+  padding-inline: 8px;
+}
+
+/* In line with the titles above it. */
+.mini-table.intercept-queue-table :is(th, td):first-child {
+  padding-left: 14px;
 }
 
 .intercept-queue-table td,
@@ -9213,8 +9232,8 @@ button.utility-button.replay-tab-add {
   text-overflow: ellipsis;
 }
 
-.iq-col-method { width: 72px; }
-.iq-col-status { width: 70px; }
+.iq-col-method { width: 70px; }
+.iq-col-status { width: 68px; }
 /* Six table cells across the replace rules and both intercept queues carry
    .text-truncate, and it was never defined — so a long value in a
    table-layout:fixed cell did not shrink the column, it overflowed and printed
@@ -9233,7 +9252,7 @@ button.utility-button.replay-tab-add {
    old, and the width a date took is Host's and Path's. */
 .iq-col-host { width: auto; max-width: 0; }
 .iq-col-path { width: auto; max-width: 0; }
-.iq-col-time { width: 76px; }
+.iq-col-time { width: 68px; }
 
 .intercept-rules-header {
   border-top: 1px solid var(--line);

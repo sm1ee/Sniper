@@ -18,10 +18,15 @@ function width(selector) {
   return Number(rule(selector).match(/(?:^|;)\s*width:\s*(\d+)px/)[1]);
 }
 
+// What a cell has at its sides. The first one has 6px more.
+const SIDES = 2 * Number(rule(".mini-table.intercept-queue-table :is(th, td)").match(/padding-inline:\s*(\d+)px/)[1]);
+
 // The queue's own box in a window 1280 wide with the session list at the
 // width it starts with: the list takes 208px, and the queue's half of what is
-// left is 472px. Measured in the app; the split and its margins set it.
+// left is 472px. Measured in the app; the split and its margins set it. In a
+// window 1000 wide it is 364px.
 const BESIDE_THE_SESSION_LIST = 472;
+const IN_A_SMALL_WINDOW = 364;
 
 test("both intercept queues use readable fixed columns and flexible Host/Path", () => {
   for (const id of ["interceptRequestTable", "responseInterceptTable"]) {
@@ -32,10 +37,10 @@ test("both intercept queues use readable fixed columns and flexible Host/Path", 
     }
     if (id === "responseInterceptTable") assert.match(table, /<th class="iq-col-status">/);
   }
-  assert.equal(width(".iq-col-method"), 72);
-  assert.equal(width(".iq-col-status"), 70);
+  assert.equal(width(".iq-col-method") - SIDES - 6, 48);
+  assert.equal(width(".iq-col-status") - SIDES - 6, 46);
   // The time of day and no date.
-  assert.equal(width(".iq-col-time"), 76);
+  assert.equal(width(".iq-col-time") - SIDES, 52);
   for (const name of ["host", "path"]) assert.match(rule(`.iq-col-${name}`), /width:\s*auto;/);
 });
 
@@ -44,20 +49,20 @@ test("narrow queues scroll locally and retain a usable Host/Path budget", () => 
   const min = Number(rule(".mini-table.intercept-queue-table").match(/min-width:\s*(\d+)px/)[1]);
   assert.match(rule(".history-table-shell"), /overflow:\s*auto;/);
   assert.match(rule(".mini-table"), /table-layout:\s*fixed;/);
-  for (const container of [320, 400, BESIDE_THE_SESSION_LIST, 520, 640]) {
+  for (const container of [320, IN_A_SMALL_WINDOW, 400, BESIDE_THE_SESSION_LIST, 520, 640]) {
     const tableWidth = Math.max(container, min);
     const requestRemainder = tableWidth - width(".iq-col-method") - width(".iq-col-time");
     const responseRemainder = requestRemainder - width(".iq-col-status");
-    assert.ok(requestRemainder / 2 >= 123);
-    assert.ok(responseRemainder / 2 >= 88);
+    assert.ok(requestRemainder / 2 - SIDES >= 95);
+    assert.ok(responseRemainder / 2 - SIDES >= 61);
   }
 });
 
 // The session list took 208px of every window. At 1280 the queue's table was
 // wider than its box, scrolled sideways, and its Time column was cut off.
-test("the queues show every column beside the session list in a window 1280 wide", () => {
+test("the queues show every column beside the session list in a window 1280 or 1000 wide", () => {
   const min = Number(rule(".mini-table.intercept-queue-table").match(/min-width:\s*(\d+)px/)[1]);
-  assert.ok(min <= BESIDE_THE_SESSION_LIST, `the table is at least ${min}px wide and its box is ${BESIDE_THE_SESSION_LIST}px`);
+  for (const box of [BESIDE_THE_SESSION_LIST, IN_A_SMALL_WINDOW]) assert.ok(min <= box, `the table is at least ${min}px wide and its box is ${box}px`);
 });
 
 // A hold is minutes old: the queue says the time of day, which leaves the

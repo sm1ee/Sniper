@@ -20937,7 +20937,7 @@ const REPLAY_REQUEST_CHANGED = "The request changed since its response";
 function renderEarlierReplaySend(tab) {
   const earlier = earlierReplaySend(tab);
   const shown = !!earlier && tab.responseRecord?.id === earlier.responseRecord.id;
-  els.replayResponseMeta.textContent = shown ? REPLAY_REQUEST_CHANGED : ""; // The response says its status; its foot, the time.
+  els.replayResponseMeta.textContent = els.replayResponseMeta.title = shown ? REPLAY_REQUEST_CHANGED : ""; // The response says its status; its foot, the time.
   els.replayShowResponseButton?.classList.toggle("hidden", !earlier || shown || !!tab.notice);
   // Its redirect would be followed with the request as it is now.
   if (shown) els.replayFollowRedirectButton.classList.add("hidden");
@@ -30080,7 +30080,14 @@ function wireReplayTabRows(strip) {
     row.classList.toggle("has-more", row.scrollWidth - row.clientWidth - row.scrollLeft > 1));
   strip.addEventListener("scroll", fade, { passive: true, capture: true });
   new MutationObserver(fade).observe(strip, { childList: true, subtree: true });
-  new ResizeObserver(fade).observe(strip.parentElement);
+  let width;
+  new ResizeObserver(() => {
+    // Not for one more row, nor on the way back from another screen (no width).
+    const now = strip.parentElement.clientWidth || width;
+    if (now !== width) scrollActiveReplayTabIntoView();
+    width = now;
+    fade();
+  }).observe(strip.parentElement);
   // The wheel of a mouse turns one way only.
   strip.addEventListener("wheel", (event) => {
     const row = event.target.closest(".replay-tab-list");
