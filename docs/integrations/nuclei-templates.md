@@ -322,7 +322,8 @@ Where GitHub is unreachable, import a release `.tar.gz` of at most 64 MiB. An
 imported archive is not checksum-verified, and the library says so. Limits:
 512 MiB unpacked, 100,000 entries, 30,000 templates and 2 MiB per template.
 Only regular `*.yaml` files outside dot-directories are read. When a template
-id repeats, the first file wins.
+id repeats, the first file wins. The status counts the files that were left out
+(`skipped`) and names the first 20 with why (`skipped_files`).
 
 ## API
 
