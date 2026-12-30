@@ -47,8 +47,13 @@ test("the result names the old value and the new one, and each row", () => {
     note: `${why}\nstatus: "open" → "cancelled"\n${went}\nWrite: #13. Looks: #11, #12, #14.`,
   });
   // Not any, where the write has what such a page cannot know.
-  for (const needs of ['"current_password"', '"to", part 2 of the path', '"a.b"']) {
-    const { title } = finding({ ...changed, verdict: "sent", why: `${why} Another site has to know ${needs}.`, went }, "", "");
+  for (const [needs, says] of [
+    ['"current_password"', '"current_password" went out with its value and was not tried without it.'],
+    ['"to", "a.b"', '"to", "a.b" went out with their values and were not tried without them.'],
+    ["part 2 of the path", "Another site has to know part 2 of the path."],
+    ['part 2 of the path, "a.b"', 'Another site has to know part 2 of the path. "a.b" went out with its value and was not tried without it.'],
+  ]) {
+    const { title } = finding({ ...changed, verdict: "sent", why: `${why} ${says}`, went }, "", "");
     assert.equal(title, `Any site that knows ${needs} can make this change`);
   }
 });
@@ -219,7 +224,7 @@ test("the write goes out once, and what it changed opens and becomes a finding",
 test("another site is offered where a page of one can send it, and the person says whether it is a finding", async () => {
   const held = "The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
   let refuses = null;
-  const why = 'The write answers 200. Another site has to know "_token".';
+  const why = 'The write answers 200. "_token" went out with its value and was not tried without it.';
   let changes = changed.changes;
   const it = await dialog(() => ({ ...changed, changes, verdict: "sent", why, went: "It went as text/plain." }),
     (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : {

@@ -533,7 +533,7 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 
 - 쓰기 요청이 받은 응답: `The write answers 302 to /account.`
 - 바뀐 것: `email: ada@example.com → eve@example.com` 또는 `Nothing changed in /account.` 바뀐 값에 `The page showed it once`가 붙어 있으면 2초 뒤에는 그 값이 사라진 것입니다.
-- 그런 페이지가 알아야 하거나 보낼 수 없는 것: `Another site has to know "_token". It went without x-team.`
+- 그런 페이지가 알아야 하거나 보낼 수 없는 것: `"_token" went out with its value and was not tried without it. It went without x-team.`
 
 복구 코드처럼 비밀일 수 있는 새 값은 `(hidden)`으로 나옵니다. 값을 보려면 마지막으로 조회한 요청을 여세요.
 

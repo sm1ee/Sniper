@@ -3,7 +3,8 @@
 //! POST with the body of a form or of plain text, and nothing of the app's own.
 //! Whether such a page can do it takes judgement: a token has any name, and a page
 //! can show what it refused. So this gives no verdict: it says what the write was
-//! answered, what changed, and what such a page has to know or cannot send.
+//! answered, what changed, and what such a page has to know or cannot send. A value
+//! that can be a token was not tried without it, and it says that too.
 
 use std::{collections::HashSet, sync::LazyLock};
 
@@ -565,9 +566,21 @@ impl Forged {
         let nothing = nothing.then(|| format!("Nothing changed in {shows}."));
         let why = judged.why.as_deref();
         let why = why.map(|it| format!("{}.", it.trim_end_matches('.')));
-        let needs = self.needs.join(", ");
-        let needs = (!needs.is_empty()).then(|| format!("Another site has to know {needs}."));
-        let all = [Some(answered(answer)), nothing, why, needs];
+        // Nothing went out without one of its values, so nobody knows that the server
+        // asks for them. Without a part of its path it would be another write.
+        let (named, rest): (Vec<_>, Vec<_>) =
+            (self.needs.iter().cloned()).partition(|it| it.starts_with('"'));
+        let needs =
+            (!rest.is_empty()).then(|| format!("Another site has to know {}.", rest.join(", ")));
+        let (with, without) = match named.len() {
+            1 => ("its value and was", "it"),
+            _ => ("their values and were", "them"),
+        };
+        let named = (!named.is_empty()).then(|| {
+            let names = named.join(", ");
+            format!("{names} went out with {with} not tried without {without}.")
+        });
+        let all = [Some(answered(answer)), nothing, why, needs, named];
         judged.why = Some(all.into_iter().flatten().collect::<Vec<_>>().join(" "));
         judged.verdict = Outcome::Sent;
 

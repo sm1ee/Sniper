@@ -529,7 +529,7 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 
 - 書き込みへの応答：`The write answers 302 to /account.`
 - 変わった内容：`email: ada@example.com → eve@example.com` か `Nothing changed in /account.` のどちらか。`The page showed it once` とある場合、その変更は2秒後には消えていました。
-- そのようなページが知っておく必要があるものと、送れないもの：`Another site has to know "_token". It went without x-team.`
+- そのようなページが知っておく必要があるものと、送れないもの：`"_token" went out with its value and was not tried without it. It went without x-team.`
 
 リカバリーコードのように、秘密の可能性がある新しい値は `(hidden)` と表示されます。値を見るには、**Look at** で最後に確認したときのレスポンスを開きます。
 

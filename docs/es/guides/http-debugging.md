@@ -977,7 +977,7 @@ No hay veredicto, y ningún hallazgo se crea por sí solo. El resultado dice:
   `Nothing changed in /account.` Un cambio que lleva `The page showed it once` ya
   no estaba dos segundos después;
 - qué tiene que saber una página así, o qué no puede enviar:
-  `Another site has to know "_token". It went without x-team.`
+  `"_token" went out with its value and was not tried without it. It went without x-team.`
 
 Un valor nuevo que puede ser un secreto, como un código de recuperación, aparece
 como `(hidden)`. Abre la última lectura para verlo.

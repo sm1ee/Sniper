@@ -41,7 +41,8 @@
     const all = [...changes.map(changeLine), ...(more ? [`${more} more`] : [])];
     const rows = `Write: ${numbers("write")}. Looks: ${numbers("look")}.`;
     // As the server says it (src/access/change/forged.rs).
-    const needs = /Another site has to know (.+)\.$/.exec(why)?.[1];
+    const needs = [/Another site has to know (.+?)\.(?= "|$)/, /\. (".+") went out with (?:its|their) value/]
+      .map((says) => says.exec(why)?.[1]).filter(Boolean).join(", ");
     if (verdict === "sent") return { title: `Any site ${needs ? `that knows ${needs} ` : ""}can make this change`, note: [why, ...all, went, rows].filter(Boolean).join("\n") };
     return {
       title: `${summary.split("?")[0]} ${set ? `sets ${set.join(", ")}` : "takes effect"}${whom}`,

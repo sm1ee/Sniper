@@ -529,7 +529,7 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 
 - 写请求得到的响应：`The write answers 302 to /account.`
 - 改变了什么：`email: ada@example.com → eve@example.com`，或 `Nothing changed in /account.`；标有 `The page showed it once` 的改动在两秒后已经消失。
-- 这种页面必须知道什么，或不能发送什么：`Another site has to know "_token". It went without x-team.`
+- 这种页面必须知道什么，或不能发送什么：`"_token" went out with its value and was not tried without it. It went without x-team.`
 
 可能是机密的新值（例如恢复码）显示为 `(hidden)`。要看到它的内容，请打开最后一次查看的那条请求。
 

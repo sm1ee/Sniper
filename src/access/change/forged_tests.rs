@@ -513,7 +513,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
             },
             shows,
             form(WITH_TOKEN),
-            "The write answers 200. Another site has to know \"_token\".",
+            "The write answers 200. \"_token\" went out with its value and was not tried without it.",
             took,
         ),
         // As cPanel has it.
@@ -533,7 +533,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
                 "application/json",
                 r#"{"query":"mutation Set($name: Name2026Input!) { set(name: $name) }","operationName":"Set","variables":{"name":"eve","pin":"4821","old_password":"fluffy"},"csrfToken":"9f8e7d6c5b4a"}"#,
             ),
-            "The write answers 200. Another site has to know \"old_password\", \"pin\", \"csrfToken\".",
+            "The write answers 200. \"old_password\", \"pin\", \"csrfToken\" went out with their values and were not tried without them.",
             took,
         ),
         (
@@ -544,7 +544,7 @@ async fn what_came_of_a_write_is_told_and_judged_by_nobody() {
                 "application/json",
                 r#"{"query":"mutation { set(name: \"eve\", key: \"9f8e7d6c5b4a\") }","variables":{}}"#,
             ),
-            "The write answers 200. Another site has to know \"key\".",
+            "The write answers 200. \"key\" went out with its value and was not tried without it.",
             took,
         ),
         (

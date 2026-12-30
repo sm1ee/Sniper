@@ -900,7 +900,7 @@ There is no verdict, and no finding by itself. The result says:
   `Nothing changed in /account.` A change with `The page showed it once` was gone two
   seconds later;
 - what such a page has to know or cannot send:
-  `Another site has to know "_token". It went without x-team.`
+  `"_token" went out with its value and was not tried without it. It went without x-team.`
 
 A new value that can be a secret, such as a recovery code, is `(hidden)`. Open the last look
 to see it.
