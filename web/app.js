@@ -29360,7 +29360,11 @@ function askReplayGroupName(click, name, save, label = "Group name") {
     event.stopPropagation();
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") leave();
-    else if (event.key === "Enter" && event.target !== button) take();
+    else if (event.key === "Enter" && event.target !== button) {
+      // Or the editor behind it, which gets the focus, takes this key too.
+      event.preventDefault();
+      take();
+    }
   });
   input.focus();
   input.select();
@@ -33510,9 +33514,7 @@ function applyFilterSettings() {
     try {
       new RegExp(searchTerm, els.filterCaseSensitive.checked ? "" : "i");
     } catch (error) {
-      const message = `Invalid regex: ${error.message}`;
-      if (els.historyMeta && state.filterModalTarget !== "serviceMap") els.historyMeta.textContent = message;
-      showToast(message, "error");
+      showToast(`Invalid regex: ${error.message}`, "error");
       return;
     }
   }

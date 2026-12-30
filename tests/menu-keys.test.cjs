@@ -66,7 +66,7 @@ test("the focus goes back to where it was after a name was given or left", () =>
     const saved = [];
     c.askReplayGroupName(null, "", (name) => saved.push(name));
     if (key === "click") parts.button.press({});
-    else parts.div.press({ key, target: parts[from], stopPropagation() {} });
+    else parts.div.press({ key, target: parts[from], stopPropagation() {}, preventDefault() {} });
     return [document.activeElement?.name, ...saved];
   };
   assert.deepEqual(press("Enter"), ["list", "Alice"]);
