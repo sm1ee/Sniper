@@ -1256,10 +1256,14 @@ pub(crate) fn project_record_for_catalog(
 }
 
 /// Whether a check of Sniper made up this origin, which its request sent and its answer can
-/// lead to. Not each of Try as another site has a random name of its own in it.
+/// lead to. Not each of Try as another site has a random name of its own in it, and a
+/// Retest sends them as Replay does.
 fn is_made_up(record: &TransactionRecord, own: &str, origin: &str) -> bool {
     let is_another = || origin != own && record.notes.iter().any(|it| it == OTHER_SITE_NOTE);
-    record.is_sent_by_sniper() && (crate::access::has_random_name(origin) || is_another())
+    record.is_sent_by_sniper()
+        && (crate::access::has_random_name(origin)
+            || is_another()
+            || crate::access::other_site::is_lookalike(own, origin))
 }
 
 fn declared_header_origin(value: &str, origin_header: bool) -> Option<String> {
@@ -3034,6 +3038,14 @@ mod tests {
             (Some(INPUTS_NOTE), MADE_UP, false),
             // A Retest sends it again.
             (Some(REPLAY_NOTE), MADE_UP, false),
+            (Some(REPLAY_NOTE), "https://wwwxexample.com", false),
+            (
+                Some(REPLAY_NOTE),
+                "https://k4a1a0aa1d0dd4f6example.com",
+                false,
+            ),
+            (Some(REPLAY_NOTE), "https://fox.example.com", true),
+            (None, "https://wwwxexample.com", true),
             (Some(INPUTS_NOTE), "https://login.example.net", true),
             (Some(REPLAY_NOTE), "https://login.example.net", true),
             (None, MADE_UP, true),

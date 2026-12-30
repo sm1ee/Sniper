@@ -136,6 +136,17 @@ pub(super) fn origins(own: &Url, to: &Url) -> Vec<Origin> {
     all.into_iter().map(origin).collect()
 }
 
+/// Whether an origin is one of `origins` with more letters before the site of `to`: a
+/// random name, or the front of its own host and an `x`.
+pub(crate) fn is_lookalike(to: &str, origin: &str) -> bool {
+    let host = |it: &str| Url::parse(it).ok()?.host_str().map(str::to_string);
+    let (Some(to), Some(host)) = (host(to), host(origin)) else {
+        return false;
+    };
+    let front = host.strip_suffix(site_of(&to));
+    front.is_some_and(|front| front.ends_with('x') || has_random_name(front))
+}
+
 /// Whether a browser lets a page of this origin read the answer that came with
 /// the person's cookies. `*` does not, and neither does a header that is there
 /// twice.
