@@ -55,6 +55,7 @@ pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_TEMPLATES: usize = 30_000;
+const MAX_SKIPPED_FILES: usize = 20;
 /// The largest payload file in a release is about 2 MiB.
 const MAX_HELPER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HELPERS: usize = 10_000;
@@ -244,8 +245,33 @@ struct IndexFile {
     helpers: Vec<HelperRow>,
     #[serde(default)]
     duplicates: usize,
-    #[serde(default)]
-    skipped: usize,
+    #[serde(flatten)]
+    skipped: Skipped,
+}
+
+/// The template files that are not in the library.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Skipped {
+    #[serde(rename = "skipped", default)]
+    count: usize,
+    /// The first of them, each with why. None in an index of an older version.
+    #[serde(
+        rename = "skipped_files",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    files: Vec<String>,
+}
+
+impl Skipped {
+    fn add(&mut self, path: &str, why: &str) {
+        self.count += 1;
+        if self.files.len() < MAX_SKIPPED_FILES {
+            // An ID that is none is quoted, however long it is.
+            let file = format!("{path}: {why}");
+            self.files.push(file.chars().take(300).collect());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -282,7 +308,8 @@ pub struct LibraryStatus {
     /// covers them.
     pub passive_skipped_under_load: u64,
     pub duplicates: usize,
-    pub skipped: usize,
+    #[serde(flatten)]
+    pub skipped: Skipped,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,7 +343,7 @@ struct Loaded {
     helpers: Arc<HashMap<String, String>>,
     by_id: HashMap<String, usize>,
     duplicates: usize,
-    skipped: usize,
+    skipped: Skipped,
 }
 
 pub struct TemplateLibrary {
@@ -496,7 +523,7 @@ impl TemplateLibrary {
             }
             offset += length;
         }
-        let mut built = index_entries(entries, &helpers, &|_, _| {});
+        let mut built = index_entries(entries, &helpers, Skipped::default(), &|_, _| {});
         built.helpers = rows;
         write_index(&self.dir, &info.sha256, &built)?;
         Ok((built, helpers))
@@ -561,7 +588,7 @@ impl TemplateLibrary {
             auto_enabled: loaded.manifest.auto_enabled.len(),
             passive_skipped_under_load: self.skipped_under_load.load(Ordering::Relaxed),
             duplicates: loaded.duplicates,
-            skipped: loaded.skipped,
+            skipped: loaded.skipped.clone(),
             error: task.error,
             received_bytes: task.received_bytes,
             checked: task.checked.map(|(done, _)| done),
@@ -817,11 +844,10 @@ impl TemplateLibrary {
             lines.push(line);
             helpers.insert(path, text);
         }
-        let mut built = index_entries(entries, &helpers, &|done, total| {
+        let mut built = index_entries(entries, &helpers, unpacked.skipped, &|done, total| {
             self.task.lock().unwrap().checked = Some((done as u64, total as u64));
         });
         built.helpers = rows;
-        built.skipped += unpacked.skipped;
         fs::create_dir_all(&self.dir).context("creating the templates directory")?;
         let bundle = bundle_file_name(&sha256);
         write_atomically(&self.dir.join(&bundle), &lines.concat())?;
@@ -1373,7 +1399,7 @@ struct BuiltIndex {
     about: Vec<String>,
     helpers: Vec<HelperRow>,
     duplicates: usize,
-    skipped: usize,
+    skipped: Skipped,
 }
 
 /// Reads the payload files an index lists back from the bundle.
@@ -1398,31 +1424,39 @@ fn read_helpers(bundle: &Path, rows: &[HelperRow]) -> Result<HashMap<String, Str
 }
 
 /// Classifies every template. The first of a duplicated id wins, as in
-/// Nuclei; files that do not parse are counted, not listed. `progress` hears
-/// how many are checked, out of how many, every so often and at the end.
+/// Nuclei; files that do not parse go to `skipped`. `progress` hears how many
+/// are checked, out of how many, every so often and at the end.
 fn index_entries(
     entries: Vec<(String, String, u64, u64)>,
     helpers: &HashMap<String, String>,
+    mut skipped: Skipped,
     progress: &dyn Fn(usize, usize),
 ) -> BuiltIndex {
     let mut seen = HashSet::new();
     let mut templates = Vec::new();
     let mut about = Vec::new();
     let mut duplicates = 0;
-    let mut skipped = 0;
     let total = entries.len();
     for (checked, (path, yaml, offset, len)) in entries.into_iter().enumerate() {
         if checked % 250 == 0 {
             progress(checked, total);
         }
-        let Ok(parsed) = std::panic::catch_unwind(|| model::parse(&yaml)).unwrap_or_else(|_| {
+        let parsed = std::panic::catch_unwind(|| model::parse(&yaml)).unwrap_or_else(|_| {
             Err(model::ParseError {
                 code: "panic",
                 detail: String::new(),
             })
-        }) else {
-            skipped += 1;
-            continue;
+        });
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let mut why = error.code.replace('_', " ");
+                if !error.detail.is_empty() {
+                    why = format!("{why}: {}", error.detail);
+                }
+                skipped.add(&path, &why);
+                continue;
+            }
         };
         if !seen.insert(parsed.info.id.clone()) {
             duplicates += 1;
@@ -1511,7 +1545,7 @@ fn write_index(dir: &Path, sha256: &str, built: &BuiltIndex) -> Result<()> {
             about: built.about.clone(),
             helpers: built.helpers.clone(),
             duplicates: built.duplicates,
-            skipped: built.skipped,
+            skipped: built.skipped.clone(),
         },
     )
 }
@@ -1542,7 +1576,7 @@ struct Unpacked {
     /// Payload files: the text files under `helpers/`.
     helpers: Vec<(String, String)>,
     commit: Option<String>,
-    skipped: usize,
+    skipped: Skipped,
 }
 
 /// Reads the YAML templates and the payload files out of a `.tar.gz`, in
@@ -1554,7 +1588,7 @@ fn unpack(bytes: &[u8]) -> Result<Unpacked> {
     let mut archive = tar::Archive::new(decoder);
     let mut files = Vec::new();
     let mut helpers = Vec::new();
-    let mut skipped = 0;
+    let mut skipped = Skipped::default();
     let mut commit = None;
     for (count, entry) in archive
         .entries()
@@ -1622,7 +1656,9 @@ fn unpack(bytes: &[u8]) -> Result<Unpacked> {
             model::MAX_TEMPLATE_BYTES
         } as u64;
         if entry.size() > limit {
-            skipped += usize::from(!helper);
+            if !helper {
+                skipped.add(&relative, &format!("too large: {} bytes", entry.size()));
+            }
             continue;
         }
         let mut text = String::new();
@@ -1632,7 +1668,9 @@ fn unpack(bytes: &[u8]) -> Result<Unpacked> {
             .read_to_string(&mut text)
             .is_err()
         {
-            skipped += usize::from(!helper);
+            if !helper {
+                skipped.add(&relative, "not UTF-8");
+            }
             continue;
         }
         if helper {
@@ -2156,7 +2194,7 @@ mod tests {
         let status = first.status();
         assert_eq!(status.templates, 3, "{status:?}");
         assert_eq!(status.duplicates, 1);
-        assert_eq!(status.skipped, 1);
+        assert_eq!(status.skipped.count, 1);
         assert_eq!(status.passive_supported, 1);
         assert!(!status.library.as_ref().unwrap().verified);
 
@@ -2534,7 +2572,11 @@ mod tests {
             )
             .unwrap();
         let status = first.status();
-        assert_eq!((status.templates, status.skipped), (2, 0), "{status:?}");
+        assert_eq!(
+            (status.templates, status.skipped.count),
+            (2, 0),
+            "{status:?}"
+        );
         let words = first.get("example-words").unwrap().meta;
         assert!(words.active_supported, "{:?}", words.reasons);
         assert_eq!(words.requests, 2);
@@ -2602,6 +2644,77 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // An import answered `skipped: 1`, and nothing named the file.
+    #[test]
+    fn an_import_names_the_files_it_left_out() {
+        let dir = std::env::temp_dir().join(format!("sniper-templates-{}", uuid::Uuid::new_v4()));
+        let named = |library: &TemplateLibrary| {
+            let status = serde_json::to_value(library.status()).unwrap();
+            let files = status["skipped_files"].as_array().cloned();
+            (status["skipped"].as_u64().unwrap(), files)
+        };
+        let large = vec![b'#'; model::MAX_TEMPLATE_BYTES + 1];
+        let long = format!("id: {}\n", "a b".repeat(400));
+        let first = library(&dir);
+        first
+            .import_blocking(
+                &archive(&[
+                    ("top/http/broken.yaml", b"id: [\n"),
+                    ("top/http/large.yaml", &large),
+                    ("top/http/latin.yaml", b"id: caf\xe9\n"),
+                    ("top/http/long.yaml", long.as_bytes()),
+                    ("top/http/nameless.yaml", b"info: {}\n"),
+                    ("top/http/ok.yaml", PASSIVE.as_bytes()),
+                ]),
+                Source::Import,
+            )
+            .unwrap();
+        let (skipped, files) = named(&first);
+        assert_eq!(skipped, 5);
+        let files = files.expect("the files that were left out");
+        for (at, start) in [
+            "http/large.yaml: too large",
+            "http/latin.yaml: not UTF-8",
+            "http/broken.yaml: yaml: ",
+            "http/long.yaml: invalid id: a b",
+            "http/nameless.yaml: missing id",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let file = files[at].as_str().unwrap();
+            assert!(file.starts_with(start), "{file}");
+            assert!(file.len() < 400, "{} bytes", file.len());
+        }
+        assert_eq!(named(&library(&dir)), (5, Some(files)), "after a restart");
+
+        // An index of an older version has the number alone, and still loads.
+        let sha256 = first.status().library.unwrap().sha256;
+        let index = first.dir.join(index_file_name(&sha256));
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("skipped_files");
+        fs::write(&index, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(named(&library(&dir)), (5, None));
+
+        let broken: Vec<_> = (0..30).map(|at| format!("top/{at}.yaml")).collect();
+        let mut entries: Vec<(&str, &[u8])> = broken
+            .iter()
+            .map(|path| (path.as_str(), &b"[]"[..]))
+            .collect();
+        entries.push(("top/ok.yaml", PASSIVE.as_bytes()));
+        first
+            .import_blocking(&archive(&entries), Source::Import)
+            .unwrap();
+        let (skipped, files) = named(&first);
+        assert_eq!((skipped, files.unwrap().len()), (30, 20));
+        first
+            .import_blocking(&archive(&entries[30..]), Source::Import)
+            .unwrap();
+        assert_eq!(named(&first), (0, None));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn checking_a_release_reports_how_far_it_got() {
         let entries = vec![
@@ -2609,9 +2722,12 @@ mod tests {
             ("http/b.yaml".to_string(), PASSIVE.to_string(), 1, 1),
         ];
         let seen = std::cell::RefCell::new(Vec::new());
-        index_entries(entries, &HashMap::new(), &|done, total| {
-            seen.borrow_mut().push((done, total))
-        });
+        index_entries(
+            entries,
+            &HashMap::new(),
+            Skipped::default(),
+            &|done, total| seen.borrow_mut().push((done, total)),
+        );
         assert_eq!(seen.borrow().last(), Some(&(2, 2)));
     }
 
@@ -2625,7 +2741,7 @@ mod tests {
             ("top/http/ok.yaml", PASSIVE.as_bytes()),
         ]))
         .unwrap();
-        assert_eq!(unpacked.skipped, 1);
+        assert_eq!(unpacked.skipped.count, 1);
         assert_eq!(unpacked.files.len(), 1);
         assert_eq!(unpacked.files[0].0, "http/ok.yaml");
     }

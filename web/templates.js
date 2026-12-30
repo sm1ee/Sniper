@@ -67,7 +67,15 @@
     const on = Number(status.passive_enabled) || 0;
     const counts = `${plural(status.templates, "template")} · ${count(status.passive_supported)} passive${on ? ` (${count(on)} on)` : ""} · ${count(status.active_supported)} scan`;
     const commit = library.commit ? library.commit.slice(0, 12) : "";
-    if (library.source !== "github") return { name: "Imported archive", badge: { text: "not verified", tone: "warn" }, detail: "", counts, title: "" };
+    if (library.source !== "github") {
+      const skipped = Number(status.skipped) || 0;
+      const files = status.skipped_files || [];
+      const others = files.length && skipped > files.length ? [`${count(skipped - files.length)} more`] : [];
+      return {
+        name: "Imported archive", badge: { text: "not verified", tone: "warn" }, detail: "",
+        counts: skipped ? `${counts} · ${plural(skipped, "file")} skipped` : counts, title: [...files, ...others].join("\n"),
+      };
+    }
     if (library.tag === "main") {
       const date = library.committed_at ? String(library.committed_at).slice(0, 10) : "";
       return {
@@ -497,6 +505,7 @@
       if (summary.detail) els.Version.append(element("span", "recon-help", summary.detail));
       els.Version.title = summary.title;
       els.Status.textContent = summary.counts;
+      els.Status.title = summary.title;
       const progress = progressOf(status);
       els.Progress.textContent = progress?.label || "";
       els.Progress.classList.toggle("hidden", !progress);

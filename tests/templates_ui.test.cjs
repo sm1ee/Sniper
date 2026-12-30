@@ -48,6 +48,14 @@ test("the library summary names what is installed, says whether it was verified,
     name: "Imported archive", badge: { text: "not verified", tone: "warn" }, detail: "",
     counts: "1 template · 0 passive · 0 scan", title: "",
   });
+  assert.deepEqual(templates.librarySummary({
+    library: { source: "import", verified: false }, templates: 2, passive_supported: 1, passive_enabled: 0, active_supported: 1,
+    skipped: 21, skipped_files: ["http/a.yaml: missing id", "http/b.yaml: not a mapping"],
+  }), {
+    name: "Imported archive", badge: { text: "not verified", tone: "warn" }, detail: "",
+    counts: "2 templates · 1 passive · 1 scan · 21 files skipped",
+    title: "http/a.yaml: missing id\nhttp/b.yaml: not a mapping\n19 more",
+  });
 });
 
 test("an update check says what the installed channel has", () => {
