@@ -140,6 +140,18 @@ const narrowed = (selector, width) => [...css.matchAll(/@container workspace \(m
   .filter(([, max]) => width <= Number(max)).flatMap(([, , block]) => [...block.matchAll(/([^{}]+)\{([^{}]*)\}/g)])
   .filter(([, selectors]) => selectors.includes(selector)).map(([, selectors, body]) => [selectors, body]);
 
+test("All sessions fits its centre with a name that can be read", () => {
+  const widths = [170, 84, 84, 88, 96, 64, 80, 136, 120, 156];
+  for (let width = 420; width < 1204; width += 1) {
+    const rules = narrowed(".session-table", width);
+    const gone = rules.filter(([, body]) => /display: none/.test(body)).map(([selectors]) => selectors).join();
+    const shown = widths.filter((_, at) => !gone.includes(`:nth-child(${at + 1})`) && !(gone.includes(":nth-child(n + 5):nth-child(-n + 7)") && at > 3 && at < 7));
+    const least = Number(rules.findLast(([, body]) => /min-width/.test(body))?.[1].match(/min-width: (\d+)/)[1] ?? 1204);
+    assert.ok(least <= width - 12, `${least} in ${width}`);
+    assert.ok(shown.reduce((sum, one) => sum + one) <= width, `${shown} in ${width}`);
+  }
+});
+
 test("a list of Scan leaves its last column out where the form beside it takes the room", () => {
   const [[, body], [gone, hides]] = narrowed(".recon-table:not(.access-table)", 720);
   assert.match(body, /min-width: 0/);

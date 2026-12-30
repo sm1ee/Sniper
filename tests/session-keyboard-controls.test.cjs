@@ -62,7 +62,7 @@ function fixture() {
 for (const key of ['Enter', 'Space']) test(`${key}'s native button click selects once and retains focus`, () => {
   const f = fixture();
   const select = f.rows()[1].controls['session-select-button'];
-  assert.match(f.body.innerHTML, /session-select-button" type="button" title="Saved &quot;review&quot;" aria-pressed="false" aria-label="Select session Saved &quot;review&quot;"/);
+  assert.match(f.body.innerHTML, /session-select-button" type="button" title="Saved &quot;review&quot;\n[^"]*" aria-pressed="false" aria-label="Select session Saved &quot;review&quot;"/);
   select.focus();
   const count = f.renders();
   // Native button keyboard activation produces click; actual key dispatch is browser QA.
@@ -97,7 +97,7 @@ test('native selection controls expose contextual actions and focus styling', ()
   const f = fixture();
   assert.match(f.body.innerHTML, /aria-label="Open session Saved &quot;review&quot;"/);
   assert.match(f.body.innerHTML, /aria-label="Delete session Saved &quot;review&quot;"/);
-  assert.match(f.body.innerHTML, /session-select-button" type="button" title="Saved &quot;review&quot;" aria-pressed="false"/);
+  assert.match(f.body.innerHTML, /session-select-button" type="button" title="Saved &quot;review&quot;\n[^"]*" aria-pressed="false"/);
   assert.doesNotMatch(f.body.innerHTML, /session-select-button[^>]*tabindex="-1"/);
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
   assert.match(css, /session-select-button[^}]*:focus-visible\s*\{[^}]*outline:/);
@@ -109,7 +109,7 @@ test('native selection controls expose contextual actions and focus styling', ()
 
 test('long session names stay within the cell with a full-name tooltip', () => {
   const f = fixture();
-  assert.match(f.body.innerHTML, /title="Saved &quot;review&quot;"/);
+  assert.match(f.body.innerHTML, /title="Saved &quot;review&quot;\n[^"]*Created: [^"]*"/);
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
   const rule = css.match(/\.session-table \.session-select-button \{([^}]+)\}/)[1];
   // Inline, and narrower than the cell by the port that can sit beside the name.

@@ -7476,10 +7476,21 @@ button.utility-button.replay-tab-add {
 .session-table thead th:nth-child(10) { width: 156px; }
 
 /* What a narrow centre leaves out, the selected session's details below say. */
-@container workspace (max-width: 1100px) {
+@container workspace (max-width: 1220px) {
   .history-table.session-table { min-width: 852px; }
   .session-table thead th:nth-child(2) { width: 84px; }
   .session-table tr > :nth-child(n + 5):nth-child(-n + 7) { display: none; }
+}
+/* The tooltip of its name has these. */
+@container workspace (max-width: 870px) {
+  .history-table.session-table { min-width: 0; }
+  .session-table tr > :nth-child(3) { display: none; }
+}
+@container workspace (max-width: 760px) {
+  .session-table tr > :nth-child(9) { display: none; }
+}
+@container workspace (max-width: 640px) {
+  .session-table tr > :is(:nth-child(2), :nth-child(8)) { display: none; }
 }
 
 .session-table thead th[data-sort-key] {

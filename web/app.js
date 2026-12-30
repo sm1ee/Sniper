@@ -11938,11 +11938,15 @@ function renderDashboard({ selectedRow = null } = {}) {
           const port = feed.kind !== "none" && feed.port ? `:${feed.port}` : "";
           const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
             : "This session records from its own port";
+          // With what a narrow centre has no column for.
+          const { last_captured_at: last } = session.overview || {};
+          const about = [session.name, `Group: ${session.group || "Default"}`, `Size: ${formatSize(session.storage_bytes)}`,
+            `Created: ${formatTimestamp(session.created_at)}`, last && `Last HTTP capture: ${formatTimestamp(last)}`].filter(Boolean).join("\n");
           return `
           <tr class="${["history-row", session.id === state.selectedSessionId && "selected", shown && "session-active", feed.kind !== "none" && (sessionCapturePaused(session.id) ? "session-paused" : "session-receiving")].filter(Boolean).join(" ")}" data-id="${session.id}"${shown ? ' aria-current="true"' : ""}>
             <td>${renamingHere && state.sessionRename.id === session.id
               ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(session.name)}" spellcheck="false" autocomplete="off" />`
-              : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}</td>
+              : `<button class="session-name session-select-button" type="button" title="${escapeHtml(about)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}</td>
             <td class="session-group-cell"${session.group ? ` title="${escapeHtml(session.group)}"` : ""}>${session.group ? escapeHtml(session.group) : '<span class="dashboard-dim">Default</span>'}</td>
             <td>${formatSize(session.storage_bytes)}</td>
             <td>${formatCappedCount(session.request_count)}</td>
