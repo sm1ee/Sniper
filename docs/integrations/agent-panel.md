@@ -161,7 +161,8 @@ works, once you have updated its sign-in.
 An answer that is about the server and not about the finding changes nothing: the
 server is busy or down, or the attack no longer shows the bug and the control is not
 answered as when it was captured: another status or type of content, an error or a page
-to sign in on, which can come with 200 too. **Retest** says so, and the finding keeps
+to sign in on, which can come with 200 too. Nor does one without the bug where a cache
+gave the captured answer, or each of the new ones. **Retest** says so, and the finding keeps
 its last result.
 
 Only a request whose method changes nothing, such as GET, is sent like this. The

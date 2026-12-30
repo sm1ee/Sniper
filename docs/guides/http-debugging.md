@@ -739,6 +739,12 @@ itself: when the browser gets a new token, the next request that Sniper signs in
 also halfway through a Fuzzer attack or a check. Any other sign-in, and a value you typed
 over, stays as it is until you change it.
 
+A check of an older GET or HEAD goes out with the newest token of the same account, and
+the dialog names the sign-in. So does **Retest**, once the token of the finding has ended.
+A token that was tried, or a finding about one, goes out as it was captured. Where a check
+ends signed out and HTTP has a newer sign-in that Sniper cannot tell for the same account,
+it names the request: look whose it is, then **Update**.
+
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
 sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
