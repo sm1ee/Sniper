@@ -10378,6 +10378,11 @@ function connectEvents() {
     if (ownsHistoryEvents()) updateOastBadge(Number(event.data));
   });
 
+  // This window's own changes come back as well, and then draw the list alone.
+  eventSource.addEventListener("sequences", () => {
+    if (ownsHistoryEvents()) refreshSequences().catch((error) => console.error(error));
+  });
+
   eventSource.addEventListener("retention_deleted", (event) => {
     if (!ownsHistoryEvents()) return;
     if (!applyHistoryRetentionDeletedEvent(event, eventSessionId)) scheduleRefresh();
@@ -26092,13 +26097,20 @@ function openSequenceDraft(definition) {
 }
 
 async function refreshSequences() {
+  const runs = JSON.stringify(state.sequencePastRuns);
   if (!(await loadSequences())) return;
-  if (!state.sequenceDirty && !state.sequenceRunning) {
-    const now = state.sequenceDefinitions.find((def) => def.id === state.selectedSequenceId);
-    state.selectedSequenceId = now?.id || null;
-    openSequenceDraft(now);
-    bumpSequenceDraftVersion();
+  const now = state.sequenceDefinitions.find((def) => def.id === state.selectedSequenceId);
+  const isKnown = state.sequenceBegan?.some((one) => JSON.stringify(one) === JSON.stringify(now));
+  // Drawn anew, the editor takes the caret from whoever types in it.
+  if (!state.editingSequence || isKnown || state.sequenceDirty || state.sequenceRunning) {
+    renderSequenceList();
+    if (JSON.stringify(state.sequencePastRuns) !== runs) renderSequenceRuns();
+    return;
   }
+  letGoOfKeys(document.querySelector(".sequence-editor-card"));
+  state.selectedSequenceId = now?.id || null;
+  openSequenceDraft(now);
+  bumpSequenceDraftVersion();
   renderSequencePanel();
 }
 

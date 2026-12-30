@@ -204,7 +204,9 @@ Changes that must land in more than one place:
 - **A new workspace section** must also be adopted in `adoptExternalWorkspace`
   (`web/app.js`). The app saves the whole workspace at the revision it last
   adopted, so a section it does not adopt puts back what another writer, such
-  as `sniper-cli`, just saved there.
+  as `sniper-cli`, just saved there. Sequences are no part of it: `events` in
+  `src/api.rs` says `sequences` when they changed, and `refreshSequences` reads
+  them.
 
 ## 5. Persistence invariants
 

@@ -11305,6 +11305,7 @@ async fn events(
     let mut agent_seen = 0;
     let mut agent_due = tokio::time::Instant::now();
     let mut oast_told = None;
+    let mut sequences_told = None;
 
     let stream = stream! {
         let mut session_check = tokio::time::interval(Duration::from_millis(500));
@@ -11488,6 +11489,12 @@ async fn events(
                     let count = session.oast.count().await;
                     if oast_told.replace(count) != Some(count) {
                         yield Ok(Event::default().event("oast").data(count.to_string()));
+                    }
+                    // sniper-cli and an agent change them too, and the lists
+                    // are small: the window reads them again.
+                    let changes = session.sequence.changes();
+                    if sequences_told.replace(changes) != Some(changes) {
+                        yield Ok(Event::default().event("sequences").data(changes.to_string()));
                     }
                 }
             }
@@ -16591,6 +16598,42 @@ mod tests {
         assert_eq!(next_count().await, 1);
         session.oast.clear().await;
         assert_eq!(next_count().await, 0, "cleared from the CLI, for one");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_told_when_the_sequences_change() {
+        let (state, data_dir) = test_state("sniper-route-sequence-events");
+        let session = state.session().await;
+        let mut body = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(session.id()),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        let mut told = async || loop {
+            let frame = tokio::time::timeout(Duration::from_secs(30), body.frame())
+                .await
+                .expect("the window is told");
+            let bytes = frame.unwrap().unwrap().into_data().unwrap();
+            if bytes.starts_with(b"event: sequences\n") {
+                return;
+            }
+        };
+        told().await;
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "From the CLI".to_string(),
+            steps: Vec::new(),
+        };
+        let id = definition.id;
+        session.sequence.upsert_definition(definition).await;
+        told().await;
+        assert!(session.sequence.delete_definition(id).await);
+        told().await;
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
