@@ -1694,7 +1694,7 @@ fn scan(
         check_error_messages(record, words, &mut findings);
     }
     if config.is_rule_enabled("misconfig") {
-        check_security_misconfig(record, &mut findings);
+        check_security_misconfig(record, &json, &mut findings);
         check_cross_domain_policy(record, &mut findings);
     }
     if config.is_rule_enabled("info") {
@@ -6269,7 +6269,11 @@ fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool 
 
 // ── Rule 8: Security Misconfiguration ──
 
-fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_security_misconfig(
+    record: &TransactionRecord,
+    json: &AnswerAsJson,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -6337,7 +6341,8 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
             crate::service_map::request_kind(record),
             "script" | "static"
         )
-        && served_a_page_or_data(record, response);
+        && served_a_page_or_data(record, response)
+        && !is_a_public_key_set(json, &response.body_preview);
     if has_auth && !has_header("cache-control") && a_cache_would_guess(record, response) {
         findings.push(make_finding(
             record,
@@ -6424,6 +6429,20 @@ fn served_a_page_or_data(record: &TransactionRecord, response: &MessageRecord) -
         || ["protobuf", "grpc", "graphql"]
             .iter()
             .any(|kind| mime.contains(kind))
+}
+
+/// A JSON Web Key Set without a private part, which a site shows to everybody.
+fn is_a_public_key_set(json: &AnswerAsJson, body: &str) -> bool {
+    const PRIVATE: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+    let is_public = |key: &serde_json::Value| {
+        key["kty"].is_string() && PRIVATE.iter().all(|part| key.get(part).is_none())
+    };
+    body.contains("\"kty\"")
+        && answer_as_json(json, body)
+            .and_then(|set| set.as_object())
+            .filter(|set| set.len() == 1)
+            .and_then(|set| set.get("keys")?.as_array())
+            .is_some_and(|keys| keys.iter().all(is_public))
 }
 
 #[derive(Clone, Copy)]
@@ -11428,6 +11447,33 @@ mod tests {
                 titles(vec![("Content-Type", content_type)], file, 200).is_empty(),
                 "{content_type}"
             );
+        }
+        // A set of public keys is there for everyone to read, and one with a
+        // private part, or with more beside the keys, is not.
+        let rsa = r#"{"kty":"RSA","kid":"a","use":"sig","alg":"RS256","n":"0vx7","e":"AQAB"}"#;
+        let ec = r#"{"kty":"EC","crv":"P-256","x":"MKBC","y":"4Etl"}"#;
+        for (keys, is_public) in [
+            (format!(r#"{{"keys":[{rsa}]}}"#), true),
+            (format!(r#"{{ "keys" : [ {rsa} , {ec} ] }}"#), true),
+            (
+                format!(
+                    r#"{{"keys":[{rsa},{}]}}"#,
+                    ec.replace("\"x\"", "\"d\":\"870M\",\"x\"")
+                ),
+                false,
+            ),
+            (r#"{"keys":[{"kty":"oct","k":"AyM1"}]}"#.to_string(), false),
+            (r#"{"keys":[{"id":7,"name":"laptop"}]}"#.to_string(), false),
+            (r#"{"keys":[]}"#.to_string(), false),
+            (format!(r#"{{"user":"ann","keys":[{ec}]}}"#), false),
+        ] {
+            for (headers, title) in [(vec![], missing), (vec![cached], public)] {
+                let mut headers = headers.clone();
+                headers.push(("Content-Type", "application/jwk-set+json"));
+                let found = titles(headers, &keys, 200);
+                assert_eq!(found.is_empty(), is_public, "{keys}: {found:?}");
+                assert!(is_public || found == [title], "{keys}: {found:?}");
+            }
         }
     }
 
