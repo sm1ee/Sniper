@@ -10878,6 +10878,18 @@ fn keep_how_it_began(
         response.extensions_mut().insert(Began(began));
     }
 }
+        // Words with a letter beyond ASCII are read as none.
+        let reason = response.extensions().get::<ReasonPhrase>();
+        if reason.is_some_and(|it| it.as_bytes().is_empty()) {
+            let (heads, _) = interim_heads(&began);
+            let head = &began[heads.concat().len()..];
+            let line = head.split(|it| *it == b'\n').next().unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let words = line.splitn(3, |it| *it == b' ').nth(2).unwrap_or_default();
+            if let Ok(reason) = ReasonPhrase::try_from(words) {
+                response.extensions_mut().insert(reason);
+            }
+        }
 
 /// The heads of the 1xx before an answer, and where the head of the answer ends.
 fn interim_heads(began: &[u8]) -> (Vec<&[u8]>, usize) {
