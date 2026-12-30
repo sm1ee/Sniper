@@ -451,7 +451,7 @@ impl Plan {
 
 /// Whether the control is answered as it was. A page that says "Back soon", a
 /// page to sign in on and an error can all come with 200.
-pub(crate) fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
+fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
     let kind = |record: &TransactionRecord| {
         let kind = record.response.as_ref()?.content_type.as_deref()?;
         let kind = kind.split(';').next().unwrap_or_default();

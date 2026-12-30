@@ -2251,13 +2251,15 @@ fn finding_location_keywords(finding: &ScannerFinding) -> Vec<&'static str> {
 
 fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let tokens = jwt_tokens(Some(&record.request), record.response.as_ref());
-    // Of one that the server gives out as well, that copy says more.
-    let is_given = |token: &str| {
+    // Of one that the server gives out as well, that copy says more. A refusal can
+    // have it too, and gives nothing out.
+    let is_refused = unsigned::is_refused(record);
+    let is_known = |token: &str, sent: bool| {
         let mut tokens = tokens.iter();
-        tokens.any(|(source, it)| it == token && !is_sent(source))
+        tokens.any(|(source, it)| it == token && is_sent(source) == sent)
     };
     for (source, token) in &tokens {
-        if !(is_sent(source) && is_given(token)) {
+        if is_sent(source) == is_refused || !is_known(token, is_refused) {
             analyze_jwt(record, findings, source, token);
         }
     }
@@ -2451,7 +2453,7 @@ fn analyze_jwt(
         let (severity, says) = match is_sent {
             true => (
                 Severity::Low,
-                "Nothing captured shows that the server takes one that somebody else made.",
+                "Check token of a request with a signed one tells whether the server takes it.",
             ),
             false => (
                 Severity::High,
