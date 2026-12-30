@@ -29,6 +29,10 @@ pub(super) enum Of {
     Developers,
 }
 
+/// How much of a word is searched: the rest is compared where that stands. A table
+/// of whole words has 2.6 MB, for as long as Sniper runs.
+const BEGINS: usize = 6;
+
 struct Lists {
     search: AhoCorasick,
     /// Each word, and whether it counts in any case.
@@ -73,7 +77,11 @@ static LISTS: LazyLock<Lists> = LazyLock::new(|| {
     let search = AhoCorasick::builder()
         .ascii_case_insensitive(true)
         .kind(Some(AhoCorasickKind::DFA))
-        .build(words.iter().map(|it| &it.0))
+        .build(
+            words
+                .iter()
+                .map(|it| &it.0.as_bytes()[..it.0.len().min(BEGINS)]),
+        )
         .expect("valid words");
     Lists { search, words, of }
 });
@@ -111,10 +119,15 @@ impl<'a> FirstWords<'a> {
         let seen = self.seen.get_or_init(|| {
             let mut seen = vec![false; words.len()];
             for m in search.find_overlapping_iter(self.body) {
-                let (word, in_any_case) = &words[m.pattern()];
-                let is_it = || self.body.as_bytes()[m.range()] == *word.as_bytes();
                 let seen = &mut seen[m.pattern()];
-                *seen = *seen || *in_any_case || is_it();
+                if !*seen {
+                    let (word, in_any_case) = &words[m.pattern()];
+                    let here = self.body.as_bytes()[m.start()..].get(..word.len());
+                    *seen = here.is_some_and(|it| match in_any_case {
+                        true => it.eq_ignore_ascii_case(word.as_bytes()),
+                        false => it == word.as_bytes(),
+                    });
+                }
             }
             seen
         });
