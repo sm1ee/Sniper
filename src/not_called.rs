@@ -621,6 +621,17 @@ fn asked_for_a_map(record: &TransactionRecord) -> Option<((String, String), bool
     Some(((origin_of(record)?, percent_decode(path)), is_there))
 }
 
+fn host_of(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, host)| host)
+}
+
+/// Whether a host is of the site of a page, whatever the scheme of each: a page on http
+/// can have its API and its scripts on https.
+fn is_of_the_site(page: &str, host: &str) -> bool {
+    let scheme = page.split("://").next().unwrap_or_default();
+    origin_is_same_site(page, scheme, host)
+}
+
 fn origin_of(record: &TransactionRecord) -> Option<String> {
     canonical_origin(&format!("{}://{}", record.scheme, record.host))
 }
@@ -929,8 +940,12 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             // Without a Scope each script that the pages have is here, and the
             // paths in one of another site are that site's.
             let site = page.origin().ascii_serialization();
-            let own = origin_is_same_site(&site, source.url.scheme(), &source.host);
-            (own || !include.is_empty()).then_some((source.sequence, *id, source, page))
+            (is_of_the_site(&site, &source.host) || !include.is_empty()).then_some((
+                source.sequence,
+                *id,
+                source,
+                page,
+            ))
         })
         .collect();
     // The scripts that Sniper got come last: they would push out the older one
@@ -971,9 +986,6 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
     // A host that the Scope names is one to look at before anybody went there.
     // Of one that HTTP has, only its captured origins are the site's.
-    fn host_of(origin: &str) -> &str {
-        origin.split_once("://").map_or(origin, |(_, host)| host)
-    }
     let hosts: HashSet<String> = known.iter().map(|it| host_of(it).to_string()).collect();
     let (wanted, unwanted) = (include.clone(), exclude.clone());
     let known = Arc::new(move |origin: &str| {
@@ -1091,8 +1103,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             .filter(|all| all.len() == 1)
             .and_then(|all| all.first());
         if let Some(origin) = origin.filter(|_| !it.whole && it.origin == page) {
-            let (scheme, host) = origin.split_once("://").unwrap_or_default();
-            if has_scope || origin_is_same_site(&page, scheme, host) {
+            if has_scope || is_of_the_site(&page, host_of(origin)) {
                 it.origin = origin.to_string();
             }
         }
@@ -1159,10 +1170,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         let page = from[&id].2.origin().ascii_serialization();
         let of_the_site = || {
             let mut others = asked_at.iter();
-            others.find(|(origin, _)| {
-                let (scheme, host) = origin.split_once("://").unwrap_or_default();
-                origin_is_same_site(&page, scheme, host)
-            })
+            others.find(|(origin, _)| is_of_the_site(&page, host_of(origin)))
         };
         let Some((origin, (path, like))) = asked_at.get_key_value(&page).or_else(of_the_site)
         else {
@@ -1614,6 +1622,54 @@ mod tests {
                 .map(|it| format!("api {}", it.path))
                 .collect();
             assert_eq!(list, expected, "{sent:?}");
+            drop((session, state));
+            let _ = std::fs::remove_dir_all(config.data_dir);
+        }
+    }
+
+    // A browser takes the two for other sites, but the app is one.
+    #[tokio::test]
+    async fn a_page_on_http_can_have_its_api_and_scripts_on_https() {
+        let script = "get('/v2/admin/users');gql`query Refunds { refunds { id } }`;\
+            import('./admin-Ab12Cd34.js')";
+        for (scheme, host) in [
+            ("http", "shop.example.com"),
+            ("https", "static.example.com"),
+        ] {
+            let config = config();
+            let state = crate::state::AppState::new(config.clone()).unwrap();
+            let session = state.session().await;
+            let mut js = answered("/app.js".into(), "text/javascript", script);
+            (js.scheme, js.host) = (scheme.into(), host.into());
+            js.request.headers.push(crate::model::HeaderRecord {
+                name: "referer".into(),
+                value: "http://shop.example.com/cart".into(),
+            });
+            session.store.insert(js).await;
+            let mut page = answered("/cart".into(), "text/html", "<h1>Cart</h1>");
+            page.scheme = "http".into();
+            session.store.insert(page).await;
+            for mut row in [
+                answered("/v2/orders/7".into(), "application/json", "{}"),
+                crate::store::tests::graphql_request("query Me { me }"),
+            ] {
+                (row.scheme, row.host) = ("https".into(), "api.example.com".into());
+                session.store.insert(row).await;
+            }
+            let NotCalledList {
+                endpoints, scripts, ..
+            } = read(&session).await;
+            let shown = |it: &NotCalled| (it.origin.clone() + &it.path, it.operation.clone());
+            let shown: Vec<_> = endpoints.iter().map(shown).collect();
+            let api = |path: &str| format!("https://api.example.com{path}");
+            let expected = [
+                (api("/v2/admin/users"), None),
+                (api("/graphql"), Some("query Refunds".to_string())),
+            ];
+            assert_eq!(shown, expected, "{host}");
+            let scripts: Vec<_> = scripts.into_iter().map(|it| it.url).collect();
+            let expected = format!("{scheme}://{host}/admin-Ab12Cd34.js");
+            assert!(scripts.contains(&expected), "{scripts:?}");
             drop((session, state));
             let _ = std::fs::remove_dir_all(config.data_dir);
         }
