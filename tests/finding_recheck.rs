@@ -1213,6 +1213,35 @@ async fn a_server_that_fails_says_nothing_of_a_request_sent_once() {
     }
 }
 
+// 200 alone is no sign of the bug where the app says with 200 that a session is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_page_with_the_status_of_the_bug_says_nothing() {
+    const NOTHING: &str = "The server answered 200, which says nothing of the finding.";
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    for method in ["GET", "DELETE"] {
+        fixture.shop_is(Shop::Answers(403, 200));
+        let attack = fixture.capture(method, 1002, ALICE).await;
+        let control = fixture.capture(method, 1001, ALICE).await;
+        let id = fixture.finding(attack, control, json!([{ "status": 200 }]));
+        let id = fixture.add(&token, id).await.unwrap();
+        for (now, says) in [
+            (Shop::Answers(403, 200), "Still there"),
+            (Shop::SaysError, NOTHING),
+            (Shop::LoginPage, NOTHING),
+            (Shop::BackSoon, NOTHING),
+            (Shop::Answers(403, 200), "Still there"),
+        ] {
+            fixture.shop_is(now);
+            let told = match fixture.retest(None, id, "&once=true").await {
+                Ok(told) => told["says"].as_str().unwrap().to_string(),
+                Err(why) => why,
+            };
+            assert_eq!(told, says, "{method} {now:?}");
+        }
+    }
+}
+
 // Only what was there each time can be gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gone_is_said_only_of_what_was_reproduced() {

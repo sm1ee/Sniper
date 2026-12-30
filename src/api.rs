@@ -14904,6 +14904,8 @@ mod tests {
             record.scheme = "http".to_string();
             record.host = format!("{host}:{port}");
             record.response = Some(record.request.clone());
+            // As the shop answers: a finding of a status alone is judged by that too.
+            record.response.as_mut().unwrap().content_type = Some("text/plain".to_string());
             record.request.headers = vec![HeaderRecord {
                 name: "Cookie".to_string(),
                 value: cookie.to_string(),

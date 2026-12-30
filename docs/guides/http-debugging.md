@@ -1120,7 +1120,8 @@ A 429 or 503 ends the check, as do three requests in a row without an answer. Af
 **Retest** works where the two answers had different statuses, and for a template, a file,
 a redirect and a header. For others choose **Check inputs…** again. Of a POST only the
 request with the bug goes out, once, so **Gone** can be a session that is over whose
-answer looks like the captured one, and **Still there** a server that fails each time.
+answer looks like the captured one, and **Still there** a server that fails each time
+with the same answer.
 
 With `sniper-cli`, `--yes` also says that a password may go out again, and a request that
 can change data needs `--can-change`. The agent can check a GET or HEAD alone.

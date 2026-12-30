@@ -1700,6 +1700,11 @@ async fn a_refusal_of_a_request_that_goes_out_alone_is_no_repair() {
                 422,
                 "The server answered 422, which says nothing of the finding.",
             ),
+            // The status of the fault, but not its answer.
+            (
+                500,
+                "The server answered 500, which says nothing of the finding.",
+            ),
             (302, "Signed out"),
             (401, "Signed out"),
             (0, "Still there"),

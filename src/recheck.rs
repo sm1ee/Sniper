@@ -352,6 +352,8 @@ pub(crate) struct Plan {
     /// None where a request can change something each time it is sent. The
     /// attack goes out once then, and only when the person has confirmed it.
     pub(crate) control: Option<Going>,
+    /// The answer that shows the bug, as it was captured.
+    was: Option<TransactionRecord>,
     /// The control as it was captured.
     control_was: Option<TransactionRecord>,
     /// What tells a repair from a token or a session that has ended.
@@ -390,7 +392,8 @@ impl Plan {
             }
             false => (1, None),
         };
-        let captured = session.store.get(check.control_id).await;
+        let control_was = session.store.get(check.control_id).await;
+        let was = session.store.get(finding.record_id).await;
         let signed = match check.signed_id {
             // Both have the newest cookies.
             Some(id) if finding.category == OTHER_SITE => {
@@ -412,7 +415,8 @@ impl Plan {
             signed,
             times,
             control,
-            control_was: captured,
+            was,
+            control_was,
             finding,
         })
     }
@@ -453,20 +457,33 @@ impl Plan {
         looks_so && sign_ins::says_who(&self.attack.request.headers)
     }
 
-    /// Whether an answer is like that of the control was. An app can say with 200, in
-    /// words of its own, that a session is over.
-    fn is_as_the_control_was(&self, answer: &TransactionRecord) -> bool {
-        self.control_was.as_ref().is_some_and(|was| {
+    /// Whether an answer is like a captured one. An app can say with 200, in words of
+    /// its own, that a session is over.
+    fn is_as(&self, was: Option<&TransactionRecord>, answer: &TransactionRecord) -> bool {
+        was.is_some_and(|was| {
             is_like(was, answer)
                 && (self.finding.category != INPUTS || !is_another_page(was, answer))
         })
     }
 
-    /// Why an answer to the attack without the bug in it does not mean that the
-    /// bug is gone.
-    fn says_nothing(&self, answer: &TransactionRecord) -> Option<String> {
+    fn is_as_the_control_was(&self, answer: &TransactionRecord) -> bool {
+        self.is_as(self.control_was.as_ref(), answer)
+    }
+
+    /// Whether an answer can have what shows the bug and be another one: a status
+    /// alone is that of many.
+    fn is_by_chance(&self, answer: &TransactionRecord) -> bool {
+        let shows = self.finding.check.iter().flat_map(|it| &it.shows);
+        let mut shows = shows.filter(|it| !matches!(it, Shows::Status(_)));
+        shows.next().is_none() && !self.is_other_site() && !self.is_as(self.was.as_ref(), answer)
+    }
+
+    /// Why an answer to the attack, with or without the bug in it, says neither that
+    /// the bug is there nor that it is gone.
+    fn says_nothing(&self, answer: &TransactionRecord, shows: bool) -> Option<String> {
         let status = answer.status?;
         let is_of_the_server = match status {
+            _ if shows => self.is_by_chance(answer),
             // To get past a limit is a bug too, and 429 its control.
             429 => self.control_was.as_ref().and_then(|it| it.status) != Some(429),
             502..=504 => true,
@@ -582,7 +599,7 @@ async fn check(
             return Ok(None);
         };
         let (record, _) = send(going).await?;
-        match plan.says_nothing(&record) {
+        match plan.says_nothing(&record, false) {
             Some(why) => Err(why),
             None => Ok(Some(Arc::new(record))),
         }
@@ -591,7 +608,7 @@ async fn check(
     let mut answers = Vec::new();
     for _ in 0..plan.times {
         let (record, shows) = send(&plan.attack).await?;
-        if let Some(why) = plan.says_nothing(&record).filter(|_| !shows) {
+        if let Some(why) = plan.says_nothing(&record, shows) {
             return Err(why);
         }
         answers.push((Arc::new(record), shows));
@@ -723,9 +740,8 @@ async fn retested(
     let plan = Plan::of(state, &session, id).await.map_err(not_sent)?;
     is_as_allowed(allowed, || plan.reads()).map_err(not_sent)?;
     // What is hidden since then would make each bug look repaired.
-    let captured = session.store.get(plan.finding.record_id).await;
     let known = plan.finding.check.as_ref().expect("a plan has a check");
-    let is_shown = match &captured {
+    let is_shown = match &plan.was {
         Some(captured) => known.is_shown_by(state, &session, captured).await,
         None => false,
     };
