@@ -25,7 +25,7 @@ export SNIPER_API_ADDR=http://127.0.0.1:23001
 
 この指定がある場合、CLIは自動検出にフォールバックしません。そのアドレスにSniperがなければ `API_UNAVAILABLE` と終了コード `6` で失敗します。
 
-終了コード：`0` 成功、`1` CLIエラー、`2` 入力エラー、`5` 不明なレコードIDなどAPIの4xx、`6` API到達不能または5xx。エージェントが最も頻繁に遭遇する `2` は、`--dry-run` も `--yes` も付けずに書き込みを実行したときの `CONFIRMATION_REQUIRED` です。
+終了コード：`0` 成功、`1` HTTP履歴にない番号などのCLIエラー、`2` 入力エラー、`5` 不明なUUIDなどAPIの4xx、`6` API到達不能または5xx。エージェントが最も頻繁に遭遇する `2` は、`--dry-run` も `--yes` も付けずに書き込みを実行したときの `CONFIRMATION_REQUIRED` です。
 
 `session list` などのサブコマンドがHTTPエラーを受けると、`error.details.status` にステータスを入れた `HTTP_STATUS_ERROR` を返します。Sniperが読み取りを拒否した場合は、`error.message` の末尾に理由が入ります。読み取りで `retryable` が真になるのは5xx時のみです。`session create`、`rename`、`switch`、`delete` も理由を返しますが、`retryable` は常に偽で、`outcome: "unknown"` を返します。ステータスだけでは変更が適用されたか分からないため、再実行前に `session list` を確認してください。
 
@@ -92,7 +92,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 ## 制約事項
 
-- 大半のコマンドは実行中の `sniper-desktop` またはヘッドレスの `sniper` を必要とします。`skills install`、`manifest`、`schema`、`examples` は不要です。
+- 大半のコマンドは実行中の `sniper-desktop` またはヘッドレスの `sniper`（macOSでは `sniper-server`）を必要とします。`skills install`、`manifest`、`schema`、`examples` は不要です。
 - Sniperはデータディレクトリをロックするため、同じ `SNIPER_DATA_DIR` で2つ目のインスタンスは起動できません。エージェント用のインスタンスには専用のデータディレクトリを割り当ててください。
 - このページのパス表記はmacOS基準です。Windows版も同じく3つの実行ファイルを含みます（[packaging/windows/README.md](../../../packaging/windows/README.md) を参照）。
 - ローカルAPIは同一マシン上のクライアントを認証しないため、UIは既定でループバックで待ち受けます。ループバック以外の `SNIPER_UI_ADDR` では他ホストを認証します（[アーキテクチャノート](../architecture.md) を参照）。エージェントはループバック上のインスタンスに向けてください。
