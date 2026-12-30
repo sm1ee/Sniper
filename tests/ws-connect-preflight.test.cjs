@@ -178,3 +178,33 @@ test("a message goes out before the disconnect that follows it at once", async (
   assert.deepEqual(order, [["/api/replay/ws-send", "last words"], ["disconnect"]]);
   assert.equal(f.a.wsStatus, "disconnected");
 });
+
+// It went out between two of them, so a server that asks for a sign-in first
+// got it too early.
+test("messages sent while the setup messages go out go behind them, in their order", async () => {
+  const f = setup(), sent = [];
+  for (const name of ["wsSend", "sendWsMessage", "runSetupQueue"]) {
+    vm.runInContext(appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}$`, "m"))[0], f.context);
+  }
+  Object.assign(f.context, {
+    wsReplayBodyForSend: (body) => body, normalizeWsMessageType: (kind) => kind, setTimeout: (done) => setImmediate(done),
+    flushWorkspaceStateForReplayAction: async () => 10,
+    fetch: async (url, options) => {
+      const { body, kind } = JSON.parse(options.body);
+      sent.push(`${body} (${kind})`);
+      await settled();
+      return { ok: true };
+    },
+  });
+  Object.assign(f.a, { wsStatus: "connected", wsSessionId: "session-a", wsMessageType: "text", wsEditorText: "first",
+    wsSetupQueue: ["sign in", "subscribe", "start"].map((body) => ({ body, kind: "text", autoSend: true })) });
+  const setupRun = f.context.runSetupQueue(f.a, 0);
+  while (!sent.length) await settled();
+  const mine = [f.context.wsSend()];
+  Object.assign(f.a, { wsEditorText: "second", wsMessageType: "binary" });
+  mine.push(f.context.wsSend());
+  f.a.wsEditorText = "typed since";
+  await Promise.all([setupRun, ...mine]);
+  assert.deepEqual(sent, ["sign in (text)", "subscribe (text)", "start (text)", "first (text)", "second (binary)"]);
+  assert.equal(f.a.wsSetupRunning, false);
+});

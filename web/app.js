@@ -37438,7 +37438,8 @@ async function runSetupQueue(tab, lifecycleToken = tab?.wsLifecycleToken) {
     return;
   }
   if (tab.wsSetupRunning) return;
-  tab.wsSetupRunning = true;
+  let ended;
+  tab.wsSetupRunning = new Promise((done) => { ended = done; });
 
   try {
     // Wait for connection to be established
@@ -37516,6 +37517,7 @@ async function runSetupQueue(tab, lifecycleToken = tab?.wsLifecycleToken) {
     if (isWsReplayTabAlive(tab, lifecycleToken)) {
       tab.wsSetupRunning = false;
     }
+    ended();
   }
 }
 
@@ -37672,11 +37674,13 @@ async function sendWsMessage() {
   const lifecycleToken = tab.wsLifecycleToken;
   const sendingSessionId = tab.wsSessionId || currentSessionId();
 
-  const binary = tab.wsMessageType !== "text";
-  const sendBody = wsReplayBodyForSend(tab.wsEditorText || "", tab.wsMessageType, tab.wsEditorBodyEncoded);
+  const kind = tab.wsMessageType;
+  const sendBody = wsReplayBodyForSend(tab.wsEditorText || "", kind, tab.wsEditorBodyEncoded);
   scheduleWorkspaceStateSave();
 
   try {
+    // Behind the setup messages: a server can want a sign-in first.
+    await tab.wsSetupRunning;
     const expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
     if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
     const resp = await fetch("/api/replay/ws-send", {
@@ -37688,8 +37692,8 @@ async function sendWsMessage() {
         expected_workspace_revision: expectedWorkspaceRevision,
         id: tab.id,
         body: sendBody,
-        binary,
-        kind: tab.wsMessageType,
+        binary: kind !== "text",
+        kind,
       }),
     });
     if (!isWsReplayTabAlive(tab, lifecycleToken) || sendingSessionId !== currentSessionId()) return;
