@@ -134,6 +134,7 @@ pub(crate) async fn secrets_to_hide(
 ) -> Vec<Secret> {
     let mut asks = captured.editable_request();
     let mut secrets = secrets_of(session, captured, &asks).await;
+    secrets.extend(codes_of_links(&asks.path));
     let Some(own) = address(captured) else {
         return secrets;
     };
@@ -149,9 +150,29 @@ pub(crate) async fn secrets_to_hide(
             let its = inputs(&asks, false, &HashSet::new()).secrets;
             // A year or the number of a page would be hidden in all of the report.
             secrets.extend(its.into_iter().filter(|it| it.value.len() >= A_CODE));
+            secrets.extend(codes_of_links(&asks.path));
         }
     }
     secrets
+}
+
+/// The code in `/passwords/<code>/edit` of Rails and in `/users/confirm/<code>`. The path of
+/// an order that is confirmed can look so too, and a check tries that one.
+fn codes_of_links(address: &str) -> Vec<Secret> {
+    let path = address.split(['?', '#']).next().unwrap_or_default();
+    let mut is_behind = false;
+    let codes = path.split('/').filter(|part| {
+        let is_one = is_behind && is_random(part) && !is_a_file(part);
+        let part = part.to_ascii_lowercase();
+        is_behind |= part.contains("passw") || part.contains("confirm");
+        is_one
+    });
+    let code = |it: &str| Secret {
+        name: "token".into(),
+        value: it.into(),
+        locks: false,
+    };
+    codes.map(code).collect()
 }
 
 /// An address without them, as a finding has it: the page or the place tells some of them,

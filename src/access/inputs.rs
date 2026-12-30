@@ -262,6 +262,10 @@ struct Values {
     is_guarded: bool,
 }
 
+fn is_a_file(part: &str) -> bool {
+    part.rsplit('.').next().is_some_and(|it| it.len() <= 5)
+}
+
 /// `fields` are those for a password in the page that it came from.
 fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>) -> Values {
     let mut found = Vec::new();
@@ -271,8 +275,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let (mut at, mut before) = (0, "");
     for (part, mut kind) in path.split('/').zip(grouped.split('/')) {
         // `/reset/MQ/c4x1ab-2c358e…/`, but not `/reset/page-4ed993c7….js`.
-        let is_a_file = || part.rsplit('.').next().is_some_and(|it| it.len() <= 5);
-        if part == kind && is_random(part) && !is_a_file() && is_about_a_code(&path[..at]) {
+        if part == kind && is_random(part) && !is_a_file(part) && is_about_a_code(&path[..at]) {
             kind = "{token}";
         }
         if part != kind {

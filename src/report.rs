@@ -770,6 +770,11 @@ Check the owner.
             )
         };
         let key = "9ent1FtGIrAcPd1bBr2i";
+        // Rails 8, whose own purpose stands in it, and django-allauth.
+        let of_rails = "eyJfcmFpbHMiOnsiZGF0YSI6WzcsIlprM3ZRMXhMOWEiXSwiZXhwIjoiMjAyNi0xMi0zMFQxMDo0NTowMC4wMDBaIiwicHVyIjoiVXNlclxucGFzc3dvcmRfcmVzZXRcbjkwMCJ9fQ--48168fa99cb7e014e77dbf4af79fc5b2a50caac8e820883ea7326f88bc713ac9";
+        let of_allauth = "Mg:1vZ3kq:p7Kx2mQv9Lr4Tb8Wn3Zc6Hd1Fj5Gs0Yt";
+        let own = "p7Kx2mQv9Lr4Tb8Wn3Zc6Hd1Fj5Gs0Yt";
+        let confirms = format!("https://shop.example.com/users/confirm/{own}");
         for (what, code, (path, request, response)) in [
             (
                 "WordPress",
@@ -806,6 +811,26 @@ Check the owner.
                 &*hex,
                 asks("/r/7".into(), "", "", &back),
             ),
+            (
+                "Rails 8",
+                of_rails,
+                asks(
+                    format!("/passwords/{of_rails}/edit"),
+                    "",
+                    "",
+                    "/passwords/new",
+                ),
+            ),
+            (
+                "django-allauth",
+                of_allauth,
+                asks(format!("/accounts/confirm-email/{of_allauth}/"), "", "", ""),
+            ),
+            (
+                "a link of its own",
+                own,
+                asks("/build/app.js".into(), &confirms, "", &confirms),
+            ),
         ] {
             let (state, session) = fixture().await;
             let id = found(&session, (request, Some(response)), |it| {
@@ -827,6 +852,10 @@ Check the owner.
             "/files?key=uploads/2024/12/photo-1234.jpg",
             "/security/advisories/GHSA-jfh8-c2jp-5v3q",
             "/help/reset/how-to-reset-iphone15-pro-max-in-2024",
+            "/orders/confirm/7",
+            "/passwords/7/edit",
+            "/confirm/assets/app-4ed993c7a1b2c3d4e5f60718.js",
+            "/shares/p7Kx2mQv9Lr4Tb8Wn3Zc6Hd1Fj5Gs0Yt",
         ] {
             let page = format!("https://shop.example.com{path}");
             let (state, session) = fixture().await;
