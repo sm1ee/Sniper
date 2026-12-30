@@ -2005,8 +2005,13 @@ impl Run {
     async fn page(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
         let word = &asked.word;
         let markup = format!("{word}<{word}>");
-        // Often one of them is escaped and another is not.
-        let signs = vec![markup.clone(), format!("{word}\""), format!("{word}'")];
+        // Often one of them is escaped and another is not. A quote needs more behind it, or
+        // the rule takes it for one of the page.
+        let signs = vec![
+            markup.clone(),
+            format!("{word}\"{word}"),
+            format!("{word}'{word}"),
+        ];
         let (found, answer) = self.comes_back(asked, signs).await?;
         let Some(answer) = answer.filter(|_| found.is_none()) else {
             return Ok(found);

@@ -213,9 +213,15 @@ fn string_at(script: &str) -> Option<char> {
 /// Where the page has this value in a place that one of its signs changes.
 fn unescaped(page: &str, value: &str) -> Option<(usize, char)> {
     let has = |end: &str| value.to_ascii_lowercase().contains(end).then_some('<');
-    let ends = |quote: char| value.contains(quote).then_some(quote);
     // A page with a hundred of them says no more with the last.
     page.match_indices(value).take(20).find_map(|(at, _)| {
+        // `lamp"` stands in any `alt="Desk lamp"`. What was sent has the quote of the page
+        // behind its own.
+        let ends = |quote: char| {
+            let is_last = value.find(quote)? + 1 == value.len();
+            let is_sent = !is_last || page[at + value.len()..].starts_with(quote);
+            is_sent.then_some(quote)
+        };
         let sign = match place_at(page, at) {
             Place::Open => MARKUP.is_match(value).then_some('<'),
             Place::Quoted(quote) => ends(quote),
@@ -345,6 +351,8 @@ mod tests {
         // `x"<b>` in a query, and `x'` in the same way.
         const BOTH: &str = "/s?q=x%22%3Cb%3E";
         const APOSTROPHE: &str = "/s?q=x%27y";
+        // `lamp"`, which ends an attribute of the page's own too.
+        const LAST: &str = "/s?q=lamp%22";
         for (why, path, body, comes_back) in [
             ("in the text", BOTH, r#"<p>x"<b></p>"#, true),
             ("escaped", BOTH, "<p>x&quot;&lt;b&gt;</p>", false),
@@ -411,6 +419,36 @@ mod tests {
                 "/s?q=%3C/script%3E%3Cb%3E",
                 r#"<input value="</script><b>">"#,
                 false,
+            ),
+            (
+                "the quote of the page",
+                LAST,
+                r#"<img alt="Desk lamp"><a href="/lamp">"#,
+                false,
+            ),
+            (
+                "and one before it",
+                LAST,
+                r#"<img alt="Desk lamp"><input value="lamp"">"#,
+                true,
+            ),
+            (
+                "the quote of a script",
+                LAST,
+                r#"<script>a="Desk lamp"</script>"#,
+                false,
+            ),
+            (
+                "and one before that",
+                LAST,
+                r#"<script>a="lamp""</script>"#,
+                true,
+            ),
+            (
+                "a quote with more behind it",
+                "/s?q=lamp%22x",
+                r#"<img title="lamp"x in shop">"#,
+                true,
             ),
             ("no sign", "/s?q=shoes", "<p>shoes</p>", false),
             ("a sum", "/s?q=1+%3C+2", "<p>1 < 2</p>", false),

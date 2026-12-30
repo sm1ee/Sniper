@@ -480,7 +480,7 @@ fn the_values_of_a_request() {
 
 #[tokio::test]
 async fn a_value_that_reacts_is_told_with_its_proof() {
-    let cases: [(&str, Page, &str, &str); 14] = [
+    let cases: [(&str, Page, &str, &str); 15] = [
         // `LIKE '%<q>%'`: with two quotes it looks for one, and has no result.
         (
             "/search?q=shoe",
@@ -576,6 +576,17 @@ async fn a_value_that_reacts_is_told_with_its_proof() {
         (
             "/hello?q=ada",
             |q, _| page(format!("Hello {q}")),
+            "q comes back unescaped",
+            "",
+        ),
+        (
+            "/hello?q=ada",
+            |q, _| {
+                page(format!(
+                    "<input value=\"{}\">",
+                    escaped(q).replace("&quot;", "\"")
+                ))
+            },
             "q comes back unescaped",
             "",
         ),
@@ -763,12 +774,23 @@ async fn nothing_is_written_in_doubt() {
         let letter = |it| char::from(b"abcdefghkmnpqrstuvwxyz+/"[any(at * 31 + it, 24)]);
         (0..length).map(letter).collect()
     }
-    let cases: [(&str, &str, Page, &str); 56] = [
+    let cases: [(&str, &str, Page, &str); 57] = [
         (
             "a search that echoes",
             "/search?q=shoe",
             |q, _| results(q),
             nothing,
+        ),
+        // `shoe"` was sent, and stands in the page.
+        (
+            "a picture with the word at the end of its text",
+            "/search?q=shoe",
+            |q, _| match q {
+                "shoe" => results(q),
+                "shoe\"" => page("<h1>0 results</h1><img alt=\"Red shoe\">".into()),
+                _ => page("<h1>0 results</h1><img alt=\"Red boot\">".into()),
+            },
+            "1 value unclear: its answers do not agree.",
         ),
         // `women'` is in a name, and `women''` in none.
         (
