@@ -177,6 +177,13 @@ for (const dismissal of ['Escape', 'Close', 'backdrop']) test(`cURL ${dismissal}
   assert.deepEqual(f.actions, []);
 });
 
+// CodeMirror's text has no tabindex, and WebKit gives it -1.
+test('cURL dismissal returns focus to an editor that Tab alone does not reach', () => {
+  const f = fixture(); f.opener.tabIndex = -1; f.opener.isContentEditable = true;
+  f.context.openCurlImportModal(); f.key('Escape');
+  assert.equal(f.document.activeElement, f.opener);
+});
+
 for (const unavailable of ['detached', 'hidden', 'disabled']) test(`cURL dismissal falls back when the invoking editor is ${unavailable}`, () => {
   const f = fixture(); f.context.openCurlImportModal();
   if (unavailable === 'detached') f.opener.remove();

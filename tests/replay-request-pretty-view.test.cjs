@@ -15,7 +15,7 @@ function setup() {
   const f = fixture();
   for (const name of [
     'syncReplayRequestTextFromEditor', 'clearReplayResponseForDraftChange', 'changeReplayMethod',
-    'syncReplayRequestEditorForTab', 'getReplayTabById', 'requestTextWithMethod', 'parseEditableRawRequest', 'splitRawHttpMessage',
+    'syncReplayRequestEditorForTab', 'setReplayRequestEditorText', 'getReplayTabById', 'requestTextWithMethod', 'parseEditableRawRequest', 'splitRawHttpMessage',
     'parseReplayHttpVersionToken', 'headerValue', 'editableRequestBodyLength', 'validateRawHttpBodyFraming',
   ]) vm.runInContext(source(name), f.context);
   Object.assign(f.context, { syncReplayToolbar() {}, refreshReplayTabLabel() {}, updateReplaySearchPane() {} });

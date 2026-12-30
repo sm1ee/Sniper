@@ -32035,7 +32035,8 @@ function focusPaneCloseTarget(target) {
 }
 
 function restoreModalFocus(previous, fallback = document.querySelector(".main-tab.active")) {
-  const canFocus = (target) => target?.isConnected && !target.disabled && target.tabIndex >= 0
+  // An editor has no tabindex of its own, which WebKit reads as -1.
+  const canFocus = (target) => target?.isConnected && !target.disabled && (target.tabIndex >= 0 || target.isContentEditable)
     && target.getClientRects().length && window.getComputedStyle(target).visibility !== "hidden";
   let target = [previous, fallback].find(canFocus);
   // Navigation can hide the supplied region while the dialog is loading.
@@ -40034,6 +40035,13 @@ function onOpenMenuKeydown(event) {
 }
 document.addEventListener("keydown", onOpenMenuKeydown, true);
 
+// WebKit takes the focus away from where it is for a press on a button. What is
+// chosen in a menu is about that place, and so are the keys after it.
+function keepFocusUnderMenu(event) {
+  if (event.target.closest(".context-menu") && !event.target.closest("input, textarea, select")) event.preventDefault();
+}
+document.addEventListener("mousedown", keepFocusUnderMenu, true);
+
 // The item goes out of view with its menu, and the focus with it. The list gets
 // it back before the item runs, so that a window which it opens ends there too.
 function leaveOpenMenu(event) {
@@ -40497,7 +40505,7 @@ function syncReplayRequestEditorForTab(tab) {
   } else {
     const cv = getCMView("replayReq");
     if (cv) {
-      cv.setContent(replayRequestEditorText(tab.requestText));
+      setReplayRequestEditorText(replayRequestEditorText(tab.requestText));
     } else if (els.replayRequestEditor) {
       els.replayRequestEditor.value = tab.requestText;
       renderReplayRequestHighlight(tab.requestText);
@@ -41673,6 +41681,7 @@ function applyCurlImport() {
   closeCurlImportModal();
   scheduleWorkspaceStateSave();
   renderToolPanels();
+  getCMView("replayReq")?.view.focus();
   if (result.notice) showToast(result.notice, "warning", 6000);
 }
 

@@ -84,6 +84,18 @@ test("another method in Pretty is undone to the captured bytes", () => {
   assert.equal(f.a.requestText, captured.replace(/^PATCH/, "PUT"));
 });
 
+// The next letter went before the method: "qPUT".
+test("the caret stays where it was when a menu changes the request", () => {
+  for (const view of ["pretty", "raw"]) {
+    const f = open(request("application/json", JSON_BODY), { view });
+    for (const name of ["changeReplayMethod", "syncReplayRequestEditorForTab", "getReplayTabById", "requestTextWithMethod"]) vm.runInContext(source(name), f.context);
+    const at = f.cv().getContent().indexOf("Host:");
+    f.cv().view.dispatch({ selection: { anchor: at } });
+    f.context.changeReplayMethod("PUT", f.a.id);
+    assert.equal(f.cv().view.state.selection.main.anchor, at - 2, "PUT is two letters shorter than PATCH");
+  }
+});
+
 // Raw shows what is sent, so a text that Pretty laid out cannot stay there.
 test("an edit made in Pretty and undone in Raw leaves the captured text in both", () => {
   const captured = request("application/json", JSON_BODY), f = open(captured);

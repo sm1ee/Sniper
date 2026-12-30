@@ -2,7 +2,7 @@
 // behind it.
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 function fixture(names, open = true) {
   const document = { activeElement: null, querySelectorAll: () => (open ? [menu] : []) };
@@ -50,6 +50,22 @@ test("the focus goes back to where it was before the item that was chosen runs",
   assert.equal(leave({ type: "keydown", key: "Escape" }), "list");
   assert.equal(leave({ type: "keydown", key: "ArrowDown" }), "item");
   assert.equal(leave({ type: "click" }, { walked: false }), "list");
+});
+
+// WebKit takes the focus from where it is for a press on a button. After GET in
+// the menu of Replay's request, Cmd+Z did nothing and a letter went before GET.
+test("a press in a menu leaves the focus where it was, and one in a field of it does not", () => {
+  const c = loadFunctions(["keepFocusUnderMenu"]);
+  const press = (inside) => {
+    const event = { target: { closest: (query) => query.split(", ").some((part) => inside.includes(part)) ? {} : null }, kept: false, preventDefault() { this.kept = true; } };
+    c.keepFocusUnderMenu(event);
+    return event.kept;
+  };
+  assert.equal(press([".context-menu", "button"]), true);
+  assert.equal(press([".context-menu", "input"]), false);
+  assert.equal(press([".context-menu", "textarea"]), false);
+  assert.equal(press(["button"]), false);
+  assert.match(appSource, /document\.addEventListener\("mousedown", keepFocusUnderMenu, true\);/);
 });
 
 // "Save sign-in…" and "New group…" put a field in place of the menu. It took the
