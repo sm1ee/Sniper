@@ -273,9 +273,15 @@ fn parts(detail: &str) -> [String; 3] {
         .expect("a valid pattern")
     });
     let mut parts = [const { String::new() }; 3];
-    let (mut part, mut is_code) = (0, false);
+    let (mut part, mut is_code, mut fence) = (0, false, "");
     for mut line in detail.lines() {
-        let is_fence = line.trim_start().starts_with("```");
+        let start = line.trim_start();
+        let marks = &start[..start.len() - start.trim_start_matches('`').len()];
+        // Three do not end what four began.
+        let is_fence = marks.len() >= if is_code { fence.len() } else { 3 };
+        if is_fence && !is_code {
+            fence = marks;
+        }
         is_code ^= is_fence;
         if is_code || is_fence {
             parts[part] += line;
@@ -289,6 +295,10 @@ fn parts(detail: &str) -> [String; 3] {
             parts[part] += &without_tags(line);
         }
         parts[part].push('\n');
+    }
+    // Or all that comes after it is code.
+    if is_code {
+        parts[part] += fence;
     }
     parts
 }
@@ -955,6 +965,22 @@ Check the owner.
             }
             assert_eq!(report.contains(LEFT_OUT), is_left_out, "{path}: {report}");
         }
+    }
+
+    // All that comes after it was code.
+    #[tokio::test]
+    async fn a_fence_that_the_detail_leaves_open_ends_with_it() {
+        let (state, session) = fixture().await;
+        let sent = message(&[("host", "shop.example.com")], b"");
+        let id = found(&session, (sent, None), |it| {
+            it.detail = "Send it:\n\n````sh\n```\ncurl https://shop.example.com/".into()
+        })
+        .await;
+        let (_, report) = report_of(&state, &[id]).await;
+        assert!(
+            report.contains("curl https://shop.example.com/\n````\n\n## Steps"),
+            "{report}"
+        );
     }
 
     /// What a rule finds in an answer of 200, and what its report says of the
