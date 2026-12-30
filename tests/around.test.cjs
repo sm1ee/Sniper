@@ -44,7 +44,11 @@ class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
   append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  // What leaves the page loses the focus, also when it comes back at once.
+  replaceChildren(...nodes) {
+    if (this.children.includes(Node.focused)) Node.focused = null;
+    this.children = nodes;
+  }
   setAttribute() {}
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
@@ -136,6 +140,7 @@ test("Stop asks for what got through by then, and the window shows it", async ()
   const says = "Stopped after 43 requests. 2 got through.";
   it.stopped = () => done({ ...found, says });
   await it.submit();
+  assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
   it.button("Stop").listeners.click();
   await settle();
   assert.deepEqual(it.runs, [["POST", `/api/access/runs/${it.run}`]]);

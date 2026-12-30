@@ -137,6 +137,8 @@
       for (const input of [send, ...choices]) input.disabled = true;
       start();
       cancel.textContent = "Stop";
+      // What had the focus is off until the end.
+      cancel.focus();
       // Whoever presses it has read the warning.
       const result = await ask({ can_change: plan.can_change, can_lock: plan.can_lock });
       run = null;

@@ -158,6 +158,7 @@ test("a look that fails sends nothing, and Stop lets the run say what went", asy
   await it.ready;
   await it.submit();
   assert.equal(it.says().textContent, "0 of at most 23 requests");
+  assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
   it.button("Stop").listeners.click();
   await settle();
   assert.deepEqual([it.runs, it.closes, it.signal.aborted], [["POST /api/access/runs/run-1"], 0, false]);

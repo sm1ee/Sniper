@@ -61,7 +61,11 @@ class Node {
   get textContent() { return this.text; }
   set textContent(text) { [this.text, this.children] = [text, []]; }
   append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  // What leaves the page loses the focus, also when it comes back at once.
+  replaceChildren(...nodes) {
+    if (this.children.includes(Node.focused)) Node.focused = null;
+    this.children = nodes;
+  }
   setAttribute() {}
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
@@ -418,12 +422,14 @@ test("after Stop the window says what went, and the write goes again only if it 
     const it = await dialog(() => new Promise((answer) => { done = answer; }));
     it.stopped = () => done({ verdict, why, changes: [], more: 0, sent: sent.slice(0, went) });
     await it.submit();
+    assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
     it.button("Stop").listeners.click();
     assert.equal(it.says().textContent, "Stopping…");
     await settle();
     assert.deepEqual(it.runs, [["POST", `/api/access/runs/${it.run}`]]);
     assert.equal(it.says().textContent, resultLine({ verdict, why }));
     assert.deepEqual([it.signal.aborted, it.closes, !!it.button("Send"), !!it.button("Write · 404")], [false, 0, offers, !offers]);
+    assert.equal(Node.focused?.textContent, "Close");
     it.button("Close").listeners.click();
     assert.equal(it.closes, 1);
   }

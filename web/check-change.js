@@ -134,6 +134,8 @@
         cancel.textContent = "Stop";
         offer(false);
         draw();
+        // What had the focus is off until the end.
+        cancel.focus();
       }
       let answer = null, error = null, status = 0;
       try {
@@ -252,7 +254,7 @@
       // The write went out once, and goes again only by a button that says so.
       isDone = status !== 400 && result?.verdict !== "not_sent";
       offer(isDone);
-      if (isDone) cancel.focus();
+      cancel.focus();
       if (error) return draw({ line: error.message, warns: true });
       draw({ line: resultLine(result), warns: result.verdict === "not_sent", result });
       if (!["changed", "sent"].includes(result.verdict) || !result.changes.length) return;

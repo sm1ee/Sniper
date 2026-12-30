@@ -184,6 +184,8 @@
       }
       const mine = sending = new AbortController(), from = app.document.activeElement;
       cancel.textContent = "Stop";
+      // What had the focus is off until the end.
+      cancel.focus();
       draw({ line: "Sending…" });
       let shown;
       try {

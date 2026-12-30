@@ -101,6 +101,8 @@
       ways.hidden = true;
       footer.replaceChildren(cancel, send);
       cancel.textContent = "Stop";
+      // What had the focus is off until the end.
+      cancel.focus();
       const result = await ask(false);
       run = null;
       if (going.signal.aborted) return;

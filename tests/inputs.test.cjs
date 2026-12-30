@@ -185,6 +185,7 @@ test("Stop asks for what was found by then, and the window shows it", async () =
   const says = "Stopped after 43 requests. 1 value unclear: the check ended before it was sure.";
   it.stopped = () => found({ ...result, says });
   await it.submit();
+  assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
   it.button("Stop").listeners.click();
   assert.equal(it.lines()[1], "Stopping…");
   await settle();
