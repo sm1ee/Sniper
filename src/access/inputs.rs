@@ -5,7 +5,7 @@
 //! request itself or as a text that means nothing. In doubt nothing is written.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -63,9 +63,11 @@ mod moves;
 mod operators;
 mod reaches;
 
-use accounts::{came_again, password_fields, refuses, text_without, Accounts};
+use accounts::{came_again, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
-pub(crate) use accounts::{hide, is_of_an_account, secrets_to_hide, without, Secret};
+pub(crate) use accounts::{
+    hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
+};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;

@@ -98,7 +98,10 @@ async fn markdown(
     };
     // A password that its page or its place tells, and no name.
     let secrets = match &record {
-        Some(it) => inputs::secrets_to_hide(session, it).await,
+        Some(it) => {
+            let fields = inputs::password_fields(session, it).await;
+            inputs::secrets_to_hide(it, &fields)
+        }
         None => Vec::new(),
     };
     let title: Vec<_> = finding.title.split_whitespace().collect();

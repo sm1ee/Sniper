@@ -6,7 +6,7 @@
 use url::{Position, Url};
 
 use super::{moves::leads_to, operators::chooses, reaches::address, *};
-use crate::{model::HeaderRecord, recheck::asks_password};
+use crate::{model::HeaderRecord, recheck::asks_password, service_map::canonical_origin};
 
 /// How many earlier pages with a field for a password are read at an address.
 const PAGES: usize = 3;
@@ -112,28 +112,21 @@ pub(crate) async fn secrets_in(
     captured: &TransactionRecord,
     request: &EditableRequest,
 ) -> Result<Vec<Secret>, String> {
-    let secrets = secrets_of(session, captured, request).await;
+    let fields = password_fields(session, captured).await;
+    let secrets = inputs(request, captured.graphql.is_some(), &fields).secrets;
     refuses(&secrets, captured)?;
     Ok(secrets)
 }
 
-async fn secrets_of(
-    session: &SessionContext,
-    captured: &TransactionRecord,
-    request: &EditableRequest,
-) -> Vec<Secret> {
-    let fields = password_fields(session, captured).await;
-    inputs(request, captured.graphql.is_some(), &fields).secrets
-}
-
 /// And what a report of it hides: also the code in the address of the page that sent it,
 /// and in the one that the answer leads to. A check sends none of them in a place of its own.
-pub(crate) async fn secrets_to_hide(
-    session: &SessionContext,
+/// `fields` are its `password_fields`.
+pub(crate) fn secrets_to_hide(
     captured: &TransactionRecord,
+    fields: &HashSet<String>,
 ) -> Vec<Secret> {
     let mut asks = captured.editable_request();
-    let mut secrets = secrets_of(session, captured, &asks).await;
+    let mut secrets = inputs(&asks, captured.graphql.is_some(), fields).secrets;
     secrets.extend(codes_of_links(&asks.path));
     let Some(own) = address(captured) else {
         return secrets;
@@ -483,43 +476,101 @@ pub(super) fn came_again(captured: &TransactionRecord, answer: &TransactionRecor
 
 /// The names of the fields for a password in the page that a request came from, which its
 /// `Referer` names, or in one at its own address.
-pub(super) async fn password_fields(
+pub(crate) async fn password_fields(
     session: &SessionContext,
     captured: &TransactionRecord,
 ) -> HashSet<String> {
-    let mut at = vec![captured.path.clone()];
-    if let (Some(from), Some(own)) = (referer(captured), address(captured)) {
-        if from.host_str() == own.host_str() && from.path() != own.path() {
-            at.push(from.path().to_string());
-        }
-    }
-    let of_these = at.into_iter().map(|path| {
+    let of_these = pages_of(captured).into_iter().map(|path| {
         let mut record = captured.clone();
         record.path = path;
         record
     });
     let (store, of_these) = (Arc::clone(&session.store), of_these.collect::<Vec<_>>());
     let look = move || {
-        let fields = |it: &TransactionRecord| {
-            let page = it.response.as_ref().and_then(|it| it.text());
-            page.map_or(Vec::new(), |it| fields_in(&it))
-        };
         // The answers to the form itself are no more than "Moved", and many.
-        let has_one = |it: &TransactionRecord| !fields(it).is_empty();
+        let has_one = |it: &TransactionRecord| !fields_in(it).is_empty();
         let pages = of_these
             .iter()
             .flat_map(|it| store.earlier_pages(it, PAGES, has_one));
-        pages.flat_map(|it| fields(&it)).collect()
+        pages.flat_map(|it| fields_in(&it)).collect()
     };
     let found = tokio::task::spawn_blocking(look).await;
     found.unwrap_or_default()
 }
 
-fn fields_in(page: &str) -> Vec<String> {
+/// The paths of these pages.
+fn pages_of(captured: &TransactionRecord) -> Vec<String> {
+    let mut at = vec![captured.path.clone()];
+    if let (Some(from), Some(own)) = (referer(captured), address(captured)) {
+        if from.host_str() == own.host_str() && from.path() != own.path() {
+            at.push(from.path().to_string());
+        }
+    }
+    at
+}
+
+/// The `password_fields` of many requests, by where the pages are. One by one, each request
+/// would look through all the rows before it.
+pub(crate) struct PasswordFields(HashMap<Place, HashSet<String>>);
+
+/// The origin of a page, and its path without the IDs in it.
+type Place = (String, String);
+
+fn place(record: &TransactionRecord, path: &str) -> Option<Place> {
+    let origin = canonical_origin(&format!("{}://{}", record.scheme, record.host))?;
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    Some((origin, path_group(path).unwrap_or_else(|| path.into())))
+}
+
+impl PasswordFields {
+    pub(crate) async fn of(session: &SessionContext, requests: &[Uuid]) -> Self {
+        let store = &session.store;
+        let some = |ids: &[Uuid]| ids.iter().copied().map(Some).collect::<Vec<_>>();
+        let asked = |it: &TransactionRecord| {
+            // The names tell of values in these two alone.
+            let has_values = it.path.contains('?') || it.request.body_size > 0;
+            let pages = has_values.then(|| pages_of(it)).unwrap_or_default();
+            Some(pages.iter().filter_map(|at| place(it, at)).collect())
+        };
+        let asked: Vec<Option<Vec<_>>> = store.read_without_bodies(&some(requests), asked).await;
+        let asked: HashSet<_> = asked.into_iter().flatten().flatten().collect();
+        let is_asked = |it: &TransactionRecord| {
+            let kind = it.response.as_ref()?.content_type.as_deref()?;
+            let is_a_page = kind.to_ascii_lowercase().contains("html") && !it.is_a_guess();
+            (is_a_page && asked.contains(&place(it, &it.path)?)).then_some(it.id)
+        };
+        let pages = match asked.is_empty() {
+            true => Vec::new(),
+            false => {
+                let all = some(&store.ids().await);
+                store.read_without_bodies(&all, is_asked).await
+            }
+        };
+        let read = |all: &mut HashMap<_, HashSet<_>>, page: &TransactionRecord| {
+            if let Some(at) = place(page, &page.path) {
+                all.entry(at).or_default().extend(fields_in(page));
+            }
+        };
+        let pages = pages.into_iter().flatten().collect();
+        let read = store.visit_these(pages, HashMap::new(), read).await;
+        Self(read.map(|(all, _)| all).unwrap_or_default())
+    }
+
+    pub(crate) fn of_one(&self, request: &TransactionRecord) -> HashSet<String> {
+        let pages = pages_of(request);
+        let places = pages.iter().filter_map(|at| place(request, at));
+        let fields = places.filter_map(|it| self.0.get(&it));
+        fields.flatten().cloned().collect()
+    }
+}
+
+fn fields_in(page: &TransactionRecord) -> Vec<String> {
     static FIELD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)<input\b[^>]*\btype\s*=\s*["']?password\b[^>]*>"#).expect("valid")
     });
-    let fields = FIELD.find_iter(page);
+    let page = page.response.as_ref().and_then(|it| it.text());
+    let page = page.unwrap_or_default();
+    let fields = FIELD.find_iter(&page);
     fields.filter_map(|it| name_of(it.as_str())).collect()
 }
 

@@ -782,6 +782,12 @@ async fn the_page_of_a_form_names_its_password() {
             put(&shop, "POST", "/enter", nothing.clone(), moved).await;
         }
         let id = asks.captured(&shop, true).await;
+        // For a file with many requests, all pages are read at once.
+        let session = shop.app.state.session().await;
+        let request = session.store.get(id).await.unwrap();
+        let fields = PasswordFields::of(&session, &[id]).await.of_one(&request);
+        assert_eq!(fields, password_fields(&session, &request).await);
+        assert_eq!(fields.contains("word"), is_named, "{at}");
         let answer = run(&shop.app, id, json!({ "can_change": true })).await;
         let says = answer.unwrap()["says"].to_string();
         let its = if is_named {

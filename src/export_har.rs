@@ -99,7 +99,10 @@ fn file(
         // Once for all of them: it reads every row of the session.
         let unseen = match sign_ins {
             true => None,
-            false => Some(Arc::new(state.unseen(&session, |_| true).await)),
+            false => Some(Arc::new((
+                state.unseen(&session, |_| true).await,
+                inputs::PasswordFields::of(&session, &ids).await,
+            ))),
         };
         let creator = json!({ "name": "Sniper", "version": env!("CARGO_PKG_VERSION") });
         yield Ok(format!(r#"{{"log":{{"version":"1.2","creator":{creator},"entries":["#).into());
@@ -107,15 +110,14 @@ fn file(
             let (session, unseen) = (Arc::clone(&session), unseen.clone());
             tokio::spawn(async move {
                 let mut record = session.store.get(id).await?;
-                let secrets = match unseen {
-                    Some(_) => inputs::secrets_to_hide(&session, &record).await,
-                    None => Vec::new(),
-                };
                 let make = move || {
+                    let secrets = unseen.as_ref().map(|it| {
+                        inputs::secrets_to_hide(&record, &it.1.of_one(&record))
+                    });
                     let is_changed = report::as_the_site_answered(&mut record);
-                    let why = match &unseen {
-                        Some(unseen) => report::clean(&mut record, &secrets, unseen),
-                        None => [None; 2],
+                    let why = match (&unseen, secrets) {
+                        (Some(it), Some(secrets)) => report::clean(&mut record, &secrets, &it.0),
+                        _ => [None; 2],
                     };
                     let entry = entry(&record, is_changed, why).to_string();
                     (entry, why.iter().flatten().count(), record.is_websocket())
