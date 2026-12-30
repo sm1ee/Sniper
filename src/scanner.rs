@@ -4407,11 +4407,12 @@ fn refused_with_a_password(record: &TransactionRecord) -> Option<String> {
     Some(sent)
 }
 
-/// `A,strength:E` and `null;const`: the scripts that stand in a page.
+/// `A,strength:E` and `null;const`: the scripts that stand in a page. And `string):`, the
+/// type of an argument, which has letters alone.
 fn is_minified_code(value: &str) -> bool {
     static CODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"^(?:[A-Za-z_$][\w$]{0,2},[A-Za-z_$][\w$]*[:,}]|(?:null|undefined|void 0)[;,})])",
+            r"^(?:[A-Za-z_$][\w$]{0,2},[A-Za-z_$][\w$]*[:,}]|(?:null|undefined|void 0)[;,})]|[A-Za-z_][A-Za-z_.\[\]]*\)(?:[^A-Za-z0-9]|$))",
         )
         .expect("valid code")
     });
@@ -14646,6 +14647,31 @@ mod tests {
         };
         assert!(titles("text/plain", schema).is_empty());
         assert!(titles("application/json", &in_json.to_string()).is_empty());
+        // The same of TypeScript, Python, Kotlin, Scala and Pascal, as a page of plain
+        // text has them.
+        for code in [
+            "function connect(host: string, password: string): Client {",
+            "connect(user: string, password: string): Promise<void>",
+            "declare function login(email: string, password: string);",
+            "async def login(email: str, password: SecretStr) -> User:",
+            "fun change(id: Long, password: CharArray) {",
+            "def login(user: String, password: String): Future[User]",
+            "function Login(const User, Password: string): Boolean;",
+            "def login(self, password: pydantic.SecretStr) -> None:",
+        ] {
+            assert!(titles("text/plain", code).is_empty(), "{code}");
+            let file = serde_json::json!({ "path": "a.ts", "content": code });
+            assert!(titles("application/json", &file.to_string()).is_empty());
+        }
+        for text in [
+            "Sommer2024x)",
+            "Sommer2024x):",
+            "Sommer)2024",
+            "Sommer-wind)",
+        ] {
+            let body = format!("Test login (user: anna, password: {text} for the demo\n");
+            assert_eq!(titles("text/plain", &body).len(), 1, "{body}");
+        }
         for value in ["Welcome2024!", "Welcome2024!,", "Welcome-Home!)"] {
             let body = format!("db:\n  user: shop\n  password: {value}\n");
             assert_eq!(titles("text/yaml", &body).len(), 1, "{body}");
