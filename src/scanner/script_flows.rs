@@ -301,13 +301,16 @@ fn follow(
     ))
     .ok()?;
     let mut from = 0;
+    let mut checked = Vec::new();
     while let Some(used) = use_of.captures_at(rest, from) {
         if used.name("shadow").is_some() {
             return None;
         }
         let (at, part, then) = (used.name("at")?, used.name("part")?, used.name("then")?);
         from = at.end();
-        if texts.iter().any(|text| text.contains(&at.start())) {
+        if texts.iter().any(|text| text.contains(&at.start()))
+            || is_in_one_of(&checked, part.as_str())
+        {
             continue;
         }
         let stop = match kind {
@@ -319,11 +322,40 @@ fn follow(
             return Some(flow);
         }
         if may_be_checked(rest, at.range(), part.as_str(), &rest[then.start()..]) {
-            return None;
+            let field = field_of(part.as_str());
+            if kind != Kind::Message || field.is_empty() {
+                return None;
+            }
+            // Of a message: what is done with one field says nothing of another.
+            checked.push(field);
         }
     }
     None
 }
+
+/// The field that a use of a message is about: `.a` of `.a.startsWith(`.
+fn field_of(part: &str) -> &str {
+    CHECKS
+        .iter()
+        .find_map(|call| part.strip_suffix(call))
+        .unwrap_or(part)
+}
+
+fn is_in_one_of(fields: &[&str], part: &str) -> bool {
+    let mut left = fields.iter().filter_map(|it| part.strip_prefix(it));
+    left.any(|left| left.is_empty() || left.starts_with('.'))
+}
+
+/// What a text has to look into it.
+const CHECKS: [&str; 7] = [
+    ".match",
+    ".startsWith",
+    ".indexOf",
+    ".includes",
+    ".search",
+    ".endsWith",
+    ".test",
+];
 
 /// Whether a use of a variable may be a check of its value, or gives it another.
 fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool {
@@ -349,18 +381,7 @@ fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool 
         if before.ends_with(['[', '=']) && then.starts_with([']', ')', '&', '|', '?']) {
             return true;
         }
-    } else if [
-        ".match",
-        ".startsWith",
-        ".indexOf",
-        ".includes",
-        ".search",
-        ".endsWith",
-        ".test",
-    ]
-    .iter()
-    .any(|call| part.ends_with(call))
-    {
+    } else if CHECKS.iter().any(|call| part.ends_with(call)) {
         return true;
     }
     then.starts_with("in ")
@@ -441,20 +462,13 @@ fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
     let listener = LISTENER.captures(&script[from + begins..])?;
     let start = from + begins + listener.get(0)?.end();
     *left = left.saturating_sub(A_VARIABLE);
-    let (body, _) = scope_after(script, start);
+    let (body, texts) = scope_after(script, start);
     let event = listener.get(1).or(listener.get(3)).map(|it| it.as_str());
-    // Whoever asks for the origin, or hands the event on, may check it.
-    if ["origin", ".source"].iter().any(|it| body.contains(it)) {
+    if may_ask_who_sent_it(body, &texts, event)? {
         return None;
     }
     let data = match event {
-        Some(event) => {
-            let handed_on = Regex::new(&format!(r"\(\s*{}\s*[,)]", regex::escape(event))).ok()?;
-            if handed_on.is_match(body) {
-                return None;
-            }
-            format!(r"{}\.data", regex::escape(event))
-        }
+        Some(event) => format!(r"{}\.data", regex::escape(event)),
         None => listener
             .get(2)
             .or(listener.get(4))
@@ -462,18 +476,55 @@ fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
             .to_string(),
     };
     let data = Regex::new(&format!(
-        r"(?:^|[^\w$.])({data}(?:\.[A-Za-z_$][\w$]*)*)(?:[^\w$]|$)"
+        r"(?:^|[^\w$.])({data}((?:\.[A-Za-z_$][\w$]*)*))(?:[^\w$]|$)"
     ))
     .ok()?;
-    let mut at = 0;
-    while let Some(used) = data.captures_at(body, at).and_then(|it| it.get(1)) {
+    let (mut at, mut checked) = (0, Vec::new());
+    while let Some(found) = data.captures_at(body, at) {
+        let (used, part) = (found.get(1)?, found.get(2)?.as_str());
         at = used.end();
+        if is_in_one_of(&checked, part) {
+            continue;
+        }
         let range = start + used.start()..start + used.end();
         if let Some(flow) = follow(script, range, Kind::Message, &mut Vec::new(), 3, left) {
             return Some(flow);
         }
+        let field = field_of(part);
+        if !field.is_empty() && may_be_checked(body, used.range(), part, &body[at..]) {
+            checked.push(field);
+        }
     }
     None
+}
+
+fn is_in_a_comment(before: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or(before);
+    let begins = |(at, _)| line[..at].ends_with([' ', '\t', ';', '{', '}']) || at == 0;
+    line.match_indices("//").any(begins) || before.rfind("/*") > before.rfind("*/")
+}
+
+/// Whether a listener asks for `.origin` or `.source` of its event, or gives
+/// the event a second name or to somebody else, who may. A field of the
+/// message with such a name is what its sender wrote.
+fn may_ask_who_sent_it(body: &str, texts: &[Range<usize>], event: Option<&str>) -> Option<bool> {
+    let event = event.map_or("event".into(), regex::escape);
+    let used = Regex::new(&format!(
+        r"(?:^|[^\w$.]|\.\.\.)(?:(?P<all>arguments)|(?:window\.)?(?P<event>{event}))(?:\s*\??\.\s*(?P<field>[A-Za-z_$][\w$]*)|\s*(?P<parameter>=>)|[^\w$]|$)"
+    ))
+    .ok()?;
+    let mut uses = used.captures_iter(body).filter(|used| {
+        let at = used.name("all").or(used.name("event"));
+        at.is_some_and(|at| {
+            !texts.iter().any(|text| text.contains(&at.start()))
+                && !is_in_a_comment(&body[..at.start()])
+        })
+    });
+    Some(uses.any(|used| match used.name("field") {
+        // `.originalEvent` is the event once more.
+        Some(field) => field.as_str().starts_with("origin") || field.as_str() == "source",
+        None => used.name("parameter").is_none(),
+    }))
 }
 
 /// An address of another site that the query names, where the page goes by
@@ -682,6 +733,16 @@ mod tests {
             "window.onmessage=function(e){eval(e.data)}",
             "window.addEventListener(\"message\",(function(t){var n=JSON.parse(t.data);r.innerHTML=n.body}))",
             "window.addEventListener('message',({data})=>{box.innerHTML=data.html})",
+            // A field of the message is what its sender wrote, whatever its name.
+            "window.addEventListener('message',(event)=>{const message=event.data;if(!message||message.source!=='pay')return;box.innerHTML=message.html})",
+            "window.addEventListener('message',e=>{if(e.data.source==='pay')box.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(m.origin!=='widget')return;box.innerHTML=m.html})",
+            "window.addEventListener('message',({data})=>{if(data.source==='pay')box.innerHTML=data.html})",
+            "window.addEventListener('message',(event)=>{ // the event of the frame\n/* an event\n is data */box.innerHTML=event.data.html})",
+            // What is done with one field says nothing of another.
+            "window.addEventListener('message',(event)=>{const message=event.data;if(message.kind==='height')f.height=Number(message.value);if(message.kind==='notice')box.innerHTML=message.html})",
+            "window.addEventListener('message',e=>{var m=e.data;if(m.type.startsWith('pay:'))box.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{var m=e.data;if(kinds.includes(m.type))box.innerHTML=m.html})",
         ] {
             let found = listed("/a.js", JS, script);
             assert_eq!(found.len(), 1, "{script}: {found:?}");
@@ -699,6 +760,27 @@ mod tests {
             "worker.onmessage=function(e){x.innerHTML=e.data}",
             "socket.onmessage=function(e){x.innerHTML=e.data}",
             "window.addEventListener('click',function(e){x.innerHTML=e.data})",
+            // The sender is asked for under another name, or by somebody else.
+            "window.addEventListener('message',function(e){var from=e.origin;if(from!==o)return;x.innerHTML=e.data})",
+            "window.addEventListener('message',e=>{const{origin:from}=e;if(from!==o)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const{source:from}=e;if(from!==f.contentWindow)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const sent=e;if(sent.source!==f.contentWindow)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!known(hosts,e))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!known({event:e}))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(e['origin']!==o)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(e?.source!==parent)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!hosts.has(new URL(e.origin).host))return;const m=e.data;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data,w=e\n.source;if(w!==f.contentWindow)return;x.innerHTML=m.html})",
+            "window.addEventListener('message',function(e){if(arguments[0].source!==f)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',({data})=>{if(window.event.origin!==o)return;x.innerHTML=data.html})",
+            "window.addEventListener('message',e=>{if(typeof e.data!=='object'||!check({...e}))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{ /* asks */ if(!known(e))return; // e\nx.innerHTML=e.data.html})",
+            // The very field that goes into the page may have been checked.
+            "window.addEventListener('message',e=>{const m=e.data;if(!tabs.includes(m.tab))return;x.innerHTML=m.tab})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!valid(m.body))return;x.innerHTML=m.body.html})",
+            "window.addEventListener('message',e=>{const m=e.data;m.html=clean(m.html);x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!valid(m))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{if(!tabs.includes(e.data.tab))return;x.innerHTML=e.data.tab})",
         ] {
             let found = listed("/a.js", JS, script);
             assert!(found.is_empty(), "{script}: {found:?}");
