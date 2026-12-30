@@ -1635,10 +1635,9 @@ impl Run {
         let says: Vec<_> = says.map(|it| &*it.says).collect();
         let detail = format!(
             "gives others a page with what one request said in a header:\n{}\nBoth went to one \
-             address with a random name in it. The second one was signed out and did not have \
-             the header, and the cache answered it with the value of the first. So whoever \
-             asks first for an address can put a text of their own in the page that all others \
-             get there, until the cache drops it.",
+             address with a random name in it. The second was signed out and without the header, \
+             and the cache answered it with the value of the first. So whoever asks first can \
+             put a value in the page that others then get.",
             says.join("\n")
         );
         let evidence = self.kept.iter().map(|(name, sent, _)| {
