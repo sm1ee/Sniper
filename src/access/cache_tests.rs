@@ -184,6 +184,12 @@ fn an_answer_can_be_an_old_one_where_a_cache_may_keep_it() {
         ),
         (vec![("cache-control", "no-cache, max-age=60")], None),
         (vec![("cache-control", "public")], None),
+        // So does a copy that is not a second old.
+        (
+            vec![("age", "0"), ("cache-control", "max-age=60")],
+            Some(can),
+        ),
+        (vec![("age", "0")], None),
         // The cache says that it asked the app.
         (
             vec![("x-cache", "MISS"), ("cache-control", "max-age=60")],

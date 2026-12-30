@@ -46,8 +46,8 @@ enum Shop {
     BackSoon,
     /// An error with status 200 for everything.
     SaysError,
-    /// A cache gives everybody the page that somebody else got.
-    Copies,
+    /// The order of somebody else has no owner, and these two headers.
+    Copies(&'static str, &'static str),
 }
 
 struct Toy {
@@ -87,8 +87,10 @@ async fn order(
     if now == Shop::SaysError {
         return r#"{"error":"maintenance"}"#.into_response();
     }
-    if now == Shop::Copies && id != 1001 {
-        return ([("x-cache", "HIT")], r#"{"owner":null}"#).into_response();
+    if let (Shop::Copies(kept, cache), true) = (now, id != 1001) {
+        let (name, value) = cache.split_once(": ").unwrap();
+        let headers = [("cache-control", kept), (name, value)];
+        return (headers, r#"{"owner":null}"#).into_response();
     }
     let owner = if id == 1001 { "alice" } else { "bob" };
     if let Shop::Answers(mine, bobs) = now {
@@ -1437,6 +1439,8 @@ async fn what_a_cache_gave_is_not_gone_by_one_request() {
                     nothing of the finding.";
     let now = "Each answer came out of a cache, so one without the bug says nothing of the \
                finding.";
+    let can_be = "Each answer can come out of a cache, so one without the bug says nothing \
+                  of the finding.";
     for (header, shop, says) in [
         (Some(("x-cache", "HIT")), Shop::Repaired, Err(captured)),
         (Some(("age", "31")), Shop::Repaired, Err(captured)),
@@ -1449,7 +1453,28 @@ async fn what_a_cache_gave_is_not_gone_by_one_request() {
         (Some(("x-cache", "MISS")), Shop::Repaired, Ok("Gone (403)")),
         (Some(("age", "0")), Shop::Repaired, Ok("Gone (403)")),
         (None, Shop::Repaired, Ok("Gone (403)")),
-        (None, Shop::Copies, Err(now)),
+        (None, Shop::Copies("private", "x-cache: HIT"), Err(now)),
+        // Most say nothing of themselves, and a copy can be younger than a second.
+        (
+            None,
+            Shop::Copies("public, max-age=300", "x-a: b"),
+            Err(can_be),
+        ),
+        (
+            None,
+            Shop::Copies("public, max-age=300", "age: 0"),
+            Err(can_be),
+        ),
+        (
+            None,
+            Shop::Copies("public, max-age=300", "x-cache: MISS"),
+            Ok("Gone (200)"),
+        ),
+        (
+            None,
+            Shop::Copies("private, max-age=300", "age: 0"),
+            Ok("Gone (200)"),
+        ),
     ] {
         let attack = fixture.browsed(1002, ALICE, Utc::now(), header).await;
         let control = fixture.browsed(1001, ALICE, Utc::now(), None).await;
