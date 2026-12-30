@@ -10671,6 +10671,19 @@ button.utility-button.replay-tab-add {
   color: var(--text-dim);
 }
 
+/* The number of the others stays in sight behind a long one. */
+.note-preview:has(+ .note-more) {
+  display: inline-block;
+  max-width: calc(100% - 3em);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+.note-icon + .note-preview:has(+ .note-more) {
+  max-width: calc(100% - 3em - 18px);
+}
+
 .note-more {
   margin-left: 6px;
   color: var(--point-text, var(--point));

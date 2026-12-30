@@ -81,6 +81,11 @@ test("the list of frames is as wide as its pane", () => {
   assert.deepEqual(bodies(".frame-table").filter((body) => /min-width/.test(body)), []);
 });
 
+// "+2" stood behind the text, where the cell was cut.
+test("a long note leaves the number of the others in sight", () => {
+  assert.match(bodies(".note-preview:has(+ .note-more)").join(), /max-width: calc\(100% - 3em\);[^}]*text-overflow: ellipsis/);
+});
+
 // The only session was cut in half where its table scrolls sideways.
 test("the scroll bar under All sessions covers no row", () => {
   assert.match(bodies(".session-table").join(), /margin-bottom: 12px/);
