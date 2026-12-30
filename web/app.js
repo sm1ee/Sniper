@@ -40447,6 +40447,9 @@ function showWebsocketConnectionMenu(event, id) {
   const isCurrent = createRecordClipboardOwner();
   const scheme = connection.scheme === "http" ? "ws" : connection.scheme === "https" ? "wss" : connection.scheme;
   const target = { id, sessionId: currentSessionId(), record: { ...connection, scheme } };
+  const withRow = (does) => () => websocketHandshakeRow(connection, isCurrent).then((row) => row && does(row.id), (error) => {
+    if (isCurrent()) showToast(error?.message || "Could not load the handshake.", "error");
+  });
   openReplayStripMenu(event, [
     ["Send to Replay", async () => {
       await loaded;
@@ -40455,23 +40458,24 @@ function showWebsocketConnectionMenu(event, id) {
       if (record?.id === id) openTransactionRecordInReplay(record);
       else showToast("Could not load the WebSocket connection.", "error");
     }],
-    ["Show in HTTP", () => showWebsocketHandshakeInHttp(connection, isCurrent).catch((error) => {
-      if (isCurrent()) showToast(error?.message || "Could not load the handshake.", "error");
-    })],
+    ["Show in HTTP", withRow(jumpToTransaction)],
+    ...(SniperOtherSite.fits({ method: "GET", status: connection.status }) ? [
+      ["Try as another site…", withRow((row) => SniperOtherSite.open({ ...replayDialogHost(), openFinding }, row))],
+    ] : []),
     ["Copy URL", () => copyMenuTargetUrl(target)],
   ]);
 }
 
 // The row of HTTP that opened a connection has another ID, and the same start.
-async function showWebsocketHandshakeInHttp(connection, isCurrent) {
+async function websocketHandshakeRow(connection, isCurrent) {
   const params = new URLSearchParams({ status: "101", since: connection.started_at, sort_key: "started_at", sort_direction: "asc", limit: "20", session_id: currentSessionId() });
   const response = await fetch(`/api/transactions?${params}`);
   await requireOkResponse(response, "Could not load the handshake.");
   const rows = await response.json();
-  if (!isCurrent()) return;
+  if (!isCurrent()) return null;
   const row = rows.find((item) => ["started_at", "host", "path"].every((key) => item[key] === connection[key]));
-  if (row) jumpToTransaction(row.id);
-  else showToast("HTTP has no row for this connection.", "error");
+  if (!row) showToast("HTTP has no row for this connection.", "error");
+  return row;
 }
 
 document.addEventListener("click", (event) => {
