@@ -1456,10 +1456,26 @@ fn js_close(text: &[u8], from: usize, closer: u8, lines: bool) -> Result<usize, 
     Err(text.len())
 }
 
-/// The string literals of a script, templates included, in order. It reads
-/// just enough of JavaScript to pass over the quotes in comments and regular
-/// expressions, where one odd quote would turn strings and code around.
+/// The string literals of a script, templates included, in order.
 pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
+    js_tokens(body).filter_map(|token| match token {
+        JsToken::Text(literal) => Some(literal),
+        _ => None,
+    })
+}
+
+enum JsToken<'a> {
+    /// What is between the quotes of a string or a template.
+    Text(&'a str),
+    Word(&'a str),
+    /// Any other byte, and one `/` for a regular expression.
+    Mark(u8),
+}
+
+/// A script without its spaces and comments. It reads just enough of JavaScript
+/// to pass over the quotes in comments and regular expressions, where one odd
+/// quote would turn strings and code around.
+fn js_tokens(body: &str) -> impl Iterator<Item = JsToken<'_>> {
     const BEFORE_VALUE: [&str; 14] = [
         "await",
         "case",
@@ -1527,12 +1543,12 @@ pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
             b'(' => {
                 statements.push(last == b'i');
                 last = byte;
-                continue;
+                return Some(JsToken::Mark(byte));
             }
             b')' => {
                 let statement = statements.pop() == Some(true);
                 last = if statement { b'=' } else { byte };
-                continue;
+                return Some(JsToken::Mark(byte));
             }
             _ if is_js_word(byte) => {
                 while text.get(at).is_some_and(|&byte| is_js_word(byte)) {
@@ -1545,13 +1561,13 @@ pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
                     _ if BEFORE_STATEMENT.contains(&word) => b'i',
                     _ => b'a',
                 };
-                continue;
+                return Some(JsToken::Word(word));
             }
             _ => {
                 guessed |= byte == b'/' && last == b'}';
                 let step = matches!(byte, b'+' | b'-') && text[..start].last() == Some(&byte);
                 last = if step { b'a' } else { byte };
-                continue;
+                return Some(JsToken::Mark(byte));
             }
         };
         let kind = CLOSERS.iter().position(|&known| known == closer)?;
@@ -1583,14 +1599,186 @@ pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
             _ => {}
         }
         last = b'a';
-        if closer != b'/' {
-            return Some(literal);
-        }
+        return Some(match closer {
+            b'/' => JsToken::Mark(closer),
+            _ => JsToken::Text(literal),
+        });
     })
 }
 
 fn is_js_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
+}
+
+/// An argument of a call, or a property of an object.
+#[derive(Clone, Copy)]
+enum JsPart<'a> {
+    Nothing,
+    /// The name of a property, if a colon follows.
+    Name(&'a str),
+    /// It starts with an address, and can go on with a value.
+    Address(&'a str),
+    /// It is a method and nothing else, or an object that has one.
+    Method(&'a str),
+    Object,
+    Other,
+}
+
+/// A bracket that is still open.
+struct JsBracket<'a> {
+    kind: u8,
+    before: JsPart<'a>,
+    this: JsPart<'a>,
+    /// Of an object: the property that is read now, its method, and its address
+    /// where only one property has one.
+    name: &'a str,
+    method: Option<&'a str>,
+    address: JsPart<'a>,
+}
+
+impl<'a> JsBracket<'a> {
+    fn put(&mut self, part: JsPart<'a>) {
+        self.this = match self.this {
+            JsPart::Nothing => part,
+            JsPart::Address(address) => JsPart::Address(address),
+            _ => JsPart::Other,
+        };
+    }
+
+    /// Ends an argument or a property.
+    fn end(&mut self) -> Option<(&'a str, &'a str)> {
+        let this = std::mem::replace(&mut self.this, JsPart::Nothing);
+        let name = std::mem::take(&mut self.name);
+        let before = std::mem::replace(&mut self.before, this);
+        match (self.kind, this) {
+            (b'(', JsPart::Method(method)) => match before {
+                JsPart::Address(address) => return Some((address, method)),
+                _ => {}
+            },
+            // jQuery calls it `type`, which is the name of many other things.
+            (b'{', JsPart::Method(method))
+                if name == "method"
+                    || name == "type" && method.starts_with(|c: char| c.is_uppercase()) =>
+            {
+                self.method = Some(method);
+            }
+            (b'{', JsPart::Address(_)) => {
+                self.address = match self.address {
+                    JsPart::Nothing => this,
+                    _ => JsPart::Other,
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Finds the method that a script writes beside an address: `api('POST', '/me')`,
+/// `api('/me', 'POST')`, `fetch('/me', {method: 'POST'})` and
+/// `ajax({method: 'POST', url: '/me'})`. What it works out is not read, and
+/// where it is not one of these there is none.
+#[derive(Default)]
+struct JsMethods<'a>(Vec<JsBracket<'a>>);
+
+impl<'a> JsMethods<'a> {
+    /// The address and its method, once both are read.
+    fn read(&mut self, token: &JsToken<'a>) -> Option<(&'a str, &'a str)> {
+        // No script goes this deep, and a text of brackets alone could take a
+        // hundred times its size.
+        const MOST_OPEN: usize = 1_000;
+        let part = match *token {
+            JsToken::Mark(kind @ (b'(' | b'[' | b'{')) => {
+                if let Some(around) = self.0.last_mut() {
+                    around.put(match kind {
+                        b'{' => JsPart::Object,
+                        _ => JsPart::Other,
+                    });
+                }
+                if self.0.len() == MOST_OPEN {
+                    self.0.clear();
+                }
+                self.0.push(JsBracket {
+                    kind,
+                    before: JsPart::Nothing,
+                    this: JsPart::Nothing,
+                    name: "",
+                    method: None,
+                    address: JsPart::Nothing,
+                });
+                return None;
+            }
+            JsToken::Mark(closer @ (b')' | b']' | b'}')) => {
+                let mut closed = self.0.pop()?;
+                let found = closed.end();
+                if !matches!(
+                    [closed.kind, closer],
+                    [b'(', b')'] | [b'[', b']'] | [b'{', b'}']
+                ) {
+                    self.0.clear();
+                    return None;
+                }
+                let Some(method) = closed.method else {
+                    return found;
+                };
+                // The options of a request can have the address of another thing.
+                let around = self.0.last_mut();
+                let is_second = |it: &JsBracket| matches!(it.before, JsPart::Address(_));
+                return match (closed.address, around) {
+                    (JsPart::Address(address), around)
+                        if !around.as_deref().is_some_and(is_second) =>
+                    {
+                        Some((address, method))
+                    }
+                    (_, Some(around)) if matches!(around.this, JsPart::Object) => {
+                        around.this = JsPart::Method(method);
+                        None
+                    }
+                    _ => None,
+                };
+            }
+            JsToken::Mark(b',') => return self.0.last_mut()?.end(),
+            JsToken::Text(text) | JsToken::Word(text) if self.names_a_property() => {
+                JsPart::Name(text)
+            }
+            JsToken::Text(text) if is_js_method(text) => JsPart::Method(text),
+            JsToken::Text(text) if may_be_an_address(text) && text.contains('/') => {
+                JsPart::Address(text)
+            }
+            _ => JsPart::Other,
+        };
+        let open = self.0.last_mut()?;
+        if let (JsPart::Name(name), JsToken::Mark(b':')) = (open.this, token) {
+            (open.name, open.this) = (name, JsPart::Nothing);
+            return None;
+        }
+        let is_first = matches!(open.this, JsPart::Nothing);
+        open.put(part);
+        match (open.kind, open.before, part) {
+            (b'(', JsPart::Method(method), JsPart::Address(address)) if is_first => {
+                open.this = JsPart::Other;
+                Some((address, method))
+            }
+            _ => None,
+        }
+    }
+
+    fn names_a_property(&self) -> bool {
+        self.0
+            .last()
+            .is_some_and(|open| open.kind == b'{' && open.name.is_empty())
+    }
+}
+
+/// `Delete` is a word of the page.
+fn is_js_method(text: &str) -> bool {
+    matches!(text, "GET" | "POST" | "PUT" | "PATCH" | "DELETE")
+        || matches!(text, "get" | "post" | "put" | "patch" | "delete")
+}
+
+/// By its first letter, whatever an escape or a value in front of it stands for.
+fn may_be_an_address(literal: &str) -> bool {
+    literal.starts_with(['/', '.', 'h', 'w', '\\', '$', '{'])
 }
 
 fn js_candidates(
@@ -1602,14 +1790,21 @@ fn js_candidates(
     named: bool,
 ) -> bool {
     // String-literal heuristics only. No interpolation, JS evaluation, guessed
-    // variable contents, or inferred response/HTTP-method claims.
-    for literal in js_literals(body) {
+    // variable contents, or inferred response/HTTP-method claims. A list to read
+    // has the method that stands beside an address, and none without one.
+    let mut methods = JsMethods::default();
+    for token in js_tokens(body) {
+        let found = named.then(|| methods.read(&token)).flatten();
+        let (literal, method) = match (found, token) {
+            (Some(found), _) => found,
+            (None, JsToken::Text(literal)) => (literal, if named { "" } else { "GET" }),
+            _ => continue,
+        };
         if is_cancelled(cancel) {
             return true;
         }
-        // Most texts are no address, whatever an escape or a value in front of
-        // one stands for: they are not worth a copy.
-        if !literal.starts_with(['/', '.', 'h', 'w', '\\', '$', '{']) {
+        // Most texts are no address: they are not worth a copy.
+        if !may_be_an_address(literal) {
             continue;
         }
         let literal = literal
@@ -1637,7 +1832,13 @@ fn js_candidates(
             if !push_discovery(
                 out,
                 seen,
-                static_discovery(url, "GET".into(), "candidate", "javascript", base),
+                static_discovery(
+                    url,
+                    method.to_ascii_uppercase(),
+                    "candidate",
+                    "javascript",
+                    base,
+                ),
                 0,
             ) {
                 return true;
@@ -2753,6 +2954,87 @@ mod tests {
         ] {
             assert_eq!(script_paths(body), ["/api"], "{body}");
         }
+    }
+
+    #[test]
+    fn a_script_says_the_method_of_a_path_beside_it() {
+        let base = Url::parse("https://example.com/app.js").unwrap();
+        let named = |body: &str| {
+            let found = extract_named(&base, "text/javascript", body).into_iter();
+            let mut found: Vec<_> = found
+                .map(|it| it.method + it.url.trim_start_matches("https://example.com"))
+                .collect();
+            found.sort();
+            found.join(" ").replace("%7B", "{").replace("%7D", "}")
+        };
+        for (body, expected) in [
+            // A wrapper of the app, whatever its name, in both orders.
+            ("api('POST', '/a')", "POST/a"),
+            ("t.request(\"delete\",\"/a\",{body:e})", "DELETE/a"),
+            ("(0,r.call)('PUT',`/a/${e}`)", "PUT/a/{e}"),
+            ("call(token, 'POST', '/a?b=' + e, () => {})", "POST/a?b="),
+            ("call({ a: [1] }, f(x), 'POST', '/a')", "POST/a"),
+            ("api('/a', 'POST')", "/a POST/a"),
+            ("api('/a/' + e.id, 'patch', e)", "/a/ PATCH/a/"),
+            ("x.open(/* c, */ 'POST', // d\n '/a', !0)", "POST/a"),
+            // The options of a request, before its address and after it.
+            ("fetch('/a', { method: 'POST' })", "/a POST/a"),
+            (
+                "fetch('/a',{headers:{'X-A':'b','c':d(1)},\"method\":\"PUT\",body:f(e)})",
+                "/a PUT/a",
+            ),
+            (
+                "fetch('/a',{...e,method:'POST',referrer:'/b'})",
+                "/a /b POST/a",
+            ),
+            ("axios({ method: 'post', url: '/a', data })", "/a POST/a"),
+            (
+                "axios({ url: '/a', data: { b: 1 }, method: 'post' })",
+                "/a POST/a",
+            ),
+            (
+                "$.ajax({type:\"POST\",url:\"/a\",success(e){f('/b')}})",
+                "/a /b POST/a",
+            ),
+            (
+                "[{ method: 'GET', path: '/a' }, { path: '/b' }]",
+                "/a /b GET/a",
+            ),
+            // Two of them stand for themselves.
+            ("api('POST','/a');api('GET','/b')", "GET/b POST/a"),
+            ("api('POST','/a').then(() => api('/b'))", "/b POST/a"),
+            // A word that only one of several can be the method of, or none.
+            ("api(e ? 'POST' : 'PUT', '/a')", "/a"),
+            ("api('POST' + e, '/a')", "/a"),
+            ("api(e.method, '/a')", "/a"),
+            ("api(e = 'POST', '/a')", "/a"),
+            ("api('POST', e, '/a')", "/a"),
+            ("api('POST', [ '/a' ])", "/a"),
+            ("api('POST', e ? '/a' : '/b')", "/a /b"),
+            ("api('POST')('/a')", "/a"),
+            ("['POST', '/a']", "/a"),
+            ("var a = 'POST', b = '/a'", "/a"),
+            ("fetch('/a', { method: e ? 'POST' : 'PUT' })", "/a"),
+            ("fetch('/a', { method: 'POST' === e })", "/a"),
+            ("fetch('/a', { headers: { method: 'POST' } })", "/a"),
+            ("fetch('/a'); fetch(e, { method: 'POST' })", "/a"),
+            ("f({ method: 'POST', from: '/a', to: '/b' })", "/a /b"),
+            ("f({ type: 'delete', path: '/a' })", "/a"),
+            ("f({ kind: 'POST', path: '/a' })", "/a"),
+            ("can('/a', 'Delete')", "/a"),
+            ("api('FETCH', '/a')", "/a"),
+            ("client.post('/a')", "/a"),
+            // Brackets that do not fit, as in a text that is no script.
+            ("api('POST' ], '/a')", "/a"),
+            (") } ] api('POST', '/a')", "POST/a"),
+        ] {
+            assert_eq!(named(body), expected, "{body}");
+            // Recon sends a GET to what it finds, and nothing else.
+            let (found, _) = extract_document(&base, "text/javascript", body);
+            assert!(found.iter().all(|it| it.method == "GET"), "{body}");
+        }
+        // The brackets of a text that is no script take no memory for each.
+        assert_eq!(named(&("({[".repeat(400_000) + "f('POST','/a')")), "POST/a");
     }
 
     // `}` may end a block or a value, so what a `/` after it means is a guess.

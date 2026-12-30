@@ -59,7 +59,7 @@ const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotCalled {
     pub origin: String,
-    /// A script names a path without its method.
+    /// A script can name a path without its method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// As it was named, with its query; `{id}` is where the script puts a value.
@@ -247,7 +247,10 @@ fn named_in(
         // A link is for the person, who sees it in the page.
         let read = extract_named(page, content_type, body).into_iter();
         read.filter_map(|found| match found.location.split(':').next() {
-            Some("javascript") => Named::at(&found.url, None, false),
+            Some("javascript") => {
+                let method = Some(&*found.method).filter(|it| !it.is_empty());
+                Named::at(&found.url, method, false)
+            }
             Some("form") => Named::at(&found.url, Some(&found.method), true),
             _ => None,
         })
@@ -397,6 +400,14 @@ fn beginning(part: &str) -> String {
 /// The paths that requests went to, with their origin and methods.
 type Called = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
 
+/// A method, and the parts of a path from its start or from its end.
+type CalledBy<'a> = (Option<&'a String>, Vec<&'a String>);
+
+fn starts_one<'a>(paths: &BTreeSet<CalledBy<'a>>, name: CalledBy<'a>) -> bool {
+    let next = paths.range(&name..).next();
+    next.is_some_and(|it| it.0 == name.0 && it.1.starts_with(&name.1))
+}
+
 /// Without what was called, what is only an address that called paths start
 /// with, and what is there twice. The second is whether that is all: a name that
 /// `MOST_COMPARED` leaves no room for is in no list. That a request went to its
@@ -416,15 +427,17 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
         .partition(|(it, _)| it.parts().iter().any(|part| part.contains('{')));
 
     // Next to a path without a value, in their order, are those that start with
-    // it, so it is compared with one alone. From behind it is the same.
-    let from_the_start = called.keys().map(|(_, path)| path.iter().collect());
-    let from_the_start: BTreeSet<Vec<_>> = from_the_start.collect();
-    let from_behind = called.keys().map(|(_, path)| path.iter().rev().collect());
-    let from_behind: BTreeSet<Vec<_>> = from_behind.collect();
-    let starts_one = |paths: &BTreeSet<Vec<&String>>, name: Vec<&String>| {
-        let next = paths.range::<Vec<_>, _>(&name..).next();
-        next.is_some_and(|path| path.starts_with(&name))
+    // it, so it is compared with one alone. From behind it is the same. Each is
+    // there for its methods, and once for a name that has none.
+    let by_method = |parts: fn(&[String]) -> Vec<&String>| -> BTreeSet<CalledBy> {
+        let each = called.iter().flat_map(|((_, path), methods)| {
+            let methods = methods.iter().map(Some).chain([None]);
+            methods.map(move |method| (method, parts(path)))
+        });
+        each.collect()
     };
+    let from_the_start = by_method(|path| path.iter().collect());
+    let from_behind = by_method(|path| path.iter().rev().collect());
     // `/user/login` was called and is named: that call is none of `/user/{name}`.
     let mut taken: HashMap<String, HashMap<Vec<String>, BTreeSet<Option<String>>>> = HashMap::new();
     for (it, from) in fixed {
@@ -436,12 +449,15 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
             let methods = called.get(&at);
             methods.is_some_and(|all| method.is_none_or(|method| all.contains(method)))
         } else {
-            starts_one(&from_behind, at.1.iter().rev().collect())
+            let from_its_end = at.1.iter().rev().collect();
+            starts_one(&from_behind, (it.method.as_ref(), from_its_end))
         };
         if is_one {
             let paths = taken.entry(at.0).or_default();
             paths.entry(at.1).or_default().insert(it.method);
-        } else if it.whole || !starts_one(&from_the_start, at.1.iter().collect()) {
+        } else if it.whole
+            || !starts_one(&from_the_start, (it.method.as_ref(), at.1.iter().collect()))
+        {
             left.entry(key(&it, &at.1)).or_insert((it, from));
         }
     }
@@ -487,12 +503,12 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
                     let is_at = |at: usize| {
                         let mut methods = methods.iter();
                         fits(&parts, &path[at..])
-                            && (at < before
-                                || methods.any(|method| {
-                                    it.method.as_ref().is_none_or(|it| it == method)
-                                        && !is_taken(&it.origin, &path[at..], method)
-                                        && !is_taken(origin, path, method)
-                                }))
+                            && methods.any(|method| {
+                                it.method.as_ref().is_none_or(|it| it == method)
+                                    && (at < before
+                                        || !is_taken(&it.origin, &path[at..], method)
+                                            && !is_taken(origin, path, method))
+                            })
                     };
                     // With a slash at its end it is a part from anywhere in a path.
                     let within = it.path.ends_with('/') && (0..before).any(is_at);
@@ -1432,6 +1448,55 @@ mod tests {
                 JS,
                 r#"get("/team/all") + get(`/team/${name}`)"#,
                 "/team/{name}",
+            ),
+            // The method beside a path in a script.
+            (
+                "the argument before it",
+                JS,
+                r#"api("POST", "/api/v2/billing/checkout", { plan })"#,
+                "POST /api/v2/billing/checkout",
+            ),
+            (
+                "the argument after it",
+                JS,
+                r#"api("/api/v2/billing/checkout", "put", { plan })"#,
+                "PUT /api/v2/billing/checkout",
+            ),
+            (
+                "in the options of fetch",
+                JS,
+                "fetch(`/api/v2/keys/${key.id}`, { headers: { a: 1 }, method: 'DELETE' })",
+                "DELETE /api/v2/keys/{id}",
+            ),
+            (
+                "a path that was called with another method",
+                JS,
+                r#"api("DELETE", "/api/v2/me") + api("PATCH", "/api/v2/me")"#,
+                "DELETE /api/v2/me",
+            ),
+            (
+                "a path that others start with, of another method",
+                JS,
+                r#"api("POST", "/api/v2/orders") + api("GET", "/api/v2/orders")"#,
+                "POST /api/v2/orders",
+            ),
+            (
+                "the same with a value in it",
+                JS,
+                "api('DELETE', `/api/v2/orders/${id}`) + api('GET', `/api/v2/orders/${id}`)",
+                "DELETE /api/v2/orders/{id}",
+            ),
+            (
+                "its address in front",
+                JS,
+                r#"api("PATCH", "/me") + api("PUT", "/me")"#,
+                "PUT /me",
+            ),
+            (
+                "the same path by itself in another place",
+                JS,
+                r#"let at = "/api/v2/refund"; api("POST", "/api/v2/refund")"#,
+                "POST /api/v2/refund",
             ),
             // What was called.
             (

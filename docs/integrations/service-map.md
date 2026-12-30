@@ -320,7 +320,9 @@ scripts and in the scripts of pages, forms, and the operations of captured OpenA
 documents, for the hosts in Scope, also for one that the Scope names and no request went
 to yet. Where the site had a GraphQL request, it lists the
 operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
-with its text, the fragments it uses and null for each variable. A path in a script is
+with its text, the fragments it uses and null for each variable. A path in a script has
+its method where the script writes one beside it, as `api('POST', '/x')` and
+`fetch('/x', {method: 'POST'})` do. A path in a script is
 listed at the origin of its page, or at another one, such as `api.example.com`, where
 every request went whose path begins as it does (`/v1` begins as `/v2`). `{id}` is where
 a script puts a value. A row

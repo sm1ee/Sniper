@@ -3750,7 +3750,7 @@ enum ServiceMapCommand {
     Unnamed(ServiceMapUnnamedArgs),
     /// List the endpoints that captured scripts, forms and API descriptions name, or an imported definition, and that no request went to.
     #[command(
-        after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
+        after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A path of a script has a method where the script writes one beside it, as in api('POST', '/x') or fetch('/x', {method: 'POST'}), and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
     )]
     NotCalled(ServiceMapNotCalledArgs),
     /// Get the scripts that the captured ones name and that nobody loaded, and their source maps.
@@ -6444,7 +6444,7 @@ fn service_map_not_called_output_schema() -> Value {
                 "required":["origin","path","named_in_url"],
                 "properties":{
                     "origin":{"type":"string"},
-                    "method":{"type":"string","description":"Absent when only a script names it."},
+                    "method":{"type":"string","description":"Absent when only a script names it, without a method beside the path."},
                     "path":{"type":"string","description":"As it was named, with its query. {id} is where a script puts a value."},
                     "operation":{"type":"string","description":"A GraphQL operation that only a script or an imported file has, such as `mutation ImpersonateUser`."},
                     "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it. Absent for an imported one."},
