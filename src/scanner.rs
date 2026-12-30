@@ -1004,6 +1004,12 @@ fn listed_key<T>(seen: &HashMap<FindingDedupKey, T>, finding: &ScannerFinding) -
         if seen.contains_key(&earlier) {
             return earlier;
         }
+    } else if finding.title == ALG_NONE && finding.detail.ends_with(IN_A_TEXT) {
+        // An earlier version saved this one as High.
+        let scope = std::mem::replace(&mut key.scope, finding.evidence.clone());
+        if !seen.contains_key(&key) {
+            key.scope = scope;
+        }
     }
     key
 }
@@ -2261,9 +2267,11 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
         let mut tokens = tokens.iter();
         tokens.any(|(source, it)| it == token && is_sent(source) == sent)
     };
+    // One for all of them, as it reads the body once.
+    let answer = (record.response.as_ref()).map(|response| Answer::new(record, response));
     for (source, token) in &tokens {
         if is_sent(source) == is_refused || !is_known(token, is_refused) {
-            analyze_jwt(record, findings, source, token);
+            analyze_jwt(record, answer.as_ref(), findings, source, token);
         }
     }
 }
@@ -2425,6 +2433,7 @@ fn decode_jwt_part(part: &str) -> Option<String> {
 
 fn analyze_jwt(
     record: &TransactionRecord,
+    answer: Option<&Answer>,
     findings: &mut Vec<ScannerFinding>,
     source: &str,
     token: &str,
@@ -2453,15 +2462,18 @@ fn analyze_jwt(
     // before it whether the server took the token.
     let is_sent = is_sent(source);
     if jwt_alg == "none" && !(is_sent && unsigned::is_refused(record)) {
-        let (severity, says) = match is_sent {
-            true => (
+        let (severity, says) = if is_sent {
+            (
                 Severity::Low,
                 "Check token of a request with a signed one tells whether the server takes it.",
-            ),
-            false => (
+            )
+        } else if source == "Response body" && !gives_out(record, answer, token) {
+            (Severity::Low, IN_A_TEXT)
+        } else {
+            (
                 Severity::High,
                 "This is a critical vulnerability if the server accepts this token.",
-            ),
+            )
         };
         findings.push(make_finding(
             record,
@@ -2499,7 +2511,25 @@ fn analyze_jwt(
     }
 }
 
+/// Whether an answer hands a token over: it stands alone in its quotes, in a text of JSON
+/// too, and not in one that somebody reads. The example of an RFC is no fault of a server.
+fn gives_out(record: &TransactionRecord, answer: Option<&Answer>, token: &str) -> bool {
+    let (Some(response), Some(answer)) = (&record.response, answer) else {
+        return false;
+    };
+    let body = &response.body_preview;
+    let is_for_a_reader =
+        |at| !javascript_or_css_response(record, response) && answer.is_for_a_reader(at);
+    body.match_indices(token).any(|(at, _)| {
+        let rest = body[at + token.len()..].trim_start_matches('\\');
+        let quote = body[..at].chars().next_back();
+        let is_alone = quote.is_some_and(|it| matches!(it, '"' | '\'') && rest.starts_with(it));
+        is_alone && !is_for_a_reader(at)
+    })
+}
+
 const ALG_NONE: &str = "JWT with alg:none";
+const IN_A_TEXT: &str = "The answer has it in a text, where it can be an example.";
 const NO_EXPIRATION: &str = "JWT without expiration";
 
 fn jwt_alg_from_header(header_json: &str) -> Option<String> {
@@ -10462,6 +10492,120 @@ mod tests {
         assert!(findings
             .iter()
             .any(|finding| finding.title == "JWT with alg:none"));
+    }
+
+    // An RFC, an article and an API description were High, as if the server gave the
+    // token of their example out.
+    #[test]
+    fn an_unsigned_token_is_high_only_where_it_is_given_out() {
+        let token = jwt_token(
+            serde_json::json!({ "alg": "none", "typ": "JWT" }),
+            serde_json::json!({ "sub": "anna", "exp": 4_102_444_800_i64 }),
+        );
+        let token = token.trim_end_matches("signature");
+        let (json, html) = ("application/json", "text/html");
+        let string = |text: String| serde_json::Value::from(text).to_string();
+        let given = format!(r#"{{"access_token":"{token}"}}"#);
+        for (kind, body, expected) in [
+            (json, given.clone(), Severity::High),
+            // In a text of JSON, as an app of one page gets its state.
+            (
+                json,
+                format!(r#"{{"state":{}}}"#, string(given.clone())),
+                Severity::High,
+            ),
+            (
+                html,
+                format!(r#"<input name="token" value="{token}">"#),
+                Severity::High,
+            ),
+            (
+                html,
+                format!("<script>var token='{token}';</script>"),
+                Severity::High,
+            ),
+            (
+                "application/javascript",
+                format!(r#"var token="{token}""#),
+                Severity::High,
+            ),
+            // The example first, and then one that is given out.
+            (
+                html,
+                format!("<p>A token is {token}</p><script>x={given}</script>"),
+                Severity::High,
+            ),
+            (
+                "text/plain",
+                format!("An unsecured JWT, a token such as\n\n     {token}\n"),
+                Severity::Low,
+            ),
+            (
+                html,
+                format!("<p>A forged token:</p><pre>{token}</pre>"),
+                Severity::Low,
+            ),
+            (
+                html,
+                format!("<p>A token: <code>\"{token}\"</code></p>"),
+                Severity::Low,
+            ),
+            (
+                json,
+                format!(r#"{{"id":7,"body":"Change the token to {token} and send it."}}"#),
+                Severity::Low,
+            ),
+            (
+                json,
+                format!(r#"{{"openapi":"3.0.3","token":{{"example":"{token}"}}}}"#),
+                Severity::Low,
+            ),
+            (
+                "text/markdown",
+                format!("The token:\n\n```json\n{given}\n```\n"),
+                Severity::Low,
+            ),
+        ] {
+            let record = make_record(vec![], vec![("content-type", kind)], &body, 200);
+            let found = findings_for_rule(&record, "jwt");
+            let mut told: Vec<_> = found.iter().map(|it| (&*it.title, &it.severity)).collect();
+            told.dedup();
+            assert_eq!(told, [(ALG_NONE, &expected)], "{body}");
+            let is_a_text = found[0].detail.contains("has it in a text");
+            assert_eq!(is_a_text, expected == Severity::Low, "{}", found[0].detail);
+        }
+        let cookie = format!("session={token}; Path=/");
+        let record = make_record(vec![], vec![("set-cookie", &cookie)], "", 200);
+        assert_eq!(
+            findings_for_rule(&record, "jwt")[0].severity,
+            Severity::High
+        );
+    }
+
+    // An earlier version called the example High, and the person has put it away.
+    #[tokio::test]
+    async fn an_example_that_was_hidden_as_high_does_not_come_back_as_low() {
+        let none = serde_json::json!({ "alg": "none" });
+        let token = jwt_token(none, serde_json::json!({ "exp": 4_102_444_800_i64 }));
+        let page = format!("<p>A token: <pre>{token}</pre>");
+        let html = vec![("content-type", "text/html")];
+        let example = make_record(vec![], html, &page, 200);
+        let found = |record: &TransactionRecord| findings_for_rule(record, "jwt").remove(0);
+        let mut earlier = found(&example);
+        (earlier.severity, earlier.hidden) = (Severity::High, true);
+        let store = ScannerStore::from_findings(100, vec![earlier.clone()]);
+        assert!(!store.push(found(&example)).await);
+        // And after a rescan.
+        store.replace_all(vec![earlier, found(&example)]).await;
+        assert_eq!((store.count().await, store.hidden_count().await), (0, 1));
+        // One that is given out is another matter, whichever came first.
+        let store = ScannerStore::new(100);
+        assert!(store.push(found(&example)).await);
+        assert!(
+            store
+                .push(found(&json_of(&format!(r#"{{"token":"{token}"}}"#))))
+                .await
+        );
     }
 
     #[test]

@@ -106,7 +106,8 @@ compared with the earlier ones like it, yours from Replay too:
   for everybody. **Check token…** on the signed request tells. An empty signature is
   listed only where it got the answer of the signed token.
 
-`alg: none` in a token that the server itself gives out is **High**.
+`alg: none` in a token that the server itself gives out is **High**. One in a text, such as
+an article or the example of an API description, is **Low**.
 
 ## Input that comes back unescaped
 
