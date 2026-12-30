@@ -776,6 +776,18 @@ async fn a_saved_sign_in_goes_out_with_its_newest_value() {
         .await
         .unwrap();
 
+    // A link has the old one too, and an app can refuse two that differ.
+    let store = &fixture.state.session().await.store;
+    let mut link = store.get(attack).await.unwrap();
+    link.id = Uuid::new_v4();
+    link.path += &format!("?{ALICE}");
+    let link_id = link.id;
+    store.insert(link).await;
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let mut finding = fixture.finding(link_id, control, shows);
+    finding["title"] = json!("A link reads any order");
+    let link = fixture.add(&token, finding).await.unwrap();
+
     *fixture.toy.alice.lock().unwrap() = ALICE_AGAIN;
     fixture.shop_is(Shop::Open);
     let told = fixture.retest(None, id, "").await.unwrap();
@@ -797,8 +809,14 @@ async fn a_saved_sign_in_goes_out_with_its_newest_value() {
         .into_iter()
         .map(|(.., cookie)| cookie)
         .collect();
-    let attack = format!("{ALICE_AGAIN}; role=admin");
-    assert_eq!(cookies, [&*attack, &*attack, &*attack, ALICE_AGAIN]);
+    let sent = format!("{ALICE_AGAIN}; role=admin");
+    assert_eq!(cookies, [&*sent, &*sent, &*sent, ALICE_AGAIN]);
+
+    let told = fixture.retest(None, link, "").await.unwrap();
+    assert_eq!(
+        (&told["says"], &told["sign_in"]),
+        (&json!("Signed out"), &json!(null))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
