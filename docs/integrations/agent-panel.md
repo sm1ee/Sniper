@@ -234,17 +234,11 @@ Replace rule would change. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. In the browser that is the
 address it goes to, the site of the page it uses, and where a link leads that a click
-or a key would open. A scan, Recon, a check of access and opening a browser show a
+or a key would open. A scan, Recon, a check of a request and opening a browser show a
 card in **Send in Scope** too. So does a link in ego lite that does not say where it
-leads, and if it leads to another site it is not opened. The card of a check of access
-names the hosts, the accounts and how many requests go out in all. Through a cache it
-says how many at most, and that they leave copies of the pages there.
-The card of a check of a change shows the write, whom it goes out as, and the GET that
-tells whether it took effect. The card for ways around a 403 shows the refused request
-and how many requests go out at most, and so does the card for a request as another
-site. The card for a check of inputs shows the request,
-the names of its values and the most requests. The agent can check a GET or HEAD alone.
-The card for guessed parameters shows the request, how many names, and the most requests.
+leads, and if it leads to another site it is not opened. The card of a
+[check](../guides/http-debugging.md#checking-who-else-gets-the-same) shows what goes out,
+as whom, and how many requests it takes at most.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -276,9 +270,8 @@ reads could try to talk it into that.
   Replay tab
 - Hiding a finding
 - A check of a change, which sends a write as another account
-- Trying ways around a 401 or 403, trying a request as another site, and checking
-  the token of a request
-- Checking the inputs of a request, and guessing its parameters
+- The other checks in the menu of a request, but **Check access** only with **Through a
+  cache**
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 

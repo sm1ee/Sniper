@@ -209,35 +209,21 @@ and `says` the same in words. `sent` counts all the requests that went out, and
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
 
-`findings check-inputs --request <id or number>` is **Check inputs…** in the
-[menu of a request](http-debugging.md#checking-the-values-of-a-request). `says` is the
-result, and each of `values` has `came`: `reacts`, with the `finding` if it wrote one,
-`nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
-While OAST is on, a value that can be an address goes out with one at the OAST server
-too. `addresses` names those values and the server, also with `--dry-run`, or says why
-none went out. `tries` names the values that go out as a path, as an
-address that the answer may lead to, or with a line break and a header, the password or
-the code that goes out wrong once, and what is not tried.
+The checks in the menu of a request have commands too. The links say what each one sends
+and what its results mean. `says` is the result in words, and `finding` one that it wrote:
 
-`findings guess-parameters --request <id or number>` is **Guess parameters…** in the
-[same menu](http-debugging.md#guessing-parameters), for a GET or HEAD. `--in headers`
-guesses headers. `values` has the names that did something, and `came` is `changes`,
-`comes_back` or `unclear`. `finding` is the one that lists them.
-
-`access other-site --request <id or number>` is **Try as another site…** in the
-[same menu](http-debugging.md#trying-a-request-as-another-site), for a signed-in GET
-or a WebSocket. `came` is `found`, `not_found` or `unclear`, and `says` is the result.
-`shown_by` is the request that shows it, and `finding` the one that it wrote.
-
-`access change --tab-id <tab-id> --as-another-site` is **Another site** in
-[Check change](http-debugging.md#as-another-site), for a POST that a cookie signs in.
-`goes` of `--dry-run` says how the write goes and what stays behind, and `went` how it
-went. `verdict` is `sent`, and `why` and `changes` say what came of it. It writes no
-finding.
-
-`access token --request <id or number>` is **Check token…** in the
-[same menu](http-debugging.md#checking-the-token-of-a-request), for a GET or HEAD that a
-JWT signs in. It answers with the same fields.
+- [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request) needs
+  `--can-change` for a request that can change data, such as a POST. Each of `values` has
+  `came`: `reacts`, `nothing` or `unclear`. `tries` and `addresses` say what else goes out,
+  what a password in it risks and what is not tried.
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values` has the
+  names that did something, and `came` is `changes`, `comes_back` or `unclear`.
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) and
+  [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` is `found`,
+  `not_found` or `unclear`, and `shown_by` the request that shows it.
+- [`access change --as-another-site`](http-debugging.md#as-another-site) has no `says` and
+  writes no finding. `goes` of `--dry-run` says how the write goes and what stays behind,
+  and `went` how it went. `verdict` is `sent`, and `why` and `changes` say what came of it.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.
