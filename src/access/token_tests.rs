@@ -2350,6 +2350,41 @@ async fn a_retest_tells_a_repair_from_a_token_that_ended() {
     }
 }
 
+/// An older version saves the finding without the name of the signed request, and a
+/// person can delete its row. A token that ended is no repair then either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retest_without_the_signed_request_calls_nothing_gone() {
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    let shop: Shop = |it| match (it.if_signed_or(takes_none), NOW.load(Ordering::SeqCst)) {
+        (Some(_), 0) => data(),
+        (_, 2) => refused(),
+        _ => (StatusCode::FORBIDDEN, r#"{"error":"no"}"#).into_response(),
+    };
+    let bearer = format!("Bearer {}", adas());
+    for is_deleted in [false, true] {
+        NOW.store(0, Ordering::SeqCst);
+        let site = Site::with(shop).await;
+        let sent = [("authorization", &*bearer)];
+        let answer = site.tried(&Method::GET, &sent).await;
+        let mut finding = site.findings().await.remove(0);
+        let signed = finding.check.as_mut().unwrap().signed_id.take().unwrap();
+        let session = &site.app.session;
+        match is_deleted {
+            true => assert_eq!(session.store.delete_ids(&[signed]).await.unwrap(), 1),
+            false => session.scanner.replace_all(vec![finding]).await,
+        }
+        let gone = "It did not show, but the request that tells a repair from the end of \
+                    your sign-in is gone. Run the check on this request again.";
+        let told = site.retested(&answer["finding"]).await;
+        assert_eq!(told["says"], "Still there", "{told}");
+        NOW.store(1, Ordering::SeqCst);
+        assert_eq!(site.retested(&answer["finding"]).await, gone);
+        NOW.store(2, Ordering::SeqCst);
+        let told = site.retested(&answer["finding"]).await;
+        assert_eq!(told["says"], "Signed out", "{told}");
+    }
+}
+
 /// The scan reads these rows too, and says of none that the server made it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scan_says_nothing_of_a_token_that_was_made_here() {

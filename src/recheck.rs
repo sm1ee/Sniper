@@ -25,6 +25,7 @@ use crate::{
         inputs::site_led_to,
         other_site::{self, OTHER_SITE},
         params::is_another_page,
+        token::TOKEN,
     },
     agent::{
         acts::{self, is_as_allowed, Allowed},
@@ -648,6 +649,16 @@ async fn check(
             ));
         }
         signed_out = !shows;
+    } else if reproduced == 0
+        && !signed_out
+        && plan.signed.is_none()
+        && [TOKEN, OTHER_SITE].contains(&&*plan.finding.category)
+    {
+        // The person deleted its row, or an older version saved the finding, which
+        // does not know the field.
+        let why = "It did not show, but the request that tells a repair from the end of \
+                   your sign-in is gone. Run the check on this request again.";
+        return Err(why.to_string());
     }
     // It fails with the attack where the server is down, or where the session has
     // ended and the app has another answer for that than 401.

@@ -1603,6 +1603,28 @@ async fn a_start_after_a_crash_lists_no_origin_of_the_check() {
     assert_eq!(site.app.listed_after_a_crash("CORS").await.len(), 1);
 }
 
+/// An older version saves the finding without the name of the person's own request.
+/// A session that ended is no repair then either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retest_without_the_own_request_calls_nothing_gone() {
+    let site = Site::with(|it| match it.later && it.is_in() {
+        true => (StatusCode::FORBIDDEN, r#"{"error":"no"}"#).into_response(),
+        false => me(it, true),
+    })
+    .await;
+    site.tried("/api/me", &[("cookie", ADA)], Some(NONE)).await;
+    let mut finding = site.findings().await.remove(0);
+    let id = finding.id;
+    assert!(finding.check.as_mut().unwrap().signed_id.take().is_some());
+    site.app.session.scanner.replace_all(vec![finding]).await;
+    let told = site.retested(id).await;
+    assert_eq!(told["says"], "Still there", "{told}");
+    site.later.store(true, Ordering::SeqCst);
+    let gone = "It did not show, but the request that tells a repair from the end of \
+                your sign-in is gone. Run the check on this request again.";
+    assert_eq!(site.retested(id).await, gone);
+}
+
 /// What HTTP says of a cookie can come later than the finding.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finding_has_what_is_known_of_the_cookie_now() {
