@@ -441,7 +441,7 @@ indica: el que no es texto ni una imagen, un sonido o una fuente tipográfica, e
 que pasa de 5 MB y aquel del que un informe no muestra nada. **Save as HAR with
 sign-ins** lo guarda todo tal como se capturó. Ninguno de los dos incluye los
 túneles CONNECT ni los mensajes de un WebSocket. Desde la CLI, indica los
-números de HTTP o usa los filtros de `capture http list`:
+números de fila de HTTP o usa los filtros de `capture http list`:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 \
@@ -676,9 +676,9 @@ y la UI muestra esa misma pestaña. Cada envío añade una nueva fila al histori
 Un cuerpo que no sea texto, como un archivo en una subida multipart, se muestra
 con un carácter por byte en Replay e Intercept, igual que la vista Raw de Burp.
 Cambia `filename="a.png"` en su sitio y todos los bytes que no toques se enviarán
-tal cual. **Import cURL**, en una pestaña Replay vacía y en el menú de la petición,
-lee formularios `-F`. No lee archivos locales, así que cualquier parte dada como
-`@file` o `<file` queda vacía.
+tal cual. **Import cURL**, que está en Replay cuando no hay pestañas y en el menú
+de la petición, lee formularios `-F`. No lee archivos locales, así que cualquier
+parte dada como `@file` o `<file` queda vacía.
 
 El texto en un juego de caracteres que nombra `Content-Type`, como
 `text/plain; charset=euc-kr`, se muestra como texto en Replay, Intercept, el
@@ -929,8 +929,8 @@ de los campos añadidos:
 - **Changed**: la lectura tiene justo el valor que escribiste en lugar de otro:
   `role: "member" → "admin"`.
 - **Unchanged**: el campo tiene el valor que tenía, y la lectura muestra otro
-  valor nuevo de la escritura, o es, en la cuenta que la envía, la página del
-  mismo objeto que cambia el PUT o PATCH.
+  valor nuevo de la escritura, o es la página del mismo objeto que cambia el PUT
+  o PATCH, leída con la cuenta que envía la escritura.
 - **Unclear**: la lectura no muestra el campo, o no muestra nada más de la
   escritura; el servidor lo convirtió en otro valor; o tu valor ya estaba ahí
   antes, o solo lo tiene algo nuevo.
@@ -954,9 +954,9 @@ Está disponible para un POST autenticado con una cookie.
 **La escritura sale una vez, y lo que cambia permanece.** Lleva las cookies que
 un navegador envía desde allí, el `Origin` de otro sitio, o `null` si es un
 formulario, y ningún `Referer`. La query y el cuerpo salen como los escribiste,
-también con un token anti-CSRF. El JSON sale como `text/plain`, y las cabeceras
-propias de la aplicación no se envían. **Un servidor que solo lee JSON ve
-entonces un cuerpo vacío, y puede tomar el borrado de uno por el borrado de
+incluido un token anti-CSRF si lo hay. El JSON sale como `text/plain`, y las
+cabeceras propias de la aplicación no se envían. **Un servidor que solo lee JSON
+ve entonces un cuerpo vacío, y puede tomar el borrado de uno por el borrado de
 todos.**
 
 No sale nada en estos casos:
@@ -1092,10 +1092,10 @@ sniper-cli access other-site --request 12 --yes
 ### Comprobar el token de una petición
 
 **Check token** indica si un servidor acepta un JWT que nadie firmó. Haz clic
-derecho en un GET o HEAD con un 2xx que se autentica con un JWT, en una cabecera
-o una cookie, y elige **Check ▸ Check token…**. En Replay está en el menú junto
-a **Send**. El host tiene que estar en Scope. El diálogo indica cuántas
-peticiones salen como máximo.
+derecho en un GET o HEAD que recibió un 2xx y se autentica con un JWT, en una
+cabecera o una cookie, y elige **Check ▸ Check token…**. En Replay está en el
+menú junto a **Send**. El host tiene que estar en Scope. El diálogo indica
+cuántas peticiones salen como máximo.
 
 **Check** envía la petición sin cambios, luego sin lo demás que pueda
 autenticarla, y luego sin el token. Después la envía con tokens falsificados, y
@@ -1282,8 +1282,8 @@ petición aparte, no hace nada. Su línea abre la petición en el historial HTTP
   cómo está escapado.
 
 **Findings** tiene un hallazgo Info con todos los nombres de la query y otro con
-los de las cabeceras. Una ejecución posterior que no se detuvo reemplaza el de
-su tipo.
+los de las cabeceras. Una ejecución posterior que no se haya detenido reemplaza
+el de su tipo.
 
 Qué no indica:
 
