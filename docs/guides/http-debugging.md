@@ -506,10 +506,11 @@ shows it, and what the last retest said. On a closed row it takes all of them, u
 100. Values whose name says that they sign in are replaced with `[hidden]`, and so is the
 code of a link that has `reset`, `verify`, `activate`, `confirm` or `password` before it in
 the path, also in `Referer` and `Location`. A code that does not look random is shown, and
-so is that of another link. Where Findings lists a file, a secret, source code, an error,
-a comment or a password form in that response, the report leaves the body out, as it can
-have more passwords, and names the line where the rule knows it. Read the rest before you
-send it to somebody.
+so is that of another link. What is hidden in the request and the response is hidden in
+the title and the text of the finding too, from 8 characters on. Where Findings lists a
+file, a secret, source code, an error, a comment or a password form in that response, the
+report leaves the body out, as it can have more passwords, and names the line where the
+rule knows it. Read the rest before you send it to somebody.
 
 **Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
 your own.

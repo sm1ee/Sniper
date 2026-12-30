@@ -39,6 +39,9 @@ const LEFT_OUT: &str = "[The body is left out: it can have passwords.]";
 const LINE: usize = 400;
 /// Bytes of a request's body, and of a response's on either side of the bug.
 const BODY: usize = 16 * 1024;
+/// Bytes of a value at least that is hidden in the words of a finding too: a PIN or a year
+/// can be another number there.
+const A_VALUE: usize = 8;
 
 #[derive(Deserialize)]
 pub struct ReportQuery {
@@ -101,23 +104,24 @@ async fn markdown(
         None => Vec::new(),
     };
     let title: Vec<_> = finding.title.split_whitespace().collect();
-    let title = without_tags(&hide(title.join(" "), 0, &titles).await);
+    let mut title = hide(title.join(" "), 0, &titles).await;
+    let mut detail = hide(finding.detail.clone(), 0, &titles).await;
     let path = hide(inputs::without(&finding.path, &secrets), 0, &titles).await;
     let host = host_without_default_port(&finding.host, &finding.scheme);
-    let mut head = format!(
-        "# {title}\n\nSeverity: {:?} · Host: {host} · Path: {}\n",
+    let mut place_of_it = format!(
+        "Severity: {:?} · Host: {host} · Path: {}\n",
         finding.severity,
         code(&cut_line(&path, 0)),
     );
     if !finding.also_at.is_empty() {
         let also = hide(finding.also_at.join("\n"), 0, &titles).await;
         let also: Vec<_> = also.lines().map(|at| code(&cut_line(at, 0))).collect();
-        head += &format!("\nAlso at: {}\n", also.join(", "));
+        place_of_it += &format!("\nAlso at: {}\n", also.join(", "));
     }
-    let [summary, impact, fix] = parts(&hide(finding.detail.clone(), 0, &titles).await);
-    head += &section("Summary", &summary);
 
-    let mut rest = String::new();
+    let (mut steps, mut rest) = (String::new(), String::new());
+    // What is hidden in the request and in its answer.
+    let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
     if let Some(mut record) = record {
         // What the site answered, not what a rule made of it.
         let was = record.original_response.take();
@@ -143,9 +147,10 @@ async fn markdown(
         inputs::hide(&mut record, &secrets);
         let (mut text, start) = message(&record, true).unwrap_or_default();
         keep_around(&mut text, start, start);
-        let request = hide(text, start, &titles).await;
+        let request = hide(text.clone(), start, &titles).await;
+        hidden.extend(zeroed(&text, &request));
         let host = host_without_default_port(&record.host, &record.scheme);
-        head += &format!(
+        steps = format!(
             "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`:\n\n{}",
             record.scheme,
             fenced(&request),
@@ -167,6 +172,35 @@ async fn markdown(
             let is_left_out = start < text.len()
                 && (scanner::can_have_passwords(finding)
                     || also.iter().any(scanner::is_of_all_of_an_answer));
+            let was_at = place(&text, line.unwrap_or(1), finding);
+            // Of all of a body: its first line can say what a table has.
+            let secrets = scanner::named(&text[start..]);
+            hidden.extend(
+                secrets
+                    .iter()
+                    .map(|it| text[start..][it.clone()].to_string()),
+            );
+            let at = keep_around(&mut text, start, was_at);
+            let [from, to] = [text[start..].starts_with(CUT), text.ends_with(CUT)].map(|is_cut| {
+                if is_cut {
+                    CUT.len_utf8()
+                } else {
+                    0
+                }
+            });
+            let kept = start + from..text.len() - to;
+            // As it was, or `hide` takes away the name that a value has.
+            let mut shown = hide(text.clone(), start, &titles).await.into_bytes();
+            for secret in secrets {
+                let place = |it: usize| (start + it + at).saturating_sub(was_at);
+                let from = place(secret.start).max(kept.start);
+                let to = place(secret.end).min(kept.end);
+                if from < to {
+                    shown[from..to].fill(0);
+                }
+            }
+            let shown = String::from_utf8(shown).expect("whole letters");
+            hidden.extend(zeroed(&text, &shown));
             let shown = if is_left_out {
                 let above = text[..start].matches('\n').count();
                 // Nothing else leads to it, so none that was only looked for.
@@ -175,38 +209,11 @@ async fn markdown(
                     shows += &format!(" in line {} of its body", line - above);
                 }
                 shows += &format!(" ({size} bytes)");
-                text.truncate(start);
-                let head = hide(text, start, &titles).await;
-                format!("{}\n\n{LEFT_OUT}", beside(&head, head.len(), 0))
+                format!("{}\n\n{LEFT_OUT}", beside(&shown[..start], start, 0))
+            } else if finding.outlives_rescan() {
+                around(&shown, at)
             } else {
-                let was_at = place(&text, line.unwrap_or(1), finding);
-                // Of all of a body: its first line can say what a table has.
-                let secrets = scanner::named(&text[start..]);
-                let at = keep_around(&mut text, start, was_at);
-                let [from, to] =
-                    [text[start..].starts_with(CUT), text.ends_with(CUT)].map(|is_cut| {
-                        if is_cut {
-                            CUT.len_utf8()
-                        } else {
-                            0
-                        }
-                    });
-                let kept = start + from..text.len() - to;
-                // As it was, or `hide` takes away the name that a value has.
-                let mut shown = hide(text, start, &titles).await.into_bytes();
-                for secret in secrets {
-                    let place = |it: usize| (start + it + at).saturating_sub(was_at);
-                    let from = place(secret.start).max(kept.start);
-                    let to = place(secret.end).min(kept.end);
-                    if from < to {
-                        shown[from..to].fill(0);
-                    }
-                }
-                let shown = String::from_utf8(shown).expect("whole letters");
-                match finding.outlives_rescan() {
-                    true => around(&shown, at),
-                    false => beside(&shown, start, at),
-                }
+                beside(&shown, start, at)
             };
             rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
         }
@@ -215,6 +222,18 @@ async fn markdown(
         let at = last.at.format("%Y-%m-%d %H:%M");
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }
+    // Who writes a finding names the token that they have read. A longer value first, or
+    // the end of it stays.
+    hidden.retain(|it| it.len() >= A_VALUE);
+    hidden.sort_unstable_by_key(|it| std::cmp::Reverse(it.len()));
+    for value in &hidden {
+        title = title.replace(value, "\0");
+        detail = detail.replace(value, "\0");
+    }
+    let [summary, impact, fix] = parts(&detail);
+    let mut head = format!("# {}\n\n{place_of_it}", without_tags(&title));
+    head += &section("Summary", &summary);
+    head += &steps;
     rest += &section("Impact", &impact);
     rest += &section("Fix", &fix);
     let is_hidden = |text: &&String| text.contains('\0') || text.contains("[hidden]");
@@ -222,6 +241,19 @@ async fn markdown(
         head += "\nValues whose name says that they sign in are replaced with `[hidden]`.\n";
     }
     printable(&(head + &rest))
+}
+
+/// The parts of a text that are zeros in what is shown of it.
+fn zeroed(text: &str, shown: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for part in shown.as_bytes().chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+        if part[0] == 0 {
+            parts.push(text[at..at + part.len()].to_string());
+        }
+        at += part.len();
+    }
+    parts
 }
 
 fn section(name: &str, text: &str) -> String {
@@ -874,6 +906,54 @@ Check the owner.
                 assert!(report.contains(&shown), "{shown}: {report}");
             }
             assert!(!report.contains("[hidden]"), "{report}");
+        }
+    }
+
+    // `[hidden]` in the request and the token of somebody else in the summary above it.
+    #[tokio::test]
+    async fn the_words_of_a_finding_show_nothing_that_its_messages_hide() {
+        let (own, bobs) = ("Xq7Lm2Vt9Rk4Wz8N", "b0b5T0k3nQ7xL9mVr2Kd");
+        let password = "Gr33n-Kettle-77";
+        let answer = serde_json::json!({ "id": 2, "owner": "someone@example.com",
+            "access_token": bobs, "password": password, "pin": "48213" });
+        let page = |kind: &str, body: String| message(&[("content-type", kind)], body.as_bytes());
+        let ordinary = page("application/json", answer.to_string());
+        // Its body is left out.
+        let settings = format!("APP_ENV=prod\nDB_PASSWORD={password}\nAPI_TOKEN={bobs}\n");
+        let of_a_file = page("text/plain", settings);
+        let shown = format!(r#"{{"access_token":"{bobs}","secret":"{password}"}}"#);
+        let shown = page("application/json", shown);
+        for (path, response, is_left_out) in [
+            ("/api/users/2", ordinary, true),
+            ("/.env", of_a_file, true),
+            ("/api/users/2/keys", shown, false),
+        ] {
+            let (state, session) = fixture().await;
+            let cookie = format!("session={own}");
+            let request = message(&[("host", "shop.example.com"), ("cookie", &cookie)], b"");
+            let id = found(&session, (request, Some(response)), |it| {
+                it.path = path.into();
+                it.title = format!("Anna reads the token {bobs}");
+                it.detail = format!(
+                    "With {own} she gets `{bobs}` of someone@example.com, 비밀번호는 {password}입니다.\n\n\
+                     Impact: {bobs} signs in as Ben, whose pin is 48213.\n\nFix: end {bobs}."
+                );
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            for value in [own, bobs, password] {
+                assert!(!report.contains(value), "{path}, {value}: {report}");
+            }
+            for shown in [
+                "# Anna reads the token [hidden]\n",
+                "With [hidden] she gets `[hidden]` of someone@example.com, 비밀번호는 [hidden]입니다.",
+                "## Impact\n\n[hidden] signs in as Ben, whose pin is 48213.\n",
+                "## Fix\n\nend [hidden].\n",
+                "Values whose name says that they sign in are replaced with `[hidden]`.",
+            ] {
+                assert!(report.contains(shown), "{path}, {shown}: {report}");
+            }
+            assert_eq!(report.contains(LEFT_OUT), is_left_out, "{path}: {report}");
         }
     }
 
