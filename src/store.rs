@@ -288,9 +288,13 @@ pub struct TransactionStore {
     // Saved-data cursors expire when the underlying store is reconstructed.
     saved_cursor_generation: Uuid,
     inner: Arc<RwLock<StoreInner>>,
-    /// Inserts share it until the journal has their row, so that those that come
-    /// together are written together. Whatever else changes the store has it alone.
+    /// Inserts and updates share it until the journal has their row, so that those
+    /// that come together are written together. Whatever else changes the store has
+    /// it alone.
     insert_lock: Arc<RwLock<()>>,
+    /// An update holds the one that its ID names. Those of one row go one after the
+    /// other, as each reads the row first, and no more than these are in memory.
+    updates: [AsyncMutex<()>; 16],
     /// Held while a row gets its number and its place in the journal. It is what
     /// the next row waits for, as memory has them in the same order.
     last_insert: AsyncMutex<Option<Listed>>,
@@ -325,6 +329,9 @@ pub struct TransactionStore {
     max_entries: Option<usize>,
     next_sequence: AtomicU64,
     next_event_sequence: AtomicU64,
+    /// Held while an event gets its number and goes out: whoever follows them
+    /// skips one with a lower number than the last.
+    event_order: Mutex<()>,
     /// See `client_answers`.
     client_answers: AtomicU64,
     #[cfg(test)]
@@ -1642,6 +1649,7 @@ impl TransactionStore {
             saved_cursor_generation: Uuid::new_v4(),
             inner: Arc::new(RwLock::new(inner)),
             insert_lock: Arc::new(RwLock::new(())),
+            updates: Default::default(),
             last_insert: AsyncMutex::new(None),
             events,
             retention_events,
@@ -1666,6 +1674,7 @@ impl TransactionStore {
             next_event_sequence: AtomicU64::new(
                 max_seq.max(latest_event_sequence).saturating_add(1),
             ),
+            event_order: Mutex::new(()),
             client_answers: AtomicU64::new(0),
             #[cfg(test)]
             before_transaction_event_hook: Mutex::new(None),
@@ -4736,7 +4745,10 @@ impl TransactionStore {
         update: impl FnOnce(&mut TransactionRecord),
         require_journal_append: bool,
     ) -> io::Result<Option<TransactionSummary>> {
-        let _mutation_guard = self.insert_lock.write().await;
+        let _update_guard = self.updates[id.as_u128() as usize % self.updates.len()]
+            .lock()
+            .await;
+        let _insert_guard = self.insert_lock.read().await;
         let mut updated_record = {
             let inner = self.inner.read().await;
             let Some(index) = inner.index_of(&id) else {
@@ -5386,6 +5398,7 @@ impl TransactionStore {
                 hook();
             }
         }
+        let _order = self.event_order.lock().unwrap_or_else(|it| it.into_inner());
         let event = TransactionEvent {
             event_sequence: self.next_event_sequence.fetch_add(1, Ordering::Relaxed),
             summary,
@@ -11504,6 +11517,99 @@ pub(crate) mod tests {
         let listed: Vec<_> = listed.iter().map(|row| (row.sequence, row.id)).collect();
         assert_eq!(written, listed);
         assert!(written.is_sorted());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The end of each answer that was passed on as it came is an update, and each
+    // of them had the store alone until its line was written.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn updates_of_several_rows_are_written_together() {
+        let dir = std::env::temp_dir().join(format!("sniper-updates-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        let mut ids = Vec::new();
+        for at in 0..12_u128 {
+            let mut row = test_record("example.com");
+            row.id = Uuid::from_u128(at + 1);
+            ids.push(row.id);
+            store.insert(row).await;
+        }
+        watch_syncs(&journal);
+        // The writer cannot end what it does now until this goes.
+        let busy = WATCHED_SYNCS.lock().unwrap();
+        let changed = Arc::new(AtomicU64::new(0));
+        let mut updates = tokio::task::JoinSet::new();
+        for &id in &ids {
+            let (store, changed) = (Arc::clone(&store), Arc::clone(&changed));
+            updates.spawn(async move {
+                let update = |row: &mut TransactionRecord| {
+                    row.status = Some(204);
+                    changed.fetch_add(1, Ordering::Relaxed);
+                };
+                store.update_record_durable(id, update).await
+            });
+        }
+        let limit = Instant::now() + std::time::Duration::from_secs(30);
+        while changed.load(Ordering::Relaxed) < 12 && Instant::now() < limit {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let shown = store.snapshot(None).await;
+        assert!(shown.iter().all(|row| row.status != Some(204)));
+        drop(busy);
+        while let Some(update) = updates.join_next().await {
+            assert!(update.unwrap().unwrap().is_some());
+        }
+        let writes = watched_syncs(&journal).writes;
+        assert!(writes <= 2, "{writes} writes for 12 updates");
+        let shown = store.snapshot(None).await;
+        assert!(shown.iter().all(|row| row.status == Some(204)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // They share the store with the other rows, and each reads the row before it
+    // changes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn updates_of_one_row_lose_none_of_each_other() {
+        let dir = std::env::temp_dir().join(format!("sniper-one-row-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        let mut events = store.subscribe();
+        let row = test_record("example.com");
+        store.insert(row.clone()).await;
+        let mut updates = tokio::task::JoinSet::new();
+        for at in 0..100 {
+            let store = Arc::clone(&store);
+            updates.spawn(async move {
+                store.insert(test_record("example.com")).await;
+                let note = |row: &mut TransactionRecord| row.notes.push(at.to_string());
+                store.update_record_durable(row.id, note).await.unwrap();
+            });
+        }
+        while let Some(update) = updates.join_next().await {
+            update.unwrap();
+        }
+        let shown = store.get(row.id).await.unwrap();
+        assert_eq!(shown.notes.len(), row.notes.len() + 100);
+        // The last line is the row as memory has it.
+        let written = fs::read_to_string(&journal).unwrap();
+        let last = written.lines().rfind(|line| line.contains("\"update\""));
+        let last: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+        assert_eq!(last["record"]["notes"], serde_json::json!(shown.notes));
+        // Whoever follows them skips what has a lower number.
+        let told: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| event.event_sequence)
+            .collect();
+        assert_eq!(told.len(), 201);
+        assert!(told.is_sorted());
         let _ = fs::remove_dir_all(dir);
     }
 
