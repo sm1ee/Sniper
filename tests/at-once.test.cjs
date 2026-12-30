@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const { answerLabel, ask, frame, open, resultLine } = require("../web/at-once.js");
+const { answerLabel, ask, finding, frame, open, resultLine } = require("../web/at-once.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -31,7 +31,11 @@ class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "", value: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
   append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  // As in a page, what is taken out has no focus any more, also where it comes back.
+  replaceChildren(...nodes) {
+    if (this.children.includes(Node.focused)) Node.focused = null;
+    this.children = nodes;
+  }
   setAttribute(name, value) { this[name] = value; }
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
@@ -42,7 +46,7 @@ class Node {
 const none = { looks: [], others: [] };
 
 function dialog(what, answer, preview = none) {
-  const it = { asked: [], opened: [], closes: 0, runs: [], previews: [] };
+  const it = { asked: [], opened: [], closes: 0, runs: [], previews: [], found: [] };
   it.ready = open({
     document: { createElement: (tag) => new Node(tag), get activeElement() { return Node.focused; } },
     sessionId: () => "s1",
@@ -68,6 +72,7 @@ function dialog(what, answer, preview = none) {
       return () => { it.closes += 1; onClose(); };
     },
     openRow: (id) => it.opened.push(id),
+    askForFinding: (...asked) => it.found.push(asked),
   }, what);
   [it.times] = it.page.all("input");
   [it.look] = it.page.all("select");
@@ -78,7 +83,7 @@ function dialog(what, answer, preview = none) {
   return it;
 }
 
-const one = { requests: [{ request: { method: "POST" } }], summary: "POST http://shop.example.com/redeem" };
+const one = { requests: [{ request: { method: "POST", path: "/redeem" } }], summary: "POST http://shop.example.com/redeem" };
 const answers = [{ status: 200, count: 18, transaction_ids: ["r1", "r2"] }, { status: null, error: "It hung up", count: 2, transaction_ids: [] }];
 const result = { asked: 20, together: 20, answered_early: 0, over: ["HTTP/1.1"], answers };
 
@@ -124,7 +129,7 @@ test("a look that fits by its address goes with the requests, and its result com
   assert.deepEqual(it.asked, [["/api/access/at-once", { session_id: "s1", requests: one.requests, copies: 10, look: "r9" }]]);
   assert.equal(it.says().textContent, "10 of 10 gave 200. balance: 100 → -500. 20 sent at the same moment over HTTP/1.1.");
   assert.deepEqual(it.page.all("button").map((button) => button.textContent),
-    ["18 × 200", "2 × no answer", "Look 1 · 200", "Look 2 · 200", "Look 3 · no answer", "Close", "Send"]);
+    ["18 × 200", "2 × no answer", "Look 1 · 200", "Look 2 · 200", "Look 3 · no answer", "Add finding…", "Close", "Send"]);
   assert.deepEqual([it.button("Look 3 · no answer").disabled, it.button("Look 3 · no answer").title], [true, "It hung up"]);
   it.button("Look 2 · 200").listeners.click();
   assert.deepEqual(it.opened, ["l2"]);
@@ -135,6 +140,41 @@ test("a look that fits by its address goes with the requests, and its result com
   assert.equal(it.says().textContent, "");
   await it.submit();
   assert.deepEqual(it.asked[1], ["/api/replay/at-once", { session_id: "s1", requests: one.requests, copies: 10 }]);
+});
+
+// How often is right is the person's to know, so it is no verdict and has no severity.
+test("what came of it can be a finding, about an answer that was no refusal", async () => {
+  const says = "2 of 20 gave 200, 18 gave 409. balance: 100 → 80.";
+  const kinds = [{ status: 409, count: 18, transaction_ids: ["r1"] }, { status: 200, count: 2, transaction_ids: ["r2", "r3"] }];
+  const raced = { ...result, says, answers: kinds, look: { ...looked.look, sent: [{ request: "l1", number: 11, status: 200 }, { request: "l2", number: 12, status: 200 }] } };
+  let given = raced;
+  const it = dialog(one, () => ({ ok: true, json: async () => given }), { looks: [wallet], others: [] });
+  await it.ready;
+  assert.equal(it.button("Add finding…"), undefined);
+  await it.submit();
+  const footer = () => it.page.all("footer")[0].children.map((button) => button.textContent);
+  // On the right it would move Send to where Stop was.
+  assert.deepEqual(footer(), ["Add finding…", "Close", "Send"]);
+  it.button("Add finding…").listeners.click();
+  assert.deepEqual([it.closes, it.found], [1, [["r2", {
+    title: "POST http://shop.example.com/redeem sent 20 times at the same moment: 2 get 200",
+    note: `${says}\n20 sent at the same moment over HTTP/1.1.\nLooks: #11, #12.`,
+  }]]]);
+
+  given = { asked: 0, over: [], answers: [{ status: null, error: "It hung up", count: 1, transaction_ids: [] }] };
+  await it.submit();
+  assert.deepEqual(footer(), ["Close", "Send"], "it is about no request");
+  given = { says: "Not sent: the owner's GET answers 401.", look: { verdict: "not_sent", sent: [] } };
+  await it.submit();
+  assert.deepEqual(footer(), ["Close", "Send"]);
+
+  // Without a look, and where all are refused.
+  const group = ["/pay?step=2", "/ship", "/ship"].map((path) => ({ request: { method: "POST", path } }));
+  const refused = { ...result, asked: 3, together: 2, not_sent: 1, answers: [{ status: 403, count: 1, transaction_ids: ["r1"] }] };
+  assert.deepEqual(finding(refused, { requests: group, summary: "The 3 tabs of “checkout”, each once." }), ["r1", {
+    title: "2 requests at the same moment: 1 gets 403",
+    note: "Requests: POST /pay, POST /ship.\n2 of 3 sent at the same moment over HTTP/1.1. 1 was not sent.\nAnswers: 1 × 403.",
+  }]);
 });
 
 test("where no address fits nothing is looked at by itself, and with nothing to look at there is no field", async () => {
@@ -189,7 +229,7 @@ test("Return in the number sends again and again", async () => {
 
 test("each tab of a group goes once, and Stop leaves the window with what came by then", async () => {
   let done;
-  const it = dialog({ requests: [{}, {}, {}], summary: "The 3 tabs" }, () => new Promise((answer) => { done = answer; }));
+  const it = dialog({ requests: Array(3).fill(one.requests[0]), summary: "The 3 tabs" }, () => new Promise((answer) => { done = answer; }));
   it.stopped = () => done({ ok: true, json: async () => ({ asked: 3, together: 3, answered_early: 0, over: ["HTTP/1.1"], stopped: 1, answers: [{ status: 200, count: 2, transaction_ids: ["r1", "r2"] }] }) });
   assert.equal(it.times, undefined);
   await it.submit();

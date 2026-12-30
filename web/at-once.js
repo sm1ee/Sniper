@@ -27,6 +27,24 @@
   const answerLabel = ({ count, status }) => `${count} × ${status ?? "no answer"}`;
   const lookLabel = ({ number, path, operation, owner }) => [`#${number} ${operation || path}`, owner].filter(Boolean).join(" · ");
 
+  // What a finding of it is about and says, for the person to change: how often is
+  // right is theirs to know. Nothing where no request was answered.
+  function finding(result, { requests, summary }) {
+    const { says, answers = [], asked, not_sent: left = 0, look } = result, sent = asked - left;
+    const came = answers.filter(({ status, transaction_ids: rows }) => status && rows.length);
+    const kind = came.find(({ status }) => status >= 200 && status < 300) || came[0];
+    if (!kind) return null;
+    const paths = new Set(requests.map(({ request }) => `${request.method} ${request.path.split("?")[0]}`));
+    const looks = (look?.sent || []).filter((row) => row.number).map((row) => `#${row.number}`);
+    return [kind.transaction_ids[0], {
+      title: `${requests.length === 1 ? `${summary} sent ${sent} times` : `${sent} requests`} at the same moment: ${kind.count} ${kind.count === 1 ? "gets" : "get"} ${kind.status}`,
+      note: [
+        requests.length > 1 && `Requests: ${[...paths].join(", ")}.`, says, resultLine(result),
+        !says && `Answers: ${answers.map(answerLabel).join(", ")}.`, looks.length && `Looks: ${looks.join(", ")}.`,
+      ].filter(Boolean).join("\n"),
+    }];
+  }
+
   // An empty dialog of Replay, and what its parts are made with.
   function frame(document, title) {
     const element = (tag, className, text) => {
@@ -199,13 +217,14 @@
       }
       const mine = sending = new AbortController(), from = app.document.activeElement;
       cancel.textContent = "Stop";
+      footer.replaceChildren(cancel, send);
       // What had the focus is off until the end.
       cancel.focus();
       draw();
       const body = { session_id: session, requests, copies, ...(look.value && { look: look.value }) };
       const path = look.value ? "/api/access/at-once" : "/api/replay/at-once";
       run = ask(app, { path, body, signal: mine.signal, says, planned: count() + (look.value ? LOOKS : 0) });
-      let shown;
+      let shown, found;
       try {
         const response = await run.answer;
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send them. Try again.");
@@ -215,6 +234,7 @@
           line: [seen, over && resultLine(result)].filter(Boolean).join(" "),
           warns: looked?.verdict === "not_sent", kinds, looks: looked?.sent,
         };
+        found = finding(result, { requests, summary });
       } catch (error) {
         shown = { line: error.message, warns: true };
       }
@@ -222,6 +242,11 @@
       sending = run = null;
       draw(shown);
       cancel.textContent = "Close";
+      // On their left, or Send would stand where Stop was.
+      if (found) footer.replaceChildren(button("secondary-action", "Add finding…", () => {
+        close();
+        app.askForFinding(...found);
+      }), cancel, send);
       // Off while it went, the number or Send lost the focus.
       from?.focus();
     });
@@ -231,7 +256,7 @@
     return offerLooks();
   }
 
-  const api = { MOST, answerLabel, ask, frame, lookLabel, open, resultLine };
+  const api = { MOST, answerLabel, ask, finding, frame, lookLabel, open, resultLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAtOnce = api;
 })(typeof window !== "undefined" ? window : globalThis);
