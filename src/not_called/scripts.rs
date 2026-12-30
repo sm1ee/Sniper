@@ -373,8 +373,10 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>, cu
     let name = regex(
         &NAME,
         // Next.js has the whole name of some, one after the other, in front.
+        // The boundary is of ASCII alone: with one of Unicode the regex crate goes on
+        // ten times as slow from the first letter that is not, in the whole script.
         &format!(
-            r"(?<of>{WORD})(?:\.p\s*\+\s*|\.u\s*=\s*(?:function\s*\(\s*{WORD}\s*\)|\(?\s*{WORD}\s*\)?\s*=>)\s*(?:\{{\s*(?://[^\n]*\s*)*return\b)?\s*(?<whole>(?:{WORD}\s*===\s*{WORD}\s*\?\s*{TEXT}\s*:\s*)*))(?<name>(?:{part}\s*\+\s*)+{TEXT})\s*(?<more>\+?)"
+            r"(?<of>{WORD})(?:\.p\s*\+\s*|\.u\s*=\s*(?:function\s*\(\s*{WORD}\s*\)|\(?\s*{WORD}\s*\)?\s*=>)\s*(?:\{{\s*(?://[^\n]*\s*)*return(?-u:\b))?\s*(?<whole>(?:{WORD}\s*===\s*{WORD}\s*\?\s*{TEXT}\s*:\s*)*))(?<name>(?:{part}\s*\+\s*)+{TEXT})\s*(?<more>\+?)"
         ),
     );
     let part = regex(
@@ -1116,6 +1118,13 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
                 PACK,
                 r#"!function(){n.u=function(e){return"js/"+({36:"admin-overview",633:"billing"}[e]||e)+"."+{36:"d84819f0",127:"978d0861",633:"f9ed709f"}[e]+".js"}}(),function(){n.miniCssF=function(e){return"css/"+({36:"admin-overview"}[e]||e)+"."+{36:"bab9a2e5"}[e]+".css"}}(),function(){n.p="/shop/"}()"#,
                 "/shop/js/admin-overview.d84819f0.js /shop/js/127.978d0861.js /shop/js/billing.f9ed709f.js",
+            ),
+            (
+                "behind and before letters that are not ASCII",
+                PACK,
+                r#"t("Lädt …");n.u=function(e){// é
+return"js/"+{36:"d84819f0"}[e]+".js"};n.p="/shop/";t("é")"#,
+                "/shop/js/d84819f0.js",
             ),
             (
                 "its number as the minifier writes it, below the page",
