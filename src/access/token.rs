@@ -8,7 +8,9 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::{Arc, LazyLock},
 };
@@ -113,8 +115,11 @@ fn cookie(pair: &str) -> (String, &str) {
 
 /// Each header of a request, and then each cookie: its place, as `who` has it, the
 /// name of the header and the value.
-fn places(headers: &[HeaderRecord]) -> Vec<(String, &str, &str)> {
-    let (cookies, others): (Vec<_>, Vec<_>) = headers.iter().partition(|it| is_cookie(it));
+fn places<'a>(
+    headers: impl IntoIterator<Item = &'a HeaderRecord>,
+) -> Vec<(String, &'a str, &'a str)> {
+    let headers = headers.into_iter();
+    let (cookies, others): (Vec<_>, Vec<_>) = headers.partition(|it| is_cookie(it));
     let others = others.into_iter().map(|it| {
         let name = it.name.trim();
         (format!("{name} header"), name, &*it.value)
@@ -238,14 +243,34 @@ impl Token {
     }
 }
 
-/// Whether a request has a token that a check can try, for the menu of its row.
+/// Whether a request has a token that a check can try, for the menu of its row:
+/// whether `Token::all` has something of it.
 pub(crate) fn has_one(headers: &[HeaderRecord]) -> bool {
-    // Most rows are out here.
-    let (all, shared) = match headers.iter().any(|it| it.value.contains("eyJ")) {
-        true => Token::all(headers),
-        false => return false,
-    };
-    !(all.is_empty() && shared.is_empty())
+    thread_local! {
+        /// The headers that were read last, as a hash, and the answer. A start asks for
+        /// each row, and one client sends the same token with all of its requests.
+        static LAST: Cell<(u64, bool)> = const { Cell::new((0, false)) };
+    }
+    let may_be = |value: &str| value.contains("eyJ");
+    let headers: Vec<_> = headers.iter().filter(|it| may_be(&it.value)).collect();
+    if headers.is_empty() {
+        return false;
+    }
+    let mut asked = DefaultHasher::new();
+    let names = headers.iter().map(|it| (&it.name, &it.value));
+    names.for_each(|it| it.hash(&mut asked));
+    let asked = asked.finish();
+    let (last, had_one) = LAST.get();
+    if last == asked {
+        return had_one;
+    }
+    let mut places = places(headers).into_iter();
+    let has_one = places.any(|(place, header, value)| {
+        let is_one = |it: Token| !it.renews(&place);
+        may_be(value) && signs_in(header, value) && Token::all_in(value).any(is_one)
+    });
+    LAST.set((asked, has_one));
+    has_one
 }
 
 // ── What nobody signed ──

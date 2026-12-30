@@ -2460,3 +2460,67 @@ fn a_secret_is_no_text_to_know_an_answer_by() {
         assert_eq!(found.as_deref(), text, "{lacks}");
     }
 }
+
+/// The menu of a row asks `has_one`, which reads less than the check does and keeps the
+/// last answer: both must say the same of each request, whatever was asked before it.
+#[test]
+fn a_row_says_that_it_has_a_token_as_the_check_finds_it() {
+    let token = adas();
+    let refresh = signed(json!({ "alg": "HS256", "typ": "refresh" }), claims(), KEY);
+    let unread = format!("eyJub3QganNvbg.eyJub3QganNvbg.{}", "a".repeat(43));
+    let rows: Vec<(Vec<(&str, String)>, bool)> = vec![
+        (vec![], false),
+        (vec![("Authorization", format!("Bearer {token}"))], true),
+        (
+            vec![("authorization", format!("Bearer {token}.x.y"))],
+            false,
+        ),
+        (vec![("Authorization", format!("Bearer {unread}"))], false),
+        (vec![("Authorization", format!("Bearer {refresh}"))], false),
+        (vec![("Cookie", format!("{SID}; at={token}"))], true),
+        (
+            vec![("Cookie", format!("{SID}; refresh_token={token}"))],
+            false,
+        ),
+        (
+            vec![
+                ("Cookie", SID.to_string()),
+                ("cookie", format!("at={token}")),
+            ],
+            true,
+        ),
+        // It stands beside a secret, so the check tries none and says why.
+        (
+            vec![("Cookie", format!("at={token}|{SID}3f9a8b7c6d5e4f3a2b1c"))],
+            true,
+        ),
+        (vec![("Accept", format!("text/{token}"))], false),
+        (
+            vec![
+                ("Accept", format!("text/{token}")),
+                ("X-Token", token.clone()),
+            ],
+            true,
+        ),
+    ];
+    let rows = rows.into_iter().map(|(headers, expected)| {
+        let headers = headers.into_iter().map(|(name, value)| HeaderRecord {
+            name: name.to_string(),
+            value,
+        });
+        (headers.collect::<Vec<_>>(), expected)
+    });
+    let rows: Vec<_> = rows.collect();
+    for (before, _) in &rows {
+        for (headers, expected) in &rows {
+            has_one(before);
+            let (all, shared) = Token::all(headers);
+            assert_eq!(
+                !(all.is_empty() && shared.is_empty()),
+                *expected,
+                "{headers:?}"
+            );
+            assert_eq!(has_one(headers), *expected, "{headers:?} after {before:?}");
+        }
+    }
+}
