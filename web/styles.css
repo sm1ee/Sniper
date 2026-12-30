@@ -11704,6 +11704,12 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 /* Beside the detail the list is about 600px wide in a 1440px window; at the
    640px every table keeps elsewhere, its last column sat out of sight. */
 .scan-shell .mini-table { min-width: 480px; }
+/* The form beside it leaves less than that here. The last column goes, which the
+   details have too: the sources, the tags, the time a request took. */
+@container workspace (max-width: 720px) {
+  .scan-shell .recon-table:not(.access-table) { min-width: 0; }
+  .recon-table:not(.access-table) tr > :last-child:not(:only-child) { display: none; }
+}
 /* Access: the endpoints over the two responses of the one that is open. */
 .access-shell { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .access-shell > .panel-toolbar { flex: 0 0 auto; flex-wrap: wrap; gap: 6px 12px; }

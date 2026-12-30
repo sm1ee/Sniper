@@ -136,6 +136,19 @@ test("an open inspector hides only the panes it covers, and the Map's packets ha
   assert.match(hiding[0].selectors[0], /^\.lower-workbench:has\(> \.inspector-column\):not\(\.inspector-collapsed\)/);
 });
 
+const narrowed = (selector, width) => [...css.matchAll(/@container workspace \(max-width: (\d+)px\) \{([^@]*?\n)\}/g)]
+  .filter(([, max]) => width <= Number(max)).flatMap(([, , block]) => [...block.matchAll(/([^{}]+)\{([^{}]*)\}/g)])
+  .filter(([, selectors]) => selectors.includes(selector)).map(([, selectors, body]) => [selectors, body]);
+
+test("a list of Scan leaves its last column out where the form beside it takes the room", () => {
+  const [[, body], [gone, hides]] = narrowed(".recon-table:not(.access-table)", 720);
+  assert.match(body, /min-width: 0/);
+  assert.match(gone, /tr > :last-child:not\(:only-child\)/, "an empty list keeps its line");
+  assert.match(hides, /display: none/);
+  // Beside the form there is what is left of it: 480, which all its columns need.
+  assert.ok(721 - Math.max(230, 721 * 0.27) - 1 >= 480);
+});
+
 test("the count of HTTP is not cut in a narrow centre, where the filters have no names", () => {
   assert.match(css, /\.filter-short \{ display: none; \}\s*@container workspace \(max-width: 1100px\) \{\s*\.filter-names \{ display: none; \}\s*\.filter-short \{ display: inline; \}/);
 });
