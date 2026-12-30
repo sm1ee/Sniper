@@ -2310,6 +2310,36 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
     told.join(" ")
 }
 
+// The number of a row is that of its session, and a check can run in another one.
+#[tokio::test]
+async fn a_newer_sign_in_is_named_with_its_session() {
+    let (app, place) = (App::new(), "https://shop.example.com");
+    let (home, other) = (app.session("a").await, app.session("b").await);
+    let of = |cookies: &str| {
+        let mut record = row("https://shop.example.com/api/me", &[], 200, &[]);
+        record.request.headers = headers(&[("Cookie", cookies)]);
+        record
+    };
+    app.save(&home, "ada", of("session=1f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"))
+        .await
+        .unwrap();
+    let says = |session: Arc<SessionContext>| {
+        let state = app.state.clone();
+        async move { newer_one(&state, &session, "ada", place).await }
+    };
+    assert_eq!(says(home.clone()).await, None);
+    let newer = of("session=2f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let id = newer.id;
+    home.store.insert(newer).await;
+    let number = home.store.get(id).await.unwrap().sequence;
+    let has = format!("a newer sign-in in #{number}: if it is ada's, update ada");
+    assert_eq!(says(home).await, Some(format!("HTTP has {has}")));
+    assert_eq!(
+        says(other).await,
+        Some(format!("HTTP of its session has {has}"))
+    );
+}
+
 // Each that asks whose a request is, by all that can become of a sign-in. A
 // request that goes out as somebody else and an owner who is not are the two that
 // must never be; "-" leaves it as it was captured.
