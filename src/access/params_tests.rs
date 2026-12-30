@@ -1205,8 +1205,8 @@ struct Cached {
     caches: usize,
     /// The captured request, which has a session or none.
     has_a_session: bool,
-    /// The page is there for whoever is signed in alone.
-    is_private: bool,
+    /// The header without which the page is not there.
+    needs: Option<&'static str>,
     told: &'static str,
     /// What is said of the header, without the numbers of the rows.
     found: &'static [&'static str],
@@ -1226,6 +1226,9 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
     fn path(it: &Asked) -> Option<String> {
         Some(it.uri.path().to_string())
     }
+    fn device(it: &Asked) -> Option<String> {
+        Some(format!("{} {:?}", it.uri, it.headers.get("x-device-id")))
+    }
     let x_cache = [("x-cache", "MISS"), ("x-cache", "HIT")];
     let of = |what, key, told, found| Cached {
         what,
@@ -1235,7 +1238,7 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
         after: 1,
         caches: 1,
         has_a_session: true,
-        is_private: false,
+        needs: None,
         told,
         found,
     };
@@ -1287,7 +1290,7 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             &[BACK],
         ),
         Cached {
-            is_private: true,
+            needs: Some("cookie"),
             ..of("a page for a session", address, "1 name found.", &[KEPT])
         },
         of("nothing is kept", |_| None, "1 name found.", &[BACK]),
@@ -1329,6 +1332,13 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             caches: 3,
             ..of("three in turn, by the address", address, "1 name found.", &[BACK])
         },
+        // Whoever comes for the first time has no device yet.
+        of("by the address and the device", device, "1 name found.", &[KEPT]),
+        // Others have another device, and get a page of their own.
+        Cached {
+            needs: Some("x-device-id"),
+            ..of("a page for a device", device, "1 name found.", &[BACK])
+        },
         // Nothing says that there is a cache.
         Cached {
             says: [("server", "nginx"), ("server", "nginx")],
@@ -1336,9 +1346,13 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
         },
     ];
     let app = serve(|_| page(SHOES)).await;
-    let own = [("cache-control", "no-cache"), ("cookie", ADA)];
+    let own = [
+        ("x-device-id", "3f1c9a70-5c1e-4b0c-9a51-0a4f7a1f2b11"),
+        ("cache-control", "no-cache"),
+        ("cookie", ADA),
+    ];
     let signed_in = app.walk("/welcome", &own).await;
-    let signed_out = app.walk("/welcome", &own[..1]).await;
+    let signed_out = app.walk("/welcome", &own[1..2]).await;
     for case in cases {
         let Cached {
             what,
@@ -1348,7 +1362,7 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             after,
             caches,
             has_a_session,
-            is_private,
+            needs,
             ..
         } = case;
         let id = if has_a_session { signed_in } else { signed_out };
@@ -1364,7 +1378,7 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             let mut headers: Vec<_> = asked.headers.keys().map(|it| it.to_string()).collect();
             headers.sort();
             log.lock().unwrap().push((asked.uri.to_string(), headers));
-            let is_out = is_private && !asked.headers.contains_key("cookie");
+            let is_out = needs.is_some_and(|it| !asked.headers.contains_key(it));
             let value = asked.has(header).filter(|_| !is_out).unwrap_or_default();
             let mut kept = store.lock().unwrap();
             // It asks the app where the client says so.

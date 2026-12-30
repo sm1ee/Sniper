@@ -30,7 +30,9 @@ use super::{
         a_second, can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again,
         warns, without, Answer, Asker, Ended, Secret, IT_ANSWERS, MOVES,
     },
-    number_of, random_name, session_load_error, wait_for, with_why,
+    number_of,
+    other_site::OF_A_BROWSER,
+    random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
@@ -1072,7 +1074,8 @@ impl Run {
 
     /// Whether a cache gives a page with the value of a header to others. The header goes to
     /// an address that nobody else asks for, as each guess does, and then the same address
-    /// is asked for without it and signed out: a value that comes back there was kept.
+    /// is asked for without it, signed out and by what every browser sends alone: a value that
+    /// comes back there was kept for others.
     async fn ask_the_cache(&mut self) -> Result<(), Ended> {
         let captured = self.asker.captured.iter();
         let is_there = captured.chain([&self.base]).any(|it| cache_of(it).0);
@@ -1089,6 +1092,11 @@ impl Run {
         let (sender, place) = (&self.asker.sender, &self.plan.place);
         let request = &mut others.request;
         put_as(&sender.state, &sender.session, request, None, place).await?;
+        // The app's own headers can name this device, and the cache can keep a page for each.
+        request.headers.retain(|it| {
+            let name = it.name.trim().to_ascii_lowercase();
+            OF_A_BROWSER.contains(&&*name) || name.starts_with("sec-")
+        });
         let is_one = others.request.headers == own.request.headers;
         // Many caches keep nothing of whoever has a session, so what they do for others has
         // not shown yet. Some pages are there for whoever has a session alone.
