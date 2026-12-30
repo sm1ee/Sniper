@@ -19,6 +19,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -127,7 +128,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 
 `findings retest` 再次发送发现项中的请求，并输出结果：`result` 为 `still_there`、`not_reproduced`、`gone`、`control_same` 或 `signed_out`，`says` 用文字说明同一结果。`sent` 是实际发出的全部请求数，`--dry-run` 说明最多会发送多少个。它适用于带有[对照请求](../../integrations/agent-panel.md#checking-a-finding)的发现项。如果请求可能修改数据（如 POST），需要传入 `--once`，并且只发送一次。
 
-请求菜单中的各项检查也有对应的命令。以下链接说明每项检查发送什么，以及结果的含义。`says` 是文字形式的结果，`finding` 是检查写入的发现项：
+请求菜单中的各项检查也有对应的命令。以下链接说明每项检查发送什么，以及结果的含义。如果返回内容中有 `says`，它就是文字形式的结果；`finding` 是检查写入的发现项：
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：如果请求可能修改数据（如 POST），需要传入 `--can-change`。`values` 中每一项都有 `came`：`reacts`、`nothing` 或 `unclear`。`tries` 和 `addresses` 说明还会发送什么、请求中的密码会带来什么风险，以及哪些内容不会尝试。
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。
