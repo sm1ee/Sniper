@@ -30,8 +30,8 @@ function fixture({ frames = FRAMES, connection = {}, fetch } = {}) {
     "websocketRenderedFrameWindow", "websocketFramesShell", "resetWebsocketFrameScroll", "ensureWebsocketFramePositionInView",
     "renderFramePreview", "renderBinaryFrameDetailText", "toHexDumpFromBytes", "base64ToBytes", "escapeHtml", "formatSize", "clamp",
     "copyWebsocketFrame", "showWebsocketConnectionMenu", "showWebsocketHandshakeInHttp", "copyMenuTargetUrl", "createRecordClipboardOwner",
-    "transactionUrlFromSource", "buildUrlFromTarget", "normalizeRepeaterTargetInput", "authorityToTargetState", "defaultHttpPortForScheme", "isDefaultPortForScheme", "joinAuthority", "normalizePortValue", "sessionQueryPath"], {
-    state, els, Uint8Array, TextDecoder, URLSearchParams, fetch, atob: (value) => Buffer.from(value, "base64").toString("latin1"),
+    "transactionUrlFromSource", "buildUrlFromTarget", "normalizeRepeaterTargetInput", "authorityToTargetState", "defaultHttpPortForScheme", "isDefaultPortForScheme", "joinAuthority", "stripIpv6Brackets", "normalizePortValue", "sessionQueryPath"], {
+    state, els, Uint8Array, TextDecoder, URL, URLSearchParams, fetch, atob: (value) => Buffer.from(value, "base64").toString("latin1"),
     WEBSOCKET_MAX_LOADED_FRAMES: 5000, WEBSOCKET_FRAME_ROW_HEIGHT: 25, WEBSOCKET_MAX_RENDERED_FRAME_ROWS: 20, WEBSOCKET_FRAME_BUFFER_ROWS: 5,
     WEBSOCKET_FRAME_ROW_PREVIEW_CHARS: 160, measuredWebsocketFrameRowHeight: 0, foundWebsocketFrames: {},
     currentSessionId: () => state.activeSession.id, hideFrameDetail() { state.selectedFrameIdx = null; opened.push("closed"); },
@@ -121,6 +121,11 @@ test("the row of a connection has a menu: Replay, its row in HTTP, its URL", asy
   assert.deepEqual(f.jumped, ["http-9"]);
   url();
   assert.deepEqual(f.copied, ["wss://example.com/live"]);
+  // One that is not encrypted has port 80, and got 443.
+  Object.assign(f.state.websocketSessions[0], { scheme: "http", host: "example.com:80" });
+  f.context.showWebsocketConnectionMenu({ preventDefault() {}, stopPropagation() {} }, "ws-1");
+  f.context.items[2][1]();
+  assert.equal(f.copied.at(-1), "ws://example.com/live");
   // HTTP was not recorded, or its row is gone.
   rows.length = 1;
   await http();

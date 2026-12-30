@@ -30859,7 +30859,7 @@ function strictIntegerInRange(value, min, max) {
 }
 
 function defaultHttpPortForScheme(scheme) {
-  return String(scheme || "").toLowerCase() === "http" ? "80" : "443";
+  return ["http", "ws"].includes(String(scheme || "").toLowerCase()) ? "80" : "443";
 }
 
 function normalizeHttpRequestAuthority(authority, scheme = "https") {
