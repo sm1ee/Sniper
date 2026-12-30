@@ -4176,14 +4176,14 @@
       if (query && !origin.origin.toLowerCase().includes(query)) notices.push("Selected origin is outside the origin search. Its inspector remains open.");
       return notices.length ? `<p class="service-map-filter-notice" role="status">${notices.join(" ")}</p>` : "";
     }
-    function endpointCoverageMarkup(matching, loaded, start, hiddenOrigins = 0, hiddenProducts = 0, paths = matching) {
+    function endpointCoverageMarkup(matching, loaded, start, hiddenOrigins = 0, hiddenProducts = 0, paths = matching, cut = "") {
       const hidden = [[loaded - hiddenOrigins - hiddenProducts - paths, "filter"], [hiddenProducts, "product"], [hiddenOrigins, "origin search"]];
       // All of them are in the list below.
-      if (matching <= API_PAGE_SIZE && paths === matching && !hidden.some(([rows]) => rows)) return "";
+      if (matching <= API_PAGE_SIZE && paths === matching && !cut && !hidden.some(([rows]) => rows)) return "";
       return `<p class="service-map-muted service-map-endpoint-counts" role="status">${[
         `${matching > API_PAGE_SIZE ? `${start + 1}–${Math.min(start + API_PAGE_SIZE, matching)} of ` : ""}${matching.toLocaleString()} endpoint${matching === 1 ? "" : "s"}`,
         paths !== matching ? `${paths.toLocaleString()} paths` : "",
-        ...hidden.map(([rows, by]) => rows ? `${rows.toLocaleString()} hidden by ${by}` : ""),
+        ...hidden.map(([rows, by]) => rows ? `${rows.toLocaleString()} hidden by ${by}` : ""), cut,
       ].filter(Boolean).join(" · ")}</p>`;
     }
     // A path that needs a second line breaks after a slash, not inside a word.
@@ -4570,7 +4570,9 @@
       if (state.snapshot) state.page = Math.min(state.page, pages - 1);
       const start = state.page * API_PAGE_SIZE;
       if (!state.pageAnchor && units[start]) state.pageAnchor = endpointIdentity(units[start].members[0]);
-      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog", loaded.length)}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
+      const { stopped_by, limits } = state.snapshot?.snapshot || {};
+      const cut = leftOut({ stopped_by: array(stopped_by).filter((it) => ["endpoints_limit", "origins_limit", "path_limit"].includes(it)), limits });
+      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog", loaded.length)}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length, cut)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
         // An origin once, above its rows, and again at the top of a page.
         const { origin } = unit.members[0].origin;
         return `${origin === shown[at - 1]?.members[0].origin.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(origin)}">${escape(origin)}</h4>`}${endpointUnitMarkup(unit)}`;

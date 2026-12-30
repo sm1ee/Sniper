@@ -213,6 +213,18 @@ test('loaded-filter zero results never imply server omissions or exhaustive inve
   assert.equal(f.els.status.textContent, status); assert.match(status, /900 omitted/); assert.equal(f.requests.length, 1);
 });
 
+// Its list ended at the limit, and only the Limits of the other tab said so.
+test('a list of endpoints that a limit cut off says so', async () => {
+  const limits = { endpoints_per_origin: 500, endpoints: 2000 }, few = [endpoint('/a', 'GET')];
+  const f = fixture();
+  await f.load(snapshot([origin(A, few)], { complete: false, stopped_by: ['redirects_limit', 'endpoints_limit'], limits }));
+  assert.match(f.els.catalog.innerHTML, />1 endpoint · some paths left out \(at most 500 a site, 2,000 in all\)</);
+  f.controller.selectOrigin(A);
+  assert.doesNotMatch(f.els.detail.innerHTML, /left out/, 'it is not known of which site they are');
+  await f.load(snapshot([origin(A, few)], { complete: false, stopped_by: ['redirects_limit'], limits }));
+  assert.doesNotMatch(f.els.catalog.innerHTML, /left out/);
+});
+
 test('disappearing selected method stays selected as explicit empty filter after refresh', async () => {
   const f = fixture(); await f.load(snapshot([origin(A, [endpoint('/custom', 'get')])])); f.filter('method', 'get');
   await f.load(snapshot([origin(A, [endpoint('/custom', 'GET')])]));
