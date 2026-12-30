@@ -28,7 +28,7 @@ function fixture(rules = [rule()], pending = false) {
   const requests = [], toasts = [];
   const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'matchReplaceRulePlace', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
-    'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'loadMatchReplaceRules', 'jsonArray',
+    'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'rulesWithTheOneShown', 'loadMatchReplaceRules', 'jsonArray',
     'followMatchReplaceChange', 'readMatchReplaceRules',
     ...helpers.filter(name => appSource.includes(`function ${name}(`))], {
     state, els, TextEncoder, workspaceStateGeneration: 0,
@@ -198,6 +198,31 @@ test('a rule for one address shows whether it is on, and its switch saves that',
   g.respond(1, [{ ...on, conditional_enabled: false }, note]); await tick();
   assert.deepEqual(plain(g.state.matchReplaceSavedRules.map(g.c.matchReplaceRuleActivity)), [false, true]);
   assert.equal(g.state.matchReplaceDirty, false);
+});
+
+// Half of another rule went into force with the one that was saved.
+test('Save is about the rule on screen, and what is typed in another one stays unsaved', async () => {
+  const f = fixture([rule(), rule({ id: 'rule-b', search: 'b.example.com' })]);
+  const button = f.els.saveMatchReplaceRuleButton;
+  const show = (id) => { f.state.selectedMatchReplaceRuleId = id; f.c.renderMatchReplaceRules(); f.c.updateMatchReplaceSaveState(); };
+  const save = () => f.c.saveMatchReplaceRules(f.c.rulesWithTheOneShown());
+  f.edit('Replace', 'half');
+  show('rule-b');
+  assert.equal(button.hidden, true, 'nothing of this rule is unsaved');
+  f.edit('Replace', 'whole');
+  assert.equal(await save(), true);
+  assert.deepEqual(f.requests.at(-1).body.rules.map((it) => it.replace), ['replacement.example.com', 'whole']);
+  assert.deepEqual(plain(f.state.matchReplaceRules.map((it) => [it.replace, f.c.matchReplaceRuleUnsaved(it)])), [['half', true], ['whole', false]]);
+  // A new one is saved alone too, and the other one by its own Save.
+  f.c.createNewMatchReplaceRule(); f.edit('Search', 'new.example.com');
+  assert.equal(await save(), true);
+  assert.deepEqual(f.requests.at(-1).body.rules.map((it) => it.search).sort(), ['b.example.com', 'new.example.com', rule().search].sort());
+  assert.equal(f.requests.at(-1).body.rules.some((it) => it.replace === 'half'), false);
+  show('rule-a');
+  assert.equal(button.hidden, false);
+  assert.equal(await save(), true);
+  assert.equal(f.requests.at(-1).body.rules.find((it) => it.id === 'rule-a').replace, 'half');
+  assert.equal(f.state.matchReplaceDirty, false);
 });
 
 test('late load cannot overwrite a new annotation draft', async () => {

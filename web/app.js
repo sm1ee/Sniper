@@ -2740,7 +2740,7 @@ function bindEvents() {
   });
   onClickWithProgress(els.saveMatchReplaceRuleButton, () => {
     syncMatchReplaceEditor();
-    return saveMatchReplaceRules()
+    return saveMatchReplaceRules(rulesWithTheOneShown())
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
       .catch((error) => { console.error(error); showToast(error?.message || "Could not save the rule.", "error"); });
   }, updateMatchReplaceSaveState);
@@ -9889,7 +9889,6 @@ async function saveMatchReplaceRules(options = {}) {
   const draftVersion = state.matchReplaceDraftVersion || 0;
   const submittedRules = JSON.stringify(state.matchReplaceRules);
   const payload = matchReplaceRulesPayload(JSON.parse(options.rules ? JSON.stringify(options.rules) : submittedRules));
-  const before = state.matchReplaceSavedRules;
   const write = beginMatchReplaceWrite(payload);
   try {
     const response = await fetch(sessionWritePath("/api/match-replace", sessionId, options), {
@@ -9903,7 +9902,7 @@ async function saveMatchReplaceRules(options = {}) {
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
     if (options.rules) {
-      putRuleEditsOnTop(state.matchReplaceRules, before, rules);
+      putRuleEditsOnTop(state.matchReplaceRules, options.rules, rules);
       renderMatchReplaceRules();
       return true;
     }
@@ -23988,8 +23987,16 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
     .some((field) => (previous[field] ?? null) !== (current[field] ?? null));
 }
 
-// Save is there while something is unsaved, and on once the rule on screen has
-// a search term; a rule without one matches nothing. Unsaved rows are marked.
+// Save is about the rule on screen: half of another one would run at once. With
+// nothing else unsaved, the whole list says the same.
+function rulesWithTheOneShown() {
+  const { matchReplaceRules: rules, matchReplaceSavedRules: saved, selectedMatchReplaceRuleId: shown } = state;
+  if (!rules.some((rule) => rule.id !== shown && matchReplaceRuleUnsaved(rule))) return {};
+  return { rules: rules.map((rule) => rule.id === shown ? rule : saved.find((it) => it.id === rule.id)).filter(Boolean) };
+}
+
+// Save is there while the rule on screen is unsaved, and on once it has a search
+// term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
   const addsHeader = selected && matchReplaceRuleAddsHeader(selected);
@@ -23997,7 +24004,7 @@ function updateMatchReplaceSaveState() {
   els.matchReplaceReplace.placeholder = addsHeader ? "X-Test: 1" : "bar.example.com";
   const ready = selected?.search
     || (addsHeader && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
-  const dirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  const dirty = !!selected && matchReplaceRuleUnsaved(selected);
   els.saveMatchReplaceRuleButton.hidden = !dirty;
   els.saveMatchReplaceRuleButton.disabled = !ready || !dirty;
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
