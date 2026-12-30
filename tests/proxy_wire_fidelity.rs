@@ -1053,6 +1053,7 @@ async fn an_edited_response_goes_out_with_the_words_beside_its_status() {
     for (status, words, line) in [
         (200, Some("Very Fine"), "HTTP/1.1 200 Very Fine"),
         (201, Some("Made"), "HTTP/1.1 201 Made"),
+        (777, Some("Lucky"), "HTTP/1.1 777 Lucky"),
         (200, Some(""), "HTTP/1.1 200 "),
         // Who says nothing of them, as an older sniper-cli.
         (200, None, "HTTP/1.1 200 Very Fine"),
