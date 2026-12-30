@@ -324,7 +324,7 @@ async fn the_scripts_that_a_script_names_are_got_once() {
     assert_eq!(fixture.named().await, named);
 
     let got = fixture.get(None).await.unwrap();
-    assert_eq!(got["says"], "2 scripts read, 2 endpoints more");
+    assert_eq!(got["says"], "2 scripts read, 2 endpoints more.");
     let seen = fixture.seen();
     let lines = ["GET /assets/admin.js?v=2", "GET /assets/billing.js"];
     assert_eq!(fixture.lines(), lines);
@@ -372,7 +372,7 @@ async fn a_list_with_no_room_is_not_said_to_be_all() {
     let many = (0..2_001).map(|it| format!(r#"get("/api/{}/list");"#, word(it)));
     let many = many.collect::<String>() + r#"import("./admin.js")"#;
     fixture.capture(&many).await;
-    let says = "1 script read, 0 endpoints more. Not all endpoints are listed";
+    let says = "1 script read, 0 endpoints more. Not all endpoints are listed.";
     assert_eq!(fixture.says().await, says);
 }
 
@@ -599,7 +599,7 @@ async fn the_agent_gets_them_after_one_card() {
         (title, detail)
     };
     let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
-    assert_eq!(got.unwrap()["says"], "2 scripts read, 2 endpoints more");
+    assert_eq!(got.unwrap()["says"], "2 scripts read, 2 endpoints more.");
     assert_eq!(title, format!("Get 2 scripts from {}?", fixture.shop));
     let whom = "Signed in as the captured requests were, but not at another origin";
     assert_eq!(
@@ -757,7 +757,7 @@ async fn the_card_says_how_many_are_maps() {
         (title, detail)
     };
     let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
-    let says = "1 script read, 1 endpoint more. No source maps are there";
+    let says = "1 script read, 1 endpoint more. No source maps are there.";
     assert_eq!(got.unwrap()["says"], says);
     let what = "1 script and 1 source map";
     assert_eq!(title, format!("Get {what} from {}?", fixture.shop));

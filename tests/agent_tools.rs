@@ -5244,7 +5244,7 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
     );
     let help = json!({ "operation": "capture.http.annotate" });
     let help = tools.call("action_help", help).await.unwrap();
-    assert!(help.contains("The captured request, by its ID"), "{help}");
+    assert!(help.contains("A captured request, by its number"), "{help}");
     // The id of a template is a name, and may be digits alone.
     let template = json!({ "operation": "templates.get", "input": { "id": "77" } });
     let error = tools.call("action", template).await.unwrap_err();
