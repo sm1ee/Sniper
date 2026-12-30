@@ -1711,6 +1711,8 @@ function bindEvents() {
     }, 60);
   });
   els.searchInput.addEventListener("keydown", (event) => {
+    // With a text in it the first Esc clears the field, as the browser does.
+    if (event.key === "Escape" && !event.isComposing && !els.searchInput.value) setHistorySince("");
     if (event.key === "Enter") {
       clearTimeout(_searchDebounce);
       // Nothing was found for this text: the bodies are what is left to search.
@@ -40138,7 +40140,10 @@ document.addEventListener("click", onMoreMenuClick, true);
 // Esc puts a list's details away as their × does, when nothing nearer takes it.
 // Read before the menus are, which close on the same key.
 function onDetailEscape(event) {
-  if (event.key !== "Escape" || event.isComposing || getActiveModalAction() || isEditableTarget(event.target)) return;
+  if (event.key !== "Escape" || event.isComposing || getActiveModalAction()) return;
+  // A button of the screen has no use for the key, unless its menu is open.
+  const button = event.target.closest?.(".workspace button:not([aria-haspopup][aria-expanded='true'])");
+  if (!button && isEditableTarget(event.target)) return;
   const drawn = (element) => element.getClientRects().length > 0;
   if (Array.from(document.querySelectorAll(".context-menu")).some(drawn)) return;
   const close = Array.from(document.querySelectorAll("[data-detail-close]")).find(drawn);

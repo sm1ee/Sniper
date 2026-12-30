@@ -113,6 +113,15 @@ test("the key starts anew from now, in HTTP history alone", () => {
   assert.match(appSource, /\["mod\+e", "New from now"\]/);
 });
 
-test("Escape takes the chip away as its × does", () => {
+test("Escape takes the chip away as its × does, also in the search field once that is empty", () => {
+  const start = appSource.indexOf('els.searchInput.addEventListener("keydown"');
+  let press; const set = [], els = { searchInput: { value: "abc", addEventListener: (_type, listener) => { press = listener; } } };
+  vm.runInNewContext(appSource.slice(start, appSource.indexOf("\n  });\n", start) + 6), { els, setHistorySince: value => set.push(value) });
+  press({ key: "Escape" });
+  assert.deepEqual(set, [], "the field is cleared first");
+  els.searchInput.value = "";
+  press({ key: "Escape", isComposing: true });
+  press({ key: "Escape" });
+  assert.deepEqual(set, [""]);
   assert.match(html, /<button id="historySinceClear" type="button" data-detail-close /);
 });
