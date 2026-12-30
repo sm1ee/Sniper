@@ -1061,7 +1061,7 @@ pub(crate) async fn newest(state: &AppState, name: &str, place: &str) -> Answer<
 
 /// What a check says where a request looks signed out that went out as `name`: which one
 /// Update would take. Nothing tells for sure that it is of the same account, so nothing
-/// takes it by itself.
+/// takes it by itself. One that another name has or had is not.
 pub(crate) async fn newer_one(
     state: &AppState,
     session: &SessionContext,
@@ -1078,7 +1078,13 @@ pub(crate) async fn newer_one(
     let newer = old.newer_in(&home.store).await?;
     let new = identity(&by_client(&newer).headers);
     let has_ended = |it: &Pair| ends(it).is_some_and(|at| at <= Utc::now());
-    let is_help = new != identity(&old.headers) && !new.iter().any(has_ended);
+    let is_anothers = {
+        let saved = state.sign_ins.saved();
+        let others = each(&saved).filter(|(_, it)| it.name != name);
+        let mut hosts = others.flat_map(|(_, it)| &it.hosts);
+        hosts.any(|it| it.host == place && new.is_subset(&it.values()))
+    };
+    let is_help = new != identity(&old.headers) && !is_anothers && !new.iter().any(has_ended);
     let number = newer.sequence;
     is_help.then(|| {
         format!("{its} has a newer sign-in in #{number}: if it is {name}'s, update {name}")

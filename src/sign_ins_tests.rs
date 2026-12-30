@@ -2393,11 +2393,25 @@ async fn a_newer_sign_in_is_named_with_its_session() {
     home.store.insert(newer).await;
     let number = home.store.get(id).await.unwrap().sequence;
     let has = format!("a newer sign-in in #{number}: if it is ada's, update ada");
-    assert_eq!(says(home).await, Some(format!("HTTP has {has}")));
+    assert_eq!(says(home.clone()).await, Some(format!("HTTP has {has}")));
     assert_eq!(
         says(other).await,
         Some(format!("HTTP of its session has {has}"))
     );
+
+    // It is known whose that one is, and Update takes none of somebody else.
+    let bobs = home.store.get(id).await.unwrap();
+    let sign_ins = &app.state.sign_ins;
+    sign_ins.save(home.id(), "bob", &bobs).await.unwrap();
+    assert_eq!(says(home.clone()).await, None);
+    assert_eq!(
+        sign_ins.update("ada", None, &home.store).await.unwrap_err(),
+        NOTHING_NEWER
+    );
+    // Also once bob has another one.
+    let another = of("session=3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    sign_ins.save(home.id(), "bob", &another).await.unwrap();
+    assert_eq!(says(home).await, None);
 }
 
 // Each that asks whose a request is, by all that can become of a sign-in. A
