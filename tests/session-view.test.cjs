@@ -196,6 +196,9 @@ test("the window leaves a deleted session without saving into it", async () => {
   assert.equal(f.requests.length, 0, "no draft is flushed into a session that is gone");
   assert.equal(lost, 1, "what is typed on goes into no field of the other session");
   assert.match(f.toasts[0][0], /was deleted/);
+  // The answer to the delete and the event of it both come, in either order.
+  await f.context.showDefaultSessionAfterDelete("a");
+  assert.deepEqual([f.toasts.length, f.reloads.length], [1, 1]);
 });
 
 for (const onScreen of [false, true]) {

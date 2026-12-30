@@ -7140,7 +7140,9 @@ async function refreshSessionFeeds() {
 // Nothing of it is left to save into, so no draft is flushed, and the window
 // shows the session the proxy listener records into.
 async function showDefaultSessionAfterDelete(deletedId) {
-  if (deletedId !== currentSessionId()) return;
+  // The answer to the delete and the event of it both come here, and the second
+  // finds the window on its way.
+  if (deletedId !== currentSessionId() || !state.viewedSessionId) return;
   state.viewedSessionId = null;
   letGoOfKeys(document.querySelector("main.workspace"), document.getElementById("agentPanel"));
   showToast("The session on screen was deleted. Showing the session the proxy records into.", "info", 6000);
