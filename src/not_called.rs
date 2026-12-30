@@ -1953,9 +1953,19 @@ mod tests {
         );
         session.store.replace_all(vec![file.clone()]).await;
         assert_eq!(list().await, [], "nothing says where GraphQL goes");
-        session.store.insert(newest).await;
+        session.store.insert(newest.clone()).await;
         let listed = list().await;
         assert_eq!((listed.len(), listed[0].1), (4, Some(file.id)));
+
+        // The same in a list, as a client that sends several at a time asks for it.
+        let mut in_a_list = answers("", json!([{ "data": null }, schema::tests::shop()]));
+        in_a_list.request.body_preview =
+            json!([{ "query": "{ me }" }, { "query": "{ __schema { types { name } } }" }])
+                .to_string();
+        in_a_list.graphql = graphql::of_record(&in_a_list);
+        let rows = [&newest, &in_a_list].map(Clone::clone).to_vec();
+        session.store.replace_all(rows).await;
+        assert_eq!(names(&list().await), format!("{all}, query owner"));
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }

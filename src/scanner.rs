@@ -6975,6 +6975,9 @@ fn check_info_disclosure(
 }
 
 fn graphql_introspection_value_detected(json: &serde_json::Value) -> bool {
+    if let Some(answers) = json.as_array() {
+        return answers.iter().any(graphql_introspection_value_detected);
+    }
     json.pointer("/data/__schema").is_some_and(|schema| {
         schema["queryType"].is_object()
             || schema["types"]
@@ -12871,6 +12874,12 @@ mod tests {
                 r#"{"data":{"__schema":{"mutationType":{"name":"M"},"types":[{"name":"M"}]}}}"#,
                 1,
             ),
+            // Several questions in one request are answered by a list.
+            (
+                r#"[{"data":{"me":7}},{"data":{"__schema":{"types":[{"name":"A"}]}}}]"#,
+                1,
+            ),
+            (r#"[{"data":{"me":7}},{"data":{"__schema":null}}]"#, 0),
             (r#"{"data":{"__schema":{"types":[]}}}"#, 0),
             (r#"{"data":{"__schema":null}}"#, 0),
             (r#"{"data":{"types":[{"name":"User"}]}}"#, 0),
