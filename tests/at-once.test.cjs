@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const { answerLabel, ask, open, resultLine } = require("../web/at-once.js");
+const { answerLabel, ask, frame, open, resultLine } = require("../web/at-once.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -197,6 +197,20 @@ test("each tab of a group goes once, and closing the dialog ends the send", asyn
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.says().textContent, "Sending…");
+});
+
+test("a click beside the window of a check that runs does not reach what closes it", () => {
+  const { backdrop, body } = frame({ createElement: (tag) => new Node(tag) }, "Check inputs");
+  let busy = null, held = 0;
+  body.querySelector = (selector) => (selector === '[aria-busy="true"]' ? busy : assert.fail(selector));
+  const press = (target) => backdrop.listeners.click?.({ target, stopImmediatePropagation() { held += 1; } });
+  press(backdrop);
+  assert.equal(held, 0);
+  busy = {};
+  press(body);
+  assert.equal(held, 0, "a click in it goes where it went");
+  press(backdrop);
+  assert.equal(held, 1, "what it had found was lost");
 });
 
 test("what the server refuses is said, and can be sent again", async () => {

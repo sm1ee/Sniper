@@ -47,6 +47,10 @@
     header.append(element("h2", "", title));
     form.append(header, body, footer);
     backdrop.append(form);
+    // A run ends by Stop: a stray click closed the window and lost what it had found.
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop && body.querySelector('[aria-busy="true"]')) event.stopImmediatePropagation();
+    });
     // Follows the number of requests in the windows whose requests can write.
     const warning = () => element("span", "recon-warning", " This can change data.");
     return { backdrop, form, body, footer, element, button, warning };
