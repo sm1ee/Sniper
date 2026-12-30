@@ -9681,6 +9681,10 @@ async fn run_sequence(
         begin_session_proxy_operation(&state, &session, payload.expected_active_session_id, None,)
             .await
     );
+    let going = match crate::access::Going::begin(&state, &headers) {
+        Ok(going) => going,
+        Err(response) => return response,
+    };
     let definition = match session.sequence.get_definition(id).await {
         Some(def) => def,
         None => return (StatusCode::NOT_FOUND, "Sequence not found").into_response(),
@@ -9694,9 +9698,12 @@ async fn run_sequence(
     let agent = agent_token(&headers).map(str::to_string);
     // A run is recorded at its end, so it outlives its caller: the requests it
     // had sent would otherwise belong to no run. It sends no further step then,
-    // as Ctrl+C in sniper-cli asks for.
+    // as Ctrl+C in sniper-cli asks for. The Stop of a window has an answer.
     let waits = Arc::new(());
-    let caller = Some(Arc::downgrade(&waits));
+    let caller = Some(sequence::Caller {
+        waits: Arc::downgrade(&waits),
+        going,
+    });
     tokio::spawn(async move {
         let _session_owner = session_owner;
         match sequence::run_sequence(state, session, definition, agent.as_deref(), caller).await {
@@ -34371,6 +34378,130 @@ mod tests {
         let _ = release_tx.send(());
         let response = response_task.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Twenty steps of a second each went on to their end, and nobody could tell
+    // how far they were.
+    #[tokio::test]
+    async fn a_sequence_that_is_stopped_ends_before_its_next_step() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sniper-test-sequence-stop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config = AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let run_id = uuid::Uuid::new_v4();
+
+        // The person stops it while the second request is out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let its = state.clone();
+        let upstream = tokio::spawn(async move {
+            let mut told = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer).await.unwrap();
+                let method = match told.len() {
+                    1 => super::Method::POST,
+                    _ => super::Method::GET,
+                };
+                let run = crate::access::follow(State(its.clone()), method, Path(run_id)).await;
+                told.push(run.map(|it| it.0["sent"].clone()).ok());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                if told.len() == 2 {
+                    return (told, listener);
+                }
+            }
+        });
+
+        let step = |label: &str| SequenceStep {
+            id: uuid::Uuid::new_v4(),
+            label: label.to_string(),
+            request: EditableRequest {
+                scheme: "http".to_string(),
+                host: addr.to_string(),
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            },
+            source_transaction_id: None,
+            http_version: None,
+            target: None,
+            request_text: None,
+            request_parse_error: None,
+            extractions: Vec::new(),
+        };
+        let definition = SequenceDefinition {
+            id: uuid::Uuid::new_v4(),
+            name: "Checkout".to_string(),
+            steps: vec![step("cart"), step("pay"), step("receipt"), step("mail")],
+        };
+        session.sequence.upsert_definition(definition.clone()).await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-sniper-run", run_id.to_string().parse().unwrap());
+        let response = tokio::spawn(super::run_sequence(
+            State(state.clone()),
+            None,
+            headers,
+            Path(definition.id.to_string()),
+            Json(super::SequenceRunPayload {
+                session_id: Some(session.id()),
+                expected_active_session_id: None,
+            }),
+        ));
+        let (told, listener) = tokio::time::timeout(Duration::from_secs(30), upstream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(told, [Some(0.into()), Some(1.into())]);
+        // Kept open, so that a third request would wait for an answer.
+        let response = tokio::time::timeout(Duration::from_secs(30), response)
+            .await
+            .expect("no further step goes out")
+            .unwrap();
+        drop(listener);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let body = body.unwrap();
+        let run: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let seen = run["step_results"].as_array().unwrap().iter();
+        let seen: Vec<_> = seen.map(|it| (&it["status"], &it["error"])).collect();
+        let (ok, none) = (serde_json::json!(200), serde_json::Value::Null);
+        let why = serde_json::json!("Not sent: the run was stopped.");
+        assert_eq!(seen, [(&ok, &none), (&ok, &none), (&none, &why)]);
+        // An older version knows "failed" and not that it was stopped.
+        assert_eq!(
+            (&run["status"], &run["stopped"]),
+            (&"failed".into(), &true.into())
+        );
+
+        let past = session.sequence.list_runs(None).await;
+        assert_eq!(serde_json::json!(past)[0]["stopped"], true);
+        let log = session.event_log.list(None).await;
+        let last = log.iter().find(|it| it.source == "sequence").unwrap();
+        let said = (last.title.as_str(), last.message.as_str());
+        assert_eq!(said, ("Stopped", "Checkout · before step 3 of 4"));
+        assert!(state.runs.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

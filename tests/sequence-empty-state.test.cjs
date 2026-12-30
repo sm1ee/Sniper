@@ -191,10 +191,11 @@ test("nonempty drafts retain escaped request and extraction markup with unchange
   assert.equal(f.el("runSequenceButton").disabled, false);
   assert.equal(f.el("runSequenceButton").textContent, "Run");
   f.state.sequenceRunning = true;
+  f.state.sequenceRun = { sequence: f.state.editingSequence, says: null, isStopping: false };
   f.c.renderSequencePanel();
   assert.equal(f.el("sequenceStepsContainer").innerHTML, markup);
-  assert.equal(f.el("runSequenceButton").disabled, true);
-  assert.equal(f.el("runSequenceButton").textContent, "Running…");
+  assert.equal(f.el("runSequenceButton").disabled, false);
+  assert.equal(f.el("runSequenceButton").textContent, "Stop");
   assert.equal(JSON.stringify(f.state.editingSequence), before);
   assert.equal(f.state.sequenceDirty, false);
   assert.equal(f.state.sequenceDraftVersion, 0);

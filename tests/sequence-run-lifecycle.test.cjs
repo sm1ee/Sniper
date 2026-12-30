@@ -21,6 +21,7 @@ function fixture({ delaySave = false } = {}) {
   const node = () => {
     const classes = new Set();
     return { innerHTML: '', textContent: '', disabled: false, querySelectorAll: () => [],
+      replaceChildren(...parts) { this.parts = parts; }, line() { return this.parts.map(part => part.textContent ?? part).join(''); },
       classList: { toggle: (name, on) => on ? classes.add(name) : classes.delete(name), contains: name => classes.has(name) },
       addEventListener(type, callback) { this[type] = callback; } };
   };
@@ -71,14 +72,14 @@ function fixture({ delaySave = false } = {}) {
   c.renderSequencePanel = (...args) => { renders++; return render(...args); };
   const run = c.runCurrentSequence;
   c.runCurrentSequence = () => { const promise = run(); pending.push(promise); return promise; };
-  const binding = appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(\) => \{[^]*?\n  \}\);/);
+  const binding = appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(event\) => \{[^]*?\n  \}\);/);
   assert.ok(binding, 'Production Run binding exists');
   vm.runInContext(binding[0], c);
   c.renderSequencePanel();
   const button = document.getElementById('runSequenceButton');
   return { c, state, document, container, requests, pending, toasts, button,
     editor: () => cards[0]?.request, renders: () => renders,
-    async start() { assert.equal(button.disabled, false); button.click(); await tick(); },
+    async start() { assert.equal(button.disabled, false); button.click({ detail: 1 }); await tick(); },
     async select(id) { rows.find(row => row.dataset.seqId === id).click({ target: { closest: () => null } }); await tick(); },
     settle(index = 0, outcome = 'success') {
       if (outcome === 'network') requests[index].reject(new Error('Synthetic failure'));
@@ -166,7 +167,7 @@ for (const selection of ['empty B', 'no sequence']) test(`stale cleanup leaves R
 for (const sessionId of ['session-a', 'session-b']) test(`old completion cannot settle a newer run after reset into ${sessionId}`, async () => {
   const f = fixture(); await f.start(); f.resetSequence(sessionId); await f.select('b'); await f.start();
   const editor = f.editor(); editor.focus(); const renders = f.renders(); await f.settle(0);
-  assert.equal(f.state.sequenceRunning, true); assert.equal(f.button.disabled, true); assert.equal(f.button.textContent, 'Running…');
+  assert.equal(f.state.sequenceRunning, true); assert.equal(f.button.disabled, false); assert.equal(f.button.textContent, 'Stop');
   assert.equal(f.renders(), renders); assert.equal(f.editor(), editor); assert.equal(f.document.activeElement, editor);
   assert.equal(f.state.sequenceRunResult, null); await f.settle(1); assert.equal(f.state.sequenceRunning, false);
 });
@@ -181,6 +182,46 @@ for (const transition of ['same session', 'A-B-A']) test(`${transition} reset an
   assert.equal(f.state.sequenceRunning, false); assert.equal(f.button.disabled, false); assert.equal(f.renders(), renders);
   assert.equal(f.editor(), editor); assert.equal(f.document.activeElement, editor); assert.equal(editor.value, 'Fresh unsynced draft');
   assert.equal(f.state.sequenceRunResult.status, 'completed'); assert.equal(f.toasts.length, 0);
+});
+
+const urls = f => f.requests.map(({ url, options }) => `${options.method} ${url}`);
+
+test('a run says how far it is, and its button stops it with the results so far', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(); await f.start();
+  const meta = f.document.getElementById('sequenceRunMeta');
+  assert.deepEqual(urls(f), ['POST /api/sequences/a/run']);
+  assert.equal(f.requests[0].options.headers['x-sniper-run'], 'run-1');
+  assert.deepEqual([f.button.textContent, f.button.disabled, meta.line()], ['Stop', false, '0 of at most 1 requests']);
+  t.mock.timers.tick(500);
+  f.requests[1].resolve({ ok: true, json: async () => ({ sent: 1, waits: false }) }); await tick();
+  assert.equal(meta.line(), '1 of at most 1 requests');
+  // Another sequence on screen: the line says whose run it is.
+  await f.select('b');
+  assert.deepEqual([f.button.textContent, meta.line()], ['Stop', 'Sequence a · 1 of at most 1 requests']);
+  await f.select('a');
+
+  // The second click of a double click on Run.
+  f.button.click({ detail: 2 });
+  assert.deepEqual([f.button.textContent, f.requests.length], ['Stop', 2]);
+  f.button.click({ detail: 1 });
+  assert.deepEqual([f.button.textContent, meta.line()], ['Stopping…', 'Stopping…']);
+  assert.deepEqual(urls(f).slice(1), ['GET /api/access/runs/run-1', 'POST /api/access/runs/run-1']);
+  f.requests[0].resolve({ ok: true, status: 200, json: async () => ({ id: 'r', sequence_id: 'a', status: 'failed', stopped: true,
+    step_results: [{ label: 'Step 1', status: 200 }, { label: 'Step 2', error: 'Not sent: the run was stopped.' }] }) });
+  await f.pending[0];
+  assert.deepEqual([f.state.sequenceRunning, f.button.textContent, f.toasts.length], [false, 'Run', 0]);
+  assert.equal(meta.innerHTML, 'Stopped');
+  assert.match(f.document.getElementById('sequenceRunResultsBody').innerHTML, /Step 1[^]*Step 2[^]*the run was stopped/);
+});
+
+test('Stop while Run still saves sends nothing', async () => {
+  const f = fixture({ delaySave: true }); await f.start();
+  assert.deepEqual([f.button.textContent, f.button.disabled], ['Stop', false]);
+  f.button.click({ detail: 1 });
+  assert.equal(f.button.textContent, 'Stopping…');
+  f.save(true); await f.pending[0];
+  assert.deepEqual([f.requests.length, f.button.textContent, f.toasts.length], [0, 'Run', 0]);
 });
 
 test('preflight parse error releases the control without making save or run requests', async () => {

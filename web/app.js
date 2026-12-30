@@ -993,6 +993,9 @@ const state = {
   sequenceSelectionGeneration: 0,
   sequenceRunGeneration: 0,
   sequenceRunning: false,
+  // The run while `sequenceRunning`: whose it is, its Stop, and the line that
+  // says how far it is.
+  sequenceRun: null,
   sequenceDirty: false,
   sequenceDraftVersion: 0,
   sequenceRunResult: null,
@@ -2900,8 +2903,10 @@ function bindEvents() {
   document.getElementById("addSequenceStepButton").addEventListener("click", addSequenceStep);
   onClickWithProgress(document.getElementById("saveSequenceButton"), () =>
     saveCurrentSequence().catch(handleSequenceActionError));
-  document.getElementById("runSequenceButton").addEventListener("click", () => {
-    runCurrentSequence().catch(handleSequenceActionError);
+  document.getElementById("runSequenceButton").addEventListener("click", (event) => {
+    if (!state.sequenceRunning) runCurrentSequence().catch(handleSequenceActionError);
+    // The second click of a double click on Run is no Stop.
+    else if (event.detail < 2) stopSequenceRun();
   });
   document.addEventListener("keydown", onSequenceListKeydown);
   document.getElementById("sequenceRunResultsBody").addEventListener("click", (event) => {
@@ -26769,6 +26774,7 @@ async function runCurrentSequence() {
     return;
   }
   state.sequenceRunning = true;
+  const run = state.sequenceRun = { sequence: state.editingSequence, says: null, stop: null, isStopping: false };
   renderSequencePanel();
   const runSequenceId = state.editingSequence.id;
   const sessionId = currentSequenceSessionId();
@@ -26787,19 +26793,19 @@ async function runCurrentSequence() {
       return;
     }
     runDraftVersion = state.sequenceDraftVersion || 0;
+    // Stopped while it was saved.
+    if (run.isStopping) return;
 
-    const runBtn = document.getElementById("runSequenceButton");
-    runBtn.disabled = true;
-    runBtn.textContent = "Running…";
-
-    const response = await fetch(`/api/sequences/${runSequenceId}/run`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        session_id: sessionId,
-        expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
-      }),
+    run.says = document.createElement("span");
+    const { answer, stop } = SniperAtOnce.ask(replayDialogHost(), {
+      path: `/api/sequences/${runSequenceId}/run`,
+      body: { session_id: sessionId, expected_active_session_id: expectedActiveSessionIdForWrite(sessionId) },
+      says: run.says,
+      planned: state.editingSequence.steps.length,
     });
+    run.stop = stop;
+    renderSequenceRuns();
+    const response = await answer;
     if (!ownsRun()) return;
     if (!response.ok) {
       const errText = await readApiErrorMessage(response, `Sequence failed (${response.status})`);
@@ -26829,12 +26835,18 @@ async function runCurrentSequence() {
   }
 }
 
+// The step that is out ends first, and the run then comes back with its results.
+function stopSequenceRun() {
+  state.sequenceRun.isStopping = true;
+  state.sequenceRun.stop?.();
+  syncSequenceRunButton();
+}
+
 function syncSequenceRunButton() {
   const runBtn = document.getElementById("runSequenceButton");
-  const editing = state.editingSequence;
   const sequenceRunning = Boolean(state.sequenceRunning);
-  runBtn.disabled = sequenceRunning || !editing || !editing.steps?.length;
-  runBtn.textContent = sequenceRunning ? "Running…" : "Run";
+  runBtn.disabled = !sequenceRunning && !state.editingSequence?.steps?.length;
+  runBtn.textContent = !sequenceRunning ? "Run" : state.sequenceRun.isStopping ? "Stopping…" : "Stop";
 }
 
 function renderSequenceList() {
@@ -27107,8 +27119,9 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
 }
 
 // A run that completed has nothing to say.
-function sequenceRunStatusLabel(status) {
-  return status === "completed" ? "" : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
+function sequenceRunStatusLabel({ status, stopped }) {
+  return status === "completed" ? "" : stopped ? "Stopped"
+    : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
 }
 
 function renderSequenceRuns() {
@@ -27120,8 +27133,11 @@ function renderSequenceRuns() {
   const own = state.sequencePastRuns.filter((past) => past.sequence_id === openId);
   const known = new Set(state.sequenceDefinitions.map((def) => def.id));
   const named = state.sequencePastRuns.filter((past) => past.sequence_id !== openId && !(openId && known.has(past.sequence_id)));
-  document.getElementById("sequenceRunMeta").innerHTML = run
-    ? [run.sequence_id === openId ? "" : escapeHtml(sequenceDisplayName(run.sequence_name)), sequenceRunStatusLabel(run.status)].filter(Boolean).join(" · ") : "";
+  const meta = document.getElementById("sequenceRunMeta");
+  meta.innerHTML = run
+    ? [run.sequence_id === openId ? "" : escapeHtml(sequenceDisplayName(run.sequence_name)), sequenceRunStatusLabel(run)].filter(Boolean).join(" · ") : "";
+  const { says, sequence } = (state.sequenceRunning && state.sequenceRun) || {};
+  if (says) meta.replaceChildren(sequence.id === openId ? "" : `${sequenceDisplayName(sequence.name)} · `, says);
   document.getElementById("sequenceRunResultsBody").innerHTML = run
     ? run.step_results.map((sr, i) => {
         const label = escapeHtml(sr?.label || `Step ${i + 1}`);
@@ -27146,7 +27162,7 @@ function renderSequenceRuns() {
     `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
         <td><button type="button" class="seq-select">${escapeHtml(formatTimestamp(r.started_at))}</button>${
           index < own.length ? "" : `<p class="sequence-step-values">${escapeHtml(sequenceDisplayName(r.sequence_name))}</p>`}</td>
-        <td>${sequenceRunStatusLabel(r.status)}</td>
+        <td>${sequenceRunStatusLabel(r)}</td>
       </tr>`).join("")
     || `<tr class="empty-row"><td colspan="2">No past runs</td></tr>`;
 }

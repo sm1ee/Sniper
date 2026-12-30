@@ -178,6 +178,13 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
+  // A run says how far it is, by the line of the checks, and Stop is its button.
+  if (names.includes("runCurrentSequence")) {
+    names = [...new Set([...names, "stopSequenceRun", "syncSequenceRunButton", "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
+    context.SniperAtOnce ??= require("../web/at-once.js");
+    context.replayDialogHost ??= () => ({ newId: () => "run-1", request: (path, options) => context.fetch(path, options) });
+    if (context.document) context.document.createElement ??= () => ({ textContent: "", classList: { toggle() {} }, setAttribute() {} });
+  }
   // The same for a Sequence draft.
   if (names.some(name => ["selectSequence", "createNewSequence", "openFirstSequence", "refreshSequences", "runCurrentSequence"].includes(name))) {
     names = [...new Set([...names, ...["openSequenceDraft", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];

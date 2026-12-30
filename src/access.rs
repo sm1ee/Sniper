@@ -979,6 +979,11 @@ impl Going {
     pub(crate) fn is_stopped(&self) -> bool {
         self.progress.stopped.load(Ordering::Relaxed)
     }
+
+    /// One more request went out, and is over.
+    pub(crate) fn has_sent_one(&self) {
+        self.progress.sent.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Going {

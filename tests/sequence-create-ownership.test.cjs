@@ -21,7 +21,7 @@ function fixture() {
   let rows = [], cards = [], delayLoads = false, uuid = 0;
   const node = () => ({ innerHTML: '', textContent: '', disabled: false, writes: 0, children: [], style: {}, focus() {}, select() {},
     querySelectorAll: () => [], listeners: {}, classList: { toggle() {}, add() {}, remove() {} },
-    addEventListener(type, callback) { this.listeners[type] = callback; },
+    setAttribute() {}, replaceChildren() {}, addEventListener(type, callback) { this.listeners[type] = callback; },
     appendChild(child) { this.children.push(child); } });
   const document = { activeElement: null, body: {}, createElement: node,
     getElementById: id => nodes.get(id) || nodes.set(id, node()).get(id) };
@@ -90,7 +90,7 @@ function fixture() {
     const actual = c[name]; c[name] = (...args) => { const promise = actual(...args); promises.push(promise); return promise; };
   }
   const newBinding = appSource.match(/  onClickWithProgress\(document\.getElementById\("newSequenceButton"\), \(\) =>\n    createNewSequence\(\)\.catch\(handleSequenceActionError\)\);/);
-  const runBinding = appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(\) => \{[^]*?\n  \}\);/);
+  const runBinding = appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(event\) => \{[^]*?\n  \}\);/);
   assert.ok(newBinding); assert.ok(runBinding); vm.runInContext(newBinding[0], c); vm.runInContext(runBinding[0], c);
   c.renderSequencePanel();
   return { c, state, document, remote, requests, creates, saves, runs, loads, newPromises, selections, runPromises, list, container,
@@ -212,7 +212,7 @@ for (const completed of [false, true]) test(`newer Run intent (completed=${compl
   if (completed) await f.finishRun(); f.editor().focus(); const before = snapshot(f);
   await f.finishCreate(); assert.equal(await f.newPromises[0], false); retained(f, before); visibleButNotAdopted(f);
   assert.equal(f.state.sequenceRunning, !completed);
-  assert.equal(f.document.getElementById('runSequenceButton').disabled, !completed);
+  assert.equal(f.document.getElementById('runSequenceButton').textContent, completed ? 'Run' : 'Stop');
   if (!completed) await f.finishRun();
   assert.equal(f.state.sequenceRunResult.sequence_id, 'a');
 });

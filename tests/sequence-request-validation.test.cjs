@@ -29,7 +29,7 @@ function fixture({ labels = ['Start', 'Sign in', 'Finish'], invalid = [1], store
         toggle(value, on = !classes.has(value)) { if (on) classes.add(value); else classes.delete(value); } },
       querySelectorAll: () => [], setAttribute: (key, value) => { attrs[key] = String(value); },
       getAttribute: key => attrs[key] ?? null, removeAttribute: key => { delete attrs[key]; },
-      addEventListener(type, callback) { this.listeners[type] = callback; },
+      replaceChildren() {}, addEventListener(type, callback) { this.listeners[type] = callback; },
       focus(options) { this.focusCalls.push(options); document.activeElement = this; },
       scrollIntoView(options) { this.scrollCalls.push(options); scrolls.push(this); },
       click() { if (!this.disabled) { this.focus(); this.listeners.click?.({}); } } };
@@ -105,7 +105,7 @@ function fixture({ labels = ['Start', 'Sign in', 'Finish'], invalid = [1], store
     const original = c[name]; c[name] = (...args) => { const pending = original(...args); promises.push(pending); return pending; };
   }
   vm.runInContext(appSource.match(/  document\.getElementById\("addSequenceStepButton"\)\.addEventListener\("click", addSequenceStep\);/)[0], c);
-  vm.runInContext(appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(\) => \{[^]*?\n  \}\);/)[0], c);
+  vm.runInContext(appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(event\) => \{[^]*?\n  \}\);/)[0], c);
   vm.runInContext(appSource.match(/  onClickWithProgress\(document\.getElementById\("saveSequenceButton"\), \(\) =>\n    saveCurrentSequence\(\)\.catch\(handleSequenceActionError\)\);/)[0], c);
   vm.runInContext(appSource.match(/  document\.getElementById\("sequenceNameInput"\)\.addEventListener\("input", updateSequenceNameFromInput\);/)[0], c);
   c.renderSequencePanel();
