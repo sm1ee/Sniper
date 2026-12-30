@@ -238,9 +238,10 @@ fn up_to(way: &str) -> impl Iterator<Item = &str> {
     ends.chain([way.len()]).map(|end| &way[..end])
 }
 
-/// The way to the things of the list that a way leads through.
+/// The way to the things of the list that a way leads through, or to those that each stand
+/// under their ID.
 fn rows_of(way: &str) -> Option<&str> {
-    up_to(way).find(|it| it.rsplit('\n').next() == Some(EACH))
+    up_to(way).find(|it| matches!(it.rsplit('\n').next(), Some(EACH | ANY)))
 }
 
 fn has_step(way: &str, name: &str) -> bool {

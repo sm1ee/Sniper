@@ -1301,6 +1301,48 @@ const LISTS: &[ListModel] = &[
             ))
         },
     ),
+    // One more person is found, whose record has what no other has.
+    list(
+        "fields to search in, and each row under its ID",
+        "/people?search_in=name,email&q=ann",
+        NO_LIST,
+        40,
+        |it| {
+            let files = Files::of(it, "search_in");
+            let mut people = json!({
+                "101": { "id": 101, "name": "Ann", "email": "ann@example.com", "city": "Seoul" },
+                "102": { "id": 102, "name": "Joanna", "email": "jo@example.com", "city": "Busan" },
+            });
+            if files.has("city") {
+                let left = json!({ "at": "2026-01-02", "why": "moved" });
+                people["103"] = json!({
+                    "id": 103, "name": "Max", "email": "max@example.com", "city": "Annapolis",
+                    "left": left,
+                });
+            }
+            of(json!({ "people": people }))
+        },
+    ),
+    list(
+        "the same, and the new one has more in the field that is searched",
+        "/people?search_in=name,email&q=ann",
+        NO_LIST,
+        40,
+        |it| {
+            let files = Files::of(it, "search_in");
+            let mut people = json!({
+                "101": { "id": 101, "name": "Ann", "email": "ann@example.com", "home": null },
+                "102": { "id": 102, "name": "Joanna", "email": "jo@example.com", "home": null },
+            });
+            if files.has("home") {
+                let home = json!({ "street": "Annweg 1", "city": "Bern" });
+                people["103"] = json!({
+                    "id": 103, "name": "Max", "email": "max@example.com", "home": home,
+                });
+            }
+            of(json!({ "people": people }))
+        },
+    ),
     // The first three by another order are other ones.
     list("an order", "/files?sort=name,uploader", NO_LIST, 40, |it| {
         let mut files = Files::of(it, "sort");
