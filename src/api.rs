@@ -3308,7 +3308,7 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
             "Replace cannot contain more than {MAX_MATCH_REPLACE_RULES} rules"
         ));
     }
-    for rule in rules {
+    for (at, rule) in rules.iter().enumerate() {
         validate_text_field(
             "Replace rule description",
             &rule.description,
@@ -3335,10 +3335,12 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
                 .case_insensitive(!rule.case_sensitive)
                 .build()
                 .map_err(|error| {
-                    format!(
-                        "Replace rule {} has invalid regex: {error}",
-                        rule.description
-                    )
+                    // The editor asks for no description, and names a rule by its number.
+                    let name = match rule.description.trim() {
+                        "" => (at + 1).to_string(),
+                        description => description.to_string(),
+                    };
+                    format!("Replace rule {name} has invalid regex: {error}")
                 })?;
         }
     }
@@ -18712,7 +18714,17 @@ mod tests {
 
         assert!(validate_match_replace_rules(&[rule.clone()]).is_err());
         rule.regex = false;
-        assert!(validate_match_replace_rules(&[rule]).is_ok());
+        assert!(validate_match_replace_rules(&[rule.clone()]).is_ok());
+
+        // The editor asks for no description, and the error had two blanks there.
+        let good = rule.clone();
+        rule.regex = true;
+        for (description, name) in [("bad regex", "bad regex"), ("", "2")] {
+            rule.description = description.to_string();
+            let error = validate_match_replace_rules(&[good.clone(), rule.clone()]).unwrap_err();
+            let start = format!("Replace rule {name} has invalid regex: ");
+            assert!(error.starts_with(&start), "{error}");
+        }
     }
 
     #[test]
