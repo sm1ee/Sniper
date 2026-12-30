@@ -5,6 +5,7 @@
 //! credentials or cookies. Returned URLs are evidence, not permission to fetch.
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
@@ -1458,13 +1459,13 @@ fn js_close(text: &[u8], from: usize, closer: u8, lines: bool) -> Result<usize, 
 
 /// The string literals of a script, templates included, in order.
 pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
-    js_tokens(body).filter_map(|token| match token {
+    js_tokens(body).filter_map(|(_, token)| match token {
         JsToken::Text(literal) => Some(literal),
         _ => None,
     })
 }
 
-enum JsToken<'a> {
+pub(crate) enum JsToken<'a> {
     /// What is between the quotes of a string or a template.
     Text(&'a str),
     Word(&'a str),
@@ -1472,10 +1473,10 @@ enum JsToken<'a> {
     Mark(u8),
 }
 
-/// A script without its spaces and comments. It reads just enough of JavaScript
-/// to pass over the quotes in comments and regular expressions, where one odd
-/// quote would turn strings and code around.
-fn js_tokens(body: &str) -> impl Iterator<Item = JsToken<'_>> {
+/// A script without its spaces and comments, and where each token stands. It
+/// reads just enough of JavaScript to pass over the quotes in comments and
+/// regular expressions, where one odd quote would turn strings and code around.
+pub(crate) fn js_tokens(body: &str) -> impl Iterator<Item = (Range<usize>, JsToken<'_>)> {
     const BEFORE_VALUE: [&str; 14] = [
         "await",
         "case",
@@ -1543,12 +1544,12 @@ fn js_tokens(body: &str) -> impl Iterator<Item = JsToken<'_>> {
             b'(' => {
                 statements.push(last == b'i');
                 last = byte;
-                return Some(JsToken::Mark(byte));
+                return Some((start..at, JsToken::Mark(byte)));
             }
             b')' => {
                 let statement = statements.pop() == Some(true);
                 last = if statement { b'=' } else { byte };
-                return Some(JsToken::Mark(byte));
+                return Some((start..at, JsToken::Mark(byte)));
             }
             _ if is_js_word(byte) => {
                 while text.get(at).is_some_and(|&byte| is_js_word(byte)) {
@@ -1561,13 +1562,13 @@ fn js_tokens(body: &str) -> impl Iterator<Item = JsToken<'_>> {
                     _ if BEFORE_STATEMENT.contains(&word) => b'i',
                     _ => b'a',
                 };
-                return Some(JsToken::Word(word));
+                return Some((start..at, JsToken::Word(word)));
             }
             _ => {
                 guessed |= byte == b'/' && last == b'}';
                 let step = matches!(byte, b'+' | b'-') && text[..start].last() == Some(&byte);
                 last = if step { b'a' } else { byte };
-                return Some(JsToken::Mark(byte));
+                return Some((start..at, JsToken::Mark(byte)));
             }
         };
         let kind = CLOSERS.iter().position(|&known| known == closer)?;
@@ -1599,10 +1600,11 @@ fn js_tokens(body: &str) -> impl Iterator<Item = JsToken<'_>> {
             _ => {}
         }
         last = b'a';
-        return Some(match closer {
+        let token = match closer {
             b'/' => JsToken::Mark(closer),
             _ => JsToken::Text(literal),
-        });
+        };
+        return Some((start..at, token));
     })
 }
 
@@ -1793,7 +1795,7 @@ fn js_candidates(
     // variable contents, or inferred response/HTTP-method claims. A list to read
     // has the method that stands beside an address, and none without one.
     let mut methods = JsMethods::default();
-    for token in js_tokens(body) {
+    for (_, token) in js_tokens(body) {
         let found = named.then(|| methods.read(&token)).flatten();
         let (literal, method) = match (found, token) {
             (Some(found), _) => found,

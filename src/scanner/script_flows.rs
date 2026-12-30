@@ -7,7 +7,7 @@
 use std::{ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
-use regex::Regex;
+use regex::{Captures, Regex};
 
 use super::{
     find_ascii_ci, is_binary_body, is_external_redirect_location, is_html_page_response,
@@ -15,7 +15,10 @@ use super::{
     redirect_stays_on_the_site, response_mime_essence, returned_input, truncate_evidence,
     ScannerFinding, Severity,
 };
-use crate::model::TransactionRecord;
+use crate::{
+    model::TransactionRecord,
+    recon_sources::{js_tokens, JsToken},
+};
 
 const MARKUP: &str = "Script writes a part of the address into the page";
 const CODE: &str = "Script runs a part of the address as code";
@@ -400,36 +403,28 @@ fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool 
 }
 
 /// The code after a place, up to the end of the block that it is in, and where
-/// in it a text stands.
+/// in it a text, a comment or a regular expression stands.
 fn scope_after(script: &str, from: usize) -> (&str, Vec<Range<usize>>) {
     let to = next_char_boundary(script, (from + FOLLOWED).min(script.len()));
     let rest = &script[from..to];
-    let (mut depth, mut quote, mut texts) = (0usize, None, Vec::new());
-    let mut escaped = false;
-    for (at, byte) in rest.bytes().enumerate() {
-        match (quote, byte) {
-            (Some(_), b'\\') => {
-                escaped = !escaped;
-                continue;
-            }
-            (Some((open, start)), _)
-                if (open == byte && !escaped) || (open != b'`' && byte == b'\n') =>
-            {
-                if open != b'`' {
-                    texts.push(start..at);
-                }
-                quote = None;
-            }
-            (None, b'"' | b'\'' | b'`') => quote = Some((byte, at)),
-            (None, b'{') => depth += 1,
-            (None, b'}') => match depth.checked_sub(1) {
+    let (mut depth, mut read, mut texts) = (0usize, 0, Vec::new());
+    for (at, token) in js_tokens(rest) {
+        // Between two tokens there is space or a comment.
+        texts.push(read..at.start);
+        read = at.end;
+        match token {
+            JsToken::Mark(b'{') => depth += 1,
+            JsToken::Mark(b'}') => match depth.checked_sub(1) {
                 Some(outer) => depth = outer,
-                None => return (&rest[..at], texts),
+                None => return (&rest[..at.start], texts),
             },
+            // A template can have code in it.
+            JsToken::Text(_) if !rest[at.clone()].starts_with('`') => texts.push(at),
+            JsToken::Mark(_) if at.len() > 1 => texts.push(at),
             _ => {}
         }
-        escaped = false;
     }
+    texts.push(read..rest.len());
     (rest, texts)
 }
 
@@ -498,32 +493,25 @@ fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
     None
 }
 
-fn is_in_a_comment(before: &str) -> bool {
-    let line = before.rsplit('\n').next().unwrap_or(before);
-    let begins = |(at, _)| line[..at].ends_with([' ', '\t', ';', '{', '}']) || at == 0;
-    line.match_indices("//").any(begins) || before.rfind("/*") > before.rfind("*/")
-}
-
 /// Whether a listener asks for `.origin` or `.source` of its event, or gives
 /// the event a second name or to somebody else, who may. A field of the
-/// message with such a name is what its sender wrote.
+/// message with such a name is what its sender wrote. In doubt the listener
+/// asks, so the two count in a text too.
 fn may_ask_who_sent_it(body: &str, texts: &[Range<usize>], event: Option<&str>) -> Option<bool> {
     let event = event.map_or("event".into(), regex::escape);
     let used = Regex::new(&format!(
         r"(?:^|[^\w$.]|\.\.\.)(?:(?P<all>arguments)|(?:window\.)?(?P<event>{event}))(?:\s*\??\.\s*(?P<field>[A-Za-z_$][\w$]*)|\s*(?P<parameter>=>)|[^\w$]|$)"
     ))
     .ok()?;
-    let mut uses = used.captures_iter(body).filter(|used| {
+    let is_code = |used: &Captures| {
         let at = used.name("all").or(used.name("event"));
-        at.is_some_and(|at| {
-            !texts.iter().any(|text| text.contains(&at.start()))
-                && !is_in_a_comment(&body[..at.start()])
-        })
-    });
+        at.is_some_and(|at| !texts.iter().any(|text| text.contains(&at.start())))
+    };
+    let mut uses = used.captures_iter(body);
     Some(uses.any(|used| match used.name("field") {
         // `.originalEvent` is the event once more.
         Some(field) => field.as_str().starts_with("origin") || field.as_str() == "source",
-        None => used.name("parameter").is_none(),
+        None => used.name("parameter").is_none() && is_code(&used),
     }))
 }
 
@@ -726,6 +714,7 @@ mod tests {
 
     #[test]
     fn a_message_counts_where_nothing_asks_who_sent_it() {
+        let mut wrong = Vec::new();
         for script in [
             "window.addEventListener('message',function(e){document.getElementById('x').innerHTML=e.data})",
             "addEventListener(\"message\",e=>{box.innerHTML=e.data.html})",
@@ -745,8 +734,9 @@ mod tests {
             "window.addEventListener('message',e=>{var m=e.data;if(kinds.includes(m.type))box.innerHTML=m.html})",
         ] {
             let found = listed("/a.js", JS, script);
-            assert_eq!(found.len(), 1, "{script}: {found:?}");
-            assert_eq!(found[0].title, MESSAGE);
+            if !matches!(&found[..], [it] if it.title == MESSAGE) {
+                wrong.push(format!("not told: {script}"));
+            }
         }
         for script in [
             "window.addEventListener('message',function(e){if(e.origin!==o)return;x.innerHTML=e.data})",
@@ -781,10 +771,21 @@ mod tests {
             "window.addEventListener('message',e=>{const m=e.data;m.html=clean(m.html);x.innerHTML=m.html})",
             "window.addEventListener('message',e=>{const m=e.data;if(!valid(m))return;x.innerHTML=m.html})",
             "window.addEventListener('message',e=>{if(!tabs.includes(e.data.tab))return;x.innerHTML=e.data.tab})",
+            // What looks like the start of a comment or of a string before the check.
+            "window.addEventListener('message',e=>{const own=`${location.protocol}//${location.host}`;if(e.origin!==own)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(`${location.protocol}//app.example.com`!==e.origin)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{\n  const upload = { accept: 'image/*' };\n  if (e.origin !== HOST) return;\n  x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const from=['https://*.example.com/*'];if(!from.some(it=>matches(it,e.origin)))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const p=e.data.path.replace(/[/*]/g,'');if(e.origin!==HOST)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const own=`${location.protocol}//${location.host}`;if(!known(own,e))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const t=String(e.data.t).replace(/\"/g,\"&quot;\");if(e.origin!==\"https://app.example.com\")return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{/* don't trust others */if(e.origin!=='https://app.example.com')return;x.innerHTML=e.data.html})",
         ] {
-            let found = listed("/a.js", JS, script);
-            assert!(found.is_empty(), "{script}: {found:?}");
+            if !listed("/a.js", JS, script).is_empty() {
+                wrong.push(format!("told: {script}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     // Written to be followed for as long as it can be, 2 MB of this took more
