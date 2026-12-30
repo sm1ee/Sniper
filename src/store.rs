@@ -5279,7 +5279,6 @@ impl TransactionStore {
     /// Counts only metadata; dangling references and duplicate lease owners do
     /// not inflate the number of protected existing UUIDs.
     pub async fn retention_status(&self, saved_source_ids: &HashSet<Uuid>) -> (usize, usize) {
-        let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
         (
             inner.entries.len(),
@@ -5294,7 +5293,6 @@ impl TransactionStore {
         saved_source_ids: &HashSet<Uuid>,
         target: Option<usize>,
     ) -> RetentionStatusDetails {
-        let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
         let mut protected = self.protected_existing_ids(&inner, saved_source_ids);
         let marked = inner.entries.iter().filter(|record| is_marked(record));
@@ -15944,6 +15942,18 @@ mod retention_status_tests {
                 .await
                 .identity_conflict
         );
+    }
+
+    #[tokio::test]
+    async fn the_status_does_not_wait_for_a_save() {
+        let store = TransactionStore::new();
+        store.insert(record()).await;
+        let _saving = store.insert_lock.write().await;
+        let none = HashSet::new();
+        let status = store.retention_status_details(&none, Some(1));
+        let second = std::time::Duration::from_secs(1);
+        let status = tokio::time::timeout(second, status).await.unwrap();
+        assert_eq!(status.total_count, 1);
     }
 
     #[tokio::test]
