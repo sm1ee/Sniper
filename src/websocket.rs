@@ -14,6 +14,7 @@ use crate::model::{
     websocket_total_frame_count, MessageRecord, WebSocketFrameKind, WebSocketFrameRecord,
     WebSocketSessionRecord, WebSocketSessionSummary,
 };
+use crate::store::{finds_address, host_without_default_port};
 
 const MAX_WEBSOCKET_BROADCAST_CAPACITY: usize = 4096;
 const DEFAULT_WEBSOCKET_LIST_LIMIT: usize = 5_000;
@@ -711,8 +712,8 @@ fn websocket_summary_matches_filters(
     }
     if let Some(query) = normalized_query {
         let says = websocket_summary_search_haystack(summary);
-        let is_seen = |unseen: &Unseen| unseen.row(&says, &summary.path).contains(query);
-        if !says.contains(query) || !filters.unseen.as_ref().is_none_or(is_seen) {
+        let is_seen = |unseen: &Unseen| search_finds(&unseen.row(&says, &summary.path), query);
+        if !search_finds(&says, query) || !filters.unseen.as_ref().is_none_or(is_seen) {
             return false;
         }
     }
@@ -901,6 +902,15 @@ fn compute_storage_order_matches_started_at_desc(inner: &WebSocketStoreInner) ->
         previous_started_at = Some(session.started_at);
     }
     true
+}
+
+/// Whether that text has what is searched, which can also be a URL.
+fn search_finds(text: &str, query: &str) -> bool {
+    let mut lines = text.split('\n');
+    let mut next = || lines.next().unwrap_or_default();
+    let (scheme, host, path) = (next(), next(), next());
+    let host = host_without_default_port(host, scheme);
+    text.contains(query) || finds_address(query, "get", host, path)
 }
 
 fn websocket_summary_search_haystack(summary: &WebSocketSessionSummary) -> String {
@@ -1113,6 +1123,44 @@ mod tests {
         assert_eq!(page.items[1].host, "chat-1.example.test");
         assert_eq!(page.filtered_total, None);
         assert!(page.has_more);
+    }
+
+    // tests/quick-search-address.test.cjs has the same table for the page, which
+    // places what comes in since: change the two together.
+    #[tokio::test]
+    async fn the_search_finds_a_connection_by_its_url() {
+        let records = [
+            ("http", "shop.example.com:80"),
+            ("https", "Example.com:8443"),
+        ]
+        .map(|(scheme, host)| {
+            let mut record = session(vec![frame(1)]);
+            record.scheme = scheme.to_string();
+            record.host = host.to_string();
+            record.path = "/ws?room=Lobby".to_string();
+            record
+        });
+        let store = WebSocketStore::from_sessions(10, 10, records.to_vec());
+        for (query, count) in [
+            ("ws://shop.example.com/ws?room=lobby", 1),
+            ("http://shop.example.com/ws", 1),
+            ("ws://shop.example.com:80/ws", 1),
+            ("shop.example.com/ws", 1),
+            ("shop.example.com:80", 1),
+            ("wss://example.com:8443/WS", 1),
+            ("GET /ws?room=lobby HTTP/1.1", 2),
+            ("POST /ws", 0),
+            ("ws://other.example.com/ws", 0),
+            ("example.com/room", 0),
+            ("lobby", 2),
+        ] {
+            let filters = WebSocketListFilters {
+                query: Some(query.to_string()),
+                ..WebSocketListFilters::default()
+            };
+            let page = store.list_page_filtered(&filters).await;
+            assert_eq!(page.items.len(), count, "{query}");
+        }
     }
 
     #[tokio::test]

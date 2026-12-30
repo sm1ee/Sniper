@@ -446,6 +446,8 @@ function loadFunctions(names, globals = {}) {
   // A search finds a request by its URL and by its first line too.
   if (names.includes("summaryMatchesActiveHistoryFilters") && !names.includes("summaryQuickSearchHaystack") && !("summaryQuickSearchHaystack" in globals)) {
     context.summaryQuickSearchFinds ??= () => false;
+  } else if (names.some(name => ["websocketSummaryMatchesCurrentQuery", "getFilteredFindings"].includes(name))) {
+    names = [...new Set([...names, "websocketSummarySearchHaystack", "findsAddress", "displayHost", "defaultSummaryPortForScheme", "extractHostPort"].filter(name => !(name in globals)))];
   } else if (names.some(name => ["summaryMatchesActiveHistoryFilters", "summaryQuickSearchHaystack", "summaryQuickSearchFinds"].includes(name))) {
     names = [...new Set([...names, "summaryQuickSearchFinds", "findsAddress", "summaryQuickSearchHaystack", "displayHost",
       "defaultSummaryPortForScheme", "extractHostPort", "inferMimeType", "formatSize"].filter(name => !(name in globals)))];

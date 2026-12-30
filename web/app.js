@@ -8727,8 +8727,9 @@ function websocketSummaryMatchesCurrentQuery(summary) {
   if (queryState.inScopeOnly && !isInScopeHost(summary.host)) return false;
   if (queryState.liveOnly && summary.closed_at != null) return false;
   if (queryState.q) {
-    const haystack = websocketSummarySearchHaystack(summary);
-    if (!haystack.includes(queryState.q.toLowerCase())) return false;
+    const query = queryState.q.toLowerCase();
+    const [host, path] = [displayHost(summary.host, summary.scheme), summary.path || ""].map((part) => part.toLowerCase());
+    if (!websocketSummarySearchHaystack(summary).includes(query) && !findsAddress(query, "get", host, path)) return false;
   }
   return true;
 }
@@ -11247,7 +11248,7 @@ function summaryQuickSearchFinds(item, query) {
 /** Whether what is searched is the URL or the first line of a request. All of it is in lowercase. */
 function findsAddress(query, itsMethod, itsHost, itsPath) {
   // A first line that was copied ends with its version, which no row shows.
-  const [, method, scheme, authority, path] = /^(?:([^ ]*) )?(?:(https?):\/\/)?([^/]*)(.*)$/s.exec(query.replace(/ http\/[\d.]*$/, ""));
+  const [, method, scheme, authority, path] = /^(?:([^ ]*) )?(?:(https?|wss?):\/\/)?([^/]*)(.*)$/s.exec(query.replace(/ http\/[\d.]*$/, ""));
   // The row leaves out the port that its scheme implies.
   const host = displayHost(authority, scheme);
   return (!method || method === itsMethod)
@@ -14275,7 +14276,11 @@ function getFilteredFindings(listed = findingsData) {
     if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
       const haystack = `${f.title} ${f.host} ${f.path} ${(f.also_at || []).join(" ")} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
-      if (!haystack.includes(searchTerm)) continue;
+      const isAt = (address) => {
+        const [, host, path] = /^([^/]*)(.*)$/s.exec(address.toLowerCase());
+        return findsAddress(searchTerm, "", host, path);
+      };
+      if (!haystack.includes(searchTerm) && ![displayHost(f.host, f.scheme) + (f.path || ""), ...(f.also_at || [])].some(isAt)) continue;
     }
     filtered.push(f);
   }

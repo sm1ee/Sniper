@@ -6397,9 +6397,15 @@ fn matches_filters<'a>(
 /// Whether the text of a row (`quick_haystack`) has what is searched, which can
 /// also be a URL or the first line of a request.
 fn quick_finds(text: &str, value: &str) -> bool {
-    if text.contains(value) {
-        return true;
-    }
+    // The ID and the number, then the method, the host and the path.
+    let mut words = text.splitn(5, ' ').skip(2);
+    let mut next = || words.next().unwrap_or_default();
+    text.contains(value) || finds_address(value, next(), next(), next())
+}
+
+/// Whether what is searched is the URL or the first line of a request. All of it
+/// is in lowercase, and the host as `host_without_default_port` gives it.
+pub(crate) fn finds_address(value: &str, its_method: &str, its_host: &str, its_path: &str) -> bool {
     // A first line that was copied ends with its version, which no row shows.
     let value = match value.rsplit_once(" http/") {
         Some((line, version)) if version.bytes().all(|b| b.is_ascii_digit() || b == b'.') => line,
@@ -6408,21 +6414,15 @@ fn quick_finds(text: &str, value: &str) -> bool {
     let (method, address) = value.split_once(' ').unwrap_or(("", value));
     let (scheme, address) = address
         .split_once("://")
-        .filter(|(scheme, _)| matches!(*scheme, "https" | "http"))
+        .filter(|(scheme, _)| matches!(*scheme, "https" | "http" | "wss" | "ws"))
         .unwrap_or(("", address));
     let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
     // The row leaves out the port that its scheme implies.
     let host = host_without_default_port(host, scheme);
-    // The ID and the number, then the method, the host and the path.
-    let mut words = text.splitn(5, ' ').skip(2);
-    let (Some(its_method), Some(its_host), Some(rest)) = (words.next(), words.next(), words.next())
-    else {
-        return false;
-    };
     (method.is_empty() || method == its_method)
         && match path {
             "" => !host.is_empty() && its_host.contains(host),
-            _ => its_host.ends_with(host) && rest.starts_with(path),
+            _ => its_host.ends_with(host) && its_path.starts_with(path),
         }
 }
 
