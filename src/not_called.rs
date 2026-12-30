@@ -11,7 +11,10 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Bound::{Included, Unbounded},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -987,11 +990,14 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let room = texts.room(|id| from.contains_key(id));
     let read = (Vec::new(), written, missing, 0, room);
     let pages = Arc::new(pages);
+    // A full list takes nothing more, so nothing more is read for it.
+    let full = Arc::new(AtomicBool::new(false));
     let ahead = {
         let (texts, pages, known) = (texts.clone(), pages.clone(), known.clone());
+        let full = full.clone();
         move |id, bodies, read: ReadBodies| {
             let (page, _, graphql) = &pages[&id];
-            if texts.kept(&id, bodies, page, graphql).is_some() {
+            if full.load(Relaxed) || texts.kept(&id, bodies, page, graphql).is_some() {
                 return None;
             }
             let text = TextRead::of(&read()?, bodies, &pages[&id], &*known, graphql::MOST_READ);
@@ -1003,6 +1009,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .visit_with_bodies(ids, read, ahead, move |list, id, bodies, ahead, read| {
             let (named, (written, left), missing, size, room) = list;
             if *size > MAX_NAMED {
+                full.store(true, Relaxed);
                 return;
             }
             let (page, _, graphql) = &pages[&id];
