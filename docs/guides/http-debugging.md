@@ -1131,9 +1131,13 @@ pass.
 A value that reacted is then in
 **Findings**, and its line in the dialog opens it. Where the two answers have different
 statuses, **Retest** works too, and a later check that finds the fault again puts
-**Still there** in the place of what Retest said. A POST is retested once and alone, so a
-refusal (400 to 499) that the harmless sign did not get says nothing of the finding: the
-session can be over. **Stop** ends the check, and nothing is written.
+**Still there** in the place of what Retest said. A finding is **Gone** only where the
+harmless sign gets the captured answer still, or at least half of its text: the session can
+be over, or a filter can be in front. A POST is retested once and alone, so its own answer
+has to be like that one. `{"code":401,"message":"Login expired","data":[]}` has two of the
+three parts of `{"code":0,"message":"ok","data":[]}`, so there **Gone** can be wrong. So can
+**Still there** of a POST while the server answers 500 to every request.
+**Stop** ends the check, and nothing is written.
 
 An operator counts only where `$zz`, which no database knows, gets another answer, and
 `$eq` with a wrong value the same as that value. It goes out only in the name of the user

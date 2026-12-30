@@ -21,6 +21,7 @@ use crate::{
         change::is_an_error,
         inputs::site_led_to,
         other_site::{self, OTHER_SITE},
+        params::is_another_page,
     },
     agent::{
         acts::{self, is_as_allowed, Allowed},
@@ -439,6 +440,15 @@ impl Plan {
         looks_so && sign_ins::says_who(&self.attack.request.headers)
     }
 
+    /// Whether an answer is like that of the control was. An app can say with 200, in
+    /// words of its own, that a session is over.
+    fn is_as_the_control_was(&self, answer: &TransactionRecord) -> bool {
+        self.control_was.as_ref().is_some_and(|was| {
+            is_like(was, answer)
+                && (self.finding.category != INPUTS || !is_another_page(was, answer))
+        })
+    }
+
     /// Why an answer to the attack without the bug in it does not mean that the
     /// bug is gone.
     fn says_nothing(&self, answer: &TransactionRecord) -> Option<String> {
@@ -451,9 +461,8 @@ impl Plan {
             408 | 500..=599 => self.control.is_none(),
             // Each framework has its own for a session or a token that ended. The one of
             // the harmless sign is that of an app that is repaired.
-            400..=499 if self.finding.category == INPUTS && !self.is_signed_out(answer) => {
-                let was = self.control_was.as_ref().and_then(|it| it.status);
-                self.control.is_none() && was != Some(status)
+            _ if self.finding.category == INPUTS && !self.is_signed_out(answer) => {
+                self.control.is_none() && !self.is_as_the_control_was(answer)
             }
             _ => false,
         };
@@ -610,11 +619,8 @@ async fn check(
     }
     // It fails with the attack where the server is down, or where the session has
     // ended and the app has another answer for that than 401.
-    let answers_as_it_did = |(answer, _): &(TransactionRecord, bool)| {
-        plan.control_was
-            .as_ref()
-            .is_some_and(|was| is_like(was, answer))
-    };
+    let answers_as_it_did =
+        |(answer, _): &(TransactionRecord, bool)| plan.is_as_the_control_was(answer);
     // Its control is the same request with another value, so while that one is
     // answered still, a page to sign in on is where the repair leads.
     let is_signed_in =

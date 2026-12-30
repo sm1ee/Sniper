@@ -713,6 +713,13 @@ fn pieces(body: &str) -> Pieces {
     cut(body, &SENT).iter().map(|it| flat(it)).collect()
 }
 
+/// Whether less than half of what an answer had is left in another one.
+pub(crate) fn is_another_page(was: &TransactionRecord, now: &TransactionRecord) -> bool {
+    let of = |it: &TransactionRecord| pieces(&text(it.response.as_ref()).unwrap_or_default());
+    let (steady, known) = (of(was), Pieces::new());
+    !Still { steady, known }.learn(of(now))
+}
+
 /// Those of an answer, away from the proxy: a long body takes a while to read.
 async fn pieces_of(answer: &Answer) -> Option<Pieces> {
     let record = Arc::clone(answer);

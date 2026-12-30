@@ -1675,6 +1675,79 @@ async fn a_refusal_of_a_request_that_goes_out_alone_is_no_repair() {
     }
 }
 
+// An app can say with 200 that a session is over, and a filter that it looks at the
+// browser first.
+#[tokio::test]
+async fn an_answer_of_200_that_has_little_of_the_captured_one_is_no_repair() {
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    const FIXED: usize = 1;
+    const OVER: usize = 2;
+    /// What the query finds, if it does not fail.
+    fn found(q: &str) -> Option<bool> {
+        let is_open = NOW.load(Ordering::SeqCst) == 0 && between_quotes(q, '\'').is_none();
+        (!is_open).then_some(q == "shoe")
+    }
+    let pages: [(&str, Page); 3] = [
+        ("a code in the body", |q, _| {
+            let answer = match (NOW.load(Ordering::SeqCst), found(q)) {
+                (OVER, _) => json!({ "code": 40101, "msg": "Login expired", "data": null }),
+                (_, Some(true)) => json!({ "code": 0, "msg": "ok", "data": ["Red shoe"] }),
+                (_, Some(false)) => json!({ "code": 0, "msg": "ok", "data": [] }),
+                (_, None) => return sql_error(),
+            };
+            Json(answer).into_response()
+        }),
+        ("an error by its name", |q, _| {
+            let answer = match (NOW.load(Ordering::SeqCst), found(q)) {
+                (OVER, _) => json!({ "success": false, "error": "SESSION_EXPIRED" }),
+                (_, Some(is_any)) => json!({ "success": true, "saved": is_any }),
+                (_, None) => return sql_error(),
+            };
+            Json(answer).into_response()
+        }),
+        ("a page of a filter", |q, _| {
+            match (NOW.load(Ordering::SeqCst), found(q)) {
+                (OVER, _) => {
+                    Html("<title>One moment</title><p>We look at your browser").into_response()
+                }
+                (_, Some(true)) => results("shoe"),
+                (_, Some(false)) => results("no shoe"),
+                (_, None) => sql_error(),
+            }
+        }),
+    ];
+    for (what, page) in pages {
+        for alone in [false, true] {
+            NOW.store(0, Ordering::SeqCst);
+            let app = serve(page).await;
+            let form = "application/x-www-form-urlencoded";
+            let id = match alone {
+                true => post(&app, "POST", form, "q=shoe").await,
+                false => app.walk("/search?q=shoe", &[]).await,
+            };
+            let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+            assert_eq!(answer["says"], "1 of 1 value reacted.", "{what}: {answer}");
+            let finding = listed(&app).await[0].id;
+            let another = match alone {
+                true => "The server answered 200, which says nothing of the finding.",
+                false => {
+                    "The control no longer answers as it did, which says nothing of the finding."
+                }
+            };
+            for (now, says) in [
+                (0, "Still there"),
+                (OVER, another),
+                (0, "Still there"),
+                (FIXED, "Gone (200)"),
+            ] {
+                NOW.store(now, Ordering::SeqCst);
+                let told = retested(&app, finding).await;
+                assert_eq!(told, says, "{what}, alone: {alone}, now {now}");
+            }
+        }
+    }
+}
+
 // Who is refused before a value is read learns nothing of it.
 #[tokio::test]
 async fn a_server_that_refuses_each_request_says_nothing_of_a_value() {
