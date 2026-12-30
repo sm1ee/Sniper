@@ -9395,7 +9395,7 @@ button.utility-button.replay-tab-add {
   align-items: center;
   justify-content: flex-end;
   padding: 14px 18px 18px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid var(--line);
 }
 
 @media (max-width: 1480px) {
