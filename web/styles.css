@@ -6586,7 +6586,7 @@ button.target-path-item:focus-visible {
 }
 
 /* Frame table column widths — shrink everything except Preview */
-.frame-table { min-width: 280px; }
+.mini-table.frame-table { min-width: 280px; }
 .frame-table th:nth-child(1),
 .frame-table td:nth-child(1) { width: calc(4ch + 8px); }
 .frame-table th:nth-child(2),

@@ -75,6 +75,12 @@ test("the largest text cuts no column of the frames and pushes nothing of Replac
   assert.match(bodies("#matchReplaceEditorHeader .toolbar-actions").join(), /flex: none;\s*flex-wrap: nowrap;/);
 });
 
+// `.mini-table` stands further down, and its 640 won over the 280 of the frames.
+test("the list of frames is as wide as its pane", () => {
+  assert.match(bodies(".mini-table.frame-table").join(), /min-width: 280px/);
+  assert.deepEqual(bodies(".frame-table").filter((body) => /min-width/.test(body)), []);
+});
+
 // At 1100x700 with both side panels, each message had the height of one line.
 test("a request and a response that lie one over the other get more than half of a low window", () => {
   // The table's own floor, or its last row runs over the head of the request.
