@@ -28,6 +28,7 @@ hyper = { version = "1.6", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "tokio"] }
 indexmap = "=2.7.1"
 libc = "0.2"
+memchr = "2"
 # md5() and sha1() in Nuclei template expressions.
 md-5 = "0.10"
 plist = "1.7"

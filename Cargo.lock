@@ -3224,6 +3224,7 @@ dependencies = [
  "indexmap 2.7.1",
  "libc",
  "md-5",
+ "memchr",
  "objc",
  "plist",
  "rand 0.8.5",

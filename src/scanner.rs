@@ -1882,31 +1882,10 @@ fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     if nlen > haystack.len() {
         return None;
     }
-    let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
-    let end = haystack.len() - nlen;
-    let mut i = 0;
-    if first == first_upper {
-        while i <= end {
-            if haystack[i] == first
-                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
-            {
-                return Some(i);
-            }
-            i += 1;
-        }
-    } else {
-        while i <= end {
-            let b = haystack[i];
-            if (b == first || b == first_upper)
-                && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..])
-            {
-                return Some(i);
-            }
-            i += 1;
-        }
-    }
-    None
+    let (first, rest) = (needle_lower[0], &needle_lower[1..]);
+    let begins = &haystack[..=haystack.len() - nlen];
+    memchr::memchr2_iter(first, first.to_ascii_uppercase(), begins)
+        .find(|at| haystack[at + 1..at + nlen].eq_ignore_ascii_case(rest))
 }
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
@@ -8192,6 +8171,9 @@ fn redirect_parameter_controls_location(
 // ── Utilities ──
 
 pub(crate) fn percent_decode(value: &str) -> String {
+    if !value.contains('%') {
+        return value.to_string();
+    }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
